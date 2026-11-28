@@ -89,6 +89,7 @@ impl RouteGraph {
         let mut involved = [false; MAX_LOOPS];
         let mut n_involved = 0usize;
         let mut fast = true;
+        let mut total_edges = 0usize;
         // Pass 1: involved set, offsets, in-degree, fast-path verdict.
         for t in 0..MAX_LOOPS {
             let m = mask[t];
@@ -113,9 +114,10 @@ impl RouteGraph {
                 indeg[d] += 1;
                 cnt += 1;
             }
+            total_edges += cnt as usize;
             g.off[t + 1] = cnt;
         }
-        if dsts.len() < MAX_ROUTE_EDGES && g.off[MAX_LOOPS] > 0 {
+        if dsts.len() < MAX_ROUTE_EDGES && total_edges > 0 {
             // Grow-once: the first non-default edge ever pays the whole
             // structural bound; every later build finds it at length.
             dsts.resize(MAX_ROUTE_EDGES, 0);
@@ -377,16 +379,18 @@ mod tests {
         let rows = vec![vec![1u8], vec![0u8]];
         let (out, dropped) = normalize_routes(&rows, 2);
         assert_eq!(dropped, 1);
-        assert_eq!(out[0], vec![1, MASTER_DEST], "first edge kept");
-        assert_eq!(out[1], vec![MASTER_DEST], "closing edge dropped");
+        // § 7: a bus-only set STAYS bus-only — the breaker never force-adds
+        // MASTER; only a row left EMPTY gets the {MASTER} fallback.
+        assert_eq!(out[0], vec![1u8], "first edge kept (bus-only stays bus-only)");
+        assert_eq!(out[1], vec![MASTER_DEST], "closing edge dropped -> never-empty");
 
         // Longer loop 0->1->2->0: only the closing edge (2,0) drops.
         let rows = vec![vec![1u8], vec![2u8], vec![0u8]];
         let (out, dropped) = normalize_routes(&rows, 3);
         assert_eq!(dropped, 1);
         assert_eq!(out[2], vec![MASTER_DEST]);
-        assert_eq!(out[0], vec![1, MASTER_DEST]);
-        assert_eq!(out[1], vec![2, MASTER_DEST]);
+        assert_eq!(out[0], vec![1u8]);
+        assert_eq!(out[1], vec![2u8]);
     }
 
     #[test]
@@ -399,7 +403,7 @@ mod tests {
             vec![1u8],                            // self-dest dropped -> {MASTER}
             vec![40u8],                           // >= n_tracks(2) -> {MASTER}
             vec![],                               // empty -> {MASTER}
-            vec![0u8, 200u8],                     // reserved 200 dropped, 0 kept
+            vec![0u8, 200u8, MASTER_DEST],        // reserved 200 dropped, 0 + MASTER kept
         ];
         let (out, dropped) = normalize_routes(&rows, 2);
         assert_eq!(dropped, 0);

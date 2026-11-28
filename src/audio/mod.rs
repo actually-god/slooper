@@ -9866,6 +9866,255 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         );
     }
 
+    // ---- v186 (MIX-RT-1): live routing through the real Proc -------------
+    // Same RT harness as v117 (V117Io slot 0 = L+R mono-fold, so a
+    // centre-panned signal keeps unity). Clips + constant assets only —
+    // no script compile, quick tier.
+
+    fn v186_tone(v: f32, n: usize) -> Arc<[f32]> {
+        Arc::from(vec![v; n])
+    }
+
+    fn v186_bits(x: &[f32]) -> Vec<u32> {
+        x.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// Engine rig: track 0 plays a 0.25 tone at vol 0.5 (centre), track 1
+    /// is a silent bus. Steady state after block 1 (amp ramps settle).
+    fn v186_engine() -> (Arc<Engine>, usize) {
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        let n = 1024usize;
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, Clip::new(0, 0));
+        e.set_project(Arc::new(vec![v186_tone(0.25, n)]), Arc::new(arr), n as u64);
+        e.set_loop_vol(0, 0.5);
+        e.set_transport(true);
+        (e, n)
+    }
+
+    fn v186_capture(e: &Arc<Engine>, n: usize) -> Vec<f32> {
+        let mut p = v117_proc(e);
+        v117_run_blocks(&mut p, n, 512)
+    }
+
+    #[test]
+    fn v186_rt_default_route_bit_exact() {
+        // R3 / § 4.5: writing EXPLICIT {MASTER} sets (bumping route_gen and
+        // forcing a full materialization) must leave the master stream
+        // byte-identical to the untouched project — the all-master fast
+        // path is today's code, unchanged. Third capture with a REAL edge
+        // proves the harness actually discriminates (anti-vacuity leg).
+        let (e, n) = v186_engine();
+        let base = v186_capture(&e, n);
+        assert!(base[700].abs() > 0.05, "tone must ride the bus (got {})", base[700]);
+        for t in 0..MAX_LOOPS {
+            e.set_track_route(t, 0, true);
+        }
+        assert!(e.routes_all_master());
+        let again = v186_capture(&e, n);
+        assert_eq!(
+            v186_bits(&base),
+            v186_bits(&again),
+            "explicit {{MASTER}} routes must be BIT-exact vs untouched defaults"
+        );
+        // Discrimination leg: route 0 -> {1} (master OFF) and MUTE the bus.
+        // A unity bus path sounds like the direct path (that is the law),
+        // so the discriminating state is the cascade: muting the bus must
+        // silence the steady master (proves routing is actually live).
+        e.set_track_route(0, 1 << 1, false);
+        e.set_track_route(1, 0, true);
+        e.set_track_on(1, false);
+        let routed = v186_capture(&e, n);
+        assert!(
+            routed[700] == 0.0,
+            "bus-only route through a MUTED bus must silence the master (got {})",
+            routed[700]
+        );
+    }
+
+    #[test]
+    fn v186_rt_fanout_unity_and_bus_fader() {
+        // R3 / § 4.2+§ 4.3: 0 -> {MASTER, 1}, 1 -> {MASTER}: the master
+        // carries the sender's shaped pair TWICE (direct + through the
+        // bus), unity — NOT 2/3 of anything; and the bus FADER rides only
+        // its own material, so sweeping it leaves the master byte-identical.
+        let (e, n) = v186_engine();
+        let single = v186_capture(&e, n);
+        e.set_track_route(0, 1 << 1, true);
+        let single_v = single[700];
+        let fan = v186_capture(&e, n);
+        assert!(
+            (fan[700] - 2.0 * single_v).abs() < 0.05 * single_v.abs() + 1e-6,
+            "fan-out must be exactly twice the single path (unity edges): \
+             single {single_v}, fan {}, expected {}",
+            fan[700],
+            2.0 * single_v
+        );
+        // Bus fader sweep: track 1 has no material of its own, so its
+        // volume must not touch the received material (bit-exact law).
+        e.set_loop_vol(1, 0.3);
+        let f30 = v186_capture(&e, n);
+        e.set_loop_vol(1, 0.9);
+        let f90 = v186_capture(&e, n);
+        assert_eq!(
+            v186_bits(&f30),
+            v186_bits(&f90),
+            "the destination fader never rides received material (§ 4.2)"
+        );
+    }
+
+    #[test]
+    fn v186_rt_mute_cascades() {
+        // R3 / § 4.3: 0 -> {1} (master OFF), 1 -> {MASTER}: the bus is the
+        // sender's ONLY path to the master; muting the bus mutes everything
+        // it received, unmuting restores it bit-for-bit.
+        let (e, n) = v186_engine();
+        e.set_track_route(0, 1 << 1, false);
+        e.set_track_route(1, 0, true);
+        let via_bus = v186_capture(&e, n);
+        assert!(
+            (via_bus[700] - 0.125).abs() < 0.01,
+            "bus path carries the sender once ({} want ~0.125)",
+            via_bus[700]
+        );
+        e.set_track_on(1, false);
+        let muted = v186_capture(&e, n);
+        // Probe the steady window: a mute fades the bus out (amp-hold keeps
+        // the slot alive until the fade completes), so only post-fade
+        // samples must be silent.
+        assert!(
+            muted[700] == 0.0 && muted[900] == 0.0,
+            "muting the bus must mute everything routed through it (got {} {})",
+            muted[700],
+            muted[900]
+        );
+        e.set_track_on(1, true);
+        let back = v186_capture(&e, n);
+        assert_eq!(v186_bits(&via_bus), v186_bits(&back));
+    }
+
+    #[test]
+    fn v186_rt_export_matches_live_fanout() {
+        // R7 export-speakers-agreement: with panned sender/destination and
+        // a bus-only route (0 -> {1} master off; 1 -> {MASTER}), the export
+        // must equal the default-route export EXACTLY — the routed copy is
+        // unity, carries the sender's pan-fold once, and lands on the same
+        // master sum the speakers hear.
+        let (e, n) = v186_engine();
+        e.set_loop_pan(0, 0.3);
+        e.set_loop_pan(1, 0.8);
+        let base = e.render_tracks(None, n).expect("export");
+        e.set_track_route(0, 1 << 1, false);
+        e.set_track_route(1, 0, true);
+        let routed = e.render_tracks(None, n).expect("export routed");
+        assert!(base.iter().any(|v| v.abs() > 0.05), "baseline export audible");
+        assert_eq!(
+            v186_bits(&base),
+            v186_bits(&routed),
+            "export must mirror the live fan-out (unity, pan-fold once)"
+        );
+    }
+
+    #[test]
+    fn v186_rt_sc_independence() {
+        // R8 § 9 decoupling law: route writes never touch an SC atomic.
+        let e = Engine::new();
+        e.set_sc_send(3, 1 << 9);
+        e.set_sc_recv_gain(4, 2, 0.4);
+        e.set_sc_send_gain(5, 0.7);
+        e.set_sc_send_pan(5, 0.2);
+        let sends: Vec<u128> = (0..MAX_LOOPS).map(|t| e.sc_send(t)).collect();
+        let recvs: Vec<f32> = (0..64usize)
+            .flat_map(|t| (0..64usize).map(move |s| (t, s)))
+            .map(|(t, s)| e.sc_recv_gain(t, s))
+            .collect();
+        let gains: Vec<f32> = (0..MAX_LOOPS).map(|t| e.sc_send_gain(t)).collect();
+        let pans: Vec<f32> = (0..MAX_LOOPS).map(|t| e.sc_send_pan(t)).collect();
+        // A dense burst of route writes (including the same tracks).
+        for t in 0..MAX_LOOPS {
+            e.set_track_route(t, (1u128 << ((t + 1) % MAX_LOOPS)) | (1u128 << ((t + 7) % MAX_LOOPS)), t % 3 != 0);
+        }
+        assert_eq!((0..MAX_LOOPS).map(|t| e.sc_send(t)).collect::<Vec<_>>(), sends);
+        assert_eq!(
+            (0..64usize)
+                .flat_map(|t| (0..64usize).map(move |s| (t, s)))
+                .map(|(t, s)| e.sc_recv_gain(t, s))
+                .collect::<Vec<_>>(),
+            recvs
+        );
+        assert_eq!((0..MAX_LOOPS).map(|t| e.sc_send_gain(t)).collect::<Vec<_>>(), gains);
+        assert_eq!((0..MAX_LOOPS).map(|t| e.sc_send_pan(t)).collect::<Vec<_>>(), pans);
+    }
+
+    #[test]
+    fn v186_rt_setter_clears_self_and_never_empty() {
+        // R1/R4 § 5+§ 7: self bit always cleared; clearing MASTER with no
+        // track destinations re-enables MASTER (set never empty).
+        let e = Engine::new();
+        assert!(e.track_route_master(9) && e.track_route(9) == 0, "default {{MASTER}}");
+        e.set_track_route(9, (1 << 9) | (1 << 20), false);
+        assert_eq!(e.track_route(9), 1 << 20, "self bit cleared");
+        assert!(!e.track_route_master(9), "bus-only set is supported");
+        assert!(!e.routes_all_master(), "bus-only state flips the verdict");
+        e.set_track_route(9, 1 << 9, false);
+        assert!(e.track_route_master(9), "never-empty law re-arms MASTER");
+        assert_eq!(e.track_route(9), 0);
+        assert!(e.routes_all_master(), "back to explicit {{MASTER}} = fast");
+    }
+
+    #[test]
+    fn v186_rt_fast_path_gate() {
+        // R2 source law (unique call-site needles, not comment prose): the
+        // generation-gated materialization and the fast-path gate around the
+        // topo stage sit INSIDE process_block, and the grow-once table size
+        // lives in the routing core.
+        let src = include_str!("mod.rs");
+        let body = super::w4_tests::extract_fn(src, "pub fn process_block(");
+        assert!(
+            body.contains("routing::RouteGraph::build(&self.rt_mask"),
+            "process_block must materialize the routing graph from the atomics"
+        );
+        assert_eq!(
+            body.matches("if !self.rt_graph.fast {").count(),
+            2,
+            "BOTH v186 slow-path stages (buffer sizing + topo summing) must \
+             stay gated by the all-master fast path — removing either gate \
+             re-routes every default project through the topo pass"
+        );
+        assert!(
+            body.contains("if self.rt_master[t] {")
+                && body.contains("let rt_fold = self.rt_master[t];"),
+            "BOTH master folds (scripted play + vst chain path) must ride \
+             the per-track master byte — dropping either re-adds bus-only \
+             material to the master directly"
+        );
+        let core = include_str!("routing.rs");
+        assert!(
+            core.contains("dsts.resize(MAX_ROUTE_EDGES, 0)"),
+            "routing tables must grow ONCE to the structural bound (v117 law)"
+        );
+    }
+
+    #[test]
+    fn v186_rt_routing_bound() {
+        // R10: the structural bound is the FULL matrix — 128-track fan-out
+        // can never be refused (t_7609b30f no-silent-caps law).
+        assert_eq!(routing::MAX_ROUTE_EDGES, MAX_LOOPS * MAX_LOOPS);
+        assert_eq!(routing::MASTER_DEST, 255);
+    }
+
+    #[test]
+    fn v186_rt_render_selection_unaffected() {
+        // § 9 scope: render_selection lists clips directly — routing must
+        // not alter selection renders (the mirror lives in render_tracks).
+        let (e, _n) = v186_engine();
+        e.set_track_route(0, 1 << 1, false);
+        let sel = e.render_selection(&[(0, 0, 0)]).expect("selection renders");
+        assert!(sel.1.iter().any(|v| *v > 0.0));
+    }
+
+
 }
 
 /// WINDOWS-PORT W4 contract pins: the RT core (`Proc::process_block`) must
