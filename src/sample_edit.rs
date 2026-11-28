@@ -13,6 +13,12 @@
 //!
 //! Stretch first so pitch sees a stable length; fades last so they
 //! always hug the audible head/tail regardless of what came before.
+//!
+//! v187: `SampleEdit` also carries the sampler's runtime LOOP region
+//! (`loop_on` / `loop_start_ms` / `loop_end_ms`), persisted here per
+//! asset because this is the per-asset settings struct the project JSON
+//! stores. `render` NEVER reads those fields — looping is playback
+//! behavior of the bundled sampler's voices, not an offline transform.
 
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +100,23 @@ pub struct SampleEdit {
     pub fade_in: Curve,
     pub fade_out_ms: f32,
     pub fade_out: Curve,
+    /// v187 (SAMP-LP-1): loop the sample while a sampler voice lives.
+    /// This is a RUNTIME region — `render` deliberately never touches the
+    /// loop fields, so offline sample-editing (clips, `se_save_as`) keeps
+    /// exact one-shot playback; only the bundled sampler's voices loop,
+    /// wrapping at `loop_end_ms` back to `loop_start_ms` (see
+    /// `synth::set_host_loops` + `SynthHostV1::load_loop`). `loop` is a
+    /// Rust keyword, hence `loop_on`.
+    #[serde(default)]
+    pub loop_on: bool,
+    /// Loop start in ms from the buffer head (0 = head).
+    #[serde(default)]
+    pub loop_start_ms: f32,
+    /// Loop end in ms from the buffer head; 0 = sentinel "to the end of
+    /// the buffer". The host clamps the region to the buffer and enforces
+    /// a minimum span (`synth::MIN_LOOP_FRAMES`).
+    #[serde(default)]
+    pub loop_end_ms: f32,
 }
 
 impl Default for SampleEdit {
@@ -110,12 +133,18 @@ impl Default for SampleEdit {
             fade_in: Curve::Sin,
             fade_out_ms: 0.0,
             fade_out: Curve::Sin,
+            loop_on: false,
+            loop_start_ms: 0.0,
+            loop_end_ms: 0.0,
         }
     }
 }
 
 impl SampleEdit {
-    /// True when the edit would return the buffer untouched.
+    /// True when the edit would return the buffer untouched. Loop fields
+    /// participate: a loop-only edit is NOT an identity edit (the
+    /// runtime region must survive save/load and the pristine-buffer
+    /// reset path), even though `render` leaves the buffer unchanged.
     pub fn is_identity(&self) -> bool {
         *self == SampleEdit::default()
     }
@@ -633,5 +662,65 @@ mod tests {
         assert_eq!(o.len(), 4800);
         assert!(o[0].abs() < 1e-6);
         assert!(o[4799].abs() < 1e-6);
+    }
+
+    // ===================== v187 acceptance pins (SAMP-LP-1) =====================
+    //
+    // Loop params ride SampleEdit (per-asset, project JSON). They must
+    // round-trip, old projects must load untouched, and render() must
+    // never touch them (clips stay one-shots — looping is a sampler
+    // voice runtime behavior; card t_d1583352).
+
+    #[test]
+    fn v187_sampleedit_loop_json_roundtrip() {
+        let e = SampleEdit {
+            loop_on: true,
+            loop_start_ms: 12.5,
+            loop_end_ms: 340.25,
+            // + a normal edit, so the loop fields ride a real edit set.
+            fade_in_ms: 10.0,
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&e).unwrap();
+        let back: SampleEdit = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, e, "loop fields lost in JSON round-trip");
+        // The three fields must actually be in the serialized form
+        // (persistence is the acceptance criterion, not just equality).
+        for needle in ["\"loop_on\":true", "\"loop_start_ms\":12.5", "\"loop_end_ms\":340.25"] {
+            assert!(j.contains(needle), "JSON lacks {needle}: {j}");
+        }
+    }
+
+    #[test]
+    fn v187_sampleedit_old_json_defaults() {
+        // A project saved before v187: no loop fields at all. It must
+        // load as OFF (serde defaults), never error, never loop.
+        let old = r#"{"reverse":true,"pingpong":false,"pitch_cents":100.0,
+            "bend_start_cents":0.0,"bend_end_cents":0.0,"stretch":1.0,
+            "preserve_pitch":true,"fade_in_ms":0.0,"fade_in":"Sin",
+            "fade_out_ms":0.0,"fade_out":"Sin"}"#;
+        let e: SampleEdit = serde_json::from_str(old).unwrap();
+        assert!(e.reverse && (e.pitch_cents - 100.0).abs() < 1e-6, "old fields kept");
+        assert!(!e.loop_on && e.loop_start_ms == 0.0 && e.loop_end_ms == 0.0, "old project = OFF");
+    }
+
+    #[test]
+    fn v187_render_ignores_loop_fields() {
+        // Loop ON with a real region must leave the offline render a
+        // byte-exact clone (identity path), and must not perturb any of
+        // the transforms that DO render.
+        let s: Vec<f32> = (0..640).map(|i| (i as f32 * 0.13).sin()).collect();
+        let looped = SampleEdit {
+            loop_on: true,
+            loop_start_ms: 4.0,
+            loop_end_ms: 8.0,
+            ..Default::default()
+        };
+        assert_eq!(render(&s, 48000, &looped), s, "loop-only edit must render untouched");
+        // Combined with a real transform: identical to that transform
+        // alone (the loop fields are inert in this code path).
+        let base = SampleEdit { reverse: true, fade_out_ms: 5.0, ..Default::default() };
+        let both = SampleEdit { reverse: true, fade_out_ms: 5.0, loop_on: true, loop_start_ms: 2.0, loop_end_ms: 4.0, ..Default::default() };
+        assert_eq!(render(&s, 48000, &both), render(&s, 48000, &base), "loop fields perturbed render");
     }
 }

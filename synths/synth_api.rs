@@ -132,6 +132,23 @@ pub struct SynthHostV1 {
     /// below equals `note as f64` and an unretuned render is byte-identical.
     /// Valid synchronously inside any callback, like `load_asset`.
     pub tune_key: extern "C" fn(note: u8) -> f64,
+    /// v187 (card t_d1583352): the sample-loop region the host recorded
+    /// for rack asset `id` (the sample-edit window's loop controls).
+    /// Fills `*start` / `*end` with FRAME indices into the exact buffer
+    /// `load_asset` serves for the same id (end EXCLUSIVE — a voice plays
+    /// frame `end` never, it wraps there) and returns 1; returns 0 when
+    /// looping is off, the id is unknown, or the buffer is too short to
+    /// loop. The host has ALREADY clamped: `0 <= start < end <= len - 1`
+    /// and `end - start >= 32` frames, so `start + (pos - end)` wrapping
+    /// stays inside the buffer at every legal pitch rate. A script that
+    /// loops must wrap its voice position by subtracting
+    /// `end - start` while `pos >= end` (survives rates above one frame),
+    /// keep looping through its release envelope until the voice actually
+    /// dies, and — when this returns 0 — behave exactly as if it had
+    /// never asked. Valid synchronously inside any callback, like
+    /// `load_asset`; call it whenever you poll the rack, since the
+    /// region can change while the buffer bytes stay identical.
+    pub load_loop: extern "C" fn(id: u32, start: *mut f64, end: *mut f64) -> u8,
 }
 
 /// v164: host vtable captured by a script's `create` (see the
