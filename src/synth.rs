@@ -167,6 +167,92 @@ pub fn set_host_assets(assets: Arc<Vec<crate::assets::AssetData>>, rate: u32) {
     }
 }
 
+/// v187 (card t_d1583352, SAMP-LP-1): per-asset loop region as stored in
+/// `SampleEdit` (ms units, `end_ms == 0.0` = "to buffer end"). Published
+/// index-parallel to the asset table — asset ids ARE table indices — by
+/// `ui::push_project` on every project push (the v63 snapshot rule).
+#[derive(Clone, Copy, Default)]
+pub struct HostLoop {
+    pub on: bool,
+    pub start_ms: f32,
+    pub end_ms: f32,
+}
+
+/// Smallest loop region the host will hand out (frames). Below this a
+/// region is a click-machine (or degenerate at high pitch rates); the
+/// clamp widens instead of dropping the loop. LP-3 sizes its seam
+/// crossfade from the region span, so this is also the floor below which
+/// that crossfade must no-op.
+pub const MIN_LOOP_FRAMES: f64 = 32.0;
+
+static HOST_LOOPS: RwLock<Option<Arc<Vec<HostLoop>>>> = RwLock::new(None);
+
+pub fn set_host_loops(loops: Arc<Vec<HostLoop>>) {
+    if let Ok(mut t) = HOST_LOOPS.write() {
+        *t = Some(loops);
+    }
+}
+
+/// Fill `start`/`end` with the loop region of asset `id` in FRAMES into
+/// the exact buffer `load_asset` serves, end EXCLUSIVE; 1 = loop, 0 =
+/// off/unknown/unloopable. All clamping lives here (single authority,
+/// unit-tested): ms→frames at the table rate, region folded into
+/// `[0, len-1]` (the voice interpolates `i` and `i+1`), backwards or
+/// degenerate spans widened forward to `MIN_LOOP_FRAMES` (anchored so it
+/// never spills past the buffer), buffers shorter than the floor stay
+/// off. Scripts may call this from any callback, like `load_map`.
+extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
+    if start.is_null() || end.is_null() {
+        return 0;
+    }
+    let len = {
+        let Ok(t) = HOST_TABLE.read() else {
+            return 0;
+        };
+        let Some((table, _)) = t.as_ref() else {
+            return 0;
+        };
+        match table.get(id as usize) {
+            Some(d) if (d.len() as f64) >= MIN_LOOP_FRAMES + 1.0 => d.len(),
+            _ => return 0,
+        }
+    };
+    let rate = HOST_TABLE
+        .read()
+        .ok()
+        .and_then(|t| t.as_ref().map(|(_, r)| *r))
+        .unwrap_or(48_000)
+        .max(1) as f64;
+    let h = {
+        let Ok(l) = HOST_LOOPS.read() else {
+            return 0;
+        };
+        match l.as_ref().and_then(|v| v.get(id as usize)).copied() {
+            Some(h) if h.on => h,
+            _ => return 0,
+        }
+    };
+    let fpm = rate / 1000.0; // frames per millisecond
+    let n1 = len as f64 - 1.0; // inclusive last addressable start frame
+    let raw_e = if h.end_ms > 0.0 { h.end_ms as f64 * fpm } else { n1 };
+    let mut e = if raw_e.is_finite() { raw_e } else { n1 }.clamp(0.0, n1);
+    let mut s = if h.start_ms.is_finite() { (h.start_ms as f64 * fpm).max(0.0) } else { 0.0 };
+    if s > e {
+        s = e; // a backwards span is not a loop — fold start into end...
+    }
+    if e - s < MIN_LOOP_FRAMES {
+        // ...then widen forward, pulling back at the tail so the floor
+        // holds without ever leaving [0, n1].
+        e = (s + MIN_LOOP_FRAMES).min(n1);
+        s = (e - MIN_LOOP_FRAMES).max(0.0);
+    }
+    unsafe {
+        *start = s;
+        *end = e;
+    }
+    1
+}
+
 extern "C" fn host_load_asset(id: u32, out: *mut SynthAssetV1) -> u8 {
     let Ok(t) = HOST_TABLE.read() else {
         return 0;
@@ -201,6 +287,7 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_asset: host_load_asset,
     load_map: host_load_map,
     tune_key: host_tune_key,
+    load_loop: host_load_loop,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -3591,5 +3678,200 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let r2 = lp(200.0, 64_800, 69_600);
         let r8 = lp(800.0, 64_800, 69_600);
         assert!(r2 < 50.0 && r8 < 50.0, "both offs must end the instrument: {r2} {r8}");
+    }
+
+    // ===================== v187 acceptance pins (SAMP-LP-1) =====================
+    //
+    // Sample loop: the sample-edit loop region (SampleEdit.loop_*)
+    // reaches the bundled sampler through SynthHostV1::load_loop —
+    // frames into the load_asset buffer, end EXCLUSIVE, clamped here
+    // (MIN_LOOP_FRAMES floor, no backwards spans). Looping voices wrap
+    // while they live, past the sample end; OFF (the default) is
+    // byte-identical to the one-shot render (card t_d1583352).
+    //
+    // HOST_TABLE/HOST_LOOPS are process globals like the asset table the
+    // v51/v183 pins already swap: every v187 pin publishes BOTH tables
+    // it depends on up front and resets the loop table to empty when it
+    // ends, so no pin inherits a stale region.
+
+    /// The loop host-query, as a script would call it.
+    fn v187_query(id: u32) -> Option<(f64, f64)> {
+        let (mut a, mut b) = (f64::NAN, f64::NAN);
+        if (HOST.load_loop)(id, &mut a, &mut b) == 1 {
+            Some((a, b))
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn v187_host_loop_ms_to_frames_and_clamps() {
+        let table = |n: usize| -> Arc<Vec<Arc<[f32]>>> {
+            Arc::new(vec![Arc::from(vec![0.0f32; n])])
+        };
+        let q = |on: bool, s: f32, e: f32| {
+            set_host_loops(Arc::new(vec![HostLoop { on, start_ms: s, end_ms: e }]));
+            v187_query(0)
+        };
+        set_host_assets(table(4801), 48_000); // 100 ms + 1 frame
+        // OFF and unknown ids answer 0.
+        assert_eq!(q(false, 10.0, 20.0), None, "loop_on=false must answer OFF");
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(v187_query(0), None, "missing entry must answer OFF");
+        assert_eq!(q(true, 10.0, 20.0), Some((480.0, 960.0)), "10/20 ms @48k = 480/960 frames");
+        // Sentinel: end_ms 0 = to buffer end; the exclusive boundary is
+        // capped at len-1 so a wrapped voice can always interpolate.
+        assert_eq!(q(true, 0.0, 0.0), Some((0.0, 4800.0)), "sentinel = len-1");
+        // Past-the-end and negative inputs fold into [0, len-1].
+        assert_eq!(q(true, -50.0, 500.0), Some((0.0, 4800.0)), "clamped both ends");
+        // A backwards span is GUARDED (never negative/zero), never a
+        // silent pass-through.
+        let r = q(true, 100.0, 10.0).expect("backwards span must be guarded, not rejected");
+        assert!(
+            r.0 < r.1 && r.1 - r.0 >= MIN_LOOP_FRAMES && r.1 <= 4800.0,
+            "backwards span guard: {r:?}"
+        );
+        // Degenerate spans widen to exactly the floor...
+        let r = q(true, 10.0, 10.1).unwrap();
+        assert!((r.1 - r.0 - MIN_LOOP_FRAMES).abs() < 1e-9, "tiny span widened to floor: {r:?}");
+        // ...pulled back at the tail so it never leaves the buffer.
+        let r = q(true, 99.9, 100.0).unwrap();
+        assert!(
+            (r.1 - 4800.0).abs() < 1e-9 && (r.1 - r.0 - MIN_LOOP_FRAMES).abs() < 1e-9,
+            "tail widen: {r:?}"
+        );
+        // Non-finite regions degrade to a clamped sane loop, not NaN.
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: f32::NAN, end_ms: f32::INFINITY }]));
+        let r = v187_query(0).expect("NaN region must be clamped, not rejected");
+        assert!((r.0 - 0.0).abs() < 1e-9 && (r.1 - 4800.0).abs() < 1e-9, "NaN/inf fold: {r:?}");
+        // Buffers shorter than the floor (plus the interp frame) loop
+        // at the exact boundary and refuse below it.
+        set_host_assets(table(33), 48_000);
+        assert_eq!(q(true, 0.0, 0.0), Some((0.0, 32.0)), "len 33 sits at the floor");
+        set_host_assets(table(32), 48_000);
+        assert_eq!(q(true, 0.0, 0.0), None, "len 32 cannot loop");
+        set_host_assets(table(0), 48_000);
+        assert_eq!(q(true, 0.0, 0.0), None, "empty buffer cannot loop");
+        set_host_loops(Arc::new(vec![]));
+    }
+
+    /// The sampler rendering 240 ms of a held note on a 100 ms asset,
+    /// through a FRESH instance (voices + cache start clean).
+    fn v187_render_held(reg: &Registry) -> Vec<f32> {
+        let inst = reg
+            .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+            .expect("sampler instance");
+        inst.set_map(&[(0, 60, 127)], 0);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 110u8), (40_000, 0, 0, 60, 0)];
+        let mut out = vec![0f32; 24_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    fn v187_tone(freq: f64, n: usize) -> Arc<[f32]> {
+        (0..n)
+            .map(|i| (i as f64 * std::f64::consts::TAU * freq / 48_000.0).sin() as f32 * 0.5)
+            .collect()
+    }
+
+    #[test]
+    fn v187_sampler_loop_sounds_past_sample_end() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(200.0, 4800)]), 48_000);
+        set_host_loops(Arc::new(vec![]));
+        // OFF control: the voice dies at the 100 ms buffer end and the
+        // rest of the render is silent.
+        let off = v187_render_held(&reg);
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0 }]));
+        let on = v187_render_held(&reg);
+        set_host_loops(Arc::new(vec![]));
+        let p = |x: &[f32], a: usize| line_power(x, 200.0, 48000.0, a, a + 9_600);
+        assert!(p(&off, 14_400) < 1.0, "OFF render must still end at the sample end");
+        assert!(p(&on, 14_400) > 5e4, "looped voice must still sound at t = 5x sample length");
+        // Still going 15 s of region later in the same render? (10x the
+        // sample length — one continuous render, no retrigger.)
+        assert!(p(&on, 24_000 - 4_800) > 5e4, "loop sustains to the very end of the render");
+    }
+
+    #[test]
+    fn v187_sampler_loop_wrap_math_is_sample_exact() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // 217 Hz vs a 960-frame region: 4.34 periods per span, so a
+        // one-frame wrap error is audible in the periodicity check.
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        set_host_loops(Arc::new(vec![]));
+        let one = v187_render_held(&reg);
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 30.0 }]));
+        let lp = v187_render_held(&reg);
+        set_host_loops(Arc::new(vec![]));
+        // Region = [480, 1440); rate 1.0 (map root == note == 60, asset
+        // rate == instance rate) so positions are exact integers.
+        // (a) the pre-region head plays unchanged before the first wrap;
+        for k in 100..480 {
+            assert_eq!(lp[k], one[k], "head before loop_start must play once, unchanged @{k}");
+        }
+        // (b) the wrap lands EXACTLY on loop_start (no drift, no copy of
+        // the region tail): frame 1440 repeats frame 480's value.
+        assert!((lp[1440] - one[480]).abs() < 1e-6, "first wrap must land on loop_start");
+        // (c) strict periodicity at the span once looping (two full
+        // wraps in): the signal repeats every 960 frames, sample-exact.
+        for k in 2500..4400 {
+            let d = (lp[k] - lp[k + 960]).abs();
+            assert!(d < 1e-6, "loop period broken at {k}: {d}");
+        }
+        // (d) non-vacuity: past the (wrapped) end, the looped render is
+        // NOT the one-shot render — a pin that passed with looping dead
+        // would compare equal here.
+        let (mut maxd, mut cnt) = (0.0f32, 0usize);
+        for k in 1440..2400 {
+            maxd = maxd.max((lp[k] - one[k]).abs());
+            cnt += 1;
+        }
+        assert!(maxd > 0.05, "looped past-end audio must differ from the one-shot ({cnt} samples)");
+    }
+
+    #[test]
+    fn v187_sampler_loop_off_bit_exact() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(200.0, 4800)]), 48_000);
+        set_host_loops(Arc::new(vec![]));
+        let none = v187_render_held(&reg);
+        // OFF with POPULATED region values: the `on` flag alone decides.
+        set_host_loops(Arc::new(vec![HostLoop { on: false, start_ms: 10.0, end_ms: 30.0 }]));
+        let off = v187_render_held(&reg);
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(off, none, "loop OFF must be byte-identical to no region at all");
+        assert!(
+            line_power(&off, 200.0, 48000.0, 9_600, 24_000) < 1.0,
+            "OFF voice must still be a one-shot (silent past the buffer end)"
+        );
+    }
+
+    #[test]
+    fn v187_api_contract_load_loop_documented() {
+        // The contract file must ship the exact callable signature and
+        // the sampler must actually consult it (doc-pins are code-form,
+        // read from the SCRIPT files, so no self-matching literals).
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let api = std::fs::read_to_string(root.join("synths").join("synth_api.rs")).unwrap();
+        let script = std::fs::read_to_string(root.join("synths").join("sampler.rs")).unwrap();
+        assert!(
+            api.contains("pub load_loop: extern \"C\" fn(id: u32, start: *mut f64, end: *mut f64) -> u8"),
+            "synth_api.rs lost the load_loop field declaration"
+        );
+        assert!(api.contains("end EXCLUSIVE"), "load_loop contract must state boundary semantics");
+        assert!(
+            script.contains("(host.load_loop)(id, &mut ls, &mut le)"),
+            "the bundled sampler no longer polls load_loop"
+        );
     }
 }

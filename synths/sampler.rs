@@ -1,5 +1,5 @@
 // ============================================================ slooper ==
-// slooper-synth-version: 10
+// slooper-synth-version: 11
 // sampler.rs — pitch-following audio-clip synthesizer (multi-sample).
 //
 // Plays ANY audio asset from the rack as an instrument. A note plays the
@@ -60,6 +60,19 @@
 // the newest voice to the earlier key-up. All other held keys sustain
 // untouched. all_off stays an instant kill (host safety net).
 
+// v187 (card t_d1583352) — SAMPLE LOOP: when the host's loop region for
+// an asset is ON (sample-edit window; polled per block via
+// SynthHostV1::load_loop, so toggling it is live without a rebind), a
+// voice plays the buffer up to `end`, wraps back to `start` (subtracting
+// the exact span, so even a 16x pitch rate cannot skip the boundary),
+// and keeps wrapping until the voice dies — INCLUDING through the v183
+// release ramp: a releasing voice loops while it fades. The head before
+// `start` plays once, before the first wrap, and never again. The region
+// arrives pre-clamped by the host (0 <= start < end <= len-1, span >= 32
+// frames), so a looping voice never falls off the buffer end. Loop OFF
+// (the default) skips the wrap branch entirely — byte-identical to the
+// pre-v187 render.
+
 // v106: MPE note pressure (poly_at) raises the pressured voice up to
 // +3.5 dB — the note still sounds normally at rest, like every older
 // slooper release (no pressure = the exact pre-v106 render).
@@ -76,10 +89,16 @@ const RELEASE_FLOOR: f64 = 1.0e-3;
 
 /// One cached rack asset copy (identity = host pointer + length, so a
 /// re-recorded/trimmed sample under the SAME id is picked up, v0.10 rule).
+/// `lst`/`lend` are the v187 loop region in buffer frames (end EXCLUSIVE;
+/// lend == 0.0 means OFF) — re-queried EVERY sync, because toggling the
+/// loop or moving the region leaves the buffer bytes untouched and would
+/// otherwise never be picked up.
 struct Buf {
     ptr: usize,
     len: u32,
     rate: f64,
+    lst: f64,
+    lend: f64,
     data: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -104,6 +123,10 @@ struct Voice {
     rel: f64,        // release gain (1.0 while held, ramps after off)
     releasing: bool, // note_off fired for this voice's press
     press: f64,
+    // v187: loop region snapshot from the buffer cache at note_on
+    // (frames, end EXCLUSIVE; lend == 0.0 = OFF → the wrap is skipped).
+    lst: f64,
+    lend: f64,
     buf: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -159,6 +182,8 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
             rel: 1.0,
             releasing: false,
             press: 0.0,
+            lst: 0.0,
+            lend: 0.0,
             buf: std::rc::Rc::new(std::vec::Vec::new()),
         }),
         next: 0,
@@ -254,12 +279,25 @@ fn sync_bufs(s: &mut Sampler) {
             .get(&id)
             .map(|b| (b.ptr, b.len))
             .unwrap_or((0, 0));
-        if ok && ptr == known.0 && info.len == known.1 {
-            continue; // nothing moved
-        }
         if !ok {
             s.cache.remove(&id);
             continue;
+        }
+        // v187: the loop region is polled on EVERY sync, not only when
+        // the buffer moves — toggling the loop or dragging the region
+        // leaves the sample bytes exactly as they were.
+        let mut ls = 0.0;
+        let mut le = 0.0;
+        if (host.load_loop)(id, &mut ls, &mut le) != 1 {
+            ls = 0.0;
+            le = 0.0;
+        }
+        if ptr == known.0 && info.len == known.1 {
+            if let Some(b) = s.cache.get_mut(&id) {
+                b.lst = ls;
+                b.lend = le;
+            }
+            continue; // buffer contents unchanged
         }
         let n = (info.len as usize).min(12 * 1024 * 1024);
         let mut data = std::vec::Vec::with_capacity(n);
@@ -277,6 +315,8 @@ fn sync_bufs(s: &mut Sampler) {
                 ptr,
                 len: info.len,
                 rate,
+                lst: ls,
+                lend: le,
                 data: std::rc::Rc::new(data),
             },
         );
@@ -295,8 +335,8 @@ fn vel_gain(note_vel: u8, rec_vel: u8) -> f64 {
 /// the channel `ch` (v183 release identity).
 fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, pid: u64) {
     let slot = s.slots[idx];
-    let buf = match s.cache.get(&slot.asset) {
-        Some(b) if !b.data.is_empty() => b.data.clone(),
+    let (buf, lst, lend) = match s.cache.get(&slot.asset) {
+        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend),
         _ => return,
     };
     let mut vi = None;
@@ -337,6 +377,8 @@ fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, p
     v.rel = 1.0;
     v.releasing = false;
     v.press = 0.0;
+    v.lst = lst;
+    v.lend = lend;
     v.buf = buf;
 }
 
@@ -567,6 +609,17 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
             let b = buf[i + 1] as f64;
             acc += (a + (b - a) * frac) * v.vel * v.rel * (1.0 + 0.5 * v.press);
             v.pos += v.rate * bend_ratio;
+            // v187: loop wrap. `lend` is the host-clamped exclusive
+            // boundary (OFF voices keep lend == 0.0 and never enter —
+            // the OFF render stays byte-identical). Subtracting the
+            // exact span survives pitch rates past one frame; the voice
+            // keeps wrapping while it lives, release ramp included.
+            if v.lend > v.lst {
+                let span = v.lend - v.lst;
+                while v.pos >= v.lend {
+                    v.pos -= span;
+                }
+            }
             if v.releasing {
                 v.rel *= rel_step;
                 if v.rel < RELEASE_FLOOR {
