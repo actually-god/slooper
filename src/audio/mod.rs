@@ -2676,13 +2676,10 @@ impl Engine {
                     let (pgl, pgr) = pan_gains(self.loop_pan(t));
                     (pgl + pgr) * F1S2
                 };
-                let mut c: Vec<f32> = match dry_hold.get_mut(t).and_then(|o| o.take()) {
-                    Some(b) => b,
-                    None => match track_dry(t) {
-                        Some(b) => b,
-                        None => Vec::new(),
-                    },
-                };
+                let mut c: Vec<f32> = dry_hold
+                    .get_mut(t)
+                    .and_then(|o| o.take())
+                    .unwrap_or_else(|| track_dry(t).unwrap_or_default());
                 if !c.is_empty() {
                     let sc_vec: Vec<f32> = if sc_any {
                         sc_rows[t].take().unwrap_or_default()
@@ -6748,9 +6745,9 @@ impl Proc {
         if rgen != self.rt_gen_seen {
             self.rt_gen_seen = rgen;
             let mut rmaster = [true; MAX_LOOPS];
-            for t in 0..MAX_LOOPS {
+            for (t, rm) in rmaster.iter_mut().enumerate() {
                 self.rt_mask[t] = self.engine.track_route(t);
-                rmaster[t] = self.engine.track_route_master(t);
+                *rm = self.engine.track_route_master(t);
             }
             self.rt_master = rmaster;
             self.rt_graph =
