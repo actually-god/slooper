@@ -5359,7 +5359,10 @@ fn v115_e2e_auto_miss_quiet_when_landing() {
 /// running JACK callback (PortCfg path, live atomics — the lib harness
 /// covers the math; this covers the plumbing). All thresholds are relative
 /// (measured-ladder law): the ring fold factor is irrelevant.
+/// slow-tier: real-time transport timing (live server, multi-second
+/// ramp/restore windows) — the quick tier keeps to its ~2 min budget.
 #[test]
+#[ignore = "slow-tier: live-JACK real-time routing timing"]
 fn e2e_v186_rt_fanout_live_mix() {
     let Some((_g, b, _client_name, sr)) = e2e_backend() else {
         return; // no audio server: skip
