@@ -383,7 +383,8 @@ pub struct Instance {
     /// count also sees the data. `map_mode` carries the mode in the low
     /// bits plus bit-31 "a map EXISTS" (mode 0 = hard cutoff, 1 =
     /// crossfade; exists+n==0 = deliberately silent, vs "no map" = the
-    /// legacy single-asset params).
+    /// legacy single-asset params). v188 (SAMP-XF-1): bits 8..15 carry
+    /// the crossfade CURVE id (`crate::xfcurve`); bits 16..30 stay 0.
     map: [AtomicU64; MAX_MAP_SLOTS],
     map_n: AtomicU32,
     map_mode: AtomicU32,
@@ -468,8 +469,31 @@ impl Instance {
     /// instances that never had one fall back to the legacy single-asset
     /// params. The GUI thread owns the map; the audio thread only ever
     /// reads it (through `host_load_map`).
+    /// v188: the crossfade curve rides the same word — this entry point
+    /// publishes `linear` (id 0), the bit-exact default.
     pub fn set_map(&self, slots: &[(u32, u8, u8)], mode: u8) {
-        self.set_map_raw(slots, (mode as u32) | MAP_EXISTS)
+        self.set_map_curve(slots, mode, 0)
+    }
+
+    /// v188 (SAMP-XF-1): publish map + mode + crossfade curve id. The
+    /// curve id occupies bits 8..15 of the map-mode word
+    /// (docs/SAMPLER-XFADE.md § 3: `curve = (bits >> 8) & 0xFF`; ids
+    /// 0..=4 + 255, see `crate::xfcurve::XfCurve::from_id`); bits 16..30
+    /// stay 0, bit 31 keeps its MAP_EXISTS meaning, low 8 bits stay mode.
+    /// Version-free transport: an old script masks `& 0xFF` and never
+    /// sees the curve; a new script on an old word reads curve 0 = linear.
+    pub fn set_map_curve(&self, slots: &[(u32, u8, u8)], mode: u8, curve: u8) {
+        self.set_map_raw(
+            slots,
+            (mode as u32) | ((curve as u32) << 8) | MAP_EXISTS,
+        )
+    }
+
+    /// v188: the FULL published map-mode word (mode | curve << 8 |
+    /// MAP_EXISTS) — pins and debug readback; the script receives the
+    /// same word through `host_load_map`.
+    pub fn map_bits(&self) -> u32 {
+        self.map_mode.load(Ordering::Relaxed)
     }
 
     /// "No key map" — legacy params rule again (rebinding a fresh synth

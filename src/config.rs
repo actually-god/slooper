@@ -175,6 +175,13 @@ pub struct SamplerMapSave {
     pub slots: Vec<SamplerSlotSave>,
     #[serde(default)]
     pub mode: u8,
+    /// v188 (SAMP-XF-1): crossfade curve id for BOTH blend axes
+    /// (`crate::xfcurve`, docs/SAMPLER-XFADE.md § 3/§ 4: 0 = linear
+    /// default, 1 sine, 2 cosine, 3 exp in, 4 exp out, 255 = custom).
+    /// serde default 0 = every pre-series project loads bit-exact — the
+    /// whole migration is this one default (§ 4); inert when `mode` = 0.
+    #[serde(default)]
+    pub xf_curve: u8,
 }
 
 /// Axis calibration for one continuous (knob/slider) binding slot: the raw
@@ -1816,6 +1823,8 @@ mod tests {
                     vel: 127,
                 }],
                 mode: 1,
+                xf_curve: 0,
+
             })],
             ..Default::default()
         };
