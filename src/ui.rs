@@ -5957,6 +5957,30 @@ impl App {
     fn push_project(&mut self) {
         let table: Arc<Vec<Arc<[f32]>>> =
             Arc::new(self.assets.iter().map(|a| a.data.clone()).collect());
+        // v187 (card t_d1583352): loop regions ride the same push —
+        // sample edits are path-keyed, the sampler host table is
+        // id-indexed (ids ARE table indices). Publishing before the
+        // engine cmd means a script can briefly see new regions over the
+        // old buffers (all clamped, benign) but never new buffers under
+        // stale regions.
+        {
+            let loops: Arc<Vec<crate::synth::HostLoop>> = Arc::new(
+                self.assets
+                    .iter()
+                    .map(|a| {
+                        self.sample_edits
+                            .get(&a.path.to_string_lossy().into_owned())
+                            .map(|e| crate::synth::HostLoop {
+                                on: e.loop_on,
+                                start_ms: e.loop_start_ms,
+                                end_ms: e.loop_end_ms,
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+            );
+            crate::synth::set_host_loops(loops);
+        }
         let arr = Arc::new(self.arr.clone());
         let len = self.total_len();
         self.backend.cmd(Cmd::SetProject {
