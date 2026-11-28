@@ -73,6 +73,18 @@
 // (the default) skips the wrap branch entirely — byte-identical to the
 // pre-v187 render.
 
+// v188 (card t_16b88781) — CROSSFADE CURVES: BOTH crossfade axes (root
+// zones + velocity layers) run their blend fraction `t` through the
+// curve selected in the map window (docs/SAMPLER-XFADE.md § 3), which
+// arrives in bits 8..15 of the map word (`load_map` reply). ids:
+// 0 linear (the inverse-distance/linear mix VERBATIM — bit-exact, § 6),
+// 1 sine (sin/cos equal-power — the one constant-sum exception), 2
+// cosine (smoothstep), 3/4 exp in/out, 255 custom (a linear fallback
+// until SAMP-XF-3 wires the node table; degradation law § 4). A curve
+// change re-syncs exactly like a mode change: the change-detect below
+// compares the FULL bits word, not just the mode. Hard cutoff (mode 0)
+// never consults the curve — its render stays bit-exact regardless.
+
 // v106: MPE note pressure (poly_at) raises the pressured voice up to
 // +3.5 dB — the note still sounds normally at rest, like every older
 // slooper release (no pressure = the exact pre-v106 render).
@@ -138,13 +150,18 @@ struct Sampler {
     asset: i32,
     root: f64,
     // Last EFFECTIVE map seen (change detection; raw order = host order).
+    // v188: `raw_bits` holds the FULL map word (mode | curve << 8 |
+    // exists<<31) — the compare is bits, so a curve change re-pushes
+    // state exactly like a mode change does (SAMPLER-XFADE.md § 3).
     raw: [u64; MAX_SLOTS],
     raw_n: usize,
-    raw_mode: u32,
+    raw_bits: u32,
     has_map: bool,
     // Effective slots, SORTED ascending by root (params fallback merged).
     slots: std::vec::Vec<Slot>,
     mode: u32,
+    // v188: the selected crossfade curve id (bits 8..15; see xf_weights).
+    curve: u32,
     cache: std::collections::BTreeMap<u32, Buf>,
     bend_st: f64, // v100: pitch bend (roll GLIDE lane), semitones
     // v183: monotonic press id — one increment per note_on CALL; every
@@ -166,10 +183,11 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
         root: 48.0,
         raw: [0u64; MAX_SLOTS],
         raw_n: 0,
-        raw_mode: 0,
+        raw_bits: 0,
         has_map: false,
         slots: std::vec::Vec::new(),
         mode: 0,
+        curve: 0,
         cache: std::collections::BTreeMap::new(),
         voices: core::array::from_fn(|_| Voice {
             on: false,
@@ -217,6 +235,8 @@ fn sync_map(s: &mut Sampler) {
         .min(MAX_SLOTS);
     let has_map = bits & 0x8000_0000 != 0;
     let mode = bits & 0xFF;
+    // v188: the crossfade curve id rides bits 8..15 (SAMPLER-XFADE.md § 3).
+    let curve = (bits >> 8) & 0xFF;
     // Effective slot list: the map if the track has one, else the legacy
     // params as a single slot.
     let mut eff = [0u64; MAX_SLOTS];
@@ -229,7 +249,9 @@ fn sync_map(s: &mut Sampler) {
         eff[0] = ((s.asset as u64) << 16) | (127u64 << 8) | ((s.root as u64) & 0xFF);
         en = 1;
     }
-    if en == s.raw_n && mode == s.raw_mode && has_map == s.has_map && eff[..en] == s.raw[..en] {
+    // v188: FULL-word compare (mode + curve + exists bit) — selecting a
+    // new curve must re-push state exactly like selecting a new mode.
+    if en == s.raw_n && bits == s.raw_bits && eff[..en] == s.raw[..en] {
         // Same set in the same order (the host publishes stably) — only
         // the asset CONTENTS under it may have moved.
         sync_bufs(s);
@@ -255,9 +277,10 @@ fn sync_map(s: &mut Sampler) {
     });
     s.slots = slots;
     s.mode = mode;
+    s.curve = curve;
     s.raw[..en].copy_from_slice(&eff[..en]);
     s.raw_n = en;
-    s.raw_mode = mode;
+    s.raw_bits = bits;
     s.has_map = has_map;
     // Drop cache entries no slot references anymore, then refresh all.
     let want: std::collections::BTreeMap<u32, ()> =
@@ -328,6 +351,42 @@ fn sync_bufs(s: &mut Sampler) {
 /// soft layer hit hard cannot detonate the mix.
 fn vel_gain(note_vel: u8, rec_vel: u8) -> f64 {
     (note_vel as f64 / (rec_vel.max(1) as f64)).min(4.0)
+}
+
+/// v188 (SAMP-XF-1): the in-script duplicate of the host `src/xfcurve.rs`
+/// table (scripts compile standalone and cannot import host modules;
+/// SAMPLER-XFADE.md § 2: both sides agree to ≤1 ulp on non-linear arms,
+/// and the linear arm returns `t` / `1 − t` VERBATIM so the default
+/// reproduces the pre-series engine bit-for-bit, § 6). Every arm is
+/// endpoint-exact (f(0)=0, f(1)=1) and monotonic; `sine` is the ONLY
+/// equal-power pair (its complement is cos — the others are constant-sum
+/// by law). Custom (255) and any unknown id evaluate as linear here:
+/// the custom NODE table reaches the script with SAMP-XF-3's `load_xf`
+/// (§ 5), and a dangling selection degrades to linear — never a panic,
+/// never silence (§ 4).
+fn xf_weights(curve: u32, t: f64) -> (f64, f64) {
+    match curve {
+        1 => {
+            let a = std::f64::consts::FRAC_PI_2 * t;
+            (a.cos(), a.sin())
+        }
+        2 => {
+            let h = (1.0 - (std::f64::consts::PI * t).cos()) * 0.5;
+            (1.0 - h, h)
+        }
+        3 | 4 => {
+            // e⁴ − 1 from the SAME expression the numerator uses, so
+            // t = 1 divides a value by itself: exactly 1.0 (endpoint law).
+            let den = 4.0f64.exp() - 1.0;
+            let h = if curve == 3 {
+                ((4.0 * t).exp() - 1.0) / den
+            } else {
+                1.0 - ((4.0 * (1.0 - t)).exp() - 1.0) / den
+            };
+            (1.0 - h, h)
+        }
+        _ => (1.0 - t, t),
+    }
 }
 
 /// Start one voice on slot `idx` transposed to `note`, scaled by `w`.
@@ -432,7 +491,11 @@ fn crossfade_layers(s: &Sampler, i: usize, vel: u8) -> std::vec::Vec<(usize, f64
     match (lo, hi) {
         (Some((lv, jl)), Some((hv, jh))) => {
             let t = ((v - lv) as f64 / (hv - lv) as f64).clamp(0.0, 1.0);
-            std::vec![(jl, 1.0 - t), (jh, t)]
+            // v188: the blend fraction runs through the selected curve
+            // (§ 3: each axis evaluates its own t through the same
+            // table). The linear arm returns the exact old (1 − t, t).
+            let (w_lo, w_hi) = xf_weights(s.curve, t);
+            std::vec![(jl, w_lo), (jh, w_hi)]
         }
         (Some((_, j)), None) | (None, Some((_, j))) => std::vec![(j, 1.0)],
         (None, None) => std::vec![(i, 1.0)],
@@ -480,13 +543,18 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, ch: u8, note: u8, vel: u8) {
             }
             (Some(i), Some(j)) => {
                 let span = sm.slots[j].root - sm.slots[i].root;
-                let w_hi = if span > 1e-6 {
+                let t = if span > 1e-6 {
                     ((n - sm.slots[i].root) / span).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
+                // v188: the root axis runs its fraction through the
+                // selected curve (linear → bit-identical to pre-series;
+                // the exact-root and out-of-range branches above stay
+                // weight-1.0 arms, immune to the curve by endpoint law).
+                let (w_lo, w_hi) = xf_weights(sm.curve, t);
                 for (k, w) in crossfade_layers(sm, i, vel) {
-                    let ww = (1.0 - w_hi) * w;
+                    let ww = w_lo * w;
                     if ww > 0.0 {
                         start_voice(sm, k, ch, note, vel, ww, pid);
                     }

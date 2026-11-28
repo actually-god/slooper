@@ -1,0 +1,23 @@
+=== NATIVE CHECK ===
+   Compiling winit v0.30.13 (/home/admin/Projects/slooper-v188/vendor/winit)
+   Compiling slooper v0.24.0 (/home/admin/Projects/slooper-v188)
+    Checking vst2 v0.4.0 (/home/admin/Projects/slooper-v188/vendor/vst2)
+    Checking vst3-host v0.10.0 (/home/admin/Projects/slooper-v188/vendor/vst3-host)
+    Checking accesskit_winit v0.32.2
+    Checking glutin-winit v0.5.0
+    Checking egui-winit v0.36.2
+    Checking eframe v0.36.2
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 13.23s
+NATIVE_EXIT=0
+=== GNULLVM CHECK ===
+   Compiling winit v0.30.13 (/home/admin/Projects/slooper-v188/vendor/winit)
+   Compiling slooper v0.24.0 (/home/admin/Projects/slooper-v188)
+    Checking vst2 v0.4.0 (/home/admin/Projects/slooper-v188/vendor/vst2)
+    Checking vst3-host v0.10.0 (/home/admin/Projects/slooper-v188/vendor/vst3-host)
+    Checking accesskit_winit v0.32.2
+    Checking glutin-winit v0.5.0
+    Checking egui-winit v0.36.2
+    Checking eframe v0.36.2
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.46s
+GNULLVM_EXIT=0
+ALL_CHECKS_DONE
