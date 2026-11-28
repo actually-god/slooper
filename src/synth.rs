@@ -3874,4 +3874,72 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             "the bundled sampler no longer polls load_loop"
         );
     }
+
+    // ---- v188 TEMP GOLDEN CAPTURE (replaced by v188_ pins before commit) ----
+    #[test]
+    fn v188_golden_probe() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        let mk = |seed: u64| -> Arc<[f32]> {
+            let mut x = seed;
+            (0..4800usize)
+                .map(|_| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = (x >> 40) as f32; // 24-bit
+                    (u / 8388608.0 - 0.5) * 0.6
+                })
+                .collect()
+        };
+        set_host_assets(Arc::new(vec![mk(12345), mk(98765)]), 48_000);
+        let inst = reg
+            .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+            .expect("sampler instance");
+        let render = |note: u8, vel: u8| -> Vec<f32> {
+            let mut ev = vec![(0u64, 3u8, 0u8, note, vel), (40_000, 0, 0, note, 0)];
+            let mut out = vec![0f32; 8192];
+            crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+            out
+        };
+        let dump = |tag: &str, x: &[f32]| {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in x {
+                for byte in b.to_le_bytes() {
+                    h ^= byte as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+            let peak = x.iter().fold(0f32, |m, s| m.max(s.abs()));
+            let spots: Vec<u32> = [100usize, 1000, 2000, 4000, 6000, 8000]
+                .iter()
+                .map(|i| x[*i].to_bits())
+                .collect();
+            println!(
+                "V188G {tag} {h:#018x} peak {:#x} spots {}",
+                peak.to_bits(),
+                spots
+                    .iter()
+                    .map(|s| format!("{s:#010x}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        };
+        // G1: velocity-axis crossfade t=0.5 (vel 70 between 40 and 100),
+        // note AT the shared root -> rate 1.0, pure-arith, cross-OS exact.
+        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 1);
+        dump("G1_velaxis", &render(60, 70));
+        // G2: root-axis crossfade t=0.5, roots 48/72, note 60 -> powf
+        // exponents exactly ±1.0 (rate 2.0 / 0.5), cross-OS exact.
+        inst.set_map(&[(0, 48, 127), (1, 72, 127)], 1);
+        dump("G2_rootaxis", &render(60, 100));
+        // G3: hard cutoff (mode 0) on the G1 map — curve-inert leg.
+        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 0);
+        dump("G3_cutoff", &render(60, 70));
+        // G4: hi layer only (vel 127 over every layer) — weight-1.0 leg.
+        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 1);
+        dump("G4_hilayer", &render(60, 127));
+    }
 }
