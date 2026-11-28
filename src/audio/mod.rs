@@ -41,6 +41,8 @@ use std::sync::Arc;
 // choice happens in `run_backend`, Linux behavior is byte-identical).
 // `pub` so Settings ▸ AUDIO BACKEND can ask `jack::dll::found()`.
 pub mod jack;
+/// v186 (MIX-RT-1): pure track-routing graph core (docs/MIXER-ROUTING.md).
+pub mod routing;
 #[cfg(windows)]
 mod wasapi;
 // W12a: pure lost-stream recovery tables (pinned on every OS). WASAPI
@@ -1068,6 +1070,21 @@ pub struct Engine {
     /// Per-track stereo pan position as f32 in [0, 1] (0 = hard left,
     /// 0.5 = centre). Equal-power split between the L and R mix buses.
     pan: [AtomicU32; MAX_LOOPS],
+    /// v186 (MIX-RT-1, docs/MIXER-ROUTING.md): per-track DESTINATION SET.
+    /// The track's final audible pair (post chain/trim/pan — the exact pair
+    /// the mix adds into the master today) fans out, unity, to MASTER and/or
+    /// any subset of the other tracks (the FL track-as-bus model). Mask
+    /// bit d = route to track d (same lo/hi u64-pair precedent as `sc_send`;
+    /// the self-bit is always cleared at the setter). MASTER rides its own
+    /// byte (default 1 — every untouched track mixes straight to master,
+    /// bit-exact). Disjoint from the SC tables: a route write never touches
+    /// an SC atomic and vice versa (§ 9 decoupling law).
+    route_lo: [AtomicU64; MAX_LOOPS],
+    route_hi: [AtomicU64; MAX_LOOPS],
+    route_master: [AtomicU8; MAX_LOOPS],
+    /// Bumped by every route write; the RT re-materializes the graph tables
+    /// only on a change (block-constant law).
+    route_gen: AtomicU64,
     /// GUI-selected track (0-based). Live input monitoring rides this
     /// track's gain x volume, effect chain and pan (see `Proc::process`).
     selected: AtomicU8,
@@ -1286,6 +1303,11 @@ impl Engine {
             sc_out_gain: core::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
             sc_out_pan: core::array::from_fn(|_| AtomicU32::new(0.5f32.to_bits())),
             pan: core::array::from_fn(|_| AtomicU32::new(0.5f32.to_bits())),
+            route_lo: core::array::from_fn(|_| AtomicU64::new(0)),
+            route_hi: core::array::from_fn(|_| AtomicU64::new(0)),
+            // Default destination set = {MASTER}: exactly today's behavior.
+            route_master: core::array::from_fn(|_| AtomicU8::new(1)),
+            route_gen: AtomicU64::new(0),
             selected: AtomicU8::new(0),
             monitor_on: AtomicBool::new(true),
             midi_live: AtomicBool::new(true),
@@ -1874,6 +1896,49 @@ impl Engine {
         self.sc_out_pan[s].store(p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
+    // ---- v186 (MIX-RT-1): track destination sets --------------------------
+    // docs/MIXER-ROUTING.md is the law. Runtime form = track-destination
+    // u128 mask (bit d = route to track d) + a MASTER byte; the u8 wire
+    // encoding (255 = MASTER, 128..=254 reserved) converts in
+    // `routing::{row_to_mask, mask_to_row}`. These atomics are DISJOINT from
+    // the SC tables — no route write touches an SC atomic (§ 9).
+
+    /// v186: track `i`'s track-destination mask (bit d = route to track d).
+    /// MASTER is NOT a bit here — see `track_route_master` (§ 5: MAX_LOOPS
+    /// consumes the whole u128, so master rides its own word).
+    pub fn track_route(&self, i: usize) -> u128 {
+        (self.route_hi[i].load(Ordering::Relaxed) as u128) << 64
+            | self.route_lo[i].load(Ordering::Relaxed) as u128
+    }
+
+    /// v186: is track `i` routed to the master out? (default true; the
+    /// never-empty law § 7.)
+    pub fn track_route_master(&self, i: usize) -> bool {
+        self.route_master[i].load(Ordering::Relaxed) != 0
+    }
+
+    /// v186: set track `i`'s destination set — applies from the next audio
+    /// block (like every engine control setter; the RT re-materializes on the
+    /// `route_gen` bump). Laws enforced HERE so no caller can store an
+    /// illegal set: the self bit is cleared (a track never routes to itself —
+    /// `set_sc_send` precedent) and the set is never emptied (§ 7): clearing
+    /// MASTER with no track destinations re-enables MASTER.
+    pub fn set_track_route(&self, i: usize, mask: u128, master: bool) {
+        let m = mask & !(1u128 << i);
+        let master = master || m == 0;
+        self.route_lo[i].store(m as u64, Ordering::Relaxed);
+        self.route_hi[i].store((m >> 64) as u64, Ordering::Relaxed);
+        self.route_master[i].store(master as u8, Ordering::Relaxed);
+        self.route_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// v186: true while EVERY track routes to {MASTER} only — today's
+    /// untouched (bit-exact) mix path. Cheap scan, used by tests and export;
+    /// the RT derives the same verdict from its own snapshot.
+    pub fn routes_all_master(&self) -> bool {
+        (0..MAX_LOOPS).all(|t| self.track_route(t) == 0 && self.track_route_master(t))
+    }
+
     /// v99 (sc-5): the sender's full send scale — send gain x send-pan mono
     /// fold — shared by the live `sc_fold` and the export mirror so live
     /// and export stay bit-identical. A bit-compare fast path returns
@@ -2341,6 +2406,27 @@ impl Engine {
             *s = self.sc_send(tg);
             sc_any |= *s != 0;
         }
+        // v186 (MIX-RT-1) export mirror (export-speakers-agreement law):
+        // the SAME routing graph the speakers hear must shape the export —
+        // mono law: OWN material carries the track's pan-fold (pdown),
+        // forwarded contributions arrive unity (they already carry their
+        // sender's fold), and a muted node drops its WHOLE sum (cascade).
+        // An all-master project keeps the pre-v186 loop byte-for-byte.
+        let mut rt_mask = [0u128; MAX_LOOPS];
+        let mut rt_master = [true; MAX_LOOPS];
+        let mut r_fast = true;
+        for t in 0..MAX_LOOPS {
+            rt_mask[t] = self.track_route(t);
+            rt_master[t] = self.track_route_master(t);
+            if rt_mask[t] != 0 || !rt_master[t] {
+                r_fast = false;
+            }
+        }
+        let rt_g = if r_fast {
+            routing::RouteGraph::default()
+        } else {
+            routing::RouteGraph::build(&rt_mask, &rt_master, &mut Vec::new())
+        };
         // Reuse cache for TARGET mix buses (unchanged post-trim law).
         let mut dry_hold: Vec<Option<Vec<f32>>> = if sc_any {
             vec![None; MAX_LOOPS]
@@ -2501,9 +2587,18 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let mut is_rt_node = [false; MAX_LOOPS];
+        if !r_fast {
+            for ki in 0..rt_g.n_topo {
+                is_rt_node[rt_g.topo[ki] as usize] = true;
+            }
+        }
         if sc_any {
-            for &t in &targets {
-                if send[t] != 0 {
+            // v186: in routing mode every routing NODE needs its SC row too
+            // (its chain runs in the mirror exactly like the live bus);
+            // an all-master project keeps the exact target-only iteration.
+            for t in 0..MAX_LOOPS {
+                if send[t] != 0 && (targets.binary_search(&t).is_ok() || is_rt_node[t]) {
                     let mut row = vec![0.0f32; len.max(1)];
                     for (src, d) in tap_hold.iter().enumerate() {
                         if (send[t] >> src) & 1 != 0 {
@@ -2522,6 +2617,8 @@ impl Engine {
                 }
             }
         }
+        #[allow(clippy::collapsible_else_if)]
+        if r_fast {
         for t in targets {
             let (pgl, pgr) = pan_gains(self.loop_pan(t));
             let pdown = (pgl + pgr) * F1S2;
@@ -2551,6 +2648,122 @@ impl Engine {
             for (k, s) in trk.into_iter().enumerate() {
                 any = true;
                 out[k] += s * pdown;
+            }
+        }
+        } else {
+            // ---- v186 (MIX-RT-1) routing mirror --------------------------
+            // Topological contribution sum, the live law's mono face:
+            // own carries this track's pan-fold ONCE (pdown), forwarded
+            // material arrives UNITY (it already carries its sender's fold),
+            // the mute cascade drops an inaudible node's whole sum, and
+            // master receives only contributions of tracks routed to it that
+            // are in export scope. Single-track export (only=Some(w)) =
+            // exactly what w adds to the mix: own + everything routed in.
+            let aud = |t: usize| -> bool {
+                if only == Some(t) {
+                    true
+                } else {
+                    self.track_on(t)
+                }
+            };
+            let mut rt_acc: Vec<Option<Vec<f32>>> = vec![None; MAX_LOOPS];
+            for ki in 0..rt_g.n_topo {
+                let t = rt_g.topo[ki] as usize;
+                if !aud(t) {
+                    continue; // § 4.3 cascade: a dead node propagates nothing
+                }
+                let pdown = {
+                    let (pgl, pgr) = pan_gains(self.loop_pan(t));
+                    (pgl + pgr) * F1S2
+                };
+                let mut c: Vec<f32> = match dry_hold.get_mut(t).and_then(|o| o.take()) {
+                    Some(b) => b,
+                    None => match track_dry(t) {
+                        Some(b) => b,
+                        None => Vec::new(),
+                    },
+                };
+                if !c.is_empty() {
+                    let sc_vec: Vec<f32> = if sc_any {
+                        sc_rows[t].take().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    run_chain_over(
+                        &chains[t],
+                        sr,
+                        &mut c,
+                        &offline_sync(self, sr, 0),
+                        &sc_vec,
+                    );
+                    for x in c.iter_mut() {
+                        *x *= pdown;
+                    }
+                }
+                if let Some(a) = rt_acc[t].take() {
+                    if c.is_empty() {
+                        c = a;
+                    } else {
+                        for (r, x) in c.iter_mut().zip(a.iter()) {
+                            *r += *x;
+                        }
+                    }
+                }
+                if c.is_empty() {
+                    continue;
+                }
+                let in_scope = only.is_none() || only == Some(t);
+                if rt_master[t] && in_scope {
+                    for (o, x) in out.iter_mut().zip(c.iter()) {
+                        *o += *x;
+                    }
+                    any = true;
+                }
+                if rt_mask[t] != 0 {
+                    let mut m = rt_mask[t];
+                    while m != 0 {
+                        let d = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        match &mut rt_acc[d] {
+                            Some(a) => {
+                                if a.len() < c.len() {
+                                    a.resize(c.len(), 0.0);
+                                }
+                                for (r, x) in a.iter_mut().zip(c.iter()) {
+                                    *r += *x;
+                                }
+                            }
+                            None => rt_acc[d] = Some(c.clone()),
+                        }
+                    }
+                }
+            }
+            // Master-only tracks (never touched by a route): the historical
+            // streaming pass, unchanged math, for everything OUTSIDE the
+            // routing graph's involved set.
+            for t in targets {
+                if is_rt_node[t] {
+                    continue;
+                }
+                let (pgl, pgr) = pan_gains(self.loop_pan(t));
+                let pdown = (pgl + pgr) * F1S2;
+                let mut trk = match dry_hold.get_mut(t).and_then(|o| o.take()) {
+                    Some(b) => b,
+                    None => match track_dry(t) {
+                        Some(b) => b,
+                        None => continue,
+                    },
+                };
+                let sc_vec: Vec<f32> = if sc_any {
+                    sc_rows[t].take().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                run_chain_over(&chains[t], sr, &mut trk, &offline_sync(self, sr, 0), &sc_vec);
+                for (k, s) in trk.into_iter().enumerate() {
+                    any = true;
+                    out[k] += s * pdown;
+                }
             }
         }
         if any {
@@ -4860,6 +5073,30 @@ struct Proc {
     sc_e_gain: Vec<f32>,
     sc_e_scale: Vec<f32>,
     sc_active: [bool; MAX_LOOPS],
+    // ---- v186 (MIX-RT-1): track routing DAG (docs/MIXER-ROUTING.md) ------
+    /// Graph materialized from the engine atomics whenever `route_gen`
+    /// bumps (topological order + flat destination lists). Zero steady-state
+    /// allocation: `rt_dsts` grows ONCE to MAX_ROUTE_EDGES like the v117 SC
+    /// tables; the graph itself is fixed-size.
+    rt_graph: routing::RouteGraph,
+    rt_dsts: Vec<u8>,
+    /// engine `route_gen` at the last materialization (u64::MAX forces the
+    /// first block to build).
+    rt_gen_seen: u64,
+    /// Per-block snapshots of the atomics (the sample loop reads these).
+    /// `rt_master` starts all-true so the untouched project keeps today's
+    /// exact fold points; `rt_mask[t] != 0` marks a track whose audible pair
+    /// must also be held for fan-out.
+    rt_mask: [u128; MAX_LOOPS],
+    rt_master: [bool; MAX_LOOPS],
+    /// Per-block held OWN pairs of routed scripted tracks (grow to n like
+    /// trk_bufs; only read for nodes the mix loop actually processed).
+    rt_out_l: Vec<Vec<f32>>,
+    rt_out_r: Vec<Vec<f32>>,
+    /// Topo-sum receive accumulators (zeroed per block for `needs_acc`
+    /// nodes; also the per-node contribution staging buffer).
+    rt_acc_l: Vec<Vec<f32>>,
+    rt_acc_r: Vec<Vec<f32>>,
     mon_buf: Vec<f32>,
     mon_buf2: Vec<f32>,
     vst_tmp: Vec<f32>,
@@ -5074,6 +5311,15 @@ fn new_proc(
         sc_e_gain: Vec::new(),
         sc_e_scale: Vec::new(),
         sc_active: [false; MAX_LOOPS],
+        rt_graph: routing::RouteGraph::default(),
+        rt_dsts: Vec::new(),
+        rt_gen_seen: u64::MAX,
+        rt_mask: [0u128; MAX_LOOPS],
+        rt_master: [true; MAX_LOOPS],
+        rt_out_l: vec![Vec::new(); MAX_LOOPS],
+        rt_out_r: vec![Vec::new(); MAX_LOOPS],
+        rt_acc_l: vec![Vec::new(); MAX_LOOPS],
+        rt_acc_r: vec![Vec::new(); MAX_LOOPS],
         mon_buf: Vec::new(),
         mon_buf2: Vec::new(),
         vst_tmp: Vec::new(),
@@ -6492,6 +6738,25 @@ impl Proc {
             n_acc: nacc,
         } = lists;
 
+        // ---- v186 (MIX-RT-1): routing graph block setup -------------------
+        // Re-materialize ONLY when a route write bumped the generation: a
+        // steady-state block pays ONE atomic load (cheaper than the SC scan
+        // law, and the fast-path verdict rides the cached graph). Masks and
+        // master-bytes are snapshotted here so the sample loop reads plain
+        // arrays (docs/MIXER-ROUTING.md § 5).
+        let rgen = self.engine.route_gen.load(Ordering::Relaxed);
+        if rgen != self.rt_gen_seen {
+            self.rt_gen_seen = rgen;
+            let mut rmaster = [true; MAX_LOOPS];
+            for t in 0..MAX_LOOPS {
+                self.rt_mask[t] = self.engine.track_route(t);
+                rmaster[t] = self.engine.track_route_master(t);
+            }
+            self.rt_master = rmaster;
+            self.rt_graph =
+                routing::RouteGraph::build(&self.rt_mask, &self.rt_master, &mut self.rt_dsts);
+        }
+
         // ---- v32 R5 / v95: sidechain bus block setup ---------------------
         // Sends are read every block from the engine atomics (UI writes
         // land next block). Edges expand to (source, target) pairs —
@@ -6594,6 +6859,13 @@ impl Proc {
         let mut mix_r = std::mem::take(&mut self.mix_r);
         let mut trk_bufs = std::mem::take(&mut self.trk_bufs);
         let mut trk_bufs2 = std::mem::take(&mut self.trk_bufs2);
+        // v186: routing holds given out and back like trk_bufs (§ RT rule:
+        // grow-once, zero allocation steady-state; never touched at all when
+        // the project is on the all-master fast path).
+        let mut rt_out_l = std::mem::take(&mut self.rt_out_l);
+        let mut rt_out_r = std::mem::take(&mut self.rt_out_r);
+        let mut rt_acc_l = std::mem::take(&mut self.rt_acc_l);
+        let mut rt_acc_r = std::mem::take(&mut self.rt_acc_r);
         let mut mon_buf = std::mem::take(&mut self.mon_buf);
         let mut mon_buf2 = std::mem::take(&mut self.mon_buf2);
         let mut vst_tmp = std::mem::take(&mut self.vst_tmp);
@@ -6613,6 +6885,27 @@ impl Proc {
             buf.clear();
             if vst_mask[t] {
                 buf.resize(n, 0.0);
+            }
+        }
+        // v186: size the fan-out holds and receive accumulators (grow-only;
+        // an all-master project never reaches this). `rt_own` records which
+        // nodes actually produced an OWN pair this block (only mix_list
+        // tracks run, so a silent bus legitimately contributes nothing).
+        let mut rt_own = [false; MAX_LOOPS];
+        if !self.rt_graph.fast {
+            for &tt in &mix_list[..nmix] {
+                let t = tt as usize;
+                if self.rt_mask[t] != 0 && !vst_mask[t] && rt_out_l[t].len() < n {
+                    rt_out_l[t].resize(n, 0.0);
+                    rt_out_r[t].resize(n, 0.0);
+                }
+            }
+            for k in 0..self.rt_graph.n_needs_acc {
+                let t = self.rt_graph.needs_acc[k] as usize;
+                if rt_acc_l[t].len() < n {
+                    rt_acc_l[t].resize(n, 0.0);
+                    rt_acc_r[t].resize(n, 0.0);
+                }
             }
         }
         if sel_vst {
@@ -6792,8 +7085,24 @@ impl Proc {
                             self.engine.rec_state[t].store(TR_IDLE, Ordering::Relaxed);
                             self.engine.mark_take_pending(t);
                         }
-                        play_l += pl;
-                        play_r += pr;
+                        // v186 (§ 4.1/§ 4.3 bit-exact decomposition): a track
+                        // routed to MASTER folds its own pair in HERE, at
+                        // today's exact point — the topo sum stage only ever
+                        // adds RECEIVED material to the master. A track whose
+                        // set is {MASTER} in a routing project therefore
+                        // behaves bit-for-bit like an untouched track.
+                        if self.rt_master[t] {
+                            play_l += pl;
+                            play_r += pr;
+                        }
+                        // v186 fan-out: hold the audible pair so the topo
+                        // stage can copy it, unity, to every track
+                        // destination (§ 4.2 — edges carry no gain).
+                        if self.rt_mask[t] != 0 {
+                            rt_out_l[t][i] = pl;
+                            rt_out_r[t][i] = pr;
+                            rt_own[t] = true;
+                        }
                     }
                 }
                 // v95 (sc-3): sidechain tap — EVERY routed source feeds
@@ -6962,10 +7271,21 @@ impl Proc {
                 // v42 "p": preview tap for plugin-bearing chains (same
                 // post-FX, post-trim mono fold as the scripted path).
                 let pvt = any_pv && pv_mask & (1u128 << t) != 0;
+                // v186: same decomposition as the scripted path — the pair
+                // folds into the master at today's point only when routed to
+                // master; the topo stage re-reads these buffers as this
+                // node's OWN contribution for its track destinations.
+                let rt_fold = self.rt_master[t];
+                let rt_fan = self.rt_mask[t] != 0;
+                if rt_fan {
+                    rt_own[t] = true;
+                }
                 for i in 0..n {
                     let (l, r) = (buf[i] * pgl[t], buf2[i] * pgr[t]);
-                    mix_l[i] += l;
-                    mix_r[i] += r;
+                    if rt_fold {
+                        mix_l[i] += l;
+                        mix_r[i] += r;
+                    }
                     if pvt
                         && self.engine.rec_sample(t, (l + r) * F1S2)
                         && self.rec_full & (1u128 << t) == 0
@@ -6983,6 +7303,82 @@ impl Proc {
                     mix_l[i] += buf[i] * mon_l;
                     mix_r[i] += buf2[i] * mon_r;
                 }
+            }
+        }
+
+        // ---- v186 (MIX-RT-1): topological fan-out summing -----------------
+        // Runs AFTER both mix stages (scripted-inline + vst-mask block-wise),
+        // sample-aligned, zero latency (§ 4.5). Per node in topological
+        // order: mute/transport gate rides the WHOLE sum — an inaudible node
+        // propagates nothing, so muting a bus mutes what it received (§ 4.3
+        // cascade), while a sender that also routes elsewhere stays audible.
+        // OWN material is already in the master at today's fold point
+        // (decomposition above); the master only receives this node's
+        // RECEIVED sum here. Edges carry unity copies (§ 4.2).
+        if !self.rt_graph.fast {
+            let g = &self.rt_graph;
+            for k in 0..g.n_needs_acc {
+                let t = g.needs_acc[k] as usize;
+                rt_acc_l[t][..n].fill(0.0);
+                rt_acc_r[t][..n].fill(0.0);
+            }
+            for ki in 0..g.n_topo {
+                let t = g.topo[ki] as usize;
+                if !audible[t] {
+                    continue; // § 4.3 cascade: nothing flows from a dead node
+                }
+                if self.rt_master[t] && g.has_in[t] {
+                    for i in 0..n {
+                        mix_l[i] += rt_acc_l[t][i];
+                        mix_r[i] += rt_acc_r[t][i];
+                    }
+                }
+                let e0 = g.off[t] as usize;
+                let e1 = g.off[t + 1] as usize;
+                if e1 == e0 || (!rt_own[t] && !g.has_in[t]) {
+                    continue;
+                }
+                // Stage the node's full contribution (own + received) into
+                // its own accumulator, then copy it to every track
+                // destination. take/put-back keeps the Vec-of-Vec borrows
+                // legal (destinations always sit LATER in topo order).
+                let mut c_l = std::mem::take(&mut rt_acc_l[t]);
+                let mut c_r = std::mem::take(&mut rt_acc_r[t]);
+                if !g.has_in[t] {
+                    // Own-only node: the accumulator is a staging buffer,
+                    // not this block's received sum — start it silent.
+                    if c_l.len() < n {
+                        c_l.resize(n, 0.0);
+                        c_r.resize(n, 0.0);
+                    }
+                    c_l[..n].fill(0.0);
+                    c_r[..n].fill(0.0);
+                }
+                if rt_own[t] {
+                    if vst_mask[t] {
+                        // Routed plugin chain: its held pre-pan buffers are
+                        // still live — re-apply the pan (same math as the
+                        // fold above) instead of copying a third buffer.
+                        for i in 0..n {
+                            c_l[i] += trk_bufs[t][i] * pgl[t];
+                            c_r[i] += trk_bufs2[t][i] * pgr[t];
+                        }
+                    } else {
+                        for i in 0..n {
+                            c_l[i] += rt_out_l[t][i];
+                            c_r[i] += rt_out_r[t][i];
+                        }
+                    }
+                }
+                for k in e0..e1 {
+                    let d = self.rt_dsts[k] as usize;
+                    for i in 0..n {
+                        rt_acc_l[d][i] += c_l[i];
+                        rt_acc_r[d][i] += c_r[i];
+                    }
+                }
+                rt_acc_l[t] = c_l;
+                rt_acc_r[t] = c_r;
             }
         }
 
@@ -7024,6 +7420,10 @@ impl Proc {
         self.mix_r = mix_r;
         self.trk_bufs = trk_bufs;
         self.trk_bufs2 = trk_bufs2;
+        self.rt_out_l = rt_out_l;
+        self.rt_out_r = rt_out_r;
+        self.rt_acc_l = rt_acc_l;
+        self.rt_acc_r = rt_acc_r;
         // v32 R5: publish this block's taps as next block's SC input.
         std::mem::swap(&mut sc_apply, &mut sc_build);
         self.sc_apply = sc_apply;

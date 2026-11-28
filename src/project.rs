@@ -188,6 +188,15 @@ pub struct Project {
     /// loads, so the source wavs stay untouched.
     #[serde(default)]
     pub sample_edits: std::collections::BTreeMap<String, crate::sample_edit::SampleEdit>,
+    /// v186 (MIX-RT-1, docs/MIXER-ROUTING.md § 8): per-track DESTINATION
+    /// SETS — index = track, inner = u8 destinations (`255` = MASTER,
+    /// `0..=127` = track, `128..=254` reserved). Absent (every pre-feature
+    /// file) => every track {MASTER}: the default, the back-compat story
+    /// and the migration target, all one thing; VERSION stays 3 — field
+    /// defaults, not version gates, are this repo's compatibility law.
+    /// Save writes every track explicitly, so round-trip is byte-stable.
+    #[serde(default)]
+    pub track_routes: Vec<Vec<u8>>,
 }
 
 impl Project {
@@ -332,6 +341,7 @@ mod tests {
             playhead: 12_345,
             dirs: Vec::new(),
             sample_edits: Default::default(),
+            track_routes: Vec::new(),
             tracks: vec![ProjTrack {
                 h: 0.0,
                 vol: 100,
@@ -588,6 +598,7 @@ mod tests {
             drum_kits: Vec::new(),
             sampler_maps: Vec::new(),
             sample_edits: Default::default(),
+            track_routes: Vec::new(),
         };
         let dir = std::env::temp_dir().join(format!("slooper-v58-col-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -653,6 +664,7 @@ mod tests {
             drum_kits: Vec::new(),
             sampler_maps: Vec::new(),
             sample_edits: Default::default(),
+            track_routes: Vec::new(),
         };
         let dir = std::env::temp_dir().join(format!("slooper-v62-prg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
