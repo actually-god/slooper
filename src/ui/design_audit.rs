@@ -567,6 +567,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("presetbar.rs", "pub const LABEL_COL: f32 = 72.0;", 1), // non-UI file presetbar.rs: ABI/plumbing const
     ("audio/mod.rs", "pub const LOOP_CAP: u32 = 2_880_000;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("synth.rs", "pub const MAP_EXISTS: u32 = 0x8000_0000;", 1), // non-UI file synth.rs: ABI/plumbing const
+    ("synth.rs", "pub const MIN_LOOP_FRAMES: f64 = 32.0;", 1), // non-UI file synth.rs: v187 SAMP-LP-1 loop region floor (DSP plumbing const, single home clamps host_load_loop; pinned by v187_host_loop_ms_to_frames_and_clamps)
     ("mcp/http.rs", "pub const MAX_BODY: usize = 1_000_000;", 1), // non-UI file mcp/http.rs: ABI/plumbing const
     ("fx.rs", "pub const MAX_FX_PER_TRACK: usize = 8;", 1), // non-UI file fx.rs: ABI/plumbing const
     ("audio/mod.rs", "pub const MAX_LOOPS: usize = 128;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
