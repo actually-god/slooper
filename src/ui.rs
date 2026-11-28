@@ -1735,6 +1735,13 @@ pub struct App {
     /// v32 R5: sidechain send mask per track (bit k = source); mirrored
     /// into the engine atomics on every change.
     sc_send: [u128; MAX_LOOPS],
+    /// v186 (MIX-RT-1): per-track DESTINATION SET mirrors (mask bit d =
+    /// route to track d; master byte). Project state (NOT Config): the
+    /// engine atomics are written through `set_track_route` (the one-write
+    /// seam) and republished by `apply_load`; `build_project` serializes
+    /// them (docs/MIXER-ROUTING.md). Disjoint from `sc_send` (§ 9).
+    trk_route: [u128; MAX_LOOPS],
+    trk_route_master: [bool; MAX_LOOPS],
     /// v97 (sc-4): sidechain RECEIVE level per route, target-major index
     /// `t * MAX_LOOPS + s` (linear amplitude). Mirrors the engine `sc_recv`
     /// atomics; only non-unity entries persist (sparse config save).
@@ -2776,6 +2783,10 @@ impl App {
             trk_pan,
             trk_color,
             sc_send,
+            // v186: every track starts on the default {MASTER} route;
+            // projects rewrite the whole table on load (apply_load).
+            trk_route: [0u128; MAX_LOOPS],
+            trk_route_master: [true; MAX_LOOPS],
             sc_recv_gain,
             sc_out_gain,
             sc_out_pan,
@@ -3791,6 +3802,29 @@ impl App {
             *s = m;
         }
         self.backend.engine.set_sc_send(t, m);
+    }
+
+    /// v186 (MIX-RT-1): the ONE home for a track destination-set write
+    /// (mirror table + engine atomics) — shared by `apply_load` and the
+    /// MIX-RT-2 Route popup, one seam per docs/MIXER-ROUTING.md § 10, the
+    /// v110 SC-mask precedent. The engine setter owns the laws (self bit
+    /// cleared, set never empty); the mirror stores the SAME normalized
+    /// values so `build_project` can never write what the engine rejects.
+    /// Callers own persistence (routes are project state; a mixer edit sets
+    /// the save-pending flag like every other project change).
+    fn set_track_route(&mut self, t: usize, mask: u128, master: bool) {
+        if t >= MAX_LOOPS {
+            return; // no such track slot
+        }
+        let m = mask & !(1u128 << t);
+        let master = master || m == 0;
+        if let Some(s) = self.trk_route.get_mut(t) {
+            *s = m;
+            if let Some(mb) = self.trk_route_master.get_mut(t) {
+                *mb = master;
+            }
+        }
+        self.backend.engine.set_track_route(t, mask, master);
     }
 
     /// Rebuild loop `i`'s live effect chain from its window rows and hand it
@@ -18946,6 +18980,17 @@ impl App {
                 })
                 .collect(),
             track_synths: self.track_synth.clone(),
+            // v186 (MIX-RT-1): destination sets, every slot written
+            // explicitly (master-only = [255]) — byte-stable round-trip
+            // (docs/MIXER-ROUTING.md § 8).
+            track_routes: (0..MAX_LOOPS)
+                .map(|t| {
+                    crate::audio::routing::mask_to_row(
+                        self.trk_route[t],
+                        self.trk_route_master[t],
+                    )
+                })
+                .collect(),
             track_synth_params: self.track_synth_params.clone(),
             track_synth_states: self
                 .track_synth_state
@@ -19348,6 +19393,28 @@ impl App {
                 .get(t)
                 .copied()
                 .unwrap_or(crate::vsthost::DEFAULT_BEND_RANGE);
+        }
+        // v186 (MIX-RT-1, docs/MIXER-ROUTING.md § 8): destination sets are
+        // mixer state — republished for ALL 128 rows on every load that
+        // takes the mixer group. A row the file omits (every pre-feature
+        // file omits the whole field) normalizes to {MASTER}: the default,
+        // the legacy migration and the reset of last project's routes, all
+        // one thing. Normalization order (§ 8): out-of-range/self/dup
+        // entries drop, empty -> {MASTER}, then the deterministic cycle
+        // breaker; a pruned loop echoes once in the status strip.
+        if sel.mixer {
+            let rows: Vec<Vec<u8>> = (0..MAX_LOOPS)
+                .map(|t| pr.track_routes.get(t).cloned().unwrap_or_default())
+                .collect();
+            let (rows, dropped) =
+                crate::audio::routing::normalize_routes(&rows, self.n_tracks);
+            for (t, row) in rows.iter().enumerate() {
+                let (m, master) = crate::audio::routing::row_to_mask(row);
+                self.set_track_route(t, m, master);
+            }
+            if dropped > 0 {
+                self.status = format!("dropped {dropped} routing edge(s) — cycle");
+            }
         }
         // v164 (card t_0c73850c): the project's EDO tuning re-publishes
         // live — the app copy follows and the atomic is republished so

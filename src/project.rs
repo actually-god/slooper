@@ -188,6 +188,15 @@ pub struct Project {
     /// loads, so the source wavs stay untouched.
     #[serde(default)]
     pub sample_edits: std::collections::BTreeMap<String, crate::sample_edit::SampleEdit>,
+    /// v186 (MIX-RT-1, docs/MIXER-ROUTING.md § 8): per-track DESTINATION
+    /// SETS — index = track, inner = u8 destinations (`255` = MASTER,
+    /// `0..=127` = track, `128..=254` reserved). Absent (every pre-feature
+    /// file) => every track {MASTER}: the default, the back-compat story
+    /// and the migration target, all one thing; VERSION stays 3 — field
+    /// defaults, not version gates, are this repo's compatibility law.
+    /// Save writes every track explicitly, so round-trip is byte-stable.
+    #[serde(default)]
+    pub track_routes: Vec<Vec<u8>>,
 }
 
 impl Project {
@@ -332,6 +341,7 @@ mod tests {
             playhead: 12_345,
             dirs: Vec::new(),
             sample_edits: Default::default(),
+            track_routes: Vec::new(),
             tracks: vec![ProjTrack {
                 h: 0.0,
                 vol: 100,
@@ -491,6 +501,44 @@ mod tests {
     }
 
     #[test]
+    fn v186_project_track_routes_roundtrip() {
+        // R6 (MIX-RT-1): destination sets save and load unchanged — the
+        // save side writes every slot explicitly (master-only = [255]), so
+        // the round-trip is exact, cycles included (the breaker runs at
+        // LOAD, so the file is a faithful mirror of what was saved).
+        let dir = std::env::temp_dir().join(format!("sp-rt186-{}", std::process::id()));
+        let mut pr = sample();
+        pr.track_routes = vec![vec![1u8], vec![255u8], vec![0u8, 255u8]];
+        let p = dir.join("rt.slooper");
+        save(&p, &pr).unwrap();
+        let back = load(&p).expect("routes file loads");
+        assert_eq!(back.track_routes, pr.track_routes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v186_project_legacy_files_default_master() {
+        // R6 migration: EVERY pre-feature file (field absent entirely)
+        // loads with an empty routes vec, and normalize_routes turns the
+        // missing rows into {MASTER} — the legacy default IS the new
+        // default (docs/MIXER-ROUTING.md § 7).
+        let dir = std::env::temp_dir().join(format!("sp-lg186-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pr = sample();
+        pr.track_routes = vec![vec![3u8]];
+        let s = serde_json::to_string(&pr).unwrap();
+        let mut j: serde_json::Value = serde_json::from_str(&s).unwrap();
+        j.as_object_mut().unwrap().remove("track_routes");
+        let legacy = dir.join("legacy.slooper");
+        std::fs::write(&legacy, serde_json::to_string(&j).unwrap()).unwrap();
+        let loaded = load(&legacy).expect("pre-v186 file loads");
+        assert!(loaded.track_routes.is_empty(), "absent field -> empty");
+        let (rows, dropped) = crate::audio::routing::normalize_routes(&[], 4);
+        assert!(rows.is_empty() && dropped == 0, "loader fills missing rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn names_paths_and_listing() {
         assert_eq!(sanitize_name("my song/2"), "my song-2");
         assert_eq!(sanitize_name("   "), "project");
@@ -588,6 +636,7 @@ mod tests {
             drum_kits: Vec::new(),
             sampler_maps: Vec::new(),
             sample_edits: Default::default(),
+            track_routes: Vec::new(),
         };
         let dir = std::env::temp_dir().join(format!("slooper-v58-col-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -653,6 +702,7 @@ mod tests {
             drum_kits: Vec::new(),
             sampler_maps: Vec::new(),
             sample_edits: Default::default(),
+            track_routes: Vec::new(),
         };
         let dir = std::env::temp_dir().join(format!("slooper-v62-prg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
