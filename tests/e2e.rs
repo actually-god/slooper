@@ -5353,3 +5353,89 @@ fn v115_e2e_auto_miss_quiet_when_landing() {
     b.cmd(Cmd::StopAll);
     assert!(!b.engine.auto_miss(), "landing targets must never raise the badge");
 }
+
+// ---- v186 (MIX-RT-1): live routing through the real JACK callback ----------
+/// Fan-out, bus-only cascade and the mute law, verified through the REAL
+/// running JACK callback (PortCfg path, live atomics — the lib harness
+/// covers the math; this covers the plumbing). All thresholds are relative
+/// (measured-ladder law): the ring fold factor is irrelevant.
+#[test]
+fn e2e_v186_rt_fanout_live_mix() {
+    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
+        return; // no audio server: skip
+    };
+    let cap = e2e_capture(&b, "v186fan", 3);
+    let ring = cap.ring.clone();
+    let widx = cap.widx.clone();
+
+    let n = (sr as usize) * 3;
+    let tone: Arc<[f32]> = Arc::from(vec![0.25f32; n]);
+    let mut arr = Arrangement::new();
+    arr.insert(0, 0, Clip::new(0, 0));
+    b.cmd(Cmd::SetProject {
+        assets: Arc::new(vec![tone]),
+        arr: Arc::new(arr),
+        len: n as u64,
+    });
+    b.engine.set_loop_vol(0, 0.5);
+    b.engine.set_loop_gain(0, 1.0);
+    b.engine.set_loop_pan(0, 0.0);
+    b.cmd(Cmd::SetLoop(false));
+    std::thread::sleep(Duration::from_millis(120));
+    b.cmd(Cmd::PlayAll);
+    wait_until(
+        || ring_peak(&ring, &widx, 4800).map(|p| p > 0.01).unwrap_or(false),
+        Duration::from_secs(5),
+        "tone audible (baseline)",
+    );
+    let base = ring_peak(&ring, &widx, 4800).expect("baseline window");
+
+    // Fan-out: 0 -> {MASTER, 1}. The master must carry the pair TWICE
+    // (direct + through the bus) — unity edges, no normalisation.
+    b.engine.set_track_route(0, 1 << 1, true);
+    wait_until(
+        || {
+            ring_peak(&ring, &widx, 4800)
+                .map(|p| p > 1.5 * base)
+                .unwrap_or(false)
+        },
+        Duration::from_secs(4),
+        "fan-out doubles the master (unity)",
+    );
+    let fan = ring_peak(&ring, &widx, 4800).expect("fan window");
+    assert!(
+        fan > 1.5 * base && fan < 2.6 * base,
+        "fan-out must be ~2x the single path: base {base} fan {fan}"
+    );
+
+    // Bus-only + mute cascade: 0 -> {1} (master OFF); muting the bus must
+    // silence the live master — the sender has no other path.
+    b.engine.set_track_route(0, 1 << 1, false);
+    b.engine.set_track_on(1, false);
+    // Deep threshold: the ring still carries pre-mute tail samples at the
+    // moment mute lands, so the first window that satisfies this one is
+    // fully post-fade silence (the 0.05 leg passed during the timeout).
+    wait_until(
+        || ring_peak(&ring, &widx, 4800).map(|p| p < 0.001).unwrap_or(false),
+        Duration::from_secs(4),
+        "muted bus silences routed material",
+    );
+    std::thread::sleep(Duration::from_millis(250));
+    b.engine.set_track_on(1, true);
+    // Restore level is 1x base (route is bus-ONLY here — master edge off),
+    // NOT the fan's 2x: assert audibility is back, not the doubled value.
+    wait_until(
+        || {
+            ring_peak(&ring, &widx, 4800)
+                .map(|p| p > 0.8 * base)
+                .unwrap_or(false)
+        },
+        Duration::from_secs(4),
+        "unmute restores routed material",
+    );
+    b.cmd(Cmd::StopAll);
+    // Back to defaults so the shared server state stays clean for siblings.
+    for t in 0..slooper::audio::MAX_LOOPS {
+        b.engine.set_track_route(t, 0, true);
+    }
+}
