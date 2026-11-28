@@ -36,7 +36,7 @@ pub const MAX_ROUTE_EDGES: usize = MAX_LOOPS * MAX_LOOPS;
 #[derive(Clone)]
 pub struct RouteGraph {
     /// Involved nodes (senders with a non-empty destination mask ∪ tracks with
-    /// >=1 incoming edge), topologically ordered (a node precedes its
+    /// an incoming edge), topologically ordered (a node precedes its
     /// destinations), ties broken by ascending index — deterministic (§ 6.4).
     pub topo: [u8; MAX_LOOPS],
     pub n_topo: usize,
@@ -129,9 +129,9 @@ impl RouteGraph {
             g.off[t + 1] = sum;
         }
         // Fill the flat destination lists (ascending dest order per sender).
-        for t in 0..MAX_LOOPS {
+        for (t, m0) in mask.iter().enumerate() {
             let mut k = g.off[t] as usize;
-            let mut mm = mask[t];
+            let mut mm = *m0;
             while mm != 0 {
                 let d = mm.trailing_zeros() as usize;
                 mm &= mm - 1;
@@ -139,8 +139,8 @@ impl RouteGraph {
                 k += 1;
             }
         }
-        for t in 0..MAX_LOOPS {
-            if indeg[t] > 0 {
+        for (t, &v) in indeg.iter().enumerate() {
+            if v > 0 {
                 g.needs_acc[g.n_needs_acc] = t as u8;
                 g.n_needs_acc += 1;
                 g.has_in[t] = true;
@@ -176,8 +176,8 @@ impl RouteGraph {
             // Deterministic best-effort append so no node silently vanishes
             // from the pass (release builds keep sounding whatever the order
             // admits; ascending order = reproducible).
-            for t in 0..MAX_LOOPS {
-                if involved[t] {
+            for (t, &inv) in involved.iter().enumerate() {
+                if inv {
                     g.topo[g.n_topo] = t as u8;
                     g.n_topo += 1;
                 }
