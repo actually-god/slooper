@@ -8,6 +8,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Sampler sample-looping engine.** A sample asset can now carry a loop
+  region — `loop` on/off plus `loop start` / `loop end` within the
+  sample — stored per sample with the project. A looping voice plays to
+  the region end, wraps back to the region start, and keeps looping as
+  long as the voice lives (the v183 per-note release fades over the
+  still-looping sample); the region is clamped to the sample with a minimum span, so
+  a backwards or degenerate region is corrected into a valid loop rather
+  than passed through, and a changed region applies live — no rebind, no
+  restart. This lands as the engine
+  and persistence layer (SAMP-LP-1); the loop controls in the sampler
+  panel arrive with the matching UI update, so with nothing switched on
+  every render is byte-identical to before.
 - **Every input device now records as its own clip.** Ticking three
   inputs in the INPUTS list and pressing record used to bounce ONE mixed
   mono take per armed track — and a long-standing flag bug planted that
