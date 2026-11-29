@@ -63448,6 +63448,45 @@ mod tests {
         assert_eq!(bits & 0x8000_0000, 0x8000_0000, "MAP_EXISTS kept its meaning");
     }
 
+    #[test]
+    fn v195_push_publishes_loop_xf_curve() {
+        // v195 (SAMP-LP-3): push_project publishes the loop table AND
+        // the seam curve rides the same HostLoop record (SAMP-LP-4's
+        // GUI only writes SampleEdit.loop_xf_curve; the wiring lives
+        // HERE). Read back through the exact vtable fns the script
+        // polls (asset table seeded like the engine would, mirroring
+        // the v187 host pins).
+        let (mut app, _ctx) = v90_setup("v195lupush");
+        // Direct asset push (rack scan lands in app.rack, not the
+        // project's assets list — only a GUI add would move it; the
+        // push seam only reads path + index, so a built asset is the
+        // honest non-GUI setup).
+        let path = std::env::temp_dir().join("sp-uity-v195lupush/samples/loopsrc.wav");
+        app.assets.push(crate::assets::Asset::audio(
+            app.assets.len() as u32,
+            "loopsrc".into(),
+            path.clone(),
+            Arc::from(vec![0.1f32; 4800]),
+            false,
+        ));
+        app.sample_edits.insert(
+            path.to_string_lossy().into_owned(),
+            crate::sample_edit::SampleEdit {
+                loop_on: true,
+                loop_start_ms: 10.0,
+                loop_end_ms: 30.0,
+                loop_xf_curve: 3,
+                ..Default::default()
+            },
+        );
+        app.push_project();
+        crate::synth::set_host_assets(Arc::new(vec![Arc::from(vec![0.0f32; 4801])]), 48_000);
+        let (mut a, mut b) = (0.0f64, 0.0f64);
+        assert_eq!((crate::synth::HOST.load_loop)(0, &mut a, &mut b), 1, "loop published");
+        assert_eq!((crate::synth::HOST.load_loop_xf)(0), 3, "seam curve rides the push");
+        crate::synth::set_host_loops(Arc::new(vec![]));
+    }
+
     // ============ v89: sampler key map vertical scroll (card t_3bee89a5) =====
     // Bug: the key map was wrapped in `ScrollArea::horizontal()` — once the
     // lane rows (one per mapped sample, cap 64) exceeded the clipped window
