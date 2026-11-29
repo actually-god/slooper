@@ -973,6 +973,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "fn", site: "ui.rs\tset_rack_dir_order\tset_rack_dir_order", n: 1, why: "skip:view-state — sort-order toggle repaints the rack visibly (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_record_target\tset_record_target", n: 1, why: "skip:self-evident-toggle — record-arm indicator shows the target" },
     Ex { kind: "fn", site: "ui.rs\tset_sc_send_mask\tset_sc_send_mask", n: 1, why: "skip:midi-binding — routed chip visual shows state (v72 MIDI-bind skip)" },
+    Ex { kind: "fn", site: "ui.rs\tset_slot_sc_src\tset_slot_sc_src", n: 1, why: "skip:follow-up — v189 engine seam; echo surface ships with MIX-SC-2 (t_fa57df56 slot picker)" },
     Ex { kind: "fn", site: "ui.rs\tset_track_route\tset_track_route", n: 1, why: "skip:follow-up — v186 engine seam; echo surface ships with MIX-RT-2 (t_ccd5ffbe routing UI + MCP)" },
     Ex { kind: "fn", site: "ui.rs\tset_trk_gain\tset_trk_gain", n: 1, why: "skip:same-view — gain control shows the value continuously (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_trk_pan\tset_trk_pan", n: 1, why: "skip:same-view — pan knob shows the value continuously (v86 R3)" },
