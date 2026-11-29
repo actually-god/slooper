@@ -19,6 +19,13 @@
 //! asset because this is the per-asset settings struct the project JSON
 //! stores. `render` NEVER reads those fields — looping is playback
 //! behavior of the bundled sampler's voices, not an offline transform.
+//!
+//! v190: the runtime PAIR `attack_offset_ms` / `tail_cut_ms` (skip the
+//! leading silence/click; truncate before the buffer end, SAMP-LP-2)
+//! follows the same rule — `render` never reads them either. The sampler
+//! voice starts and stops on the host-clamped window
+//! (`synth::trim_window`, served through `SynthHostV1::load_trim`), and
+//! its loop region is folded inside that window.
 
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +124,19 @@ pub struct SampleEdit {
     /// a minimum span (`synth::MIN_LOOP_FRAMES`).
     #[serde(default)]
     pub loop_end_ms: f32,
+    /// v190 (SAMP-LP-2): attack offset in ms from the buffer head —
+    /// leading silence/click is skipped: a sampler voice starts at this
+    /// frame, before playback AND before any looping. Another RUNTIME
+    /// field like the loop trio: `render` never reads it; the host
+    /// clamps everything (`synth::trim_window`, `SynthHostV1::load_trim`)
+    /// and folds the loop region into the remaining window.
+    #[serde(default)]
+    pub attack_offset_ms: f32,
+    /// v190 (SAMP-LP-2): tail cut in ms truncated from the buffer end —
+    /// a voice stops at `len - this` (frame-exact after the host's
+    /// clamp), and the loop region can never extend into the cut tail.
+    #[serde(default)]
+    pub tail_cut_ms: f32,
 }
 
 impl Default for SampleEdit {
@@ -136,6 +156,8 @@ impl Default for SampleEdit {
             loop_on: false,
             loop_start_ms: 0.0,
             loop_end_ms: 0.0,
+            attack_offset_ms: 0.0,
+            tail_cut_ms: 0.0,
         }
     }
 }

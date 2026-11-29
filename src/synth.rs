@@ -193,6 +193,24 @@ pub fn set_host_loops(loops: Arc<Vec<HostLoop>>) {
     }
 }
 
+/// v190 (card t_22ddd221): per-asset attack/tail trim (SAMP-LP-2),
+/// published by the UI in the same push as [`HostLoop`]. Milliseconds at
+/// the table rate; ALL interpretation and clamping lives in
+/// [`trim_window`] (single authority, unit-tested).
+#[derive(Clone, Copy, Default)]
+pub struct HostTrim {
+    pub attack_ms: f32,
+    pub tail_ms: f32,
+}
+
+static HOST_TRIMS: RwLock<Option<Arc<Vec<HostTrim>>>> = RwLock::new(None);
+
+pub fn set_host_trims(trims: Arc<Vec<HostTrim>>) {
+    if let Ok(mut t) = HOST_TRIMS.write() {
+        *t = Some(trims);
+    }
+}
+
 /// Fill `start`/`end` with the loop region of asset `id` in FRAMES into
 /// the exact buffer `load_asset` serves, end EXCLUSIVE; 1 = loop, 0 =
 /// off/unknown/unloopable. All clamping lives here (single authority,
@@ -237,14 +255,24 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     let raw_e = if h.end_ms > 0.0 { h.end_ms as f64 * fpm } else { n1 };
     let mut e = if raw_e.is_finite() { raw_e } else { n1 }.clamp(0.0, n1);
     let mut s = if h.start_ms.is_finite() { (h.start_ms as f64 * fpm).max(0.0) } else { 0.0 };
+    // v190 (card t_22ddd221): the trim window is the harder boundary —
+    // the loop can neither start before the attack offset nor reach into
+    // the cut tail. No trim answers (0.0, n1), so the default path stays
+    // byte-identical to the pre-v190 clamp.
+    let (ta, te) = trim_window(id, len).unwrap_or((0.0, n1));
+    e = e.min(te);
     if s > e {
         s = e; // a backwards span is not a loop — fold start into end...
     }
+    if s < ta {
+        s = ta;
+    }
     if e - s < MIN_LOOP_FRAMES {
         // ...then widen forward, pulling back at the tail so the floor
-        // holds without ever leaving [0, n1].
-        e = (s + MIN_LOOP_FRAMES).min(n1);
-        s = (e - MIN_LOOP_FRAMES).max(0.0);
+        // holds without ever leaving the window [ta, te] (te - ta >=
+        // MIN by trim_window, so the widen always lands legally).
+        e = (s + MIN_LOOP_FRAMES).min(te);
+        s = (e - MIN_LOOP_FRAMES).max(ta);
     }
     unsafe {
         *start = s;
@@ -281,6 +309,82 @@ extern "C" fn host_tune_key(note: u8) -> f64 {
     crate::tune::tune_key(note)
 }
 
+/// v190 (card t_22ddd221): the EFFECTIVE attack/tail trim window of
+/// asset `id` in FRAMES into the `load_asset` buffer — start inclusive,
+/// end exclusive, the same boundary convention as [`host_load_loop`].
+/// Single clamp authority (unit-tested): ms→frames at the table rate,
+/// the tail never cuts below `MIN_LOOP_FRAMES` playable frames, the
+/// attack never eats the remaining window, negatives and non-finite
+/// inputs fold to 0, and a window that folds back to the full buffer is
+/// reported untouched (`None`) so every default path stays byte-exact.
+/// Callers substitute `(0.0, len - 1.0)` — `host_load_loop` does exactly
+/// that to fold the loop region into the window.
+pub fn trim_window(id: u32, len: usize) -> Option<(f64, f64)> {
+    let h = {
+        let Ok(t) = HOST_TRIMS.read() else {
+            return None;
+        };
+        match t.as_ref().and_then(|v| v.get(id as usize)).copied() {
+            Some(h) if h.attack_ms != 0.0 || h.tail_ms != 0.0 => h,
+            _ => return None,
+        }
+    };
+    let rate = HOST_TABLE
+        .read()
+        .ok()
+        .and_then(|t| t.as_ref().map(|(_, r)| *r))
+        .unwrap_or(48_000)
+        .max(1) as f64;
+    let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
+    if n1 < MIN_LOOP_FRAMES {
+        return None; // cannot hold the floor window at all
+    }
+    let fpm = rate / 1000.0;
+    let tail = if h.tail_ms.is_finite() {
+        (h.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
+    } else {
+        0.0
+    };
+    let e = n1 - tail;
+    let atk = if h.attack_ms.is_finite() { (h.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
+    let s = atk.min(e - MIN_LOOP_FRAMES);
+    if s == 0.0 && e == n1 {
+        return None; // the trims folded away: the asset plays untouched
+    }
+    Some((s, e))
+}
+
+/// Script-facing query ([`SynthHostV1::load_trim`]): 1 with the clamped
+/// window frames (`start` inclusive, `end` EXCLUSIVE), 0 = play through.
+/// Every clamp lives in [`trim_window`]; the script side is a branch skip.
+extern "C" fn host_load_trim(id: u32, start: *mut f64, end: *mut f64) -> u8 {
+    if start.is_null() || end.is_null() {
+        return 0;
+    }
+    let len = {
+        let Ok(t) = HOST_TABLE.read() else {
+            return 0;
+        };
+        let Some((table, _)) = t.as_ref() else {
+            return 0;
+        };
+        match table.get(id as usize) {
+            Some(d) if !d.is_empty() => d.len(),
+            _ => return 0,
+        }
+    };
+    match trim_window(id, len) {
+        Some((s, e)) => {
+            unsafe {
+                *start = s;
+                *end = e;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
 /// The host vtable handed to every synth `create`.
 pub static HOST: SynthHostV1 = SynthHostV1 {
     abi: SLOOPER_SYNTH_ABI,
@@ -288,6 +392,7 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_map: host_load_map,
     tune_key: host_tune_key,
     load_loop: host_load_loop,
+    load_trim: host_load_trim,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it

@@ -1,5 +1,5 @@
 // ============================================================ slooper ==
-// slooper-synth-version: 11
+// slooper-synth-version: 12
 // sampler.rs — pitch-following audio-clip synthesizer (multi-sample).
 //
 // Plays ANY audio asset from the rack as an instrument. A note plays the
@@ -73,6 +73,17 @@
 // (the default) skips the wrap branch entirely — byte-identical to the
 // pre-v187 render.
 
+// v190 (card t_22ddd221) — ATTACK/TAIL TRIM: the host's trim window for
+// an asset (polled per block via SynthHostV1::load_trim, like load_loop)
+// gives each voice its START frame (`ts`, leading silence/click never
+// sounds) and its exclusive STOP frame (`te` — the voice dies the moment
+// its position reaches it, so the cut tail never sounds). The host
+// already folds the v187 loop region into the window, so a looping voice
+// wraps strictly inside [ts, te) forever. load_trim answering 0 (both
+// offsets 0 — the default) leaves ts/te at 0: the voice starts at frame
+// 0 and the stop check is skipped — byte-identical to the pre-v190
+// render.
+
 // v106: MPE note pressure (poly_at) raises the pressured voice up to
 // +3.5 dB — the note still sounds normally at rest, like every older
 // slooper release (no pressure = the exact pre-v106 render).
@@ -92,13 +103,17 @@ const RELEASE_FLOOR: f64 = 1.0e-3;
 /// `lst`/`lend` are the v187 loop region in buffer frames (end EXCLUSIVE;
 /// lend == 0.0 means OFF) — re-queried EVERY sync, because toggling the
 /// loop or moving the region leaves the buffer bytes untouched and would
-/// otherwise never be picked up.
+/// otherwise never be picked up. `ts`/`te` are the v190 attack/tail trim
+/// window (start inclusive, end EXCLUSIVE; te == 0.0 means no trim),
+/// polled on the same every-sync rule via SynthHostV1::load_trim.
 struct Buf {
     ptr: usize,
     len: u32,
     rate: f64,
     lst: f64,
     lend: f64,
+    ts: f64,
+    te: f64,
     data: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -127,6 +142,10 @@ struct Voice {
     // (frames, end EXCLUSIVE; lend == 0.0 = OFF → the wrap is skipped).
     lst: f64,
     lend: f64,
+    // v190: trim window snapshot at note_on (frames, end EXCLUSIVE;
+    // te == 0.0 = no trim → start 0 and the stop check is skipped).
+    ts: f64,
+    te: f64,
     buf: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -184,6 +203,8 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
             press: 0.0,
             lst: 0.0,
             lend: 0.0,
+            ts: 0.0,
+            te: 0.0,
             buf: std::rc::Rc::new(std::vec::Vec::new()),
         }),
         next: 0,
@@ -285,17 +306,26 @@ fn sync_bufs(s: &mut Sampler) {
         }
         // v187: the loop region is polled on EVERY sync, not only when
         // the buffer moves — toggling the loop or dragging the region
-        // leaves the sample bytes exactly as they were.
+        // leaves the sample bytes exactly as they were. v190: the trim
+        // window follows the same rule (same values, same reason).
         let mut ls = 0.0;
         let mut le = 0.0;
         if (host.load_loop)(id, &mut ls, &mut le) != 1 {
             ls = 0.0;
             le = 0.0;
         }
+        let mut tstart = 0.0;
+        let mut tend = 0.0;
+        if (host.load_trim)(id, &mut tstart, &mut tend) != 1 {
+            tstart = 0.0;
+            tend = 0.0;
+        }
         if ptr == known.0 && info.len == known.1 {
             if let Some(b) = s.cache.get_mut(&id) {
                 b.lst = ls;
                 b.lend = le;
+                b.ts = tstart;
+                b.te = tend;
             }
             continue; // buffer contents unchanged
         }
@@ -317,6 +347,8 @@ fn sync_bufs(s: &mut Sampler) {
                 rate,
                 lst: ls,
                 lend: le,
+                ts: tstart,
+                te: tend,
                 data: std::rc::Rc::new(data),
             },
         );
@@ -335,8 +367,8 @@ fn vel_gain(note_vel: u8, rec_vel: u8) -> f64 {
 /// the channel `ch` (v183 release identity).
 fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, pid: u64) {
     let slot = s.slots[idx];
-    let (buf, lst, lend) = match s.cache.get(&slot.asset) {
-        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend),
+    let (buf, lst, lend, ts, te) = match s.cache.get(&slot.asset) {
+        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend, b.ts, b.te),
         _ => return,
     };
     let mut vi = None;
@@ -368,7 +400,9 @@ fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, p
     };
     let v = &mut s.voices[vi];
     v.on = true;
-    v.pos = 0.0;
+    // v190: start at the attack frame (ts == 0.0 without a trim — the
+    // exact pre-v190 `v.pos = 0.0`).
+    v.pos = ts;
     v.rate = ((2.0f64).powf(semis / 12.0) * native).clamp(0.0625, 16.0);
     v.vel = vel_gain(vel, slot.vel) * w;
     v.note = note;
@@ -379,6 +413,8 @@ fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, p
     v.press = 0.0;
     v.lst = lst;
     v.lend = lend;
+    v.ts = ts;
+    v.te = te;
     v.buf = buf;
 }
 
@@ -596,6 +632,14 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
         let mut acc = 0.0f64;
         for v in &mut sm.voices {
             if !v.on {
+                continue;
+            }
+            // v190: tail cut. `te` is the host-clamped exclusive stop
+            // frame (0.0 = no trim → the check is skipped entirely and
+            // the render stays byte-identical). A looping voice never
+            // reaches it: its wrap boundary sits inside the window.
+            if v.te > 0.0 && v.pos >= v.te {
+                v.on = false;
                 continue;
             }
             let buf = &v.buf;
