@@ -47,6 +47,8 @@ pub mod samples808;
 pub mod synth;
 /// v164: arbitrary N-EDO tuning (single primitive + live atomics).
 pub mod tune;
+/// v188 (SAMP-XF-1): sampler crossfade-curve model (docs/SAMPLER-XFADE.md).
+pub mod xfcurve;
 /// The synth-script ABI contract. v149 single-source policy: the ONE copy
 /// lives in synths/ (the same file include_str!'d into the binary and seeded
 /// into user folders) — do not move it back to a src/ twin.

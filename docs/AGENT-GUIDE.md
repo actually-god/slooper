@@ -254,6 +254,7 @@ examples/       live dev probes run via `cargo run --example <name>`.
                   examples/plugin_audit    all plugins audibly alive
                   examples/plugin_one      one plugin per child process
                   examples/plugin_sustain  long-note sustain host path
+                  examples/audit_note_hold v192 note-hold/coupling sweep rig
                   examples/v20_chunkdiff   chunk save/restore round-trip
                   examples/v23_sweep       per-plugin full-surface sweep
                   examples/v33_load_probe  plugin open-path timing
