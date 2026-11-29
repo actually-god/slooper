@@ -6012,6 +6012,7 @@ impl App {
                                 on: e.loop_on,
                                 start_ms: e.loop_start_ms,
                                 end_ms: e.loop_end_ms,
+                                xf_curve: e.loop_xf_curve,
                             })
                             .unwrap_or_default()
                     })
@@ -7665,7 +7666,7 @@ impl App {
     /// v50 R1: re-render asset `key` (a path string) from its pristine
     /// source through the stored edit; identity edits restore + forget.
     fn se_apply(&mut self, key: &str) {
-        let Some(edit) = self.sample_edits.get(key).copied() else {
+        let Some(edit) = self.sample_edits.get(key).cloned() else {
             return;
         };
         let Some(idx) = self
@@ -7722,7 +7723,7 @@ impl App {
             .get(key)
             .cloned()
             .unwrap_or_else(|| self.assets[idx].data.clone());
-        let edit = self.sample_edits.get(key).copied().unwrap_or_default();
+        let edit = self.sample_edits.get(key).cloned().unwrap_or_default();
         let sr = self.sample_rate.max(48_000);
         let out = crate::sample_edit::render(&pristine, sr, &edit);
         let stem = {
@@ -7773,8 +7774,8 @@ impl App {
             return;
         };
         let aname = self.assets[ai].name.clone();
-        let cur = self.sample_edits.get(&key).copied().unwrap_or_default();
-        let mut ed = cur;
+        let cur = self.sample_edits.get(&key).cloned().unwrap_or_default();
+        let mut ed = cur.clone();
         let mut save_as = false;
         let mut reset = false;
         let mut open = true;
@@ -8003,13 +8004,13 @@ impl App {
                 if press_hit || start_hit {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         if let Some(kind) = se_hit(&geom, pos) {
-                            self.se_drag = Some(SeDrag { kind, e0: ed });
+                            self.se_drag = Some(SeDrag { kind, e0: ed.clone() });
                         }
                     }
                 }
                 if resp.dragged_by(egui::PointerButton::Primary) {
                     if let (Some(drag), Some(pos)) = (self.se_drag.as_ref(), ui.input(|i| i.pointer.interact_pos())) {
-                        let e0 = drag.e0;
+                        let e0 = drag.e0.clone();
                         match drag.kind {
                             SeDragKind::FadeIn => {
                                 let s = t_of(pos.x.max(rect.min.x)).max(0.0);
@@ -8173,7 +8174,7 @@ impl App {
             ed = SampleEdit::default();
         }
         if ed != cur {
-            self.sample_edits.insert(key.clone(), ed);
+            self.sample_edits.insert(key.clone(), ed.clone());
             let heavy = (ed.pitch_cents - cur.pitch_cents).abs() > 1e-6
                 || (ed.bend_start_cents - cur.bend_start_cents).abs() > 1e-6
                 || (ed.bend_end_cents - cur.bend_end_cents).abs() > 1e-6
@@ -57834,7 +57835,7 @@ mod tests {
         let base = app.backend.set_project_pushes.load(Ordering::Relaxed);
         let fi = egui::pos2(g.fi_x, g.rect.min.y + 2.0);
         v63_drag(&mut app, &ctx, fi, egui::pos2(fi.x + 80.0, fi.y));
-        let ed = app.sample_edits[&key];
+        let ed = app.sample_edits[&key].clone();
         assert!(
             ed.fade_in_ms > 55.0 && ed.fade_in_ms < 90.0,
             "handle drag lengthened the fade: {} ms",
@@ -57896,7 +57897,7 @@ mod tests {
         );
         let from = egui::pos2(g.rect.center().x, y0);
         v63_drag(&mut app, &ctx, from, egui::pos2(from.x, y0 + 50.0));
-        let ed = app.sample_edits[&key];
+        let ed = app.sample_edits[&key].clone();
         assert!(ed.pitch_cents < -800.0, "down drag = pitch down: {}", ed.pitch_cents);
         let len1 = app.assets[0].data.len();
         assert!(
@@ -57938,7 +57939,7 @@ mod tests {
         let len0 = app.assets[0].data.len();
         let from = egui::pos2(g.stretch_x - 3.0, g.strip.center().y);
         v63_drag(&mut app, &ctx, from, egui::pos2(from.x - 90.0, from.y));
-        let ed = app.sample_edits[&key];
+        let ed = app.sample_edits[&key].clone();
         assert!(
             ed.stretch < 0.95 && ed.stretch > 0.4,
             "marker dragged left compresses: {}",
@@ -63651,6 +63652,45 @@ mod tests {
         assert_eq!((bits >> 8) & 0xFF, 3, "xf_curve rides bits 8..15 through the push");
         assert_eq!(bits & 0x7FFF_0000, 0, "bits 16..30 stay zero");
         assert_eq!(bits & 0x8000_0000, 0x8000_0000, "MAP_EXISTS kept its meaning");
+    }
+
+    #[test]
+    fn v195_push_publishes_loop_xf_curve() {
+        // v195 (SAMP-LP-3): push_project publishes the loop table AND
+        // the seam curve rides the same HostLoop record (SAMP-LP-4's
+        // GUI only writes SampleEdit.loop_xf_curve; the wiring lives
+        // HERE). Read back through the exact vtable fns the script
+        // polls (asset table seeded like the engine would, mirroring
+        // the v187 host pins).
+        let (mut app, _ctx) = v90_setup("v195lupush");
+        // Direct asset push (rack scan lands in app.rack, not the
+        // project's assets list — only a GUI add would move it; the
+        // push seam only reads path + index, so a built asset is the
+        // honest non-GUI setup).
+        let path = std::env::temp_dir().join("sp-uity-v195lupush/samples/loopsrc.wav");
+        app.assets.push(crate::assets::Asset::audio(
+            app.assets.len() as u32,
+            "loopsrc".into(),
+            path.clone(),
+            Arc::from(vec![0.1f32; 4800]),
+            false,
+        ));
+        app.sample_edits.insert(
+            path.to_string_lossy().into_owned(),
+            crate::sample_edit::SampleEdit {
+                loop_on: true,
+                loop_start_ms: 10.0,
+                loop_end_ms: 30.0,
+                loop_xf_curve: 3,
+                ..Default::default()
+            },
+        );
+        app.push_project();
+        crate::synth::set_host_assets(Arc::new(vec![Arc::from(vec![0.0f32; 4801])]), 48_000);
+        let (mut a, mut b) = (0.0f64, 0.0f64);
+        assert_eq!((crate::synth::HOST.load_loop)(0, &mut a, &mut b), 1, "loop published");
+        assert_eq!((crate::synth::HOST.load_loop_xf)(0), 3, "seam curve rides the push");
+        crate::synth::set_host_loops(Arc::new(vec![]));
     }
 
     // ============ v89: sampler key map vertical scroll (card t_3bee89a5) =====
