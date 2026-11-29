@@ -73879,13 +73879,13 @@ mod tests {
                 (1u128 << 5) | (1u128 << 9),
                 "self bit cleared on the way in (set_sc_send law)"
             ),
-            other => panic!("script row expected, got {other:?}"),
+            _ => panic!("script row expected for slot 0"),
         }
         // The edit targets (track, slot) EXACTLY — the sibling row is
         // untouched, so the exclusive law can't leak across slots.
         match &app.fx_rows[0][1] {
             ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 0, "slot 1 unmoved"),
-            other => panic!("script row expected, got {other:?}"),
+            _ => panic!("script row expected for slot 1"),
         }
         // Out-of-range refusals: no slot 9, no chain on track 7 — no
         // panic, no row invented.
@@ -73921,7 +73921,7 @@ mod tests {
             }
             other => panic!("expected the Fx row, got {other:?}"),
         }
-        let back = chain_row_from_save(saved.clone()).expect("row loads back");
+        let back = chain_row_from_save(saved).expect("row loads back");
         match back {
             ChainRow::Script { sc_srcs, stem, .. } => {
                 assert_eq!(stem, "compressor");
@@ -73931,7 +73931,7 @@ mod tests {
                     "mask survives save + load bit-for-bit"
                 );
             }
-            other => panic!("script row expected, got {other:?}"),
+            _ => panic!("script row expected after load"),
         }
     }
 }
