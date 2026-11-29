@@ -73858,4 +73858,80 @@ mod tests {
             "the saved JSON carries the pair + the library (layout pinned by v193)"
         );
     }
+
+    /// v189 (MIX-SC-1): the App-side seam for per-consumer sidechain
+    /// sources. The ONE write home edits exactly (track, slot), clears
+    /// the self bit, refuses out-of-range targets, and republishes the
+    /// chain (v80 bypass law — `rebuild_fx` hands the live instances
+    /// over; the RT consumption of the published mask is pinned in the
+    /// audio harness, the mixer routing is NEVER touched — that law's
+    /// engine-side pins are `v189_sc_slot_edit_leaves_routing_bitexact`
+    /// / `v189_route_write_leaves_slot_state_bitexact`).
+    #[test]
+    fn v189_seam_set_slot_sc_src_republishes() {
+        let mut app = headless_app("v189seam");
+        let ctx = egui::Context::default();
+        v80_chain_with(&mut app, &ctx, &["compressor", "compressor"]);
+        app.set_slot_sc_src(0, 0, (1u128 << 5) | (1u128 << 0) | (1u128 << 9));
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(
+                *sc_srcs,
+                (1u128 << 5) | (1u128 << 9),
+                "self bit cleared on the way in (set_sc_send law)"
+            ),
+            other => panic!("script row expected, got {other:?}"),
+        }
+        // The edit targets (track, slot) EXACTLY — the sibling row is
+        // untouched, so the exclusive law can't leak across slots.
+        match &app.fx_rows[0][1] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 0, "slot 1 unmoved"),
+            other => panic!("script row expected, got {other:?}"),
+        }
+        // Out-of-range refusals: no slot 9, no chain on track 7 — no
+        // panic, no row invented.
+        app.set_slot_sc_src(0, 9, 1 << 3);
+        app.set_slot_sc_src(7, 0, 1 << 3);
+        assert_eq!(app.fx_rows[0].len(), 2, "refusal adds no row");
+        // The edit rode the republish: the rebuilt chain is live in the
+        // App mirror (instances for BOTH slots, row count preserved).
+        assert_eq!(app.fx_live[0].len(), 2, "chain republished");
+    }
+
+    /// v189 (MIX-SC-1): project round-trip of a per-slot pick —
+    /// seam -> save_config -> `Config::track_chain` (sorted u8 wire list
+    /// on the Fx row) -> the boot loader's `chain_row_from_save`
+    /// (exactly the conversion App::new runs over `cfg.chain()`), back
+    /// to the row's mask. What a restart shows.
+    #[test]
+    fn v189_slot_sc_srcs_save_load_round_trip() {
+        let mut app = headless_app("v189rt");
+        let ctx = egui::Context::default();
+        v80_chain_with(&mut app, &ctx, &["compressor"]);
+        app.set_slot_sc_src(0, 0, (1u128 << 40) | (1u128 << 7));
+        app.save_config();
+        let cfg = crate::config::Config::load();
+        let saved = cfg
+            .track_chain
+            .first()
+            .and_then(|v| v.first())
+            .expect("chain row saved");
+        match saved {
+            crate::config::ChainSave::Fx { sc_srcs, .. } => {
+                assert_eq!(*sc_srcs, vec![7u8, 40], "sorted u8 wire list");
+            }
+            other => panic!("expected the Fx row, got {other:?}"),
+        }
+        let back = chain_row_from_save(saved.clone()).expect("row loads back");
+        match back {
+            ChainRow::Script { sc_srcs, stem, .. } => {
+                assert_eq!(stem, "compressor");
+                assert_eq!(
+                    sc_srcs,
+                    (1u128 << 7) | (1u128 << 40),
+                    "mask survives save + load bit-for-bit"
+                );
+            }
+            other => panic!("script row expected, got {other:?}"),
+        }
+    }
 }
