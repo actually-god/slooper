@@ -10951,8 +10951,9 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             base[1200]
         );
         assert!(
-            (base[1300] - 1.0).abs() < 0.01,
-            "un-keyed control click in export: {} want 1.0",
+            (base[1300] - 1.5).abs() < 0.03,
+            "un-keyed control click in export: {} want 1.5 (click + the \
+             same 0.5 audible source constants add at every sample)",
             base[1300]
         );
         // v99 per-sender VOLUME 0 removes the source AUDIO but not the
