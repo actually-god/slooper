@@ -1269,6 +1269,11 @@ pub enum ChainRow {
         stem: String,
         params: Vec<f32>,
         bypass: bool,
+        /// v189 (MIX-SC-1): per-consumer sidechain sources for THIS slot
+        /// (bit s = track s keys this slot; 0 = legacy track-level feed,
+        /// non-zero = EXCLUSIVE list, docs/SIDECHAIN.md § per-consumer).
+        /// Rides the row so rebuild, save, and templates carry it alike.
+        sc_srcs: u128,
     },
     /// Hosted plugin. `entry` is None until it is opened at the engine
     /// sample rate (startup/Ready) or until an async load started by
@@ -1297,6 +1302,10 @@ pub enum ChainRow {
         program: Option<i32>,
         /// v80 (TS-005): per-slot mute (see `ChainRow::Script::bypass`).
         bypass: bool,
+        /// v189 (MIX-SC-1): per-consumer sidechain sources for this slot
+        /// (see `ChainRow::Script::sc_srcs`). Plugin slots STORE the pick;
+        /// the audible plugin SC bus is future work (docs/SIDECHAIN.md).
+        sc_srcs: u128,
     },
 }
 
@@ -1311,10 +1320,12 @@ impl Clone for ChainRow {
                 stem,
                 params,
                 bypass,
+                sc_srcs,
             } => ChainRow::Script {
                 stem: stem.clone(),
                 params: params.clone(),
                 bypass: *bypass,
+                sc_srcs: *sc_srcs,
             },
             ChainRow::Vst {
                 path,
@@ -1326,6 +1337,7 @@ impl Clone for ChainRow {
                 state,
                 program,
                 bypass,
+                sc_srcs,
                 ..
             } => ChainRow::Vst {
                 path: path.clone(),
@@ -1337,6 +1349,7 @@ impl Clone for ChainRow {
                 state: state.clone(),
                 program: *program,
                 bypass: *bypass,
+                sc_srcs: *sc_srcs,
                 open_rx: None,
             },
         }
@@ -1408,10 +1421,12 @@ fn chain_row_to_save(row: &ChainRow) -> ChainSave {
             stem,
             params,
             bypass,
+            sc_srcs,
         } => ChainSave::Fx {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
+            sc_srcs: crate::config::sc_srcs_from_mask(*sc_srcs),
         },
         ChainRow::Vst {
             path,
@@ -1424,6 +1439,7 @@ fn chain_row_to_save(row: &ChainRow) -> ChainSave {
             state,
             program,
             bypass,
+            sc_srcs,
         } => ChainSave::Vst {
             path: path.clone(),
             kind: kind.tag().to_string(),
@@ -1440,6 +1456,7 @@ fn chain_row_to_save(row: &ChainRow) -> ChainSave {
                 .map(|p| p as i32)
                 .or(*program),
             bypass: *bypass,
+            sc_srcs: crate::config::sc_srcs_from_mask(*sc_srcs),
         },
     }
 }
@@ -1454,10 +1471,12 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
             stem,
             params,
             bypass,
+            sc_srcs,
         } => Some(ChainRow::Script {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
+            sc_srcs: crate::config::sc_srcs_to_mask(sc_srcs),
         }),
         ChainSave::Vst {
             path,
@@ -1468,6 +1487,7 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
             state,
             program,
             bypass,
+            sc_srcs,
         } => {
             let kind = crate::vsthost::VstKind::parse(kind)?;
             Some(ChainRow::Vst {
@@ -1480,6 +1500,7 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
                 open_rx: None,
                 program: *program,
                 bypass: *bypass,
+                sc_srcs: crate::config::sc_srcs_to_mask(sc_srcs),
                 // v22: decode the persisted chunk so the first rebuild
                 // boots the plugin in the exact state the user saved.
                 state: state.as_deref().and_then(crate::config::b64_decode),
@@ -3944,6 +3965,7 @@ impl App {
                     stem,
                     params,
                     bypass,
+                    sc_srcs,
                 } => {
                     if slots.len() >= fx::MAX_FX_PER_TRACK {
                         continue; // scripted slots share the historic cap; plugins are uncapped
@@ -3959,7 +3981,13 @@ impl App {
                     {
                         // v80: the row's mute flag rides into the slot —
                         // the RT/offline passes read it per block.
-                        slots.push(FxSlot::scripted(inst.clone(), desc).with_bypass(*bypass));
+                        // v189: the row's per-consumer SC mask rides too
+                        // (republish = the only publication path).
+                        slots.push(
+                            FxSlot::scripted(inst.clone(), desc)
+                                .with_bypass(*bypass)
+                                .with_sc_srcs(*sc_srcs),
+                        );
                         live.push(Some(inst));
                     } else {
                         live.push(None);
@@ -3976,6 +4004,7 @@ impl App {
                     state,
                     program,
                     bypass,
+                    sc_srcs,
                 } => {
                     // Open lazily (first rebuild after load, or after the
                     // folder rescan dropped a failed load). v16: rows with
@@ -4023,7 +4052,14 @@ impl App {
                     }
                     match entry {
                         Some(e) => {
-                            slots.push(FxSlot::vst(e.clone()).with_bypass(*bypass));
+                            // v189: plugin slots STORE the pick (round-trip
+                            // + union); the audible plugin SC bus is future
+                            // work (docs/SIDECHAIN.md § per-consumer).
+                            slots.push(
+                                FxSlot::vst(e.clone())
+                                    .with_bypass(*bypass)
+                                    .with_sc_srcs(*sc_srcs),
+                            );
                             live.push(None);
                         }
                         None => live.push(None), // keep row/instance alignment
@@ -4047,6 +4083,7 @@ impl App {
             stem: stem.to_string(),
             params: Vec::new(),
             bypass: false,
+            sc_srcs: 0,
         });
         self.rebuild_fx(i);
         self.fx_save_pending = true;
@@ -4058,6 +4095,30 @@ impl App {
             .map(|d| d.name.clone())
             .unwrap_or_else(|| stem.to_string());
         self.status = format!("added \u{201c}{name}\u{201d} to track {} chain", i + 1);
+    }
+
+    /// v189 (MIX-SC-1): the ONE seam for a per-consumer sidechain source
+    /// write — chain slot `k` of track `t` keys EXACTLY from `mask`
+    /// (bit s = track s; 0 = legacy track-level feed, non-zero =
+    /// EXCLUSIVE list — docs/SIDECHAIN.md § per-consumer). The self bit
+    /// is cleared here (the `set_sc_send`/v186 route-seater law). The
+    /// edit rides the row, so `rebuild_fx` republishes the whole chain
+    /// (v80 bypass law) and the engine refreshes the published
+    /// slot-source union; mixer routing is never touched
+    /// (docs/MIXER-ROUTING.md § 9). MIX-SC-2 ships the echo surface
+    /// (chain-window picker + status); the engine-side laws are pinned
+    /// in the audio RT harness.
+    #[allow(dead_code)] // v189: MIX-SC-2 wires this seam into the chain-window picker.
+    fn set_slot_sc_src(&mut self, t: usize, k: usize, mask: u128) {
+        let Some(row) = self.fx_rows.get_mut(t).and_then(|v| v.get_mut(k)) else {
+            return; // no such slot
+        };
+        let m = mask & !(1u128 << t);
+        match row {
+            ChainRow::Script { sc_srcs, .. } | ChainRow::Vst { sc_srcs, .. } => *sc_srcs = m,
+        }
+        self.rebuild_fx(t);
+        self.save_config();
     }
 
     /// v0.12: open a hosted plugin's own editor window, generation-aware.
@@ -5110,6 +5171,7 @@ impl App {
             open_rx: Some(rx),
             program: None,
             bypass: false,
+            sc_srcs: 0,
         });
         let row = self.fx_rows[i].len() - 1;
         self.vst_pending_gui.push((i, row));
@@ -15938,7 +16000,7 @@ impl App {
     /// (stem-or-plugin-name, params, bypass, is_hosted) of one chain row.
     pub(crate) fn mcp05_fx_row(&self, t: usize, r: usize) -> Option<(String, Vec<f32>, bool, bool)> {
         match self.fx_rows.get(t)?.get(r)? {
-            ChainRow::Script { stem, params, bypass } => {
+            ChainRow::Script { stem, params, bypass, .. } => {
                 Some((stem.clone(), params.clone(), *bypass, false))
             }
             ChainRow::Vst { name, params, bypass, .. } => {
@@ -16153,6 +16215,7 @@ impl App {
             state: None,
             program: None,
             bypass: false,
+            sc_srcs: 0,
         });
         self.rebuild_fx(t);
     }
@@ -19714,6 +19777,7 @@ impl App {
                         stem: s.stem.clone(),
                         params: s.params.clone(),
                         bypass: false, // legacy fx list predate per-slot mute
+                        sc_srcs: Vec::new(), // ... and per-slot SC feeds (v189)
                     })
                     .collect()
             };
@@ -19724,10 +19788,12 @@ impl App {
                         stem,
                         params,
                         bypass,
+                        sc_srcs,
                     } => Some(ChainRow::Script {
                         stem,
                         params,
                         bypass,
+                        sc_srcs: crate::config::sc_srcs_to_mask(&sc_srcs),
                     }),
                     ChainSave::Vst {
                         path,
@@ -19738,6 +19804,7 @@ impl App {
                         state,
                         program,
                         bypass,
+                        sc_srcs,
                     } => {
                         let kind = crate::vsthost::VstKind::parse(&kind)?;
                         Some(ChainRow::Vst {
@@ -19750,6 +19817,7 @@ impl App {
                             open_rx: None,
                             program,
                             bypass,
+                            sc_srcs: crate::config::sc_srcs_to_mask(&sc_srcs),
                             state: state.as_deref().and_then(crate::config::b64_decode),
                         })
                     }
@@ -45378,6 +45446,7 @@ mod tests {
         let entry = load.entry;
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: fixture.display().to_string(),
             kind: crate::vsthost::VstKind::V2,
             plugin_id: None,
@@ -45452,6 +45521,7 @@ mod tests {
         let entry = load.entry;
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: fixture.display().to_string(),
             kind: crate::vsthost::VstKind::V3,
             plugin_id: None,
@@ -45540,6 +45610,7 @@ mod tests {
             plugin_id: None,
             name: "v78".into(),
             bypass: false,
+            sc_srcs: 0,
             params: vec![],
             entry: Some(entry.clone()),            state: None,
             open_rx: None,
@@ -45617,6 +45688,7 @@ mod tests {
             .expect("fixture opens");
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: p.display().to_string(),
             kind: crate::vsthost::VstKind::Clap,
             plugin_id: Some("com.slooper.fixture-gain".into()),
@@ -45739,6 +45811,7 @@ mod tests {
         app.editor_probe.insert(App::probe_key(&wolf), (m, false));
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: wolf.clone(),
             kind: crate::vsthost::VstKind::V3,
             plugin_id: None,
@@ -46159,6 +46232,7 @@ mod tests {
         let ctx = egui::Context::default();
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: path.display().to_string(),
             kind: crate::vsthost::VstKind::Clap,
             plugin_id: Some("com.slooper.fixture-gain".into()),
@@ -46214,6 +46288,7 @@ mod tests {
         app.editor_probe.insert(App::probe_key(&wolf), (m, true));
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: wolf.clone(),
             kind: crate::vsthost::VstKind::V3,
             plugin_id: None,
@@ -48211,6 +48286,7 @@ mod tests {
         // on track 7, stock mixer.
         app.fx_rows[0] = vec![ChainRow::Script {
             bypass: false,
+            sc_srcs: 0,
             stem: "LowPass".into(),
             params: vec![0.5, 0.5],
         }];
@@ -57707,6 +57783,7 @@ mod tests {
         let mk_row = |path: String, entry: Option<std::sync::Arc<dyn crate::vsthost::StageEntry>>, program: Option<i32>| {
             ChainRow::Vst {
                 bypass: false,
+                sc_srcs: 0,
                 path,
                 kind: crate::vsthost::VstKind::V2,
                 plugin_id: None,
@@ -57849,6 +57926,7 @@ mod tests {
         let entry = load.entry;
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: fixture.display().to_string(),
             kind: crate::vsthost::VstKind::V2,
             plugin_id: None,
@@ -59176,6 +59254,7 @@ mod tests {
         });
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: "/dev/null".into(),
             kind: crate::vsthost::VstKind::Clap,
             plugin_id: Some("com.slooper.fixture-gain".into()),
@@ -59279,6 +59358,7 @@ mod tests {
         });
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: "/dev/null".into(),
             kind: crate::vsthost::VstKind::Clap,
             plugin_id: None,
@@ -61028,6 +61108,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: "/v74".into(),
             kind: crate::vsthost::VstKind::V2,
             plugin_id: None,
@@ -61834,6 +61915,7 @@ mod tests {
                 stem: (*s).to_string(),
                 params: Vec::new(),
                 bypass: false,
+                sc_srcs: 0,
             });
         }
         app.rebuild_fx(0);
@@ -62084,6 +62166,7 @@ mod tests {
             open_rx: None,
             program: None,
             bypass: false,
+            sc_srcs: 0,
         });
         app.fx_window = Some(0);
         frame(&mut app, &ctx, vec![]);
@@ -62709,6 +62792,7 @@ mod tests {
         app.editor_probe.insert(App::probe_key(&wolf), (m, true));
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: wolf.clone(),
             kind: crate::vsthost::VstKind::V3,
             plugin_id: None,
@@ -63196,7 +63280,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true; // never spawn a live rescan thread in pins
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false }];
+            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0 }];
         frame(&mut app, &ctx, vec![]);
         let r = painted_text_rect(&ctx, &mut app, "TS013CHAIN")
             .expect("the clipped name paints its prefix");
@@ -63231,7 +63315,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true;
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false }];
+            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0 }];
         frame(&mut app, &ctx, vec![]);
         // headless_app's registry HAS space_echo: the row paints its DESC
         // name (loaded, live family) — ~90 px, never clipped.
@@ -63463,6 +63547,7 @@ mod tests {
         frame(app, ctx, vec![]);
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: format!("/{tag}"),
             kind: crate::vsthost::VstKind::V2,
             plugin_id: None,
@@ -66967,6 +67052,7 @@ mod tests {
             open_rx: Some(rx),
             program: None,
             bypass: false,
+            sc_srcs: 0,
         });
     }
 
@@ -67096,6 +67182,7 @@ mod tests {
             stem: "definitely_not_a_stem".into(),
             params: Vec::new(),
             bypass: false,
+            sc_srcs: 0,
         });
         app.add_fx_script(0, "chorus");
         let id = v115_curve(&mut app, "v115prune", "fx:1:0", 0, 0);
@@ -74456,5 +74543,81 @@ mod tests {
         click_pt(&mut app, &ctx, m.center());
         assert_eq!(app.status, "route 2: can't remove the last destination");
         assert!(app.trk_route_master[1], "refusal changed nothing");
+    }
+
+    /// v189 (MIX-SC-1): the App-side seam for per-consumer sidechain
+    /// sources. The ONE write home edits exactly (track, slot), clears
+    /// the self bit, refuses out-of-range targets, and republishes the
+    /// chain (v80 bypass law — `rebuild_fx` hands the live instances
+    /// over; the RT consumption of the published mask is pinned in the
+    /// audio harness, the mixer routing is NEVER touched — that law's
+    /// engine-side pins are `v189_sc_slot_edit_leaves_routing_bitexact`
+    /// / `v189_route_write_leaves_slot_state_bitexact`).
+    #[test]
+    fn v189_seam_set_slot_sc_src_republishes() {
+        let mut app = headless_app("v189seam");
+        let ctx = egui::Context::default();
+        v80_chain_with(&mut app, &ctx, &["compressor", "compressor"]);
+        app.set_slot_sc_src(0, 0, (1u128 << 5) | (1u128 << 0) | (1u128 << 9));
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(
+                *sc_srcs,
+                (1u128 << 5) | (1u128 << 9),
+                "self bit cleared on the way in (set_sc_send law)"
+            ),
+            _ => panic!("script row expected for slot 0"),
+        }
+        // The edit targets (track, slot) EXACTLY — the sibling row is
+        // untouched, so the exclusive law can't leak across slots.
+        match &app.fx_rows[0][1] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 0, "slot 1 unmoved"),
+            _ => panic!("script row expected for slot 1"),
+        }
+        // Out-of-range refusals: no slot 9, no chain on track 7 — no
+        // panic, no row invented.
+        app.set_slot_sc_src(0, 9, 1 << 3);
+        app.set_slot_sc_src(7, 0, 1 << 3);
+        assert_eq!(app.fx_rows[0].len(), 2, "refusal adds no row");
+        // The edit rode the republish: the rebuilt chain is live in the
+        // App mirror (instances for BOTH slots, row count preserved).
+        assert_eq!(app.fx_live[0].len(), 2, "chain republished");
+    }
+
+    /// v189 (MIX-SC-1): project round-trip of a per-slot pick —
+    /// seam -> save_config -> `Config::track_chain` (sorted u8 wire list
+    /// on the Fx row) -> the boot loader's `chain_row_from_save`
+    /// (exactly the conversion App::new runs over `cfg.chain()`), back
+    /// to the row's mask. What a restart shows.
+    #[test]
+    fn v189_slot_sc_srcs_save_load_round_trip() {
+        let mut app = headless_app("v189rt");
+        let ctx = egui::Context::default();
+        v80_chain_with(&mut app, &ctx, &["compressor"]);
+        app.set_slot_sc_src(0, 0, (1u128 << 40) | (1u128 << 7));
+        app.save_config();
+        let cfg = crate::config::Config::load();
+        let saved = cfg
+            .track_chain
+            .first()
+            .and_then(|v| v.first())
+            .expect("chain row saved");
+        match saved {
+            crate::config::ChainSave::Fx { sc_srcs, .. } => {
+                assert_eq!(*sc_srcs, vec![7u8, 40], "sorted u8 wire list");
+            }
+            other => panic!("expected the Fx row, got {other:?}"),
+        }
+        let back = chain_row_from_save(saved).expect("row loads back");
+        match back {
+            ChainRow::Script { sc_srcs, stem, .. } => {
+                assert_eq!(stem, "compressor");
+                assert_eq!(
+                    sc_srcs,
+                    (1u128 << 7) | (1u128 << 40),
+                    "mask survives save + load bit-for-bit"
+                );
+            }
+            _ => panic!("script row expected after load"),
+        }
     }
 }
