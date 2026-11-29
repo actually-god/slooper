@@ -4115,11 +4115,11 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
     /// test: frame k sounds at sample k, the voice dies at `len - 1`
     /// (the interpolation-pair bound), then silence.
     fn v190_assert_baseline(x: &[f32]) {
-        for k in 0..4800 {
-            assert_eq!(x[k], k as f32, "untouched render must play frame {k}");
+        for (k, &v) in x.iter().enumerate().take(4800) {
+            assert_eq!(v, k as f32, "untouched render must play frame {k}");
         }
-        for k in 4800..x.len() {
-            assert_eq!(x[k], 0.0, "untouched one-shot must be silent past {k}");
+        for (k, &v) in x.iter().enumerate().skip(4800) {
+            assert_eq!(v, 0.0, "untouched one-shot must be silent past {k}");
         }
     }
 
@@ -4140,12 +4140,12 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // Start-frame selection: the voice's FIRST sample is frame 480 —
         // the attack region never sounds (full[0] is frame 0: non-vacuity).
         assert_eq!(cut[0], 480.0, "voice must start at the attack frame");
-        for k in 0..(3840 - 480) {
-            assert_eq!(cut[k], (480 + k) as f32, "trimmed render must play window frame {}", 480 + k);
+        for (k, &v) in cut.iter().enumerate().take(3840 - 480) {
+            assert_eq!(v, (480 + k) as f32, "trimmed render must play window frame {}", 480 + k);
         }
         // Effective end: frame 3840 (the first cut frame) NEVER sounds.
-        for k in (3840 - 480)..24_000 {
-            assert_eq!(cut[k], 0.0, "tail cut must silence past frame 3840 @{k}");
+        for (k, &v) in cut.iter().enumerate().skip(3840 - 480) {
+            assert_eq!(v, 0.0, "tail cut must silence past frame 3840 @{k}");
         }
         assert_ne!(full[3840], 0.0, "non-vacuity: the untouched render reaches that frame");
     }
@@ -4187,12 +4187,12 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let out = v190_render_held(&reg);
         set_host_loops(Arc::new(vec![]));
         set_host_trims(Arc::new(vec![]));
-        for k in 0..24_000 {
-            assert_eq!(out[k], (480 + (k % 3360)) as f32, "loop must wrap inside [480,3840) @{k}");
+        for (k, &v) in out.iter().enumerate() {
+            assert_eq!(v, (480 + (k % 3360)) as f32, "loop must wrap inside [480,3840) @{k}");
         }
         // The frame values PROVE the loop never reached into the cut
         // tail: no output sample ever played frame 3840 or beyond.
-        assert!(out.iter().all(|&v| v >= 480.0 && v < 3840.0), "loop frames stay inside the window");
+        assert!(out.iter().all(|&v| (480.0..3840.0).contains(&v)), "loop frames stay inside the window");
     }
 
     #[test]
