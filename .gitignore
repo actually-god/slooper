@@ -22,3 +22,4 @@ tests/fixtures/gnull-home/
 # gate_*.log @ v153). Scoped to the repo root by the leading slash, so
 # nested logs (target/test-logs/ and friends) are untouched.
 /*.log
+/logs/
