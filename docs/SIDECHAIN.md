@@ -116,6 +116,41 @@ live one-block detector lag cannot be reproduced without knowing the RT
 block size and is not part of what the user hears "as mixed"). Live and
 export therefore duck identically.
 
+## Per-consumer sidechain sources (v189, MIX-SC-1)
+
+Every chain SLOT may pick its OWN source tracks, independent of the
+track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
+§ 9 — a routing change NEVER moves a sidechain feed):
+
+* `FxSlot::sc_srcs: u128` — bit s set = track s keys THIS slot.
+  **Empty (0) = the legacy track-level feed, bit-exact** (the slot reads
+  the track's sidechain row exactly as before v189). **Non-zero =
+  EXCLUSIVE**: the track-level send mask contributes nothing to that
+  slot; the effect hears exactly its own source list.
+* The per-consumer row applies the SAME laws as the track row: tap
+  post sender pan/gain and mute/volume-independent (v95), the sender's
+  v99 send gain/pan fold, the v97 per-pair receive level, summed per
+  block with the same one-block detector lag. A source keyed into both
+  a track row and a slot row contributes the identical scaled tap to
+  both. `Engine::sc_src_mask()` ORs a published slot-source union, so
+  a muted source feeding only a SLOT still renders and keys it (v95
+  gate). `sc_has_incoming(t)` reports any incoming key for the UI.
+* Engine seam: `Engine::set_sc_slot_src(t, k, mask)` (reads:
+  `sc_slot_src`, `sc_has_incoming`); the App seam is `set_slot_sc_src`.
+  Every write rides the whole-chain republish (v80 bypass law) —
+  removal/reorder remaps for free because the row IS the slot.
+* RT: per-slot edges live in parallel grow-once edge tables (source,
+  target track, target slot, receive level → folded scale). Chains are
+  unbounded, so an append can NEVER be refused (the v117 no-silent-cap
+  law, pinned for the slot tables too).
+* Persistence: `ChainSave::Fx/Vst.sc_srcs: Vec<u8>` (sorted indices,
+  serde-default — old projects load empty = bit-exact legacy behavior).
+  The row format is shared by project saves, `Config.track_chain` and
+  track templates, so all three round-trip the pick.
+* **Plugins**: a plugin slot STORES its pick (it persists and republishes
+  like a script slot), but the audible plugin SC bus is future work —
+  until then the mask on a VST row is inert plumbing (see Limitations).
+
 ## Mixer integration
 
 * The chain window has a **Sidechain in** picker: all track numbers,
@@ -150,7 +185,9 @@ export therefore duck identically.
 * **Plugins**: VST3/VST2 sidechain inputs (`BusInfo` sidechain bus, extra
   JACK input ports fed from the same bus) are not wired yet — the SC bus
   currently feeds scripted effects only. The mixer model is identical
-  either way, so plugin support is plumbing, not redesign.
+  either way, so plugin support is plumbing, not redesign. v189: plugin
+  slots already STORE a per-consumer source pick; feeding it audibly is
+  the remaining plumbing.
 * The bus is mono (post-pan downmix factor per the tap law above) — the
   v99 send pan is therefore the documented mono fold of that same law:
   until a stereo key consumer exists it is a key-level trim, ±0…−3 dB.
