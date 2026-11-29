@@ -254,7 +254,7 @@ pub fn curve_nodes<'a>(curves: &'a [NamedXfCurve], name: &str) -> Option<&'a [Xf
 /// FINAL new name, or `None` when `old` names no entry. Caller keeps the
 /// selection following (rename can never strand a selection, § 5) — see
 /// `config::SamplerMapSave::rename_xf_curve`.
-pub fn rename_curve(curves: &mut Vec<NamedXfCurve>, old: &str, raw_new: &str) -> Option<String> {
+pub fn rename_curve(curves: &mut [NamedXfCurve], old: &str, raw_new: &str) -> Option<String> {
     let idx = curves.iter().position(|c| c.name == old)?;
     // Uniqueness ignores the entry being renamed (renaming "a" to "a" is
     // a no-op, not a collision with itself).
@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(rename_curve(&mut lib, "raw", "soft hold").as_deref(), Some("soft hold 4"), "rename collides -> suffix");
         assert!(curve_nodes(&lib, "soft hold 4").unwrap().len() == 3, "nodes survive rename");
         assert!(curve_nodes(&lib, "raw").is_none());
-        assert_eq!(delete_curve(&mut lib, "raw"), false);
+        assert!(!delete_curve(&mut lib, "raw"), "second delete = not found");
         assert!(delete_curve(&mut lib, "soft hold 4"));
         assert_eq!(lib.len(), 4);
         assert_eq!(curve_nodes(&lib, "soft hold").unwrap().len(), 3);

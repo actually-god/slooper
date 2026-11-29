@@ -157,10 +157,11 @@ pub struct SynthHostV1 {
     /// (at most `max`). `n == 0` means no custom curve is in effect:
     /// evaluate the built-in table instead (a dangling selection
     /// degrades to `linear` — never panic, never silence, § 4). The
-    /// node `c` curvature follows the automation-manager law: 0 = line,
-    /// + = soft arrival at THIS node, − = rushing arrival. Call it
-    /// whenever you poll the map — the table can change while the map
-    /// bits stay identical (an in-place edit keeps its name selected).
+    /// node `c` curvature follows the automation-manager law: `0` =
+    /// line, `+` = soft arrival at THIS node, `−` = rushing arrival.
+    /// Call it whenever you poll the map — the table can change while
+    /// the map bits stay identical (an in-place edit keeps its name
+    /// selected).
     /// Valid synchronously inside any callback, like `load_asset`.
     pub load_xf: extern "C" fn(nodes: *mut XfNodeV1, max: u32) -> u32,
 }
