@@ -18,23 +18,9 @@ I've tried to ensure documentation exists everywhere both in code and for the pr
 If you have ideas you think would be good to implement on the wider
 application, either make a PR or an issue in Github.
 
-**Statement on AI:** I firmly believe in 3 things:
+**Statement on AI:** I firmly believe that AI should not be used to create art or music; why should we want this amazing tool to replace the thing we like doing most, instead of freeing up time from menial tasks so we can do that thing more? That said, it's a fantastic tool for assisting and performing menial or repetitive tasks.
 
-1. Ethically and morally, using AI to directly create any form of art
-   (pictures, videos, music, etc) is dubious at best. This does not mean I
-   think AI can't be used for tools related to art; a great example of
-   this is CorridorKey.
-2. The environmental and economic effects of data centers should be
-   personally avoided when possible.
-3. It's silly to avoid AI as a tool when performing repetitive, deterministic,
-   and boring tasks.
-
-With these in mind, this project:
-
-1. Contains no art or samples created by AI (icon was made by an artist friend)
-2. Was only built on a local, open source model (Qwen 3.8 Flash Next and 27B);
-   no frontier model ever touched this project.
-3. Was built almost exclusively with AI.
+With this in mind, this project contains no art or samples created by AI (icon was made by an artist friend). While it contains an MCP, I only ever built and tested it as a menial assistant (like assigning samples into the sampler, organizing assets, etc.). This project was almost exclusively coded by Qwen 3.8 Flash Next (and a bit 27B).
 
 Anyways, hope everyone enjoys!
 

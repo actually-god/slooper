@@ -6114,6 +6114,25 @@ impl App {
                     .collect(),
             );
             crate::synth::set_host_loops(loops);
+            // v190 (card t_22ddd221): attack/tail trims ride the same
+            // push (same id-indexing rule; host_load_loop folds the loop
+            // region into the trim window, so the two tables must move
+            // together — never a new window under a stale region).
+            let trims: Arc<Vec<crate::synth::HostTrim>> = Arc::new(
+                self.assets
+                    .iter()
+                    .map(|a| {
+                        self.sample_edits
+                            .get(&a.path.to_string_lossy().into_owned())
+                            .map(|e| crate::synth::HostTrim {
+                                attack_ms: e.attack_offset_ms,
+                                tail_ms: e.tail_cut_ms,
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+            );
+            crate::synth::set_host_trims(trims);
         }
         let arr = Arc::new(self.arr.clone());
         let len = self.total_len();
