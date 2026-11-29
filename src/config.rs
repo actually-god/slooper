@@ -341,6 +341,11 @@ pub enum ChainSave {
         /// un-muted.
         #[serde(default)]
         bypass: bool,
+        /// v189 (MIX-SC-1): per-consumer sidechain source tracks for THIS
+        /// slot (sorted track indices; empty = the legacy track-level
+        /// feed). Additive key — old files load empty.
+        #[serde(default)]
+        sc_srcs: Vec<u8>,
     },
     /// In-process hosted plugin (VST2/VST3/CLAP).
     Vst {
@@ -366,7 +371,33 @@ pub enum ChainSave {
         /// v80 (TS-005): per-slot mute (additive, like `program`).
         #[serde(default)]
         bypass: bool,
+        /// v189 (MIX-SC-1): per-consumer sidechain sources for this slot
+        /// (see `ChainSave::Fx::sc_srcs`). Plugin slots STORE the pick;
+        /// the audible plugin SC bus is future work (docs/SIDECHAIN.md).
+        #[serde(default)]
+        sc_srcs: Vec<u8>,
     },
+}
+
+/// v189 (MIX-SC-1): slot source mask → persisted sorted index list.
+/// The row form is a list (like `track_routes`), never a number — a
+/// u128 mask would serialize as an unreadable giant and hide bad data.
+pub fn sc_srcs_from_mask(m: u128) -> Vec<u8> {
+    let mut m = m;
+    let mut v = Vec::new();
+    while m != 0 {
+        v.push(m.trailing_zeros() as u8);
+        m &= m - 1;
+    }
+    v
+}
+
+/// v189: mask from a persisted list. Entries outside the track domain
+/// (>= 128) drop at load — the same normalization `track_routes` applies.
+pub fn sc_srcs_to_mask(v: &[u8]) -> u128 {
+    v.iter()
+        .filter(|s| **s < 128)
+        .fold(0u128, |m, &s| m | (1u128 << s))
 }
 
 /// v61 (S12): ONE named track template — the complete instrument setup
@@ -1201,6 +1232,9 @@ impl Config {
                         s.iter()
                             .map(|f| ChainSave::Fx {
                                 bypass: false, // legacy single-fx rows were never muted
+                                // v189: legacy rows never carried a
+                                // per-slot feed (track-level only).
+                                sc_srcs: Vec::new(),
                                 stem: f.stem.clone(),
                                 params: f.params.clone(),
                             })
@@ -1210,6 +1244,7 @@ impl Config {
                 if let Some(Some(vs)) = self.track_vst.get(i) {
                     v.push(ChainSave::Vst {
                         bypass: false, // legacy single-VST rows were never muted
+                        sc_srcs: Vec::new(), // v189: nor a per-slot feed
                         plugin_id: None,
                         path: vs.path.clone(),
                         kind: vs.kind.clone(),
@@ -1962,6 +1997,7 @@ mod tests {
     fn v34_chainsave_clap_carries_plugin_id() {
         let c = ChainSave::Vst {
             bypass: false,
+            sc_srcs: Vec::new(),
             path: "/home/u/.clap/Camshaft.clap".into(),
             kind: "CLAP".into(),
             plugin_id: Some("com.azuriteid.camshaft.comppressor".into()),
@@ -2009,6 +2045,7 @@ mod tests {
     fn v22_chainsave_vst_state_roundtrip() {
         let c = ChainSave::Vst {
             bypass: false,
+            sc_srcs: Vec::new(),
             plugin_id: None,
             path: "/host/thing.vst3".into(),
             kind: "VST3".into(),
@@ -2043,6 +2080,7 @@ mod tests {
     fn v62_program_config_serde() {
         let c = ChainSave::Vst {
             bypass: false,
+            sc_srcs: Vec::new(),
             path: "/p/x.so".into(),
             kind: "VST2".into(),
             plugin_id: None,
@@ -2094,6 +2132,7 @@ mod tests {
             state: None,
             program: None,
             bypass: true,
+            sc_srcs: Vec::new(),
         };
         let j = serde_json::to_string(&c).unwrap();
         assert!(j.contains("\"bypass\":true"), "muted lands in JSON: {j}");
@@ -2112,11 +2151,62 @@ mod tests {
             stem: "crush".into(),
             params: vec![],
             bypass: true,
+            sc_srcs: Vec::new(),
         };
         match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
             ChainSave::Fx { bypass, .. } => assert!(bypass, "fx variant round-trips too"),
             _ => unreachable!(),
         }
+    }
+
+    /// v189 (MIX-SC-1): the per-consumer sidechain source list persists
+    /// as an ADDITIVE key on BOTH ChainSave shapes — round-trip keeps it,
+    /// legacy files (key absent) load EMPTY (= the bit-exact legacy
+    /// track-level feed), no format bump. The mask<->list helpers own
+    /// the wire shape (sorted indices, out-of-domain entries dropped).
+    #[test]
+    fn v189_sc_srcs_serde_roundtrip() {
+        let c = ChainSave::Vst {
+            plugin_id: None,
+            path: "/p/sc.vst3".into(),
+            kind: "VST3".into(),
+            name: "ScPick".into(),
+            params: vec![],
+            state: None,
+            program: None,
+            bypass: false,
+            sc_srcs: vec![2, 7, 127],
+        };
+        let j = serde_json::to_string(&c).unwrap();
+        assert!(j.contains("\"sc_srcs\":[2,7,127]"), "pick lands in JSON: {j}");
+        match serde_json::from_str::<ChainSave>(&j).unwrap() {
+            ChainSave::Vst { sc_srcs, .. } => assert_eq!(sc_srcs, vec![2, 7, 127], "round-trip"),
+            _ => unreachable!(),
+        }
+        // Legacy shape: strip the key — old files load empty.
+        let mut v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        v.as_object_mut().unwrap().remove("sc_srcs");
+        match serde_json::from_str::<ChainSave>(&v.to_string()).unwrap() {
+            ChainSave::Vst { sc_srcs, .. } => assert!(sc_srcs.is_empty(), "old files load empty"),
+            _ => unreachable!(),
+        }
+        let f = ChainSave::Fx {
+            stem: "crush".into(),
+            params: vec![],
+            bypass: false,
+            sc_srcs: vec![0, 40],
+        };
+        match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
+            ChainSave::Fx { sc_srcs, .. } => assert_eq!(sc_srcs, vec![0, 40], "fx variant too"),
+            _ => unreachable!(),
+        }
+        // The helpers own the wire shape: mask -> sorted list -> mask,
+        // full domain, and out-of-domain entries (>= 128) drop at load.
+        let m = (1u128 << 0) | (1u128 << 7) | (1u128 << 127);
+        assert_eq!(sc_srcs_from_mask(m), vec![0, 7, 127]);
+        assert_eq!(sc_srcs_to_mask(&sc_srcs_from_mask(m)), m);
+        assert_eq!(sc_srcs_to_mask(&[3, 128, 200]), 1u128 << 3, "junk indices drop");
+        assert_eq!(sc_srcs_from_mask(0).len(), 0, "empty mask = legacy feed");
     }
 
     /// v103 (card t_62c5a14e): the per-track bend-range table is
