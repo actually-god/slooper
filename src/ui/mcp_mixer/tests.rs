@@ -598,7 +598,7 @@ fn v197_mcp_mixer_route() {
     assert!(!app.trk_route_master[0], "master off + bus stays off");
     // ...and [] normalizes to master-only (the seam's never-empty law).
     structured(&mut app, "mixer.set", json!({"track":0,"control":"route","value":[]}));
-    assert!(app.trk_route_master[0], "empty set becomes {MASTER}, never silent");
+    assert!(app.trk_route_master[0], "empty set becomes {{MASTER}}, never silent");
     // Refusals change nothing: self, out-of-range, cycle (§ 6.2 edit-time).
     let e = is_error(&mut app, "mixer.set", json!({"track":3,"control":"route","value":[3]}));
     assert_eq!(e["error"], "out_of_range");
@@ -607,7 +607,7 @@ fn v197_mcp_mixer_route() {
     assert_eq!(e["error"], "out_of_range");
     structured(&mut app, "mixer.set", json!({"track":4,"control":"route","value":[3]}));
     let e = is_error(&mut app, "mixer.set", json!({"track":3,"control":"route","value":[4]}));
-    assert_eq!(e["error"], "invalid", "a cycle-closing edge is an invalid edit");
+    assert_eq!(e["error"], "invalid_params", "a cycle-closing edge is an invalid edit");
     assert_eq!(app.trk_route[3], 0, "the cycle edge changed nothing");
     // R9 readback through the shared row surface (mixer.get returns the
     // row FLAT — mixer_row is the response body itself).
