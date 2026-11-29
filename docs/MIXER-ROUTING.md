@@ -241,6 +241,17 @@ checks and never detects.**
   source picker, so users carry one interaction across both features.
   Cycle-disqualified entries are disabled + tooltip (§ 6.2). Removing the
   last entry is refused (§ 7).
+  *v197 implementation notes (shipped reality, v197 pins v197_*):*
+  short strips fold the control into the `… more` popup as an INLINE
+  Route section — nested `Popup::menu` pairs cannot coexist in egui
+  0.36 (the child tears both down the frame it opens), but the section
+  hosts the SAME shared item renderer, so the interaction language and
+  the one-implementation rule hold at every strip height; mid-height
+  strips ride a compact `R<n>` badge-button (the badge doubles as the
+  control). Echo lines name destinations as `master` / `track N`
+  (1-based, matching the popup labels) rather than `bus N`, since
+  "bus" could read as bus-index — the raw-ids intent (no internal
+  indices leaked) is preserved.
 * **Fan-out state visible at a glance (MIX-RT-2 AC):** the strip shows a
   compact `R<n>` badge (ASCII, e.g. `R2`) whenever the destination set is
   non-default, hover-text listing the destinations in full. No new lane
