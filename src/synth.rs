@@ -187,7 +187,9 @@ pub struct HostLoop {
 /// region is a click-machine (or degenerate at high pitch rates); the
 /// clamp widens instead of dropping the loop. LP-3 sizes its seam
 /// crossfade from the region span, so this is also the floor below which
-/// that crossfade must no-op.
+/// that crossfade must no-op (the seam's own floors live at the single
+/// home `SEAM_XF_*` in `synths/sampler.rs`, which is stricter: it
+/// requires span >= 2x this floor before blending).
 pub const MIN_LOOP_FRAMES: f64 = 32.0;
 
 static HOST_LOOPS: RwLock<Option<Arc<Vec<HostLoop>>>> = RwLock::new(None);
