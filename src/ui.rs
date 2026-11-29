@@ -71517,18 +71517,23 @@ mod tests {
     #[test]
     fn v178_smap_echo_slot_ops() {
         let (mut app, ctx) = v56_open_sampler_map("v178smapecho");
-        let xf = galley_at(&mut app, &ctx, "crossfade")
-            .expect("mode row")
-            .center();
+        // v196 re-target: EXACT chip galley match — the v196 empty-state
+        // copy ("no crossfade presets …") and the drag-help both contain
+        // the substring, and a substring probe now clicks my row label.
+        let xf = galley_centers(&mut app, &ctx, "crossfade", true)
+            .into_iter()
+            .next()
+            .expect("mode row");
         click_pt(&mut app, &ctx, xf);
         assert!(
             app.status.contains("mode") && app.status.contains("crossfade"),
             "mode toggle must echo: {:?}",
             app.status
         );
-        let hc = galley_at(&mut app, &ctx, "hard cutoff")
-            .expect("mode row")
-            .center();
+        let hc = galley_centers(&mut app, &ctx, "hard cutoff", true)
+            .into_iter()
+            .next()
+            .expect("mode row");
         click_pt(&mut app, &ctx, hc);
         assert!(
             app.status.contains("hard cutoff"),
