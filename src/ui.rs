@@ -1742,6 +1742,11 @@ pub struct App {
     /// them (docs/MIXER-ROUTING.md). Disjoint from `sc_send` (§ 9).
     trk_route: [u128; MAX_LOOPS],
     trk_route_master: [bool; MAX_LOOPS],
+    /// v197 (MIX-RT-2): the last destination accepted in a Route popup —
+    /// the anchor a Shift+click EXTENDS a run from (§ 10's t_d4479e3d
+    /// language). View state, never persisted: `(track, slot)` where
+    /// slot 0 = master and slot d+1 = track d.
+    route_anchor: Option<(usize, u8)>,
     /// v97 (sc-4): sidechain RECEIVE level per route, target-major index
     /// `t * MAX_LOOPS + s` (linear amplitude). Mirrors the engine `sc_recv`
     /// atomics; only non-unity entries persist (sparse config save).
@@ -2790,6 +2795,7 @@ impl App {
             // projects rewrite the whole table on load (apply_load).
             trk_route: [0u128; MAX_LOOPS],
             trk_route_master: [true; MAX_LOOPS],
+            route_anchor: None,
             sc_recv_gain,
             sc_out_gain,
             sc_out_pan,
@@ -3829,6 +3835,88 @@ impl App {
             }
         }
         self.backend.engine.set_track_route(t, mask, master);
+    }
+
+    /// v197 (MIX-RT-2): the ONE interaction home for a Route-popup click
+    /// (docs/MIXER-ROUTING.md § 10, the t_d4479e3d language): plain or
+    /// Ctrl/Cmd-click TOGGLES one destination; Shift+click EXTENDS a run —
+    /// turns ON every entry from the last-touched anchor through this one
+    /// inclusive. Slot order: 0 = master, d+1 = track d (the popup never
+    /// lists the sender itself; the run walk skips it too — a track never
+    /// routes to itself, § 6.1). The set is NEVER empty (§ 7): removing
+    /// the last destination is REFUSED, with the refusal echoed. Every
+    /// accepted change rides the `set_track_route` seam (the one write
+    /// home) and writes exactly ONE status line naming raw ids (ts-018
+    /// echo law; the § 10 examples `route 3 → master off`,
+    /// `route 3 → track 1 on` — "bus" reads "track" on screen, same ids).
+    fn route_apply_toggle(&mut self, t: usize, slot: u8, shift: bool) {
+        if t >= MAX_LOOPS || slot as usize > MAX_LOOPS {
+            return; // no such track / no such slot
+        }
+        let (mut m, mut master) = (self.trk_route[t], self.trk_route_master[t]);
+        // A Shift+click extends from the anchor (same track only); a run
+        // without one behaves as a single entry.
+        let run: Vec<u8> = if shift {
+            match self.route_anchor {
+                Some((at, a)) if at == t => (a.min(slot)..=a.max(slot)).collect(),
+                _ => vec![slot],
+            }
+        } else {
+            vec![slot]
+        };
+        let set_size = master as u32 + m.count_ones();
+        let mut names: Vec<String> = Vec::new();
+        let mut turning_off = false;
+        let mut removals = 0u32;
+        for &s in &run {
+            let cur = if s == 0 {
+                master
+            } else {
+                let d = (s - 1) as usize; // slot 1 == track 0
+                d == t || m & (1u128 << d) != 0 // a self slot reads ON: never toggled
+            };
+            // Plain/Ctrl click toggles; a Shift run is purely additive.
+            let want = if shift { true } else { !cur };
+            if want == cur {
+                continue; // no-op entries change nothing and echo nothing
+            }
+            if !want {
+                if set_size - removals <= 1 {
+                    self.status =
+                        format!("route {}: can't remove the last destination", t + 1);
+                    return; // § 7: state untouched, refusal is the answer
+                }
+                removals += 1;
+                turning_off = true;
+            }
+            if s == 0 {
+                master = true;
+            } else {
+                m |= 1u128 << (s - 1) as usize;
+            }
+            names.push(if s == 0 {
+                "master".to_string()
+            } else {
+                format!("track {s}") // slot s == 1-based track id
+            });
+        }
+        if names.is_empty() {
+            return; // never echo a state change that did not happen
+        }
+        self.set_track_route(t, m, master);
+        if !shift {
+            self.route_anchor = Some((t, slot));
+        }
+        self.status = format!(
+            "route {} \u{2192} {} {}",
+            t + 1,
+            names.join(" + "),
+            if turning_off {
+                "off"
+            } else {
+                "on"
+            }
+        );
     }
 
     /// Rebuild loop `i`'s live effect chain from its window rows and hand it
@@ -27853,7 +27941,7 @@ const MIX_STRIP_CONTENT_W: f32 = 375.0;
 /// `available_height() - reserve` while unscrolled, but scroll-stable:
 /// a per-column vertical shift must not resize faders mid-gesture.
 const MIX_COL_FH_TOP: f32 = 60.0;
-const MIX_COL_FH_RESERVE: f32 = 140.0;
+const MIX_COL_FH_RESERVE: f32 = 158.0;
 /// v184: the shortest page that still shows one column's full content
 /// (top rows + the 56 pt minimum fader + reserve). A shorter page makes
 /// `row_h` the viewport and the vertical scroll axis lives (R2/R3); a
@@ -28203,7 +28291,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     });
     // Reserve the rows that come AFTER the faders: dB readouts (14) +
     // pan slider (18) + pan readout (14) + send gain row (18) + send pan
-    // row (18) [v99] + chips (20) + spacing slack.
+    // row (18) [v99] + chips (20) + route row (18) [v197] + spacing slack.
     // v184 (MIX-SCR-1): faders budget from the VIEWPORT height (row_h),
     // not the flow cursor: with the per-column vertical scroll the rect
     // starts above the viewport and grows, so available_height() would
@@ -28438,6 +28526,11 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             app.synth_pick = Some(t);
         }
     });
+    // v197 (MIX-RT-2): routing row — dock-strip parity (§ 10: routing is
+    // a mixer concern and BOTH mixer surfaces share the ONE renderer).
+    // A fixed row: the column's fader budget accounts for it via the
+    // v197 MIX_COL_FH_RESERVE bump, so nothing below the faders clips.
+    route_row(ui, app, t);
     // Geometry for pins (index = track; the v63 SeGeom pattern).
     app.mix_geom.head.push(head.rect);
     app.mix_geom.fader.push(rv.rect);
@@ -28622,6 +28715,181 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         y += th + TRACK_SEP_HIT;
     }
     let _ = ui.allocate_exact_size(base.size(), Sense::hover());
+}
+
+/// v197 (MIX-RT-2): would enabling destination `d` for sender `s` close a
+/// cycle? True iff `s` is reachable from `d` through the CURRENT mirror
+/// routes (§ 6.2 — the candidate edge is the "plus the edit"; master has
+/// no onward edges, so a master destination never disqualifies). Reads
+/// only what the `set_track_route` seam writes, so it can never disagree
+/// with what the RT materializes.
+fn route_closes_cycle(app: &App, s: usize, d: usize) -> bool {
+    let mut seen = [false; MAX_LOOPS];
+    let mut stack: Vec<usize> = vec![d];
+    seen[d] = true;
+    while let Some(n) = stack.pop() {
+        let mut mask = app.trk_route[n];
+        while mask != 0 {
+            let b = 127 - mask.leading_zeros() as usize;
+            mask &= !(1u128 << b);
+            if b == s {
+                return true;
+            }
+            if !seen[b] {
+                seen[b] = true;
+                stack.push(b);
+            }
+        }
+    }
+    false
+}
+
+/// v197 (MIX-RT-2): the § 10 badge law — `R<n>` (n = |destination set|,
+/// master included) whenever the set is NOT the default {master}; the
+/// default yields None so no badge ever paints on an untouched strip.
+fn route_badge(app: &App, t: usize) -> Option<(u32, String)> {
+    let m = app.trk_route[t];
+    if app.trk_route_master[t] && m == 0 {
+        return None;
+    }
+    let n = app.trk_route_master[t] as u32 + m.count_ones();
+    Some((n, format!("R{n}")))
+}
+
+/// v197 (MIX-RT-2): the full destination list as hover text ("hover-text
+/// listing the destinations in full", § 10) — live names plus an honest
+/// count for destinations on tracks hidden by the track-count control
+/// (their routes still ride, like every other per-track table).
+fn route_hover(app: &App, t: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if app.trk_route_master[t] {
+        parts.push("master".to_string());
+    }
+    for d in 0..app.n_tracks {
+        if d != t && app.trk_route[t] & (1u128 << d) != 0 {
+            parts.push(format!("Track {}", d + 1));
+        }
+    }
+    let hidden = if app.n_tracks >= MAX_LOOPS {
+        0
+    } else {
+        (app.trk_route[t] >> app.n_tracks).count_ones()
+    };
+    let where_ = if parts.is_empty() {
+        "nowhere yet".to_string()
+    } else if parts.len() == 1 && parts[0] == "master" && hidden == 0 {
+        "master only (default)".to_string()
+    } else {
+        let mut s = parts.join(" + ");
+        if hidden > 0 {
+            s.push_str(&format!(" + {hidden} hidden-track destination(s)"));
+        }
+        s
+    };
+    format!(
+        "route: sends to {where_} \u{b7} click to edit \u{b7} click toggles \
+         a destination \u{b7} Shift+click turns a run on \u{b7} candidates \
+         that would close a cycle are disabled \u{b7} audible next block"
+    )
+}
+
+/// v197 (MIX-RT-2): the ONE Route popup body — shared by the strip row,
+/// the compact fold and the mix-page column so the surfaces cannot drift.
+/// Master first, then every other live track (§ 10); CloseOnClickOutside
+/// keeps the popup open for multi-toggles (the v47 TextEdit-class trap —
+/// the default CloseOnClick would eat the first click inside).
+fn route_popup(resp: &egui::Response, app: &mut App, t: usize) {
+    egui::Popup::menu(resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let m_on = app.trk_route_master[t];
+            let mr = ui
+                .selectable_label(m_on, "Master")
+                .on_hover_text(if m_on {
+                    "destination: master out \u{b7} currently ON \u{b7} click toggles \u{b7} Shift+click turns a run on"
+                } else {
+                    "destination: master out \u{b7} click toggles \u{b7} Shift+click turns a run on"
+                });
+            if mr.clicked() {
+                let sh = ui.input(|i| i.modifiers.shift);
+                app.route_apply_toggle(t, 0, sh);
+            }
+            ui.separator();
+            for d in 0..app.n_tracks.min(MAX_LOOPS) {
+                if d == t {
+                    continue; // a track never routes to itself (§ 6.1)
+                }
+                let on = app.trk_route[t] & (1u128 << d) != 0;
+                let cyc = route_closes_cycle(app, t, d);
+                let hover = if cyc {
+                    format!(
+                        "disabled: would create a cycle with track {} \u{b7} \
+                         track {} already feeds this one (directly or through \
+                         another bus)",
+                        d + 1,
+                        d + 1
+                    )
+                } else if on {
+                    format!(
+                        "destination: Track {} \u{b7} currently ON \u{b7} click \
+                         toggles \u{b7} Shift+click turns a run on",
+                        d + 1
+                    )
+                } else {
+                    format!(
+                        "destination: Track {} \u{b7} click toggles \u{b7} \
+                         Shift+click turns a run on",
+                        d + 1
+                    )
+                };
+                let inner = ui.add_enabled_ui(!cyc, |ui| {
+                    ui.selectable_label(on, format!("Track {}", d + 1))
+                        .on_hover_text(hover)
+                        .clicked()
+                });
+                if inner.inner {
+                    let sh = ui.input(|i| i.modifiers.shift);
+                    app.route_apply_toggle(t, (d + 1) as u8, sh);
+                }
+            }
+        });
+}
+
+/// v197 (MIX-RT-2): the routing row of a mixer strip / mix-page column —
+/// the `Route` button plus the `R<n>` fan-out badge when the set is
+/// non-default (§ 10: visible at a glance; the badge hover lists the
+/// destinations in full).
+fn route_row(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    ui.horizontal(|ui| {
+        let btn = ui.small_button("Route").on_hover_text(route_hover(app, t));
+        if btn.clicked() {
+            route_popup(&btn, app, t);
+        }
+        if let Some((_, badge)) = route_badge(app, t) {
+            ui.add(egui::Label::new(
+                RichText::new(badge)
+                    .monospace()
+                    .strong()
+                    .color(crate::kit::Kit::of(ui.visuals()).accent),
+            ))
+            .on_hover_text(route_hover(app, t));
+        }
+    });
+}
+
+/// v197 (MIX-RT-2): the compact fold of `route_row` for strips that
+/// cannot afford a whole row — the badge doubles as the button (its label
+/// keeps the at-a-glance law even folded); opens the SAME popup.
+fn route_compact(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    let label = route_badge(app, t)
+        .map(|(_, b)| b)
+        .unwrap_or_else(|| "R".to_string());
+    let btn = ui
+        .small_button(RichText::new(label).monospace())
+        .on_hover_text(route_hover(app, t));
+    if btn.clicked() {
+        route_popup(&btn, app, t);
+    }
 }
 
 fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
@@ -28879,6 +29147,15 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         level_row(ui, app, t, KIND_PAN);
         strip_fx_row(ui, app, t);
         strip_synth_row(ui, app, t);
+        // v197 (MIX-RT-2): routing row (§ 10). A strip that cannot afford
+        // a full row folds to the compact badge-button, which rides the
+        // synth row's tail — the badge keeps the at-a-glance law even
+        // folded, and the popup stays reachable at EVERY strip height.
+        if ui.available_height() >= 18.0 {
+            route_row(ui, app, t);
+        } else {
+            route_compact(ui, app, t);
+        }
     } else {
         if room >= 70.0 {
             level_row(ui, app, t, KIND_PAN);
@@ -28900,6 +29177,9 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                     level_row(ui, app, t, KIND_PAN);
                     strip_fx_row(ui, app, t);
                     strip_synth_row(ui, app, t);
+                    // v197 (MIX-RT-2): routing folds here too — the popup
+                    // is the reachability floor for short strips (§ 10).
+                    route_row(ui, app, t);
                 });
             });
         }
@@ -69693,12 +69973,17 @@ mod tests {
     fn v174_surface_hover_source_scan() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        const REGIONS: [&str; 12] = [
+        const REGIONS: [&str; 15] = [
             "fn mixer_strip(",
             "fn mix_column(",
             "fn level_row(",
             "fn strip_fx_row(",
             "fn strip_synth_row(",
+            // v197 (MIX-RT-2): the routing row/compact/popup family —
+            // one renderer, every affordance hover-owned.
+            "fn route_row(",
+            "fn route_compact(",
+            "fn route_popup(",
             "fn track_head_menu(",
             "fn track_color_submenu(",
             "fn master_out_body(",
@@ -73751,6 +74036,351 @@ mod tests {
             (saved.xf_curve, saved.xf_custom_name.as_str(), saved.xf_curves.len()),
             (255, "soft dip", 1),
             "the saved JSON carries the pair + the library (layout pinned by v193)"
+        );
+    }
+
+    // =================================================================
+    // v197 — MIX-RT-2: per-track routing editor (card t_ccd5ffbe).
+    // Requirements: ~/.hermes/profiles/ui-designer/cache/scratch/
+    // slooper-v197/REQUIREMENTS.md. The popup drives REAL clicks;
+    // state asserts ride the mirror + engine atomics (the seam is the
+    // one write home, R7). Engine-side routing laws are v186's pins.
+    // =================================================================
+
+    /// R1/R2 preamble: a MIX PAGE with 4 tracks, nothing covering the
+    /// columns (dock mixer AND MASTER OUT off) so the `Route` buttons
+    /// exist exactly once per column, left to right.
+    fn v197_mix(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        clear_canvas(&mut app);
+        app.show_mixer = false;
+        app.show_master = false;
+        app.mix_tab = true;
+        app.n_tracks = 4;
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        (app, ctx)
+    }
+
+    /// Centres of the per-column `Route` buttons (853 viewport — the
+    /// mix page's fader height is viewport-dependent, so the tall
+    /// 2600 probe would lie here), left-to-right = track order.
+    /// Re-probed immediately before every click (v82/v50 law).
+    fn v197_route_btns(app: &mut App, ctx: &egui::Context) -> Vec<egui::Pos2> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut hits: Vec<egui::Pos2> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| {
+                if let egui::Shape::Text(t) = &cs.shape {
+                    if t.galley.text() == "Route" {
+                        let local = t.galley.rect;
+                        return Some(t.pos + (local.center() - local.min));
+                    }
+                }
+                None
+            })
+            .collect();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        hits.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+        hits
+    }
+
+    /// Open track `t`'s Route popup (fresh probe, press+release, settle).
+    fn v197_open(app: &mut App, ctx: &egui::Context, t: usize) {
+        let pts = v197_route_btns(app, ctx);
+        assert!(pts.len() > t, "column {t} painted its Route button: {pts:?}");
+        click_pt(app, ctx, pts[t]);
+        for _ in 0..2 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// R1 + R2 + R6: the full loop through the REAL popup — toggle a bus
+    /// on (echo + badge), toggle master off (echo, bus-only set), back.
+    #[test]
+    fn v197_route_popup_toggles_echo() {
+        let (mut app, ctx) = v197_mix("v197rt");
+        // Default: no badge anywhere (§ 10 — the badge marks non-default).
+        assert!(galley_centers(&mut app, &ctx, "R2", true).is_empty());
+        v197_open(&mut app, &ctx, 0);
+        let p = galley_at_last(&mut app, &ctx, "Track 2").expect("popup lists Track 2");
+        click_pt(&mut app, &ctx, p.center());
+        assert_eq!(app.trk_route[0] & (1u128 << 1), 1u128 << 1, "bit lands");
+        assert!(app.trk_route_master[0], "adding a bus keeps master on");
+        assert_eq!(app.backend.engine.track_route(0), 1u128 << 1, "engine rides the seam");
+        assert_eq!(app.status, "route 1 \u{2192} track 2 on", "R6 echo names the raw ids");
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // R5: the fan-out badge is up the moment the set is non-default.
+        assert!(!galley_centers(&mut app, &ctx, "R2", true).is_empty(), "badge R2 = |set|");
+        // CloseOnClickOutside: the popup is STILL OPEN — toggle master off.
+        let p = galley_at_last(&mut app, &ctx, "Master").expect("popup still open");
+        click_pt(&mut app, &ctx, p.center());
+        assert_eq!(app.status, "route 1 \u{2192} master off");
+        assert!(!app.trk_route_master[0]);
+        assert_eq!(app.trk_route[0], 1u128 << 1, "bus-only set persists (§ 7)");
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!galley_centers(&mut app, &ctx, "R1", true).is_empty(), "badge follows |set|=1");
+    }
+
+    /// R3 (§ 7): removing the LAST destination is refused — state
+    /// untouched, refusal echoes.
+    #[test]
+    fn v197_route_never_empty_refusal() {
+        let (mut app, ctx) = v197_mix("v197refuse");
+        v197_open(&mut app, &ctx, 0);
+        let p = galley_at_last(&mut app, &ctx, "Master").expect("popup lists Master");
+        click_pt(&mut app, &ctx, p.center());
+        assert!(app.trk_route_master[0], "the refusal changed nothing");
+        assert_eq!(app.trk_route[0], 0);
+        assert_eq!(app.status, "route 1: can't remove the last destination");
+        assert!(app.backend.engine.track_route_master(0), "engine untouched by the refusal");
+        // After a bus is on, master-off becomes allowed (the refusal is
+        // only for the LAST entry).
+        let p = galley_at_last(&mut app, &ctx, "Track 3").expect("popup still open");
+        click_pt(&mut app, &ctx, p.center());
+        let p = galley_at_last(&mut app, &ctx, "Master").expect("popup still open");
+        click_pt(&mut app, &ctx, p.center());
+        assert!(!app.trk_route_master[0], "master-off allowed once a bus remains");
+        assert_eq!(app.status, "route 1 \u{2192} master off");
+    }
+
+    /// R4 (§ 6.2): a candidate that would close a loop is DISABLED and
+    /// its click changes nothing; the tooltip states the reason.
+    #[test]
+    fn v197_route_cycle_disabled() {
+        let (mut app, ctx) = v197_mix("v197cyc");
+        // Track 2 (idx 1) already feeds Track 1 (idx 0): routing 0 -> 1
+        // back would close the loop.
+        app.set_track_route(1, 1u128 << 0, false);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        v197_open(&mut app, &ctx, 0);
+        let p = galley_at_last(&mut app, &ctx, "Track 2").expect("candidate still listed");
+        click_pt(&mut app, &ctx, p.center());
+        assert_eq!(app.trk_route[0], 0, "the disabled candidate changed nothing");
+        assert!(
+            !app.status.starts_with("route 1"),
+            "no echo for a click the UI refused to accept: {}",
+            app.status
+        );
+        // The reason is on-screen (hover), in the doc's wording.
+        frame(&mut app, &ctx, vec![moved(p.center())]);
+        frame(&mut app, &ctx, vec![moved(p.center())]);
+        assert!(
+            galley_at_last(&mut app, &ctx, "would create a cycle with track 2").is_some(),
+            "the disabled entry explains itself (§ 6.2 tooltip law)"
+        );
+        // Non-cycling candidates stay enabled: Track 4 toggles.
+        let p = galley_at_last(&mut app, &ctx, "Track 4").expect("Track 4 listed");
+        click_pt(&mut app, &ctx, p.center());
+        assert_eq!(app.trk_route[0], 1u128 << 3, "a legal candidate works");
+    }
+
+    /// R2 (t_d4479e3d language): Shift+click EXTENDS — the run from the
+    /// last-touched entry through this one turns ON.
+    #[test]
+    fn v197_route_shift_extends() {
+        let (mut app, ctx) = v197_mix("v197shift");
+        v197_open(&mut app, &ctx, 0);
+        let p = galley_at_last(&mut app, &ctx, "Track 2").expect("first entry");
+        click_pt(&mut app, &ctx, p.center()); // sets the anchor (slot 1)
+        assert_eq!(app.status, "route 1 \u{2192} track 2 on");
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let p = galley_at_last(&mut app, &ctx, "Track 4").expect("run endpoint");
+        v94_click_mod(&mut app, &ctx, p.center(), v94_mods(false, true));
+        assert_eq!(
+            app.trk_route[0],
+            (1u128 << 1) | (1u128 << 2) | (1u128 << 3),
+            "the run 2..4 is on"
+        );
+        assert_eq!(
+            app.status,
+            "route 1 \u{2192} track 3 + track 4 on",
+            "one joined line; track 2 was already on (no-op entries stay silent)"
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!galley_centers(&mut app, &ctx, "R4", true).is_empty(), "master + 3 buses = R4");
+    }
+
+    /// R5 + § 10 hover contract: the badge's hover lists destinations;
+    /// the untouched strip reads "master only (default)".
+    #[test]
+    fn v197_route_badge_hover() {
+        let (mut app, ctx) = v197_mix("v197badge");
+        // Default: hover the Route button — honest default wording.
+        let pts = v197_route_btns(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![moved(pts[0])]);
+        frame(&mut app, &ctx, vec![moved(pts[0])]);
+        assert!(
+            galley_at_last(&mut app, &ctx, "sends to master only (default)").is_some(),
+            "the Route hover names the default honestly"
+        );
+        // Routed: bus-only -> badge R1 + list.
+        app.set_track_route(0, 1u128 << 2, false);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let badge = galley_at_last(&mut app, &ctx, "R1").expect("R1 badge paints");
+        frame(&mut app, &ctx, vec![moved(badge.center())]);
+        frame(&mut app, &ctx, vec![moved(badge.center())]);
+        assert!(
+            galley_at_last(&mut app, &ctx, "sends to Track 3").is_some(),
+            "the badge hover lists the destinations in full (§ 10)"
+        );
+    }
+
+    /// R8: a POPUP edit survives the real project round trip:
+    /// build_project -> save -> load -> apply_load restores mirror AND
+    /// engine (the engine side is what makes it live-audible on load).
+    #[test]
+    fn v197_route_persist_reload() {
+        let (mut app, ctx) = v197_mix("v197save");
+        v197_open(&mut app, &ctx, 0);
+        let p = galley_at_last(&mut app, &ctx, "Track 2").expect("popup entry");
+        click_pt(&mut app, &ctx, p.center());
+        let p = galley_at_last(&mut app, &ctx, "Master").expect("popup still open");
+        click_pt(&mut app, &ctx, p.center());
+        assert_eq!(app.trk_route[0], 1u128 << 1);
+        assert!(!app.trk_route_master[0]);
+        // Save (the real Project build + file write)...
+        let pr = app.build_project("v197p".into());
+        assert_eq!(pr.track_routes.len(), MAX_LOOPS, "save writes every row explicitly");
+        assert_eq!(pr.track_routes[0], vec![1u8], "bus-only row: [track 2], no 255");
+        assert_eq!(pr.track_routes[3], vec![255u8], "untouched row = {MASTER}");
+        let dir = std::env::temp_dir().join("sp-uity-v197save");
+        let pth = crate::project::project_path(&dir, "v197p");
+        crate::project::save(&pth, &pr).expect("project save");
+        drop(app);
+        // ...reload (fresh App, real load + apply_load)...
+        let pr2 = crate::project::load(&pth).expect("project load");
+        let (mut app2, ctx2) = v197_mix("v197save2");
+        app2.apply_load(&dir, &pr2, &LoadSel::all());
+        for _ in 0..3 {
+            frame(&mut app2, &ctx2, vec![]);
+        }
+        assert_eq!(app2.trk_route[0], 1u128 << 1, "mirror came back");
+        assert!(!app2.trk_route_master[0], "bus-only survived the reload");
+        assert_eq!(app2.backend.engine.track_route(0), 1u128 << 1, "engine re-seeded");
+        assert!(!app2.backend.engine.track_route_master(0));
+        assert!(!galley_centers(&mut app2, &ctx2, "R1", true).is_empty(), "badge re-appears");
+        // Legacy: a project WITHOUT the field is every track {MASTER}.
+        let (mut app3, ctx3) = v197_mix("v197save3");
+        let mut pr3 = pr2.clone();
+        pr3.track_routes = Vec::new();
+        app3.apply_load(&dir, &pr3, &LoadSel::all());
+        frame(&mut app3, &ctx3, vec![]);
+        assert!(app3.trk_route_master.iter().all(|m| *m), "legacy = {MASTER}");
+        assert!(app3.trk_route.iter().all(|m| *m == 0));
+    }
+
+    /// R7: the ONE write home. `engine.set_track_route` appears EXACTLY
+    /// once in production (inside the App seam), and no code path
+    /// assigns the mirror tables directly — every edit, GUI or MCP,
+    /// must ride `set_track_route`. (Sabotage-proved at landing:
+    /// a direct mirror poke or a second engine call reddens this.)
+    #[test]
+    fn v197_route_one_write_home() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // The engine push happens ONLY inside the seam (1 call site).
+        let n_engine = prod.matches(concat!("engine.", "set_track_route(")).count();
+        assert_eq!(n_engine, 1, "engine.set_track_route must live only in the seam");
+        // No direct mirror assignment: `trk_route[..] =` /
+        // `trk_route_master[..] =` outside the seam's get_mut pattern.
+        for pat in ["trk_route", "trk_route_master"] {
+            for line in prod.lines() {
+                let l = line.trim();
+                if l.contains(&format!("{pat}[")) && l.contains("] =") && !l.contains("==") {
+                    panic!("direct {pat} mirror poke outside the seam: {l}");
+                }
+            }
+        }
+        // Positive polarity: the popup + seam call the App seam (>= 2).
+        let n = prod.matches("route_apply_toggle(").count();
+        assert!(n >= 3, "the popup items must call route_apply_toggle (def + 2 call sites): {n}");
+    }
+
+    /// Layout contract: the dock strip shows the full `Route` row when it
+    /// can afford one, folds to the compact badge-button mid-height, and
+    /// the SHORT default strip keeps the popup reachable through the
+    /// "… more" fold — the § 10 popup exists at EVERY strip height.
+    #[test]
+    fn v197_strip_heights_fold_route() {
+        let mut app = headless_app("v197fold");
+        app.drain_events();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        // Mixer docked (default): the v94-proven band x > 1000.
+        app.trk_height[0] = 152.0; // full routing row
+        app.trk_height[1] = 140.0; // four rows fit, a fifth does not
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let band = |needle: &str, exact: bool| {
+            galley_centers(&mut app, &ctx, needle, exact)
+                .into_iter()
+                .filter(|p| p.x > 1000.0 && p.y < 853.0)
+                .count()
+        };
+        assert_eq!(band("Route", true), 1, "only the 152px strip paints the full row");
+        assert_eq!(band("R", true), 1, "the 140px strip folds to the compact R button");
+        // Short strips (default 96px): reachable via the "… more" fold.
+        let more = galley_at(&mut app, &ctx, "\u{2026} more").expect("short strip shows more");
+        click_pt(&mut app, &ctx, more.center());
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(band("Route", true), 2, "the more-fold popup hosts the Route row");
+        // Track 0 (tall, full row) and track 1 (compact "R") have NO
+        // more-button; the topmost more-fold belongs to track 2, and its
+        // popup's `Route` hangs below track 0's row — the larger-y one.
+        let routes: Vec<egui::Pos2> = {
+            let mut v: Vec<egui::Pos2> = galley_centers(&mut app, &ctx, "Route", true)
+                .into_iter()
+                .filter(|p| p.x > 1000.0 && p.y < 853.0)
+                .collect();
+            v.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+            v
+        };
+        let folded = *routes.last().expect("folded Route");
+        click_pt(&mut app, &ctx, folded);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let p = galley_at_last(&mut app, &ctx, "Master").expect("route popup opened from the fold");
+        click_pt(&mut app, &ctx, p.center());
+        assert_eq!(
+            app.status,
+            "route 3: can't remove the last destination",
+            "the folded Route is the REAL control (track 3 = first short strip)"
         );
     }
 }
