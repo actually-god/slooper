@@ -1824,7 +1824,6 @@ mod tests {
                 }],
                 mode: 1,
                 xf_curve: 0,
-
             })],
             ..Default::default()
         };
@@ -2136,5 +2135,27 @@ mod tests {
         assert!(j.contains("\"edo_packs\""), "the key is written");
         let back: Config = serde_json::from_str(&j).unwrap();
         assert_eq!(back.edo_packs, packs, "integer keys survive the JSON string-key round-trip");
+    }
+
+    #[test]
+    fn v188_xf_curve_json_roundtrip_and_legacy_default() {
+        // v188 (SAMP-XF-1, docs/SAMPLER-XFADE.md § 4): the crossfade curve
+        // selection is MAP state — it persists in the track's map record
+        // (NOT SampleEdit; § 4 correction). The WHOLE migration for
+        // pre-series projects is the serde default below; Project VERSION
+        // stays 3 and the id never gates on version equality (seed law).
+        let m = SamplerMapSave {
+            slots: vec![SamplerSlotSave { asset: "kick.wav".into(), root: 60, vel: 100 }],
+            mode: 1,
+            xf_curve: 4,
+        };
+        let j = serde_json::to_string(&m).unwrap();
+        assert!(j.contains("\"xf_curve\":4"), "the id is written: {j}");
+        let back: SamplerMapSave = serde_json::from_str(&j).unwrap();
+        assert_eq!((back.xf_curve, back.mode, back.slots.len()), (4, 1, 1));
+        assert_eq!(back.slots[0].asset, "kick.wav");
+        // Pre-series file: no key at all -> linear = today's blend.
+        let legacy: SamplerMapSave = serde_json::from_str(r#"{"slots":[],"mode":1}"#).unwrap();
+        assert_eq!(legacy.xf_curve, 0, "absence = linear (default migration)");
     }
 }

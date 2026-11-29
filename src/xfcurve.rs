@@ -182,7 +182,7 @@ mod tests {
             // Out-of-range inputs clamp, never NaN (engine guard parity).
             let (lo0, hi0) = weights(c, &[], -0.25);
             assert_eq!((lo0, hi0), (1.0, 0.0), "{c:?} clamp low");
-            let (lo1, hi1) = weights(c, &[], 1.4);
+            let (_, hi1) = weights(c, &[], 1.4);
             assert_eq!(hi1, 1.0, "{c:?} clamp high");
         }
         // Constant-sum by law for every arm EXCEPT sine (§ 3): the pair
@@ -227,24 +227,24 @@ mod tests {
         assert_eq!((lo, hi), (0.75, 0.25));
         let (lo, hi) = weights(XfCurve::Sine, &[], 0.5);
         let s2 = (2.0f64).sqrt() / 2.0;
-        assert!(near(lo, s2) && near(hi, s2), "sine 0.5 = {(lo, hi)}");
-        let (lo, hi) = weights(XfCurve::Sine, &[], 0.25);
+        assert!(near(lo, s2) && near(hi, s2), "sine 0.5 = {lo}, {hi}");
+        let (_, hi) = weights(XfCurve::Sine, &[], 0.25);
         assert!(near(hi, (std::f64::consts::PI / 8.0).sin()), "sine .25 hi {hi}");
-        let (lo, hi) = weights(XfCurve::Sine, &[], 0.75);
+        let (_, hi) = weights(XfCurve::Sine, &[], 0.75);
         assert!(near(hi, (3.0 * std::f64::consts::PI / 8.0).sin()), "sine .75 hi {hi}");
         let (lo, hi) = weights(XfCurve::Cosine, &[], 0.5);
         assert_eq!((lo, hi), (0.5, 0.5));
         // e^4 - 1 reference; exp-in(0.5) = (e^2-1)/(e^4-1), (0.25) = (e^1-1)/(...)
         let e4m1 = (4.0f64).exp() - 1.0;
-        let (lo, hi) = weights(XfCurve::ExpIn, &[], 0.5);
+        let (_, hi) = weights(XfCurve::ExpIn, &[], 0.5);
         assert!(near(hi, ((2.0f64).exp() - 1.0) / e4m1), "expin .5 hi {hi}");
-        let (lo, hi) = weights(XfCurve::ExpIn, &[], 0.25);
+        let (_, hi) = weights(XfCurve::ExpIn, &[], 0.25);
         assert!(near(hi, ((1.0f64).exp() - 1.0) / e4m1), "expin .25 hi {hi}");
         assert!(hi < 0.033, "exp in must hug LOW: hi {hi}");
         let (lo, hi) = weights(XfCurve::ExpOut, &[], 0.5);
         assert!(near(hi, 1.0 - ((2.0f64).exp() - 1.0) / e4m1), "expout .5 hi {hi}");
-        assert!(hi > 0.86 && lo < 0.14, "exp out leads HIGH at t=0.5: {(lo, hi)}");
-        let (lo, hi) = weights(XfCurve::ExpOut, &[], 0.25);
+        assert!(hi > 0.86 && lo < 0.14, "exp out leads HIGH at t=0.5: {lo}, {hi}");
+        let (_, hi) = weights(XfCurve::ExpOut, &[], 0.25);
         assert!(near(hi, 1.0 - ((3.0f64).exp() - 1.0) / e4m1), "expout .25 hi {hi}");
     }
 

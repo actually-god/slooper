@@ -383,7 +383,6 @@ mod tests {
                 }],
                 mode: 1,
                 xf_curve: 0,
-
             })],
         }
     }
@@ -472,7 +471,6 @@ mod tests {
                 }],
                 mode: 1,
                 xf_curve: 0,
-
             })]
         );
         // v51: files written before the field existed must still load.
