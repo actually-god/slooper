@@ -81,7 +81,7 @@ impl Curve {
 }
 
 /// Per-asset sample settings; stored in the project keyed by asset path.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct SampleEdit {
     pub reverse: bool,
     /// Append the reversed copy after the forward one (ping-pong loop).
@@ -117,6 +117,41 @@ pub struct SampleEdit {
     /// a minimum span (`synth::MIN_LOOP_FRAMES`).
     #[serde(default)]
     pub loop_end_ms: f32,
+    /// v195 (SAMP-LP-3): curve id shaping the LOOP-SEAM crossfade
+    /// (docs/SAMPLER-XFADE.md § 7) — the same `XfCurve` id space as the
+    /// map blend curve (§ 3: 0 linear, 1 sine, 2 cosine, 3 exp in,
+    /// 4 exp out, 255 custom), evaluated PER SAMPLE across the seam span
+    /// (`synths/sampler.rs` keeps the § 6 weight duplicate). Unlike the
+    /// map curve this is per-asset runtime state living on the loop
+    /// record (§ 7): it rides `synth::HostLoop::xf_curve` to the script
+    /// through `SynthHostV1::load_loop_xf`, never the map bits.
+    /// DEFAULT = 1 (`sine`, the one equal-power pair) — a seamless loop
+    /// is the feature, so the shipped default must hold energy at the
+    /// seam; old projects therefore get the crossfade, never a click.
+    /// Inert unless the loop is ON and the track's map mode is not hard
+    /// cutoff (§ 7: hard-cutoff maps never crossfade anywhere), and for
+    /// regions too short to carry a crossfade (the script sizes the span
+    /// and no-ops below its floor). 255 (custom) evaluates as linear
+    /// until the § 4 node library reaches the seam — the same
+    /// dangling-degradation law § 4: never a panic, never silence.
+    #[serde(default = "default_loop_xf")]
+    pub loop_xf_curve: u8,
+    /// v195: library name of the custom seam curve — used ONLY when
+    /// `loop_xf_curve == 255`, targeting the track's
+    /// `SamplerMapSave.xf_curves` (§ 7's reuse of § 4's pair). Until a
+    /// per-seam name-resolution transport lands, 255 at the seam
+    /// evaluates the track's CURRENTLY SELECTED custom curve (the table
+    /// `SynthHostV1::load_xf` serves) — with no custom selected the
+    /// table is empty and the § 4 degradation law gives linear. Empty /
+    /// dangling ⇒ linear. Persisted now so the selection survives.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loop_xf_name: String,
+}
+
+/// v195 § 7 verbatim: the seam default is `sine` (id 1, equal-power) —
+/// a per-field default, NOT a different enum.
+fn default_loop_xf() -> u8 {
+    1
 }
 
 impl Default for SampleEdit {
@@ -136,6 +171,8 @@ impl Default for SampleEdit {
             loop_on: false,
             loop_start_ms: 0.0,
             loop_end_ms: 0.0,
+            loop_xf_curve: default_loop_xf(),
+            loop_xf_name: String::new(),
         }
     }
 }
@@ -722,5 +759,76 @@ mod tests {
         let base = SampleEdit { reverse: true, fade_out_ms: 5.0, ..Default::default() };
         let both = SampleEdit { reverse: true, fade_out_ms: 5.0, loop_on: true, loop_start_ms: 2.0, loop_end_ms: 4.0, ..Default::default() };
         assert_eq!(render(&s, 48000, &both), render(&s, 48000, &base), "loop fields perturbed render");
+    }
+
+    // ===================== v195 acceptance pins (SAMP-LP-3) =====================
+    //
+    // The seam-shape selection (§ 7) persists on the same loop record.
+    // Its default is `sine` (id 1) via the serde default fn — energy at
+    // the seam is the whole feature, so old projects that loop must NOT
+    // keep the v187 click. Offline render stays untouched by all loop
+    // runtime fields (the v187 law, extended to the new pair).
+
+    #[test]
+    fn v195_loop_xf_serde_default_is_sine() {
+        // § 7 verbatim law: the seam default is id 1 (sine = equal
+        // power), reached BOTH by the Default impl and by loading JSON
+        // that predates the field (old projects get the crossfade).
+        assert_eq!(SampleEdit::default().loop_xf_curve, 1, "Default must carry sine");
+        assert!(SampleEdit::default().loop_xf_name.is_empty(), "name default empty");
+        // Full pre-v195 shape (v187-era loop record, no seam pair):
+        // every v187 field present, the two v195 fields absent.
+        let pre_v195 = r#"{"reverse":false,"pingpong":false,"pitch_cents":0.0,
+            "bend_start_cents":0.0,"bend_end_cents":0.0,"stretch":1.0,
+            "preserve_pitch":true,"fade_in_ms":0.0,"fade_in":"Sin",
+            "fade_out_ms":0.0,"fade_out":"Sin",
+            "loop_on":true,"loop_start_ms":10.0,"loop_end_ms":30.0}"#;
+        let e: SampleEdit = serde_json::from_str(pre_v195).unwrap();
+        assert_eq!(e.loop_xf_curve, 1, "pre-v195 loop project must default to sine seam");
+        assert!(e.loop_xf_name.is_empty(), "pre-v195 name must default empty");
+    }
+
+    #[test]
+    fn v195_loop_xf_json_roundtrip() {
+        let e = SampleEdit {
+            loop_on: true,
+            loop_start_ms: 10.0,
+            loop_end_ms: 30.0,
+            loop_xf_curve: 2,
+            loop_xf_name: "soft hold".into(),
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&e).unwrap();
+        for needle in ["\"loop_xf_curve\":2", "\"loop_xf_name\":\"soft hold\""] {
+            assert!(j.contains(needle), "JSON lacks {needle}: {j}");
+        }
+        let back: SampleEdit = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, e, "seam fields lost in round-trip");
+        // Empty name is skipped, and the sine default serializes (it is
+        // a real choice, not a skip-default): a hand-written curve 0
+        // must survive as 0, not be swallowed into the field default.
+        let lin = SampleEdit { loop_on: true, loop_xf_curve: 0, ..Default::default() };
+        let jl = serde_json::to_string(&lin).unwrap();
+        assert!(jl.contains("\"loop_xf_curve\":0"), "explicit linear must serialize: {jl}");
+        assert!(!jl.contains("loop_xf_name"), "empty name must be skipped: {jl}");
+        assert_eq!(serde_json::from_str::<SampleEdit>(&jl).unwrap().loop_xf_curve, 0, "linear fold");
+    }
+
+    #[test]
+    fn v195_render_ignores_loop_xf_fields() {
+        // The seam pair is runtime-only like the v187 trio: an offline
+        // render with them set (loop ON or OFF) stays byte-exact.
+        let s: Vec<f32> = (0..640).map(|i| (i as f32 * 0.13).sin()).collect();
+        let base = SampleEdit { fade_in_ms: 3.0, ..Default::default() };
+        let seam = SampleEdit {
+            loop_on: true,
+            loop_start_ms: 5.0,
+            loop_end_ms: 20.0,
+            loop_xf_curve: 4,
+            loop_xf_name: "hold".into(),
+            fade_in_ms: 3.0,
+            ..Default::default()
+        };
+        assert_eq!(render(&s, 48000, &seam), render(&s, 48000, &base), "seam fields perturbed render");
     }
 }

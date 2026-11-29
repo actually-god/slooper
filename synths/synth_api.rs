@@ -149,6 +149,25 @@ pub struct SynthHostV1 {
     /// `load_asset`; call it whenever you poll the rack, since the
     /// region can change while the buffer bytes stay identical.
     pub load_loop: extern "C" fn(id: u32, start: *mut f64, end: *mut f64) -> u8,
+    /// v195 (card t_0743a172): the LOOP-SEAM crossfade curve id for
+    /// rack asset `id` (the sample-edit loop section's seam-shape
+    /// selection, docs/SAMPLER-XFADE.md § 7). Returns the curve id
+    /// (u8 widened to u32) from the SAME id space `load_map` puts in
+    /// bits 8..15: 0 linear, 1 sine, 2 cosine, 3 exp in, 4 exp out,
+    /// 255 custom — but the seam default is 1 (`sine`, the equal-power
+    /// pair), NOT 0, because a seamless loop is the whole point. The
+    /// value is only meaningful when `load_loop` returned 1 for the
+    /// same id; off/unknown answers 0 (linear, inert anyway). Unknown
+    /// or custom (255) ids must evaluate as LINEAR in the script until
+    /// the custom node library transport lands — degrade, never panic,
+    /// never silence (§ 4). A looping script crossfades its seam:
+    /// across the last xf frames before `end` it plays the fading tail
+    /// (LOW) together with the head read from `start` (HIGH) weighted
+    /// by the curve at the seam fraction u, then continues from
+    /// `start + xf` — the wrap subtracts `end - start - xf` so the head
+    /// plays exactly once and the seam is continuous at both ends.
+    /// Valid synchronously inside any callback, like `load_asset`.
+    pub load_loop_xf: extern "C" fn(id: u32) -> u32,
     /// v193 (card t_2330024a, SAMP-XF-3): the selected CUSTOM crossfade
     /// curve of the track whose synth is calling (docs/SAMPLER-XFADE.md
     /// § 5). Fill `nodes[0..n]` with the curve's nodes — sorted by `t`,

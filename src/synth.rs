@@ -176,13 +176,20 @@ pub struct HostLoop {
     pub on: bool,
     pub start_ms: f32,
     pub end_ms: f32,
+    /// v195 (SAMP-LP-3): seam-crossfade curve id for this asset
+    /// (`SampleEdit::loop_xf_curve`, docs/SAMPLER-XFADE.md § 7). Only
+    /// meaningful while `on` — a Default entry (no edit) reads 0 = linear
+    /// but never reaches a voice, because the region itself is OFF.
+    pub xf_curve: u8,
 }
 
 /// Smallest loop region the host will hand out (frames). Below this a
 /// region is a click-machine (or degenerate at high pitch rates); the
 /// clamp widens instead of dropping the loop. LP-3 sizes its seam
 /// crossfade from the region span, so this is also the floor below which
-/// that crossfade must no-op.
+/// that crossfade must no-op (the seam's own floors live at the single
+/// home `SEAM_XF_*` in `synths/sampler.rs`, which is stricter: it
+/// requires span >= 2x this floor before blending).
 pub const MIN_LOOP_FRAMES: f64 = 32.0;
 
 static HOST_LOOPS: RwLock<Option<Arc<Vec<HostLoop>>>> = RwLock::new(None);
@@ -253,6 +260,28 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     1
 }
 
+/// v195 (card t_0743a172, SAMP-LP-3): the seam-crossfade curve id the
+/// host recorded for asset `id` (`SampleEdit::loop_xf_curve`,
+/// docs/SAMPLER-XFADE.md § 7). Returns the u8 id widened to u32 (id
+/// space = the § 3 table: 0 linear, 1 sine, 2 cosine, 3 exp in,
+/// 4 exp out, 255 custom; unknown ids pass through — the script
+/// evaluates them as linear, the § 4 degradation law), or 0 when
+/// looping is off, the id is unknown, or the table is missing — the
+/// value is only meaningful when `load_loop` answers 1 for the same
+/// id, and 0 = linear is the safest answer anyway. The host does NOT
+/// resolve `loop_xf_name` — the custom NODE table reaches scripts
+/// through a future library transport; until then the script's 255
+/// fallback (linear) is the § 4 dangling law, never a panic, never
+/// silence. Append-only vtable field: old scripts never touch it
+/// (`synth_api.rs` APPEND-ONLY law).
+extern "C" fn host_load_loop_xf(id: u32) -> u32 {
+    let l = HOST_LOOPS.read().ok();
+    match l.as_ref().and_then(|t| t.as_ref()).and_then(|v| v.get(id as usize)) {
+        Some(h) if h.on => h.xf_curve as u32,
+        _ => 0,
+    }
+}
+
 extern "C" fn host_load_asset(id: u32, out: *mut SynthAssetV1) -> u8 {
     let Ok(t) = HOST_TABLE.read() else {
         return 0;
@@ -289,6 +318,7 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     tune_key: host_tune_key,
     load_loop: host_load_loop,
     load_xf: host_load_xf,
+    load_loop_xf: host_load_loop_xf,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -3803,7 +3833,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             Arc::new(vec![Arc::from(vec![0.0f32; n])])
         };
         let q = |on: bool, s: f32, e: f32| {
-            set_host_loops(Arc::new(vec![HostLoop { on, start_ms: s, end_ms: e }]));
+            set_host_loops(Arc::new(vec![HostLoop { on, start_ms: s, end_ms: e, ..Default::default() }]));
             v187_query(0)
         };
         set_host_assets(table(4801), 48_000); // 100 ms + 1 frame
@@ -3834,7 +3864,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             "tail widen: {r:?}"
         );
         // Non-finite regions degrade to a clamped sane loop, not NaN.
-        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: f32::NAN, end_ms: f32::INFINITY }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: f32::NAN, end_ms: f32::INFINITY, ..Default::default() }]));
         let r = v187_query(0).expect("NaN region must be clamped, not rejected");
         assert!((r.0 - 0.0).abs() < 1e-9 && (r.1 - 4800.0).abs() < 1e-9, "NaN/inf fold: {r:?}");
         // Buffers shorter than the floor (plus the interp frame) loop
@@ -3878,7 +3908,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // OFF control: the voice dies at the 100 ms buffer end and the
         // rest of the render is silent.
         let off = v187_render_held(&reg);
-        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
         let on = v187_render_held(&reg);
         set_host_loops(Arc::new(vec![]));
         let p = |x: &[f32], a: usize| line_power(x, 200.0, 48000.0, a, a + 9_600);
@@ -3900,7 +3930,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
         set_host_loops(Arc::new(vec![]));
         let one = v187_render_held(&reg);
-        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 30.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 30.0, ..Default::default() }]));
         let lp = v187_render_held(&reg);
         set_host_loops(Arc::new(vec![]));
         // Region = [480, 1440); rate 1.0 (map root == note == 60, asset
@@ -3939,7 +3969,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         set_host_loops(Arc::new(vec![]));
         let none = v187_render_held(&reg);
         // OFF with POPULATED region values: the `on` flag alone decides.
-        set_host_loops(Arc::new(vec![HostLoop { on: false, start_ms: 10.0, end_ms: 30.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: false, start_ms: 10.0, end_ms: 30.0, ..Default::default() }]));
         let off = v187_render_held(&reg);
         set_host_loops(Arc::new(vec![]));
         assert_eq!(off, none, "loop OFF must be byte-identical to no region at all");
@@ -4153,6 +4183,224 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert_eq!(inst.map_bits() & 0x8000_0000, 0, "clear_map drops MAP_EXISTS");
     }
 
+    // ===================== v195 acceptance pins (SAMP-LP-3) =====================
+    //
+    // Loop-seam crossfade: SampleEdit.loop_xf_curve -> HostLoop.xf_curve
+    // -> SynthHostV1::load_loop_xf -> the script's per-sample seam
+    // blend (docs/SAMPLER-XFADE.md § 7). Region for the render legs is
+    // [480, 1440) frames @48k (span 960, auto-sized xf = 240 = span/4,
+    // under the 40 ms cap), a single vel-127 slot at the played root
+    // (rate exactly 1.0, weight exactly 1.0 — the seam is the only
+    // non-arithmetic factor). Inequality/tolerance asserts only where
+    // sine/exp math is involved (§ 6 cross-OS law); bit-exact equalities
+    // only between two hard-wrap renders (pure arithmetic).
+
+    fn v195_hash(x: &[f32]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in x {
+            for byte in b.to_le_bytes() {
+                h ^= byte as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+
+    /// Max |sample-to-sample jump| in the output window [a, b).
+    fn v195_max_jump(x: &[f32], a: usize, b: usize) -> f32 {
+        (a..b - 1).map(|k| (x[k + 1] - x[k]).abs()).fold(0.0f32, f32::max)
+    }
+
+    fn v195_loop(on: bool, s: f32, e: f32, curve: u8) {
+        set_host_loops(Arc::new(vec![HostLoop { on, start_ms: s, end_ms: e, xf_curve: curve }]));
+    }
+
+    /// Fresh sampler instance, one vel-127 slot at root 60, note 60 held
+    /// for the whole 24 000-sample render (rate 1.0, mix weight 1.0).
+    fn v195_render(mode: u8, reg: &Registry) -> Vec<f32> {
+        let inst = reg
+            .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+            .expect("sampler instance");
+        inst.set_map(&[(0, 60, 127)], mode);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
+        let mut out = vec![0f32; 24_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    #[test]
+    fn v195_host_loop_xf_transport() {
+        // The pure-host leg (no rustc needed): the query echoes the
+        // published id ONLY while the loop is ON; off/unknown answer 0
+        // (linear, and inert anyway behind the OFF region). Unknown ids
+        // pass through — the § 4 degradation law lives in the script.
+        set_host_assets(Arc::new(vec![Arc::from(vec![0.0f32; 4801])]), 48_000);
+        let q = |on: bool, curve: u8| {
+            v195_loop(on, 10.0, 30.0, curve);
+            (HOST.load_loop_xf)(0)
+        };
+        for id in [0u8, 1, 2, 3, 4, 7, 255] {
+            assert_eq!(q(true, id), id as u32, "curve {id} must pass through verbatim");
+        }
+        assert_eq!(q(false, 3), 0, "loop OFF answers linear");
+        v195_loop(true, 10.0, 30.0, 3);
+        assert_eq!((HOST.load_loop_xf)(1), 0, "unknown asset id answers 0");
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!((HOST.load_loop_xf)(0), 0, "missing table entry answers 0");
+    }
+
+    #[test]
+    fn v195_api_contract_load_loop_xf_documented() {
+        // Code-form doc-pins read from the SCRIPT files (no
+        // self-matching literals): the vtable ships the exact callable
+        // signature, and the bundled sampler actually polls it.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let api = std::fs::read_to_string(root.join("synths").join("synth_api.rs")).unwrap();
+        let script = std::fs::read_to_string(root.join("synths").join("sampler.rs")).unwrap();
+        assert!(
+            api.contains("pub load_loop_xf: extern \"C\" fn(id: u32) -> u32"),
+            "synth_api.rs lost the load_loop_xf field declaration"
+        );
+        assert!(
+            script.contains("(host.load_loop_xf)(id)"),
+            "the bundled sampler no longer polls load_loop_xf"
+        );
+        // The seam sizing rule is documented at its single home.
+        assert!(
+            script.contains("const SEAM_XF_FRAC: f64 = 0.25;"),
+            "the seam auto-size rule lost its documented constant"
+        );
+    }
+
+    #[test]
+    fn v195_seam_energy_continuity() {
+        // Acceptance AC2: no discontinuity spike and no gap at the seam.
+        // The § 7 mode-0 law makes the hard-wrap render available under
+        // the SAME map/region/curve fields — it doubles as the negative
+        // control: 217 Hz vs a 960-frame region puts a ~0.44 jump
+        // exactly at the hard wrap (frame 1440).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        v195_loop(true, 10.0, 30.0, 1); // sine (the shipped default)
+        let seam = v195_render(1, &reg);
+        v195_loop(true, 10.0, 30.0, 1);
+        let hard = v195_render(0, &reg); // seam inert by law
+        set_host_loops(Arc::new(vec![]));
+        // Negative control: the hard wrap IS a spike (else the pin is
+        // vacuous — a silent asset would also show "continuity").
+        assert!(
+            v195_max_jump(&hard, 1420, 1460) > 0.35,
+            "hard wrap must jump at the seam (control) — got {}",
+            v195_max_jump(&hard, 1420, 1460)
+        );
+        // Seam render: every adjacent step across the whole seam span
+        // (blend in + wrap landing + settle) stays tone-sized.
+        let j = v195_max_jump(&seam, 1150, 1500);
+        assert!(j <= 0.12, "seam crossfade must be step-continuous — got {j}");
+        // No energy gap: blend-window tone power within a band of the
+        // steady-state power one region-earlier (equal-power sine holds
+        // the seam flat; a real gap would collapse this ratio).
+        let blend = line_power(&seam, 217.0, 48_000.0, 1200, 1440);
+        let steady = line_power(&seam, 217.0, 48_000.0, 600, 840);
+        let ratio = blend / steady;
+        assert!(ratio > 0.6 && ratio < 1.6, "seam energy drifted: ratio {ratio}");
+    }
+
+    #[test]
+    fn v195_seam_honors_curve() {
+        // AC1: the selection drives the seam end-to-end (HostLoop ->
+        // load_loop_xf -> per-sample seam weights), and the shipped
+        // DEFAULT selection is the sine render (§ 7 equal-power default
+        // via SampleEdit::default's serde fn, proven through transport).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        let mut hs = [0u64; 4];
+        for (i, curve) in [0u8, 1, 2].iter().enumerate() {
+            v195_loop(true, 10.0, 30.0, *curve);
+            hs[i] = v195_hash(&v195_render(1, &reg));
+        }
+        // SampleEdit's shipped default must render EXACTLY the sine leg
+        // (id 1) and not the linear one: the serde default reaches the
+        // seam through the real field, not just the table.
+        v195_loop(true, 10.0, 30.0, crate::sample_edit::SampleEdit::default().loop_xf_curve);
+        hs[3] = v195_hash(&v195_render(1, &reg));
+        set_host_loops(Arc::new(vec![]));
+        assert_ne!(hs[0], hs[1], "linear vs sine seam renders must differ");
+        assert_ne!(hs[1], hs[2], "sine vs cosine seam renders must differ");
+        assert_ne!(hs[0], hs[2], "linear vs cosine seam renders must differ");
+        assert_eq!(hs[3], hs[1], "the shipped default must be the sine (equal-power) seam");
+    }
+
+    #[test]
+    fn v195_seam_mode0_inert() {
+        // § 7 law, pinned: hard-cutoff maps never crossfade ANYWHERE —
+        // mode 0 renders bit-exact regardless of the seam curve fields
+        // (this is also the v187 non-regression: hard-wrap loop renders
+        // survive the feature untouched).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        let mut hs = [0u64; 3];
+        for (i, curve) in [0u8, 1, 255].iter().enumerate() {
+            v195_loop(true, 10.0, 30.0, *curve);
+            hs[i] = v195_hash(&v195_render(0, &reg));
+        }
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(hs[0], hs[1], "mode 0: sine field must not perturb the render");
+        assert_eq!(hs[1], hs[2], "mode 0: custom field must not perturb the render");
+    }
+
+    #[test]
+    fn v195_seam_short_region_noop() {
+        // AC3: a region too short to carry the crossfade degrades to
+        // the plain v187 hard wrap — bit-exact (pure arithmetic, so the
+        // equality is cross-OS safe): curve choice is inert, and the
+        // render equals the mode-0 hard wrap of the same region.
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        // 0.1 ms span -> the host widens to exactly MIN_LOOP_FRAMES (32),
+        // below SEAM_XF_MIN_SPAN (64) -> seam off.
+        let mut hs = [0u64; 3];
+        for (i, (mode, curve)) in [(1u8, 1u8), (1, 0), (0, 1)].iter().enumerate() {
+            v195_loop(true, 10.0, 10.1, *curve);
+            hs[i] = v195_hash(&v195_render(*mode, &reg));
+        }
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(hs[0], hs[1], "short region: the curve must be inert");
+        assert_eq!(hs[1], hs[2], "short region equals the hard wrap bit-exact");
+    }
+
+    #[test]
+    fn v195_seam_custom_falls_back_linear() {
+        // § 4 degradation law at the seam: custom (255) and unknown ids
+        // evaluate as the LINEAR seam exactly — same arithmetic, so the
+        // renders are bit-equal (until the node library transport).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        v195_loop(true, 10.0, 30.0, 255);
+        let custom = v195_hash(&v195_render(1, &reg));
+        v195_loop(true, 10.0, 30.0, 7);
+        let unknown = v195_hash(&v195_render(1, &reg));
+        v195_loop(true, 10.0, 30.0, 0);
+        let linear = v195_hash(&v195_render(1, &reg));
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(custom, linear, "custom must degrade to linear bit-exact");
+        assert_eq!(unknown, linear, "unknown ids must degrade to linear bit-exact");
+    }
     /// v193 (SAMP-XF-3): the SAMPLER-XFADE § 4 doc-example S-curve —
     /// `normalize` is a no-op on it (already endpoint-exact).
     fn v193_s_curve() -> Vec<crate::xfcurve::XfNode> {
