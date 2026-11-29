@@ -6008,6 +6008,7 @@ impl App {
                                 on: e.loop_on,
                                 start_ms: e.loop_start_ms,
                                 end_ms: e.loop_end_ms,
+                                xf_curve: e.loop_xf_curve,
                             })
                             .unwrap_or_default()
                     })
@@ -7661,7 +7662,7 @@ impl App {
     /// v50 R1: re-render asset `key` (a path string) from its pristine
     /// source through the stored edit; identity edits restore + forget.
     fn se_apply(&mut self, key: &str) {
-        let Some(edit) = self.sample_edits.get(key).copied() else {
+        let Some(edit) = self.sample_edits.get(key).cloned() else {
             return;
         };
         let Some(idx) = self
@@ -7718,7 +7719,7 @@ impl App {
             .get(key)
             .cloned()
             .unwrap_or_else(|| self.assets[idx].data.clone());
-        let edit = self.sample_edits.get(key).copied().unwrap_or_default();
+        let edit = self.sample_edits.get(key).cloned().unwrap_or_default();
         let sr = self.sample_rate.max(48_000);
         let out = crate::sample_edit::render(&pristine, sr, &edit);
         let stem = {
@@ -7769,8 +7770,8 @@ impl App {
             return;
         };
         let aname = self.assets[ai].name.clone();
-        let cur = self.sample_edits.get(&key).copied().unwrap_or_default();
-        let mut ed = cur;
+        let cur = self.sample_edits.get(&key).cloned().unwrap_or_default();
+        let mut ed = cur.clone();
         let mut save_as = false;
         let mut reset = false;
         let mut open = true;
@@ -7999,13 +8000,13 @@ impl App {
                 if press_hit || start_hit {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         if let Some(kind) = se_hit(&geom, pos) {
-                            self.se_drag = Some(SeDrag { kind, e0: ed });
+                            self.se_drag = Some(SeDrag { kind, e0: ed.clone() });
                         }
                     }
                 }
                 if resp.dragged_by(egui::PointerButton::Primary) {
                     if let (Some(drag), Some(pos)) = (self.se_drag.as_ref(), ui.input(|i| i.pointer.interact_pos())) {
-                        let e0 = drag.e0;
+                        let e0 = drag.e0.clone();
                         match drag.kind {
                             SeDragKind::FadeIn => {
                                 let s = t_of(pos.x.max(rect.min.x)).max(0.0);
@@ -8169,7 +8170,7 @@ impl App {
             ed = SampleEdit::default();
         }
         if ed != cur {
-            self.sample_edits.insert(key.clone(), ed);
+            self.sample_edits.insert(key.clone(), ed.clone());
             let heavy = (ed.pitch_cents - cur.pitch_cents).abs() > 1e-6
                 || (ed.bend_start_cents - cur.bend_start_cents).abs() > 1e-6
                 || (ed.bend_end_cents - cur.bend_end_cents).abs() > 1e-6
@@ -57628,7 +57629,7 @@ mod tests {
         let base = app.backend.set_project_pushes.load(Ordering::Relaxed);
         let fi = egui::pos2(g.fi_x, g.rect.min.y + 2.0);
         v63_drag(&mut app, &ctx, fi, egui::pos2(fi.x + 80.0, fi.y));
-        let ed = app.sample_edits[&key];
+        let ed = app.sample_edits[&key].clone();
         assert!(
             ed.fade_in_ms > 55.0 && ed.fade_in_ms < 90.0,
             "handle drag lengthened the fade: {} ms",
@@ -57690,7 +57691,7 @@ mod tests {
         );
         let from = egui::pos2(g.rect.center().x, y0);
         v63_drag(&mut app, &ctx, from, egui::pos2(from.x, y0 + 50.0));
-        let ed = app.sample_edits[&key];
+        let ed = app.sample_edits[&key].clone();
         assert!(ed.pitch_cents < -800.0, "down drag = pitch down: {}", ed.pitch_cents);
         let len1 = app.assets[0].data.len();
         assert!(
@@ -57732,7 +57733,7 @@ mod tests {
         let len0 = app.assets[0].data.len();
         let from = egui::pos2(g.stretch_x - 3.0, g.strip.center().y);
         v63_drag(&mut app, &ctx, from, egui::pos2(from.x - 90.0, from.y));
-        let ed = app.sample_edits[&key];
+        let ed = app.sample_edits[&key].clone();
         assert!(
             ed.stretch < 0.95 && ed.stretch > 0.4,
             "marker dragged left compresses: {}",
