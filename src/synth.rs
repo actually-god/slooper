@@ -383,7 +383,8 @@ pub struct Instance {
     /// count also sees the data. `map_mode` carries the mode in the low
     /// bits plus bit-31 "a map EXISTS" (mode 0 = hard cutoff, 1 =
     /// crossfade; exists+n==0 = deliberately silent, vs "no map" = the
-    /// legacy single-asset params).
+    /// legacy single-asset params). v188 (SAMP-XF-1): bits 8..15 carry
+    /// the crossfade CURVE id (`crate::xfcurve`); bits 16..30 stay 0.
     map: [AtomicU64; MAX_MAP_SLOTS],
     map_n: AtomicU32,
     map_mode: AtomicU32,
@@ -468,8 +469,31 @@ impl Instance {
     /// instances that never had one fall back to the legacy single-asset
     /// params. The GUI thread owns the map; the audio thread only ever
     /// reads it (through `host_load_map`).
+    /// v188: the crossfade curve rides the same word — this entry point
+    /// publishes `linear` (id 0), the bit-exact default.
     pub fn set_map(&self, slots: &[(u32, u8, u8)], mode: u8) {
-        self.set_map_raw(slots, (mode as u32) | MAP_EXISTS)
+        self.set_map_curve(slots, mode, 0)
+    }
+
+    /// v188 (SAMP-XF-1): publish map + mode + crossfade curve id. The
+    /// curve id occupies bits 8..15 of the map-mode word
+    /// (docs/SAMPLER-XFADE.md § 3: `curve = (bits >> 8) & 0xFF`; ids
+    /// 0..=4 + 255, see `crate::xfcurve::XfCurve::from_id`); bits 16..30
+    /// stay 0, bit 31 keeps its MAP_EXISTS meaning, low 8 bits stay mode.
+    /// Version-free transport: an old script masks `& 0xFF` and never
+    /// sees the curve; a new script on an old word reads curve 0 = linear.
+    pub fn set_map_curve(&self, slots: &[(u32, u8, u8)], mode: u8, curve: u8) {
+        self.set_map_raw(
+            slots,
+            (mode as u32) | ((curve as u32) << 8) | MAP_EXISTS,
+        )
+    }
+
+    /// v188: the FULL published map-mode word (mode | curve << 8 |
+    /// MAP_EXISTS) — pins and debug readback; the script receives the
+    /// same word through `host_load_map`.
+    pub fn map_bits(&self) -> u32 {
+        self.map_mode.load(Ordering::Relaxed)
     }
 
     /// "No key map" — legacy params rule again (rebinding a fresh synth
@@ -3873,5 +3897,188 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             script.contains("(host.load_loop)(id, &mut ls, &mut le)"),
             "the bundled sampler no longer polls load_loop"
         );
+    }
+
+    // ---- v188 (SAMP-XF-1): curve-driven crossfade engine pins -------
+    //
+    // Golden = FNV-1a over the rendered buffer + peak bits + 6 sample-
+    // spot bits. Recorded (2026-11-29, scratch v188/golden-record.log)
+    // by rendering the PRE-SERIES sampler script (main's
+    // synths/sampler.rs at the branch base) through this rig: two LCG
+    // noise assets, one fixed note-event pair, 8192 samples @48 kHz.
+    // The default-selection pins assert the new script reproduces them
+    // BIT-FOR-BIT (docs/SAMPLER-XFADE.md § 6). Every recorded leg is
+    // cross-OS exact BY CONSTRUCTION — the linear arm returns `(1−t, t)`
+    // verbatim and roots 48/72 with note 60 make the playback rates
+    // exactly powf(2,±1) = 2.0/0.5 — so no inexact libm output ever
+    // reaches an assert. The sine/exp legs compare INEQUALITY only
+    // (Windows and glibc libm differ in the last bit; § 6 law).
+
+    fn v188_noise(seed: u64) -> Arc<[f32]> {
+        let mut x = seed;
+        (0..4800usize)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = (x >> 40) as f32; // 24-bit
+                (u / 8388608.0 - 0.5) * 0.6
+            })
+            .collect()
+    }
+
+    /// Fresh sampler instance over the noise assets (None when rustc is
+    /// unavailable — script pins self-skip, same law as the v51 pins).
+    fn v188_xf_inst() -> Option<Arc<Instance>> {
+        if !crate::fx::rustc_available() {
+            return None;
+        }
+        set_host_assets(Arc::new(vec![v188_noise(12345), v188_noise(98765)]), 48_000);
+        v51_registry().create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+    }
+
+    fn v188_xf_render(inst: &Instance, note: u8, vel: u8) -> Vec<f32> {
+        let mut ev = vec![(0u64, 3u8, 0u8, note, vel), (40_000, 0, 0, note, 0)];
+        let mut out = vec![0f32; 8192];
+        crate::audio::render_midi_events(inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    type XfGold = (u64, u32, [u32; 6]); // (hash, peak bits, spot bits)
+
+    fn v188_xf_fp(x: &[f32]) -> XfGold {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in x {
+            for byte in b.to_le_bytes() {
+                h ^= byte as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        let peak = x.iter().fold(0f32, |m, s| m.max(s.abs()));
+        let spots = [100usize, 1000, 2000, 4000, 6000, 8000].map(|i| x[i].to_bits());
+        (h, peak.to_bits(), spots)
+    }
+
+    const G1_VEL_AXIS: XfGold = (0x9a3ef2f0b6f7515a, 0x3f8b46b7,
+        [0x3f233726, 0x3ec2d8a9, 0x3f4fb60c, 0x3d5716b3, 0x00000000, 0x00000000]);
+    const G2_ROOT_AXIS: XfGold = (0x49f2ebc3e1955d91, 0x3f30f1b9,
+        [0x3e81e2b1, 0x3f1c11f4, 0xbda341c0, 0x3d19882a, 0x3e96af9c, 0xbc9cfac6]);
+    const G3_CUTOFF: XfGold = (0x2d8addd22d820932, 0x3fc9980a,
+        [0x3f46ff69, 0x3f755f9c, 0x3fc72e35, 0x3e0e6edc, 0x00000000, 0x00000000]);
+    const G4_HI_LAYER: XfGold = (0xb49428d439dc2040, 0x3f924a3e,
+        [0x3f67333d, 0xbeb75761, 0x3df7a1b0, 0xbd7d313f, 0x00000000, 0x00000000]);
+
+    #[test]
+    fn v188_xf_default_bit_exact() {
+        // Acceptance: the DEFAULT selection (linear = id 0) reproduces the
+        // pre-series crossfade output bit-exact on a fixed buffer (§ 6).
+        // Legs run in the capture run's exact order on one instance.
+        let Some(inst) = v188_xf_inst() else { return };
+        // G1: velocity-axis crossfade t=0.5 (vel 70 between layers 40 and
+        // 100), note AT the shared root -> rate 1.0, pure arithmetic.
+        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 1);
+        assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 70)), G1_VEL_AXIS, "G1 vel axis");
+        // G2: root-axis crossfade t=0.5, roots 48/72, note 60 -> playback
+        // rates exactly 2.0 / 0.5 (powf(2, ±1) — exact, cross-OS stable).
+        inst.set_map(&[(0, 48, 127), (1, 72, 127)], 1);
+        assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 100)), G2_ROOT_AXIS, "G2 root axis");
+        // G3: hard cutoff (mode 0) — the curve never touches this axis.
+        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 0);
+        assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 70)), G3_CUTOFF, "G3 cutoff");
+        // G4: hi layer only (vel 127 over every layer) — weight-1.0 leg.
+        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 1);
+        assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 127)), G4_HI_LAYER, "G4 hi layer");
+    }
+
+    #[test]
+    fn v188_xf_degradation_and_inertness() {
+        // § 4 + § 7 laws, each leg on its OWN fresh instance (the goldens
+        // were captured as first renders; render_midi_events ends with
+        // all_off(), so legs stay isolated):
+        //   * hard cutoff is bit-exact REGARDLESS of the curve bits,
+        //   * custom (255) and unknown ids evaluate as the linear
+        //     crossfade exactly (XF-1 fallback until XF-3's node table).
+        let goldens: [(&str, u8, bool, XfGold); 4] = [
+            ("mode0 curve=4", 4, true, G3_CUTOFF),
+            ("mode0 curve=255", 255, true, G3_CUTOFF),
+            ("xfade curve=255 (custom fallback)", 255, false, G1_VEL_AXIS),
+            ("xfade curve=7 (unknown -> linear)", 7, false, G1_VEL_AXIS),
+        ];
+        for (tag, curve, cutoff, want) in goldens {
+            let inst = v188_xf_inst().expect("sampler instance");
+            inst.set_map_curve(
+                &[(0, 60, 40), (1, 60, 100)],
+                if cutoff { 0 } else { 1 },
+                curve,
+            );
+            let kind = if cutoff { "cutoff" } else { "linear" };
+            assert_eq!(
+                v188_xf_fp(&v188_xf_render(&inst, 60, 70)),
+                want,
+                "{tag}: render must equal the {kind} golden"
+            );
+        }
+    }
+
+    #[test]
+    fn v188_xf_curves_audible() {
+        // Acceptance: the selection drives BOTH blend axes end-to-end
+        // (bits 8..15 -> script -> weights on BOTH note-on axes), and the
+        // full-word change-detect re-pushes state when ONLY the curve
+        // changes. Inequality asserts only — § 6 cross-OS law.
+        let Some(inst) = v188_xf_inst() else { return };
+        // Velocity axis: sine at t=0.5 weighs (0.7071, 0.7071) != (0.5, 0.5).
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 1);
+        let sin_vel = v188_xf_fp(&v188_xf_render(&inst, 60, 70));
+        assert_ne!(sin_vel, G1_VEL_AXIS, "sine must differ from the linear vel-axis golden");
+        // Same curve, same map: deterministic (the script re-synced ONCE,
+        // not a drifting state machine).
+        assert_eq!(
+            v188_xf_fp(&v188_xf_render(&inst, 60, 70)),
+            sin_vel,
+            "same curve renders identically twice"
+        );
+        // Root axis: sine on roots 48/72, note 60 (t=0.5) — different mix.
+        inst.set_map_curve(&[(0, 48, 127), (1, 72, 127)], 1, 1);
+        let sin_root = v188_xf_fp(&v188_xf_render(&inst, 60, 100));
+        assert_ne!(sin_root, G2_ROOT_AXIS, "sine must differ from the linear root-axis golden");
+        // exp-in leads LOW on the vel axis — differs from linear AND sine.
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 3);
+        let ein = v188_xf_fp(&v188_xf_render(&inst, 60, 70));
+        assert_ne!(ein, G1_VEL_AXIS, "exp-in must differ from linear");
+        assert_ne!(ein, sin_vel, "exp-in must differ from sine (curve change = bits-only re-push)");
+        // exp-OUT on the same axis differs from both as well.
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 4);
+        let eout = v188_xf_fp(&v188_xf_render(&inst, 60, 70));
+        assert_ne!(eout, G1_VEL_AXIS);
+        assert_ne!(eout, ein, "exp-out must differ from exp-in");
+        // Back to curve 0 the vel axis is the golden again — on a FRESH
+        // instance (first render == capture order).
+        let fresh = v188_xf_inst().expect("fresh instance");
+        fresh.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 0);
+        assert_eq!(
+            v188_xf_fp(&v188_xf_render(&fresh, 60, 70)),
+            G1_VEL_AXIS,
+            "curve 0 re-selects the bit-exact linear blend"
+        );
+    }
+
+    #[test]
+    fn v188_map_bits_transport() {
+        // § 3 transport law: bits 0..7 mode, 8..15 curve id (0..=4, 255),
+        // 16..30 stay ZERO, bit 31 keeps MAP_EXISTS. The legacy entry
+        // point publishes curve 0 (version-free: old scripts mask 0xFF).
+        let Some(inst) = v188_xf_inst() else { return };
+        assert_eq!(inst.map_bits() & 0x8000_0000, 0, "no map before first publish");
+        inst.set_map(&[(0, 60, 127)], 1);
+        assert_eq!(inst.map_bits(), 0x8000_0001, "legacy set_map = mode 1 + curve 0");
+        inst.set_map_curve(&[(0, 60, 127)], 1, 4);
+        assert_eq!(inst.map_bits(), 0x8000_0401, "curve id 4 rides bits 8..15");
+        inst.set_map_curve(&[(0, 60, 127)], 1, 255);
+        assert_eq!(inst.map_bits(), 0x8000_FF01, "custom id 255");
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
+        assert_eq!(inst.map_bits(), 0x8000_0000, "mode 0 + curve 0 + exists");
+        inst.clear_map();
+        assert_eq!(inst.map_bits() & 0x8000_0000, 0, "clear_map drops MAP_EXISTS");
     }
 }

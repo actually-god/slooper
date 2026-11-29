@@ -9241,7 +9241,7 @@ impl App {
                             .map(|k| (k as u32, s.root, s.vel.max(1)))
                     })
                     .collect();
-                inst.set_map(&slots, m.mode);
+                inst.set_map_curve(&slots, m.mode, m.xf_curve);
             }
         }
     }
@@ -9303,6 +9303,7 @@ impl App {
                 self.sampler_maps[t] = Some(crate::config::SamplerMapSave {
                     slots: Vec::new(),
                     mode: 0,
+                    xf_curve: 0,
                 });
             }
             let m = self.sampler_maps[t].as_mut().expect("seeded");
@@ -9367,7 +9368,7 @@ impl App {
         }
         if !matches!(self.sampler_maps.get(t), Some(Some(_))) {
             self.sampler_maps[t] =
-                Some(crate::config::SamplerMapSave { slots: Vec::new(), mode: 0 });
+                Some(crate::config::SamplerMapSave { slots: Vec::new(), mode: 0, xf_curve: 0 });
         }
         // Field-borrowed (self.status writes inside stay legal — same
         // shape sampler_map_files_dropped already compiles with).
@@ -16202,7 +16203,7 @@ impl App {
                         .clamp(0.0, 127.0) as u8,
                 });
             }
-            self.sampler_maps[t] = Some(crate::config::SamplerMapSave { slots, mode: 0 });
+            self.sampler_maps[t] = Some(crate::config::SamplerMapSave { slots, mode: 0, xf_curve: 0 });
             self.push_sampler_map(t);
             self.save_config();
         }
@@ -63339,8 +63340,31 @@ mod tests {
                 root: *r,
             })
             .collect();
-        app.sampler_maps[0] = Some(crate::config::SamplerMapSave { slots, mode: 0 });
+        app.sampler_maps[0] = Some(crate::config::SamplerMapSave { slots, mode: 0, xf_curve: 0 });
         app.push_sampler_map(0);
+    }
+
+    #[test]
+    fn v188_push_sampler_map_publishes_curve() {
+        // v188 (SAMP-XF-1): the map push IS the curve transport — the live
+        // instance's map word must carry xf_curve in bits 8..15 (the XF-2
+        // picker only writes the field; the wiring lives HERE).
+        let (mut app, _ctx) = v90_setup("v188xfpush");
+        let handle = app.track_synth_inst[0].clone().expect("sampler instance");
+        let SynthHandle::Script(inst) = handle.as_ref() else {
+            panic!("sampler must be a script synth");
+        };
+        app.sampler_maps[0] = Some(crate::config::SamplerMapSave {
+            slots: Vec::new(),
+            mode: 1,
+            xf_curve: 3,
+        });
+        app.push_sampler_map(0);
+        let bits = inst.map_bits();
+        assert_eq!(bits & 0xFF, 1, "mode in the low byte");
+        assert_eq!((bits >> 8) & 0xFF, 3, "xf_curve rides bits 8..15 through the push");
+        assert_eq!(bits & 0x7FFF_0000, 0, "bits 16..30 stay zero");
+        assert_eq!(bits & 0x8000_0000, 0x8000_0000, "MAP_EXISTS kept its meaning");
     }
 
     // ============ v89: sampler key map vertical scroll (card t_3bee89a5) =====
@@ -63386,7 +63410,7 @@ mod tests {
                 root: (24 + i * 2).min(108) as u8,
             })
             .collect();
-        app.sampler_maps[0] = Some(crate::config::SamplerMapSave { slots, mode: 0 });
+        app.sampler_maps[0] = Some(crate::config::SamplerMapSave { slots, mode: 0, xf_curve: 0 });
         app.push_sampler_map(0);
     }
 
@@ -63833,7 +63857,7 @@ mod tests {
         let z = app.ensure_asset(&samples.join("zap.wav")).expect("zap");
         app.sample_rate = 44100;
         app.sampler_maps[0] =
-            Some(crate::config::SamplerMapSave { slots: Vec::new(), mode: 0 });
+            Some(crate::config::SamplerMapSave { slots: Vec::new(), mode: 0, xf_curve: 0 });
         app.push_sampler_map(0);
         app.synth_win = Some(0);
         frame(&mut app, &ctx, vec![]);
@@ -64380,6 +64404,7 @@ mod tests {
                 },
             ],
             mode: 1,
+            xf_curve: 0,
         });
         (app, kick, snare)
     }
