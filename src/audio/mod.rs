@@ -2986,9 +2986,12 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &SyncS
         let mut slots: Vec<usize> = (0..MAX_SLOTS).filter(|s| mask >> s & 1 != 0).collect();
         if slots.is_empty() {
             // Nothing was ticked when the take armed: the run still advanced
-            // slot 0 on the summed (silent) input — one clip, no device label.
+            // slot 0 on the summed input. v199: that summed buffer is silent
+            // unless something actually played in — a silent one now discards
+            // (see SILENT_TAKE_FLOOR) instead of placing a blank clip.
             slots.push(0);
         }
+        let mut shipped = false;
         for s in slots {
             let data = engine.copy_dev_take(i, s);
             if data.is_empty() {
@@ -2999,6 +3002,21 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &SyncS
             } else {
                 None
             };
+            // v199: a connected-but-unused port hands over a full-length
+            // buffer of exact zeros (the RT fills null in_bufs with 0.0 and
+            // JACK idle ports read 0.0). It captured NOTHING: echo it by
+            // name, ship no clip — this is exactly what piled silent clips
+            // into child lanes and displaced the real take from lane 0.
+            if !take_captured(&data) {
+                if let Some(dev) = &device {
+                    let _ = tx.try_send(Evt::Notice(format!(
+                        "track {}: {dev} captured nothing — silent take discarded",
+                        i + 1
+                    )));
+                }
+                continue;
+            }
+            shipped = true;
             let _ = tx.try_send(Evt::Take {
                 track: i,
                 at,
@@ -3007,10 +3025,19 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &SyncS
                 device,
             });
         }
+        if !shipped {
+            // Every slot silent: discard like an empty stop so the live
+            // ghost dies instead of lingering with no clip behind it.
+            let _ = tx.try_send(Evt::Notice(format!(
+                "track {}: empty take discarded",
+                i + 1
+            )));
+            let _ = tx.try_send(Evt::TakeDiscarded { track: i });
+        }
         return;
     }
     let (at, data, preview) = engine.copy_take(i);
-    if data.is_empty() {
+    if data.is_empty() || !take_captured(&data) {
         let _ = tx.try_send(Evt::Notice(format!(
             "track {}: empty take discarded",
             i + 1
