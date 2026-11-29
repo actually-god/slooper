@@ -73,6 +73,17 @@
 // (the default) skips the wrap branch entirely — byte-identical to the
 // pre-v187 render.
 
+// v190 (card t_22ddd221) — ATTACK/TAIL TRIM: the host's trim window for
+// an asset (polled per block via SynthHostV1::load_trim, like load_loop)
+// gives each voice its START frame (`ts`, leading silence/click never
+// sounds) and its exclusive STOP frame (`te` — the voice dies the moment
+// its position reaches it, so the cut tail never sounds). The host
+// already folds the v187 loop region into the window, so a looping voice
+// wraps strictly inside [ts, te) forever. load_trim answering 0 (both
+// offsets 0 — the default) leaves ts/te at 0: the voice starts at frame
+// 0 and the stop check is skipped — byte-identical to the pre-v190
+// render.
+
 // v188 (card t_16b88781) — CROSSFADE CURVES: BOTH crossfade axes (root
 // zones + velocity layers) run their blend fraction `t` through the
 // curve selected in the map window (docs/SAMPLER-XFADE.md § 3), which
@@ -158,7 +169,9 @@ const SEAM_XF_MIN_FRAMES: f64 = 16.0;
 /// lend == 0.0 means OFF) — re-queried EVERY sync, because toggling the
 /// loop or moving the region leaves the buffer bytes untouched and would
 /// otherwise never be picked up. `lxf` is the v195 seam curve id, polled
-/// in the same breath for the same reason.
+/// in the same breath for the same reason. `ts`/`te` are the v190 attack/tail
+/// trim window (start inclusive, end EXCLUSIVE; te == 0.0 means no trim),
+/// polled on the same every-sync rule via SynthHostV1::load_trim.
 struct Buf {
     ptr: usize,
     len: u32,
@@ -166,6 +179,8 @@ struct Buf {
     lst: f64,
     lend: f64,
     lxf: u32,
+    ts: f64,
+    te: f64,
     data: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -194,6 +209,10 @@ struct Voice {
     // (frames, end EXCLUSIVE; lend == 0.0 = OFF → the wrap is skipped).
     lst: f64,
     lend: f64,
+    // v190: trim window snapshot at note_on (frames, end EXCLUSIVE;
+    // te == 0.0 = no trim → start 0 and the stop check is skipped).
+    ts: f64,
+    te: f64,
     // v195: sized seam crossfade (frames; 0.0 = hard wrap — OFF, mode 0,
     // too-short region) and its curve id (§ 3 id space), both snapshotted
     // from the cache + map mode at note_on like lst/lend.
@@ -267,6 +286,8 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
             press: 0.0,
             lst: 0.0,
             lend: 0.0,
+            ts: 0.0,
+            te: 0.0,
             seam: 0.0,
             seam_curve: 0,
             buf: std::rc::Rc::new(std::vec::Vec::new()),
@@ -394,6 +415,14 @@ fn sync_bufs(s: &mut Sampler) {
             ls = 0.0;
             le = 0.0;
         }
+        // v190: the trim window is polled on the same every-sync rule
+        // (same values, same reason).
+        let mut tstart = 0.0;
+        let mut tend = 0.0;
+        if (host.load_trim)(id, &mut tstart, &mut tend) != 1 {
+            tstart = 0.0;
+            tend = 0.0;
+        }
         // v195: seam curve id polled with the region (same live-edit
         // reason). Meaningless while the region is OFF — the voice only
         // consults it behind `lend > lst`, so 0 = linear is safe here.
@@ -403,6 +432,8 @@ fn sync_bufs(s: &mut Sampler) {
                 b.lst = ls;
                 b.lend = le;
                 b.lxf = lxf;
+                b.ts = tstart;
+                b.te = tend;
             }
             continue; // buffer contents unchanged
         }
@@ -425,6 +456,8 @@ fn sync_bufs(s: &mut Sampler) {
                 lst: ls,
                 lend: le,
                 lxf,
+                ts: tstart,
+                te: tend,
                 data: std::rc::Rc::new(data),
             },
         );
@@ -533,8 +566,8 @@ fn xf_custom(xf: &[XfNodeV1], t: f64) -> Option<f64> {
 /// the channel `ch` (v183 release identity).
 fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, pid: u64) {
     let slot = s.slots[idx];
-    let (buf, lst, lend, lxf, brate) = match s.cache.get(&slot.asset) {
-        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend, b.lxf, b.rate),
+    let (buf, lst, lend, ts, te, lxf, brate) = match s.cache.get(&slot.asset) {
+        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend, b.ts, b.te, b.lxf, b.rate),
         _ => return,
     };
     let mut vi = None;
@@ -566,7 +599,9 @@ fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, p
     };
     let v = &mut s.voices[vi];
     v.on = true;
-    v.pos = 0.0;
+    // v190: start at the attack frame (ts == 0.0 without a trim — the
+    // exact pre-v190 `v.pos = 0.0`).
+    v.pos = ts;
     v.rate = ((2.0f64).powf(semis / 12.0) * native).clamp(0.0625, 16.0);
     v.vel = vel_gain(vel, slot.vel) * w;
     v.note = note;
@@ -577,6 +612,8 @@ fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, p
     v.press = 0.0;
     v.lst = lst;
     v.lend = lend;
+    v.ts = ts;
+    v.te = te;
     // v195: size the seam crossfade once per note (rule documented at
     // SEAM_XF_*). Hard-cutoff mode 0 never crossfades anywhere (§ 7),
     // so the seam stays inert there — that mode's render is bit-exact
@@ -825,6 +862,14 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
         let mut acc = 0.0f64;
         for v in voices.iter_mut() {
             if !v.on {
+                continue;
+            }
+            // v190: tail cut. `te` is the host-clamped exclusive stop
+            // frame (0.0 = no trim → the check is skipped entirely and
+            // the render stays byte-identical). A looping voice never
+            // reaches it: its wrap boundary sits inside the window.
+            if v.te > 0.0 && v.pos >= v.te {
+                v.on = false;
                 continue;
             }
             let buf = &v.buf;
