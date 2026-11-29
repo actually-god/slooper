@@ -2163,6 +2163,9 @@ pub struct App {
     smap_hold_until: Option<f64>,
     /// v56 R6: name typed into the key-map preset row.
     smap_preset_name: String,
+    /// v196 (SAMP-XF-4): name box on the crossfade-preset row (the
+    /// save-target AND the rename-new-name source — one box, one row).
+    smap_xf_name: String,
     /// v51: track whose sampler key-map (piano roll) window is open.
 
     /// Harness hook: the last (keyboard-strip rect, lane-strip min-x) the
@@ -2958,6 +2961,7 @@ impl App {
             smap_black_probe: None,
             smap_hold_until: None,
             smap_preset_name: String::new(),
+            smap_xf_name: String::new(),
             drum_probe: Vec::new(),
             drum_commit_note: None,
             smap_sel: None,
@@ -16222,6 +16226,185 @@ impl App {
                 .strong()
                 .small(),
         );
+        // ---- v196 (SAMP-XF-4): crossfade-preset manager ----------------
+        // § 5's save-as/apply/rename/delete law wearing the automation
+        // manager's saved-asset language (v26/v30-R3 twins): one-click
+        // chips (click = apply), right-click \u{2192} context menu
+        // (rename / delete), a save-name box + `save curve` beside them,
+        // empty-name refusal, box cleared after a write. Every op writes
+        // XF-3's library API (project::sanitize_name + " 2" collision +
+        // normalize + selection laws all live THERE — the UI adds no
+        // second sanitizer) and then runs the v194 seam verbatim:
+        // push_sampler_map -> save_config -> exact echo. Snapshot law:
+        // the EFFECTIVE curve through the ONE weights() law — a selected
+        // custom preset is copied node-for-node, a built-in arm (or a
+        // dangling custom = linear) materializes as a 33-point c = 0
+        // polyline (preview sampling; weights is endpoint-exact so the
+        // forced (0,0)-(1,1) nodes land identical). Rename reads the
+        // same box instead of owning a TextEdit inside the close-on-click
+        // popup (the v47/v50e focus-death class); menu buttons self-close.
+        // v196 ROOT-CAUGHT: the row lives OUTSIDE the v89 ScrollArea::both()
+        // on purpose — a secondary press inside that scroll NEVER reaches a
+        // child's Response (ScrollArea DRAG-senses every button, the
+        // context menu silently cannot open; DIAG A/B proved the identical
+        // chip works outside). Keep chip + menu out of any scroll region.
+        enum XfPresetAct {
+            Save,
+            Apply(String),
+            Rename(String),
+            Delete(String),
+        }
+        let mut xf_act: Option<XfPresetAct> = None;
+        let xf_names: Vec<String> = self
+            .sampler_maps
+            .get(t)
+            .and_then(|o| o.as_ref())
+            .map(|m| {
+                m.xf_curve_names()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("xf preset \u{b7}").weak().small());
+            if xf_names.is_empty() {
+                ui.label(
+                    RichText::new("no crossfade presets \u{2014} save one first")
+                        .weak()
+                        .small(),
+                );
+            }
+            for nm in &xf_names {
+                // Plain buttons — the exact automation-chip shape the
+                // right-click context menu is PROVEN on (v30 R3); a
+                // selectable button swallows the secondary click there.
+                let chip = ui
+                    .button(RichText::new(nm).small())
+                    .on_hover_text("use this crossfade preset from the next note \u{b7} right-click to rename or delete it");
+                if chip.clicked() {
+                    xf_act = Some(XfPresetAct::Apply(nm.clone()));
+                }
+                let nm_r = nm.clone();
+                chip.context_menu(|ui| {
+                    if ui
+                        .button("rename preset")
+                        .on_hover_text("rename this preset to the name typed in the box at right")
+                        .clicked()
+                    {
+                        xf_act = Some(XfPresetAct::Rename(nm_r.clone()));
+                        ui.close();
+                    }
+                    if ui
+                        .button("delete preset")
+                        .on_hover_text("remove this crossfade preset from the track")
+                        .clicked()
+                    {
+                        xf_act = Some(XfPresetAct::Delete(nm_r));
+                        ui.close();
+                    }
+                });
+            }
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.smap_xf_name)
+                    .desired_width(110.0)
+                    .hint_text("new curve name"),
+            );
+            if ui
+                .button("save curve")
+                .on_hover_text("store the current curve as a named crossfade preset (a selected preset is copied exactly; a built-in arm is saved as its shape)")
+                .clicked()
+            {
+                xf_act = Some(XfPresetAct::Save);
+            }
+        });
+        if let Some(act) = xf_act {
+            match act {
+                XfPresetAct::Save => {
+                    let raw = self.smap_xf_name.trim().to_string();
+                    if raw.is_empty() {
+                        self.status =
+                            "sampler map: xf preset \u{b7} type a name first".into();
+                    } else if let Some(Some(m)) = self.sampler_maps.get_mut(t) {
+                        let nodes: Vec<crate::xfcurve::XfNode> = if m.xf_curve
+                            == crate::xfcurve::XF_CUSTOM_ID
+                            && !m.xf_active_nodes().is_empty()
+                        {
+                            m.xf_active_nodes().to_vec()
+                        } else {
+                            // XF_MAX_NODES points (the normalize cap) so
+                            // nothing is silently thinned away.
+                            (0..=31)
+                                .map(|i| {
+                                    let u = i as f32 / 31.0;
+                                    let (_, hi) = crate::xfcurve::weights(
+                                        crate::xfcurve::XfCurve::from_id(m.xf_curve),
+                                        &[],
+                                        u,
+                                    );
+                                    crate::xfcurve::XfNode { t: u, v: hi, c: 0.0 }
+                                })
+                                .collect()
+                        };
+                        let name = m.add_xf_curve(&raw, nodes);
+                        self.smap_xf_name = String::new();
+                        self.push_sampler_map(t);
+                        self.save_config();
+                        self.status = format!("sampler map: xf preset \u{b7} saved {name}");
+                    }
+                }
+                XfPresetAct::Apply(nm) => {
+                    let mut hit = false;
+                    if let Some(Some(m)) = self.sampler_maps.get_mut(t) {
+                        if m.select_xf_curve(&nm) {
+                            self.status = format!("sampler map: xf curve \u{b7} {nm}");
+                            hit = true;
+                        }
+                    }
+                    if hit {
+                        self.push_sampler_map(t);
+                        self.save_config();
+                    }
+                }
+                XfPresetAct::Rename(old) => {
+                    let raw = self.smap_xf_name.trim().to_string();
+                    if raw.is_empty() {
+                        self.status =
+                            "sampler map: xf preset \u{b7} type a name first".into();
+                    } else {
+                        let mut done = false;
+                        if let Some(Some(m)) = self.sampler_maps.get_mut(t) {
+                            if let Some(new) = m.rename_xf_curve(&old, &raw) {
+                                self.status = format!(
+                                    "sampler map: xf preset \u{b7} renamed {old} to {new}"
+                                );
+                                self.smap_xf_name = String::new();
+                                done = true;
+                            }
+                        }
+                        if done {
+                            self.push_sampler_map(t);
+                            self.save_config();
+                        }
+                    }
+                }
+                XfPresetAct::Delete(nm) => {
+                    let mut hit = false;
+                    if let Some(Some(m)) = self.sampler_maps.get_mut(t) {
+                        if m.delete_xf_curve(&nm) {
+                            self.status =
+                                format!("sampler map: xf preset \u{b7} deleted {nm}");
+                            hit = true;
+                        }
+                    }
+                    if hit {
+                        self.push_sampler_map(t);
+                        self.save_config();
+                    }
+                }
+            }
+        }
         // v89 (card t_3bee89a5): BOTH axes, with SOLID bars. One lane row
         // per mapped sample (24px, cap 64) outgrows the clipped window body
         // vertically too — with only horizontal enabled the lower samples
@@ -16428,11 +16611,19 @@ impl App {
         // (COL_SE_CANVAS/_EDGE canvas, lane-root amber for the stroke) —
         // zero new literals keeps the v176 design-audit baseline honest.
         let cur_curve = self.sampler_maps[t].as_ref().map(|m| m.xf_curve).unwrap_or(0);
+        // v196 (SAMP-XF-4, § 3 one-liner from the XF-2 handoff): `custom`
+        // shows the SAVED PRESET NAME instead of the word "custom" —
+        // `sampler map: xf curve · soft hold` is what the § 3 row paints.
+        let sel_text = match self.sampler_maps.get(t).and_then(|o| o.as_ref()) {
+            Some(m) if cur_curve == crate::xfcurve::XF_CUSTOM_ID && !m.xf_custom_name.is_empty() => {
+                m.xf_custom_name.clone()
+            }
+            _ => crate::xfcurve::XfCurve::from_id(cur_curve).label().to_string(),
+        };
         ui.horizontal(|ui| {
             ui.label(RichText::new("xf curve \u{b7}").weak().small());
             let mut picked: Option<crate::xfcurve::XfCurve> = None;
-            egui::ComboBox::from_id_salt(("smap_xfcurve", t))
-                .selected_text(crate::xfcurve::XfCurve::from_id(cur_curve).label())
+            egui::ComboBox::from_id_salt(("smap_xfcurve", t)).selected_text(sel_text)
                 .show_ui(ui, |ui| {
                     for a in [
                         crate::xfcurve::XfCurve::Linear,
@@ -16472,6 +16663,15 @@ impl App {
             let resp = ui.allocate_response(egui::vec2(96.0, 26.0), egui::Sense::hover());
             let rect = resp.rect;
             let cv = crate::xfcurve::XfCurve::from_id(cur_curve);
+            // v196: the preview evaluates the EFFECTIVE node table, so a
+            // selected custom preset paints its real shape (empty for
+            // every built-in arm — the v194 built-in pins unchanged).
+            let pv_nodes: Vec<crate::xfcurve::XfNode> = self
+                .sampler_maps
+                .get(t)
+                .and_then(|o| o.as_ref())
+                .map(|m| m.xf_active_nodes().to_vec())
+                .unwrap_or_default();
             let p = ui.painter();
             p.rect_filled(rect, 2.0, COL_SE_CANVAS);
             p.rect_stroke(
@@ -16484,7 +16684,7 @@ impl App {
             let span = egui::vec2(rect.width() - 2.0 * inset, rect.height() - 2.0 * inset);
             let at = |i: usize| -> egui::Pos2 {
                 let t = i as f32 / 32.0;
-                let (_, hi) = crate::xfcurve::weights(cv, &[], t);
+                let (_, hi) = crate::xfcurve::weights(cv, &pv_nodes, t);
                 egui::pos2(
                     rect.min.x + inset + t * span.x,
                     rect.max.y - inset - hi * span.y,
@@ -71317,18 +71517,23 @@ mod tests {
     #[test]
     fn v178_smap_echo_slot_ops() {
         let (mut app, ctx) = v56_open_sampler_map("v178smapecho");
-        let xf = galley_at(&mut app, &ctx, "crossfade")
-            .expect("mode row")
-            .center();
+        // v196 re-target: EXACT chip galley match — the v196 empty-state
+        // copy ("no crossfade presets …") and the drag-help both contain
+        // the substring, and a substring probe now clicks my row label.
+        let xf = galley_centers(&mut app, &ctx, "crossfade", true)
+            .into_iter()
+            .next()
+            .expect("mode row");
         click_pt(&mut app, &ctx, xf);
         assert!(
             app.status.contains("mode") && app.status.contains("crossfade"),
             "mode toggle must echo: {:?}",
             app.status
         );
-        let hc = galley_at(&mut app, &ctx, "hard cutoff")
-            .expect("mode row")
-            .center();
+        let hc = galley_centers(&mut app, &ctx, "hard cutoff", true)
+            .into_iter()
+            .next()
+            .expect("mode row");
         click_pt(&mut app, &ctx, hc);
         assert!(
             app.status.contains("hard cutoff"),
@@ -73128,6 +73333,384 @@ mod tests {
         assert!(
             label_center(&mut app, &ctx, "sine").is_some(),
             "the re-opened panel shows the persisted curve name"
+        );
+    }
+
+    // ---- v196 (SAMP-XF-4, card t_72c1ddbc): crossfade-preset manager.
+    // docs/SAMPLER-XFADE.md § 5 laws driven through the REAL row: save-as
+    // snapshots the effective curve, chip click applies (§ 4 selection
+    // pair), right-click menu renames (selection follows) and deletes
+    // (falls back to linear), all with the § 5 echoes. Sanitize + " 2"
+    // collision run through project::sanitize_name via XF-3's API — no
+    // second sanitizer in the UI. Engine-side node consumption is v193's
+    // pins; these own the UI seam + § 3 takeovers (combo shows the saved
+    // preset name; preview paints the preset's REAL shape).
+
+    /// v196 helper: type a preset name into the row's box (fresh probe
+    /// immediately before the click — v82 probe-freshness law; the hint
+    /// galley is the only needle, "preset name" belongs to the header bar).
+    fn v196_xf_name_into(app: &mut App, ctx: &egui::Context, value: &str) {
+        let ed = galley_at(app, ctx, "new curve name")
+            .expect("xf preset name box")
+            .center();
+        click_pt(app, ctx, ed);
+        type_into_focused(app, ctx, value);
+    }
+
+    /// v196 helper: pick a built-in curve, then save it as a named preset
+    /// through the row (the real UI path, ending on the echo frame).
+    fn v196_xf_save_as(app: &mut App, ctx: &egui::Context, curve: &str, name: &str) {
+        v194_xf_pick(app, ctx, "linear", curve);
+        v196_xf_name_into(app, ctx, name);
+        let sv = label_center(app, ctx, "save curve").expect("save curve button");
+        click_pt(app, ctx, sv);
+        frame(app, ctx, vec![]);
+    }
+
+    /// v196 helper: the chip galley for `chip` ON THE MANAGER ROW —
+    /// y-anchored to the row label, because once the combo also shows
+    /// the preset name a text-only probe hits the combo first (it paints
+    /// after the chip); probed FRESH before every act (v50/v82 law).
+    fn v196_xf_chip(app: &mut App, ctx: &egui::Context, chip: &str) -> egui::Pos2 {
+        // EXACT row-label match: the substring "xf preset \u{b7}" also lives in
+        // the status-echo string (a strip near y=24) — substring anchors
+        // click the echo, not the row (DIAG: p=[354 24] = the strip).
+        let row = galley_centers(app, ctx, "xf preset \u{b7}", true)
+            .into_iter()
+            .next()
+            .expect("xf preset row");
+        let cand: Vec<egui::Pos2> = galley_centers(app, ctx, chip, true)
+            .into_iter()
+            .filter(|p| (p.y - row.y).abs() < 12.0)
+            .collect();
+        assert_eq!(cand.len(), 1, "exactly one chip {chip} on the manager row: {cand:?}");
+        cand[0]
+    }
+
+    /// v196 helper: right-click the named chip and click a menu item
+    /// (the proven `rmb` frames — the release frame MUST carry
+    /// `moved(p)` or egui never counts the secondary click).
+    fn v196_xf_chip_menu(app: &mut App, ctx: &egui::Context, chip: &str, item: &str) {
+        let p = v196_xf_chip(app, ctx, chip);
+        rmb(app, ctx, p);
+        let it = label_center(app, ctx, item)
+            .unwrap_or_else(|| panic!("context menu lists {item}"));
+        click_pt(app, ctx, it);
+        frame(app, ctx, vec![]);
+    }
+
+    /// v196 helper: type + save WITHOUT touching the combo (the selection
+    /// is already wherever the test left it). Settle two frames after:
+    /// saving removes the empty-state label, so the row RE-FLOWS and any
+    /// rect sampled earlier is stale (v50 echo-reflow trap).
+    fn v196_xf_save_only(app: &mut App, ctx: &egui::Context, name: &str) {
+        v196_xf_name_into(app, ctx, name);
+        let sv = label_center(app, ctx, "save curve").expect("save curve button");
+        click_pt(app, ctx, sv);
+        frame(app, ctx, vec![]);
+        frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn v196_xf_preset_row_paints_above_scroll() {
+        // A1: the manager row paints in the window HEADER zone, directly
+        // above the v89 ScrollArea (it MUST stay out of the scroll: a
+        // secondary press inside that scroll never reaches a child's
+        // Response — DIAG-proven right-click starvation), says what an
+        // empty library means, and carries the automation twin's copy.
+        let (mut app, ctx) = v56_open_sampler_map("v196row");
+        let mode = galley_centers(&mut app, &ctx, "mode \u{b7}", true)
+            .into_iter()
+            .next()
+            .expect("mode row label");
+        let row = galley_centers(&mut app, &ctx, "xf preset \u{b7}", true)
+            .into_iter()
+            .next()
+            .expect("preset manager row");
+        assert!(
+            row.y < mode.y && mode.y - row.y < 60.0,
+            "manager row must sit in the header zone above the scroll: {row:?} vs {mode:?}"
+        );
+        assert!(
+            (row.x - mode.x).abs() < 120.0,
+            "manager row stays in the header column: {row:?} vs {mode:?}"
+        );
+        assert!(
+            galley_at(&mut app, &ctx, "no crossfade presets").is_some(),
+            "empty-state copy paints with an empty library"
+        );
+        assert!(
+            label_center(&mut app, &ctx, "save curve").is_some(),
+            "save button wears the automation twin copy"
+        );
+        // § 3 takeover sanity: a BUILT-IN selection still shows the curve
+        // name (the preset-name display is only for custom).
+        assert!(label_center(&mut app, &ctx, "linear").is_some());
+    }
+
+    #[test]
+    fn v196_xf_preset_save_snapshots_effective_curve() {
+        // A2: save captures the EFFECTIVE curve through the ONE weights()
+        // law (built-in arm -> 33-point c=0 polyline, endpoints exact),
+        // lands it in XF-3's library + saved config, echoes exactly, and
+        // does NOT touch the current selection (library op).
+        let (mut app, ctx) = v56_open_sampler_map("v196save");
+        v196_xf_save_as(&mut app, &ctx, "exp in", "soft dip");
+        assert_eq!(
+            app.status,
+            "sampler map: xf preset \u{b7} saved soft dip",
+            "exact § 5 save echo"
+        );
+        let m = app.sampler_maps[0].as_ref().expect("map exists");
+        assert_eq!(m.xf_curves.len(), 1, "one library entry landed");
+        assert_eq!(
+            m.xf_curves[0].name, "soft dip",
+            "sanitize_name keeps a plain name verbatim"
+        );
+        let nodes = &m.xf_curves[0].nodes;
+        assert_eq!(
+            nodes.len(),
+            crate::xfcurve::XF_MAX_NODES,
+            "a built-in arm materializes as exactly the XF_MAX_NODES-point polyline (no silent thinning by normalize)"
+        );
+        assert!(
+            nodes[0].t.abs() < 1e-6 && nodes[0].v.abs() < 1e-6,
+            "first node is (0,0): {:?}",
+            nodes[0]
+        );
+        let last = nodes.last().expect("polyline");
+        assert!(
+            (last.t - 1.0).abs() < 1e-6 && (last.v - 1.0).abs() < 1e-6,
+            "endpoint law: last node (1,1): {last:?}"
+        );
+        for n in nodes.iter() {
+            let want = crate::xfcurve::weights(crate::xfcurve::XfCurve::ExpIn, &[], n.t).1;
+            assert!(
+                (n.v - want).abs() < 1e-5,
+                "node at t={} carries the exp-in w_hi law ({} vs {want})",
+                n.t,
+                n.v
+            );
+        }
+        assert!(
+            nodes.iter().all(|n| n.c == 0.0),
+            "the materialized polyline is straight segments"
+        );
+        assert_eq!(
+            m.xf_curve, 3,
+            "save is a LIBRARY op — the selection stays exp in"
+        );
+        assert!(app.smap_xf_name.is_empty(), "the box clears after a save (automation twin)");
+        let cfg = crate::config::Config::load();
+        assert_eq!(
+            cfg.sampler_maps
+                .first()
+                .and_then(|o| o.as_ref())
+                .map(|m| m.xf_curves.len()),
+            Some(1),
+            "the library persists to the saved project config"
+        );
+    }
+
+    #[test]
+    fn v196_xf_preset_chip_applies_custom() {
+        // A3: one chip click = § 4 selection pair (255 + name) through the
+        // same live seam (bits 8..15 = 255 to the instance), the § 3 echo
+        // names the PRESET, the combo shows it, and the preview paints the
+        // preset's REAL shape (not the linear stub).
+        let (mut app, ctx) = v56_open_sampler_map("v196chip");
+        let handle = app.track_synth_inst[0].clone().expect("sampler instance");
+        let SynthHandle::Script(inst) = handle.as_ref() else {
+            panic!("sampler must be a script synth");
+        };
+        v196_xf_save_as(&mut app, &ctx, "exp in", "soft dip");
+        v194_xf_pick(&mut app, &ctx, "exp in", "linear");
+        assert!((v194_xf_mid_level(&mut app, &ctx) - 0.5).abs() < 0.08, "linear baseline");
+        let chip = v196_xf_chip(&mut app, &ctx, "soft dip");
+        click_pt(&mut app, &ctx, chip);
+        frame(&mut app, &ctx, vec![]);
+        let m = app.sampler_maps[0].as_ref().expect("map exists");
+        assert_eq!(
+            (m.xf_curve, m.xf_custom_name.as_str()),
+            (255, "soft dip"),
+            "apply = the § 4 selection pair"
+        );
+        assert_eq!(
+            app.status,
+            "sampler map: xf curve \u{b7} soft dip",
+            "§ 3 echo names the PRESET, not the word custom"
+        );
+        assert!(
+            label_center(&mut app, &ctx, "soft dip").is_some(),
+            "the combo shows the saved preset name (§ 3 takeover)"
+        );
+        assert!(
+            label_center(&mut app, &ctx, "linear").is_none(),
+            "the closed combo no longer shows linear"
+        );
+        let bits = inst.map_bits();
+        assert_eq!((bits >> 8) & 0xFF, 255, "custom id rides bits 8..15 to the instance");
+        let mid = v194_xf_mid_level(&mut app, &ctx);
+        assert!(
+            mid > 0.05 && mid < 0.20,
+            "the preview paints the preset's REAL exp-in shape (mid {mid}), not a linear stub"
+        );
+    }
+
+    #[test]
+    fn v196_xf_preset_rename_follows_selection() {
+        // A4: rename (menu item + box name) renames in place, the
+        // SELECTION follows (§ 5), the combo + config follow, echo exact,
+        // box cleared.
+        let (mut app, ctx) = v56_open_sampler_map("v196ren");
+        v196_xf_save_as(&mut app, &ctx, "exp in", "soft dip");
+        let chip = v196_xf_chip(&mut app, &ctx, "soft dip");
+        click_pt(&mut app, &ctx, chip);
+        frame(&mut app, &ctx, vec![]);
+        v196_xf_name_into(&mut app, &ctx, "deep hold");
+        v196_xf_chip_menu(&mut app, &ctx, "soft dip", "rename preset");
+        let m = app.sampler_maps[0].as_ref().expect("map exists");
+        assert_eq!(m.xf_curves.len(), 1, "rename is in place, not add+delete");
+        assert_eq!(m.xf_curves[0].name, "deep hold", "the entry renamed");
+        assert_eq!(
+            m.xf_custom_name, "deep hold",
+            "rename can never strand a selection (§ 5)"
+        );
+        assert_eq!(m.xf_curve, 255, "still custom");
+        assert_eq!(
+            app.status,
+            "sampler map: xf preset \u{b7} renamed soft dip to deep hold",
+            "exact § 5 rename echo"
+        );
+        assert!(label_center(&mut app, &ctx, "deep hold").is_some(), "chip + combo show the new name");
+        assert!(label_center(&mut app, &ctx, "soft dip").is_none(), "the old name is gone everywhere");
+        assert!(app.smap_xf_name.is_empty(), "the box clears after the rename");
+        let cfg = crate::config::Config::load();
+        let saved = cfg.sampler_maps.first().and_then(|o| o.as_ref()).expect("saved map");
+        assert_eq!(
+            (saved.xf_curves.len(), saved.xf_curves[0].name.as_str(), saved.xf_custom_name.as_str()),
+            (1, "deep hold", "deep hold"),
+            "rename + followed selection persist"
+        );
+    }
+
+    #[test]
+    fn v196_xf_preset_delete_falls_back_to_linear() {
+        // A5: deleting the SELECTED preset removes the entry AND drops
+        // the selection to linear (id 0, name cleared) through the same
+        // seam, with the § 5 echo; the empty-state copy returns.
+        let (mut app, ctx) = v56_open_sampler_map("v196del");
+        let handle = app.track_synth_inst[0].clone().expect("sampler instance");
+        let SynthHandle::Script(inst) = handle.as_ref() else {
+            panic!("sampler must be a script synth");
+        };
+        v196_xf_save_as(&mut app, &ctx, "exp in", "soft dip");
+        let chip = v196_xf_chip(&mut app, &ctx, "soft dip");
+        click_pt(&mut app, &ctx, chip);
+        frame(&mut app, &ctx, vec![]);
+        v196_xf_chip_menu(&mut app, &ctx, "soft dip", "delete preset");
+        let m = app.sampler_maps[0].as_ref().expect("map exists");
+        assert!(m.xf_curves.is_empty(), "the entry is gone");
+        assert_eq!(
+            (m.xf_curve, m.xf_custom_name.as_str()),
+            (0, ""),
+            "selection falls back to linear (§ 5)"
+        );
+        assert_eq!(
+            app.status,
+            "sampler map: xf preset \u{b7} deleted soft dip",
+            "exact § 5 delete echo"
+        );
+        assert_eq!((inst.map_bits() >> 8) & 0xFF, 0, "the fallback reaches the instance");
+        assert!(label_center(&mut app, &ctx, "linear").is_some(), "combo falls back to linear");
+        assert!(
+            galley_at(&mut app, &ctx, "no crossfade presets").is_some(),
+            "the empty-state copy returns"
+        );
+        let cfg = crate::config::Config::load();
+        let saved = cfg.sampler_maps.first().and_then(|o| o.as_ref()).expect("saved map");
+        assert_eq!((saved.xf_curves.len(), saved.xf_curve), (0, 0), "delete persists");
+    }
+
+    #[test]
+    fn v196_xf_preset_names_sanitized_unique() {
+        // A6: the box's raw text goes through XF-3's API, which runs
+        // project::sanitize_name + the " 2" collision loop — the UI must
+        // add NO second sanitizer and never strand a name (orphan-file
+        // class cf. t_09676c12; sanitize_name's "project" fallback makes
+        // an empty name impossible, and the empty-raw refusal covers UX).
+        let (mut app, ctx) = v56_open_sampler_map("v196san");
+        v194_xf_pick(&mut app, &ctx, "linear", "cosine");
+        v196_xf_save_only(&mut app, &ctx, "drum/kit");
+        assert_eq!(
+            app.status,
+            "sampler map: xf preset \u{b7} saved drum-kit",
+            "the echo names the SANITIZED name the library actually stored"
+        );
+        v196_xf_save_only(&mut app, &ctx, "drum/kit");
+        assert_eq!(
+            app.status,
+            "sampler map: xf preset \u{b7} saved drum-kit 2",
+            "collision takes the § 5 ' 2' suffix"
+        );
+        let names: Vec<String> = app.sampler_maps[0]
+            .as_ref()
+            .expect("map exists")
+            .xf_curves
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(names, vec!["drum-kit".to_string(), "drum-kit 2".to_string()]);
+        assert!(label_center(&mut app, &ctx, "drum-kit").is_some(), "chips carry the sanitized names");
+        assert!(
+            label_center(&mut app, &ctx, "drum-kit 2").is_some(),
+            "the suffixed chip paints"
+        );
+        v196_xf_name_into(&mut app, &ctx, "   ");
+        let sv = label_center(&mut app, &ctx, "save curve").expect("save curve button");
+        click_pt(&mut app, &ctx, sv);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.status,
+            "sampler map: xf preset \u{b7} type a name first",
+            "empty-name refusal (automation twin) — nothing was written"
+        );
+        assert_eq!(app.sampler_maps[0].as_ref().expect("map").xf_curves.len(), 2);
+        let cfg = crate::config::Config::load();
+        let saved = cfg.sampler_maps.first().and_then(|o| o.as_ref()).expect("saved map");
+        assert_eq!(saved.xf_curves.len(), 2, "the refusal changed nothing on disk");
+    }
+
+    #[test]
+    fn v196_xf_preset_survives_close_reopen() {
+        // A7: list state AND the current selection persist across window
+        // close/reopen (acceptance criterion 2) — SamplerMapSave JSON.
+        let (mut app, ctx) = v56_open_sampler_map("v196re");
+        v196_xf_save_as(&mut app, &ctx, "exp in", "soft dip");
+        let chip = v196_xf_chip(&mut app, &ctx, "soft dip");
+        click_pt(&mut app, &ctx, chip);
+        frame(&mut app, &ctx, vec![]);
+        app.synth_win = None;
+        frame(&mut app, &ctx, vec![]);
+        app.synth_win = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        app.smap_probe.expect("key map re-painted");
+        let m = app.sampler_maps[0].as_ref().expect("map persists");
+        assert_eq!(
+            (m.xf_curve, m.xf_custom_name.as_str(), m.xf_curves.len()),
+            (255, "soft dip", 1),
+            "selection AND library survive the reopen"
+        );
+        assert!(
+            label_center(&mut app, &ctx, "soft dip").is_some(),
+            "the re-opened panel shows the chip + the preset-named combo"
+        );
+        let cfg = crate::config::Config::load();
+        let saved = cfg.sampler_maps.first().and_then(|o| o.as_ref()).expect("saved map");
+        assert_eq!(
+            (saved.xf_curve, saved.xf_custom_name.as_str(), saved.xf_curves.len()),
+            (255, "soft dip", 1),
+            "the saved JSON carries the pair + the library (layout pinned by v193)"
         );
     }
 }
