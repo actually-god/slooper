@@ -2068,6 +2068,56 @@ mod tests {
         }
     }
 
+    /// v189 (MIX-SC-1): the per-consumer sidechain source list persists
+    /// as an ADDITIVE key on BOTH ChainSave shapes — round-trip keeps it,
+    /// legacy files (key absent) load EMPTY (= the bit-exact legacy
+    /// track-level feed), no format bump. The mask<->list helpers own
+    /// the wire shape (sorted indices, out-of-domain entries dropped).
+    #[test]
+    fn v189_sc_srcs_serde_roundtrip() {
+        let c = ChainSave::Vst {
+            plugin_id: None,
+            path: "/p/sc.vst3".into(),
+            kind: "VST3".into(),
+            name: "ScPick".into(),
+            params: vec![],
+            state: None,
+            program: None,
+            bypass: false,
+            sc_srcs: vec![2, 7, 127],
+        };
+        let j = serde_json::to_string(&c).unwrap();
+        assert!(j.contains("\"sc_srcs\":[2,7,127]"), "pick lands in JSON: {j}");
+        match serde_json::from_str::<ChainSave>(&j).unwrap() {
+            ChainSave::Vst { sc_srcs, .. } => assert_eq!(sc_srcs, vec![2, 7, 127], "round-trip"),
+            _ => unreachable!(),
+        }
+        // Legacy shape: strip the key — old files load empty.
+        let mut v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        v.as_object_mut().unwrap().remove("sc_srcs");
+        match serde_json::from_str::<ChainSave>(&v.to_string()).unwrap() {
+            ChainSave::Vst { sc_srcs, .. } => assert!(sc_srcs.is_empty(), "old files load empty"),
+            _ => unreachable!(),
+        }
+        let f = ChainSave::Fx {
+            stem: "crush".into(),
+            params: vec![],
+            bypass: false,
+            sc_srcs: vec![0, 40],
+        };
+        match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
+            ChainSave::Fx { sc_srcs, .. } => assert_eq!(sc_srcs, vec![0, 40], "fx variant too"),
+            _ => unreachable!(),
+        }
+        // The helpers own the wire shape: mask -> sorted list -> mask,
+        // full domain, and out-of-domain entries (>= 128) drop at load.
+        let m = (1u128 << 0) | (1u128 << 7) | (1u128 << 127);
+        assert_eq!(sc_srcs_from_mask(m), vec![0, 7, 127]);
+        assert_eq!(sc_srcs_to_mask(&sc_srcs_from_mask(m)), m);
+        assert_eq!(sc_srcs_to_mask(&[3, 128, 200]), 1u128 << 3, "junk indices drop");
+        assert_eq!(sc_srcs_from_mask(0).len(), 0, "empty mask = legacy feed");
+    }
+
     /// v103 (card t_62c5a14e): the per-track bend-range table is
     /// additive-serializable — old files (key absent) load clean and the
     /// app fills its default; an EXPLICIT 0 (= bend off) never collapses.
