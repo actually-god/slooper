@@ -161,4 +161,108 @@ mod tests {
         // lowercase string; SamplerMapSave stores the id, § 4).
         assert_eq!(serde_json::to_string(&XfCurve::ExpIn).unwrap(), "\"expin\"");
     }
+
+    #[test]
+    fn v188_endpoints_and_sums() {
+        // § 3 law: every built-in arm is endpoint-exact f(0)=0, f(1)=1.
+        // t=0 is exactly (1,0) for ALL arms (sin 0 = 0, cos 0 = 1 are
+        // exact); t=1 gives w_hi exactly 1.0 everywhere, w_lo exactly
+        // 0.0 for the constant-sum arms — and for `sine` w_lo is cos of
+        // the f32-rounded pi/2 (~-4.4e-8), asserted below a hair.
+        for id in 0..=4u8 {
+            let c = XfCurve::from_id(id);
+            assert_eq!(weights(c, &[], 0.0), (1.0, 0.0), "{c:?} t=0");
+            let (lo, hi) = weights(c, &[], 1.0);
+            assert_eq!(hi, 1.0, "{c:?} t=1 w_hi");
+            if id == 1 {
+                assert!(lo.abs() < 1e-6, "sine t=1 w_lo {lo}");
+            } else {
+                assert_eq!(lo, 0.0, "{c:?} t=1 w_lo");
+            }
+            // Out-of-range inputs clamp, never NaN (engine guard parity).
+            let (lo0, hi0) = weights(c, &[], -0.25);
+            assert_eq!((lo0, hi0), (1.0, 0.0), "{c:?} clamp low");
+            let (lo1, hi1) = weights(c, &[], 1.4);
+            assert_eq!(hi1, 1.0, "{c:?} clamp high");
+        }
+        // Constant-sum by law for every arm EXCEPT sine (§ 3): the pair
+        // is literally (1 - h, h), so the complement is bitwise exact.
+        for id in [0u8, 2, 3, 4] {
+            let c = XfCurve::from_id(id);
+            for i in 0..=64 {
+                let t = i as f32 / 64.0;
+                let (lo, hi) = weights(c, &[], t);
+                assert_eq!(lo, 1.0 - hi, "{c:?} t={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn v188_monotonic_sweep() {
+        // § 3: every built-in is monotonic. w_hi never decreases, w_lo
+        // never increases (sine's cos arm included — it is sin that is
+        // flat near t=1, cos still falls). Equal consecutive values are
+        // allowed: fine steps can land inside one f32 ulp.
+        for id in 0..=4u8 {
+            let c = XfCurve::from_id(id);
+            let mut prev = weights(c, &[], 0.0);
+            for i in 1..=256 {
+                let t = i as f32 / 256.0;
+                let w = weights(c, &[], t);
+                assert!(w.1 >= prev.1, "{c:?} w_hi fell at t={t}: {:?} < {:?}", w.1, prev.1);
+                assert!(w.0 <= prev.0, "{c:?} w_lo rose at t={t}: {:?} > {:?}", w.0, prev.0);
+                prev = w;
+            }
+        }
+    }
+
+    #[test]
+    fn v188_mid_values() {
+        // Table spots with independent hand-computed expectations.
+        // Linear is EXACT (pure arithmetic); the libm arms get 2e-6 —
+        // the cross-OS tolerance law is about ASSERTS on sin/cos/exp
+        // (Windows vs glibc libm differ in the last bit).
+        let near = |a: f32, b: f64| ((a as f64) - b).abs() < 2e-6;
+        let (lo, hi) = weights(XfCurve::Linear, &[], 0.25);
+        assert_eq!((lo, hi), (0.75, 0.25));
+        let (lo, hi) = weights(XfCurve::Sine, &[], 0.5);
+        let s2 = (2.0f64).sqrt() / 2.0;
+        assert!(near(lo, s2) && near(hi, s2), "sine 0.5 = {(lo, hi)}");
+        let (lo, hi) = weights(XfCurve::Sine, &[], 0.25);
+        assert!(near(hi, (std::f64::consts::PI / 8.0).sin()), "sine .25 hi {hi}");
+        let (lo, hi) = weights(XfCurve::Sine, &[], 0.75);
+        assert!(near(hi, (3.0 * std::f64::consts::PI / 8.0).sin()), "sine .75 hi {hi}");
+        let (lo, hi) = weights(XfCurve::Cosine, &[], 0.5);
+        assert_eq!((lo, hi), (0.5, 0.5));
+        // e^4 - 1 reference; exp-in(0.5) = (e^2-1)/(e^4-1), (0.25) = (e^1-1)/(...)
+        let e4m1 = (4.0f64).exp() - 1.0;
+        let (lo, hi) = weights(XfCurve::ExpIn, &[], 0.5);
+        assert!(near(hi, ((2.0f64).exp() - 1.0) / e4m1), "expin .5 hi {hi}");
+        let (lo, hi) = weights(XfCurve::ExpIn, &[], 0.25);
+        assert!(near(hi, ((1.0f64).exp() - 1.0) / e4m1), "expin .25 hi {hi}");
+        assert!(hi < 0.033, "exp in must hug LOW: hi {hi}");
+        let (lo, hi) = weights(XfCurve::ExpOut, &[], 0.5);
+        assert!(near(hi, 1.0 - ((2.0f64).exp() - 1.0) / e4m1), "expout .5 hi {hi}");
+        assert!(hi > 0.86 && lo < 0.14, "exp out leads HIGH at t=0.5: {(lo, hi)}");
+        let (lo, hi) = weights(XfCurve::ExpOut, &[], 0.25);
+        assert!(near(hi, 1.0 - ((3.0f64).exp() - 1.0) / e4m1), "expout .25 hi {hi}");
+    }
+
+    #[test]
+    fn v188_custom_falls_back_linear() {
+        // XF-1 law (§ 4/§ 5): Custom is the linear fallback until
+        // SAMP-XF-3 wires the node eval; any node table changes nothing.
+        let nodes = [
+            XfNode { t: 0.0, v: 0.0, c: 0.0 },
+            XfNode { t: 0.62, v: 0.25, c: 0.8 },
+            XfNode { t: 1.0, v: 1.0, c: 0.0 },
+        ];
+        for t in [0.0f32, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            assert_eq!(
+                weights(XfCurve::Custom, &nodes, t),
+                weights(XfCurve::Linear, &[], t),
+                "custom must equal linear at t={t} (XF-1)"
+            );
+        }
+    }
 }
