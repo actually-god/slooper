@@ -1,5 +1,5 @@
 // ============================================================ slooper ==
-// slooper-synth-version: 11
+// slooper-synth-version: 12
 // sampler.rs — pitch-following audio-clip synthesizer (multi-sample).
 //
 // Plays ANY audio asset from the rack as an instrument. A note plays the
@@ -89,6 +89,19 @@
 // +3.5 dB — the note still sounds normally at rest, like every older
 // slooper release (no pressure = the exact pre-v106 render).
 
+// v195 (card t_0743a172) — LOOP-SEAM CROSSFADE: a looping voice no
+// longer hard-wraps at `lend` when its region can carry a crossfade.
+// Across the LAST xf frames before `lend` it plays the fading tail
+// (LOW) together with the head read from `lst` (HIGH), weighted per
+// sample through the SAME xf_weights table as the note-on axes
+// (docs/SAMPLER-XFADE.md § 7). The seam curve id arrives from
+// SynthHostV1::load_loop_xf (per-asset, polled like the region);
+// default 1 = sine = equal-power. The wrap subtracts span - xf, so
+// the head plays exactly once and the seam is continuous at BOTH
+// ends. Inert (byte-identical v187 hard wrap): hard-cutoff mode 0
+// (§ 7), too-short regions, too-short auto-sized xf — see
+// SEAM_XF_* below for the sizing rule.
+
 include!("synth_api.rs");
 
 const VOICES: usize = 24;
@@ -99,18 +112,48 @@ const MAX_SLOTS: usize = 64;
 const RELEASE_TAU: f64 = 0.05;
 const RELEASE_FLOOR: f64 = 1.0e-3;
 
+/// v195 (SAMP-LP-3): the loop-SEAM crossfade sizing rule, documented
+/// per the card. During the LAST `xf` frames before `lend` the voice
+/// plays the fading tail (LOW) together with the head read from `lst`
+/// (HIGH) — `xf_weights(curve, u)` at the seam fraction `u`, per
+/// sample (§ 7; equal-power `sine` holds the seam's energy flat).
+/// The wrap then subtracts `span - xf` so the blend lands exactly at
+/// the wrap point and playback resumes at `lst + xf`: the head plays
+/// exactly once per period and the seam is continuous at BOTH ends
+/// (no spike at u = 0, no jump at the wrap — the only overlap scheme
+/// without double-play or a silent gap; the period shrinks by xf,
+/// inherent to overlapping the seam). Auto-size from the region:
+///
+/// ```text
+/// xf = min(SEAM_XF_FRAC · span, SEAM_XF_MAX_MS @ buffer rate)
+/// ```
+///
+/// — a quarter of the region, capped at 40 ms so a 4 s pad still
+/// crossfades in a musically short span. The seam is INERT (plain
+/// v187 hard wrap, byte-identical) when mode = 0 (hard cutoff never
+/// crossfades anywhere, § 7), when the region is shorter than
+/// SEAM_XF_MIN_SPAN (host floor MIN_LOOP_FRAMES = 32, doubled — a
+/// crossfade that short is its own click), or when the auto-sized xf
+/// would be shorter than SEAM_XF_MIN_FRAMES.
+const SEAM_XF_FRAC: f64 = 0.25;
+const SEAM_XF_MAX_MS: f64 = 40.0;
+const SEAM_XF_MIN_SPAN: f64 = 64.0;
+const SEAM_XF_MIN_FRAMES: f64 = 16.0;
+
 /// One cached rack asset copy (identity = host pointer + length, so a
 /// re-recorded/trimmed sample under the SAME id is picked up, v0.10 rule).
 /// `lst`/`lend` are the v187 loop region in buffer frames (end EXCLUSIVE;
 /// lend == 0.0 means OFF) — re-queried EVERY sync, because toggling the
 /// loop or moving the region leaves the buffer bytes untouched and would
-/// otherwise never be picked up.
+/// otherwise never be picked up. `lxf` is the v195 seam curve id, polled
+/// in the same breath for the same reason.
 struct Buf {
     ptr: usize,
     len: u32,
     rate: f64,
     lst: f64,
     lend: f64,
+    lxf: u32,
     data: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -139,6 +182,11 @@ struct Voice {
     // (frames, end EXCLUSIVE; lend == 0.0 = OFF → the wrap is skipped).
     lst: f64,
     lend: f64,
+    // v195: sized seam crossfade (frames; 0.0 = hard wrap — OFF, mode 0,
+    // too-short region) and its curve id (§ 3 id space), both snapshotted
+    // from the cache + map mode at note_on like lst/lend.
+    seam: f64,
+    seam_curve: u32,
     buf: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -202,6 +250,8 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
             press: 0.0,
             lst: 0.0,
             lend: 0.0,
+            seam: 0.0,
+            seam_curve: 0,
             buf: std::rc::Rc::new(std::vec::Vec::new()),
         }),
         next: 0,
@@ -315,10 +365,15 @@ fn sync_bufs(s: &mut Sampler) {
             ls = 0.0;
             le = 0.0;
         }
+        // v195: seam curve id polled with the region (same live-edit
+        // reason). Meaningless while the region is OFF — the voice only
+        // consults it behind `lend > lst`, so 0 = linear is safe here.
+        let lxf = if ls < le { (host.load_loop_xf)(id) } else { 0 };
         if ptr == known.0 && info.len == known.1 {
             if let Some(b) = s.cache.get_mut(&id) {
                 b.lst = ls;
                 b.lend = le;
+                b.lxf = lxf;
             }
             continue; // buffer contents unchanged
         }
@@ -340,6 +395,7 @@ fn sync_bufs(s: &mut Sampler) {
                 rate,
                 lst: ls,
                 lend: le,
+                lxf,
                 data: std::rc::Rc::new(data),
             },
         );
@@ -394,8 +450,8 @@ fn xf_weights(curve: u32, t: f64) -> (f64, f64) {
 /// the channel `ch` (v183 release identity).
 fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, pid: u64) {
     let slot = s.slots[idx];
-    let (buf, lst, lend) = match s.cache.get(&slot.asset) {
-        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend),
+    let (buf, lst, lend, lxf, brate) = match s.cache.get(&slot.asset) {
+        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend, b.lxf, b.rate),
         _ => return,
     };
     let mut vi = None;
@@ -438,6 +494,22 @@ fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, p
     v.press = 0.0;
     v.lst = lst;
     v.lend = lend;
+    // v195: size the seam crossfade once per note (rule documented at
+    // SEAM_XF_*). Hard-cutoff mode 0 never crossfades anywhere (§ 7),
+    // so the seam stays inert there — that mode's render is bit-exact
+    // v187 REGARDLESS of the curve fields (pinned).
+    let span = (lend - lst).max(0.0);
+    v.seam = if s.mode != 0 && span >= SEAM_XF_MIN_SPAN {
+        let xf = (SEAM_XF_FRAC * span).min(SEAM_XF_MAX_MS * brate / 1000.0);
+        if xf >= SEAM_XF_MIN_FRAMES && xf < span {
+            xf
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    v.seam_curve = lxf;
     v.buf = buf;
 }
 
@@ -675,17 +747,44 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
             let frac = v.pos - i as f64;
             let a = buf[i] as f64;
             let b = buf[i + 1] as f64;
-            acc += (a + (b - a) * frac) * v.vel * v.rel * (1.0 + 0.5 * v.press);
+            let mut smp = a + (b - a) * frac;
+            // v195: seam crossfade window (rule + scheme docs at
+            // SEAM_XF_*). LOW = the tail read we just did (continuous
+            // from the solo run), HIGH = the head from `lst` read
+            // ahead in lockstep. `pos` is always < lend at this point
+            // (the wrap below ran on the previous advance), so u is in
+            // [0,1) and the head read stays inside the region.
+            if v.seam > 0.0 {
+                let s0 = v.lend - v.seam;
+                if v.pos >= s0 {
+                    let u = (v.pos - s0) / v.seam;
+                    let (w_lo, w_hi) = xf_weights(v.seam_curve, u);
+                    let hp = v.lst + (v.pos - s0);
+                    let j = hp as usize;
+                    let hf = hp - j as f64;
+                    let head = if j + 1 < buf.len() {
+                        let c = buf[j] as f64;
+                        c + (buf[j + 1] as f64 - c) * hf
+                    } else {
+                        buf[j] as f64
+                    };
+                    smp = w_lo * smp + w_hi * head;
+                }
+            }
+            acc += smp * v.vel * v.rel * (1.0 + 0.5 * v.press);
             v.pos += v.rate * bend_ratio;
             // v187: loop wrap. `lend` is the host-clamped exclusive
             // boundary (OFF voices keep lend == 0.0 and never enter —
             // the OFF render stays byte-identical). Subtracting the
             // exact span survives pitch rates past one frame; the voice
             // keeps wrapping while it lives, release ramp included.
+            // v195: with a sized seam the step is span - xf — that is
+            // what lands the voice at `lst + xf` (the head blend
+            // already consumed) and keeps the seam continuous.
             if v.lend > v.lst {
-                let span = v.lend - v.lst;
+                let step = (v.lend - v.lst) - v.seam;
                 while v.pos >= v.lend {
-                    v.pos -= span;
+                    v.pos -= step;
                 }
             }
             if v.releasing {
