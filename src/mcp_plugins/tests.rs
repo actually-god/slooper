@@ -468,7 +468,7 @@ fn v128_sampler_map_preset_roundtrip() {
     let (mut app, dir) = fixture("mappre");
     app.mcp05_set_track_synth(0, "sampler");
     let a0 = app.mcp05_test_add_audio_asset("a0.wav", PathBuf::from("/tmp/v128-a0.wav"));
-    app.mcp05_sampler_map_commit(0, crate::config::SamplerMapSave { slots: vec![], mode: 0 });
+    app.mcp05_sampler_map_commit(0, crate::config::SamplerMapSave { slots: vec![], mode: 0, xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new() });
     structured(
         &mut app,
         "sampler.map.set",
@@ -483,7 +483,7 @@ fn v128_sampler_map_preset_roundtrip() {
     assert!(App::mcp05_sampler_preset_dir().join("my-keys.json").exists());
     let _ = &dir;
     // wipe the live map, load the preset back
-    app.mcp05_sampler_map_commit(0, crate::config::SamplerMapSave { slots: vec![], mode: 0 });
+    app.mcp05_sampler_map_commit(0, crate::config::SamplerMapSave { slots: vec![], mode: 0, xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new() });
     let empty = structured(&mut app, "sampler.map.get", json!({"track": 0}));
     assert_eq!(empty["count"], 0);
     let loaded = structured(

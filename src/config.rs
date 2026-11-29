@@ -169,12 +169,102 @@ pub struct SynthPresetSave {
 /// nearest samples are bent to the note and mixed by inverse distance.
 /// An empty `slots` on a map that EXISTS means silent (NOT the legacy
 /// single-asset params); no map entry at all keeps the params rule.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// v193: no `Eq` — the custom-curve library carries f32 node fields.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct SamplerMapSave {
     #[serde(default)]
     pub slots: Vec<SamplerSlotSave>,
     #[serde(default)]
     pub mode: u8,
+    /// v188 (SAMP-XF-1): crossfade curve id for BOTH blend axes
+    /// (`crate::xfcurve`, docs/SAMPLER-XFADE.md § 3/§ 4: 0 = linear
+    /// default, 1 sine, 2 cosine, 3 exp in, 4 exp out, 255 = custom).
+    /// serde default 0 = every pre-series project loads bit-exact — the
+    /// whole migration is this one default (§ 4); inert when `mode` = 0.
+    #[serde(default)]
+    pub xf_curve: u8,
+    /// v193 (SAMP-XF-3): which library entry the engine evaluates when
+    /// `xf_curve` = 255 (§ 4: the id names the KIND, this names the
+    /// ENTRY). A dangling name degrades to linear at eval time — never
+    /// a panic, never silence. Skipped while empty: pre-XF3 saves stay
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub xf_custom_name: String,
+    /// v193 (SAMP-XF-3): the track's inline named custom-curve library
+    /// (§ 4/§ 5) — travels with the project because it lives inside the
+    /// track's map record; no new file kind, no rack section. Names are
+    /// track-unique (sanitize + " 2" suffix). Skipped while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xf_curves: Vec<crate::xfcurve::NamedXfCurve>,
+}
+
+impl SamplerMapSave {
+    /// v193 (SAMP-XF-3, docs/SAMPLER-XFADE.md § 5): library list for
+    /// the XF-4 manager UI (order = insertion order).
+    pub fn xf_curve_names(&self) -> Vec<&str> {
+        self.xf_curves.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    /// The normalized node table of one library entry (empty slice if
+    /// the name dangles — the caller then degrades, § 4).
+    pub fn xf_nodes_for(&self, name: &str) -> &[crate::xfcurve::XfNode] {
+        crate::xfcurve::curve_nodes(&self.xf_curves, name).unwrap_or(&[])
+    }
+
+    /// The table the ENGINE should evaluate for the current selection:
+    /// the library entry when the selection is custom and resolves,
+    /// empty otherwise (built-in arm, or dangling custom = linear).
+    pub fn xf_active_nodes(&self) -> &[crate::xfcurve::XfNode] {
+        if self.xf_curve == crate::xfcurve::XF_CUSTOM_ID {
+            self.xf_nodes_for(&self.xf_custom_name)
+        } else {
+            &[]
+        }
+    }
+
+    /// Add a named custom curve (sanitize + collision suffix, table
+    /// normalized); returns the FINAL name (§ 5).
+    pub fn add_xf_curve(&mut self, raw_name: &str, nodes: Vec<crate::xfcurve::XfNode>) -> String {
+        crate::xfcurve::add_curve(&mut self.xf_curves, raw_name, nodes)
+    }
+
+    /// Select a library entry as the custom curve (§ 4 selection pair:
+    /// id 255 + name). False, changing nothing, if the name dangles.
+    pub fn select_xf_curve(&mut self, name: &str) -> bool {
+        if self.xf_curves.iter().any(|c| c.name == name) {
+            self.xf_curve = crate::xfcurve::XF_CUSTOM_ID;
+            self.xf_custom_name = name.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Rename an entry (sanitize + collision suffix). If the renamed
+    /// entry was selected, `xf_custom_name` FOLLOWS in the same
+    /// operation — rename can never strand a selection (§ 5). Returns
+    /// the FINAL new name, None when `old` names no entry.
+    pub fn rename_xf_curve(&mut self, old: &str, raw_new: &str) -> Option<String> {
+        let new = crate::xfcurve::rename_curve(&mut self.xf_curves, old, raw_new)?;
+        if self.xf_curve == crate::xfcurve::XF_CUSTOM_ID && self.xf_custom_name == old {
+            self.xf_custom_name = new.clone();
+        }
+        Some(new)
+    }
+
+    /// Delete an entry. If it was the selected one, the selection
+    /// falls back to `linear` (id 0) and the name clears (§ 5) — the
+    /// caller owns the status echo. True = an entry was removed.
+    pub fn delete_xf_curve(&mut self, name: &str) -> bool {
+        if !crate::xfcurve::delete_curve(&mut self.xf_curves, name) {
+            return false;
+        }
+        if self.xf_curve == crate::xfcurve::XF_CUSTOM_ID && self.xf_custom_name == name {
+            self.xf_curve = 0;
+            self.xf_custom_name.clear();
+        }
+        true
+    }
 }
 
 /// Axis calibration for one continuous (knob/slider) binding slot: the raw
@@ -1816,6 +1906,7 @@ mod tests {
                     vel: 127,
                 }],
                 mode: 1,
+                xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new(),
             })],
             ..Default::default()
         };
@@ -2127,5 +2218,115 @@ mod tests {
         assert!(j.contains("\"edo_packs\""), "the key is written");
         let back: Config = serde_json::from_str(&j).unwrap();
         assert_eq!(back.edo_packs, packs, "integer keys survive the JSON string-key round-trip");
+    }
+
+    #[test]
+    fn v188_xf_curve_json_roundtrip_and_legacy_default() {
+        // v188 (SAMP-XF-1, docs/SAMPLER-XFADE.md § 4): the crossfade curve
+        // selection is MAP state — it persists in the track's map record
+        // (NOT SampleEdit; § 4 correction). The WHOLE migration for
+        // pre-series projects is the serde default below; Project VERSION
+        // stays 3 and the id never gates on version equality (seed law).
+        let m = SamplerMapSave {
+            slots: vec![SamplerSlotSave { asset: "kick.wav".into(), root: 60, vel: 100 }],
+            mode: 1,
+            xf_curve: 4, xf_custom_name: String::new(), xf_curves: Vec::new(),
+        };
+        let j = serde_json::to_string(&m).unwrap();
+        assert!(j.contains("\"xf_curve\":4"), "the id is written: {j}");
+        let back: SamplerMapSave = serde_json::from_str(&j).unwrap();
+        assert_eq!((back.xf_curve, back.mode, back.slots.len()), (4, 1, 1));
+        assert_eq!(back.slots[0].asset, "kick.wav");
+        // Pre-series file: no key at all -> linear = today's blend.
+        let legacy: SamplerMapSave = serde_json::from_str(r#"{"slots":[],"mode":1}"#).unwrap();
+        assert_eq!(legacy.xf_curve, 0, "absence = linear (default migration)");
+    }
+
+    #[test]
+    fn v193_map_save_json_doc_layout_and_legacy_migration() {
+        // Acceptance R2 (serialization half): the SAMPLER-XFADE § 4
+        // example JSON parses field-for-field into SamplerMapSave.
+        use crate::xfcurve::XF_CUSTOM_ID;
+        let j = r#"{"slots":[],"mode":1,"xf_curve":255,
+            "xf_custom_name":"soft hold",
+            "xf_curves":[{"name":"soft hold",
+                "nodes":[{"t":0.0,"v":0.0,"c":0.0},
+                         {"t":0.62,"v":0.25,"c":0.8},
+                         {"t":1.0,"v":1.0,"c":0.0}]}]}"#;
+        let m: SamplerMapSave = serde_json::from_str(j).unwrap();
+        assert_eq!((m.xf_curve, m.xf_custom_name.as_str()), (XF_CUSTOM_ID, "soft hold"));
+        assert_eq!(m.xf_curves.len(), 1);
+        assert_eq!(m.xf_curves[0].name, "soft hold");
+        let nodes = &m.xf_curves[0].nodes;
+        assert_eq!(nodes.len(), 3);
+        assert_eq!((nodes[1].t, nodes[1].v, nodes[1].c), (0.62, 0.25, 0.8));
+        // Active resolution (§ 4: the id names the KIND, the name the
+        // ENTRY): custom + resolving name -> the table...
+        assert_eq!(m.xf_active_nodes().len(), 3);
+        // ...a dangling name -> EMPTY (degrade to linear at eval, § 4)...
+        let mut d = m.clone();
+        d.xf_custom_name = "gone".into();
+        assert!(d.xf_active_nodes().is_empty(), "dangling custom name = no table");
+        // ...and a built-in selection never exposes a table.
+        let mut b = m.clone();
+        b.xf_curve = 1;
+        assert!(b.xf_active_nodes().is_empty());
+        // Migration pin (acceptance R2): an OLD project JSON (no XF
+        // fields at all) loads at defaults, and the empty new fields are
+        // NEVER serialized — v188-era saves round-trip byte-shaped,
+        // Project VERSION stays 3 (field-additive idiom, § 4).
+        let legacy: SamplerMapSave = serde_json::from_str(r#"{"slots":[],"mode":1}"#).unwrap();
+        assert_eq!((legacy.xf_curve, legacy.xf_custom_name.as_str()), (0, ""));
+        assert!(legacy.xf_curves.is_empty());
+        let j2 = serde_json::to_string(&legacy).unwrap();
+        assert!(!j2.contains("xf_custom_name") && !j2.contains("xf_curves"),
+            "skip_serializing_if keeps old saves byte-shaped: {j2}");
+        // Full-library round-trip (names, nodes, curvatures all survive).
+        let back: SamplerMapSave = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn v193_library_selection_law() {
+        // Acceptance R2 (API half): add / list / rename / delete on the
+        // map record + the § 5 selection laws — rename FOLLOWS the
+        // selection, delete of the selected entry falls back to linear.
+        use crate::xfcurve::XfNode;
+        let n3 = || {
+            vec![
+                XfNode { t: 0.0, v: 0.0, c: 0.0 },
+                XfNode { t: 0.5, v: 0.9, c: 0.0 },
+                XfNode { t: 1.0, v: 1.0, c: 0.0 },
+            ]
+        };
+        let mut m = SamplerMapSave { mode: 1, ..Default::default() };
+        assert_eq!(m.add_xf_curve("sweep", n3()), "sweep");
+        assert_eq!(m.add_xf_curve("sweep", n3()), "sweep 2", "collision suffix loop");
+        assert_eq!(m.xf_curve_names(), vec!["sweep", "sweep 2"]);
+        // Selection pair (id 255 + name); dangling selects change nothing.
+        assert!(!m.select_xf_curve("nope"));
+        assert_eq!((m.xf_curve, m.xf_custom_name.as_str()), (0, ""));
+        assert!(m.select_xf_curve("sweep 2"));
+        assert_eq!((m.xf_curve, m.xf_custom_name.as_str()), (255, "sweep 2"));
+        assert_eq!(m.xf_active_nodes().len(), 3);
+        // Rename goes through sanitize ('/' -> '-') and the selection
+        // follows in the SAME operation — rename can never strand it.
+        assert_eq!(m.rename_xf_curve("sweep 2", "s/2").as_deref(), Some("s-2"));
+        assert_eq!((m.xf_curve, m.xf_custom_name.as_str()), (255, "s-2"));
+        assert_eq!(m.xf_active_nodes().len(), 3, "selection still resolves after rename");
+        // Renaming an entry that is NOT selected leaves the selection.
+        assert_eq!(m.rename_xf_curve("sweep", "wide").as_deref(), Some("wide"));
+        assert_eq!(m.xf_custom_name, "s-2");
+        assert_eq!(m.rename_xf_curve("nope", "x"), None);
+        // Delete an unselected entry: selection untouched.
+        assert!(m.delete_xf_curve("wide"));
+        assert_eq!((m.xf_curve, m.xf_custom_name.as_str()), (255, "s-2"));
+        // Delete the SELECTED entry: falls back to linear (id 0) + the
+        // name clears (§ 5 — the caller owns the status echo).
+        assert!(m.delete_xf_curve("s-2"));
+        assert_eq!((m.xf_curve, m.xf_custom_name.as_str()), (0, ""));
+        assert!(m.xf_active_nodes().is_empty());
+        assert!(!m.delete_xf_curve("s-2"), "double delete = false");
+        assert_eq!(m.xf_curve_names(), Vec::<&str>::new());
     }
 }
