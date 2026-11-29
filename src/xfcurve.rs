@@ -540,6 +540,15 @@ mod tests {
         assert_eq!((v[0].t, v[0].v), (0.0, 0.0));
         assert_eq!((v.last().unwrap().t, v.last().unwrap().v), (1.0, 1.0));
         assert!(v.windows(2).all(|w| w[0].t < w[1].t), "normalized table is sorted-unique");
+        // Endpoint law FORCES an existing t=0 head's v to 0 (a hand-built
+        // or legacy table with a non-zero start weight still starts LOW):
+        let mut v = vec![
+            XfNode { t: 0.0, v: 0.5, c: 0.3 },
+            XfNode { t: 1.0, v: 1.0, c: 0.0 },
+        ];
+        normalize(&mut v);
+        assert_eq!((v[0].t, v[0].v), (0.0, 0.0), "existing t=0 head gets v FORCED to 0");
+        assert_eq!(v[0].c, 0.3, "endpoint c stays editable");
         // EMPTY stays EMPTY — the degradation signal (§ 4).
         let mut e: Vec<XfNode> = vec![];
         normalize(&mut e);
