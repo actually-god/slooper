@@ -16409,6 +16409,86 @@ impl App {
                 }
             }
         });
+        // ---- v194 (SAMP-XF-2): crossfade-curve picker + live shape preview ----
+        // The ONE selector for BOTH blend axes (docs/SAMPLER-XFADE.md § 3):
+        // a ComboBox directly under the mode pair, labels exactly the § 3
+        // table, echo-on-action law; the re-push on change makes it audible
+        // from the NEXT note (same live path as mode — the v188 pins own
+        // bits 8..15 transport from this exact seam). The mini preview
+        // paints § 3's table through the ONLY weight law,
+        // `crate::xfcurve::weights` — never a second formula. `custom`
+        // shows the documented linear stub until SAMP-XF-3 swaps in the
+        // node editor (§ 9). Palette reuses the frozen module consts
+        // (COL_SE_CANVAS/_EDGE canvas, lane-root amber for the stroke) —
+        // zero new literals keeps the v176 design-audit baseline honest.
+        let cur_curve = self.sampler_maps[t].as_ref().map(|m| m.xf_curve).unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("xf curve \u{b7}").weak().small());
+            let mut picked: Option<crate::xfcurve::XfCurve> = None;
+            egui::ComboBox::from_id_salt(("smap_xfcurve", t))
+                .selected_text(crate::xfcurve::XfCurve::from_id(cur_curve).label())
+                .show_ui(ui, |ui| {
+                    for a in [
+                        crate::xfcurve::XfCurve::Linear,
+                        crate::xfcurve::XfCurve::Sine,
+                        crate::xfcurve::XfCurve::Cosine,
+                        crate::xfcurve::XfCurve::ExpIn,
+                        crate::xfcurve::XfCurve::ExpOut,
+                        crate::xfcurve::XfCurve::Custom,
+                    ] {
+                        if ui
+                            .selectable_label(cur_curve == a.id(), RichText::new(a.label()).small())
+                            .on_hover_text("how the LOW side fades out while the HIGH side fades in")
+                            .clicked()
+                        {
+                            picked = Some(a);
+                        }
+                    }
+                })
+                // v86 doctrine: the CLOSED combo explains itself too —
+                // the hover rides the combo's own Response, never only
+                // the popup rows (the v86 false-green class).
+                .response
+                .on_hover_text("crossfade blend shape for BOTH axes (key roots + velocity layers); redrawn in the preview at right, audible from the next note");
+            if let Some(a) = picked {
+                if a.id() != cur_curve {
+                    if let Some(Some(m)) = self.sampler_maps.get_mut(t) {
+                        m.xf_curve = a.id();
+                    }
+                    self.push_sampler_map(t);
+                    self.save_config();
+                    self.status = format!("sampler map: xf curve \u{b7} {}", a.label());
+                }
+            }
+            // Mini shape preview: x = LOW→HIGH blend position, y = the
+            // HIGH-side level, sampled straight from weights() (§ 3 table;
+            // 32 segments, allocation-free).
+            let resp = ui.allocate_response(egui::vec2(96.0, 26.0), egui::Sense::hover());
+            let rect = resp.rect;
+            let cv = crate::xfcurve::XfCurve::from_id(cur_curve);
+            let p = ui.painter();
+            p.rect_filled(rect, 2.0, COL_SE_CANVAS);
+            p.rect_stroke(
+                rect,
+                2.0,
+                egui::Stroke::new(1.0, COL_SE_CANVAS_EDGE),
+                egui::StrokeKind::Inside,
+            );
+            let inset = 3.0f32;
+            let span = egui::vec2(rect.width() - 2.0 * inset, rect.height() - 2.0 * inset);
+            let at = |i: usize| -> egui::Pos2 {
+                let t = i as f32 / 32.0;
+                let (_, hi) = crate::xfcurve::weights(cv, &[], t);
+                egui::pos2(
+                    rect.min.x + inset + t * span.x,
+                    rect.max.y - inset - hi * span.y,
+                )
+            };
+            for i in 0..32 {
+                p.line_segment([at(i), at(i + 1)], egui::Stroke::new(1.5, COL_SMAP_ROOT));
+            }
+            resp.on_hover_text("crossfade shape \u{b7} left = the LOW sample alone, right = the HIGH sample alone; curve height = the HIGH-side level at each blend point");
+        });
         ui.label(
             RichText::new(
                 "drag a lane block onto a piano key \u{b7} or select a lane and click a key \
@@ -72887,5 +72967,161 @@ mod tests {
         };
         app.mcp_apply_setting("mixer_scroll_linked", &cfg).expect("mixer_scroll_linked is live-listed");
         assert!(!app.mixer_scroll_linked, "settings.set applied it live");
+    }
+
+    // ---- v194 (SAMP-XF-2, card t_c5364e27): sampler crossfade-curve
+    // picker + live shape preview. Docs authority: docs/SAMPLER-XFADE.md
+    // § 3 (picker home/labels/echo/live) + § 4 (SamplerMapSave persists).
+    // The engine side (curve -> audio) is v188's; these pins own the UI
+    // seam: row placement, real-combo pick -> state/echo/map-bits, the
+    // preview tracking the selection, and persistence through close/reopen.
+
+    #[test]
+    fn v194_smap_xf_row_paints_under_mode_pair() {
+        // A1: the picker row lives DIRECTLY under the hard-cutoff/
+        // crossfade pair (§ 3) and shows the persisted curve name.
+        let (mut app, ctx) = v56_open_sampler_map("v194row");
+        let hc = galley_at(&mut app, &ctx, "hard cutoff")
+            .expect("mode chip")
+            .center();
+        let xf = galley_at(&mut app, &ctx, "xf curve \u{b7}")
+            .expect("xf curve row")
+            .center();
+        assert!(
+            xf.y > hc.y && xf.y - hc.y < 40.0,
+            "picker row must sit directly under the mode pair: {hc:?} -> {xf:?}"
+        );
+        assert!(
+            (xf.x - hc.x).abs() < 120.0,
+            "picker row stays under the header column: {hc:?} -> {xf:?}"
+        );
+        assert!(
+            label_center(&mut app, &ctx, "linear").is_some(),
+            "combo shows the current curve name (default linear)"
+        );
+    }
+
+    /// A3 helper: the preview polyline's level at the canvas mid-x,
+    /// normalized 0 (LOW side) .. 1 (HIGH side) from canvas geometry.
+    /// Colors come back premultiplied by egui's Area fade-in unless
+    /// `animation_time` is zeroed (the v35 font-galley family) — probe
+    /// with it pinned; tessellated alpha copies never match opaque fills.
+    fn v194_xf_mid_level(app: &mut App, ctx: &egui::Context) -> f32 {
+        let amber = egui::Color32::from_rgb(255, 190, 60); // COL_SMAP_ROOT
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let canvas = painted_rect(app, ctx, (14, 16, 22)).expect("preview canvas paints");
+        let mut ys: Vec<f32> = Vec::new();
+        for (pts, col) in painted_lines(app, ctx) {
+            if col != amber || pts.len() != 2 {
+                continue;
+            }
+            let (a, b) = (pts[0], pts[1]);
+            let fence = canvas.expand(2.0);
+            if !fence.contains(a) || !fence.contains(b) {
+                continue;
+            }
+            let (l, h) = if a.x <= b.x { (a, b) } else { (b, a) };
+            let cx = canvas.center().x;
+            if l.x - 0.5 <= cx && cx <= h.x + 0.5 {
+                let f = if h.x - l.x > 0.5 {
+                    (cx - l.x) / (h.x - l.x)
+                } else {
+                    0.5
+                };
+                ys.push(l.y + (h.y - l.y) * f);
+            }
+        }
+        assert!(!ys.is_empty(), "preview paints a curve polyline in the canvas");
+        let y = ys.iter().sum::<f32>() / ys.len() as f32;
+        1.0 - (y - (canvas.min.y + 3.0)) / (canvas.height() - 6.0)
+    }
+
+    /// A3 helper: pick a curve through the REAL combo (button -> popup
+    /// row), the w12g combo idiom.
+    fn v194_xf_pick(app: &mut App, ctx: &egui::Context, cur: &str, want: &str) {
+        let btn = label_center(app, ctx, cur).unwrap_or_else(|| panic!("combo shows {cur}"));
+        click_pt(app, ctx, btn);
+        frame(app, ctx, vec![]);
+        let row = label_center(app, ctx, want).unwrap_or_else(|| panic!("popup lists {want}"));
+        click_pt(app, ctx, row);
+        frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn v194_smap_xf_pick_drives_state_echo_and_bits() {
+        // A2: one real pick lands in SamplerMapSave, echoes the EXACT § 3
+        // string, and reaches the live instance's map word (bits 8..15 —
+        // audible from the next note; the audio itself is v188's pins).
+        let (mut app, ctx) = v56_open_sampler_map("v194pick");
+        let handle = app.track_synth_inst[0].clone().expect("sampler instance");
+        let SynthHandle::Script(inst) = handle.as_ref() else {
+            panic!("sampler must be a script synth");
+        };
+        v194_xf_pick(&mut app, &ctx, "linear", "cosine");
+        assert_eq!(
+            app.sampler_maps[0].as_ref().expect("map exists").xf_curve,
+            2,
+            "the pick lands in the persisted map record"
+        );
+        assert_eq!(
+            app.status,
+            format!("sampler map: xf curve \u{b7} cosine"),
+            "exact echo-on-action string (same seam shape as the mode chips)"
+        );
+        let bits = inst.map_bits();
+        assert_eq!((bits >> 8) & 0xFF, 2, "curve rides bits 8..15 to the live instance");
+        assert!(
+            label_center(&mut app, &ctx, "cosine").is_some(),
+            "combo repaints with the pick"
+        );
+    }
+
+    #[test]
+    fn v194_smap_xf_preview_tracks_selection() {
+        // A3: the mini preview paints § 3's table (canvas + w_hi
+        // polyline) and REDRAWS on selection. Pure-arithmetic margins:
+        // linear mid = 0.5, exp-in ≈ 0.119, exp-out ≈ 0.881 (no libm
+        // asserts on the margins — the exact values are v188's math pins).
+        let (mut app, ctx) = v56_open_sampler_map("v194prev");
+        let lin = v194_xf_mid_level(&mut app, &ctx);
+        assert!((lin - 0.5).abs() < 0.08, "linear mid-blend sits dead middle: {lin}");
+        v194_xf_pick(&mut app, &ctx, "linear", "exp in");
+        let ein = v194_xf_mid_level(&mut app, &ctx);
+        assert!(ein < 0.18 && ein < lin - 0.2, "exp in mid-blend hugs LOW: {ein} vs {lin}");
+        v194_xf_pick(&mut app, &ctx, "exp in", "exp out");
+        let eout = v194_xf_mid_level(&mut app, &ctx);
+        assert!(eout > 0.82 && eout > lin + 0.2, "exp out mid-blend leads HIGH: {eout} vs {lin}");
+    }
+
+    #[test]
+    fn v194_smap_xf_curve_survives_close_reopen_and_saves() {
+        // A4: persistence is the SamplerMapSave JSON (doc § 4 — the
+        // card's "SampleEdit" wording is superseded): the pick must reach
+        // the SAVED config and the re-opened panel must show it.
+        let (mut app, ctx) = v56_open_sampler_map("v194save");
+        v194_xf_pick(&mut app, &ctx, "linear", "sine");
+        let cfg = crate::config::Config::load();
+        assert_eq!(
+            cfg.sampler_maps
+                .first()
+                .and_then(|o| o.as_ref())
+                .map(|m| m.xf_curve),
+            Some(1),
+            "xf_curve lands in the saved project config (JSON round-trip is pinned by v188)"
+        );
+        app.synth_win = None;
+        frame(&mut app, &ctx, vec![]);
+        app.synth_win = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        app.smap_probe.expect("key map re-painted");
+        assert_eq!(
+            app.sampler_maps[0].as_ref().expect("map persists").xf_curve,
+            1,
+            "panel close + reopen keeps the curve"
+        );
+        assert!(
+            label_center(&mut app, &ctx, "sine").is_some(),
+            "the re-opened panel shows the persisted curve name"
+        );
     }
 }
