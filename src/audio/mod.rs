@@ -2930,14 +2930,36 @@ impl Drop for Engine {
 unsafe impl Send for Engine {}
 unsafe impl Sync for Engine {}
 
+/// v199: silence floor for shipping takes. A take (or single fan slot)
+/// whose peak never reaches this ≈ −100 dBFS level captured NOTHING:
+/// connected-but-unused input ports hand us exact digital zero (JACK idle
+/// ports read 0.0 and the RT fan path fills null in_bufs with 0.0), and
+/// interface idle hiss sits far below the floor — while real signal, even
+/// whisper-quiet line-level material, is orders of magnitude above it.
+/// Shipping such a buffer placed a blank clip on the arrangement (the
+/// "one take became N clips across child lanes" report: N connected
+/// ports, ONE carrying signal, place_auto stacking the overlap).
+/// NaN counts as signal — never silently drop corrupted data.
+const SILENT_TAKE_FLOOR: f32 = 1e-5;
+
+/// True when `data` holds at least one sample of actual captured signal
+/// (see `SILENT_TAKE_FLOOR`). Early-exits on the first live sample, so a
+/// real take costs O(1); only fully silent buffers pay the full scan.
+fn take_captured(data: &[f32]) -> bool {
+    data.iter().any(|&x| x.is_nan() || x.abs() >= SILENT_TAKE_FLOOR)
+}
+
 /// v172: Ship track `i`'s stopped take to the GUI. A plain-audio take was
 /// captured per device (the fan table): ship ONE `Evt::Take` per captured
 /// slot, each carrying that slot's frames and its port name so the GUI
-/// names the clip `[project]-[device]-Track N`. Every other take kind
-/// (preview = per-track bus audio, loop = per-pass summed commits, and a
-/// fan run whose slots all came back empty) ships the single per-track
-/// buffer like always. The caller must have stopped the RT writes for this
-/// track and slept past a block (quiesce) before the buffer reads.
+/// names the clip `[project]-[device]-Track N`. v199: a slot that
+/// captured no signal (peak below `SILENT_TAKE_FLOOR`) ships NOTHING —
+/// a connected-but-unused port must not add a blank clip — and an all-
+/// silent run discards like an empty stop (echo + ghost-kill). Every
+/// other take kind (preview = per-track bus audio, loop = per-pass summed
+/// commits) ships the single per-track buffer, likewise dropped when it
+/// is silent. The caller must have stopped the RT writes for this track
+/// and slept past a block (quiesce) before the buffer reads.
 fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &SyncSender<Evt>) {
     if engine.rec_state_of(i) == TR_REC {
         engine.rec_state[i].store(TR_IDLE, Ordering::Relaxed);
@@ -7943,11 +7965,13 @@ mod tests {
         assert!(got[1].1.iter().all(|&v| (v + 0.5).abs() < 1e-6));
     }
 
-    /// v172 R7: with nothing ticked the run still advanced slot 0 on the
-    /// summed (silent) dry input — a stopped take is exactly ONE clip with
-    /// no device label.
+    /// v172 R7 RETARGETED by v199: with nothing ticked the run still
+    /// advanced slot 0 on the summed dry input — but a take that captured
+    /// no signal must NOT place a blank clip (the connected-but-unused
+    /// input-port report): zero takes ship, a discard echo and the
+    /// ghost-kill event do instead.
     #[test]
-    fn v172_ship_zero_devices_is_one_silent_clip() {
+    fn v172_ship_zero_devices_discards_silent() {
         let e = Engine::new();
         e.ensure_dev_bufs();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
@@ -7961,17 +7985,144 @@ mod tests {
         e.dev_len.store(32, Ordering::Relaxed);
         e.rec_state[0].store(TR_IDLE, Ordering::Relaxed);
         ship_take(&e, 0, &NamedSession(vec![]), &tx);
-        let mut n = 0;
+        let mut notice = false;
+        let mut discarded = false;
         while let Ok(ev) = rx.try_recv() {
-            if let Evt::Take { data, device, .. } = ev {
-                assert_eq!(data.len(), 32);
-                assert!(device.is_none(), "no device ticked → no name part");
-                n += 1;
-            } else {
-                panic!("exactly one take expected, got {ev:?}");
+            match ev {
+                Evt::Notice(ref m) if m.contains("empty take discarded") => notice = true,
+                Evt::TakeDiscarded { track: 0 } => discarded = true,
+                other => panic!("no clip may ship from a silent take, got {other:?}"),
             }
         }
-        assert_eq!(n, 1, "zero devices → exactly one clip");
+        assert!(notice, "the discard echo ships");
+        assert!(discarded, "the ghost-kill event ships alongside it");
+    }
+
+    /// v199 AC1/AC5 (root-cause pin, RED pre-fix): a fan run with a
+    /// connected-but-silent slot (port connected, nothing playing into it
+    /// — digital zero) and one live slot ships EXACTLY ONE clip, carrying
+    /// the capturing device's name. The silent device gets a discard
+    /// Notice naming it; a live take shipped, so no ghost-kill event.
+    #[test]
+    fn v199_fan_silent_slot_ships_no_clip() {
+        let e = Engine::new();
+        e.ensure_dev_bufs();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        e.start_rec(0);
+        e.fan_start[0].store(0, Ordering::Relaxed);
+        e.fan_live[0].store(true, Ordering::Relaxed);
+        e.fan_mask.store(0b011, Ordering::Relaxed); // slots 0+1 connected
+        for k in 0..64u32 {
+            e.dev_write(0, k, 0.0); // connected-but-unused port
+            e.dev_write(1, k, 0.5);
+        }
+        e.dev_len.store(64, Ordering::Relaxed);
+        e.rec_state[0].store(TR_IDLE, Ordering::Relaxed);
+        ship_take(
+            &e,
+            0,
+            &NamedSession(vec![
+                Some("system:capture_1".into()),
+                Some("system:capture_2".into()),
+            ]),
+            &tx,
+        );
+        let mut takes: Vec<(Option<String>, Vec<f32>)> = Vec::new();
+        let mut notices: Vec<String> = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Evt::Take { track, data, preview, device, .. } => {
+                    assert_eq!(track, 0);
+                    assert!(!preview);
+                    takes.push((device, data.to_vec()));
+                }
+                Evt::Notice(m) => notices.push(m),
+                other => {
+                    panic!("a silent slot must ship nothing at all, got {other:?}")
+                }
+            }
+        }
+        assert_eq!(takes.len(), 1, "one clip per CAPTURING device — silence ships nothing");
+        assert_eq!(
+            takes[0].0.as_deref(),
+            Some("system:capture_2"),
+            "the shipped clip carries the live device's name"
+        );
+        assert!(takes[0].1.iter().all(|&v| (v - 0.5).abs() < 1e-6));
+        assert!(
+            notices.iter().any(|m| m.contains("capture_1")),
+            "the discarded device is named in the echo: {notices:?}"
+        );
+    }
+
+    /// v199 AC2: an all-silent fan run ships NO clip and kills the live
+    /// ghost (`Evt::TakeDiscarded`) exactly like an empty stop.
+    #[test]
+    fn v199_fan_all_silent_discards_ghost() {
+        let e = Engine::new();
+        e.ensure_dev_bufs();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        e.start_rec(5);
+        e.fan_start[5].store(0, Ordering::Relaxed);
+        e.fan_live[5].store(true, Ordering::Relaxed);
+        e.fan_mask.store(0b100, Ordering::Relaxed);
+        for k in 0..48u32 {
+            e.dev_write(2, k, 0.0);
+        }
+        e.dev_len.store(48, Ordering::Relaxed);
+        e.rec_state[5].store(TR_IDLE, Ordering::Relaxed);
+        ship_take(&e, 5, &NamedSession(vec![Some("Mic".into()); 3]), &tx);
+        let mut discarded = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Evt::Take { .. } => panic!("a silent take must never place a clip"),
+                Evt::TakeDiscarded { track: 5 } => discarded = true,
+                Evt::Notice(_) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(discarded, "the ghost-kill event ships when nothing was captured");
+    }
+
+    /// v199 (class fix — sibling ship path): the legacy per-track path
+    /// (preview / loop commits / plain takes) discards a full-length
+    /// silent capture the same way. No blank clip can land from ANY path.
+    #[test]
+    fn v199_legacy_silent_take_discarded() {
+        let e = Engine::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        e.start_rec(1); // fan_live stays false: the legacy per-track path
+        for _ in 0..1024 {
+            assert!(!e.rec_sample(1, 0.0)); // non-empty, but digital zero
+        }
+        e.rec_state[1].store(TR_IDLE, Ordering::Relaxed);
+        ship_take(&e, 1, &NullSession, &tx);
+        let mut notice = false;
+        let mut discarded = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Evt::Take { .. } => panic!("a silent legacy take must not ship"),
+                Evt::Notice(ref m) if m.contains("empty take discarded") => notice = true,
+                Evt::TakeDiscarded { track: 1 } => discarded = true,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(notice, "silent reads as empty: the same discard echo");
+        assert!(discarded);
+    }
+
+    /// v199: the silence floor law, both polarities + NaN-as-signal
+    /// (never silently drop corrupted data).
+    #[test]
+    fn v199_silent_floor_law() {
+        assert!(!take_captured(&[0.0; 8]), "digital silence is not a capture");
+        assert!(
+            !take_captured(&[4e-6, -9e-6, 0.0]),
+            "sub-floor fizz (< -100 dBFS) is converter hiss, not signal"
+        );
+        assert!(take_captured(&[0.0, 2e-5, 0.0]), "at/above the floor is signal");
+        assert!(take_captured(&[0.0, 1e-3, 0.0]));
+        assert!(take_captured(&[f32::NAN]), "NaN is kept, never dropped as silence");
     }
 
     /// v172 (root cause of the "recording always makes 2 clips" report):
