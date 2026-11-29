@@ -74579,4 +74579,344 @@ mod tests {
         assert_eq!(app.status, "route 2: can't remove the last destination");
         assert!(app.trk_route_master[1], "refusal changed nothing");
     }
+
+    // ============ v198 (SAMP-LP-4, card t_38df95b4) =====================
+    // Sample-editor loop section: loop toggle, attack skip, tail cut and
+    // the seam-curve picker (XF-2 language, shared shape-preview
+    // component) on the per-asset loop record. The engine side (looping,
+    // trims, seam blend AUDIO) is v187/v190/v195's; these pins own the
+    // UI seam: real gestures -> SampleEdit commit -> the exact echo
+    // family -> the engine tables read back through the SAME vtable fns
+    // the script polls (the v195 push-pin idiom), persistence, and the
+    // preview law through the ONE weights() source.
+
+    /// v198 helper: editor open over a temp sample, hermetic (a prior
+    /// run's autosave must not pre-seed the edit).
+    fn v198_open_editor(tag: &str) -> (App, egui::Context, String) {
+        let mut app = headless_app(tag);
+        let samples = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("samples");
+        let _ = std::fs::remove_dir_all(&samples);
+        v28_wav(&samples, "lp.wav");
+        let wav = samples.join("lp.wav");
+        app.rack[0].path = samples.display().to_string();
+        app.rack[0].rescan();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let _ = app.ensure_asset(&wav);
+        let key = wav.to_string_lossy().into_owned();
+        app.sample_edits.remove(&key);
+        app.sample_edit_win = Some(key.clone());
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        (app, ctx, key)
+    }
+
+    /// v198 helper: seed the sampler-host asset table the way the engine
+    /// sees it — EVERY asset 4800 frames @ 48 kHz (100 ms, so every
+    /// ms<->frame assert is an exact integer) — AFTER the gestures ran
+    /// (the edit's own push already published the loop/trim tables into
+    /// the global statics; this only pins the buffer geometry the host
+    /// clamps against, mirroring the v195 push pin). Returns the asset
+    /// index for the HOST vtable reads.
+    fn v198_host_seed(app: &App, key: &str) -> u32 {
+        let idx = app
+            .assets
+            .iter()
+            .position(|a| a.path.to_string_lossy() == key)
+            .expect("asset present") as u32;
+        let table: Vec<Arc<[f32]>> = (0..app.assets.len())
+            .map(|_| Arc::from(vec![0.0f32; 4800]))
+            .collect();
+        crate::synth::set_host_assets(Arc::new(table), 48_000);
+        idx
+    }
+
+    /// v198: the host tables are process-wide statics — clear them so a
+    /// later pin never renders against this one's loop (v195's law).
+    fn v198_host_clear() {
+        crate::synth::set_host_loops(Arc::new(vec![]));
+        crate::synth::set_host_trims(Arc::new(vec![]));
+    }
+
+    /// v198: center of the loop checkbox's "loop" galley. The row sits
+    /// directly under the fade-out row — anchor to "fade out" (a needle
+    /// the loop-section echoes NEVER contain; the v196 lesson: status
+    /// echoes hijack first-match galley probes).
+    fn v198_loop_center(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
+        let fo = galley_at(app, ctx, "fade out")
+            .expect("fade out row")
+            .center();
+        galley_centers(app, ctx, "loop", true)
+            .into_iter()
+            .filter(|p| p.y > fo.y + 2.0 && p.y < fo.y + 90.0)
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("loop checkbox under the fade-out row")
+    }
+
+    /// v198: the two trim DragValues' VALUE galleys, left-to-right
+    /// (attack, tail). egui 0.36 paints DragValue value and suffix as
+    /// SEPARATE galleys ("12" + " ms") — and the editor carries four
+    /// " ms" suffixes (fade-in, fade-out, attack, tail), so the TRIM
+    /// pair is the BOTTOM TWO rows. Anchor on the suffix galleys and
+    /// scan shapes for the numeric galley just left of each: the
+    /// loop-section echoes can contain "attack skip N ms", which would
+    /// hijack any needle probe (the v196 echo-hijack lesson).
+    fn v198_trim_values(app: &mut App, ctx: &egui::Context) -> [egui::Pos2; 2] {
+        let mut ms = galley_centers(app, ctx, " ms", true);
+        ms.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert!(ms.len() >= 4, "four ms-suffixed DragValues expected");
+        let rows = [ms[ms.len() - 2], ms[ms.len() - 1]];
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 2600.0),
+            )),
+            events: vec![moved(egui::pos2(20.0, 2590.0))],
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut vals: [Option<egui::Pos2>; 2] = [None, None];
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &cs.shape {
+                let c = t.pos + t.galley.rect.center().to_vec2();
+                let txt = t.galley.text().trim().to_string();
+                if txt.parse::<f32>().is_err() {
+                    continue;
+                }
+                for (i, s) in rows.iter().enumerate() {
+                    if (c.y - s.y).abs() < 6.0 && c.x < s.x && c.x > s.x - 150.0 {
+                        let keep = matches!(vals[i], Some(p) if p.x >= c.x);
+                        if !keep {
+                            vals[i] = Some(c);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        out.textures_delta.clear();
+        [
+            vals[0].expect("attack value galley"),
+            vals[1].expect("tail value galley"),
+        ]
+    }
+
+    /// v198: center of the seam combo's closed button. `galley_at_last`
+    /// because after a pick the STATUS ECHO also contains "seam curve ·"
+    /// (windows paint after the main chrome, so last = the editor's).
+    fn v198_seam_btn(app: &mut App, ctx: &egui::Context, cur: &str) -> egui::Pos2 {
+        let lbl = galley_at_last(app, ctx, "seam curve \u{b7}")
+            .expect("seam curve label")
+            .center();
+        match galley_centers(app, ctx, cur, true)
+            .into_iter()
+            .find(|p| p.y > lbl.y - 12.0 && p.y < lbl.y + 12.0 && p.x > lbl.x + 8.0)
+        {
+            Some(p) => p,
+            None => {
+                let all = galley_centers(app, ctx, cur, true);
+                panic!("seam combo shows {cur} on the label row (lbl={lbl:?} all-{cur}-centers={all:?})")
+            }
+        }
+    }
+
+    /// v198: pick a seam arm through the REAL combo (button -> popup
+    /// row). The popup hangs below the button — fence to the label's
+    /// column+span (echo strings are ONE galley, never row galleys, so
+    /// exact-match arm names are unambiguous).
+    fn v198_seam_pick(app: &mut App, ctx: &egui::Context, cur: &str, want: &str) {
+        let btn = v198_seam_btn(app, ctx, cur);
+        click_pt(app, ctx, btn);
+        frame(app, ctx, vec![]);
+        let lbl = galley_at_last(app, ctx, "seam curve \u{b7}").expect("seam label").center();
+        let row = match galley_centers(app, ctx, want, true)
+            .into_iter()
+            .filter(|p| p.y > lbl.y + 6.0 && p.y < lbl.y + 320.0 && p.x < lbl.x + 260.0)
+            .next()
+        {
+            Some(p) => p,
+            None => {
+                let all = galley_centers(app, ctx, want, true);
+                panic!("seam popup lists {want} (lbl={lbl:?} all={all:?})")
+            }
+        };
+        click_pt(app, ctx, row);
+        frame(app, ctx, vec![]);
+    }
+
+    /// v198 helper: the loop preview's polyline level at the canvas
+    /// mid-x, normalized 0..1 — the v194 idiom, but the canvas is picked
+    /// by SIZE (the editor also hosts the big waveform canvas in the
+    /// same fill color). `animation_time` pinned: Area fade-in otherwise
+    /// premultiplies the stroke color (v35 family).
+    fn v198_seam_mid_level(app: &mut App, ctx: &egui::Context) -> f32 {
+        let amber = egui::Color32::from_rgb(255, 190, 60); // COL_SMAP_ROOT
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let canvas = painted_rects(app, ctx, (14, 16, 22))
+            .into_iter()
+            .find(|r| r.width() > 70.0 && r.width() < 130.0 && r.height() > 15.0 && r.height() < 40.0)
+            .expect("96x26 seam preview canvas paints");
+        let mut ys: Vec<f32> = Vec::new();
+        for (pts, col) in painted_lines(app, ctx) {
+            if col != amber || pts.len() != 2 {
+                continue;
+            }
+            let (a, b) = (pts[0], pts[1]);
+            let fence = canvas.expand(2.0);
+            if !fence.contains(a) || !fence.contains(b) {
+                continue;
+            }
+            let (l, h) = if a.x <= b.x { (a, b) } else { (b, a) };
+            let cx = canvas.center().x;
+            if l.x - 0.5 <= cx && cx <= h.x + 0.5 {
+                let f = if h.x - l.x > 0.5 {
+                    (cx - l.x) / (h.x - l.x)
+                } else {
+                    0.5
+                };
+                ys.push(l.y + (h.y - l.y) * f);
+            }
+        }
+        assert!(!ys.is_empty(), "seam preview paints a curve polyline in the canvas");
+        let y = ys.iter().sum::<f32>() / ys.len() as f32;
+        1.0 - (y - (canvas.min.y + 3.0)) / (canvas.height() - 6.0)
+    }
+
+    #[test]
+    fn v198_loop_toggle_wires_echo_publish() {
+        // R1: one real click commits the per-asset record, echoes in the
+        // sample-edit verb family, and reaches the loop table the script
+        // polls (region defaults = whole window: start frame 0, end
+        // clamped to len-1 by the host law).
+        let (mut app, ctx, key) = v198_open_editor("v198loop");
+        let lp = v198_loop_center(&mut app, &ctx);
+        click_pt(&mut app, &ctx, lp);
+        assert!(app.sample_edits[&key].loop_on, "the click committed loop_on");
+        assert!(
+            app.status.starts_with("sample edit:")
+                && app.status.contains("lp")
+                && app.status.contains("loop on"),
+            "loop toggle must echo verb + asset: {:?}",
+            app.status
+        );
+        let idx = v198_host_seed(&app, &key);
+        let (mut a, mut b) = (0.0f64, 0.0f64);
+        assert_eq!((crate::synth::HOST.load_loop)(idx, &mut a, &mut b), 1, "loop published");
+        assert_eq!(a, 0.0, "default region starts at frame 0");
+        assert_eq!(b, 4799.0, "sentinel end lands at len-1 (host law)");
+        v198_host_clear();
+        // And toggling back off publishes OFF + drops the pristine record.
+        let lp2 = v198_loop_center(&mut app, &ctx);
+        click_pt(&mut app, &ctx, lp2);
+        assert!(
+            !app.sample_edits.get(&key).map(|e| e.loop_on).unwrap_or(false),
+            "second click committed loop off"
+        );
+        assert!(app.status.contains("loop off"), "off-toggle echoes: {:?}", app.status);
+        let idx = v198_host_seed(&app, &key);
+        assert_eq!((crate::synth::HOST.load_loop)(idx, &mut a, &mut b), 0, "off publishes 0");
+        v198_host_clear();
+    }
+
+    #[test]
+    fn v198_trim_offsets_commit_echo_publish() {
+        // R2: type into BOTH trim DragValues (unit = ms, the fade-row
+        // convention). Frame-exact publish through the v190 host law:
+        // 12 ms = 576 frames and 8 ms = 384 frames off the 4800-frame
+        // @48 kHz seeded buffer.
+        let (mut app, ctx, key) = v198_open_editor("v198trim");
+        let a0 = v198_trim_values(&mut app, &ctx)[0];
+        click_pt(&mut app, &ctx, a0);
+        type_into_focused(&mut app, &ctx, "12");
+        assert!(
+            (app.sample_edits[&key].attack_offset_ms - 12.0).abs() < 0.01,
+            "typed attack skip commits: {:?}",
+            app.sample_edits[&key].attack_offset_ms
+        );
+        assert!(app.status.contains("attack skip 12 ms"), "attack echoes: {:?}", app.status);
+        let t0 = v198_trim_values(&mut app, &ctx)[1];
+        click_pt(&mut app, &ctx, t0);
+        type_into_focused(&mut app, &ctx, "8");
+        assert!(
+            (app.sample_edits[&key].tail_cut_ms - 8.0).abs() < 0.01,
+            "typed tail cut commits: {:?}",
+            app.sample_edits[&key].tail_cut_ms
+        );
+        assert!(app.status.contains("tail cut 8 ms"), "tail echoes: {:?}", app.status);
+        let idx = v198_host_seed(&app, &key);
+        let (mut s, mut e) = (0.0f64, 0.0f64);
+        assert_eq!((crate::synth::HOST.load_trim)(idx, &mut s, &mut e), 1, "trim published");
+        assert_eq!(s, 576.0, "12 ms @48k starts the window at frame 576");
+        // 4800-384=4416, then the host's len-1 clamp (v187 law: the
+        // voice interpolates one frame past the stop index) lands it 1
+        // earlier — FRAME-exact host behavior, pinned.
+        assert_eq!(e, 4415.0, "8 ms @48k ends at len-1-384 + host clamp");
+        v198_host_clear();
+    }
+
+    #[test]
+    fn v198_seam_curve_pick_echoes_publishes_previews() {
+        // R3: seam picker = XF-2 language through the REAL combo: state,
+        // echo, engine publish, and the shared preview redrawing with
+        // the selection (pure-arithmetic margins — the exact curve math
+        // is v188's). Loop ON first: the seam is inert while off, so
+        // the publish read mirrors what the script can act on.
+        let (mut app, ctx, key) = v198_open_editor("v198seam");
+        let lp = v198_loop_center(&mut app, &ctx);
+        click_pt(&mut app, &ctx, lp);
+        assert!(app.sample_edits[&key].loop_on);
+        // Default is SINE (v195's equal-power seam default): the ONE
+        // weight law's mid is sin(pi/4) = 0.7071 (both sides at 70.7 %
+        // = power-1 — that IS equal power; v194's 0.5 mid was LINEAR).
+        let sin = v198_seam_mid_level(&mut app, &ctx);
+        assert!((sin - 0.7071).abs() < 0.05, "sine seam mid is the equal-power 0.707: {sin}");
+        v198_seam_pick(&mut app, &ctx, "sine", "exp in");
+        assert_eq!(app.sample_edits[&key].loop_xf_curve, 3, "pick lands in the record");
+        assert!(
+            app.status.contains("seam curve \u{b7} exp in"),
+            "seam pick echoes § 3 label: {:?}",
+            app.status
+        );
+        let ein = v198_seam_mid_level(&mut app, &ctx);
+        assert!(ein < 0.18 && ein < sin - 0.2, "exp-in seam mid hugs LOW: {ein} vs {sin}");
+        let idx = v198_host_seed(&app, &key);
+        assert_eq!((crate::synth::HOST.load_loop_xf)(idx), 3, "seam curve rides the push");
+        v198_host_clear();
+        v198_seam_pick(&mut app, &ctx, "exp in", "exp out");
+        let eout = v198_seam_mid_level(&mut app, &ctx);
+        assert!(eout > 0.82 && eout > sin + 0.15, "exp-out seam mid leads HIGH: {eout} vs {sin}");
+        assert!(
+            v198_seam_btn(&mut app, &ctx, "exp out").x > 0.0,
+            "combo repaints with the pick"
+        );
+    }
+
+    #[test]
+    fn v198_loop_section_persists_close_reopen() {
+        // R4: every loop-section field survives panel close + reopen —
+        // state lives in the project-keyed record, not window state
+        // (project JSON round-trip itself is pinned by v187/v190).
+        let (mut app, ctx, key) = v198_open_editor("v198pers");
+        let lp = v198_loop_center(&mut app, &ctx);
+        click_pt(&mut app, &ctx, lp);
+        let dv = v198_trim_values(&mut app, &ctx)[0];
+        click_pt(&mut app, &ctx, dv);
+        type_into_focused(&mut app, &ctx, "25");
+        v198_seam_pick(&mut app, &ctx, "sine", "cosine");
+        // Close the panel, then reopen: the record and its painting live on.
+        app.sample_edit_win = None;
+        frame(&mut app, &ctx, vec![]);
+        app.sample_edit_win = Some(key.clone());
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let ed = &app.sample_edits[&key];
+        assert!(ed.loop_on, "loop survived the panel cycle");
+        assert!((ed.attack_offset_ms - 25.0).abs() < 0.01, "attack survived: {}", ed.attack_offset_ms);
+        assert_eq!(ed.loop_xf_curve, 2, "seam curve survived");
+        assert!(
+            v198_seam_btn(&mut app, &ctx, "cosine").x > 0.0,
+            "reopened panel paints the persisted seam curve"
+        );
+    }
 }
