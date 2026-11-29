@@ -2502,6 +2502,50 @@ fn smap_note_center(x0: f32, note: u8) -> f32 {
     let (x, w) = smap_note_rect(x0, note);
     x + w / 2.0
 }
+/// v198 (SAMP-LP-4, card t_38df95b4): the XF-2 mini shape preview
+/// (docs/SAMPLER-XFADE.md § 3), extracted VERBATIM from the v194
+/// sampler-map row so the sample-editor loop section hosts the SAME
+/// component. A 96×26 canvas painting the curve through the ONE weight
+/// law (`crate::xfcurve::weights` — 32 segments, allocation-free; never
+/// a second formula). `nodes` is the EFFECTIVE custom-node table: empty
+/// for every built-in arm; v196 law — a selected preset paints its
+/// real shape, and a surface with no track context previews custom as
+/// the documented linear stub (§ 4 degrade law). Returns the Response
+/// so each surface owns its hover copy (v86: the attachment is
+/// per-use). Palette = frozen module consts (COL_SE_CANVAS/_EDGE
+/// canvas, lane-root amber stroke) — zero new literals for the audit.
+fn xf_shape_preview(
+    ui: &mut egui::Ui,
+    curve: u8,
+    nodes: &[crate::xfcurve::XfNode],
+) -> egui::Response {
+    let resp = ui.allocate_response(egui::vec2(96.0, 26.0), egui::Sense::hover());
+    let rect = resp.rect;
+    let cv = crate::xfcurve::XfCurve::from_id(curve);
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0, COL_SE_CANVAS);
+    p.rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0, COL_SE_CANVAS_EDGE),
+        egui::StrokeKind::Inside,
+    );
+    let inset = 3.0f32;
+    let span = egui::vec2(rect.width() - 2.0 * inset, rect.height() - 2.0 * inset);
+    let at = |i: usize| -> egui::Pos2 {
+        let t = i as f32 / 32.0;
+        let (_, hi) = crate::xfcurve::weights(cv, nodes, t);
+        egui::pos2(
+            rect.min.x + inset + t * span.x,
+            rect.max.y - inset - hi * span.y,
+        )
+    };
+    for i in 0..32 {
+        p.line_segment([at(i), at(i + 1)], egui::Stroke::new(1.5, COL_SMAP_ROOT));
+    }
+    resp
+}
+
 /// The key under a pointer x: a black key claims its whole painted strip,
 /// exactly like on a real piano, else the white key column wins.
 fn smap_note_at(x0: f32, x: f32) -> u8 {
@@ -8247,6 +8291,83 @@ impl App {
                 };
                 fade_ui(ui, "fade in", &mut ed.fade_in_ms, &mut ed.fade_in);
                 fade_ui(ui, "fade out", &mut ed.fade_out_ms, &mut ed.fade_out);
+                // ---- v198 (SAMP-LP-4, card t_38df95b4): loop section ----
+                // The LP-1/LP-2/LP-3 runtime fields per asset (SAMP-
+                // XFADE § 7's seam curve included). Every control writes
+                // `ed`; the window's ONE commit home (the `ed != cur`
+                // block below) persists the record and runs se_apply ->
+                // push_project, which publishes the HostLoop + HostTrim
+                // tables (v63 rule) — so these controls are live with
+                // zero new plumbing. Units: ms, the module convention
+                // (fade rows); ALL clamping stays in the host authority
+                // (trim_window / load_loop law — the UI never pre-
+                // clamps, so the echo can never lie about what plays).
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut ed.loop_on, "loop")
+                        .on_hover_text("loop this sample while a sampler voice lives (sampler playback only \u{b7} clips keep playing one-shot); the looped region is everything between the attack skip and the tail cut below");
+                    ui.label(RichText::new("seam curve \u{b7}").weak().small());
+                    let mut picked_seam: Option<crate::xfcurve::XfCurve> = None;
+                    egui::ComboBox::from_id_salt("se_loop_xfcurve")
+                        .selected_text(crate::xfcurve::XfCurve::from_id(ed.loop_xf_curve).label())
+                        .show_ui(ui, |ui| {
+                            for a in [
+                                crate::xfcurve::XfCurve::Linear,
+                                crate::xfcurve::XfCurve::Sine,
+                                crate::xfcurve::XfCurve::Cosine,
+                                crate::xfcurve::XfCurve::ExpIn,
+                                crate::xfcurve::XfCurve::ExpOut,
+                                crate::xfcurve::XfCurve::Custom,
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        ed.loop_xf_curve == a.id(),
+                                        RichText::new(a.label()).small(),
+                                    )
+                                    .on_hover_text("crossfade shape at the loop wrap (tail blends into head across the seam span); inert while the loop is off")
+                                    .clicked()
+                                {
+                                    picked_seam = Some(a);
+                                }
+                            }
+                        })
+                        // v86 doctrine: the CLOSED combo explains itself
+                        // (the v194 idiom — hover rides the show_ui
+                        // response, never only the popup rows).
+                        .response
+                        .on_hover_text("how the loop tail fades into the head at each wrap; drawn in the preview at right, live from the next loop turn");
+                    if let Some(a) = picked_seam {
+                        ed.loop_xf_curve = a.id();
+                    }
+                    // Same component as the XF-2 map row (shared
+                    // xf_shape_preview, one weight law). Custom (255)
+                    // previews the documented linear stub here: this
+                    // editor is asset-side and has no track context;
+                    // at play the seam evaluates the TRACK's selected
+                    // crossfade preset, linear while none is selected
+                    // (the § 4 degrade law).
+                    xf_shape_preview(ui, ed.loop_xf_curve, &[]).on_hover_text(
+                        "loop-seam shape \u{b7} left = the loop tail leaving the wrap, right = the head coming back in; curve height = the head's level at each point \u{b7} custom = the track's selected crossfade preset at play (linear while none is)",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("attack skip");
+                    ui.add(
+                        egui::DragValue::new(&mut ed.attack_offset_ms)
+                            .range(0.0..=60_000.0)
+                            .speed(1.0)
+                            .suffix(" ms"),
+                    )
+                    .on_hover_text("skip leading silence or click: sampler voices START here, and the loop region can never begin earlier; clips are unaffected");
+                    ui.label("tail cut");
+                    ui.add(
+                        egui::DragValue::new(&mut ed.tail_cut_ms)
+                            .range(0.0..=60_000.0)
+                            .speed(1.0)
+                            .suffix(" ms"),
+                    )
+                    .on_hover_text("cut this much off the end: voices STOP here and the loop wraps before it (the loop can never reach into the cut tail); clips are unaffected");
+                });
                 ui.separator();
                 ui.label(format!(
                     "source {:.2} s \u{2192} {:.2} s \u{b7} \u{d7}{:.2} \u{b7} {:+.0} ct",
@@ -8350,6 +8471,23 @@ impl App {
                         "fade out {:.0} ms \u{b7} {}",
                         ed.fade_out_ms,
                         ed.fade_out.name()
+                    ));
+                }
+                // v198 (SAMP-LP-4): the loop section shares the commit
+                // home, so it shares the verb family.
+                if ed.loop_on != cur.loop_on {
+                    v.push(format!("loop {}", if ed.loop_on { "on" } else { "off" }));
+                }
+                if (ed.attack_offset_ms - cur.attack_offset_ms).abs() > 0.01 {
+                    v.push(format!("attack skip {:.0} ms", ed.attack_offset_ms));
+                }
+                if (ed.tail_cut_ms - cur.tail_cut_ms).abs() > 0.01 {
+                    v.push(format!("tail cut {:.0} ms", ed.tail_cut_ms));
+                }
+                if ed.loop_xf_curve != cur.loop_xf_curve {
+                    v.push(format!(
+                        "seam curve \u{b7} {}",
+                        crate::xfcurve::XfCurve::from_id(ed.loop_xf_curve).label()
                     ));
                 }
                 v
@@ -16574,7 +16712,6 @@ impl App {
         const COL_SMAP_KEY_EDGE: egui::Color32 = egui::Color32::from_gray(90);
         const COL_SMAP_KEY_BLACK: egui::Color32 = egui::Color32::from_gray(28);
         const COL_SMAP_KEY_LBL: egui::Color32 = egui::Color32::from_gray(60);
-        const COL_SMAP_ROOT: egui::Color32 = egui::Color32::from_rgb(255, 190, 60);
         const COL_SMAP_SEL_TXT: egui::Color32 = egui::Color32::from_gray(150);
         // Snapshot the rack's audio assets (picker source) + slot info.
         let audio_assets: Vec<(usize, String)> = self
@@ -16774,41 +16911,21 @@ impl App {
             }
             // Mini shape preview: x = LOW→HIGH blend position, y = the
             // HIGH-side level, sampled straight from weights() (§ 3 table;
-            // 32 segments, allocation-free).
-            let resp = ui.allocate_response(egui::vec2(96.0, 26.0), egui::Sense::hover());
-            let rect = resp.rect;
-            let cv = crate::xfcurve::XfCurve::from_id(cur_curve);
-            // v196: the preview evaluates the EFFECTIVE node table, so a
-            // selected custom preset paints its real shape (empty for
-            // every built-in arm — the v194 built-in pins unchanged).
+            // 32 segments, allocation-free). v198 (SAMP-LP-4): the paint
+            // moved into the shared `xf_shape_preview` component so the
+            // loop-seam row ships the SAME widget (identical geometry,
+            // colors and law — the v194 pins must stay green untouched).
+            // v196: the preview still evaluates the EFFECTIVE node table,
+            // so a selected custom preset paints its real shape (empty
+            // for every built-in arm — the v194 built-in pins unchanged).
             let pv_nodes: Vec<crate::xfcurve::XfNode> = self
                 .sampler_maps
                 .get(t)
                 .and_then(|o| o.as_ref())
                 .map(|m| m.xf_active_nodes().to_vec())
                 .unwrap_or_default();
-            let p = ui.painter();
-            p.rect_filled(rect, 2.0, COL_SE_CANVAS);
-            p.rect_stroke(
-                rect,
-                2.0,
-                egui::Stroke::new(1.0, COL_SE_CANVAS_EDGE),
-                egui::StrokeKind::Inside,
-            );
-            let inset = 3.0f32;
-            let span = egui::vec2(rect.width() - 2.0 * inset, rect.height() - 2.0 * inset);
-            let at = |i: usize| -> egui::Pos2 {
-                let t = i as f32 / 32.0;
-                let (_, hi) = crate::xfcurve::weights(cv, &pv_nodes, t);
-                egui::pos2(
-                    rect.min.x + inset + t * span.x,
-                    rect.max.y - inset - hi * span.y,
-                )
-            };
-            for i in 0..32 {
-                p.line_segment([at(i), at(i + 1)], egui::Stroke::new(1.5, COL_SMAP_ROOT));
-            }
-            resp.on_hover_text("crossfade shape \u{b7} left = the LOW sample alone, right = the HIGH sample alone; curve height = the HIGH-side level at each blend point");
+            xf_shape_preview(ui, cur_curve, &pv_nodes)
+                .on_hover_text("crossfade shape \u{b7} left = the LOW sample alone, right = the HIGH sample alone; curve height = the HIGH-side level at each blend point");
         });
         ui.label(
             RichText::new(
@@ -22809,6 +22926,11 @@ const COL_SE_BEND: egui::Color32 = egui::Color32::from_rgb(255, 200, 90);
 // kit::SEP_SOFT — the v175 token this gray already is (ts-028 exact
 // -token adoption).
 const COL_SE_CANVAS: egui::Color32 = egui::Color32::from_rgb(14, 16, 22);
+/// v198 (SAMP-LP-4): hoisted VERBATIM from the v178 smap_body palette home
+/// (same value line the design audit pins at count 1) because the shared
+/// `xf_shape_preview` component strokes in this lane-root amber for BOTH
+/// the sampler-map row and the sample-editor loop row. Single home kept.
+const COL_SMAP_ROOT: egui::Color32 = egui::Color32::from_rgb(255, 190, 60);
 const COL_SE_CANVAS_EDGE: egui::Color32 = egui::Color32::from_gray(55);
 const COL_SE_GRID_LINE: egui::Color32 = egui::Color32::from_gray(30);
 const COL_SE_TIME_TXT: egui::Color32 = egui::Color32::from_gray(105);
