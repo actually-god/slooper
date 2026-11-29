@@ -4013,6 +4013,7 @@ impl App {
     /// (docs/MIXER-ROUTING.md § 9). MIX-SC-2 ships the echo surface
     /// (chain-window picker + status); the engine-side laws are pinned
     /// in the audio RT harness.
+    #[allow(dead_code)] // v189: MIX-SC-2 wires this seam into the chain-window picker.
     fn set_slot_sc_src(&mut self, t: usize, k: usize, mask: u128) {
         let Some(row) = self.fx_rows.get_mut(t).and_then(|v| v.get_mut(k)) else {
             return; // no such slot
