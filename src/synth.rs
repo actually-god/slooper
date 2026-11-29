@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub use crate::synth_api::{
-    SynthAssetV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1,
+    SynthAssetV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
     SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3,
 };
 
@@ -288,6 +288,7 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_map: host_load_map,
     tune_key: host_tune_key,
     load_loop: host_load_loop,
+    load_xf: host_load_xf,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -310,6 +311,21 @@ extern "C" fn host_load_map(slots: *mut u64, max: u32, mode: *mut u32) -> u32 {
         return 0;
     }
     unsafe { (*inst).load_map_into(slots, max, mode) }
+}
+
+/// v193 (SAMP-XF-3): copy the calling instance's NORMALIZED custom
+/// crossfade node table out to a script (see the `load_xf` ABI doc).
+/// Same CUR_INST lookup as `host_load_map`; empty table = 0 = no custom
+/// curve (the script then evaluates its built-in table, § 4).
+extern "C" fn host_load_xf(nodes: *mut XfNodeV1, max: u32) -> u32 {
+    if nodes.is_null() {
+        return 0;
+    }
+    let inst = CUR_INST.with(|c| c.get());
+    if inst.is_null() {
+        return 0;
+    }
+    unsafe { (*inst).load_xf_into(nodes, max) }
 }
 
 // ---------------------------------------------------------------------------
@@ -388,6 +404,13 @@ pub struct Instance {
     map: [AtomicU64; MAX_MAP_SLOTS],
     map_n: AtomicU32,
     map_mode: AtomicU32,
+    /// v193 (SAMP-XF-3): the selected custom crossfade curve's node
+    /// table, NORMALIZED at publish time (docs/SAMPLER-XFADE.md § 5).
+    /// Empty = no custom table. Written by the GUI thread
+    /// (`set_map_nodes`), read by the audio thread through
+    /// `host_load_xf` — the same RwLock-read-on-RT pattern as
+    /// HOST_TABLE/HOST_LOOPS (writers are UI-rare).
+    map_xf: RwLock<Arc<[crate::xfcurve::XfNode]>>,
     _lib: Arc<LibHandle>,
 }
 unsafe impl Send for Instance {}
@@ -418,6 +441,7 @@ impl Instance {
             map: core::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             map_n: AtomicU32::new(0),
             map_mode: AtomicU32::new(0),
+            map_xf: RwLock::new(Arc::new([])),
             _lib: lib,
         });
         Some(inst)
@@ -453,6 +477,12 @@ impl Instance {
             })
             .collect();
         fresh.set_map_raw(&slots, self.map_mode.load(Ordering::Relaxed));
+        // v193: the custom crossfade table rides the respawn too — an
+        // audition/preview bounce must play the SAME curve as the track.
+        let xf = self.map_xf.read().map(|t| t.clone()).unwrap_or_else(|_| Arc::new([]));
+        if let Ok(mut t) = fresh.map_xf.write() {
+            *t = xf;
+        }
         Some(fresh)
     }
 
@@ -494,6 +524,30 @@ impl Instance {
     /// same word through `host_load_map`.
     pub fn map_bits(&self) -> u32 {
         self.map_mode.load(Ordering::Relaxed)
+    }
+
+    /// v193 (SAMP-XF-3): publish the selected custom crossfade curve's
+    /// node table (docs/SAMPLER-XFADE.md § 5). The table is `normalize`d
+    /// here — THE publish path is the single normalization point, so
+    /// every consumer (script through `load_xf`, preview pins through
+    /// `map_nodes_snapshot`) sees one sorted endpoint-exact table.
+    /// Empty input publishes an empty table (= custom dangles, engine
+    /// degrades to linear, § 4). Call right after `set_map_curve`; an
+    /// in-place entry EDIT keeps the bits identical, so the script
+    /// change-detects the table itself (its poll must run before any
+    /// unchanged-map early return).
+    pub fn set_map_nodes(&self, nodes: &[crate::xfcurve::XfNode]) {
+        let mut norm = nodes.to_vec();
+        crate::xfcurve::normalize(&mut norm);
+        if let Ok(mut t) = self.map_xf.write() {
+            *t = Arc::from(norm);
+        }
+    }
+
+    /// Readback of the published (normalized) custom-curve table —
+    /// pins, the map-window preview, and `spawn_fresh` carry-over.
+    pub fn map_nodes_snapshot(&self) -> Vec<crate::xfcurve::XfNode> {
+        self.map_xf.read().map(|t| t.to_vec()).unwrap_or_default()
     }
 
     /// "No key map" — legacy params rule again (rebinding a fresh synth
@@ -543,6 +597,21 @@ impl Instance {
             *mode = self.map_mode.load(Ordering::Relaxed);
         }
         out as u32
+    }
+
+    /// The `host.load_xf` worker (v193): copy the normalized custom-
+    /// curve table out, capped at `max`; returns the number WRITTEN
+    /// (the table may be longer than `max` — the script's buffer is
+    /// defensively larger than the host cap, so this stays theoretical).
+    unsafe fn load_xf_into(&self, out: *mut XfNodeV1, max: u32) -> u32 {
+        let Ok(t) = self.map_xf.read() else {
+            return 0;
+        };
+        let n = t.len().min(max as usize);
+        for (i, x) in t.iter().take(n).enumerate() {
+            *out.add(i) = XfNodeV1 { t: x.t, v: x.v, c: x.c };
+        }
+        n as u32
     }
 
     pub fn param_gen(&self) -> u64 {
@@ -3996,12 +4065,14 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // were captured as first renders; render_midi_events ends with
         // all_off(), so legs stay isolated):
         //   * hard cutoff is bit-exact REGARDLESS of the curve bits,
-        //   * custom (255) and unknown ids evaluate as the linear
-        //     crossfade exactly (XF-1 fallback until XF-3's node table).
+        //   * custom (255) with NO node table published and unknown ids
+        //     evaluate as the linear crossfade exactly — the § 4
+        //     degradation law. (v193/SAMP-XF-3: 255 WITH a table now
+        //     evaluates through the nodes — see v193_script_custom_audible.)
         let goldens: [(&str, u8, bool, XfGold); 4] = [
             ("mode0 curve=4", 4, true, G3_CUTOFF),
             ("mode0 curve=255", 255, true, G3_CUTOFF),
-            ("xfade curve=255 (custom fallback)", 255, false, G1_VEL_AXIS),
+            ("xfade curve=255 (no table -> linear)", 255, false, G1_VEL_AXIS),
             ("xfade curve=7 (unknown -> linear)", 7, false, G1_VEL_AXIS),
         ];
         for (tag, curve, cutoff, want) in goldens {
@@ -4080,5 +4151,106 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert_eq!(inst.map_bits(), 0x8000_0000, "mode 0 + curve 0 + exists");
         inst.clear_map();
         assert_eq!(inst.map_bits() & 0x8000_0000, 0, "clear_map drops MAP_EXISTS");
+    }
+
+    /// v193 (SAMP-XF-3): the SAMPLER-XFADE § 4 doc-example S-curve —
+    /// `normalize` is a no-op on it (already endpoint-exact).
+    fn v193_s_curve() -> Vec<crate::xfcurve::XfNode> {
+        vec![
+            crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 },
+            crate::xfcurve::XfNode { t: 0.62, v: 0.25, c: 0.8 },
+            crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+        ]
+    }
+
+    #[test]
+    fn v193_load_xf_transport() {
+        // § 5 transport: the publish path is the SINGLE normalization
+        // point, host_load_xf answers the normalized table (capped at
+        // max), empty table = 0 = degrade signal, and the respawn path
+        // (audition/preview) carries the table exactly like the map.
+        let Some(inst) = v188_xf_inst() else { return };
+        let mut buf = [crate::synth_api::XfNodeV1::default(); 64];
+        // Nothing published -> 0 (never panic, § 4 degradation signal).
+        assert_eq!(unsafe { inst.load_xf_into(buf.as_mut_ptr(), 64) }, 0);
+        assert!(inst.map_nodes_snapshot().is_empty());
+        // The bare host fn outside any instance callback = 0, null out = 0.
+        assert_eq!(host_load_xf(buf.as_mut_ptr(), 64), 0);
+        assert_eq!(host_load_xf(std::ptr::null_mut(), 64), 0);
+        // Publish RAW (interior-only node): the setter normalizes once.
+        inst.set_map_nodes(&[crate::xfcurve::XfNode { t: 0.62, v: 0.25, c: 0.8 }]);
+        let snap = inst.map_nodes_snapshot();
+        assert_eq!(snap.len(), 3, "publish normalizes: both endpoints inserted");
+        assert_eq!((snap[0].t, snap[0].v, snap[0].c), (0.0, 0.0, 0.0));
+        assert_eq!((snap[2].t, snap[2].v), (1.0, 1.0));
+        let n = unsafe { inst.load_xf_into(buf.as_mut_ptr(), 64) };
+        assert_eq!(n, 3, "the script sees the SAME normalized table");
+        assert_eq!((buf[1].t, buf[1].v, buf[1].c), (0.62, 0.25, 0.8));
+        // `max` caps the copy (defensive — script buffers are larger).
+        assert_eq!(unsafe { inst.load_xf_into(buf.as_mut_ptr(), 2) }, 2);
+        // Empty publish CLEARS the table.
+        inst.set_map_nodes(&[]);
+        assert_eq!(unsafe { inst.load_xf_into(buf.as_mut_ptr(), 64) }, 0);
+        // Respawn (spawn_fresh, the v51 audition path) carries the table
+        // AND the curve bits — a preview bounce plays the SAME curve.
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 255);
+        inst.set_map_nodes(&v193_s_curve());
+        let fresh = inst.spawn_fresh().expect("respawn");
+        assert_eq!(fresh.map_nodes_snapshot(), inst.map_nodes_snapshot());
+        assert_eq!(fresh.map_bits(), inst.map_bits());
+    }
+
+    #[test]
+    fn v193_script_custom_audible() {
+        // Acceptance R3: the sampler consumes a custom preset END-TO-END
+        // (set_map_curve 255 + set_map_nodes -> load_xf -> xf_custom in
+        // the script), and a node-defined S-curve measurably differs
+        // from linear between the SAME endpoints. Hash INEQUALITY law
+        // (§ 6 cross-OS); the degradation legs are bit-exact.
+        let vel_map = [(0u32, 60u8, 40u8), (1, 60, 100)];
+        // Leg A: curve 255 with NO table published on a fresh instance =
+        // the bit-exact linear golden, end-to-end (the § 4 degradation).
+        let inst = v188_xf_inst().expect("sampler instance");
+        inst.set_map_curve(&vel_map, 1, 255);
+        let lin = v188_xf_fp(&v188_xf_render(&inst, 60, 70));
+        assert_eq!(lin, G1_VEL_AXIS, "255 without a table must render the linear golden");
+        // Leg B: publish the S-curve — map bits UNCHANGED, table-only
+        // change: the script's pre-fast-path poll must pick it up (the
+        // v188 full-word compare alone would not).
+        inst.set_map_nodes(&v193_s_curve());
+        let sc = v188_xf_fp(&v188_xf_render(&inst, 60, 70));
+        assert_ne!(sc, lin, "S-curve must differ from linear on the vel axis (same endpoints)");
+        assert_eq!(
+            v188_xf_fp(&v188_xf_render(&inst, 60, 70)),
+            sc,
+            "same table renders identically twice (synced once, not drifting)"
+        );
+        // Leg C: the root axis consumes it too (differs from the linear
+        // root-axis golden; S-curve mid-weight != 0.5).
+        inst.set_map_curve(&[(0, 48, 127), (1, 72, 127)], 1, 255);
+        let scr = v188_xf_fp(&v188_xf_render(&inst, 60, 100));
+        assert_ne!(scr, G2_ROOT_AXIS, "custom must differ from linear on the root axis");
+        // Leg D: a DIFFERENT table under identical map bits = an
+        // in-place library edit — audible (change-detect covers the
+        // table, not just the bits).
+        inst.set_map_curve(&vel_map, 1, 255);
+        inst.set_map_nodes(&[
+            crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 },
+            crate::xfcurve::XfNode { t: 0.38, v: 0.75, c: -0.8 },
+            crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+        ]);
+        assert_ne!(
+            v188_xf_fp(&v188_xf_render(&inst, 60, 70)),
+            sc,
+            "bits identical + table edited = the edit must be audible"
+        );
+        // Leg E: un-publish (dangling name -> empty table) degrades to
+        // linear EXACTLY again on the same instance (§ 4).
+        inst.set_map_nodes(&[]);
+        assert_eq!(
+            v188_xf_fp(&v188_xf_render(&inst, 60, 70)),
+            lin,
+            "dangling custom -> bit-exact linear, even after custom played"
+        );
     }
 }
