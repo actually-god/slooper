@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub use crate::synth_api::{
-    SynthAssetV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1,
+    SynthAssetV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
     SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3,
 };
 
@@ -176,13 +176,20 @@ pub struct HostLoop {
     pub on: bool,
     pub start_ms: f32,
     pub end_ms: f32,
+    /// v195 (SAMP-LP-3): seam-crossfade curve id for this asset
+    /// (`SampleEdit::loop_xf_curve`, docs/SAMPLER-XFADE.md § 7). Only
+    /// meaningful while `on` — a Default entry (no edit) reads 0 = linear
+    /// but never reaches a voice, because the region itself is OFF.
+    pub xf_curve: u8,
 }
 
 /// Smallest loop region the host will hand out (frames). Below this a
 /// region is a click-machine (or degenerate at high pitch rates); the
 /// clamp widens instead of dropping the loop. LP-3 sizes its seam
 /// crossfade from the region span, so this is also the floor below which
-/// that crossfade must no-op.
+/// that crossfade must no-op (the seam's own floors live at the single
+/// home `SEAM_XF_*` in `synths/sampler.rs`, which is stricter: it
+/// requires span >= 2x this floor before blending).
 pub const MIN_LOOP_FRAMES: f64 = 32.0;
 
 static HOST_LOOPS: RwLock<Option<Arc<Vec<HostLoop>>>> = RwLock::new(None);
@@ -190,6 +197,24 @@ static HOST_LOOPS: RwLock<Option<Arc<Vec<HostLoop>>>> = RwLock::new(None);
 pub fn set_host_loops(loops: Arc<Vec<HostLoop>>) {
     if let Ok(mut t) = HOST_LOOPS.write() {
         *t = Some(loops);
+    }
+}
+
+/// v190 (card t_22ddd221): per-asset attack/tail trim (SAMP-LP-2),
+/// published by the UI in the same push as [`HostLoop`]. Milliseconds at
+/// the table rate; ALL interpretation and clamping lives in
+/// [`trim_window`] (single authority, unit-tested).
+#[derive(Clone, Copy, Default)]
+pub struct HostTrim {
+    pub attack_ms: f32,
+    pub tail_ms: f32,
+}
+
+static HOST_TRIMS: RwLock<Option<Arc<Vec<HostTrim>>>> = RwLock::new(None);
+
+pub fn set_host_trims(trims: Arc<Vec<HostTrim>>) {
+    if let Ok(mut t) = HOST_TRIMS.write() {
+        *t = Some(trims);
     }
 }
 
@@ -237,20 +262,52 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     let raw_e = if h.end_ms > 0.0 { h.end_ms as f64 * fpm } else { n1 };
     let mut e = if raw_e.is_finite() { raw_e } else { n1 }.clamp(0.0, n1);
     let mut s = if h.start_ms.is_finite() { (h.start_ms as f64 * fpm).max(0.0) } else { 0.0 };
+    // v190 (card t_22ddd221): the trim window is the harder boundary —
+    // the loop can neither start before the attack offset nor reach into
+    // the cut tail. No trim answers (0.0, n1), so the default path stays
+    // byte-identical to the pre-v190 clamp.
+    let (ta, te) = trim_window(id, len).unwrap_or((0.0, n1));
+    e = e.min(te);
     if s > e {
         s = e; // a backwards span is not a loop — fold start into end...
     }
+    if s < ta {
+        s = ta;
+    }
     if e - s < MIN_LOOP_FRAMES {
         // ...then widen forward, pulling back at the tail so the floor
-        // holds without ever leaving [0, n1].
-        e = (s + MIN_LOOP_FRAMES).min(n1);
-        s = (e - MIN_LOOP_FRAMES).max(0.0);
+        // holds without ever leaving the window [ta, te] (te - ta >=
+        // MIN by trim_window, so the widen always lands legally).
+        e = (s + MIN_LOOP_FRAMES).min(te);
+        s = (e - MIN_LOOP_FRAMES).max(ta);
     }
     unsafe {
         *start = s;
         *end = e;
     }
     1
+}
+
+/// v195 (card t_0743a172, SAMP-LP-3): the seam-crossfade curve id the
+/// host recorded for asset `id` (`SampleEdit::loop_xf_curve`,
+/// docs/SAMPLER-XFADE.md § 7). Returns the u8 id widened to u32 (id
+/// space = the § 3 table: 0 linear, 1 sine, 2 cosine, 3 exp in,
+/// 4 exp out, 255 custom; unknown ids pass through — the script
+/// evaluates them as linear, the § 4 degradation law), or 0 when
+/// looping is off, the id is unknown, or the table is missing — the
+/// value is only meaningful when `load_loop` answers 1 for the same
+/// id, and 0 = linear is the safest answer anyway. The host does NOT
+/// resolve `loop_xf_name` — the custom NODE table reaches scripts
+/// through a future library transport; until then the script's 255
+/// fallback (linear) is the § 4 dangling law, never a panic, never
+/// silence. Append-only vtable field: old scripts never touch it
+/// (`synth_api.rs` APPEND-ONLY law).
+extern "C" fn host_load_loop_xf(id: u32) -> u32 {
+    let l = HOST_LOOPS.read().ok();
+    match l.as_ref().and_then(|t| t.as_ref()).and_then(|v| v.get(id as usize)) {
+        Some(h) if h.on => h.xf_curve as u32,
+        _ => 0,
+    }
 }
 
 extern "C" fn host_load_asset(id: u32, out: *mut SynthAssetV1) -> u8 {
@@ -281,6 +338,82 @@ extern "C" fn host_tune_key(note: u8) -> f64 {
     crate::tune::tune_key(note)
 }
 
+/// v190 (card t_22ddd221): the EFFECTIVE attack/tail trim window of
+/// asset `id` in FRAMES into the `load_asset` buffer — start inclusive,
+/// end exclusive, the same boundary convention as [`host_load_loop`].
+/// Single clamp authority (unit-tested): ms→frames at the table rate,
+/// the tail never cuts below `MIN_LOOP_FRAMES` playable frames, the
+/// attack never eats the remaining window, negatives and non-finite
+/// inputs fold to 0, and a window that folds back to the full buffer is
+/// reported untouched (`None`) so every default path stays byte-exact.
+/// Callers substitute `(0.0, len - 1.0)` — `host_load_loop` does exactly
+/// that to fold the loop region into the window.
+pub fn trim_window(id: u32, len: usize) -> Option<(f64, f64)> {
+    let h = {
+        let Ok(t) = HOST_TRIMS.read() else {
+            return None;
+        };
+        match t.as_ref().and_then(|v| v.get(id as usize)).copied() {
+            Some(h) if h.attack_ms != 0.0 || h.tail_ms != 0.0 => h,
+            _ => return None,
+        }
+    };
+    let rate = HOST_TABLE
+        .read()
+        .ok()
+        .and_then(|t| t.as_ref().map(|(_, r)| *r))
+        .unwrap_or(48_000)
+        .max(1) as f64;
+    let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
+    if n1 < MIN_LOOP_FRAMES {
+        return None; // cannot hold the floor window at all
+    }
+    let fpm = rate / 1000.0;
+    let tail = if h.tail_ms.is_finite() {
+        (h.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
+    } else {
+        0.0
+    };
+    let e = n1 - tail;
+    let atk = if h.attack_ms.is_finite() { (h.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
+    let s = atk.min(e - MIN_LOOP_FRAMES);
+    if s == 0.0 && e == n1 {
+        return None; // the trims folded away: the asset plays untouched
+    }
+    Some((s, e))
+}
+
+/// Script-facing query ([`SynthHostV1::load_trim`]): 1 with the clamped
+/// window frames (`start` inclusive, `end` EXCLUSIVE), 0 = play through.
+/// Every clamp lives in [`trim_window`]; the script side is a branch skip.
+extern "C" fn host_load_trim(id: u32, start: *mut f64, end: *mut f64) -> u8 {
+    if start.is_null() || end.is_null() {
+        return 0;
+    }
+    let len = {
+        let Ok(t) = HOST_TABLE.read() else {
+            return 0;
+        };
+        let Some((table, _)) = t.as_ref() else {
+            return 0;
+        };
+        match table.get(id as usize) {
+            Some(d) if !d.is_empty() => d.len(),
+            _ => return 0,
+        }
+    };
+    match trim_window(id, len) {
+        Some((s, e)) => {
+            unsafe {
+                *start = s;
+                *end = e;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
 /// The host vtable handed to every synth `create`.
 pub static HOST: SynthHostV1 = SynthHostV1 {
     abi: SLOOPER_SYNTH_ABI,
@@ -288,6 +421,9 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_map: host_load_map,
     tune_key: host_tune_key,
     load_loop: host_load_loop,
+    load_trim: host_load_trim,
+    load_xf: host_load_xf,
+    load_loop_xf: host_load_loop_xf,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -310,6 +446,21 @@ extern "C" fn host_load_map(slots: *mut u64, max: u32, mode: *mut u32) -> u32 {
         return 0;
     }
     unsafe { (*inst).load_map_into(slots, max, mode) }
+}
+
+/// v193 (SAMP-XF-3): copy the calling instance's NORMALIZED custom
+/// crossfade node table out to a script (see the `load_xf` ABI doc).
+/// Same CUR_INST lookup as `host_load_map`; empty table = 0 = no custom
+/// curve (the script then evaluates its built-in table, § 4).
+extern "C" fn host_load_xf(nodes: *mut XfNodeV1, max: u32) -> u32 {
+    if nodes.is_null() {
+        return 0;
+    }
+    let inst = CUR_INST.with(|c| c.get());
+    if inst.is_null() {
+        return 0;
+    }
+    unsafe { (*inst).load_xf_into(nodes, max) }
 }
 
 // ---------------------------------------------------------------------------
@@ -383,10 +534,18 @@ pub struct Instance {
     /// count also sees the data. `map_mode` carries the mode in the low
     /// bits plus bit-31 "a map EXISTS" (mode 0 = hard cutoff, 1 =
     /// crossfade; exists+n==0 = deliberately silent, vs "no map" = the
-    /// legacy single-asset params).
+    /// legacy single-asset params). v188 (SAMP-XF-1): bits 8..15 carry
+    /// the crossfade CURVE id (`crate::xfcurve`); bits 16..30 stay 0.
     map: [AtomicU64; MAX_MAP_SLOTS],
     map_n: AtomicU32,
     map_mode: AtomicU32,
+    /// v193 (SAMP-XF-3): the selected custom crossfade curve's node
+    /// table, NORMALIZED at publish time (docs/SAMPLER-XFADE.md § 5).
+    /// Empty = no custom table. Written by the GUI thread
+    /// (`set_map_nodes`), read by the audio thread through
+    /// `host_load_xf` — the same RwLock-read-on-RT pattern as
+    /// HOST_TABLE/HOST_LOOPS (writers are UI-rare).
+    map_xf: RwLock<Arc<[crate::xfcurve::XfNode]>>,
     _lib: Arc<LibHandle>,
 }
 unsafe impl Send for Instance {}
@@ -417,6 +576,7 @@ impl Instance {
             map: core::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             map_n: AtomicU32::new(0),
             map_mode: AtomicU32::new(0),
+            map_xf: RwLock::new(Arc::new([])),
             _lib: lib,
         });
         Some(inst)
@@ -452,6 +612,12 @@ impl Instance {
             })
             .collect();
         fresh.set_map_raw(&slots, self.map_mode.load(Ordering::Relaxed));
+        // v193: the custom crossfade table rides the respawn too — an
+        // audition/preview bounce must play the SAME curve as the track.
+        let xf = self.map_xf.read().map(|t| t.clone()).unwrap_or_else(|_| Arc::new([]));
+        if let Ok(mut t) = fresh.map_xf.write() {
+            *t = xf;
+        }
         Some(fresh)
     }
 
@@ -468,8 +634,55 @@ impl Instance {
     /// instances that never had one fall back to the legacy single-asset
     /// params. The GUI thread owns the map; the audio thread only ever
     /// reads it (through `host_load_map`).
+    /// v188: the crossfade curve rides the same word — this entry point
+    /// publishes `linear` (id 0), the bit-exact default.
     pub fn set_map(&self, slots: &[(u32, u8, u8)], mode: u8) {
-        self.set_map_raw(slots, (mode as u32) | MAP_EXISTS)
+        self.set_map_curve(slots, mode, 0)
+    }
+
+    /// v188 (SAMP-XF-1): publish map + mode + crossfade curve id. The
+    /// curve id occupies bits 8..15 of the map-mode word
+    /// (docs/SAMPLER-XFADE.md § 3: `curve = (bits >> 8) & 0xFF`; ids
+    /// 0..=4 + 255, see `crate::xfcurve::XfCurve::from_id`); bits 16..30
+    /// stay 0, bit 31 keeps its MAP_EXISTS meaning, low 8 bits stay mode.
+    /// Version-free transport: an old script masks `& 0xFF` and never
+    /// sees the curve; a new script on an old word reads curve 0 = linear.
+    pub fn set_map_curve(&self, slots: &[(u32, u8, u8)], mode: u8, curve: u8) {
+        self.set_map_raw(
+            slots,
+            (mode as u32) | ((curve as u32) << 8) | MAP_EXISTS,
+        )
+    }
+
+    /// v188: the FULL published map-mode word (mode | curve << 8 |
+    /// MAP_EXISTS) — pins and debug readback; the script receives the
+    /// same word through `host_load_map`.
+    pub fn map_bits(&self) -> u32 {
+        self.map_mode.load(Ordering::Relaxed)
+    }
+
+    /// v193 (SAMP-XF-3): publish the selected custom crossfade curve's
+    /// node table (docs/SAMPLER-XFADE.md § 5). The table is `normalize`d
+    /// here — THE publish path is the single normalization point, so
+    /// every consumer (script through `load_xf`, preview pins through
+    /// `map_nodes_snapshot`) sees one sorted endpoint-exact table.
+    /// Empty input publishes an empty table (= custom dangles, engine
+    /// degrades to linear, § 4). Call right after `set_map_curve`; an
+    /// in-place entry EDIT keeps the bits identical, so the script
+    /// change-detects the table itself (its poll must run before any
+    /// unchanged-map early return).
+    pub fn set_map_nodes(&self, nodes: &[crate::xfcurve::XfNode]) {
+        let mut norm = nodes.to_vec();
+        crate::xfcurve::normalize(&mut norm);
+        if let Ok(mut t) = self.map_xf.write() {
+            *t = Arc::from(norm);
+        }
+    }
+
+    /// Readback of the published (normalized) custom-curve table —
+    /// pins, the map-window preview, and `spawn_fresh` carry-over.
+    pub fn map_nodes_snapshot(&self) -> Vec<crate::xfcurve::XfNode> {
+        self.map_xf.read().map(|t| t.to_vec()).unwrap_or_default()
     }
 
     /// "No key map" — legacy params rule again (rebinding a fresh synth
@@ -519,6 +732,21 @@ impl Instance {
             *mode = self.map_mode.load(Ordering::Relaxed);
         }
         out as u32
+    }
+
+    /// The `host.load_xf` worker (v193): copy the normalized custom-
+    /// curve table out, capped at `max`; returns the number WRITTEN
+    /// (the table may be longer than `max` — the script's buffer is
+    /// defensively larger than the host cap, so this stays theoretical).
+    unsafe fn load_xf_into(&self, out: *mut XfNodeV1, max: u32) -> u32 {
+        let Ok(t) = self.map_xf.read() else {
+            return 0;
+        };
+        let n = t.len().min(max as usize);
+        for (i, x) in t.iter().take(n).enumerate() {
+            *out.add(i) = XfNodeV1 { t: x.t, v: x.v, c: x.c };
+        }
+        n as u32
     }
 
     pub fn param_gen(&self) -> u64 {
@@ -3710,7 +3938,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             Arc::new(vec![Arc::from(vec![0.0f32; n])])
         };
         let q = |on: bool, s: f32, e: f32| {
-            set_host_loops(Arc::new(vec![HostLoop { on, start_ms: s, end_ms: e }]));
+            set_host_loops(Arc::new(vec![HostLoop { on, start_ms: s, end_ms: e, ..Default::default() }]));
             v187_query(0)
         };
         set_host_assets(table(4801), 48_000); // 100 ms + 1 frame
@@ -3741,7 +3969,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             "tail widen: {r:?}"
         );
         // Non-finite regions degrade to a clamped sane loop, not NaN.
-        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: f32::NAN, end_ms: f32::INFINITY }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: f32::NAN, end_ms: f32::INFINITY, ..Default::default() }]));
         let r = v187_query(0).expect("NaN region must be clamped, not rejected");
         assert!((r.0 - 0.0).abs() < 1e-9 && (r.1 - 4800.0).abs() < 1e-9, "NaN/inf fold: {r:?}");
         // Buffers shorter than the floor (plus the interp frame) loop
@@ -3785,7 +4013,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // OFF control: the voice dies at the 100 ms buffer end and the
         // rest of the render is silent.
         let off = v187_render_held(&reg);
-        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
         let on = v187_render_held(&reg);
         set_host_loops(Arc::new(vec![]));
         let p = |x: &[f32], a: usize| line_power(x, 200.0, 48000.0, a, a + 9_600);
@@ -3807,7 +4035,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
         set_host_loops(Arc::new(vec![]));
         let one = v187_render_held(&reg);
-        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 30.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 30.0, ..Default::default() }]));
         let lp = v187_render_held(&reg);
         set_host_loops(Arc::new(vec![]));
         // Region = [480, 1440); rate 1.0 (map root == note == 60, asset
@@ -3846,7 +4074,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         set_host_loops(Arc::new(vec![]));
         let none = v187_render_held(&reg);
         // OFF with POPULATED region values: the `on` flag alone decides.
-        set_host_loops(Arc::new(vec![HostLoop { on: false, start_ms: 10.0, end_ms: 30.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: false, start_ms: 10.0, end_ms: 30.0, ..Default::default() }]));
         let off = v187_render_held(&reg);
         set_host_loops(Arc::new(vec![]));
         assert_eq!(off, none, "loop OFF must be byte-identical to no region at all");
@@ -3872,6 +4100,750 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert!(
             script.contains("(host.load_loop)(id, &mut ls, &mut le)"),
             "the bundled sampler no longer polls load_loop"
+        );
+    }
+
+
+    // ===================== v190 acceptance pins (SAMP-LP-2) =====================
+    //
+    // Attack/tail trim: the per-asset trim window (SampleEdit.attack_offset_ms
+    // / tail_cut_ms) reaches the bundled sampler through
+    // SynthHostV1::load_trim — start frame inclusive, stop frame EXCLUSIVE,
+    // clamped ONCE by `trim_window` (single authority). A voice starts at
+    // `start`, dies when its position reaches `end`, and the loop region
+    // is folded INTO the window (`host_load_loop`), so a loop can never
+    // reach into the cut tail. The default (offsets 0 / table missing)
+    // renders byte-identical to the pre-v190 sampler (card t_22ddd221).
+    //
+    // HOST_TRIMS is a process global like v187's HOST_LOOPS: every pin
+    // publishes BOTH tables it reads up front and resets them to empty
+    // when it ends, so no pin inherits a stale window.
+
+    /// The trim host-query, as a script would call it.
+    fn v190_trim_query(id: u32) -> Option<(f64, f64)> {
+        let (mut a, mut b) = (f64::NAN, f64::NAN);
+        if (HOST.load_trim)(id, &mut a, &mut b) == 1 {
+            Some((a, b))
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn v190_host_trim_ms_to_frames_and_clamps() {
+        let table = |n: usize| -> Arc<Vec<Arc<[f32]>>> {
+            Arc::new(vec![Arc::from(vec![0.0f32; n])])
+        };
+        let q = |atk: f32, tail: f32| {
+            set_host_trims(Arc::new(vec![HostTrim { attack_ms: atk, tail_ms: tail }]));
+            v190_trim_query(0)
+        };
+        set_host_assets(table(4801), 48_000); // 100 ms + 1 frame
+        // Defaults answer untouched (the branch-skip that keeps the
+        // render byte-identical), explicit and table-missing alike.
+        assert_eq!(q(0.0, 0.0), None, "zero trims must answer untouched");
+        set_host_trims(Arc::new(vec![]));
+        assert_eq!(v190_trim_query(0), None, "missing entry must answer untouched");
+        assert_eq!(v190_trim_query(9), None, "unknown id must answer untouched");
+        // 5/10 ms @48k = frames 240/480: window = [240, 4800-480).
+        assert_eq!(q(5.0, 10.0), Some((240.0, 4320.0)), "ms->frames at table rate");
+        // Negative offsets fold to untouched, never to a wrap-around.
+        assert_eq!(q(-50.0, -5.0), None, "negative trims fold to untouched");
+        // Attack past the buffer end leaves the floor window at the tail...
+        assert_eq!(q(1000.0, 0.0), Some((4768.0, 4800.0)), "attack clamps to window floor");
+        // ...and a tail cut past it leaves the floor window at the head.
+        assert_eq!(q(0.0, 1000.0), Some((0.0, 32.0)), "tail clamps to window floor");
+        // A non-finite field folds to 0 (that offset inactive) while the
+        // finite field still applies — never NaN, never total rejection.
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: f32::NAN, tail_ms: 10.0 }]));
+        let r = v190_trim_query(0).expect("NaN attack must be folded, not rejected");
+        assert_eq!(r, (0.0, 4320.0), "NaN attack folds to 0, tail applies: {r:?}");
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 5.0, tail_ms: f32::INFINITY }]));
+        let r = v190_trim_query(0).expect("inf tail must be folded, not rejected");
+        assert_eq!(r, (240.0, 4800.0), "inf tail folds to 0, attack applies: {r:?}");
+        // A buffer that cannot hold MIN_LOOP_FRAMES + the interp frame is
+        // never trimmed.
+        set_host_assets(table(33), 48_000);
+        assert_eq!(q(0.0, 0.1), None, "len 33 has no trim room beyond the floor");
+        set_host_assets(table(32), 48_000);
+        assert_eq!(q(0.0, 0.1), None, "len 32 cannot be trimmed");
+        set_host_assets(table(0), 48_000);
+        assert_eq!(q(1.0, 1.0), None, "empty buffer cannot be trimmed");
+        set_host_trims(Arc::new(vec![]));
+    }
+
+    #[test]
+    fn v190_host_loop_clamped_into_trim_window() {
+        let table = |n: usize| -> Arc<Vec<Arc<[f32]>>> {
+            Arc::new(vec![Arc::from(vec![0.0f32; n])])
+        };
+        set_host_assets(table(4801), 48_000);
+        // Attack 20 ms + tail 40 ms @48k -> window [960, 2880).
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 20.0, tail_ms: 40.0 }]));
+        // A whole-buffer loop (sentinel end) folds into the window: the
+        // loop neither starts inside the attack nor reaches the cut tail.
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
+        assert_eq!(
+            v187_query(0),
+            Some((960.0, 2880.0)),
+            "loop must not extend into attack region or cut tail"
+        );
+        // A loop sitting entirely past the cut tail is pulled onto the
+        // window tail (floor span, inside the window).
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 90.0, end_ms: 100.0, ..Default::default() }]));
+        let r = v187_query(0).expect("out-of-window loop must be guarded, not rejected");
+        assert!(
+            r.0 >= 960.0 && r.1 <= 2880.0 && r.1 - r.0 >= MIN_LOOP_FRAMES && r.1 > r.0,
+            "out-of-window loop folds into window: {r:?}"
+        );
+        assert_eq!(r, (2848.0, 2880.0), "exact window-tail fold");
+        // A loop starting inside the attack region starts at the window
+        // head (the skipped head can never be looped back to).
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 25.0, ..Default::default() }]));
+        assert_eq!(v187_query(0), Some((960.0, 1200.0)), "loop start lifted to attack start");
+        // Loop OFF still answers OFF — the trim is orthogonal to looping.
+        set_host_loops(Arc::new(vec![HostLoop { on: false, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
+        assert_eq!(v187_query(0), None, "loop OFF must stay OFF despite the trim");
+        // No trim: every pre-v190 loop value is byte-identical.
+        set_host_trims(Arc::new(vec![]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
+        assert_eq!(v187_query(0), Some((0.0, 4800.0)), "no-trim sentinel unchanged");
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 25.0, ..Default::default() }]));
+        assert_eq!(v187_query(0), Some((480.0, 1200.0)), "no-trim region unchanged");
+        set_host_loops(Arc::new(vec![]));
+    }
+
+    /// Asset 0 = a ramp whose frame k holds value k: at rate 1.0 EVERY
+    /// output sample names the frame it played, so start-frame selection
+    /// and the effective end are frame-exact assertions, no DSP stats.
+    fn v190_ramp(n: usize) -> Arc<[f32]> {
+        (0..n).map(|i| i as f32).collect()
+    }
+
+    /// Render 240 ms of a held note (60 @127) over the ramp asset in a
+    /// FRESH instance: map root 60 + asset rate == instance rate + gain
+    /// param 1.0 => voice rate exactly 1.0 and output exactly the frame
+    /// value (no gain math touched).
+    fn v190_render_held(reg: &Registry) -> Vec<f32> {
+        let inst = reg
+            .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+            .expect("sampler instance");
+        inst.set_map(&[(0, 60, 127)], 0);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
+        let mut out = vec![0f32; 24_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    /// Today's default render, stated independently of the code under
+    /// test: frame k sounds at sample k, the voice dies at `len - 1`
+    /// (the interpolation-pair bound), then silence.
+    fn v190_assert_baseline(x: &[f32]) {
+        for (k, &v) in x.iter().enumerate().take(4800) {
+            assert_eq!(v, k as f32, "untouched render must play frame {k}");
+        }
+        for (k, &v) in x.iter().enumerate().skip(4800) {
+            assert_eq!(v, 0.0, "untouched one-shot must be silent past {k}");
+        }
+    }
+
+    #[test]
+    fn v190_sampler_trim_start_and_end_are_frame_exact() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v190_ramp(4801)]), 48_000);
+        set_host_trims(Arc::new(vec![]));
+        let full = v190_render_held(&reg);
+        v190_assert_baseline(&full);
+        // Attack 10 ms + tail 20 ms @48k = window [480, 3840).
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 10.0, tail_ms: 20.0 }]));
+        let cut = v190_render_held(&reg);
+        set_host_trims(Arc::new(vec![]));
+        // Start-frame selection: the voice's FIRST sample is frame 480 —
+        // the attack region never sounds (full[0] is frame 0: non-vacuity).
+        assert_eq!(cut[0], 480.0, "voice must start at the attack frame");
+        for (k, &v) in cut.iter().enumerate().take(3840 - 480) {
+            assert_eq!(v, (480 + k) as f32, "trimmed render must play window frame {}", 480 + k);
+        }
+        // Effective end: frame 3840 (the first cut frame) NEVER sounds.
+        for (k, &v) in cut.iter().enumerate().skip(3840 - 480) {
+            assert_eq!(v, 0.0, "tail cut must silence past frame 3840 @{k}");
+        }
+        assert_ne!(full[3840], 0.0, "non-vacuity: the untouched render reaches that frame");
+    }
+
+    #[test]
+    fn v190_sampler_trim_zero_table_bit_exact() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v190_ramp(4801)]), 48_000);
+        set_host_trims(Arc::new(vec![]));
+        let none = v190_render_held(&reg);
+        v190_assert_baseline(&none);
+        // Populated table, zero entries: must render byte-identical to
+        // an empty table (the host answers untouched).
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 0.0, tail_ms: 0.0 }]));
+        let zero = v190_render_held(&reg);
+        // Negative entries fold to untouched the same way.
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: -5.0, tail_ms: -2.0 }]));
+        let neg = v190_render_held(&reg);
+        set_host_trims(Arc::new(vec![]));
+        assert_eq!(zero, none, "zero trims must be byte-identical to no table entry");
+        assert_eq!(neg, none, "negative trims must be byte-identical to no table entry");
+    }
+
+    #[test]
+    fn v190_sampler_loop_wraps_inside_trim_window() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v190_ramp(4801)]), 48_000);
+        // Window [480, 3840): span 3360. Loop ON with the sentinel
+        // region — the host folds it into the window, so every wrap
+        // lands exactly on 480.
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 10.0, tail_ms: 20.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
+        let out = v190_render_held(&reg);
+        set_host_loops(Arc::new(vec![]));
+        set_host_trims(Arc::new(vec![]));
+        for (k, &v) in out.iter().enumerate() {
+            assert_eq!(v, (480 + (k % 3360)) as f32, "loop must wrap inside [480,3840) @{k}");
+        }
+        // The frame values PROVE the loop never reached into the cut
+        // tail: no output sample ever played frame 3840 or beyond.
+        assert!(out.iter().all(|&v| (480.0..3840.0).contains(&v)), "loop frames stay inside the window");
+    }
+
+    #[test]
+    fn v190_api_contract_load_trim_documented() {
+        // The contract file must ship the exact callable signature and
+        // the sampler must actually poll it AND apply the stop gate
+        // (doc-pins are code-form, read from the SCRIPT files, so no
+        // self-matching literals).
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let api = std::fs::read_to_string(root.join("synths").join("synth_api.rs")).unwrap();
+        let script = std::fs::read_to_string(root.join("synths").join("sampler.rs")).unwrap();
+        assert!(
+            api.contains("pub load_trim: extern \"C\" fn(id: u32, start: *mut f64, end: *mut f64) -> u8"),
+            "synth_api.rs lost the load_trim field declaration"
+        );
+        assert!(
+            script.contains("(host.load_trim)(id, &mut tstart, &mut tend)"),
+            "the bundled sampler no longer polls load_trim"
+        );
+        assert!(
+            script.contains("v.te > 0.0 && v.pos >= v.te"),
+            "the bundled sampler no longer applies the trim stop gate"
+        );
+    }
+
+
+    // ---- v188 (SAMP-XF-1): curve-driven crossfade engine pins -------
+    //
+    // Golden = FNV-1a over the rendered buffer + peak bits + 6 sample-
+    // spot bits. Recorded (2026-11-29, scratch v188/golden-record.log)
+    // by rendering the PRE-SERIES sampler script (main's
+    // synths/sampler.rs at the branch base) through this rig: two LCG
+    // noise assets, one fixed note-event pair, 8192 samples @48 kHz.
+    // The default-selection pins assert the new script reproduces them
+    // BIT-FOR-BIT (docs/SAMPLER-XFADE.md § 6). Every recorded leg is
+    // cross-OS exact BY CONSTRUCTION — the linear arm returns `(1−t, t)`
+    // verbatim and roots 48/72 with note 60 make the playback rates
+    // exactly powf(2,±1) = 2.0/0.5 — so no inexact libm output ever
+    // reaches an assert. The sine/exp legs compare INEQUALITY only
+    // (Windows and glibc libm differ in the last bit; § 6 law).
+
+    fn v188_noise(seed: u64) -> Arc<[f32]> {
+        let mut x = seed;
+        (0..4800usize)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = (x >> 40) as f32; // 24-bit
+                (u / 8388608.0 - 0.5) * 0.6
+            })
+            .collect()
+    }
+
+    /// Fresh sampler instance over the noise assets (None when rustc is
+    /// unavailable — script pins self-skip, same law as the v51 pins).
+    fn v188_xf_inst() -> Option<Arc<Instance>> {
+        if !crate::fx::rustc_available() {
+            return None;
+        }
+        set_host_assets(Arc::new(vec![v188_noise(12345), v188_noise(98765)]), 48_000);
+        v51_registry().create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+    }
+
+    fn v188_xf_render(inst: &Instance, note: u8, vel: u8) -> Vec<f32> {
+        let mut ev = vec![(0u64, 3u8, 0u8, note, vel), (40_000, 0, 0, note, 0)];
+        let mut out = vec![0f32; 8192];
+        crate::audio::render_midi_events(inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    type XfGold = (u64, u32, [u32; 6]); // (hash, peak bits, spot bits)
+
+    fn v188_xf_fp(x: &[f32]) -> XfGold {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in x {
+            for byte in b.to_le_bytes() {
+                h ^= byte as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        let peak = x.iter().fold(0f32, |m, s| m.max(s.abs()));
+        let spots = [100usize, 1000, 2000, 4000, 6000, 8000].map(|i| x[i].to_bits());
+        (h, peak.to_bits(), spots)
+    }
+
+    const G1_VEL_AXIS: XfGold = (0x9a3ef2f0b6f7515a, 0x3f8b46b7,
+        [0x3f233726, 0x3ec2d8a9, 0x3f4fb60c, 0x3d5716b3, 0x00000000, 0x00000000]);
+    const G2_ROOT_AXIS: XfGold = (0x49f2ebc3e1955d91, 0x3f30f1b9,
+        [0x3e81e2b1, 0x3f1c11f4, 0xbda341c0, 0x3d19882a, 0x3e96af9c, 0xbc9cfac6]);
+    const G3_CUTOFF: XfGold = (0x2d8addd22d820932, 0x3fc9980a,
+        [0x3f46ff69, 0x3f755f9c, 0x3fc72e35, 0x3e0e6edc, 0x00000000, 0x00000000]);
+    const G4_HI_LAYER: XfGold = (0xb49428d439dc2040, 0x3f924a3e,
+        [0x3f67333d, 0xbeb75761, 0x3df7a1b0, 0xbd7d313f, 0x00000000, 0x00000000]);
+
+    #[test]
+    fn v188_xf_default_bit_exact() {
+        // Acceptance: the DEFAULT selection (linear = id 0) reproduces the
+        // pre-series crossfade output bit-exact on a fixed buffer (§ 6).
+        // Legs run in the capture run's exact order on one instance.
+        let Some(inst) = v188_xf_inst() else { return };
+        // G1: velocity-axis crossfade t=0.5 (vel 70 between layers 40 and
+        // 100), note AT the shared root -> rate 1.0, pure arithmetic.
+        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 1);
+        assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 70)), G1_VEL_AXIS, "G1 vel axis");
+        // G2: root-axis crossfade t=0.5, roots 48/72, note 60 -> playback
+        // rates exactly 2.0 / 0.5 (powf(2, ±1) — exact, cross-OS stable).
+        inst.set_map(&[(0, 48, 127), (1, 72, 127)], 1);
+        assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 100)), G2_ROOT_AXIS, "G2 root axis");
+        // G3: hard cutoff (mode 0) — the curve never touches this axis.
+        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 0);
+        assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 70)), G3_CUTOFF, "G3 cutoff");
+        // G4: hi layer only (vel 127 over every layer) — weight-1.0 leg.
+        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 1);
+        assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 127)), G4_HI_LAYER, "G4 hi layer");
+    }
+
+    #[test]
+    fn v188_xf_degradation_and_inertness() {
+        // § 4 + § 7 laws, each leg on its OWN fresh instance (the goldens
+        // were captured as first renders; render_midi_events ends with
+        // all_off(), so legs stay isolated):
+        //   * hard cutoff is bit-exact REGARDLESS of the curve bits,
+        //   * custom (255) with NO node table published and unknown ids
+        //     evaluate as the linear crossfade exactly — the § 4
+        //     degradation law. (v193/SAMP-XF-3: 255 WITH a table now
+        //     evaluates through the nodes — see v193_script_custom_audible.)
+        let goldens: [(&str, u8, bool, XfGold); 4] = [
+            ("mode0 curve=4", 4, true, G3_CUTOFF),
+            ("mode0 curve=255", 255, true, G3_CUTOFF),
+            ("xfade curve=255 (no table -> linear)", 255, false, G1_VEL_AXIS),
+            ("xfade curve=7 (unknown -> linear)", 7, false, G1_VEL_AXIS),
+        ];
+        for (tag, curve, cutoff, want) in goldens {
+            let inst = v188_xf_inst().expect("sampler instance");
+            inst.set_map_curve(
+                &[(0, 60, 40), (1, 60, 100)],
+                if cutoff { 0 } else { 1 },
+                curve,
+            );
+            let kind = if cutoff { "cutoff" } else { "linear" };
+            assert_eq!(
+                v188_xf_fp(&v188_xf_render(&inst, 60, 70)),
+                want,
+                "{tag}: render must equal the {kind} golden"
+            );
+        }
+    }
+
+    #[test]
+    fn v188_xf_curves_audible() {
+        // Acceptance: the selection drives BOTH blend axes end-to-end
+        // (bits 8..15 -> script -> weights on BOTH note-on axes), and the
+        // full-word change-detect re-pushes state when ONLY the curve
+        // changes. Inequality asserts only — § 6 cross-OS law.
+        let Some(inst) = v188_xf_inst() else { return };
+        // Velocity axis: sine at t=0.5 weighs (0.7071, 0.7071) != (0.5, 0.5).
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 1);
+        let sin_vel = v188_xf_fp(&v188_xf_render(&inst, 60, 70));
+        assert_ne!(sin_vel, G1_VEL_AXIS, "sine must differ from the linear vel-axis golden");
+        // Same curve, same map: deterministic (the script re-synced ONCE,
+        // not a drifting state machine).
+        assert_eq!(
+            v188_xf_fp(&v188_xf_render(&inst, 60, 70)),
+            sin_vel,
+            "same curve renders identically twice"
+        );
+        // Root axis: sine on roots 48/72, note 60 (t=0.5) — different mix.
+        inst.set_map_curve(&[(0, 48, 127), (1, 72, 127)], 1, 1);
+        let sin_root = v188_xf_fp(&v188_xf_render(&inst, 60, 100));
+        assert_ne!(sin_root, G2_ROOT_AXIS, "sine must differ from the linear root-axis golden");
+        // exp-in leads LOW on the vel axis — differs from linear AND sine.
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 3);
+        let ein = v188_xf_fp(&v188_xf_render(&inst, 60, 70));
+        assert_ne!(ein, G1_VEL_AXIS, "exp-in must differ from linear");
+        assert_ne!(ein, sin_vel, "exp-in must differ from sine (curve change = bits-only re-push)");
+        // exp-OUT on the same axis differs from both as well.
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 4);
+        let eout = v188_xf_fp(&v188_xf_render(&inst, 60, 70));
+        assert_ne!(eout, G1_VEL_AXIS);
+        assert_ne!(eout, ein, "exp-out must differ from exp-in");
+        // Back to curve 0 the vel axis is the golden again — on a FRESH
+        // instance (first render == capture order).
+        let fresh = v188_xf_inst().expect("fresh instance");
+        fresh.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 0);
+        assert_eq!(
+            v188_xf_fp(&v188_xf_render(&fresh, 60, 70)),
+            G1_VEL_AXIS,
+            "curve 0 re-selects the bit-exact linear blend"
+        );
+    }
+
+    #[test]
+    fn v188_map_bits_transport() {
+        // § 3 transport law: bits 0..7 mode, 8..15 curve id (0..=4, 255),
+        // 16..30 stay ZERO, bit 31 keeps MAP_EXISTS. The legacy entry
+        // point publishes curve 0 (version-free: old scripts mask 0xFF).
+        let Some(inst) = v188_xf_inst() else { return };
+        assert_eq!(inst.map_bits() & 0x8000_0000, 0, "no map before first publish");
+        inst.set_map(&[(0, 60, 127)], 1);
+        assert_eq!(inst.map_bits(), 0x8000_0001, "legacy set_map = mode 1 + curve 0");
+        inst.set_map_curve(&[(0, 60, 127)], 1, 4);
+        assert_eq!(inst.map_bits(), 0x8000_0401, "curve id 4 rides bits 8..15");
+        inst.set_map_curve(&[(0, 60, 127)], 1, 255);
+        assert_eq!(inst.map_bits(), 0x8000_FF01, "custom id 255");
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
+        assert_eq!(inst.map_bits(), 0x8000_0000, "mode 0 + curve 0 + exists");
+        inst.clear_map();
+        assert_eq!(inst.map_bits() & 0x8000_0000, 0, "clear_map drops MAP_EXISTS");
+    }
+
+    // ===================== v195 acceptance pins (SAMP-LP-3) =====================
+    //
+    // Loop-seam crossfade: SampleEdit.loop_xf_curve -> HostLoop.xf_curve
+    // -> SynthHostV1::load_loop_xf -> the script's per-sample seam
+    // blend (docs/SAMPLER-XFADE.md § 7). Region for the render legs is
+    // [480, 1440) frames @48k (span 960, auto-sized xf = 240 = span/4,
+    // under the 40 ms cap), a single vel-127 slot at the played root
+    // (rate exactly 1.0, weight exactly 1.0 — the seam is the only
+    // non-arithmetic factor). Inequality/tolerance asserts only where
+    // sine/exp math is involved (§ 6 cross-OS law); bit-exact equalities
+    // only between two hard-wrap renders (pure arithmetic).
+
+    fn v195_hash(x: &[f32]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in x {
+            for byte in b.to_le_bytes() {
+                h ^= byte as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+
+    /// Max |sample-to-sample jump| in the output window [a, b).
+    fn v195_max_jump(x: &[f32], a: usize, b: usize) -> f32 {
+        (a..b - 1).map(|k| (x[k + 1] - x[k]).abs()).fold(0.0f32, f32::max)
+    }
+
+    fn v195_loop(on: bool, s: f32, e: f32, curve: u8) {
+        set_host_loops(Arc::new(vec![HostLoop { on, start_ms: s, end_ms: e, xf_curve: curve }]));
+    }
+
+    /// Fresh sampler instance, one vel-127 slot at root 60, note 60 held
+    /// for the whole 24 000-sample render (rate 1.0, mix weight 1.0).
+    fn v195_render(mode: u8, reg: &Registry) -> Vec<f32> {
+        let inst = reg
+            .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+            .expect("sampler instance");
+        inst.set_map(&[(0, 60, 127)], mode);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
+        let mut out = vec![0f32; 24_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    #[test]
+    fn v195_host_loop_xf_transport() {
+        // The pure-host leg (no rustc needed): the query echoes the
+        // published id ONLY while the loop is ON; off/unknown answer 0
+        // (linear, and inert anyway behind the OFF region). Unknown ids
+        // pass through — the § 4 degradation law lives in the script.
+        set_host_assets(Arc::new(vec![Arc::from(vec![0.0f32; 4801])]), 48_000);
+        let q = |on: bool, curve: u8| {
+            v195_loop(on, 10.0, 30.0, curve);
+            (HOST.load_loop_xf)(0)
+        };
+        for id in [0u8, 1, 2, 3, 4, 7, 255] {
+            assert_eq!(q(true, id), id as u32, "curve {id} must pass through verbatim");
+        }
+        assert_eq!(q(false, 3), 0, "loop OFF answers linear");
+        v195_loop(true, 10.0, 30.0, 3);
+        assert_eq!((HOST.load_loop_xf)(1), 0, "unknown asset id answers 0");
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!((HOST.load_loop_xf)(0), 0, "missing table entry answers 0");
+    }
+
+    #[test]
+    fn v195_api_contract_load_loop_xf_documented() {
+        // Code-form doc-pins read from the SCRIPT files (no
+        // self-matching literals): the vtable ships the exact callable
+        // signature, and the bundled sampler actually polls it.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let api = std::fs::read_to_string(root.join("synths").join("synth_api.rs")).unwrap();
+        let script = std::fs::read_to_string(root.join("synths").join("sampler.rs")).unwrap();
+        assert!(
+            api.contains("pub load_loop_xf: extern \"C\" fn(id: u32) -> u32"),
+            "synth_api.rs lost the load_loop_xf field declaration"
+        );
+        assert!(
+            script.contains("(host.load_loop_xf)(id)"),
+            "the bundled sampler no longer polls load_loop_xf"
+        );
+        // The seam sizing rule is documented at its single home.
+        assert!(
+            script.contains("const SEAM_XF_FRAC: f64 = 0.25;"),
+            "the seam auto-size rule lost its documented constant"
+        );
+    }
+
+    #[test]
+    fn v195_seam_energy_continuity() {
+        // Acceptance AC2: no discontinuity spike and no gap at the seam.
+        // The § 7 mode-0 law makes the hard-wrap render available under
+        // the SAME map/region/curve fields — it doubles as the negative
+        // control: 217 Hz vs a 960-frame region puts a ~0.44 jump
+        // exactly at the hard wrap (frame 1440).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        v195_loop(true, 10.0, 30.0, 1); // sine (the shipped default)
+        let seam = v195_render(1, &reg);
+        v195_loop(true, 10.0, 30.0, 1);
+        let hard = v195_render(0, &reg); // seam inert by law
+        set_host_loops(Arc::new(vec![]));
+        // Negative control: the hard wrap IS a spike (else the pin is
+        // vacuous — a silent asset would also show "continuity").
+        assert!(
+            v195_max_jump(&hard, 1420, 1460) > 0.35,
+            "hard wrap must jump at the seam (control) — got {}",
+            v195_max_jump(&hard, 1420, 1460)
+        );
+        // Seam render: every adjacent step across the whole seam span
+        // (blend in + wrap landing + settle) stays tone-sized.
+        let j = v195_max_jump(&seam, 1150, 1500);
+        assert!(j <= 0.12, "seam crossfade must be step-continuous — got {j}");
+        // No energy gap: blend-window tone power within a band of the
+        // steady-state power one region-earlier (equal-power sine holds
+        // the seam flat; a real gap would collapse this ratio).
+        let blend = line_power(&seam, 217.0, 48_000.0, 1200, 1440);
+        let steady = line_power(&seam, 217.0, 48_000.0, 600, 840);
+        let ratio = blend / steady;
+        assert!(ratio > 0.6 && ratio < 1.6, "seam energy drifted: ratio {ratio}");
+    }
+
+    #[test]
+    fn v195_seam_honors_curve() {
+        // AC1: the selection drives the seam end-to-end (HostLoop ->
+        // load_loop_xf -> per-sample seam weights), and the shipped
+        // DEFAULT selection is the sine render (§ 7 equal-power default
+        // via SampleEdit::default's serde fn, proven through transport).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        let mut hs = [0u64; 4];
+        for (i, curve) in [0u8, 1, 2].iter().enumerate() {
+            v195_loop(true, 10.0, 30.0, *curve);
+            hs[i] = v195_hash(&v195_render(1, &reg));
+        }
+        // SampleEdit's shipped default must render EXACTLY the sine leg
+        // (id 1) and not the linear one: the serde default reaches the
+        // seam through the real field, not just the table.
+        v195_loop(true, 10.0, 30.0, crate::sample_edit::SampleEdit::default().loop_xf_curve);
+        hs[3] = v195_hash(&v195_render(1, &reg));
+        set_host_loops(Arc::new(vec![]));
+        assert_ne!(hs[0], hs[1], "linear vs sine seam renders must differ");
+        assert_ne!(hs[1], hs[2], "sine vs cosine seam renders must differ");
+        assert_ne!(hs[0], hs[2], "linear vs cosine seam renders must differ");
+        assert_eq!(hs[3], hs[1], "the shipped default must be the sine (equal-power) seam");
+    }
+
+    #[test]
+    fn v195_seam_mode0_inert() {
+        // § 7 law, pinned: hard-cutoff maps never crossfade ANYWHERE —
+        // mode 0 renders bit-exact regardless of the seam curve fields
+        // (this is also the v187 non-regression: hard-wrap loop renders
+        // survive the feature untouched).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        let mut hs = [0u64; 3];
+        for (i, curve) in [0u8, 1, 255].iter().enumerate() {
+            v195_loop(true, 10.0, 30.0, *curve);
+            hs[i] = v195_hash(&v195_render(0, &reg));
+        }
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(hs[0], hs[1], "mode 0: sine field must not perturb the render");
+        assert_eq!(hs[1], hs[2], "mode 0: custom field must not perturb the render");
+    }
+
+    #[test]
+    fn v195_seam_short_region_noop() {
+        // AC3: a region too short to carry the crossfade degrades to
+        // the plain v187 hard wrap — bit-exact (pure arithmetic, so the
+        // equality is cross-OS safe): curve choice is inert, and the
+        // render equals the mode-0 hard wrap of the same region.
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        // 0.1 ms span -> the host widens to exactly MIN_LOOP_FRAMES (32),
+        // below SEAM_XF_MIN_SPAN (64) -> seam off.
+        let mut hs = [0u64; 3];
+        for (i, (mode, curve)) in [(1u8, 1u8), (1, 0), (0, 1)].iter().enumerate() {
+            v195_loop(true, 10.0, 10.1, *curve);
+            hs[i] = v195_hash(&v195_render(*mode, &reg));
+        }
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(hs[0], hs[1], "short region: the curve must be inert");
+        assert_eq!(hs[1], hs[2], "short region equals the hard wrap bit-exact");
+    }
+
+    #[test]
+    fn v195_seam_custom_falls_back_linear() {
+        // § 4 degradation law at the seam: custom (255) and unknown ids
+        // evaluate as the LINEAR seam exactly — same arithmetic, so the
+        // renders are bit-equal (until the node library transport).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        v195_loop(true, 10.0, 30.0, 255);
+        let custom = v195_hash(&v195_render(1, &reg));
+        v195_loop(true, 10.0, 30.0, 7);
+        let unknown = v195_hash(&v195_render(1, &reg));
+        v195_loop(true, 10.0, 30.0, 0);
+        let linear = v195_hash(&v195_render(1, &reg));
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(custom, linear, "custom must degrade to linear bit-exact");
+        assert_eq!(unknown, linear, "unknown ids must degrade to linear bit-exact");
+    }
+    /// v193 (SAMP-XF-3): the SAMPLER-XFADE § 4 doc-example S-curve —
+    /// `normalize` is a no-op on it (already endpoint-exact).
+    fn v193_s_curve() -> Vec<crate::xfcurve::XfNode> {
+        vec![
+            crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 },
+            crate::xfcurve::XfNode { t: 0.62, v: 0.25, c: 0.8 },
+            crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+        ]
+    }
+
+    #[test]
+    fn v193_load_xf_transport() {
+        // § 5 transport: the publish path is the SINGLE normalization
+        // point, host_load_xf answers the normalized table (capped at
+        // max), empty table = 0 = degrade signal, and the respawn path
+        // (audition/preview) carries the table exactly like the map.
+        let Some(inst) = v188_xf_inst() else { return };
+        let mut buf = [crate::synth_api::XfNodeV1::default(); 64];
+        // Nothing published -> 0 (never panic, § 4 degradation signal).
+        assert_eq!(unsafe { inst.load_xf_into(buf.as_mut_ptr(), 64) }, 0);
+        assert!(inst.map_nodes_snapshot().is_empty());
+        // The bare host fn outside any instance callback = 0, null out = 0.
+        assert_eq!(host_load_xf(buf.as_mut_ptr(), 64), 0);
+        assert_eq!(host_load_xf(std::ptr::null_mut(), 64), 0);
+        // Publish RAW (interior-only node): the setter normalizes once.
+        inst.set_map_nodes(&[crate::xfcurve::XfNode { t: 0.62, v: 0.25, c: 0.8 }]);
+        let snap = inst.map_nodes_snapshot();
+        assert_eq!(snap.len(), 3, "publish normalizes: both endpoints inserted");
+        assert_eq!((snap[0].t, snap[0].v, snap[0].c), (0.0, 0.0, 0.0));
+        assert_eq!((snap[2].t, snap[2].v), (1.0, 1.0));
+        let n = unsafe { inst.load_xf_into(buf.as_mut_ptr(), 64) };
+        assert_eq!(n, 3, "the script sees the SAME normalized table");
+        assert_eq!((buf[1].t, buf[1].v, buf[1].c), (0.62, 0.25, 0.8));
+        // `max` caps the copy (defensive — script buffers are larger).
+        assert_eq!(unsafe { inst.load_xf_into(buf.as_mut_ptr(), 2) }, 2);
+        // Empty publish CLEARS the table.
+        inst.set_map_nodes(&[]);
+        assert_eq!(unsafe { inst.load_xf_into(buf.as_mut_ptr(), 64) }, 0);
+        // Respawn (spawn_fresh, the v51 audition path) carries the table
+        // AND the curve bits — a preview bounce plays the SAME curve.
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 255);
+        inst.set_map_nodes(&v193_s_curve());
+        let fresh = inst.spawn_fresh().expect("respawn");
+        assert_eq!(fresh.map_nodes_snapshot(), inst.map_nodes_snapshot());
+        assert_eq!(fresh.map_bits(), inst.map_bits());
+    }
+
+    #[test]
+    fn v193_script_custom_audible() {
+        // Acceptance R3: the sampler consumes a custom preset END-TO-END
+        // (set_map_curve 255 + set_map_nodes -> load_xf -> xf_custom in
+        // the script), and a node-defined S-curve measurably differs
+        // from linear between the SAME endpoints. Hash INEQUALITY law
+        // (§ 6 cross-OS); the degradation legs are bit-exact.
+        let vel_map = [(0u32, 60u8, 40u8), (1, 60, 100)];
+        // Leg A: curve 255 with NO table published on a fresh instance =
+        // the bit-exact linear golden, end-to-end (the § 4 degradation).
+        let inst = v188_xf_inst().expect("sampler instance");
+        inst.set_map_curve(&vel_map, 1, 255);
+        let lin = v188_xf_fp(&v188_xf_render(&inst, 60, 70));
+        assert_eq!(lin, G1_VEL_AXIS, "255 without a table must render the linear golden");
+        // Leg B: publish the S-curve — map bits UNCHANGED, table-only
+        // change: the script's pre-fast-path poll must pick it up (the
+        // v188 full-word compare alone would not).
+        inst.set_map_nodes(&v193_s_curve());
+        let sc = v188_xf_fp(&v188_xf_render(&inst, 60, 70));
+        assert_ne!(sc, lin, "S-curve must differ from linear on the vel axis (same endpoints)");
+        assert_eq!(
+            v188_xf_fp(&v188_xf_render(&inst, 60, 70)),
+            sc,
+            "same table renders identically twice (synced once, not drifting)"
+        );
+        // Leg C: the root axis consumes it too (differs from the linear
+        // root-axis golden; S-curve mid-weight != 0.5).
+        inst.set_map_curve(&[(0, 48, 127), (1, 72, 127)], 1, 255);
+        let scr = v188_xf_fp(&v188_xf_render(&inst, 60, 100));
+        assert_ne!(scr, G2_ROOT_AXIS, "custom must differ from linear on the root axis");
+        // Leg D: a DIFFERENT table under identical map bits = an
+        // in-place library edit — audible (change-detect covers the
+        // table, not just the bits).
+        inst.set_map_curve(&vel_map, 1, 255);
+        inst.set_map_nodes(&[
+            crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 },
+            crate::xfcurve::XfNode { t: 0.38, v: 0.75, c: -0.8 },
+            crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+        ]);
+        assert_ne!(
+            v188_xf_fp(&v188_xf_render(&inst, 60, 70)),
+            sc,
+            "bits identical + table edited = the edit must be audible"
+        );
+        // Leg E: un-publish (dangling name -> empty table) degrades to
+        // linear EXACTLY again on the same instance (§ 4).
+        inst.set_map_nodes(&[]);
+        assert_eq!(
+            v188_xf_fp(&v188_xf_render(&inst, 60, 70)),
+            lin,
+            "dangling custom -> bit-exact linear, even after custom played"
         );
     }
 }
