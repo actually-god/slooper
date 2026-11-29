@@ -570,6 +570,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("synth.rs", "pub const MIN_LOOP_FRAMES: f64 = 32.0;", 1), // non-UI file synth.rs: v187 SAMP-LP-1 loop region floor (DSP plumbing const, single home clamps host_load_loop; pinned by v187_host_loop_ms_to_frames_and_clamps)
     ("mcp/http.rs", "pub const MAX_BODY: usize = 1_000_000;", 1), // non-UI file mcp/http.rs: ABI/plumbing const
     ("fx.rs", "pub const MAX_FX_PER_TRACK: usize = 8;", 1), // non-UI file fx.rs: ABI/plumbing const
+    ("xfcurve.rs", "pub const XF_MAX_NODES: usize = 32;", 1), // non-UI file xfcurve.rs: v193 SAMP-XF-3 custom-curve node cap (docs/SAMPLER-XFADE.md § 5 law, single home enforced by normalize; pinned by v193_normalize_endpoint_dedup_and_cap)
     ("audio/mod.rs", "pub const MAX_LOOPS: usize = 128;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("synth.rs", "pub const MAX_MAP_SLOTS: usize = 64;", 1), // non-UI file synth.rs: ABI/plumbing const
     ("audio/mod.rs", "pub const MAX_SLOTS: usize = 16;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
