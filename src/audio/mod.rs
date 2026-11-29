@@ -10377,6 +10377,528 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert!(sel.1.iter().any(|v| *v > 0.0));
     }
 
+    // ---- v189 (MIX-SC-1): per-consumer (per-slot) sidechain feeds -------
+    // Same RT harness as v117/v186 (V48 Duck keys off `sc` with
+    // out = in * (1 - 0.9 * |sc|); a 50-track band of 0.01 material keys a
+    // factor 0.55 duck, a 100-track band saturates to 0.1). Slots carry
+    // their OWN source mask; the track-level row must then contribute
+    // NOTHING to the slot (docs/SIDECHAIN.md § per-consumer).
+
+    /// v189 rig: private registry with the V48 Duck compiled, plus the
+    /// temp dir (caller removes it).
+    fn v189_rig(tag: &str) -> Option<(crate::fx::Registry, std::path::PathBuf)> {
+        if !crate::fx::rustc_available() {
+            return None;
+        }
+        Some(v48_reg(tag, "v48sc", V48_SC_SRC))
+    }
+
+    /// v189: publish track `t`'s chain as ONE duck slot keyed by `sc_srcs`.
+    fn v189_duck_track(e: &Engine, reg: &crate::fx::Registry, t: usize, sc_srcs: u128) {
+        let desc = reg.desc("v48sc").unwrap().clone();
+        let inst = reg.create_instance("v48sc", 48000.0, &[0.0]).unwrap();
+        e.set_track_fx(
+            t,
+            TrackFx {
+                slots: Arc::new(vec![
+                    FxSlot::scripted(inst, desc).with_sc_srcs(sc_srcs)
+                ]),
+            },
+        );
+    }
+
+    /// v189: 50-track band 10..60 (slot feed) + 100-track band 60..160
+    /// (track-level feed). Asset s = constant 0.01 on track s.
+    const V189_B1: std::ops::Range<usize> = 10..60;
+    const V189_B2: std::ops::Range<usize> = 60..160;
+
+    fn v189_const(v: f32, n: usize) -> Arc<[f32]> {
+        Arc::from(vec![v; n])
+    }
+
+    #[test]
+    fn v189_slot_api_set_get_clears_self() {
+        let e = Engine::new();
+        // No chain installed -> refusal, no panic; getters read 0/false.
+        assert!(!e.set_sc_slot_src(3, 0, 1 << 5), "no chain = no edit");
+        assert_eq!(e.sc_slot_src(3, 0), 0);
+        assert!(!e.sc_has_incoming(3));
+        let Some((reg, dir)) = v189_rig("v189api") else { return };
+        let mut m = 0u128;
+        for s in 5..105 {
+            m |= 1u128 << s;
+        }
+        m |= 1u128 << 127; // full domain: the last track IS addressable
+        // Out-of-range SLOT on an installed-but-empty chain -> refusal.
+        v189_duck_track(&e, &reg, 3, 0);
+        assert!(!e.set_sc_slot_src(3, 9, m), "no such slot");
+        // The self bit is cleared on the way in (set_sc_send law).
+        assert!(e.set_sc_slot_src(3, 0, m | (1 << 3)));
+        assert_eq!(e.sc_slot_src(3, 0), m, "self bit cleared, domain intact");
+        // Published union drives the v95 render gate (sc_src_mask) and
+        // sc_has_incoming; an empty-chain republish DROPS the union.
+        assert!(e.sc_src_mask() & m == m, "slot union extends sc_src_mask");
+        assert!(e.sc_has_incoming(3));
+        v189_duck_track(&e, &reg, 3, 0); // 0 mask rides the republish
+        assert_eq!(e.sc_src_mask() & m, 0, "union follows the published rows");
+        assert!(!e.sc_has_incoming(3));
+        // Track-level sends feed sc_has_incoming independently of slots.
+        e.set_sc_send(7, 1 << 9);
+        assert!(e.sc_has_incoming(7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v189_slot_feed_is_exclusive_of_track_mask() {
+        let Some((reg, dir)) = v189_rig("v189excl") else { return };
+        let n = 1536usize;
+        let mut assets: Vec<Arc<[f32]>> = Vec::new();
+        let mut arr = Arrangement::new();
+        assets.push(v189_const(0.0, n)); // 0: pad
+        assets.push(v48_click(64)); // 1: the ducked click (track 1)
+        arr.insert(1, 0, Clip::new(1, 1200));
+        for s in V189_B1 {
+            assets.push(v189_const(0.01, n));
+            arr.insert(s, 0, Clip::new(s as u32, 0));
+        }
+        for s in V189_B2 {
+            assets.push(v189_const(0.01, n));
+            arr.insert(s, 0, Clip::new(s as u32, 0));
+        }
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        for s in V189_B1 {
+            e.set_track_on(s, false); // v95: audio off, KEY stays
+        }
+        let mut m1 = 0u128;
+        for s in V189_B1 {
+            m1 |= 1u128 << s;
+        }
+        let mut m2 = 0u128;
+        for s in V189_B2 {
+            m2 |= 1u128 << s;
+        }
+        e.set_track_route(1, 0, true);
+        v189_duck_track(&e, &reg, 1, m1); // slot listens to B1 ONLY
+        e.set_sc_send(1, m2); // track row listens to B2 (1.0 -> 0.1)
+        e.set_transport(true);
+        let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        // Exclusive law: ONLY the 50-source slot band keys -> 1 - 0.9*0.5
+        // = 0.55. A track-row FALLBACK would land on ~0.1 (B2 saturates);
+        // an ADDITIVE sum also lands on ~0.1 (0.5+1.0 saturates); an
+        // ignored slot gives 1.0. 0.55 is only the per-consumer feed.
+        assert!(
+            (got[1200] - 0.55).abs() < 0.02,
+            "out[1200] = {} want 0.55 (slot band keys ALONE); \
+             ~0.1 = track row added/fell back (THE BUG); 1.0 = slot un-keyed",
+            got[1200]
+        );
+        // Bit-exact DEFAULT law: clearing the slot mask hands the slot the
+        // untouched track-level row -> the B2 duck exactly as pre-v189.
+        assert!(e.set_sc_slot_src(1, 0, 0));
+        let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert!(
+            (got[1200] - 0.1).abs() < 0.02,
+            "empty slot mask = legacy feed: out[1200] = {} want ~0.1",
+            got[1200]
+        );
+        // Per-pair v97 receive level scales a slot edge like a track edge:
+        // halving every B1 sender's receive level halves the key.
+        assert!(e.set_sc_slot_src(1, 0, m1));
+        for s in V189_B1 {
+            e.set_sc_recv_gain(1, s, 0.5);
+        }
+        let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert!(
+            (got[1200] - 0.775).abs() < 0.02,
+            "v97 receive level on slot edges: out[1200] = {} want ~0.775",
+            got[1200]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v189_slot_muted_or_silent_sources_still_key() {
+        let Some((reg, dir)) = v189_rig("v189tap") else { return };
+        let n = 1536usize;
+        let mut assets: Vec<Arc<[f32]>> = Vec::new();
+        let mut arr = Arrangement::new();
+        assets.push(v189_const(0.0, n)); // 0: pad
+        assets.push(v48_click(64)); // 1: click on track 1
+        arr.insert(1, 0, Clip::new(1, 1200));
+        for s in V189_B1 {
+            assets.push(v189_const(0.01, n));
+            arr.insert(s, 0, Clip::new(s as u32, 0));
+        }
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        let mut m1 = 0u128;
+        for s in V189_B1 {
+            m1 |= 1u128 << s;
+        }
+        v189_duck_track(&e, &reg, 1, m1);
+        e.set_transport(true);
+        // v95 tap law PER CONSUMER: muted sources still key their slot.
+        for s in V189_B1 {
+            e.set_track_on(s, false);
+        }
+        let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert!(
+            (got[1200] - 0.55).abs() < 0.02,
+            "muted slot sources must still key: {} want 0.55",
+            got[1200]
+        );
+        // Unmute but set volume to ZERO: the tap is volume-independent.
+        for s in V189_B1 {
+            e.set_track_on(s, true);
+            e.set_loop_vol(s, 0.0);
+        }
+        let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert!(
+            (got[1200] - 0.55).abs() < 0.02,
+            "zero-VOLUME slot sources must still key: {} want 0.55",
+            got[1200]
+        );
+        // The v99 send-out knob IS the kill switch (per-sender gain 0).
+        for s in V189_B1 {
+            e.set_sc_send_gain(s, 0.0);
+        }
+        let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert!(
+            (got[1200] - 1.0).abs() < 0.02,
+            "send gain 0 kills the key (v99 law): {} want 1.0",
+            got[1200]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v189_slot_and_track_rows_share_the_sender_fold() {
+        let Some((reg, dir)) = v189_rig("v189fold") else { return };
+        let n = 1536usize;
+        let mut assets: Vec<Arc<[f32]>> = Vec::new();
+        let mut arr = Arrangement::new();
+        assets.push(v189_const(0.0, n)); // 0: pad
+        assets.push(v48_click(64)); // 1: click on track 1 (slot consumer)
+        assets.push(v48_click(64)); // 2: click on track 2 (track-row)
+        arr.insert(1, 0, Clip::new(1, 1200));
+        arr.insert(2, 0, Clip::new(2, 1200));
+        for s in V189_B1 {
+            assets.push(v189_const(0.01, n));
+            arr.insert(s, 0, Clip::new(s as u32, 0));
+        }
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        for s in V189_B1 {
+            e.set_track_on(s, false);
+        }
+        let mut m1 = 0u128;
+        for s in V189_B1 {
+            m1 |= 1u128 << s;
+        }
+        v189_duck_track(&e, &reg, 1, m1); // slot row keys from B1
+        v189_duck_track(&e, &reg, 2, 0); // track row keys from B1 (legacy)
+        e.set_sc_send(2, m1);
+        e.set_transport(true);
+        // Send gain 0.5 scales the shared tap: both consumers see
+        // sc = 0.5 * 0.5 = 0.25 -> factor 0.775 each -> sum 1.55.
+        for s in V189_B1 {
+            e.set_sc_send_gain(s, 0.5);
+        }
+        let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert!(
+            (got[1200] - 1.55).abs() < 0.03,
+            "shared fold: {} want 1.55 (0.775 + 0.775)",
+            got[1200]
+        );
+        // Send gain 0 kills BOTH consumer rows identically.
+        for s in V189_B1 {
+            e.set_sc_send_gain(s, 0.0);
+        }
+        let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert!(
+            (got[1200] - 2.0).abs() < 0.02,
+            "send gain 0 kills both rows: {} want 2.0",
+            got[1200]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v189_slot_edges_grow_past_initial_table() {
+        // Dense mirror of v117_live_edge_table_dense_matrix_no_loss with
+        // EVERY edge on a per-slot table: 127 targets x 126 senders =
+        // 16002 slot edges (15x past the initial 1024-entry grow step).
+        let Some((reg, dir)) = v189_rig("v189dense") else { return };
+        let n = 1536usize;
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, Clip::new(2, 1100)); // control click (never keyed)
+        for t in 1..128usize {
+            arr.insert(t, 0, Clip::new(0, 0)); // material (audible 0.01)
+            arr.insert(t, 1, Clip::new(1, 1000)); // click being ducked
+        }
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_project(
+            Arc::new(vec![v189_const(0.01, n), v48_click(64), v48_click(64)]),
+            Arc::new(arr),
+            n as u64,
+        );
+        for t in 0..128usize {
+            let m = if t == 0 { 0u128 } else { !1u128 & !(1u128 << t) };
+            v189_duck_track(&e, &reg, t, m);
+        }
+        e.set_transport(true);
+        let out = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        // Every target saturates (126 x 0.01 = 1.26 -> key 1.0): each
+        // contributes click 1.0 + material 0.01 at factor 0.1.
+        let want = 127.0f32 * 1.01 * 0.1;
+        assert!(
+            (out[1000] - want).abs() < 0.05,
+            "out[1000] = {} want {want}; short = truncated slot edges (THE BUG)",
+            out[1000]
+        );
+        let want2 = 1.0f32 + 127.0 * 0.01 * 0.1;
+        assert!(
+            (out[1100] - want2).abs() < 0.05,
+            "out[1100] = {} want {want2}",
+            out[1100]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v189_slot_edge_table_has_no_truncation_guard() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let body = super::w4_tests::extract_fn(&src, "pub fn process_block(");
+        // The slot taps must be consumed inside the extracted body
+        // (full-body sanity anchor, v117 pattern).
+        assert!(
+            body.contains("sc_sr_build[sc_sr_e_tgt[k] as usize]"),
+            "body truncated"
+        );
+        // Polarity A: an append-refusing guard for the slot tables may
+        // NEVER come back (the v117 law). concat! keeps this pin's own
+        // source from satisfying its scan.
+        let forbidden = concat!("n_sr <", " sc_sr_e_src.len()");
+        assert!(
+            !body.contains(forbidden),
+            "process_block re-grew a silent slot-edge cap: `{forbidden}`"
+        );
+        // Polarity B: the doubling resize is REALLY there (the call
+        // itself, not a comment): a comment-only mention passes vacuously.
+        assert!(
+            body.contains(concat!(") * 2).max(", "1024)")),
+            "process_block must grow the slot edge table by doubling"
+        );
+    }
+
+    #[test]
+    fn v189_slot_feed_has_one_block_lag() {
+        let Some((reg, dir)) = v189_rig("v189lag") else { return };
+        let n = 1536usize;
+        let mut assets: Vec<Arc<[f32]>> = Vec::new();
+        let mut arr = Arrangement::new();
+        assets.push(v189_const(0.0, n)); // 0: pad
+        assets.push(v48_click(64)); // 1: click at 100 (block 0)
+        assets.push(v48_click(64)); // 2: click at 640 (block 1)
+        arr.insert(1, 0, Clip::new(1, 100));
+        arr.insert(1, 1, Clip::new(2, 640));
+        for s in V189_B1 {
+            assets.push(v189_const(0.01, n));
+            arr.insert(s, 0, Clip::new(s as u32, 0));
+        }
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        let mut m1 = 0u128;
+        for s in V189_B1 {
+            m1 |= 1u128 << s;
+            e.set_track_on(s, false); // key only, no audio
+        }
+        v189_duck_track(&e, &reg, 1, m1);
+        e.set_transport(true);
+        let out = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        // The apply/build swap gives slot rows the SAME one-block lag the
+        // track rows have: block 0's click is not keyed yet; block 1's
+        // click rides the row built from block 0's taps.
+        assert!(
+            (out[100] - 1.0).abs() < 0.01,
+            "first block must not see the slot feed yet: {} want 1.0",
+            out[100]
+        );
+        assert!(
+            (out[640] - 0.55).abs() < 0.02,
+            "second block must carry the built row: {} want 0.55",
+            out[640]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v189_routing_change_leaves_slot_feed_bitexact() {
+        // § 9 decoupling, audible direction: a dense fan of mixer-route
+        // writes (the v186 setter the MIX-RT-1 card owns) must leave the
+        // per-slot SC feed — and the rendered mix — BIT-IDENTICAL.
+        let Some((reg, dir)) = v189_rig("v189disc") else { return };
+        let n = 1536usize;
+        let mut assets: Vec<Arc<[f32]>> = Vec::new();
+        let mut arr = Arrangement::new();
+        assets.push(v189_const(0.0, n)); // 0: pad
+        assets.push(v48_click(64)); // 1: click on track 1
+        arr.insert(1, 0, Clip::new(1, 1200));
+        for s in V189_B1 {
+            assets.push(v189_const(0.01, n));
+            arr.insert(s, 0, Clip::new(s as u32, 0));
+        }
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        for s in V189_B1 {
+            e.set_track_on(s, false); // sources: key only, no audio
+        }
+        let mut m1 = 0u128;
+        for s in V189_B1 {
+            m1 |= 1u128 << s;
+        }
+        v189_duck_track(&e, &reg, 1, m1);
+        e.set_transport(true);
+        let base = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert!(
+            (base[1200] - 0.55).abs() < 0.02,
+            "rig must duck first: {}",
+            base[1200]
+        );
+        // The full v186 route matrix: senders bus to 60, 60 -> master,
+        // the consumer re-routed bus-only then back, plus a dense sweep.
+        for s in V189_B1 {
+            e.set_track_route(s, 1 << 60, false);
+        }
+        e.set_track_route(60, 0, true);
+        e.set_track_route(1, 1 << 61, false);
+        e.set_track_route(61, 0, true);
+        let routed = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert_eq!(
+            v186_bits(&base),
+            v186_bits(&routed),
+            "mixer routing moved a per-slot sidechain feed (THE BUG)"
+        );
+        for t in 0..MAX_LOOPS {
+            e.set_track_route(t, 0, true);
+        }
+        let back = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert_eq!(v186_bits(&base), v186_bits(&back));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v189_sc_slot_edit_leaves_routing_bitexact() {
+        // § 9 decoupling, table direction (the v186_rt_sc_independence
+        // mirror): slot-source writes never touch a routing atomic.
+        let e = Engine::new();
+        e.set_track_route(9, (1 << 20) | (1 << 21), false);
+        e.set_track_route(30, 1 << 40, true);
+        let routes: Vec<u128> = (0..MAX_LOOPS).map(|t| e.track_route(t)).collect();
+        let masters: Vec<bool> = (0..MAX_LOOPS).map(|t| e.track_route_master(t)).collect();
+        let all_master = e.routes_all_master();
+        let mut m = 0u128;
+        for s in 5..105 {
+            m |= 1u128 << s;
+        }
+        for t in 0..MAX_LOOPS {
+            let _ = e.set_sc_slot_src(t, 0, m); // most refuse (no chain)
+        }
+        assert_eq!((0..MAX_LOOPS).map(|t| e.track_route(t)).collect::<Vec<_>>(), routes);
+        assert_eq!(
+            (0..MAX_LOOPS).map(|t| e.track_route_master(t)).collect::<Vec<_>>(),
+            masters
+        );
+        assert_eq!(e.routes_all_master(), all_master);
+    }
+
+    #[test]
+    fn v189_route_write_leaves_slot_state_bitexact() {
+        // v186_rt_sc_independence, per-consumer roster: a dense burst of
+        // route writes never moves a published slot mask, the union
+        // behind sc_src_mask, or sc_has_incoming.
+        let Some((reg, dir)) = v189_rig("v189disc2") else { return };
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        let mut sm = 0u128;
+        for s in [12usize, 40, 77, 127] {
+            sm |= 1u128 << s;
+        }
+        v189_duck_track(&e, &reg, 4, sm);
+        v189_duck_track(&e, &reg, 40, 1 << 12);
+        e.set_sc_recv_gain(4, 12, 0.25);
+        let masks: Vec<u128> = (0..MAX_LOOPS).map(|t| e.sc_slot_src(t, 0)).collect();
+        let union = e.sc_src_mask();
+        let inco: Vec<bool> = (0..MAX_LOOPS).map(|t| e.sc_has_incoming(t)).collect();
+        for t in 0..MAX_LOOPS {
+            e.set_track_route(t, (1u128 << ((t + 1) % MAX_LOOPS)) | (1u128 << ((t + 7) % MAX_LOOPS)), t % 3 != 0);
+        }
+        assert_eq!(
+            (0..MAX_LOOPS).map(|t| e.sc_slot_src(t, 0)).collect::<Vec<_>>(),
+            masks
+        );
+        assert_eq!(e.sc_src_mask(), union);
+        assert_eq!((0..MAX_LOOPS).map(|t| e.sc_has_incoming(t)).collect::<Vec<_>>(), inco);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v189_slot_export_mirror_mutes_and_volumes() {
+        // export-speakers-agreement for per-consumer rows: the tap hold
+        // covers SLOT sources with the same mute/volume independence.
+        let Some((reg, dir)) = v189_rig("v189expo") else { return };
+        let n = 1536usize;
+        let mut assets: Vec<Arc<[f32]>> = Vec::new();
+        let mut arr = Arrangement::new();
+        assets.push(v189_const(0.0, n)); // 0: pad
+        assets.push(v48_click(64)); // 1: click on track 1 (slot consumer)
+        assets.push(v48_click(64)); // 2: control click on 160 (never keyed)
+        arr.insert(1, 0, Clip::new(1, 1200));
+        arr.insert(160, 0, Clip::new(2, 1300));
+        for s in V189_B1 {
+            assets.push(v189_const(0.01, n));
+            arr.insert(s, 0, Clip::new(s as u32, 0));
+        }
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        let mut m1 = 0u128;
+        for s in V189_B1 {
+            m1 |= 1u128 << s;
+        }
+        v189_duck_track(&e, &reg, 1, m1);
+        let base = e.render_tracks(None, n).expect("export");
+        assert!(
+            (base[1200] - 0.55).abs() < 0.02,
+            "export duck of a slot consumer: {} want 0.55",
+            base[1200]
+        );
+        assert!(
+            (base[1300] - 1.0).abs() < 0.01,
+            "un-keyed control click in export: {} want 1.0",
+            base[1300]
+        );
+        // Muting the slot's sources must NOT lift the export duck.
+        for s in V189_B1 {
+            e.set_track_on(s, false);
+        }
+        let muted = e.render_tracks(None, n).expect("export muted");
+        assert_eq!(v186_bits(&base), v186_bits(&muted), "mute lifted the export key (THE BUG)");
+        // Volume 0 likewise (the tap never reads volume).
+        for s in V189_B1 {
+            e.set_loop_vol(s, 0.0);
+        }
+        let vol0 = e.render_tracks(None, n).expect("export vol0");
+        assert_eq!(v186_bits(&base), v186_bits(&vol0), "volume lifted the export key (THE BUG)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
 }
 
