@@ -9243,6 +9243,12 @@ impl App {
                     })
                     .collect();
                 inst.set_map_curve(&slots, m.mode, m.xf_curve);
+                // v193 (SAMP-XF-3): the custom node table rides the same
+                // publish (normalized inside the setter; empty unless the
+                // selection is a custom entry that resolves — so every
+                // pre-XF3 map publishes exactly what it published
+                // before). Inert when mode = 0 (§ 7).
+                inst.set_map_nodes(m.xf_active_nodes());
             }
         }
     }
@@ -9304,7 +9310,7 @@ impl App {
                 self.sampler_maps[t] = Some(crate::config::SamplerMapSave {
                     slots: Vec::new(),
                     mode: 0,
-                    xf_curve: 0,
+                    xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new(),
                 });
             }
             let m = self.sampler_maps[t].as_mut().expect("seeded");
@@ -9369,7 +9375,7 @@ impl App {
         }
         if !matches!(self.sampler_maps.get(t), Some(Some(_))) {
             self.sampler_maps[t] =
-                Some(crate::config::SamplerMapSave { slots: Vec::new(), mode: 0, xf_curve: 0 });
+                Some(crate::config::SamplerMapSave { slots: Vec::new(), mode: 0, xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new() });
         }
         // Field-borrowed (self.status writes inside stay legal — same
         // shape sampler_map_files_dropped already compiles with).
@@ -16204,7 +16210,7 @@ impl App {
                         .clamp(0.0, 127.0) as u8,
                 });
             }
-            self.sampler_maps[t] = Some(crate::config::SamplerMapSave { slots, mode: 0, xf_curve: 0 });
+            self.sampler_maps[t] = Some(crate::config::SamplerMapSave { slots, mode: 0, xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new() });
             self.push_sampler_map(t);
             self.save_config();
         }
@@ -63421,7 +63427,7 @@ mod tests {
                 root: *r,
             })
             .collect();
-        app.sampler_maps[0] = Some(crate::config::SamplerMapSave { slots, mode: 0, xf_curve: 0 });
+        app.sampler_maps[0] = Some(crate::config::SamplerMapSave { slots, mode: 0, xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new() });
         app.push_sampler_map(0);
     }
 
@@ -63438,7 +63444,7 @@ mod tests {
         app.sampler_maps[0] = Some(crate::config::SamplerMapSave {
             slots: Vec::new(),
             mode: 1,
-            xf_curve: 3,
+            xf_curve: 3, xf_custom_name: String::new(), xf_curves: Vec::new(),
         });
         app.push_sampler_map(0);
         let bits = inst.map_bits();
@@ -63530,7 +63536,7 @@ mod tests {
                 root: (24 + i * 2).min(108) as u8,
             })
             .collect();
-        app.sampler_maps[0] = Some(crate::config::SamplerMapSave { slots, mode: 0, xf_curve: 0 });
+        app.sampler_maps[0] = Some(crate::config::SamplerMapSave { slots, mode: 0, xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new() });
         app.push_sampler_map(0);
     }
 
@@ -63977,7 +63983,7 @@ mod tests {
         let z = app.ensure_asset(&samples.join("zap.wav")).expect("zap");
         app.sample_rate = 44100;
         app.sampler_maps[0] =
-            Some(crate::config::SamplerMapSave { slots: Vec::new(), mode: 0, xf_curve: 0 });
+            Some(crate::config::SamplerMapSave { slots: Vec::new(), mode: 0, xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new() });
         app.push_sampler_map(0);
         app.synth_win = Some(0);
         frame(&mut app, &ctx, vec![]);
@@ -64524,7 +64530,7 @@ mod tests {
                 },
             ],
             mode: 1,
-            xf_curve: 0,
+            xf_curve: 0, xf_custom_name: String::new(), xf_curves: Vec::new(),
         });
         (app, kick, snare)
     }

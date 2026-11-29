@@ -79,11 +79,20 @@
 // arrives in bits 8..15 of the map word (`load_map` reply). ids:
 // 0 linear (the inverse-distance/linear mix VERBATIM — bit-exact, § 6),
 // 1 sine (sin/cos equal-power — the one constant-sum exception), 2
-// cosine (smoothstep), 3/4 exp in/out, 255 custom (a linear fallback
-// until SAMP-XF-3 wires the node table; degradation law § 4). A curve
-// change re-syncs exactly like a mode change: the change-detect below
-// compares the FULL bits word, not just the mode. Hard cutoff (mode 0)
+// cosine (smoothstep), 3/4 exp in/out, 255 custom (§ 4 degradation: a
+// dangling selection — no table from the host — evaluates as linear).
+// A curve change re-syncs exactly like a mode change: the change-detect
+// below compares the FULL bits word, not just the mode. Hard cutoff (mode 0)
 // never consults the curve — its render stays bit-exact regardless.
+
+// v193 (card t_2330024a) — CUSTOM CROSSFADE CURVES: `load_xf` answers
+// the selected custom curve's node table (host-normalized: sorted,
+// endpoint-exact (0,0)→(1,1), `c` = the automation curvature law). The
+// table is polled EVERY sync_map — BEFORE the unchanged-map fast path,
+// because an in-place library EDIT keeps the map bits identical. The
+// 255 arm below runs `t` through the node segments (same law as the
+// host's src/xfcurve.rs, f64 here); n == 0 (or a degenerate table)
+// stays the linear fallback — never a panic, never silence (§ 4).
 
 // v106: MPE note pressure (poly_at) raises the pressured voice up to
 // +3.5 dB — the note still sounds normally at rest, like every older
@@ -210,6 +219,10 @@ struct Sampler {
     mode: u32,
     // v188: the selected crossfade curve id (bits 8..15; see xf_weights).
     curve: u32,
+    // v193: the selected CUSTOM curve's node table as published by the
+    // host (normalized at publish: sorted, endpoint-exact — see the
+    // load_xf ABI doc). Empty = no custom table (degrade to linear).
+    xf: std::vec::Vec<XfNodeV1>,
     cache: std::collections::BTreeMap<u32, Buf>,
     bend_st: f64, // v100: pitch bend (roll GLIDE lane), semitones
     // v183: monotonic press id — one increment per note_on CALL; every
@@ -236,6 +249,7 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
         slots: std::vec::Vec::new(),
         mode: 0,
         curve: 0,
+        xf: std::vec::Vec::new(),
         cache: std::collections::BTreeMap::new(),
         voices: core::array::from_fn(|_| Voice {
             on: false,
@@ -287,6 +301,18 @@ fn sync_map(s: &mut Sampler) {
     let mode = bits & 0xFF;
     // v188: the crossfade curve id rides bits 8..15 (SAMPLER-XFADE.md § 3).
     let curve = (bits >> 8) & 0xFF;
+    // v193: poll the custom crossfade node table BEFORE any early return
+    // — an in-place library EDIT keeps the map bits identical, so the
+    // table needs its own change-detect (§ 5; the host published it
+    // normalized, capped by XF_MAX_NODES < the buffer below).
+    {
+        let mut xn = [XfNodeV1::default(); 64];
+        let nx = ((host.load_xf)(xn.as_mut_ptr(), 64u32) as usize).min(64);
+        if nx != s.xf.len() || s.xf.iter().zip(xn.iter()).any(|(a, b)| a != b) {
+            s.xf.clear();
+            s.xf.extend_from_slice(&xn[..nx]);
+        }
+    }
     // Effective slot list: the map if the track has one, else the legacy
     // params as a single slot.
     let mut eff = [0u64; MAX_SLOTS];
@@ -416,11 +442,11 @@ fn vel_gain(note_vel: u8, rec_vel: u8) -> f64 {
 /// reproduces the pre-series engine bit-for-bit, § 6). Every arm is
 /// endpoint-exact (f(0)=0, f(1)=1) and monotonic; `sine` is the ONLY
 /// equal-power pair (its complement is cos — the others are constant-sum
-/// by law). Custom (255) and any unknown id evaluate as linear here:
-/// the custom NODE table reaches the script with SAMP-XF-3's `load_xf`
-/// (§ 5), and a dangling selection degrades to linear — never a panic,
-/// never silence (§ 4).
-fn xf_weights(curve: u32, t: f64) -> (f64, f64) {
+/// by law). v193 (SAMP-XF-3): id 255 evaluates the host-published node
+/// table through `xf_custom` below; a degenerate table (or n == 0 —
+/// nothing published) degrades to linear, and so does any unknown id
+/// — never a panic, never silence (§ 4).
+fn xf_weights(curve: u32, xf: &[XfNodeV1], t: f64) -> (f64, f64) {
     match curve {
         1 => {
             let a = std::f64::consts::FRAC_PI_2 * t;
@@ -441,8 +467,62 @@ fn xf_weights(curve: u32, t: f64) -> (f64, f64) {
             };
             (1.0 - h, h)
         }
+        255 => match xf_custom(xf, t) {
+            Some(h) => (1.0 - h, h),
+            None => (1.0 - t, t),
+        },
         _ => (1.0 - t, t),
     }
+}
+
+/// v193: f64 duplicate of the automation curvature law (`warp`) — the
+/// script runtime is a separate compilation unit, so the math must live
+/// here (same idiom as `vel_gain`, SAMPLER-XFADE.md § 1/§ 5).
+fn warp_f64(c: f64, u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    let c = c.clamp(-1.0, 1.0);
+    if c >= 0.0 {
+        1.0 - (1.0 - u).powf(1.0 + 2.0 * c)
+    } else {
+        u.powf(1.0 - 2.0 * c)
+    }
+}
+
+/// v193 (SAMP-XF-3): evaluate the host-published custom node table at
+/// blend position `t` — the in-script duplicate of the host's
+/// `xfcurve::eval_custom` (binary search for the first node at/after
+/// `t`, exact hit returns the node value, segment warp through
+/// `warp_f64` with `b.c`). The table arrives normalized (sorted,
+/// endpoints exact); any degenerate input — fewer than 2 nodes or a
+/// non-finite field — returns None so the caller degrades to linear
+/// (§ 4). Allocation-free, RT-safe.
+fn xf_custom(xf: &[XfNodeV1], t: f64) -> Option<f64> {
+    if xf.len() < 2 {
+        return None;
+    }
+    if xf.iter().any(|n| !(n.t.is_finite() && n.v.is_finite() && n.c.is_finite())) {
+        return None;
+    }
+    let t = t.clamp(0.0, 1.0);
+    let hi = match xf.binary_search_by(|n| (n.t as f64).partial_cmp(&t).unwrap_or(core::cmp::Ordering::Equal)) {
+        Ok(i) => return Some(xf[i].v as f64),
+        Err(i) => i,
+    };
+    if hi == 0 {
+        return Some(xf[0].v as f64);
+    }
+    if hi >= xf.len() {
+        return Some(xf[xf.len() - 1].v as f64);
+    }
+    let a = xf[hi - 1];
+    let b = xf[hi];
+    let span = b.t as f64 - a.t as f64;
+    if span <= 0.0 {
+        return Some(b.v as f64);
+    }
+    let u = ((t - a.t as f64) / span).clamp(0.0, 1.0);
+    let k = warp_f64(b.c as f64, u);
+    Some(a.v as f64 + (b.v as f64 - a.v as f64) * k)
 }
 
 /// Start one voice on slot `idx` transposed to `note`, scaled by `w`.
@@ -566,7 +646,7 @@ fn crossfade_layers(s: &Sampler, i: usize, vel: u8) -> std::vec::Vec<(usize, f64
             // v188: the blend fraction runs through the selected curve
             // (§ 3: each axis evaluates its own t through the same
             // table). The linear arm returns the exact old (1 − t, t).
-            let (w_lo, w_hi) = xf_weights(s.curve, t);
+            let (w_lo, w_hi) = xf_weights(s.curve, &s.xf, t);
             std::vec![(jl, w_lo), (jh, w_hi)]
         }
         (Some((_, j)), None) | (None, Some((_, j))) => std::vec![(j, 1.0)],
@@ -624,7 +704,7 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, ch: u8, note: u8, vel: u8) {
                 // selected curve (linear → bit-identical to pre-series;
                 // the exact-root and out-of-range branches above stay
                 // weight-1.0 arms, immune to the curve by endpoint law).
-                let (w_lo, w_hi) = xf_weights(sm.curve, t);
+                let (w_lo, w_hi) = xf_weights(sm.curve, &sm.xf, t);
                 for (k, w) in crossfade_layers(sm, i, vel) {
                     let ww = w_lo * w;
                     if ww > 0.0 {
