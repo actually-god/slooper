@@ -143,6 +143,11 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   target track, target slot, receive level → folded scale). Chains are
   unbounded, so an append can NEVER be refused (the v117 no-silent-cap
   law, pinned for the slot tables too).
+* Offline export mirrors it EXACTLY: `render_tracks` builds per-slot
+  rows from the same held taps and feeds them through
+  `run_chain_over`'s per-slot row argument — a masked slot's export
+  duck equals its live duck (export-speakers-agreement law; pinned by
+  `v189_slot_export_mirror_mutes_and_volumes`).
 * Persistence: `ChainSave::Fx/Vst.sc_srcs: Vec<u8>` (sorted indices,
   serde-default — old projects load empty = bit-exact legacy behavior).
   The row format is shared by project saves, `Config.track_chain` and
