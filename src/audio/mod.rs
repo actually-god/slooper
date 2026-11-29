@@ -2743,6 +2743,33 @@ impl Engine {
                 }
             }
         }
+        // v189 (MIX-SC-1): per-consumer rows for slots that carry their
+        // OWN source mask — tap -> v97 receive level -> sum, the exact
+        // mirror of the track rows built above (tap_hold already covers
+        // slot sources via the published union). Empty-mask slots push an
+        // empty row and consume the track-level row instead.
+        let slot_sc_rows = |t: usize| -> Vec<Vec<f32>> {
+            let mut rows: Vec<Vec<f32>> = Vec::new();
+            for s in chains[t].slots() {
+                if s.sc_srcs == 0 {
+                    rows.push(Vec::new());
+                    continue;
+                }
+                let mut row = vec![0.0f32; len.max(1)];
+                for (src, d) in tap_hold.iter().enumerate() {
+                    if (s.sc_srcs >> src) & 1 != 0 {
+                        if let Some(d) = d {
+                            let g = self.sc_recv_gain(t, src);
+                            for (r, x) in row.iter_mut().zip(d.iter()) {
+                                *r += *x * g;
+                            }
+                        }
+                    }
+                }
+                rows.push(row);
+            }
+            rows
+        };
         #[allow(clippy::collapsible_else_if)]
         if r_fast {
         for t in targets {
@@ -2770,6 +2797,7 @@ impl Engine {
                 &mut trk,
                 &offline_sync(self, sr, 0),
                 &sc_vec,
+                &slot_sc_rows(t),
             );
             for (k, s) in trk.into_iter().enumerate() {
                 any = true;
@@ -2818,6 +2846,7 @@ impl Engine {
                         &mut c,
                         &offline_sync(self, sr, 0),
                         &sc_vec,
+                        &slot_sc_rows(t),
                     );
                     for x in c.iter_mut() {
                         *x *= pdown;
@@ -2882,7 +2911,14 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                run_chain_over(&chains[t], sr, &mut trk, &offline_sync(self, sr, 0), &sc_vec);
+                run_chain_over(
+                    &chains[t],
+                    sr,
+                    &mut trk,
+                    &offline_sync(self, sr, 0),
+                    &sc_vec,
+                    &slot_sc_rows(t),
+                );
                 for (k, s) in trk.into_iter().enumerate() {
                     any = true;
                     out[k] += s * pdown;
@@ -2919,7 +2955,7 @@ impl Engine {
             }
         }
         let chain = self.fx.lock().unwrap()[t].clone();
-        run_chain_over(&chain, sr, &mut buf, &offline_sync(self, sr, 0), &[]);
+        run_chain_over(&chain, sr, &mut buf, &offline_sync(self, sr, 0), &[], &[]);
         Some(buf)
     }
 
@@ -3022,6 +3058,7 @@ impl Engine {
                 sr,
                 &mut trk,
                 &offline_sync(self, sr, from as i64),
+                &[],
                 &[],
             );
             for (o, s) in trk.into_iter().enumerate() {
@@ -3542,8 +3579,15 @@ fn run_chain_over(
     buf: &mut [f32],
     sync: &crate::fx::SyncInfoV1,
     sc: &[f32],
+    // v189 (MIX-SC-1): per-consumer rows, aligned to the slot index.
+    // A slot carrying its OWN source mask consumes `slot_sc[k]` EXCLUSIVELY
+    // (docs/SIDECHAIN.md § per-consumer); an empty-mask slot keeps the
+    // track-level `sc` (bit-exact default law). An empty slice (no rows
+    // published — preview/selection passes) feeds a masked slot sc = 0.0,
+    // the documented silent-feed rule.
+    slot_sc: &[Vec<f32>],
 ) {
-    for slot in chain.slots() {
+    for (k, slot) in chain.slots().iter().enumerate() {
         // v80: export identity — a muted slot is skipped offline exactly
         // as the live bus skips it (the render must mirror the mix).
         if slot.bypass {
@@ -3562,9 +3606,16 @@ fn run_chain_over(
                     // + the routed sc sample), so mono scripts see the
                     // exact same mid — `(x + x) * 0.5 == x` bit-identically
                     // — and v2 sidechain scripts duck like the live mix.
+                    // v189: exclusive per-slot row when the slot owns its
+                    // feed; the track row otherwise (empty masked row = 0).
+                    let sc_k: &[f32] = if slot.sc_srcs != 0 {
+                        slot_sc.get(k).map_or(&[], |v| v.as_slice())
+                    } else {
+                        sc
+                    };
                     for (i, x) in buf.iter_mut().enumerate() {
                         *x = f
-                            .process_private_st_sc(*x, *x, *sc.get(i).unwrap_or(&0.0))
+                            .process_private_st_sc(*x, *x, *sc_k.get(i).unwrap_or(&0.0))
                             .0;
                     }
                 }
@@ -10380,9 +10431,11 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     // ---- v189 (MIX-SC-1): per-consumer (per-slot) sidechain feeds -------
     // Same RT harness as v117/v186 (V48 Duck keys off `sc` with
     // out = in * (1 - 0.9 * |sc|); a 50-track band of 0.01 material keys a
-    // factor 0.55 duck, a 100-track band saturates to 0.1). Slots carry
-    // their OWN source mask; the track-level row must then contribute
+    // factor 0.55 duck, a 67-track band of 0.02 saturates to 0.1). Slots
+    // carry their OWN source mask; the track-level row must then contribute
     // NOTHING to the slot (docs/SIDECHAIN.md § per-consumer).
+    // Rig style = v117: ONE small shared asset table (asset id != track
+    // id) and clicks at sample-exact positions deep in their block.
 
     /// v189 rig: private registry with the V48 Duck compiled, plus the
     /// temp dir (caller removes it).
@@ -10407,10 +10460,11 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         );
     }
 
-    /// v189: 50-track band 10..60 (slot feed) + 100-track band 60..160
-    /// (track-level feed). Asset s = constant 0.01 on track s.
+    /// v189: 50-track band 10..60 (slot feed, asset 0.01) + 67-track band
+    /// 60..127 (track-level feed, asset 0.02 — saturates). Both inside the
+    /// u128 / MAX_LOOPS domain (0..=127).
     const V189_B1: std::ops::Range<usize> = 10..60;
-    const V189_B2: std::ops::Range<usize> = 60..160;
+    const V189_B2: std::ops::Range<usize> = 60..127;
 
     fn v189_const(v: f32, n: usize) -> Arc<[f32]> {
         Arc::from(vec![v; n])
@@ -10452,23 +10506,27 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     fn v189_slot_feed_is_exclusive_of_track_mask() {
         let Some((reg, dir)) = v189_rig("v189excl") else { return };
         let n = 1536usize;
-        let mut assets: Vec<Arc<[f32]>> = Vec::new();
         let mut arr = Arrangement::new();
-        assets.push(v189_const(0.0, n)); // 0: pad
-        assets.push(v48_click(64)); // 1: the ducked click (track 1)
-        arr.insert(1, 0, Clip::new(1, 1200));
+        arr.insert(1, 0, Clip::new(3, 1200)); // the ducked click
         for s in V189_B1 {
-            assets.push(v189_const(0.01, n));
-            arr.insert(s, 0, Clip::new(s as u32, 0));
+            arr.insert(s, 0, Clip::new(1, 0)); // 0.01 material
         }
         for s in V189_B2 {
-            assets.push(v189_const(0.01, n));
-            arr.insert(s, 0, Clip::new(s as u32, 0));
+            arr.insert(s, 0, Clip::new(2, 0)); // 0.02 material (saturating)
         }
         let e = Engine::new();
         e.set_sample_rate(48000);
-        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
-        for s in V189_B1 {
+        e.set_project(
+            Arc::new(vec![
+                v189_const(0.0, n),
+                v189_const(0.01, n),
+                v189_const(0.02, n),
+                v48_click(64),
+            ]),
+            Arc::new(arr),
+            n as u64,
+        );
+        for s in V189_B1.chain(V189_B2.clone()) {
             e.set_track_on(s, false); // v95: audio off, KEY stays
         }
         let mut m1 = 0u128;
@@ -10522,18 +10580,18 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     fn v189_slot_muted_or_silent_sources_still_key() {
         let Some((reg, dir)) = v189_rig("v189tap") else { return };
         let n = 1536usize;
-        let mut assets: Vec<Arc<[f32]>> = Vec::new();
         let mut arr = Arrangement::new();
-        assets.push(v189_const(0.0, n)); // 0: pad
-        assets.push(v48_click(64)); // 1: click on track 1
-        arr.insert(1, 0, Clip::new(1, 1200));
+        arr.insert(1, 0, Clip::new(1, 1200)); // click (shared asset 1)
         for s in V189_B1 {
-            assets.push(v189_const(0.01, n));
-            arr.insert(s, 0, Clip::new(s as u32, 0));
+            arr.insert(s, 0, Clip::new(0, 0)); // 0.01 material (asset 0)
         }
         let e = Engine::new();
         e.set_sample_rate(48000);
-        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        e.set_project(
+            Arc::new(vec![v189_const(0.01, n), v48_click(64)]),
+            Arc::new(arr),
+            n as u64,
+        );
         let mut m1 = 0u128;
         for s in V189_B1 {
             m1 |= 1u128 << s;
@@ -10578,20 +10636,20 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     fn v189_slot_and_track_rows_share_the_sender_fold() {
         let Some((reg, dir)) = v189_rig("v189fold") else { return };
         let n = 1536usize;
-        let mut assets: Vec<Arc<[f32]>> = Vec::new();
         let mut arr = Arrangement::new();
-        assets.push(v189_const(0.0, n)); // 0: pad
-        assets.push(v48_click(64)); // 1: click on track 1 (slot consumer)
-        assets.push(v48_click(64)); // 2: click on track 2 (track-row)
-        arr.insert(1, 0, Clip::new(1, 1200));
-        arr.insert(2, 0, Clip::new(2, 1200));
+        // One shared click asset serves BOTH consumers (v117 pattern).
+        arr.insert(1, 0, Clip::new(1, 1200)); // slot consumer
+        arr.insert(2, 0, Clip::new(1, 1200)); // track-row consumer
         for s in V189_B1 {
-            assets.push(v189_const(0.01, n));
-            arr.insert(s, 0, Clip::new(s as u32, 0));
+            arr.insert(s, 0, Clip::new(0, 0));
         }
         let e = Engine::new();
         e.set_sample_rate(48000);
-        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        e.set_project(
+            Arc::new(vec![v189_const(0.01, n), v48_click(64)]),
+            Arc::new(arr),
+            n as u64,
+        );
         for s in V189_B1 {
             e.set_track_on(s, false);
         }
@@ -10700,20 +10758,21 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     fn v189_slot_feed_has_one_block_lag() {
         let Some((reg, dir)) = v189_rig("v189lag") else { return };
         let n = 1536usize;
-        let mut assets: Vec<Arc<[f32]>> = Vec::new();
         let mut arr = Arrangement::new();
-        assets.push(v189_const(0.0, n)); // 0: pad
-        assets.push(v48_click(64)); // 1: click at 100 (block 0)
-        assets.push(v48_click(64)); // 2: click at 640 (block 1)
-        arr.insert(1, 0, Clip::new(1, 100));
-        arr.insert(1, 1, Clip::new(2, 640));
+        // Clicks deep INSIDE their blocks: 60 in block 0 (0..511), 600 in
+        // block 1 (512..1023) — shared click asset 1.
+        arr.insert(1, 0, Clip::new(1, 60));
+        arr.insert(1, 1, Clip::new(1, 600));
         for s in V189_B1 {
-            assets.push(v189_const(0.01, n));
-            arr.insert(s, 0, Clip::new(s as u32, 0));
+            arr.insert(s, 0, Clip::new(0, 0));
         }
         let e = Engine::new();
         e.set_sample_rate(48000);
-        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        e.set_project(
+            Arc::new(vec![v189_const(0.01, n), v48_click(64)]),
+            Arc::new(arr),
+            n as u64,
+        );
         let mut m1 = 0u128;
         for s in V189_B1 {
             m1 |= 1u128 << s;
@@ -10724,16 +10783,23 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let out = v117_run_blocks(&mut v117_proc(&e), n, 512);
         // The apply/build swap gives slot rows the SAME one-block lag the
         // track rows have: block 0's click is not keyed yet; block 1's
-        // click rides the row built from block 0's taps.
+        // click rides the row built from block 0's taps. Measurement note:
+        // the v32 R7 release ramp means the MUTED source material still
+        // fades out THROUGH block 0 — a single-sample read would measure
+        // click + fade floor. The click is an impulse (asset d[0] only),
+        // so sample+1 is the pure local floor: the difference isolates the
+        // click's own factor on both sides of the block boundary.
+        let f0 = out[60] - out[61];
+        let f1 = out[600] - out[601];
         assert!(
-            (out[100] - 1.0).abs() < 0.01,
-            "first block must not see the slot feed yet: {} want 1.0",
-            out[100]
+            (f0 - 1.0).abs() < 0.01,
+            "first block must not see the slot feed yet: factor {} want 1.0",
+            f0
         );
         assert!(
-            (out[640] - 0.55).abs() < 0.02,
-            "second block must carry the built row: {} want 0.55",
-            out[640]
+            (f1 - 0.55).abs() < 0.02,
+            "second block must carry the built row: factor {} want 0.55",
+            f1
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10745,18 +10811,18 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         // per-slot SC feed — and the rendered mix — BIT-IDENTICAL.
         let Some((reg, dir)) = v189_rig("v189disc") else { return };
         let n = 1536usize;
-        let mut assets: Vec<Arc<[f32]>> = Vec::new();
         let mut arr = Arrangement::new();
-        assets.push(v189_const(0.0, n)); // 0: pad
-        assets.push(v48_click(64)); // 1: click on track 1
-        arr.insert(1, 0, Clip::new(1, 1200));
+        arr.insert(1, 0, Clip::new(1, 1200)); // click (shared asset 1)
         for s in V189_B1 {
-            assets.push(v189_const(0.01, n));
-            arr.insert(s, 0, Clip::new(s as u32, 0));
+            arr.insert(s, 0, Clip::new(0, 0)); // 0.01 material (asset 0)
         }
         let e = Engine::new();
         e.set_sample_rate(48000);
-        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        e.set_project(
+            Arc::new(vec![v189_const(0.01, n), v48_click(64)]),
+            Arc::new(arr),
+            n as u64,
+        );
         for s in V189_B1 {
             e.set_track_on(s, false); // sources: key only, no audio
         }
@@ -10855,29 +10921,33 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         // covers SLOT sources with the same mute/volume independence.
         let Some((reg, dir)) = v189_rig("v189expo") else { return };
         let n = 1536usize;
-        let mut assets: Vec<Arc<[f32]>> = Vec::new();
         let mut arr = Arrangement::new();
-        assets.push(v189_const(0.0, n)); // 0: pad
-        assets.push(v48_click(64)); // 1: click on track 1 (slot consumer)
-        assets.push(v48_click(64)); // 2: control click on 160 (never keyed)
-        arr.insert(1, 0, Clip::new(1, 1200));
-        arr.insert(160, 0, Clip::new(2, 1300));
+        // Shared table: asset 0 = 0.01 material, asset 1 = click (both
+        // the consumer and the never-keyed control play it). Track 7 is
+        // OUTSIDE every band, so nothing else ever touches it.
+        arr.insert(1, 0, Clip::new(1, 1200)); // slot consumer
+        arr.insert(7, 0, Clip::new(1, 1300)); // control (never keyed)
         for s in V189_B1 {
-            assets.push(v189_const(0.01, n));
-            arr.insert(s, 0, Clip::new(s as u32, 0));
+            arr.insert(s, 0, Clip::new(0, 0)); // audible sources
         }
         let e = Engine::new();
         e.set_sample_rate(48000);
-        e.set_project(Arc::new(assets), Arc::new(arr), n as u64);
+        e.set_project(
+            Arc::new(vec![v189_const(0.01, n), v48_click(64)]),
+            Arc::new(arr),
+            n as u64,
+        );
         let mut m1 = 0u128;
         for s in V189_B1 {
             m1 |= 1u128 << s;
         }
         v189_duck_track(&e, &reg, 1, m1);
+        // Sources AUDIBLE: the slot row ducks ONLY the consumer's audio
+        // (click 1.0 -> 0.55) — the 50 un-ducked source constants add 0.5.
         let base = e.render_tracks(None, n).expect("export");
         assert!(
-            (base[1200] - 0.55).abs() < 0.02,
-            "export duck of a slot consumer: {} want 0.55",
+            (base[1200] - 1.05).abs() < 0.03,
+            "export duck of a slot consumer: {} want 1.05 (0.55 + 0.5);              1.5 = export never keyed the slot row (THE BUG)",
             base[1200]
         );
         assert!(
@@ -10885,18 +10955,77 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             "un-keyed control click in export: {} want 1.0",
             base[1300]
         );
-        // Muting the slot's sources must NOT lift the export duck.
-        for s in V189_B1 {
-            e.set_track_on(s, false);
-        }
-        let muted = e.render_tracks(None, n).expect("export muted");
-        assert_eq!(v186_bits(&base), v186_bits(&muted), "mute lifted the export key (THE BUG)");
-        // Volume 0 likewise (the tap never reads volume).
+        // v99 per-sender VOLUME 0 removes the source AUDIO but not the
+        // key — the consumer stays ducked.
         for s in V189_B1 {
             e.set_loop_vol(s, 0.0);
         }
         let vol0 = e.render_tracks(None, n).expect("export vol0");
-        assert_eq!(v186_bits(&base), v186_bits(&vol0), "volume lifted the export key (THE BUG)");
+        assert!(
+            (vol0[1200] - 0.55).abs() < 0.02,
+            "volume lifted the export key (THE BUG): {} want 0.55",
+            vol0[1200]
+        );
+        // v95 MUTE likewise: audio gone, key stays.
+        for s in V189_B1 {
+            e.set_track_on(s, false);
+        }
+        let muted = e.render_tracks(None, n).expect("export muted");
+        assert!(
+            (muted[1200] - 0.55).abs() < 0.02,
+            "mute lifted the export key (THE BUG): {} want 0.55",
+            muted[1200]
+        );
+        assert!(
+            (muted[1300] - 1.0).abs() < 0.01,
+            "control click while sources muted: {} want 1.0",
+            muted[1300]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v189_slot_many_slots_all_key() {
+        // NO-SILENT-CAP law, chain side: ONE track carries 300 duck
+        // slots, each keyed by its OWN single source. Every slot row
+        // contributes the serial factor (1 - 0.9*0.01) to the click at
+        // 1200 — a table size silently dropping a slot raises the
+        // product ~0.91 %, far outside tolerance.
+        let Some((reg, dir)) = v189_rig("v189many") else { return };
+        let n = 1536usize;
+        let mut arr = Arrangement::new();
+        arr.insert(1, 0, Clip::new(1, 1200)); // click on track 1
+        for s in 10..128usize {
+            arr.insert(s, 0, Clip::new(0, 0)); // 0.01 material
+        }
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_project(
+            Arc::new(vec![v189_const(0.01, n), v48_click(64)]),
+            Arc::new(arr),
+            n as u64,
+        );
+        for s in 10..128usize {
+            e.set_track_on(s, false); // key only, no audio
+        }
+        let desc = reg.desc("v48sc").unwrap().clone();
+        let mut slots = Vec::new();
+        for k in 0..300usize {
+            let inst = reg.create_instance("v48sc", 48000.0, &[0.0]).unwrap();
+            slots.push(
+                FxSlot::scripted(inst, desc.clone())
+                    .with_sc_srcs(1u128 << (10 + k % 118)),
+            );
+        }
+        e.set_track_fx(1, TrackFx { slots: Arc::new(slots) });
+        e.set_transport(true);
+        let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        let want = (1.0f64 - 0.9 * 0.01).powi(300) as f32; // ~0.066
+        assert!(
+            (got[1200] - want).abs() < 1.5e-4,
+            "300-slot chain: got {} want {want}; each dropped slot row              lifts the product by ~1% (0.991) — tolerance catches ONE",
+            got[1200]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12179,7 +12308,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             slots: Arc::new(vec![mk_slot(true)]),
         };
         let mut buf = inp.clone();
-        run_chain_over(&chain_on, 48000, &mut buf, &offline_sync(&e, 48000, 0), &[]);
+        run_chain_over(&chain_on, 48000, &mut buf, &offline_sync(&e, 48000, 0), &[], &[]);
         assert!(
             buf.iter().all(|v| (*v - 0.8).abs() < 1e-6),
             "a muted slot must pass audio through untouched; got {buf:?}"
@@ -12190,7 +12319,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             slots: Arc::new(vec![mk_slot(false)]),
         };
         let mut buf2 = inp.clone();
-        run_chain_over(&chain_off, 48000, &mut buf2, &offline_sync(&e, 48000, 0), &[]);
+        run_chain_over(&chain_off, 48000, &mut buf2, &offline_sync(&e, 48000, 0), &[], &[]);
         assert!(
             (buf2[1000] - 0.2).abs() < 1e-4,
             "un-muted quarter-gain renders 0.2 from 0.8; got {}",
