@@ -32,7 +32,9 @@ mod tests;
 /// Copy reused by list/get/set so the units never drift between tools.
 const UNITS: &str = "mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; \
                      gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; \
-                     sc_send = array of destination track indices";
+                     sc_send = array of destination track indices; \
+                     route = array of destinations (\"master\", 255, or track index; \
+                     empty = master-only), persists with the PROJECT save";
 
 // ── registration ──────────────────────────────────────────────────────────
 
@@ -65,16 +67,20 @@ pub fn register(v: &mut Vec<ToolDef>) {
     v.push(ToolDef {
         name: "mixer.set",
         description: "Write one mixer control through the GUI's own setter seams. Controls: \
-             vol | gain | pan | color | sc_send (needs track) and master_vol (no track). \
+             vol | gain | pan | color | sc_send | route (needs track) and master_vol (no \
+             track). \
              Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: \
              80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = \
-             array of destination track indices. Echoes the observed post-change state.",
+             array of destination track indices; route = array of destinations \
+             (\"master\", 255, or 0-based track index; empty = master-only \u{b7} cycle-\
+             closing destinations are refused \u{b7} the set lives in the project save). \
+             Echoes the observed post-change state.",
         schema: json!({
             "type": "object",
             "properties": {
                 "track": {"type": "integer", "description": "0-based track index (omit only for master_vol)"},
-                "control": {"type": "string", "description": "vol | gain | pan | color | sc_send | master_vol"},
-                "value": {"description": "MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices"},
+                "control": {"type": "string", "description": "vol | gain | pan | color | sc_send | route | master_vol"},
+                "value": {"description": "MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of \"master\"/255/track-index entries"},
             },
             "required": ["control", "value"],
         }),
@@ -303,9 +309,82 @@ fn sc_dests(m: u128) -> Vec<u32> {
         .collect()
 }
 
+/// v197 (MIX-RT-2): route array -> (mask, master). Accepts "master", 255
+/// (the internal MASTER_DEST token) and 0-based track indices; the empty
+/// array is master-only (the seam's never-empty law). Self destinations
+/// are refused pre-write (the § 6.1 setter law made visible); so are
+/// cycle-closing ones — an MCP write is an EDIT, so § 6.2's edit-time
+/// rule applies here exactly as it does to the popup (checked per entry
+/// against the current table; new edges all leave the sender, so no
+/// combination can close a loop the single checks would miss).
+fn route_set(app: &App, track: usize, value: &Value) -> Result<(u128, bool), ToolError> {
+    let arr = value.as_array().ok_or_else(|| {
+        ToolError::invalid(
+            "route wants an array of destinations, e.g. [\"master\", 3] or [255] \u{b7} [] = master-only",
+        )
+    })?;
+    let mut m = 0u128;
+    let mut master = false;
+    for d in arr {
+        let (idx, is_master) = match d {
+            Value::String(s) if s.eq_ignore_ascii_case("master") => (None, true),
+            Value::Number(n) => {
+                let Some(n) = n.as_u64() else {
+                    return Err(ToolError::invalid(format!("route entries must be integers or \"master\", got {d}")));
+                };
+                if n == 255 {
+                    (None, true)
+                } else {
+                    (Some(n), false)
+                }
+            }
+            other => {
+                return Err(ToolError::invalid(format!(
+                    "route entries must be integers or \"master\", got {other}"
+                )))
+            }
+        };
+        if is_master {
+            master = true;
+            continue;
+        }
+        let d = idx.unwrap() as usize;
+        if d >= app.n_tracks {
+            return Err(ToolError::out_of_range(format!(
+                "route destination {d} does not exist \u{b7} this project has {} track(s)",
+                app.n_tracks
+            )));
+        }
+        if d == track {
+            return Err(ToolError::out_of_range("a track never routes to itself"));
+        }
+        if super::route_closes_cycle(app, track, d) {
+            return Err(ToolError::invalid(format!(
+                "route destination {d} would create a cycle with track {}",
+                track + 1
+            )));
+        }
+        m |= 1u128 << d;
+    }
+    Ok((m, master))
+}
+
+/// v197: the route readback pair for `mixer_row` (live destinations only;
+/// destinations on hidden tracks still ride but read as the count field).
+fn route_row_json(app: &App, t: usize) -> (bool, Vec<u32>) {
+    (
+        app.trk_route_master[t],
+        (0..app.n_tracks.min(MAX_LOOPS))
+            .filter(|d| *d != t && app.trk_route[t] & (1u128 << *d) != 0)
+            .map(|d| d as u32)
+            .collect(),
+    )
+}
+
 /// One track's mixer row — THE read surface both list/get and every write
 /// ack share (observed-then-ack: the ack re-runs this after the seam).
 fn mixer_row(app: &App, t: usize) -> Value {
+    let (route_master, route_tracks) = route_row_json(app, t);
     json!({
         "track": t,
         "vol": app.trk_vol[t],
@@ -313,6 +392,8 @@ fn mixer_row(app: &App, t: usize) -> Value {
         "pan": app.trk_pan[t],
         "color": app.trk_color[t],
         "sc_send": sc_dests(app.sc_send[t]),
+        "route_master": route_master,
+        "route_tracks": route_tracks,
     })
 }
 
@@ -409,10 +490,25 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             app.status = format!("MCP: track {} sidechain send -> {:?}", t + 1, sc_dests(m));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
+        "route" => {
+            // v197 (MIX-RT-2): the GUI popup's one-write home is also
+            // MCP's — the seam owns the normalization laws (§ 6.1/§ 7).
+            let t = want_track(app, args)?;
+            let (m, master) = route_set(app, t, value)?;
+            app.set_track_route(t, m, master);
+            let (rm, rt) = route_row_json(app, t);
+            app.status = format!(
+                "MCP: track {} route -> {}{:?}",
+                t + 1,
+                if rm { "master" } else { "(buses only)" },
+                rt
+            );
+            json!({"control": control, "track": t, "row": mixer_row(app, t)})
+        }
         other => {
             return Err(ToolError::invalid(format!(
                 "unknown mixer control \"{other}\" \u{2014} valid: vol, gain, pan, color, \
-                 sc_send (with track) and master_vol (no track)"
+                 sc_send, route (with track) and master_vol (no track)"
             )));
         }
     };

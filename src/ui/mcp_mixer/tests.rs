@@ -574,3 +574,44 @@ fn v115_mcp_reloc_remaps_targets() {
     assert_eq!(app.value_binds[0].target, "fx:0:1");
     assert_eq!(app.vst_pending_gui, vec![(0usize, 0usize)]);
 }
+
+// ── v197 (MIX-RT-2): mixer.set `route` — destination sets over the seam ──
+
+#[test]
+fn v197_mcp_mixer_route() {
+    let mut app = headless_app("v197mcp");
+    // R9: set + read-back. ["master", 2] rides the SAME seam the popup
+    // uses (v186 `set_track_route`): mirror AND engine atomics move.
+    let s = structured(&mut app, "mixer.set", json!({"track":0,"control":"route","value":["master",2]}));
+    assert_eq!(s["row"]["route_master"], json!(true));
+    assert_eq!(s["row"]["route_tracks"], json!([2]));
+    assert_eq!(app.trk_route[0], 1u128 << 2);
+    assert!(app.trk_route_master[0]);
+    assert_eq!(app.backend.engine.track_route(0), 1u128 << 2, "the seam pushes to the engine");
+    assert!(app.backend.engine.track_route_master(0));
+    // The internal MASTER_DEST token (255) is accepted like "master".
+    structured(&mut app, "mixer.set", json!({"track":1,"control":"route","value":[255]}));
+    assert!(app.trk_route_master[1] && app.trk_route[1] == 0);
+    // Buses-only is a SUPPORTED persisted state (§ 7)...
+    structured(&mut app, "mixer.set", json!({"track":0,"control":"route","value":[2]}));
+    assert_eq!(app.trk_route[0], 1u128 << 2);
+    assert!(!app.trk_route_master[0], "master off + bus stays off");
+    // ...and [] normalizes to master-only (the seam's never-empty law).
+    structured(&mut app, "mixer.set", json!({"track":0,"control":"route","value":[]}));
+    assert!(app.trk_route_master[0], "empty set becomes {MASTER}, never silent");
+    // Refusals change nothing: self, out-of-range, cycle (§ 6.2 edit-time).
+    let e = is_error(&mut app, "mixer.set", json!({"track":3,"control":"route","value":[3]}));
+    assert_eq!(e["error"], "out_of_range");
+    assert_eq!(app.trk_route[3], 0, "self-dest refused before any write");
+    let e = is_error(&mut app, "mixer.set", json!({"track":3,"control":"route","value":[999]}));
+    assert_eq!(e["error"], "out_of_range");
+    structured(&mut app, "mixer.set", json!({"track":4,"control":"route","value":[3]}));
+    let e = is_error(&mut app, "mixer.set", json!({"track":3,"control":"route","value":[4]}));
+    assert_eq!(e["error"], "invalid", "a cycle-closing edge is an invalid edit");
+    assert_eq!(app.trk_route[3], 0, "the cycle edge changed nothing");
+    // R9 readback through the shared row surface (mixer.get returns the
+    // row FLAT — mixer_row is the response body itself).
+    let g = structured(&mut app, "mixer.get", json!({"track":4}));
+    assert_eq!(g["route_tracks"], json!([3]));
+    assert_eq!(g["route_master"], json!(false));
+}
