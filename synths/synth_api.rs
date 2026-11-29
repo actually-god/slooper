@@ -149,6 +149,33 @@ pub struct SynthHostV1 {
     /// `load_asset`; call it whenever you poll the rack, since the
     /// region can change while the buffer bytes stay identical.
     pub load_loop: extern "C" fn(id: u32, start: *mut f64, end: *mut f64) -> u8,
+    /// v193 (card t_2330024a, SAMP-XF-3): the selected CUSTOM crossfade
+    /// curve of the track whose synth is calling (docs/SAMPLER-XFADE.md
+    /// § 5). Fill `nodes[0..n]` with the curve's nodes — sorted by `t`,
+    /// endpoint-exact (`(0,0)` first, `(1,1)` last, the host normalized
+    /// them), all values in [0,1] except `c` in [-1,1] — and return n
+    /// (at most `max`). `n == 0` means no custom curve is in effect:
+    /// evaluate the built-in table instead (a dangling selection
+    /// degrades to `linear` — never panic, never silence, § 4). The
+    /// node `c` curvature follows the automation-manager law: `0` =
+    /// line, `+` = soft arrival at THIS node, `−` = rushing arrival.
+    /// Call it whenever you poll the map — the table can change while
+    /// the map bits stay identical (an in-place edit keeps its name
+    /// selected).
+    /// Valid synchronously inside any callback, like `load_asset`.
+    pub load_xf: extern "C" fn(nodes: *mut XfNodeV1, max: u32) -> u32,
+}
+
+/// v193: one node of a custom crossfade curve (see
+/// [`SynthHostV1::load_xf`]). Same normalized [0,1]-axis shape as the
+/// host's `xfcurve::XfNode` — the two structs are layout-identical by
+/// law; only the script-facing one lives in this ABI file.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct XfNodeV1 {
+    pub t: f32,
+    pub v: f32,
+    pub c: f32,
 }
 
 /// v164: host vtable captured by a script's `create` (see the
