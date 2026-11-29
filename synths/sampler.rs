@@ -105,7 +105,10 @@
 // sample through the SAME xf_weights table as the note-on axes
 // (docs/SAMPLER-XFADE.md § 7). The seam curve id arrives from
 // SynthHostV1::load_loop_xf (per-asset, polled like the region);
-// default 1 = sine = equal-power. The wrap subtracts span - xf, so
+// default 1 = sine = equal-power. A `custom` (255) seam evaluates the
+// track's selected custom table through the shared v193 load_xf feed
+// (per-seam named selection is future work); empty table = linear,
+// the § 4 degradation law. The wrap subtracts span - xf, so
 // the head plays exactly once and the seam is continuous at BOTH
 // ends. Inert (byte-identical v187 hard wrap): hard-cutoff mode 0
 // (§ 7), too-short regions, too-short auto-sized xf — see
