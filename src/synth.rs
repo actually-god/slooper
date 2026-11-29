@@ -176,6 +176,11 @@ pub struct HostLoop {
     pub on: bool,
     pub start_ms: f32,
     pub end_ms: f32,
+    /// v195 (SAMP-LP-3): seam-crossfade curve id for this asset
+    /// (`SampleEdit::loop_xf_curve`, docs/SAMPLER-XFADE.md § 7). Only
+    /// meaningful while `on` — a Default entry (no edit) reads 0 = linear
+    /// but never reaches a voice, because the region itself is OFF.
+    pub xf_curve: u8,
 }
 
 /// Smallest loop region the host will hand out (frames). Below this a
@@ -253,6 +258,28 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     1
 }
 
+/// v195 (card t_0743a172, SAMP-LP-3): the seam-crossfade curve id the
+/// host recorded for asset `id` (`SampleEdit::loop_xf_curve`,
+/// docs/SAMPLER-XFADE.md § 7). Returns the u8 id widened to u32 (id
+/// space = the § 3 table: 0 linear, 1 sine, 2 cosine, 3 exp in,
+/// 4 exp out, 255 custom; unknown ids pass through — the script
+/// evaluates them as linear, the § 4 degradation law), or 0 when
+/// looping is off, the id is unknown, or the table is missing — the
+/// value is only meaningful when `load_loop` answers 1 for the same
+/// id, and 0 = linear is the safest answer anyway. The host does NOT
+/// resolve `loop_xf_name` — the custom NODE table reaches scripts
+/// through a future library transport; until then the script's 255
+/// fallback (linear) is the § 4 dangling law, never a panic, never
+/// silence. Append-only vtable field: old scripts never touch it
+/// (`synth_api.rs` APPEND-ONLY law).
+extern "C" fn host_load_loop_xf(id: u32) -> u32 {
+    let l = HOST_LOOPS.read().ok();
+    match l.as_ref().and_then(|t| t.as_ref()).and_then(|v| v.get(id as usize)) {
+        Some(h) if h.on => h.xf_curve as u32,
+        _ => 0,
+    }
+}
+
 extern "C" fn host_load_asset(id: u32, out: *mut SynthAssetV1) -> u8 {
     let Ok(t) = HOST_TABLE.read() else {
         return 0;
@@ -288,6 +315,7 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_map: host_load_map,
     tune_key: host_tune_key,
     load_loop: host_load_loop,
+    load_loop_xf: host_load_loop_xf,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -3734,7 +3762,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             Arc::new(vec![Arc::from(vec![0.0f32; n])])
         };
         let q = |on: bool, s: f32, e: f32| {
-            set_host_loops(Arc::new(vec![HostLoop { on, start_ms: s, end_ms: e }]));
+            set_host_loops(Arc::new(vec![HostLoop { on, start_ms: s, end_ms: e, ..Default::default() }]));
             v187_query(0)
         };
         set_host_assets(table(4801), 48_000); // 100 ms + 1 frame
@@ -3765,7 +3793,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             "tail widen: {r:?}"
         );
         // Non-finite regions degrade to a clamped sane loop, not NaN.
-        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: f32::NAN, end_ms: f32::INFINITY }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: f32::NAN, end_ms: f32::INFINITY, ..Default::default() }]));
         let r = v187_query(0).expect("NaN region must be clamped, not rejected");
         assert!((r.0 - 0.0).abs() < 1e-9 && (r.1 - 4800.0).abs() < 1e-9, "NaN/inf fold: {r:?}");
         // Buffers shorter than the floor (plus the interp frame) loop
@@ -3809,7 +3837,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // OFF control: the voice dies at the 100 ms buffer end and the
         // rest of the render is silent.
         let off = v187_render_held(&reg);
-        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
         let on = v187_render_held(&reg);
         set_host_loops(Arc::new(vec![]));
         let p = |x: &[f32], a: usize| line_power(x, 200.0, 48000.0, a, a + 9_600);
@@ -3831,7 +3859,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
         set_host_loops(Arc::new(vec![]));
         let one = v187_render_held(&reg);
-        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 30.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 30.0, ..Default::default() }]));
         let lp = v187_render_held(&reg);
         set_host_loops(Arc::new(vec![]));
         // Region = [480, 1440); rate 1.0 (map root == note == 60, asset
@@ -3870,7 +3898,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         set_host_loops(Arc::new(vec![]));
         let none = v187_render_held(&reg);
         // OFF with POPULATED region values: the `on` flag alone decides.
-        set_host_loops(Arc::new(vec![HostLoop { on: false, start_ms: 10.0, end_ms: 30.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: false, start_ms: 10.0, end_ms: 30.0, ..Default::default() }]));
         let off = v187_render_held(&reg);
         set_host_loops(Arc::new(vec![]));
         assert_eq!(off, none, "loop OFF must be byte-identical to no region at all");
