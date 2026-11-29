@@ -84,9 +84,46 @@
 // 0 and the stop check is skipped — byte-identical to the pre-v190
 // render.
 
+// v188 (card t_16b88781) — CROSSFADE CURVES: BOTH crossfade axes (root
+// zones + velocity layers) run their blend fraction `t` through the
+// curve selected in the map window (docs/SAMPLER-XFADE.md § 3), which
+// arrives in bits 8..15 of the map word (`load_map` reply). ids:
+// 0 linear (the inverse-distance/linear mix VERBATIM — bit-exact, § 6),
+// 1 sine (sin/cos equal-power — the one constant-sum exception), 2
+// cosine (smoothstep), 3/4 exp in/out, 255 custom (§ 4 degradation: a
+// dangling selection — no table from the host — evaluates as linear).
+// A curve change re-syncs exactly like a mode change: the change-detect
+// below compares the FULL bits word, not just the mode. Hard cutoff (mode 0)
+// never consults the curve — its render stays bit-exact regardless.
+
+// v193 (card t_2330024a) — CUSTOM CROSSFADE CURVES: `load_xf` answers
+// the selected custom curve's node table (host-normalized: sorted,
+// endpoint-exact (0,0)→(1,1), `c` = the automation curvature law). The
+// table is polled EVERY sync_map — BEFORE the unchanged-map fast path,
+// because an in-place library EDIT keeps the map bits identical. The
+// 255 arm below runs `t` through the node segments (same law as the
+// host's src/xfcurve.rs, f64 here); n == 0 (or a degenerate table)
+// stays the linear fallback — never a panic, never silence (§ 4).
+
 // v106: MPE note pressure (poly_at) raises the pressured voice up to
 // +3.5 dB — the note still sounds normally at rest, like every older
 // slooper release (no pressure = the exact pre-v106 render).
+
+// v195 (card t_0743a172) — LOOP-SEAM CROSSFADE: a looping voice no
+// longer hard-wraps at `lend` when its region can carry a crossfade.
+// Across the LAST xf frames before `lend` it plays the fading tail
+// (LOW) together with the head read from `lst` (HIGH), weighted per
+// sample through the SAME xf_weights table as the note-on axes
+// (docs/SAMPLER-XFADE.md § 7). The seam curve id arrives from
+// SynthHostV1::load_loop_xf (per-asset, polled like the region);
+// default 1 = sine = equal-power. A `custom` (255) seam evaluates the
+// track's selected custom table through the shared v193 load_xf feed
+// (per-seam named selection is future work); empty table = linear,
+// the § 4 degradation law. The wrap subtracts span - xf, so
+// the head plays exactly once and the seam is continuous at BOTH
+// ends. Inert (byte-identical v187 hard wrap): hard-cutoff mode 0
+// (§ 7), too-short regions, too-short auto-sized xf — see
+// SEAM_XF_* below for the sizing rule.
 
 include!("synth_api.rs");
 
@@ -98,13 +135,42 @@ const MAX_SLOTS: usize = 64;
 const RELEASE_TAU: f64 = 0.05;
 const RELEASE_FLOOR: f64 = 1.0e-3;
 
+/// v195 (SAMP-LP-3): the loop-SEAM crossfade sizing rule, documented
+/// per the card. During the LAST `xf` frames before `lend` the voice
+/// plays the fading tail (LOW) together with the head read from `lst`
+/// (HIGH) — `xf_weights(curve, u)` at the seam fraction `u`, per
+/// sample (§ 7; equal-power `sine` holds the seam's energy flat).
+/// The wrap then subtracts `span - xf` so the blend lands exactly at
+/// the wrap point and playback resumes at `lst + xf`: the head plays
+/// exactly once per period and the seam is continuous at BOTH ends
+/// (no spike at u = 0, no jump at the wrap — the only overlap scheme
+/// without double-play or a silent gap; the period shrinks by xf,
+/// inherent to overlapping the seam). Auto-size from the region:
+///
+/// ```text
+/// xf = min(SEAM_XF_FRAC · span, SEAM_XF_MAX_MS @ buffer rate)
+/// ```
+///
+/// — a quarter of the region, capped at 40 ms so a 4 s pad still
+/// crossfades in a musically short span. The seam is INERT (plain
+/// v187 hard wrap, byte-identical) when mode = 0 (hard cutoff never
+/// crossfades anywhere, § 7), when the region is shorter than
+/// SEAM_XF_MIN_SPAN (host floor MIN_LOOP_FRAMES = 32, doubled — a
+/// crossfade that short is its own click), or when the auto-sized xf
+/// would be shorter than SEAM_XF_MIN_FRAMES.
+const SEAM_XF_FRAC: f64 = 0.25;
+const SEAM_XF_MAX_MS: f64 = 40.0;
+const SEAM_XF_MIN_SPAN: f64 = 64.0;
+const SEAM_XF_MIN_FRAMES: f64 = 16.0;
+
 /// One cached rack asset copy (identity = host pointer + length, so a
 /// re-recorded/trimmed sample under the SAME id is picked up, v0.10 rule).
 /// `lst`/`lend` are the v187 loop region in buffer frames (end EXCLUSIVE;
 /// lend == 0.0 means OFF) — re-queried EVERY sync, because toggling the
 /// loop or moving the region leaves the buffer bytes untouched and would
-/// otherwise never be picked up. `ts`/`te` are the v190 attack/tail trim
-/// window (start inclusive, end EXCLUSIVE; te == 0.0 means no trim),
+/// otherwise never be picked up. `lxf` is the v195 seam curve id, polled
+/// in the same breath for the same reason. `ts`/`te` are the v190 attack/tail
+/// trim window (start inclusive, end EXCLUSIVE; te == 0.0 means no trim),
 /// polled on the same every-sync rule via SynthHostV1::load_trim.
 struct Buf {
     ptr: usize,
@@ -112,6 +178,7 @@ struct Buf {
     rate: f64,
     lst: f64,
     lend: f64,
+    lxf: u32,
     ts: f64,
     te: f64,
     data: std::rc::Rc<std::vec::Vec<f32>>,
@@ -146,6 +213,11 @@ struct Voice {
     // te == 0.0 = no trim → start 0 and the stop check is skipped).
     ts: f64,
     te: f64,
+    // v195: sized seam crossfade (frames; 0.0 = hard wrap — OFF, mode 0,
+    // too-short region) and its curve id (§ 3 id space), both snapshotted
+    // from the cache + map mode at note_on like lst/lend.
+    seam: f64,
+    seam_curve: u32,
     buf: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -157,13 +229,22 @@ struct Sampler {
     asset: i32,
     root: f64,
     // Last EFFECTIVE map seen (change detection; raw order = host order).
+    // v188: `raw_bits` holds the FULL map word (mode | curve << 8 |
+    // exists<<31) — the compare is bits, so a curve change re-pushes
+    // state exactly like a mode change does (SAMPLER-XFADE.md § 3).
     raw: [u64; MAX_SLOTS],
     raw_n: usize,
-    raw_mode: u32,
+    raw_bits: u32,
     has_map: bool,
     // Effective slots, SORTED ascending by root (params fallback merged).
     slots: std::vec::Vec<Slot>,
     mode: u32,
+    // v188: the selected crossfade curve id (bits 8..15; see xf_weights).
+    curve: u32,
+    // v193: the selected CUSTOM curve's node table as published by the
+    // host (normalized at publish: sorted, endpoint-exact — see the
+    // load_xf ABI doc). Empty = no custom table (degrade to linear).
+    xf: std::vec::Vec<XfNodeV1>,
     cache: std::collections::BTreeMap<u32, Buf>,
     bend_st: f64, // v100: pitch bend (roll GLIDE lane), semitones
     // v183: monotonic press id — one increment per note_on CALL; every
@@ -185,10 +266,12 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
         root: 48.0,
         raw: [0u64; MAX_SLOTS],
         raw_n: 0,
-        raw_mode: 0,
+        raw_bits: 0,
         has_map: false,
         slots: std::vec::Vec::new(),
         mode: 0,
+        curve: 0,
+        xf: std::vec::Vec::new(),
         cache: std::collections::BTreeMap::new(),
         voices: core::array::from_fn(|_| Voice {
             on: false,
@@ -205,6 +288,8 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
             lend: 0.0,
             ts: 0.0,
             te: 0.0,
+            seam: 0.0,
+            seam_curve: 0,
             buf: std::rc::Rc::new(std::vec::Vec::new()),
         }),
         next: 0,
@@ -238,6 +323,20 @@ fn sync_map(s: &mut Sampler) {
         .min(MAX_SLOTS);
     let has_map = bits & 0x8000_0000 != 0;
     let mode = bits & 0xFF;
+    // v188: the crossfade curve id rides bits 8..15 (SAMPLER-XFADE.md § 3).
+    let curve = (bits >> 8) & 0xFF;
+    // v193: poll the custom crossfade node table BEFORE any early return
+    // — an in-place library EDIT keeps the map bits identical, so the
+    // table needs its own change-detect (§ 5; the host published it
+    // normalized, capped by XF_MAX_NODES < the buffer below).
+    {
+        let mut xn = [XfNodeV1::default(); 64];
+        let nx = ((host.load_xf)(xn.as_mut_ptr(), 64u32) as usize).min(64);
+        if nx != s.xf.len() || s.xf.iter().zip(xn.iter()).any(|(a, b)| a != b) {
+            s.xf.clear();
+            s.xf.extend_from_slice(&xn[..nx]);
+        }
+    }
     // Effective slot list: the map if the track has one, else the legacy
     // params as a single slot.
     let mut eff = [0u64; MAX_SLOTS];
@@ -250,7 +349,9 @@ fn sync_map(s: &mut Sampler) {
         eff[0] = ((s.asset as u64) << 16) | (127u64 << 8) | ((s.root as u64) & 0xFF);
         en = 1;
     }
-    if en == s.raw_n && mode == s.raw_mode && has_map == s.has_map && eff[..en] == s.raw[..en] {
+    // v188: FULL-word compare (mode + curve + exists bit) — selecting a
+    // new curve must re-push state exactly like selecting a new mode.
+    if en == s.raw_n && bits == s.raw_bits && eff[..en] == s.raw[..en] {
         // Same set in the same order (the host publishes stably) — only
         // the asset CONTENTS under it may have moved.
         sync_bufs(s);
@@ -276,9 +377,10 @@ fn sync_map(s: &mut Sampler) {
     });
     s.slots = slots;
     s.mode = mode;
+    s.curve = curve;
     s.raw[..en].copy_from_slice(&eff[..en]);
     s.raw_n = en;
-    s.raw_mode = mode;
+    s.raw_bits = bits;
     s.has_map = has_map;
     // Drop cache entries no slot references anymore, then refresh all.
     let want: std::collections::BTreeMap<u32, ()> =
@@ -306,24 +408,30 @@ fn sync_bufs(s: &mut Sampler) {
         }
         // v187: the loop region is polled on EVERY sync, not only when
         // the buffer moves — toggling the loop or dragging the region
-        // leaves the sample bytes exactly as they were. v190: the trim
-        // window follows the same rule (same values, same reason).
+        // leaves the sample bytes exactly as they were.
         let mut ls = 0.0;
         let mut le = 0.0;
         if (host.load_loop)(id, &mut ls, &mut le) != 1 {
             ls = 0.0;
             le = 0.0;
         }
+        // v190: the trim window is polled on the same every-sync rule
+        // (same values, same reason).
         let mut tstart = 0.0;
         let mut tend = 0.0;
         if (host.load_trim)(id, &mut tstart, &mut tend) != 1 {
             tstart = 0.0;
             tend = 0.0;
         }
+        // v195: seam curve id polled with the region (same live-edit
+        // reason). Meaningless while the region is OFF — the voice only
+        // consults it behind `lend > lst`, so 0 = linear is safe here.
+        let lxf = if ls < le { (host.load_loop_xf)(id) } else { 0 };
         if ptr == known.0 && info.len == known.1 {
             if let Some(b) = s.cache.get_mut(&id) {
                 b.lst = ls;
                 b.lend = le;
+                b.lxf = lxf;
                 b.ts = tstart;
                 b.te = tend;
             }
@@ -347,6 +455,7 @@ fn sync_bufs(s: &mut Sampler) {
                 rate,
                 lst: ls,
                 lend: le,
+                lxf,
                 ts: tstart,
                 te: tend,
                 data: std::rc::Rc::new(data),
@@ -362,13 +471,103 @@ fn vel_gain(note_vel: u8, rec_vel: u8) -> f64 {
     (note_vel as f64 / (rec_vel.max(1) as f64)).min(4.0)
 }
 
+/// v188 (SAMP-XF-1): the in-script duplicate of the host `src/xfcurve.rs`
+/// table (scripts compile standalone and cannot import host modules;
+/// SAMPLER-XFADE.md § 2: both sides agree to ≤1 ulp on non-linear arms,
+/// and the linear arm returns `t` / `1 − t` VERBATIM so the default
+/// reproduces the pre-series engine bit-for-bit, § 6). Every arm is
+/// endpoint-exact (f(0)=0, f(1)=1) and monotonic; `sine` is the ONLY
+/// equal-power pair (its complement is cos — the others are constant-sum
+/// by law). v193 (SAMP-XF-3): id 255 evaluates the host-published node
+/// table through `xf_custom` below; a degenerate table (or n == 0 —
+/// nothing published) degrades to linear, and so does any unknown id
+/// — never a panic, never silence (§ 4).
+fn xf_weights(curve: u32, xf: &[XfNodeV1], t: f64) -> (f64, f64) {
+    match curve {
+        1 => {
+            let a = std::f64::consts::FRAC_PI_2 * t;
+            (a.cos(), a.sin())
+        }
+        2 => {
+            let h = (1.0 - (std::f64::consts::PI * t).cos()) * 0.5;
+            (1.0 - h, h)
+        }
+        3 | 4 => {
+            // e⁴ − 1 from the SAME expression the numerator uses, so
+            // t = 1 divides a value by itself: exactly 1.0 (endpoint law).
+            let den = 4.0f64.exp() - 1.0;
+            let h = if curve == 3 {
+                ((4.0 * t).exp() - 1.0) / den
+            } else {
+                1.0 - ((4.0 * (1.0 - t)).exp() - 1.0) / den
+            };
+            (1.0 - h, h)
+        }
+        255 => match xf_custom(xf, t) {
+            Some(h) => (1.0 - h, h),
+            None => (1.0 - t, t),
+        },
+        _ => (1.0 - t, t),
+    }
+}
+
+/// v193: f64 duplicate of the automation curvature law (`warp`) — the
+/// script runtime is a separate compilation unit, so the math must live
+/// here (same idiom as `vel_gain`, SAMPLER-XFADE.md § 1/§ 5).
+fn warp_f64(c: f64, u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    let c = c.clamp(-1.0, 1.0);
+    if c >= 0.0 {
+        1.0 - (1.0 - u).powf(1.0 + 2.0 * c)
+    } else {
+        u.powf(1.0 - 2.0 * c)
+    }
+}
+
+/// v193 (SAMP-XF-3): evaluate the host-published custom node table at
+/// blend position `t` — the in-script duplicate of the host's
+/// `xfcurve::eval_custom` (binary search for the first node at/after
+/// `t`, exact hit returns the node value, segment warp through
+/// `warp_f64` with `b.c`). The table arrives normalized (sorted,
+/// endpoints exact); any degenerate input — fewer than 2 nodes or a
+/// non-finite field — returns None so the caller degrades to linear
+/// (§ 4). Allocation-free, RT-safe.
+fn xf_custom(xf: &[XfNodeV1], t: f64) -> Option<f64> {
+    if xf.len() < 2 {
+        return None;
+    }
+    if xf.iter().any(|n| !(n.t.is_finite() && n.v.is_finite() && n.c.is_finite())) {
+        return None;
+    }
+    let t = t.clamp(0.0, 1.0);
+    let hi = match xf.binary_search_by(|n| (n.t as f64).partial_cmp(&t).unwrap_or(core::cmp::Ordering::Equal)) {
+        Ok(i) => return Some(xf[i].v as f64),
+        Err(i) => i,
+    };
+    if hi == 0 {
+        return Some(xf[0].v as f64);
+    }
+    if hi >= xf.len() {
+        return Some(xf[xf.len() - 1].v as f64);
+    }
+    let a = xf[hi - 1];
+    let b = xf[hi];
+    let span = b.t as f64 - a.t as f64;
+    if span <= 0.0 {
+        return Some(b.v as f64);
+    }
+    let u = ((t - a.t as f64) / span).clamp(0.0, 1.0);
+    let k = warp_f64(b.c as f64, u);
+    Some(a.v as f64 + (b.v as f64 - a.v as f64) * k)
+}
+
 /// Start one voice on slot `idx` transposed to `note`, scaled by `w`.
 /// All voices started by ONE `note_on` call share its press id `pid` and
 /// the channel `ch` (v183 release identity).
 fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, pid: u64) {
     let slot = s.slots[idx];
-    let (buf, lst, lend, ts, te) = match s.cache.get(&slot.asset) {
-        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend, b.ts, b.te),
+    let (buf, lst, lend, ts, te, lxf, brate) = match s.cache.get(&slot.asset) {
+        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend, b.ts, b.te, b.lxf, b.rate),
         _ => return,
     };
     let mut vi = None;
@@ -415,6 +614,22 @@ fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, p
     v.lend = lend;
     v.ts = ts;
     v.te = te;
+    // v195: size the seam crossfade once per note (rule documented at
+    // SEAM_XF_*). Hard-cutoff mode 0 never crossfades anywhere (§ 7),
+    // so the seam stays inert there — that mode's render is bit-exact
+    // v187 REGARDLESS of the curve fields (pinned).
+    let span = (lend - lst).max(0.0);
+    v.seam = if s.mode != 0 && span >= SEAM_XF_MIN_SPAN {
+        let xf = (SEAM_XF_FRAC * span).min(SEAM_XF_MAX_MS * brate / 1000.0);
+        if xf >= SEAM_XF_MIN_FRAMES && xf < span {
+            xf
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    v.seam_curve = lxf;
     v.buf = buf;
 }
 
@@ -468,7 +683,11 @@ fn crossfade_layers(s: &Sampler, i: usize, vel: u8) -> std::vec::Vec<(usize, f64
     match (lo, hi) {
         (Some((lv, jl)), Some((hv, jh))) => {
             let t = ((v - lv) as f64 / (hv - lv) as f64).clamp(0.0, 1.0);
-            std::vec![(jl, 1.0 - t), (jh, t)]
+            // v188: the blend fraction runs through the selected curve
+            // (§ 3: each axis evaluates its own t through the same
+            // table). The linear arm returns the exact old (1 − t, t).
+            let (w_lo, w_hi) = xf_weights(s.curve, &s.xf, t);
+            std::vec![(jl, w_lo), (jh, w_hi)]
         }
         (Some((_, j)), None) | (None, Some((_, j))) => std::vec![(j, 1.0)],
         (None, None) => std::vec![(i, 1.0)],
@@ -516,13 +735,18 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, ch: u8, note: u8, vel: u8) {
             }
             (Some(i), Some(j)) => {
                 let span = sm.slots[j].root - sm.slots[i].root;
-                let w_hi = if span > 1e-6 {
+                let t = if span > 1e-6 {
                     ((n - sm.slots[i].root) / span).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
+                // v188: the root axis runs its fraction through the
+                // selected curve (linear → bit-identical to pre-series;
+                // the exact-root and out-of-range branches above stay
+                // weight-1.0 arms, immune to the curve by endpoint law).
+                let (w_lo, w_hi) = xf_weights(sm.curve, &sm.xf, t);
                 for (k, w) in crossfade_layers(sm, i, vel) {
-                    let ww = (1.0 - w_hi) * w;
+                    let ww = w_lo * w;
                     if ww > 0.0 {
                         start_voice(sm, k, ch, note, vel, ww, pid);
                     }
@@ -628,9 +852,15 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
     // offline export bounces alike). One extra f64 mul per releasing
     // voice per sample — RT-safe.
     let rel_step = (-1.0f64 / (RELEASE_TAU * sm.sr)).exp();
+    // v195: the seam blend evaluates xf_weights per sample, which needs
+    // v193's custom table ALONGSIDE the mutable voice walk — take the
+    // two field borrows disjointly once per block (Rust per-field
+    // splitting; both are stable for the whole block, sync_map already
+    // ran, RT has no other writers).
+    let (voices, xf_tbl) = (&mut sm.voices, &*sm.xf);
     for k in 0..n {
         let mut acc = 0.0f64;
-        for v in &mut sm.voices {
+        for v in voices.iter_mut() {
             if !v.on {
                 continue;
             }
@@ -651,17 +881,44 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
             let frac = v.pos - i as f64;
             let a = buf[i] as f64;
             let b = buf[i + 1] as f64;
-            acc += (a + (b - a) * frac) * v.vel * v.rel * (1.0 + 0.5 * v.press);
+            let mut smp = a + (b - a) * frac;
+            // v195: seam crossfade window (rule + scheme docs at
+            // SEAM_XF_*). LOW = the tail read we just did (continuous
+            // from the solo run), HIGH = the head from `lst` read
+            // ahead in lockstep. `pos` is always < lend at this point
+            // (the wrap below ran on the previous advance), so u is in
+            // [0,1) and the head read stays inside the region.
+            if v.seam > 0.0 {
+                let s0 = v.lend - v.seam;
+                if v.pos >= s0 {
+                    let u = (v.pos - s0) / v.seam;
+                    let (w_lo, w_hi) = xf_weights(v.seam_curve, xf_tbl, u);
+                    let hp = v.lst + (v.pos - s0);
+                    let j = hp as usize;
+                    let hf = hp - j as f64;
+                    let head = if j + 1 < buf.len() {
+                        let c = buf[j] as f64;
+                        c + (buf[j + 1] as f64 - c) * hf
+                    } else {
+                        buf[j] as f64
+                    };
+                    smp = w_lo * smp + w_hi * head;
+                }
+            }
+            acc += smp * v.vel * v.rel * (1.0 + 0.5 * v.press);
             v.pos += v.rate * bend_ratio;
             // v187: loop wrap. `lend` is the host-clamped exclusive
             // boundary (OFF voices keep lend == 0.0 and never enter —
             // the OFF render stays byte-identical). Subtracting the
             // exact span survives pitch rates past one frame; the voice
             // keeps wrapping while it lives, release ramp included.
+            // v195: with a sized seam the step is span - xf — that is
+            // what lands the voice at `lst + xf` (the head blend
+            // already consumed) and keeps the seam continuous.
             if v.lend > v.lst {
-                let span = v.lend - v.lst;
+                let step = (v.lend - v.lst) - v.seam;
                 while v.pos >= v.lend {
-                    v.pos -= span;
+                    v.pos -= step;
                 }
             }
             if v.releasing {
