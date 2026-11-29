@@ -73065,7 +73065,7 @@ mod tests {
         );
         assert_eq!(
             app.status,
-            format!("sampler map: xf curve \u{b7} cosine"),
+            "sampler map: xf curve \u{b7} cosine",
             "exact echo-on-action string (same seam shape as the mode chips)"
         );
         let bits = inst.map_bits();
