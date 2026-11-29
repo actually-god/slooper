@@ -74732,8 +74732,7 @@ mod tests {
         let lbl = galley_at_last(app, ctx, "seam curve \u{b7}").expect("seam label").center();
         let row = match galley_centers(app, ctx, want, true)
             .into_iter()
-            .filter(|p| p.y > lbl.y + 6.0 && p.y < lbl.y + 320.0 && p.x < lbl.x + 260.0)
-            .next()
+            .find(|p| p.y > lbl.y + 6.0 && p.y < lbl.y + 320.0 && p.x < lbl.x + 260.0)
         {
             Some(p) => p,
             None => {
@@ -74870,7 +74869,10 @@ mod tests {
         // weight law's mid is sin(pi/4) = 0.7071 (both sides at 70.7 %
         // = power-1 — that IS equal power; v194's 0.5 mid was LINEAR).
         let sin = v198_seam_mid_level(&mut app, &ctx);
-        assert!((sin - 0.7071).abs() < 0.05, "sine seam mid is the equal-power 0.707: {sin}");
+        assert!(
+            (sin - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.05,
+            "sine seam mid is the equal-power sqrt(0.5): {sin}"
+        );
         v198_seam_pick(&mut app, &ctx, "sine", "exp in");
         assert_eq!(app.sample_edits[&key].loop_xf_curve, 3, "pick lands in the record");
         assert!(
