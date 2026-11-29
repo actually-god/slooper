@@ -200,6 +200,24 @@ pub fn set_host_loops(loops: Arc<Vec<HostLoop>>) {
     }
 }
 
+/// v190 (card t_22ddd221): per-asset attack/tail trim (SAMP-LP-2),
+/// published by the UI in the same push as [`HostLoop`]. Milliseconds at
+/// the table rate; ALL interpretation and clamping lives in
+/// [`trim_window`] (single authority, unit-tested).
+#[derive(Clone, Copy, Default)]
+pub struct HostTrim {
+    pub attack_ms: f32,
+    pub tail_ms: f32,
+}
+
+static HOST_TRIMS: RwLock<Option<Arc<Vec<HostTrim>>>> = RwLock::new(None);
+
+pub fn set_host_trims(trims: Arc<Vec<HostTrim>>) {
+    if let Ok(mut t) = HOST_TRIMS.write() {
+        *t = Some(trims);
+    }
+}
+
 /// Fill `start`/`end` with the loop region of asset `id` in FRAMES into
 /// the exact buffer `load_asset` serves, end EXCLUSIVE; 1 = loop, 0 =
 /// off/unknown/unloopable. All clamping lives here (single authority,
@@ -244,14 +262,24 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     let raw_e = if h.end_ms > 0.0 { h.end_ms as f64 * fpm } else { n1 };
     let mut e = if raw_e.is_finite() { raw_e } else { n1 }.clamp(0.0, n1);
     let mut s = if h.start_ms.is_finite() { (h.start_ms as f64 * fpm).max(0.0) } else { 0.0 };
+    // v190 (card t_22ddd221): the trim window is the harder boundary —
+    // the loop can neither start before the attack offset nor reach into
+    // the cut tail. No trim answers (0.0, n1), so the default path stays
+    // byte-identical to the pre-v190 clamp.
+    let (ta, te) = trim_window(id, len).unwrap_or((0.0, n1));
+    e = e.min(te);
     if s > e {
         s = e; // a backwards span is not a loop — fold start into end...
     }
+    if s < ta {
+        s = ta;
+    }
     if e - s < MIN_LOOP_FRAMES {
         // ...then widen forward, pulling back at the tail so the floor
-        // holds without ever leaving [0, n1].
-        e = (s + MIN_LOOP_FRAMES).min(n1);
-        s = (e - MIN_LOOP_FRAMES).max(0.0);
+        // holds without ever leaving the window [ta, te] (te - ta >=
+        // MIN by trim_window, so the widen always lands legally).
+        e = (s + MIN_LOOP_FRAMES).min(te);
+        s = (e - MIN_LOOP_FRAMES).max(ta);
     }
     unsafe {
         *start = s;
@@ -310,6 +338,82 @@ extern "C" fn host_tune_key(note: u8) -> f64 {
     crate::tune::tune_key(note)
 }
 
+/// v190 (card t_22ddd221): the EFFECTIVE attack/tail trim window of
+/// asset `id` in FRAMES into the `load_asset` buffer — start inclusive,
+/// end exclusive, the same boundary convention as [`host_load_loop`].
+/// Single clamp authority (unit-tested): ms→frames at the table rate,
+/// the tail never cuts below `MIN_LOOP_FRAMES` playable frames, the
+/// attack never eats the remaining window, negatives and non-finite
+/// inputs fold to 0, and a window that folds back to the full buffer is
+/// reported untouched (`None`) so every default path stays byte-exact.
+/// Callers substitute `(0.0, len - 1.0)` — `host_load_loop` does exactly
+/// that to fold the loop region into the window.
+pub fn trim_window(id: u32, len: usize) -> Option<(f64, f64)> {
+    let h = {
+        let Ok(t) = HOST_TRIMS.read() else {
+            return None;
+        };
+        match t.as_ref().and_then(|v| v.get(id as usize)).copied() {
+            Some(h) if h.attack_ms != 0.0 || h.tail_ms != 0.0 => h,
+            _ => return None,
+        }
+    };
+    let rate = HOST_TABLE
+        .read()
+        .ok()
+        .and_then(|t| t.as_ref().map(|(_, r)| *r))
+        .unwrap_or(48_000)
+        .max(1) as f64;
+    let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
+    if n1 < MIN_LOOP_FRAMES {
+        return None; // cannot hold the floor window at all
+    }
+    let fpm = rate / 1000.0;
+    let tail = if h.tail_ms.is_finite() {
+        (h.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
+    } else {
+        0.0
+    };
+    let e = n1 - tail;
+    let atk = if h.attack_ms.is_finite() { (h.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
+    let s = atk.min(e - MIN_LOOP_FRAMES);
+    if s == 0.0 && e == n1 {
+        return None; // the trims folded away: the asset plays untouched
+    }
+    Some((s, e))
+}
+
+/// Script-facing query ([`SynthHostV1::load_trim`]): 1 with the clamped
+/// window frames (`start` inclusive, `end` EXCLUSIVE), 0 = play through.
+/// Every clamp lives in [`trim_window`]; the script side is a branch skip.
+extern "C" fn host_load_trim(id: u32, start: *mut f64, end: *mut f64) -> u8 {
+    if start.is_null() || end.is_null() {
+        return 0;
+    }
+    let len = {
+        let Ok(t) = HOST_TABLE.read() else {
+            return 0;
+        };
+        let Some((table, _)) = t.as_ref() else {
+            return 0;
+        };
+        match table.get(id as usize) {
+            Some(d) if !d.is_empty() => d.len(),
+            _ => return 0,
+        }
+    };
+    match trim_window(id, len) {
+        Some((s, e)) => {
+            unsafe {
+                *start = s;
+                *end = e;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
 /// The host vtable handed to every synth `create`.
 pub static HOST: SynthHostV1 = SynthHostV1 {
     abi: SLOOPER_SYNTH_ABI,
@@ -317,6 +421,7 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_map: host_load_map,
     tune_key: host_tune_key,
     load_loop: host_load_loop,
+    load_trim: host_load_trim,
     load_xf: host_load_xf,
     load_loop_xf: host_load_loop_xf,
 };
@@ -3997,6 +4102,246 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             "the bundled sampler no longer polls load_loop"
         );
     }
+
+
+    // ===================== v190 acceptance pins (SAMP-LP-2) =====================
+    //
+    // Attack/tail trim: the per-asset trim window (SampleEdit.attack_offset_ms
+    // / tail_cut_ms) reaches the bundled sampler through
+    // SynthHostV1::load_trim — start frame inclusive, stop frame EXCLUSIVE,
+    // clamped ONCE by `trim_window` (single authority). A voice starts at
+    // `start`, dies when its position reaches `end`, and the loop region
+    // is folded INTO the window (`host_load_loop`), so a loop can never
+    // reach into the cut tail. The default (offsets 0 / table missing)
+    // renders byte-identical to the pre-v190 sampler (card t_22ddd221).
+    //
+    // HOST_TRIMS is a process global like v187's HOST_LOOPS: every pin
+    // publishes BOTH tables it reads up front and resets them to empty
+    // when it ends, so no pin inherits a stale window.
+
+    /// The trim host-query, as a script would call it.
+    fn v190_trim_query(id: u32) -> Option<(f64, f64)> {
+        let (mut a, mut b) = (f64::NAN, f64::NAN);
+        if (HOST.load_trim)(id, &mut a, &mut b) == 1 {
+            Some((a, b))
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn v190_host_trim_ms_to_frames_and_clamps() {
+        let table = |n: usize| -> Arc<Vec<Arc<[f32]>>> {
+            Arc::new(vec![Arc::from(vec![0.0f32; n])])
+        };
+        let q = |atk: f32, tail: f32| {
+            set_host_trims(Arc::new(vec![HostTrim { attack_ms: atk, tail_ms: tail }]));
+            v190_trim_query(0)
+        };
+        set_host_assets(table(4801), 48_000); // 100 ms + 1 frame
+        // Defaults answer untouched (the branch-skip that keeps the
+        // render byte-identical), explicit and table-missing alike.
+        assert_eq!(q(0.0, 0.0), None, "zero trims must answer untouched");
+        set_host_trims(Arc::new(vec![]));
+        assert_eq!(v190_trim_query(0), None, "missing entry must answer untouched");
+        assert_eq!(v190_trim_query(9), None, "unknown id must answer untouched");
+        // 5/10 ms @48k = frames 240/480: window = [240, 4800-480).
+        assert_eq!(q(5.0, 10.0), Some((240.0, 4320.0)), "ms->frames at table rate");
+        // Negative offsets fold to untouched, never to a wrap-around.
+        assert_eq!(q(-50.0, -5.0), None, "negative trims fold to untouched");
+        // Attack past the buffer end leaves the floor window at the tail...
+        assert_eq!(q(1000.0, 0.0), Some((4768.0, 4800.0)), "attack clamps to window floor");
+        // ...and a tail cut past it leaves the floor window at the head.
+        assert_eq!(q(0.0, 1000.0), Some((0.0, 32.0)), "tail clamps to window floor");
+        // A non-finite field folds to 0 (that offset inactive) while the
+        // finite field still applies — never NaN, never total rejection.
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: f32::NAN, tail_ms: 10.0 }]));
+        let r = v190_trim_query(0).expect("NaN attack must be folded, not rejected");
+        assert_eq!(r, (0.0, 4320.0), "NaN attack folds to 0, tail applies: {r:?}");
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 5.0, tail_ms: f32::INFINITY }]));
+        let r = v190_trim_query(0).expect("inf tail must be folded, not rejected");
+        assert_eq!(r, (240.0, 4800.0), "inf tail folds to 0, attack applies: {r:?}");
+        // A buffer that cannot hold MIN_LOOP_FRAMES + the interp frame is
+        // never trimmed.
+        set_host_assets(table(33), 48_000);
+        assert_eq!(q(0.0, 0.1), None, "len 33 has no trim room beyond the floor");
+        set_host_assets(table(32), 48_000);
+        assert_eq!(q(0.0, 0.1), None, "len 32 cannot be trimmed");
+        set_host_assets(table(0), 48_000);
+        assert_eq!(q(1.0, 1.0), None, "empty buffer cannot be trimmed");
+        set_host_trims(Arc::new(vec![]));
+    }
+
+    #[test]
+    fn v190_host_loop_clamped_into_trim_window() {
+        let table = |n: usize| -> Arc<Vec<Arc<[f32]>>> {
+            Arc::new(vec![Arc::from(vec![0.0f32; n])])
+        };
+        set_host_assets(table(4801), 48_000);
+        // Attack 20 ms + tail 40 ms @48k -> window [960, 2880).
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 20.0, tail_ms: 40.0 }]));
+        // A whole-buffer loop (sentinel end) folds into the window: the
+        // loop neither starts inside the attack nor reaches the cut tail.
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
+        assert_eq!(
+            v187_query(0),
+            Some((960.0, 2880.0)),
+            "loop must not extend into attack region or cut tail"
+        );
+        // A loop sitting entirely past the cut tail is pulled onto the
+        // window tail (floor span, inside the window).
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 90.0, end_ms: 100.0, ..Default::default() }]));
+        let r = v187_query(0).expect("out-of-window loop must be guarded, not rejected");
+        assert!(
+            r.0 >= 960.0 && r.1 <= 2880.0 && r.1 - r.0 >= MIN_LOOP_FRAMES && r.1 > r.0,
+            "out-of-window loop folds into window: {r:?}"
+        );
+        assert_eq!(r, (2848.0, 2880.0), "exact window-tail fold");
+        // A loop starting inside the attack region starts at the window
+        // head (the skipped head can never be looped back to).
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 25.0, ..Default::default() }]));
+        assert_eq!(v187_query(0), Some((960.0, 1200.0)), "loop start lifted to attack start");
+        // Loop OFF still answers OFF — the trim is orthogonal to looping.
+        set_host_loops(Arc::new(vec![HostLoop { on: false, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
+        assert_eq!(v187_query(0), None, "loop OFF must stay OFF despite the trim");
+        // No trim: every pre-v190 loop value is byte-identical.
+        set_host_trims(Arc::new(vec![]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
+        assert_eq!(v187_query(0), Some((0.0, 4800.0)), "no-trim sentinel unchanged");
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 10.0, end_ms: 25.0, ..Default::default() }]));
+        assert_eq!(v187_query(0), Some((480.0, 1200.0)), "no-trim region unchanged");
+        set_host_loops(Arc::new(vec![]));
+    }
+
+    /// Asset 0 = a ramp whose frame k holds value k: at rate 1.0 EVERY
+    /// output sample names the frame it played, so start-frame selection
+    /// and the effective end are frame-exact assertions, no DSP stats.
+    fn v190_ramp(n: usize) -> Arc<[f32]> {
+        (0..n).map(|i| i as f32).collect()
+    }
+
+    /// Render 240 ms of a held note (60 @127) over the ramp asset in a
+    /// FRESH instance: map root 60 + asset rate == instance rate + gain
+    /// param 1.0 => voice rate exactly 1.0 and output exactly the frame
+    /// value (no gain math touched).
+    fn v190_render_held(reg: &Registry) -> Vec<f32> {
+        let inst = reg
+            .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+            .expect("sampler instance");
+        inst.set_map(&[(0, 60, 127)], 0);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
+        let mut out = vec![0f32; 24_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    /// Today's default render, stated independently of the code under
+    /// test: frame k sounds at sample k, the voice dies at `len - 1`
+    /// (the interpolation-pair bound), then silence.
+    fn v190_assert_baseline(x: &[f32]) {
+        for (k, &v) in x.iter().enumerate().take(4800) {
+            assert_eq!(v, k as f32, "untouched render must play frame {k}");
+        }
+        for (k, &v) in x.iter().enumerate().skip(4800) {
+            assert_eq!(v, 0.0, "untouched one-shot must be silent past {k}");
+        }
+    }
+
+    #[test]
+    fn v190_sampler_trim_start_and_end_are_frame_exact() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v190_ramp(4801)]), 48_000);
+        set_host_trims(Arc::new(vec![]));
+        let full = v190_render_held(&reg);
+        v190_assert_baseline(&full);
+        // Attack 10 ms + tail 20 ms @48k = window [480, 3840).
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 10.0, tail_ms: 20.0 }]));
+        let cut = v190_render_held(&reg);
+        set_host_trims(Arc::new(vec![]));
+        // Start-frame selection: the voice's FIRST sample is frame 480 —
+        // the attack region never sounds (full[0] is frame 0: non-vacuity).
+        assert_eq!(cut[0], 480.0, "voice must start at the attack frame");
+        for (k, &v) in cut.iter().enumerate().take(3840 - 480) {
+            assert_eq!(v, (480 + k) as f32, "trimmed render must play window frame {}", 480 + k);
+        }
+        // Effective end: frame 3840 (the first cut frame) NEVER sounds.
+        for (k, &v) in cut.iter().enumerate().skip(3840 - 480) {
+            assert_eq!(v, 0.0, "tail cut must silence past frame 3840 @{k}");
+        }
+        assert_ne!(full[3840], 0.0, "non-vacuity: the untouched render reaches that frame");
+    }
+
+    #[test]
+    fn v190_sampler_trim_zero_table_bit_exact() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v190_ramp(4801)]), 48_000);
+        set_host_trims(Arc::new(vec![]));
+        let none = v190_render_held(&reg);
+        v190_assert_baseline(&none);
+        // Populated table, zero entries: must render byte-identical to
+        // an empty table (the host answers untouched).
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 0.0, tail_ms: 0.0 }]));
+        let zero = v190_render_held(&reg);
+        // Negative entries fold to untouched the same way.
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: -5.0, tail_ms: -2.0 }]));
+        let neg = v190_render_held(&reg);
+        set_host_trims(Arc::new(vec![]));
+        assert_eq!(zero, none, "zero trims must be byte-identical to no table entry");
+        assert_eq!(neg, none, "negative trims must be byte-identical to no table entry");
+    }
+
+    #[test]
+    fn v190_sampler_loop_wraps_inside_trim_window() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v190_ramp(4801)]), 48_000);
+        // Window [480, 3840): span 3360. Loop ON with the sentinel
+        // region — the host folds it into the window, so every wrap
+        // lands exactly on 480.
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 10.0, tail_ms: 20.0 }]));
+        set_host_loops(Arc::new(vec![HostLoop { on: true, start_ms: 0.0, end_ms: 0.0, ..Default::default() }]));
+        let out = v190_render_held(&reg);
+        set_host_loops(Arc::new(vec![]));
+        set_host_trims(Arc::new(vec![]));
+        for (k, &v) in out.iter().enumerate() {
+            assert_eq!(v, (480 + (k % 3360)) as f32, "loop must wrap inside [480,3840) @{k}");
+        }
+        // The frame values PROVE the loop never reached into the cut
+        // tail: no output sample ever played frame 3840 or beyond.
+        assert!(out.iter().all(|&v| (480.0..3840.0).contains(&v)), "loop frames stay inside the window");
+    }
+
+    #[test]
+    fn v190_api_contract_load_trim_documented() {
+        // The contract file must ship the exact callable signature and
+        // the sampler must actually poll it AND apply the stop gate
+        // (doc-pins are code-form, read from the SCRIPT files, so no
+        // self-matching literals).
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let api = std::fs::read_to_string(root.join("synths").join("synth_api.rs")).unwrap();
+        let script = std::fs::read_to_string(root.join("synths").join("sampler.rs")).unwrap();
+        assert!(
+            api.contains("pub load_trim: extern \"C\" fn(id: u32, start: *mut f64, end: *mut f64) -> u8"),
+            "synth_api.rs lost the load_trim field declaration"
+        );
+        assert!(
+            script.contains("(host.load_trim)(id, &mut tstart, &mut tend)"),
+            "the bundled sampler no longer polls load_trim"
+        );
+        assert!(
+            script.contains("v.te > 0.0 && v.pos >= v.te"),
+            "the bundled sampler no longer applies the trim stop gate"
+        );
+    }
+
 
     // ---- v188 (SAMP-XF-1): curve-driven crossfade engine pins -------
     //

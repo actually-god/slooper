@@ -149,6 +149,24 @@ pub struct SynthHostV1 {
     /// `load_asset`; call it whenever you poll the rack, since the
     /// region can change while the buffer bytes stay identical.
     pub load_loop: extern "C" fn(id: u32, start: *mut f64, end: *mut f64) -> u8,
+    /// v190 (card t_22ddd221): the attack/tail trim of rack asset `id`
+    /// (the sample-edit window's `attack_offset_ms` / `tail_cut_ms`).
+    /// Fills `*start` with the FIRST frame a voice plays (the attack
+    /// offset — leading silence/click is skipped) and `*end` with the
+    /// frame playback stops AT (end EXCLUSIVE — frame `end` and everything
+    /// after it never sounds; that is the tail cut), and returns 1.
+    /// Returns 0 when the asset plays through untouched (both offsets 0,
+    /// the id is unknown, or the buffer is too short to trim). The host
+    /// has ALREADY clamped: `0 <= start < end <= len - 1` and
+    /// `end - start >= 32` frames, and a `load_loop` region for the same
+    /// id is clamped INSIDE this window, so a looping voice can never
+    /// leave it. A script that trims starts its voices at `start` and
+    /// silences a voice when its position reaches `end`; when this
+    /// returns 0 it must behave exactly as if it had never asked. Valid
+    /// synchronously inside any callback, like `load_asset`; call it
+    /// whenever you poll the rack, since the offsets can change while
+    /// the buffer bytes stay identical.
+    pub load_trim: extern "C" fn(id: u32, start: *mut f64, end: *mut f64) -> u8,
     /// v195 (card t_0743a172): the LOOP-SEAM crossfade curve id for
     /// rack asset `id` (the sample-edit loop section's seam-shape
     /// selection, docs/SAMPLER-XFADE.md § 7). Returns the curve id
