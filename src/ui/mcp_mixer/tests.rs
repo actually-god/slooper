@@ -262,6 +262,7 @@ fn v110_mcp_chain_slot_insert_shifts_pending() {
         open_rx: Some(rx),
         program: None,
         bypass: false,
+        sc_srcs: 0,
     });
     app.vst_pending_gui.push((0, 0));
     // Script into slot 0: the loading row must follow it (shift to 1),
@@ -530,6 +531,7 @@ fn v115_mcp_reloc_remaps_targets() {
         open_rx: Some(rx),
         program: None,
         bypass: false,
+        sc_srcs: 0,
     });
     app.vst_pending_gui.push((0, 0));
     let dir = std::env::temp_dir().join("sp-uity-v115reloc").join("auto");
