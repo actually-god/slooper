@@ -137,10 +137,13 @@ pub struct SampleEdit {
     #[serde(default = "default_loop_xf")]
     pub loop_xf_curve: u8,
     /// v195: library name of the custom seam curve — used ONLY when
-    /// `loop_xf_curve == 255`, resolved against the track's
-    /// `SamplerMapSave.xf_curves` (§ 7's reuse of § 4's pair). Persisted
-    /// from here on so the selection survives before that resolution
-    /// lands; empty / dangling ⇒ linear.
+    /// `loop_xf_curve == 255`, targeting the track's
+    /// `SamplerMapSave.xf_curves` (§ 7's reuse of § 4's pair). Until a
+    /// per-seam name-resolution transport lands, 255 at the seam
+    /// evaluates the track's CURRENTLY SELECTED custom curve (the table
+    /// `SynthHostV1::load_xf` serves) — with no custom selected the
+    /// table is empty and the § 4 degradation law gives linear. Empty /
+    /// dangling ⇒ linear. Persisted now so the selection survives.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub loop_xf_name: String,
 }
