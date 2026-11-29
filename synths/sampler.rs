@@ -812,9 +812,15 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
     // offline export bounces alike). One extra f64 mul per releasing
     // voice per sample — RT-safe.
     let rel_step = (-1.0f64 / (RELEASE_TAU * sm.sr)).exp();
+    // v195: the seam blend evaluates xf_weights per sample, which needs
+    // v193's custom table ALONGSIDE the mutable voice walk — take the
+    // two field borrows disjointly once per block (Rust per-field
+    // splitting; both are stable for the whole block, sync_map already
+    // ran, RT has no other writers).
+    let (voices, xf_tbl) = (&mut sm.voices, &*sm.xf);
     for k in 0..n {
         let mut acc = 0.0f64;
-        for v in &mut sm.voices {
+        for v in voices.iter_mut() {
             if !v.on {
                 continue;
             }
@@ -838,7 +844,7 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
                 let s0 = v.lend - v.seam;
                 if v.pos >= s0 {
                     let u = (v.pos - s0) / v.seam;
-                    let (w_lo, w_hi) = xf_weights(v.seam_curve, u);
+                    let (w_lo, w_hi) = xf_weights(v.seam_curve, xf_tbl, u);
                     let hp = v.lst + (v.pos - s0);
                     let j = hp as usize;
                     let hf = hp - j as f64;
