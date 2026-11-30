@@ -48936,7 +48936,7 @@ mod tests {
         });
         let id = app.assets.len() - 1;
         let clip = v201_find_clip(&app, 0, id);
-        assert_eq!(clip.pos as u64, at, "snap must not shift a recorded take off the ghost's start");
+        assert_eq!(clip.pos, at, "snap must not shift a recorded take off the ghost's start");
         assert_eq!(app.assets[id].data.len(), buf.len(), "and never its length");
     }
 
