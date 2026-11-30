@@ -27095,6 +27095,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         };
                         let root_rec = is_rec("");
                         let mut tname_r: Option<egui::Response> = None;
+                        // v209: right end of the title row's button cluster —
+                        // the "here" affordance may use the gap right of it.
+                        let mut tgap_x: Option<f32> = None;
                         let trow = ui.horizontal(|ui| {
                             let tag = if fi == 0 { " [primary]" } else { "" };
                             tname_r = Some(
@@ -27154,6 +27157,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                             {
                                 rm = Some(fi);
                             }
+                            // v209: everything left of the row's right edge is
+                            // free space for the "here" affordance.
+                            tgap_x = Some(ui.cursor().min.x + 8.0);
                         });
                         // v50 R4/R5: the folder TITLE row is a drop target
                         // too: an asset drops into the folder ROOT, a
@@ -27168,15 +27174,29 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         let tres = tname_r.unwrap_or_else(|| {
                             ui.allocate_response(egui::Vec2::ZERO, Sense::hover())
                         });
-                        if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
-                            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ui.ctx())
-                        {
-                            ui.painter().rect_stroke(
-                                trow.response.rect,
-                                3.0,
-                                egui::Stroke::new(1.0, crate::kit::ACCENT),
-                                egui::StrokeKind::Inside,
-                            );
+                        // v209 (card t_f3198621): the retired pattern painted
+                        // a 1px ACCENT border on EVERY title row while a move
+                        // drag flew — every folder then looked like the
+                        // destination. Untouched candidates now stay plain;
+                        // only the row that WILL receive the drop wears the
+                        // kit's destination treatment, gated on the SAME
+                        // name-label rect the release handler below uses
+                        // (paint == landing by construction).
+                        let mv_armed = egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
+                            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ui.ctx());
+                        if mv_armed && tres.contains_pointer() {
+                            crate::kit::dnd_destination(ui.painter(), trow.response.rect);
+                            let r = trow.response.rect;
+                            if let Some(x0) = tgap_x {
+                                crate::kit::dnd_here_hint(
+                                    ui.painter(),
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(x0, r.min.y),
+                                        egui::pos2(r.max.x - 4.0, r.max.y),
+                                    ),
+                                    crate::kit::DndHintSide::Center,
+                                );
+                            }
                         }
                         // Same non-destructive release read as the folder
                         // headers (see the note there).
@@ -27352,16 +27372,23 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 // v34 R15: releasing an in-app asset drag
                                 // on a folder header MOVES the file into
                                 // that folder — dragging beats menu diving.
-                                if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
-                                    || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(
-                                        ui.ctx(),
-                                    )
-                                {
-                                    ui.painter().rect_stroke(
+                                // v209 (card t_f3198621): same destination-only
+                                // rule as the folder title row — untouched
+                                // candidates stay plain; the header that will
+                                // receive the drop (SAME contains_pointer gate
+                                // as the release handler below) wears the kit
+                                // treatment + right-anchored "here" hint.
+                                let mv_armed =
+                                    egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
+                                        || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(
+                                            ui.ctx(),
+                                        );
+                                if mv_armed && hr.contains_pointer() {
+                                    crate::kit::dnd_destination(ui.painter(), hr.rect);
+                                    crate::kit::dnd_here_hint(
+                                        ui.painter(),
                                         hr.rect,
-                                        3.0,
-                                        egui::Stroke::new(1.0, crate::kit::ACCENT),
-                                        egui::StrokeKind::Inside,
+                                        crate::kit::DndHintSide::Right,
                                     );
                                 }
                                 // NOTE: read with the NON-destructive
