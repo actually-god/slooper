@@ -77922,7 +77922,7 @@ mod tests {
         );
         assert_eq!(prod.matches(hint).count(), 2, "the hint shares the one home");
         let region = v86_fn_region(prod, "fn rack_body(");
-        let retired = concat!("Stroke::new(1.0, crate::kit::ACCENT)");
+        let retired = "Stroke::new(1.0, crate::kit::ACCENT)";
         assert_eq!(
             region.matches(retired).count(),
             0,
