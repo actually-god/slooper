@@ -27095,9 +27095,13 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         };
                         let root_rec = is_rec("");
                         let mut tname_r: Option<egui::Response> = None;
-                        // v209: right end of the title row's button cluster —
-                        // the "here" affordance may use the gap right of it.
-                        let mut tgap_x: Option<f32> = None;
+                        // v209 (card t_f3198621): a move drag is in flight —
+                        // the row's action buttons are dead weight mid-drag
+                        // (nothing but the drop lands), so they step aside
+                        // and the row's tail carries the "here" affordance
+                        // of the destination. Same payload gate as below.
+                        let mv_armed = egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
+                            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ui.ctx());
                         let trow = ui.horizontal(|ui| {
                             let tag = if fi == 0 { " [primary]" } else { "" };
                             tname_r = Some(
@@ -27127,39 +27131,40 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 ))
                                 .interact(egui::Sense::click_and_drag()),
                             );
-                            if ui
-                                .small_button("scan")
-                                .on_hover_text(
-                                    "re-scan this folder from disk \u{2014} files added outside slooper appear",
-                                )
-                                .clicked()
-                            {
-                                rescan = Some(fi);
+                            // v209: buttons step aside during a move drag
+                            // (see above); a release lands as a drop.
+                            if !mv_armed {
+                                if ui
+                                    .small_button("scan")
+                                    .on_hover_text(
+                                        "re-scan this folder from disk \u{2014} files added outside slooper appear",
+                                    )
+                                    .clicked()
+                                {
+                                    rescan = Some(fi);
+                                }
+                                if ui
+                                    .small_button("...")
+                                    .on_hover_text("Change folder")
+                                    .clicked()
+                                {
+                                    browse = Some(fi);
+                                }
+                                if ui
+                                    .small_button("+ sub")
+                                    .on_hover_text("Create a sub-folder inside this folder")
+                                    .clicked()
+                                {
+                                    newsub = Some(fi);
+                                }
+                                if ui
+                                    .small_button("x")
+                                    .on_hover_text("Remove from rack")
+                                    .clicked()
+                                {
+                                    rm = Some(fi);
+                                }
                             }
-                            if ui
-                                .small_button("...")
-                                .on_hover_text("Change folder")
-                                .clicked()
-                            {
-                                browse = Some(fi);
-                            }
-                            if ui
-                                .small_button("+ sub")
-                                .on_hover_text("Create a sub-folder inside this folder")
-                                .clicked()
-                            {
-                                newsub = Some(fi);
-                            }
-                            if ui
-                                .small_button("x")
-                                .on_hover_text("Remove from rack")
-                                .clicked()
-                            {
-                                rm = Some(fi);
-                            }
-                            // v209: everything left of the row's right edge is
-                            // free space for the "here" affordance.
-                            tgap_x = Some(ui.cursor().min.x + 8.0);
                         });
                         // v50 R4/R5: the folder TITLE row is a drop target
                         // too: an asset drops into the folder ROOT, a
@@ -27181,22 +27186,11 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         // only the row that WILL receive the drop wears the
                         // kit's destination treatment, gated on the SAME
                         // name-label rect the release handler below uses
-                        // (paint == landing by construction).
-                        let mv_armed = egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
-                            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ui.ctx());
+                        // (paint == landing by construction). The hint uses
+                        // the row's tail — freed by the buttons stepping aside.
                         if mv_armed && tres.contains_pointer() {
                             crate::kit::dnd_destination(ui.painter(), trow.response.rect);
-                            let r = trow.response.rect;
-                            if let Some(x0) = tgap_x {
-                                crate::kit::dnd_here_hint(
-                                    ui.painter(),
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(x0, r.min.y),
-                                        egui::pos2(r.max.x - 4.0, r.max.y),
-                                    ),
-                                    crate::kit::DndHintSide::Center,
-                                );
-                            }
+                            crate::kit::dnd_here_hint(ui.painter(), trow.response.rect);
                         }
                         // Same non-destructive release read as the folder
                         // headers (see the note there).
@@ -27385,11 +27379,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         );
                                 if mv_armed && hr.contains_pointer() {
                                     crate::kit::dnd_destination(ui.painter(), hr.rect);
-                                    crate::kit::dnd_here_hint(
-                                        ui.painter(),
-                                        hr.rect,
-                                        crate::kit::DndHintSide::Right,
-                                    );
+                                    crate::kit::dnd_here_hint(ui.painter(), hr.rect);
                                 }
                                 // NOTE: read with the NON-destructive
                                 // payload() + our own release gate — egui's
@@ -77708,5 +77698,238 @@ mod tests {
         let n = prod.match_indices(".set_track_h(").count();
         assert_eq!(n, 1, "only the separator-resize drag may set the height, saw {n}");
         assert!(prod.contains("AUDIT (v208)"), "the caller audit comment must live above set_track_h");
+    }
+
+    // ========== v209 (card t_f3198621): move picker destination clarity ==========
+
+    /// v209 inspector: one painted frame under `events`; returns every rect
+    /// wearing the destination treatment (stroke width = kit::DND_DEST_STROKE
+    /// in kit ACCENT), whether the "here" hint text painted, and how many
+    /// ACCENT arrows painted (crowded rows degrade to arrow-only — compare
+    /// against a baseline frame to count the destination's own arrow).
+    fn v209_dest_scan(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::Rect>, bool, usize) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let rects: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| {
+                if let egui::epaint::Shape::Rect(r) = &cs.shape {
+                    if (r.stroke.width - crate::kit::DND_DEST_STROKE).abs() < 0.01
+                        && r.stroke.color == crate::kit::ACCENT
+                    {
+                        return Some(r.rect);
+                    }
+                }
+                None
+            })
+            .collect();
+        let hint = out.shapes.iter().any(|cs| {
+            // EXACT match: the hint galley text is "here"; a contains-check
+            // false-positives on static copy like "...recordings land here".
+            matches!(&cs.shape, egui::epaint::Shape::Text(t)
+                if t.galley.job.text == "here")
+        });
+        let arrows = out
+            .shapes
+            .iter()
+            .filter(|cs| {
+                // egui 0.36: Shape::convex_polygon is a closed Path prim;
+                // our affordance is the only ACCENT-filled closed TRIANGLE.
+                matches!(&cs.shape, egui::epaint::Shape::Path(p)
+                    if p.fill == crate::kit::ACCENT && p.closed && p.points.len() == 3)
+            })
+            .count();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        (rects, hint, arrows)
+    }
+
+    /// v209 setup: samples/{kit-a/pad.wav, kit-b/hat.wav} as the rack.
+    fn v209_two_folder_rack(tag: &str, app: &mut App) -> std::path::PathBuf {
+        let samples = std::env::temp_dir().join(format!("sp-uity-{tag}/samples"));
+        let _ = std::fs::remove_dir_all(&samples);
+        v28_wav(&samples, "kit-a/pad.wav");
+        v28_wav(&samples, "kit-b/hat.wav");
+        app.rack[0].path = samples.display().to_string();
+        app.rack[0].rescan();
+        app.ensure_asset(samples.join("kit-b/hat.wav").as_path());
+        samples
+    }
+
+    /// v209: press the file row and cross the drag threshold (asset payload).
+    fn v209_arm_asset_drag(app: &mut App, ctx: &egui::Context, hat: egui::Pos2) {
+        frame(app, ctx, vec![moved(hat)]);
+        frame(app, ctx, vec![btn(hat, egui::PointerButton::Primary, true)]);
+        frame(app, ctx, vec![moved(hat + egui::vec2(40.0, 0.0))]);
+    }
+
+    #[test]
+    fn v209_move_drag_marks_only_hovered_folder() {
+        // During a move drag EXACTLY ONE rack row wears the destination
+        // treatment (accent border + "here" hint) — the row under the
+        // pointer — and it follows the pointer; untouched candidates stay
+        // plain (the retired bug bordered every folder, v209).
+        let mut app = headless_app("v209mark");
+        let _samples = v209_two_folder_rack("v209mark", &mut app);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let hat = galley_centers(&mut app, &ctx, "hat", true)[0];
+        v209_arm_asset_drag(&mut app, &ctx, hat);
+        assert!(
+            egui::DragAndDrop::has_payload_of_type::<usize>(&ctx),
+            "asset drag armed"
+        );
+        // Pointer mid-drag but over no folder row -> no treatment anywhere.
+        let (r, _h, a0) = v209_dest_scan(&mut app, &ctx, vec![moved(hat + egui::vec2(40.0, 0.0))]);
+        assert!(r.is_empty(), "no destination frames while not over a folder row: {r:?}");
+        // Hover the kit-b header.
+        let kb = galley_centers(&mut app, &ctx, "kit-b", false)[0];
+        let (rb, hb, _ab) = v209_dest_scan(&mut app, &ctx, vec![moved(kb)]);
+        assert_eq!(rb.len(), 1, "exactly one row wears the destination treatment");
+        assert!(
+            (rb[0].center().y - kb.y).abs() < 10.0,
+            "the treated row is the hovered header: {:?}",
+            rb[0]
+        );
+        assert!(hb, "the hint paints beside the destination row");
+        // The treatment FOLLOWS the pointer (the old bug lit all rows at once).
+        let ka = galley_centers(&mut app, &ctx, "kit-a", false)[0];
+        let (ra, _ha, _aa) = v209_dest_scan(&mut app, &ctx, vec![moved(ka)]);
+        assert_eq!(ra.len(), 1, "still exactly one treated row");
+        assert!(
+            (ra[0].center().y - ka.y).abs() < 10.0,
+            "treatment moved to kit-a: {:?} vs {ka:?}",
+            ra[0]
+        );
+        // The folder TITLE row is a drop target too and treats under the
+        // pointer — and it alone.
+        let t = galley_centers(&mut app, &ctx, "samples [primary]", true)[0];
+        let (rt, ht, at) = v209_dest_scan(&mut app, &ctx, vec![moved(t)]);
+        assert_eq!(rt.len(), 1, "title row treated under the pointer — and it alone");
+        assert!((rt[0].center().y - t.y).abs() < 10.0, "title-row treatment: {:?}", rt[0]);
+        // The title row's buttons step aside while armed, so the FULL hint
+        // (arrow + text) fits the freed row tail — no degradation there.
+        assert!(ht, "the title row shows the full here-hint (buttons aside while armed)");
+        assert!(at > a0, "and its own arrow affordance painted ({at} vs {a0})");
+        // End the drag on the title row (drop to root); settle.
+        frame(&mut app, &ctx, vec![btn(t, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn v209_move_drag_highlight_matches_drop_landing() {
+        // Paint == landing: the ONLY framed row is kit-a; the drop must put
+        // the file exactly there (both halves key on the same gate).
+        let mut app = headless_app("v209land");
+        let samples = v209_two_folder_rack("v209land", &mut app);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let hat = galley_centers(&mut app, &ctx, "hat", true)[0];
+        v209_arm_asset_drag(&mut app, &ctx, hat);
+        let ka = galley_centers(&mut app, &ctx, "kit-a", false)[0];
+        let (r, hint, _a) = v209_dest_scan(&mut app, &ctx, vec![moved(ka)]);
+        assert_eq!(r.len(), 1, "one marked row while hovering the kit-a header");
+        assert!((r[0].center().y - ka.y).abs() < 10.0, "the mark points at kit-a");
+        assert!(hint, "and says so out loud");
+        frame(&mut app, &ctx, vec![btn(ka, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            samples.join("kit-a/hat.wav").exists(),
+            "the drop landed where it was painted"
+        );
+        assert!(!samples.join("kit-b/hat.wav").exists(), "and only there");
+        assert!(app.status.starts_with("moved"), "status echo kept: {}", app.status);
+    }
+
+    #[test]
+    fn v209_rack_rows_plain_without_drag() {
+        // Hover != destination: plain hover (no payload flying) adds nothing
+        // — the retired paint-all wore the accent border for exactly this,
+        // which is how hover and destination became indistinguishable.
+        let mut app = headless_app("v209plain");
+        let _samples = v209_two_folder_rack("v209plain", &mut app);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let kb = galley_centers(&mut app, &ctx, "kit-b", false)[0];
+        let (r0, h0, _ar0) = v209_dest_scan(&mut app, &ctx, vec![]);
+        let (r1, h1, _ar1) = v209_dest_scan(&mut app, &ctx, vec![moved(kb)]);
+        assert_eq!(r0, r1, "hovering a header must ADD no destination frame");
+        assert!(
+            r1.is_empty(),
+            "nothing wears the destination treatment without a drag: {r1:?}"
+        );
+        assert_eq!(h0, h1);
+        assert!(!h1, "no hint without a drag in flight");
+    }
+
+    #[test]
+    fn v209_folder_drag_destination_paint() {
+        // Both payload classes arm the treatment: a dragged FOLDER header
+        // lights the hovered target (and the drop still nests — v50 law).
+        let mut app = headless_app("v209fdir");
+        let samples = v209_two_folder_rack("v209fdir", &mut app);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let ka = galley_centers(&mut app, &ctx, "kit-a", false)[0];
+        frame(&mut app, &ctx, vec![moved(ka)]);
+        frame(&mut app, &ctx, vec![btn(ka, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(ka + egui::vec2(40.0, 0.0))]);
+        assert!(
+            egui::DragAndDrop::has_payload_of_type::<FolderDrag>(&ctx),
+            "folder headers stay draggable (v50 R4)"
+        );
+        let kb = galley_centers(&mut app, &ctx, "kit-b", false)[0];
+        let (r, hint, _ar) = v209_dest_scan(&mut app, &ctx, vec![moved(kb)]);
+        assert_eq!(r.len(), 1, "the hovered header is the single destination");
+        assert!((r[0].center().y - kb.y).abs() < 10.0);
+        assert!(hint);
+        frame(&mut app, &ctx, vec![btn(kb, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            samples.join("kit-b/kit-a/pad.wav").exists(),
+            "the folder drop nests exactly where it was painted"
+        );
+    }
+
+    #[test]
+    fn v209_drop_paint_home_single() {
+        // Completeness audit (v54/v72 family): the destination treatment has
+        // ONE home (kit); the rack wires it at exactly the two drop sites;
+        // the retired paint-all border is gone from rack_body. Needles are
+        // concat-split so this pin cannot assert against its own literals.
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let home = concat!("kit::dnd_", "destination(");
+        let hint = concat!("kit::dnd_", "here_hint(");
+        assert_eq!(
+            prod.matches(home).count(),
+            2,
+            "the destination stroke has exactly the two rack drop-site callers"
+        );
+        assert_eq!(prod.matches(hint).count(), 2, "the hint shares the one home");
+        let region = v86_fn_region(prod, "fn rack_body(");
+        let retired = concat!("Stroke::new(1.0, crate::kit::ACCENT)");
+        assert_eq!(
+            region.matches(retired).count(),
+            0,
+            "the paint-all border must be retired from rack_body"
+        );
+        let kit_src = include_str!("kit.rs");
+        assert_eq!(kit_src.matches("fn dnd_destination(").count(), 1, "one definition home");
+        assert_eq!(kit_src.matches("fn dnd_here_hint(").count(), 1, "one definition home");
     }
 }
