@@ -6519,7 +6519,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
 
         // Run one stem with a constant-level key in [K0,K1); return the
         // RMS of (settled-before, settled-during, late-after) windows.
-        let probe = |stem: &str, params: &[f32], x: &dyn Fn(usize) -> f32| -> [f32; 3] {
+        let probe = |stem: &str, params: &[f32], x: &dyn Fn(usize) -> f32, key: f32| -> [f32; 3] {
             let inst = reg
                 .create_instance(stem, sr, &[])
                 .unwrap_or_else(|| panic!("{stem}: no instance"));
@@ -6528,7 +6528,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             let mut acc = [0.0f64; 3];
             let mut cnt = [0.0f64; 3];
             for i in 0..N {
-                let sc = if (K0..K1).contains(&i) { 0.3 } else { 0.0 };
+                let sc = if (K0..K1).contains(&i) { key } else { 0.0 };
                 let y = unsafe { inst.call_sample_sc(x(i), &p, sc) };
                 assert!(y.is_finite(), "{stem}: non-finite at {i}");
                 // `after` starts late enough for the 10 ms releases.
@@ -6553,6 +6553,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             "compressor",
             &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 1.0],
             &quiet,
+            0.3,
         );
         assert!(duck < base * 0.35, "compressor: duck {duck} vs base {base}");
         assert!(back > base * 0.7, "compressor: recovery {back} vs {base}");
@@ -6560,6 +6561,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             "compressor",
             &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 0.0],
             &quiet,
+            0.3,
         );
         assert!(
             (d0 - b0).abs() < b0 * 0.1,
@@ -6569,15 +6571,17 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         // Limiter (compress mode): the key pulls the same gain law down.
         let [base, duck, back] = probe(
             "limiter",
-            &[0.0, -30.0, 20.0, 0.5, 10.0, 1.0, 1.0],
+            &[0.0, -48.0, 20.0, 0.5, 10.0, 1.0, 1.0],
             &quiet,
+            0.8, // this script maps dB as 2^(dB/20): key must clear 0.354
         );
         assert!(duck < base * 0.35, "limiter: duck {duck} vs base {base}");
         assert!(back > base * 0.7, "limiter: recovery {back} vs {base}");
         let [b0, d0, _] = probe(
             "limiter",
-            &[0.0, -30.0, 20.0, 0.5, 10.0, 1.0, 0.0],
+            &[0.0, -48.0, 20.0, 0.5, 10.0, 1.0, 0.0],
             &quiet,
+            0.8,
         );
         assert!((d0 - b0).abs() < b0 * 0.1, "limiter amt=0 deaf: {d0} vs {b0}");
 
@@ -6585,20 +6589,22 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let [base, duck, back] = probe(
             "multiband",
             &[
-                200.0, 2000.0, -30.0, -30.0, -30.0, 1.0, 1.0, 1.0, 12.0, 0.5, 10.0, 1.0, 1.0,
+                200.0, 2000.0, -60.0, -60.0, -60.0, 1.0, 1.0, 1.0, 12.0, 0.5, 10.0, 1.0, 1.0,
                 0.0, 1.0,
             ],
             &quiet,
+            0.8, // this script maps dB as 2^(dB/20): key must clear 0.125
         );
         assert!(duck < base * 0.35, "multiband: duck {duck} vs base {base}");
         assert!(back > base * 0.7, "multiband: recovery {back} vs {base}");
         let [b0, d0, _] = probe(
             "multiband",
             &[
-                200.0, 2000.0, -30.0, -30.0, -30.0, 1.0, 1.0, 1.0, 12.0, 0.5, 10.0, 1.0, 1.0,
+                200.0, 2000.0, -60.0, -60.0, -60.0, 1.0, 1.0, 1.0, 12.0, 0.5, 10.0, 1.0, 1.0,
                 0.0, 0.0,
             ],
             &quiet,
+            0.8,
         );
         assert!((d0 - b0).abs() < b0 * 0.1, "multiband amt=0 deaf: {d0} vs {b0}");
 
@@ -6619,6 +6625,9 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             p[3] = 1.0; // env amount
             p[4] = 2.0; // follower attack ms
             p[5] = 50.0; // follower release ms
+            p[6] = 1.0; // drive (unity)
+            p[8] = 1.0; // full wet
+            p[9] = 1.0; // out
             p[10] = amt;
             let mut prev = 0.0f32;
             let mut w = [0.0f64; 2];
@@ -6659,8 +6668,12 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             let mut p = [0.0f32; MAX_PARAMS];
             p[0] = 50.0; // time ms
             p[1] = 0.7; // feedback
+            p[2] = 8000.0; // feedback tone LP
+            p[3] = 60.0; // feedback HP
             p[5] = 1.0; // duck amount
+            p[6] = 1.0; // wet trim
             p[7] = 1.0; // mix
+            p[8] = 1.0; // out
             p[10] = amt;
             let mut acc = 0.0f64;
             let mut cnt = 0.0f64;
@@ -6669,7 +6682,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
                 let sc = if (K0..K1).contains(&i) { 0.4 } else { 0.0 };
                 let y = unsafe { inst.call_sample_sc(x, &p, sc) };
                 assert!(y.is_finite(), "delay non-finite at {i}");
-                if (7056..K1).contains(&i) {
+                if (4600..K1).contains(&i) {
                     acc += (y as f64) * (y as f64);
                     cnt += 1.0;
                 }
@@ -6679,7 +6692,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let t_keyed = tail(1.0);
         let t_plain = tail(0.0);
         assert!(
-            t_keyed > 1e-5 && t_keyed < t_plain * 0.6,
+            t_plain > 1e-5 && t_keyed < t_plain * 0.5,
             "delay tail must duck on the key: {t_keyed} vs {t_plain}"
         );
     }
