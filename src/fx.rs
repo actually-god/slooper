@@ -2286,13 +2286,37 @@ mod tests {
         // v32 R5: the stock sidechain compressor is the ABI-v2 reference.
         // It must load (both entry symbols present) and be recognized as
         // sidechain-capable; every v1 stock effect must not be.
+        //
+        // v207 (MIX-SC-3): the sweep moved the stock dynamics + wah onto the
+        // SAME per-instance key row — compressor/limiter/multiband/vfilter
+        // adopt the reference pure-v2 shape (process_sc, NO process_st), so
+        // they flag sidechain (and the chain window's "listen" picker
+        // reaches their slots). Delay keys its wet-duck through process_st's
+        // sc arg (v3 shape, like vocoder): flags stereo, never sidechain.
         {
             let sc = reg
                 .desc("sidechain_comp")
                 .unwrap_or_else(|| panic!("sidechain_comp missing/failed"));
             assert!(sc.sidechain, "must load through the v2 entry");
             assert_eq!(sc.params.len(), 6);
-            assert!(!reg.desc("compressor").unwrap().sidechain, "v1 stays v1");
+            for stem in ["compressor", "limiter", "multiband", "vfilter"] {
+                let d = reg
+                    .desc(stem)
+                    .unwrap_or_else(|| panic!("{stem} missing/failed"));
+                assert!(d.sidechain, "{stem} must ride the per-instance SC feed (v207)");
+                assert!(!d.stereo, "{stem} keeps the pure-v2 SC shape (v207)");
+            }
+            assert_eq!(reg.desc("compressor").unwrap().params.len(), 8);
+            assert_eq!(reg.desc("limiter").unwrap().params.len(), 7);
+            assert_eq!(reg.desc("multiband").unwrap().params.len(), 15);
+            assert_eq!(reg.desc("vfilter").unwrap().params.len(), 11);
+            let dl = reg.desc("delay").unwrap();
+            assert!(
+                dl.stereo && !dl.sidechain,
+                "delay keys its duck via process_st's sc arg (v3 shape; \
+                 the v189 picker is exact-v2-only — filed follow-up)"
+            );
+            assert_eq!(dl.params.len(), 11);
             assert!(!reg.desc("template").unwrap().sidechain);
         }
         assert!(
@@ -4006,7 +4030,17 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             drop(inst);
         }
         // Sidechain path: the v2 entry must run with a live key signal.
-        for stem in ["sidechain_comp", "vocoder"] {
+        // v207: the sweep put the stock dynamics + wah on the same feed
+        // (and delay's duck on the stereo sc arg) — same probe for all.
+        for stem in [
+            "sidechain_comp",
+            "vocoder",
+            "compressor",
+            "limiter",
+            "multiband",
+            "vfilter",
+            "delay",
+        ] {
             let inst = reg
                 .create_instance(stem, sr, &[])
                 .unwrap_or_else(|| panic!("{stem}: no instance"));
@@ -6459,6 +6493,208 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         drop(se);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    /// v207 (MIX-SC-3): the stock dynamics + wah ride the slot's sidechain
+    /// row behind `ext sc`. The law is identical in every family:
+    /// det = (1-amt)*|in| + amt*|key|. Each family proves its own audio
+    /// response (duck, gate-brighten wah, echo-tail duck), the recovery,
+    /// and — negative control — the amt=0 DEAF default that keeps the
+    /// pre-v207 behavior. Per-instance source plumbing is the v189 pins'
+    /// law; here the key arrives as the sc sample, exactly as the engine
+    /// delivers a slot's row (docs/SIDECHAIN.md § per-consumer).
+    #[test]
+    fn v207_sc_sweep_duck_recover_and_deaf_default() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v207sc");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let sr = 44100.0f64;
+        const N: usize = 11025; // 250 ms
+        const K0: usize = 4410; // key ON at 100 ms
+        const K1: usize = 8820; // key OFF at 200 ms
+
+        // Run one stem with a constant-level key in [K0,K1); return the
+        // RMS of (settled-before, settled-during, late-after) windows.
+        let probe = |stem: &str, params: &[f32], x: &dyn Fn(usize) -> f32, key: f32| -> [f32; 3] {
+            let inst = reg
+                .create_instance(stem, sr, &[])
+                .unwrap_or_else(|| panic!("{stem}: no instance"));
+            let mut p = [0.0f32; MAX_PARAMS];
+            p[..params.len()].copy_from_slice(params);
+            let mut acc = [0.0f64; 3];
+            let mut cnt = [0.0f64; 3];
+            for i in 0..N {
+                let sc = if (K0..K1).contains(&i) { key } else { 0.0 };
+                let y = unsafe { inst.call_sample_sc(x(i), &p, sc) };
+                assert!(y.is_finite(), "{stem}: non-finite at {i}");
+                // `after` starts late enough for the 10 ms releases.
+                let w = if (2205..K0).contains(&i) {
+                    0
+                } else if (7056..K1).contains(&i) {
+                    1
+                } else if i >= 10605 {
+                    2
+                } else {
+                    continue;
+                };
+                acc[w] += (y as f64) * (y as f64);
+                cnt[w] += 1.0;
+            }
+            std::array::from_fn(|w| (acc[w] / cnt[w].max(1.0)).sqrt() as f32)
+        };
+        let quiet = |_i: usize| -> f32 { 0.01 };
+
+        // Compressor: 19.5 dB over a -30 threshold at ratio 24 = ~-18.7 dB.
+        let [base, duck, back] = probe(
+            "compressor",
+            &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 1.0],
+            &quiet,
+            0.3,
+        );
+        assert!(duck < base * 0.35, "compressor: duck {duck} vs base {base}");
+        assert!(back > base * 0.7, "compressor: recovery {back} vs {base}");
+        let [b0, d0, _] = probe(
+            "compressor",
+            &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 0.0],
+            &quiet,
+            0.3,
+        );
+        assert!(
+            (d0 - b0).abs() < b0 * 0.1,
+            "compressor amt=0 must be DEAF to the key: {d0} vs {b0}"
+        );
+
+        // Limiter (compress mode): the key pulls the same gain law down.
+        let [base, duck, back] = probe(
+            "limiter",
+            &[0.0, -48.0, 20.0, 0.5, 10.0, 1.0, 1.0],
+            &quiet,
+            0.8, // this script maps dB as 2^(dB/20): key must clear 0.354
+        );
+        assert!(duck < base * 0.35, "limiter: duck {duck} vs base {base}");
+        assert!(back > base * 0.7, "limiter: recovery {back} vs {base}");
+        let [b0, d0, _] = probe(
+            "limiter",
+            &[0.0, -48.0, 20.0, 0.5, 10.0, 1.0, 0.0],
+            &quiet,
+            0.8,
+        );
+        assert!((d0 - b0).abs() < b0 * 0.1, "limiter amt=0 deaf: {d0} vs {b0}");
+
+        // Multiband: all three band detectors share the slot row.
+        let [base, duck, back] = probe(
+            "multiband",
+            &[
+                200.0, 2000.0, -60.0, -60.0, -60.0, 1.0, 1.0, 1.0, 12.0, 0.5, 10.0, 1.0, 1.0,
+                0.0, 1.0,
+            ],
+            &quiet,
+            0.8, // this script maps dB as 2^(dB/20): key must clear 0.125
+        );
+        assert!(duck < base * 0.35, "multiband: duck {duck} vs base {base}");
+        assert!(back > base * 0.7, "multiband: recovery {back} vs {base}");
+        let [b0, d0, _] = probe(
+            "multiband",
+            &[
+                200.0, 2000.0, -60.0, -60.0, -60.0, 1.0, 1.0, 1.0, 12.0, 0.5, 10.0, 1.0, 1.0,
+                0.0, 0.0,
+            ],
+            &quiet,
+            0.8,
+        );
+        assert!((d0 - b0).abs() < b0 * 0.1, "multiband amt=0 deaf: {d0} vs {b0}");
+
+        // Vfilter: the KEYED wah — a constant noise bed through a 300 Hz
+        // LP opens up (denser output swings) while the key plays.
+        let mut z = 12345u32;
+        let mut noise = |_i: usize| -> f32 {
+            z = z
+                .wrapping_mul(1103515245)
+                .wrapping_add(12345)
+                & 0x7fffffff;
+            (z as f32 / 1073741823.0) - 1.0
+        };
+        let mut swing = |amt: f32| -> [f32; 2] {
+            let inst = reg.create_instance("vfilter", sr, &[]).unwrap();
+            let mut p = [0.0f32; MAX_PARAMS];
+            p[1] = 300.0; // cutoff
+            p[3] = 1.0; // env amount
+            p[4] = 2.0; // follower attack ms
+            p[5] = 50.0; // follower release ms
+            p[6] = 1.0; // drive (unity)
+            p[8] = 1.0; // full wet
+            p[9] = 1.0; // out
+            p[10] = amt;
+            let mut prev = 0.0f32;
+            let mut w = [0.0f64; 2];
+            let mut c = [0.0f64; 2];
+            for i in 0..N {
+                let sc = if (K0..K1).contains(&i) { 0.3 } else { 0.0 };
+                let y = unsafe { inst.call_sample_sc(noise(i), &p, sc) };
+                assert!(y.is_finite(), "vfilter non-finite at {i}");
+                let k = if (2205..K0).contains(&i) {
+                    0
+                } else if (7056..K1).contains(&i) {
+                    1
+                } else {
+                    prev = y;
+                    continue;
+                };
+                w[k] += (y - prev).abs() as f64;
+                c[k] += 1.0;
+                prev = y;
+            }
+            [(w[0] / c[0]) as f32, (w[1] / c[1]) as f32]
+        };
+        let [s0, s1] = swing(1.0);
+        assert!(
+            s1 > s0 * 1.25,
+            "keyed wah: cutoff must OPEN on the key (swing {s0} -> {s1})"
+        );
+        let [c0, c1] = swing(0.0);
+        assert!(
+            (c1 - c0).abs() < c0 * 0.25,
+            "vfilter amt=0 deaf to the key: {c0} -> {c1}"
+        );
+
+        // Delay: the wet tail ducks on the key (50 ms echoes fall inside
+        // the key window). Compare the same impulse's tail vs amt=0.
+        let tail = |amt: f32| -> f32 {
+            let inst = reg.create_instance("delay", sr, &[]).unwrap();
+            let mut p = [0.0f32; MAX_PARAMS];
+            p[0] = 50.0; // time ms
+            p[1] = 0.7; // feedback
+            p[2] = 8000.0; // feedback tone LP
+            p[3] = 60.0; // feedback HP
+            p[5] = 1.0; // duck amount
+            p[6] = 1.0; // wet trim
+            p[7] = 1.0; // mix
+            p[8] = 1.0; // out
+            p[10] = amt;
+            let mut acc = 0.0f64;
+            let mut cnt = 0.0f64;
+            for i in 0..N {
+                let x = if i == 10 { 0.9 } else { 0.0 };
+                let sc = if (K0..K1).contains(&i) { 0.4 } else { 0.0 };
+                let y = unsafe { inst.call_sample_sc(x, &p, sc) };
+                assert!(y.is_finite(), "delay non-finite at {i}");
+                if (4600..K1).contains(&i) {
+                    acc += (y as f64) * (y as f64);
+                    cnt += 1.0;
+                }
+            }
+            (acc / cnt).sqrt() as f32
+        };
+        let t_keyed = tail(1.0);
+        let t_plain = tail(0.0);
+        assert!(
+            t_plain > 1e-5 && t_keyed < t_plain * 0.5,
+            "delay tail must duck on the key: {t_keyed} vs {t_plain}"
+        );
     }
 
 }

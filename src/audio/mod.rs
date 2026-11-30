@@ -10737,6 +10737,83 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     }
 
     #[test]
+    fn v207_stock_compressor_slot_keys_duck_only_chosen_source() {
+        // MIX-SC-3 acceptance: a STOCK compressor slot, told to listen to
+        // one source track, ducks ONLY while that source carries material
+        // — through the real render path with the real bundled script
+        // (not a probe script). ext sc = the detector follows the slot row.
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("slooper-v207sc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut reg = crate::fx::Registry::open(dir.clone());
+        reg.rescan();
+        // [thr, ratio, att, rel, knee, makeup, mix, ext sc]
+        let duck_params = [-24.0f32, 12.0, 0.5, 10.0, 0.0, 1.0, 1.0, 1.0];
+        let deaf_params = [-24.0f32, 12.0, 0.5, 10.0, 0.0, 1.0, 1.0, 0.0];
+        let n = 8192usize;
+        let mut gate = vec![0.0f32; n];
+        gate[2048..6144].fill(0.3); // the key plays the middle half
+        let assets: Vec<Arc<[f32]>> = vec![
+            v189_const(0.0, n),
+            v189_const(0.01, n), // the target (a quiet constant)
+            Arc::from(gate),
+        ];
+        let run_leg = |ext: &[f32; 8]| -> Vec<f32> {
+            let mut arr = Arrangement::new();
+            arr.insert(0, 0, Clip::new(1, 0)); // target track
+            arr.insert(1, 0, Clip::new(2, 0)); // source track (audio OFF)
+            let e = Engine::new();
+            e.set_sample_rate(48000);
+            e.set_project(Arc::new(assets.clone()), Arc::new(arr), n as u64);
+            e.set_track_on(1, false); // v95: audio off, KEY stays
+            let desc = reg.desc("compressor").unwrap().clone();
+            let inst = reg.create_instance("compressor", 48000.0, ext).unwrap();
+            e.set_track_fx(
+                0,
+                TrackFx {
+                    slots: Arc::new(vec![FxSlot::scripted(inst, desc).with_sc_srcs(1 << 1)]),
+                },
+            );
+            e.set_transport(true);
+            v117_run_blocks(&mut v117_proc(&e), n, 512)
+        };
+        let got = run_leg(&duck_params);
+        // Baseline: the quiet constant passes the -24 dB threshold clean.
+        assert!(
+            (got[500] - 0.01).abs() < 0.001,
+            "baseline out[500] = {} want 0.01",
+            got[500]
+        );
+        // Ducked: key material reaches the slot row one block late.
+        let mut ducked = 0.0f32;
+        for &y in &got[3200..5900] {
+            ducked = ducked.max(y.abs());
+        }
+        assert!(
+            ducked < 0.005,
+            "peak during the chosen source = {ducked} want < 0.005 (GR ~15 dB => ~0.002)"
+        );
+        // Recovered: the source stopped -> release (10 ms) is far over.
+        assert!(
+            (got[7500] - 0.01).abs() < 0.0015,
+            "out[7500] = {} want 0.01 (recovered)",
+            got[7500]
+        );
+        // Negative control: the SAME feed, ext sc = 0 — the pre-v207
+        // detector never hears the slot row -> no duck at any point.
+        let deaf = run_leg(&deaf_params);
+        assert!(
+            (deaf[4000] - 0.01).abs() < 0.0015,
+            "amt=0 must be deaf to the per-instance row: out[4000] = {}",
+            deaf[4000]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn v189_slot_api_set_get_clears_self() {
         let e = Engine::new();
         // No chain installed -> refusal, no panic; getters read 0/false.

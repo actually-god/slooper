@@ -5,9 +5,16 @@
 // Chamberlin state-variable filter: one pole pair (12 dB/oct) or two in
 // cascade (24). LP / BP / HP / notch picked by mode. An envelope follower
 // on the input pushes cutoff upward — env=1 is the classic wah sound.
+//
+// v207 (MIX-SC-3): `ext sc` (0..1) blends this slot's sidechain key row
+// into the follower: det = (1-amt)*|input| + amt*|key| — a KEYED wah:
+// the cutoff rides another track's groove (sources picked on the slot,
+// chain window: listen, docs/SIDECHAIN.md § per-consumer). amt = 0 is
+// bit-exact pre-v207. Pure v2 SC shape (process_sc without process_st)
+// so the loader flags this script sidechain-capable and the picker shows.
 include!("effect_api.rs");
 
-const NPARAMS: usize = 10;
+const NPARAMS: usize = 11;
 const P_MODE: usize = 0; //  0 LP, 1 BP, 2 HP, 3 notch
 const P_CUT: usize = 1; //   20..18000 Hz
 const P_RES: usize = 2; //   0..1 resonance
@@ -18,6 +25,7 @@ const P_DRIVE: usize = 6; // 1..8 pre saturation
 const P_SLOPE: usize = 7; // 0=12dB 1=24dB
 const P_MIX: usize = 8; //   0..1
 const P_OUT: usize = 9; //   0..2
+const P_EXT_SC: usize = 10; // 0..1 follower key blend (v207, appended)
 
 struct Stage {
     vl: f64,
@@ -82,6 +90,21 @@ fn svf(st: &mut Stage, x: f64, f: f64, q: f64, mode: i32) -> f64 {
 }
 
 extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const f32) -> f32 {
+    run(state, input, params, 0.0)
+}
+
+/// v2 entry (v207): `sc` is this slot's sidechain row; `ext sc` blends
+/// it into the wah follower (keyed auto-wah).
+extern "C" fn process_sc(
+    state: *mut core::ffi::c_void,
+    input: f32,
+    params: *const f32,
+    sc: f32,
+) -> f32 {
+    run(state, input, params, sc)
+}
+
+fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -> f32 {
     if state.is_null() {
         return input;
     }
@@ -115,7 +138,16 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     }
 
     // Envelope follower (peak, separate a/r).
+    // v207: ext sc blends the slot's key row into the follower target;
+    // amt = 0 leaves the original expression untouched (bit-exact).
+    let amt = unsafe { *params.add(P_EXT_SC) }.clamp(0.0, 1.0) as f64;
     let a = xi.abs();
+    let a = if amt > 0.0 {
+        let key = if sc.is_finite() { sc.abs() as f64 } else { 0.0 };
+        a + (key - a) * amt
+    } else {
+        a
+    };
     if a > s.env {
         s.env += (a - s.env) * (1.0 - s.c_att);
     } else {
@@ -158,33 +190,15 @@ static PARAMS: [EffectParamV1; NPARAMS] = [
     EffectParamV1 { label: c"slope".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
     EffectParamV1 { label: c"mix".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
     EffectParamV1 { label: c"out".as_ptr(), min: 0.0, max: 2.0, default: 0.9 },
+    EffectParamV1 { label: c"ext sc".as_ptr(), min: 0.0, max: 1.0, default: 0.0 },
 ];
 
-// ---- ABI v4 (tier 6): mono graceful prefix + param metadata --------------
-// The SVF is per-mid by nature; the v4 upgrade is metadata only (mode and
-// slope render as pickers, cutoff/envelope times get units).
-
-extern "C" fn process_sc(
-    state: *mut core::ffi::c_void,
-    input: f32,
-    params: *const f32,
-    _sc: f32,
-) -> f32 {
-    process(state, input, params)
-}
-
-extern "C" fn process_st(
-    state: *mut core::ffi::c_void,
-    l: f32,
-    r: f32,
-    params: *const f32,
-    _sc: f32,
-    out_r: *mut f32,
-) -> f32 {
-    let y = process(state, ((l + r) * 0.5) as f32, params);
-    unsafe { *out_r = y };
-    y
-}
+// ---- ABI v4 (tier 6) + v207 SC upgrade ----------------------------------
+// The SVF is per-mid by nature; v4 made mode/slope pickers. v207: the
+// pure-v2 SC shape (process_sc without process_st) — the graceful mono
+// st fallback is gone because the loader's sidechain flag (and with it
+// the v204 per-slot "listen" picker) is the EXACT-v2 shape. Mono slots
+// are fed the mid by the engine either way.
 
 #[repr(C)]
 struct Labels<const N: usize>([*const core::ffi::c_char; N]);
@@ -210,10 +224,11 @@ static META: [ParamMetaV1; NPARAMS] = [
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: SLOPE_LABELS.0.as_ptr(), n_labels: 2 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
+    ParamMetaV1 { unit: SLOOPER_UNIT_PERCENT, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
 ];
 
 static DESC_TXT: &core::ffi::CStr =
-    c"State-variable resonant filter: LP/BP/HP/notch, 12 or 24 dB/oct, drive, and an envelope follower for auto-wah.";
+    c"State-variable resonant filter: LP/BP/HP/notch, 12 or 24 dB/oct, drive, and an envelope follower for auto-wah. ext sc keys the follower from this slot's sidechain sources (keyed wah; chain window: listen).";
 
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
     abi: SLOOPER_EFFECT_ABI,
@@ -240,20 +255,6 @@ pub static DESC2: EffectInfoV2 = EffectInfoV2 {
     process_sc,
 };
 
-pub static DESC3: EffectInfoV3 = EffectInfoV3 {
-    abi: SLOOPER_EFFECT_ABI_V3,
-    name: c"Filter".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description: DESC_TXT.as_ptr(),
-    n_params: NPARAMS as u32,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-    process_st,
-};
-
 pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     abi: SLOOPER_EFFECT_ABI_V4,
     name: c"Filter".as_ptr(),
@@ -265,8 +266,8 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     destroy,
     process,
     process_sc: Some(process_sc),
-    process_st: Some(process_st),
-    // Mono by design: process_st above is the documented graceful fallback.
+    // Pure v2 SC shape (v207) — see the note above the Labels wrapper.
+    process_st: None,
     stereo: 0,
     set_sync: None,
     param_meta: META.as_ptr(),
@@ -280,11 +281,6 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
     &DESC2
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v3() -> *const EffectInfoV3 {
-    &DESC3
 }
 
 #[no_mangle]
