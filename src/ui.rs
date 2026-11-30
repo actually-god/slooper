@@ -72880,7 +72880,10 @@ mod tests {
             ("target {id}", 2),
             ("bind this curve to", 1),
             ("switching to bars quantizes", 1),
-            (".button(RichText::new(\"Delete\").color(crate::kit::DESTROY))", 1),
+            // v200 (card t_f8d94d5c): the hand-rolled red Delete button was
+            // retired with the pre-v170 window; the rack-delete gate's
+            // copy is the standard-seam Cancel echo (one write home).
+            ("kept \\u{201c}{}\\u{201d} \\u{2014} nothing was deleted", 1),
         ] {
             assert_eq!(
                 prod.matches(needle).count(),
