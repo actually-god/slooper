@@ -11296,6 +11296,53 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// v203 (t_c47c97f4): the end-park law the record-roll depends on.
+    /// RT parks the playhead AND switches the transport off at the
+    /// project end — UNLESS `recording()` (the v37 R5 exemption) says a
+    /// recorder owns the timeline. The UI arm must therefore publish the
+    /// exemption synchronously with the transport start: if it lands a
+    /// frame late, the first block here kills the fresh transport
+    /// (the user's "playback does not roll with the record pass").
+    /// Same rig as v117: new_proc + stub BlockIo, driven blocks.
+    /// `new_proc` seeds pos at 0 and the engine defaults LOOP ON, so the
+    /// pins set the loop off explicitly (the park law is the non-loop
+    /// branch) and enter the tail via the seek slot RT consumes.
+    #[test]
+    fn v203_rt_transport_parks_at_end_unless_recorder_exempt() {
+        // (a) No exemption: the transport auto-stops at proj_len.
+        let e = Arc::new(Engine::new());
+        e.set_project(
+            Arc::new(vec![]),
+            Arc::new(crate::arrange::Arrangement::new()),
+            100,
+        );
+        e.set_loop_tl(false);
+        e.set_transport(true);
+        e.set_recording(false);
+        e.seek_to(90);
+        let mut p = v117_proc(&e);
+        v117_run_blocks(&mut p, 128, 64);
+        assert!(!e.transport_on(), "transport must park at the project end");
+        assert!(e.pos() <= e.proj_len(), "parked at/before the end: pos {}", e.pos());
+        // (b) Exemption armed: same tail position, the transport KEEPS
+        // running past the end (the take owns the timeline; proj_len
+        // grows when the take bounces).
+        let e2 = Arc::new(Engine::new());
+        e2.set_project(
+            Arc::new(vec![]),
+            Arc::new(crate::arrange::Arrangement::new()),
+            100,
+        );
+        e2.set_loop_tl(false);
+        e2.set_transport(true);
+        e2.set_recording(true);
+        e2.seek_to(90);
+        let mut p2 = v117_proc(&e2);
+        v117_run_blocks(&mut p2, 128, 64);
+        assert!(e2.transport_on(), "an armed recorder exempts the end-park");
+        assert!(e2.pos() > 100, "playhead runs past the old content end: {}", e2.pos());
+    }
+
 }
 
 /// WINDOWS-PORT W4 contract pins: the RT core (`Proc::process_block`) must
