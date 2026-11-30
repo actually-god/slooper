@@ -880,8 +880,10 @@ mod tests {
     /// and the shortcut-table migration keeps every old binding.
     #[test]
     fn v32_volmaster_appended_migrated_and_continuous() {
-        assert_eq!(MidiAction::ALL.len(), 140);
-        assert_eq!(MidiAction::ALL[137], MidiAction::VolMaster);
+        // v210 (card t_7f56fc97): the table grew to N_ACTIONS — the
+        // edit-command family APPENDED (positions still sacred, see the
+        // v210 position pin); VolMaster's slot is unchanged.
+        assert_eq!(MidiAction::ALL.len(), crate::ui::N_ACTIONS);
         assert_eq!(MidiAction::idx(MidiAction::VolMaster), 137);
         assert!(MidiAction::VolMaster.is_continuous());
         assert_eq!(MidiAction::VolMaster.label(), "master volume (knob)");
