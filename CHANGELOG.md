@@ -123,6 +123,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Playback now rolls with the record pass — and ends with it.**
+  Pressing record started the transport and then lost it again: the
+  engine's park-at-the-project-end rule raced the recorder arming and
+  killed the fresh transport (on an empty project, within the very first
+  audio block — the playhead just sat there while you played your take).
+  The record button now tells the audio engine "a recorder owns the
+  timeline" before the transport opens, so the take rolls from the first
+  block. And stopping the take used to leave the project playing over
+  what you had just captured; STOP now ends the pass on the same click —
+  transport included.
+
 - **Sample edits can no longer evaporate — and the rack now says which
   samples carry one.** Edits made in **Edit sample** ride the project
   file, so they used to survive a save+reopen only as long as the source
