@@ -720,8 +720,8 @@ in **any** text box, and auto-repeat never re-fires):
 | `Ctrl+D` | duplicate the selection at the playhead |
 | `Ctrl+M` | merge the selected clips (one kind) into one new asset |
 | `Ctrl+K` | command palette — one box for every window, layout, settings category and command |
-| `S` | split the selected clip(s) at the playhead |
-| `F9` | flip the main view between the grid and the full-page [mix page](#the-mix-page-f9) — fixed like the zoom keys, not a rebindable slot |
+| `S` | split the selected clip(s) at the playhead (a rebindable slot row now — this is its default) |
+| `F9` | flip the main view between the grid and the full-page [mix page](#the-mix-page-f9) (fixed alias; the mix page also has a rebindable binding row) |
 
 While the **piano roll has focus**, `Ctrl + A/C/V` and `Delete` edit notes
 instead, and transport keys stay quiet until focus leaves the roll.
@@ -743,9 +743,17 @@ automatically).
 
 **All bindable actions**: per-track **record**, **MIDI record (MREC)**,
 **clear**, **play gate** (×16 each), track select 1–16, select next/prev
-(clamped), **play all**, **stop all**, **export**, **metronome**, per-track
-volume / gain / pan (knob). Overdub, per-track import, dependent-mode, and
-undo/redo actions are gone with the DAW model — v0.1 bindings are migrated
+(clamped), **play all**, **stop all**, **export**, **metronome**, **go to
+start**, **go to end** (the skip buttons' keys), and the editing family —
+**split**, **duplicate**, **merge**, **select all**, **delete**, **copy**,
+**cut**, **paste**, **command palette**, **mix page**, **loop**, **snap**
+(v210: everything that used to ship only with a fixed Ctrl/F9 key now has
+a slot row; the convention keys stay exactly as advertised below, the
+rows add a second trigger). The per-track volume / gain / pan KNOBS bind
+in the **MIDI bindings** window (below) — those bindings travel with the
+project; master volume is the one standard knob that binds HERE, in the
+app-global group. Overdub, per-track import, dependent-mode, and undo/redo
+actions are gone with the DAW model — old positional bindings are migrated
 forward automatically (removed slots dropped).
 
 Messages that are **not bound to anything** are the ones
