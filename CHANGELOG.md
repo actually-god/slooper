@@ -8,6 +8,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **The rack keeps up with the disk.** Copy a file into a rack folder —
+  or finish a take, or a render — and it appears on its own: no hunting
+  for `scan`. The rack quietly re-checks each folder about every two
+  seconds and the moment you return to the window, re-reading only the
+  folders that actually moved; files deleted outside slooper vanish from
+  the rack the same way, and the status line says what arrived or left.
+  Rows never rearrange while a drag or a rename is in progress.
+
 - **The stock effects hear the sidechain now.** Compressor, Limiter and
   Multiband grew an `ext sc` slider: their detectors follow your slot's
   sidechain sources (pick them per effect — chain window: `listen`),
