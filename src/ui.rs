@@ -7165,6 +7165,19 @@ impl App {
         );
     }
 
+    /// v210 (card t_7f56fc97): the CUT seam — copy THEN delete, with one
+    /// precondition echo. Lives OUTSIDE fire_midi_action on purpose: the
+    /// v182 single-voice law forbids status echoes inside the match body
+    /// (every action echoes through its own seam).
+    fn clipboard_cut(&mut self) {
+        if self.sel_clips.is_empty() {
+            self.status = "cut: select clips first".into();
+        } else {
+            self.clipboard_copy();
+            self.delete_selection();
+        }
+    }
+
     /// Ctrl+C: copy the whole selection as a group (track offsets from the
     /// topmost selected track, position offsets from the leftmost clip).
     /// With no clip selected, falls back to the selected rack asset.
@@ -20950,14 +20963,7 @@ impl App {
             MidiAction::SelectAllClips => self.select_all_clips(),
             MidiAction::DeleteSelection => self.delete_selection(),
             MidiAction::CopyClips => self.clipboard_copy(),
-            MidiAction::CutClips => {
-                if self.sel_clips.is_empty() {
-                    self.status = "cut: select clips first".into();
-                } else {
-                    self.clipboard_copy();
-                    self.delete_selection();
-                }
-            }
+            MidiAction::CutClips => self.clipboard_cut(),
             MidiAction::PasteClips => self.clipboard_paste(),
             MidiAction::CommandPalette => self.toggle_palette(),
             MidiAction::ToggleMixPage => self.toggle_mix_page(),
@@ -42651,7 +42657,13 @@ mod tests {
         // --- Playhead BACK on a deselected (left) piece: correct refusal —
         // the walk selection only covers the right halves.
         app.backend.engine.seek_to(24_000);
-        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
+        // v210 harness law (v206): repeated presses ship press+release
+        // pairs — egui turns a second press-without-release into a
+        // repeat, and slot dispatch fires on true press edges only.
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::S, egui::Modifiers::NONE),
+            key_up(egui::Key::S, egui::Modifiers::NONE),
+        ]);
         assert!(
             app.status.contains("not inside"),
             "left pieces are deselected: {}",
@@ -42694,7 +42706,13 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![]);
 
         app.backend.engine.seek_to(45_000); // crosses ONLY clip 1 (30k..60k)
-        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
+        // v210 harness law (v206): repeated presses ship press+release
+        // pairs — egui turns a second press-without-release into a
+        // repeat, and slot dispatch fires on true press edges only.
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::S, egui::Modifiers::NONE),
+            key_up(egui::Key::S, egui::Modifiers::NONE),
+        ]);
         {
             let lane = &app.arr.tracks[0].lanes[0];
             assert_eq!(lane.clips.len(), 5, "one split inserted a fifth clip");
@@ -42719,7 +42737,13 @@ mod tests {
         // crossed at its start? No — 45k is its pos, and pos is NOT inside;
         // boundary semantics unchanged: clip count stays 5.
         let before = app.arr.tracks[0].lanes[0].clips.len();
-        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
+        // v210 harness law (v206): repeated presses ship press+release
+        // pairs — egui turns a second press-without-release into a
+        // repeat, and slot dispatch fires on true press edges only.
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::S, egui::Modifiers::NONE),
+            key_up(egui::Key::S, egui::Modifiers::NONE),
+        ]);
         assert_eq!(
             app.arr.tracks[0].lanes[0].clips.len(),
             before,
@@ -42729,7 +42753,13 @@ mod tests {
 
         // Boundary contract at a kept clip's interior start point:
         app.backend.engine.seek_to(75_000); // inside clip C (60k..90k), selected
-        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
+        // v210 harness law (v206): repeated presses ship press+release
+        // pairs — egui turns a second press-without-release into a
+        // repeat, and slot dispatch fires on true press edges only.
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::S, egui::Modifiers::NONE),
+            key_up(egui::Key::S, egui::Modifiers::NONE),
+        ]);
         assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 6, "kept clip C splits next");
         assert_eq!(
             app.sel_clips,
@@ -42761,7 +42791,13 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![]);
 
         app.backend.engine.seek_to(24_000);
-        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
+        // v210 harness law (v206): repeated presses ship press+release
+        // pairs — egui turns a second press-without-release into a
+        // repeat, and slot dispatch fires on true press edges only.
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::S, egui::Modifiers::NONE),
+            key_up(egui::Key::S, egui::Modifiers::NONE),
+        ]);
         assert_eq!(app.sel_clips, vec![(0, 0, 1), (1, 0, 1)], "both right halves selected");
         assert!(
             app.status.starts_with("split 2 clip(s)"),
@@ -42770,11 +42806,23 @@ mod tests {
         );
 
         app.backend.engine.seek_to(48_000);
-        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
+        // v210 harness law (v206): repeated presses ship press+release
+        // pairs — egui turns a second press-without-release into a
+        // repeat, and slot dispatch fires on true press edges only.
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::S, egui::Modifiers::NONE),
+            key_up(egui::Key::S, egui::Modifiers::NONE),
+        ]);
         assert_eq!(app.sel_clips, vec![(0, 0, 2), (1, 0, 2)], "walk #2 on both tracks");
 
         app.backend.engine.seek_to(72_000);
-        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
+        // v210 harness law (v206): repeated presses ship press+release
+        // pairs — egui turns a second press-without-release into a
+        // repeat, and slot dispatch fires on true press edges only.
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::S, egui::Modifiers::NONE),
+            key_up(egui::Key::S, egui::Modifiers::NONE),
+        ]);
         assert_eq!(app.sel_clips, vec![(0, 0, 3), (1, 0, 3)], "walk #3 on both tracks");
         for t in 0..2 {
             let lane = &app.arr.tracks[t].lanes[0];
