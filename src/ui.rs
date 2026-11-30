@@ -6324,7 +6324,7 @@ impl App {
 
     /// User height for track `t` (clamped to the lane floor and a sane max).
     ///
-    /// AUDIT (v208, t_f660f6bc): production keeps exactly ONE call site —
+    /// AUDIT (v208) — t_f660f6bc: production keeps exactly ONE call site —
     /// the arrangement separator-resize drag, the only EXPLICIT user
     /// height gesture. Retired with this law: the lane-grow seam (it
     /// inflated the row when recording/fan-out added child lanes) and
