@@ -20,6 +20,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   and persistence layer (SAMP-LP-1); the loop controls in the sampler
   panel arrive with the matching UI update, so with nothing switched on
   every render is byte-identical to before.
+- **Loop controls in the sample editor.** A looping sample now gets its
+  controls where the other sample edits live: a `loop` switch, an
+  `attack skip` and `tail cut` pair in milliseconds (sampler voices
+  start at the skip and stop at the cut — leading silence or clicks
+  never sound, and neither does the cut tail), and a `seam curve`
+  picker choosing how each wrap smooths the loop seam — the same
+  crossfade shapes and live shape preview as the sampler-map
+  crossfades, sharing one renderer. The looped region is exactly the
+  window between the skip and the cut. All four controls persist per
+  sample with the project and take effect immediately, no rebind.
 - **Every input device now records as its own clip.** Ticking three
   inputs in the INPUTS list and pressing record used to bounce ONE mixed
   mono take per armed track — and a long-standing flag bug planted that
