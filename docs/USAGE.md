@@ -677,9 +677,12 @@ other window, and it folds its meter column gracefully when shrunk.
 ## Export
 
 **Export** (top bar, `E`): render **one track** (its clips mixed, then
-vol × gain × chain × pan), the **whole project** (every track summed
-through its chain), or the **current selection** — just the selected
-clips, bounced **time-aligned** with the first clip at sample 0 — as:
+vol × gain × chain × pan), **every track** (one file per track — pick a
+destination *folder*; each track with clips becomes `track-<N>` at the
+full project length, empty tracks skipped), the **whole project** (every
+track summed through its chain), or the **current selection** — just the
+selected clips, bounced **time-aligned** with the first clip at sample 0
+— as:
 
 Rendering follows the live signal path exactly: a track's clips sum
 (post-trim), its effect chain runs **once across the whole exported span**
