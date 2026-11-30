@@ -76680,7 +76680,9 @@ mod tests {
 
     /// Rig: chain window open over the grid (mixer dock closed — the ONLY
     /// "SC" galleys then live in the window), track 0 =
-    /// [Sidechain Compressor (SC-capable), Compressor (not)], 4 tracks.
+    /// [Sidechain Compressor (SC-capable), Overdrive (deaf v1)], 4 tracks.
+    /// v207 retarget: the plain compressor became SC-capable with the
+    /// MIX-SC-3 sweep, so the deaf counterexample moved to overdrive.
     fn v204_chain(tag: &str) -> (App, egui::Context) {
         let mut app = headless_app(tag);
         app.drain_events();
@@ -76689,7 +76691,7 @@ mod tests {
         app.n_tracks = 4;
         let ctx = egui::Context::default();
         ctx.global_style_mut(|s| s.animation_time = 0.0); // v204: see v204_mix
-        v80_chain_with(&mut app, &ctx, &["sidechain_comp", "compressor"]);
+        v80_chain_with(&mut app, &ctx, &["sidechain_comp", "overdrive"]);
         // A fresh window's ScrollArea settles one frame late (v82).
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
