@@ -158,17 +158,29 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
 
 ## Mixer integration
 
-* The chain window has a **Sidechain in** picker: all track numbers,
-  click to toggle (self excluded — the mask shows as a tag and keyed
-  tracks are listed under the picker). A routed chip carries a per-send
-  **level slider** (v97): 0–200 %, `nnn %` readout, hover explains it and
-  the status line echoes the pair + percent on release.
+* v204 (MIX-SC-2) moved sidechain INTO the mixer: the mixer strip / MIX
+  page column (F9) carries an **`SC`** row under `Route` opening a popup
+  in the shared click-toggle language (plain click toggles a source
+  track, Shift+click extends a run, `none` clears; self excluded). The
+  badge reads `SC<n>` (n track-level keys) or `SC+` (only per-effect
+  picks) — hover names every actual source. A routed row carries the
+  per-send **level slider** (v97, relocated verbatim): 0–200 %, `nnn %`
+  readout, hover explains it and the status line echoes the pair +
+  percent on release. The chain window's old **Sidechain in** editor is
+  REMOVED — it now shows a read-only deference line ("Sidechain in —
+  set on the mixer (SC)") listing live track-level and per-slot keys.
+* Per-effect overrides (v189) get their OWN picker: each chain row of a
+  sidechain-capable effect carries an `SC` button (badge-in-button:
+  reads `SC<n>` while the slot listens alone); the popup picks what
+  THIS effect listens to (empty = the track's `SC` row; a pick flips the
+  slot to its exclusive list; `track row` resets). Echo:
+  `sc "<effect>" listens to track n on/off`.
 * The MIX page (F9) channel columns carry two fixed **send rows** (v99):
   `send` — a 0–200 % `nnn %` slider — and `s-pan` — an L/C/R slider with
   `L40`/`C`/`R40` readout. These are the sender-side companions of the
   v97 receive sliders: one knob shapes the key for EVERY target routing
-  this track (`Sidechain in` stays in the TARGET's chain window). Rows
-  paint in every column (values persist live even unrouted); hover
+  this track (source picking lives on the TARGET's mixer `SC` popup).
+  Rows paint in every column (values persist live even unrouted); hover
   explains the fader/mute independence and the mono-sum fold choice; the
   status line echoes `sidechain send-out T<n>: nn %` / `pan: L<n>` on
   release.
