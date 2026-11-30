@@ -8537,6 +8537,94 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no delta -> no progress event");
     }
 
+    /// v201 AC1: the live ghost's frame stream IS the committed take —
+    /// summed pump deltas over several ticks equal the shared fan cursor
+    /// exactly (no over- or under-count vs real capture time), and the
+    /// final `copy_dev_take` span for EVERY slot matches what was watched.
+    #[test]
+    fn v201_ghost_fan_stream_equals_committed_take() {
+        let e = Engine::new();
+        e.ensure_dev_bufs();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(64);
+        e.start_rec(2);
+        e.rec_at[2].store(1000, Ordering::Relaxed);
+        e.fan_start[2].store(0, Ordering::Relaxed);
+        e.fan_live[2].store(true, Ordering::Relaxed);
+        e.fan_mask.store(0b11, Ordering::Relaxed); // slots 0+1 ticked: primary = 0
+        let mut sent = [(0u64, 0u64); MAX_LOOPS];
+        let mut ghost = 0usize;
+        let mut prev = 0u32;
+        for end in [300u32, 900, 1600] {
+            for k in prev..end {
+                e.dev_write(0, k, 0.4);
+                e.dev_write(1, k, -0.2);
+            }
+            prev = end;
+            e.dev_len.store(end, Ordering::Relaxed);
+            pump_live_takes(&e, &tx, &mut sent);
+            while let Ok(ev) = rx.try_recv() {
+                if let Evt::TakeProgress { track, at, frames } = ev {
+                    assert_eq!((track, at), (2, 1000));
+                    assert!(
+                        frames.iter().all(|&v| (v - 0.4).abs() < 1e-6),
+                        "the ghost streams the primary slot"
+                    );
+                    ghost += frames.len();
+                } else {
+                    panic!("only progress expected, got {ev:?}");
+                }
+            }
+        }
+        assert_eq!(ghost, 1600, "ghost frames == shared cursor advance == capture time");
+        assert_eq!(e.copy_dev_take(2, 0).len(), ghost, "committed slot 0 == what was watched");
+        assert_eq!(e.copy_dev_take(2, 1).len(), ghost, "committed slot 1 == what was watched");
+        assert_eq!(e.fan_frames_of(2) as usize, ghost, "the pump's cursor view agrees too");
+    }
+
+    /// v201: the `fan_start` latency-skip offset counts OUT of BOTH the
+    /// ghost and the commit — frames written before the run's start offset
+    /// stream to neither, so ghost == commit stays exact across the skip.
+    #[test]
+    fn v201_ghost_skips_fan_latency_offset() {
+        let e = Engine::new();
+        e.ensure_dev_bufs();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(16);
+        e.start_rec(7);
+        e.rec_at[7].store(500, Ordering::Relaxed);
+        e.fan_start[7].store(64, Ordering::Relaxed); // 64 frames latency skip
+        e.fan_live[7].store(true, Ordering::Relaxed);
+        e.fan_mask.store(0b1, Ordering::Relaxed);
+        let mut sent = [(0u64, 0u64); MAX_LOOPS];
+        for k in 0..40u32 {
+            e.dev_write(0, k, 0.6);
+        }
+        e.dev_len.store(40, Ordering::Relaxed);
+        pump_live_takes(&e, &tx, &mut sent);
+        assert!(
+            rx.try_recv().is_err(),
+            "frames below the run's start offset stream nothing to the ghost"
+        );
+        for k in 40..104u32 {
+            e.dev_write(0, k, 0.6);
+        }
+        e.dev_len.store(104, Ordering::Relaxed);
+        pump_live_takes(&e, &tx, &mut sent);
+        let mut ghost = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if let Evt::TakeProgress { frames, .. } = ev {
+                ghost += frames.len();
+            } else {
+                panic!("progress only expected, got {ev:?}");
+            }
+        }
+        assert_eq!(ghost, 40, "ghost counts only frames past the skip");
+        assert_eq!(
+            e.copy_dev_take(7, 0).len(),
+            ghost,
+            "commit == watched (the skip applies to both sides)"
+        );
+    }
+
     /// v172: the RT half of the fan capture cannot be unit-driven (Proc is
     /// built in the JACK activation factory — w4 doctrine), so the wiring
     /// is source-pinned: plain takes skip the summed capture, the shared

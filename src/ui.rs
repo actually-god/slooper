@@ -48814,6 +48814,180 @@ mod tests {
         assert!(app.status.contains("clip in lane 1"), "status names the base lane: {}", app.status);
     }
 
+    /// v201 test fixture: a take buffer with 1.0 s of leading silence, an
+    /// impulse + 2.0 s of sine, then 2.5 s of trailing silence — exactly the
+    /// pre-roll/tail shape an arm-then-play live take carries (48 kHz).
+    #[cfg(test)]
+    fn v201_ghost_buffer() -> Vec<f32> {
+        let mut buf = vec![0.0f32; 264_000];
+        buf[48_000] = 0.5;
+        for k in 1..96_000usize {
+            buf[48_000 + k] = ((k as f32) * 0.11).sin() * 0.5;
+        }
+        buf
+    }
+
+    /// v201 helper: the placement clip of asset `id` on track `t`.
+    #[cfg(test)]
+    fn v201_find_clip(app: &App, t: usize, id: usize) -> crate::arrange::Clip {
+        app.arr.tracks[t]
+            .lanes
+            .iter()
+            .flat_map(|l| l.clips.iter())
+            .find(|c| c.asset as usize == id)
+            .cloned()
+            .expect("the take's clip was placed")
+    }
+
+    /// v201 AC2 (law, no grid opt-ins): with auto-quantize and snap OFF the
+    /// commit is EXACT — same length, same start as the ghost span.
+    #[test]
+    fn v201_ghost_match_commit_no_snap_no_quantize() {
+        let mut app = headless_app("v201plain");
+        app.sample_rate = 48_000;
+        app.auto_quantize = false;
+        app.snap_on = false;
+        app.rack.clear();
+        let at = 25_000u64;
+        let buf = v201_ghost_buffer();
+        app.handle_evt(crate::audio::Evt::TakeProgress {
+            track: 0,
+            at,
+            frames: Arc::from(buf.clone()),
+        });
+        let g = app.live_takes[0].as_ref().expect("ghost rolled");
+        let (g_at, g_len) = (g.at, g.frames.len());
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at,
+            data: Arc::from(buf.clone()),
+            preview: false,
+            device: None,
+        });
+        let id = app.assets.len() - 1;
+        let a = &app.assets[id];
+        assert_eq!(a.data.len(), g_len, "commit keeps the ghost's exact length");
+        let clip = v201_find_clip(&app, 0, id);
+        assert_eq!(clip.pos as usize, g_at as usize, "commit keeps the ghost's exact start");
+        assert_eq!(
+            (clip.pos as usize + a.data.len()) as u64,
+            g_at + g_len as u64,
+            "clip end == ghost end"
+        );
+    }
+
+    /// v201 AC2 (RED pre-fix): with auto-quantize OFF, SNAP ON must NOT
+    /// move a recorded take — the ghost painted from the raw arm position
+    /// `at`, so the clip lands there exactly. (Snap governs drags/drops;
+    /// the grid placement opt-in is auto-quantize, tested next.)
+    #[test]
+    fn v201_ghost_match_commit_snap_on_places_at_arm() {
+        let mut app = headless_app("v201snapat");
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.auto_quantize = false;
+        app.snap_on = true;
+        app.snap_sub = 1; // eighth notes -> 12 000 samples @ 120 BPM / 48 kHz
+        app.rack.clear();
+        let at = 25_000u64; // 1000 samples past an eighth-note line
+        let buf = vec![0.5f32; 9_600];
+        app.handle_evt(crate::audio::Evt::TakeProgress {
+            track: 0,
+            at,
+            frames: Arc::from(buf.clone()),
+        });
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at,
+            data: Arc::from(buf.clone()),
+            preview: false,
+            device: None,
+        });
+        let id = app.assets.len() - 1;
+        let clip = v201_find_clip(&app, 0, id);
+        assert_eq!(clip.pos as u64, at, "snap must not shift a recorded take off the ghost's start");
+        assert_eq!(app.assets[id].data.len(), buf.len(), "and never its length");
+    }
+
+    /// v201 AC2 (RED pre-fix): auto-quantize is the explicit grid opt-in —
+    /// the take's content re-grids (first transient on a grid line) and the
+    /// placement snaps, but the take NEVER silently loses its tail: the
+    /// committed length lands within one grid line of the ghost (264 000
+    /// frames here), never multi-second shorter. HEAD shipped a 2.5 s
+    /// silent shrink (144 000 of 264 000 frames) on exactly this buffer.
+    #[test]
+    fn v201_auto_quantize_no_silent_shrink() {
+        let mut app = headless_app("v201ashrink");
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.auto_quantize = true;
+        app.q_sub = 1; // eighth notes -> 12 000 samples
+        app.snap_on = true;
+        app.snap_sub = 1;
+        app.rack.clear();
+        let at = 25_000u64;
+        let buf = v201_ghost_buffer();
+        app.handle_evt(crate::audio::Evt::TakeProgress {
+            track: 0,
+            at,
+            frames: Arc::from(buf.clone()),
+        });
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at,
+            data: Arc::from(buf.clone()),
+            preview: false,
+            device: None,
+        });
+        let id = app.assets.len() - 1;
+        let a = &app.assets[id];
+        let unit = 12_000usize;
+        let ghost_len = buf.len();
+        assert!(
+            (a.data.len() as i64 - ghost_len as i64).abs() <= unit as i64,
+            "auto-quantize must keep the ghost's length within one grid line: \
+             committed {} vs ghost {ghost_len}",
+            a.data.len()
+        );
+        assert_eq!(a.data.len() % unit, 0, "length still grids to whole units");
+        assert!((a.data[48_000] - 0.5).abs() < 1e-6, "leading head re-grids: first transient stays at its (on-grid) slot");
+        assert!(
+            a.data[144_000..].iter().all(|&v| v == 0.0),
+            "the tail the user watched is kept (as silence), never deleted"
+        );
+        let clip = v201_find_clip(&app, 0, id);
+        assert_eq!(clip.pos, 24_000, "auto-quantize ON: placement stays snapped to the grid line");
+        let ghost_end = at + ghost_len as u64;
+        let clip_end = clip.pos + a.data.len() as u64;
+        assert!(
+            (clip_end as i64 - ghost_end as i64).abs() <= unit as i64,
+            "clip end {clip_end} within one grid line of ghost end {ghost_end}"
+        );
+    }
+
+    /// v201 AC1 (law): the "REC s" readout prints the captured seconds —
+    /// 48 000 frames at 48 kHz paint "REC 1.0s" and nothing else.
+    #[test]
+    fn v201_ghost_readout_reports_capture_seconds() {
+        let mut app = headless_app("v201rec1s");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        frame(&mut app, &ctx, vec![]);
+        let chunk: Vec<f32> = (0..48_000)
+            .map(|k| ((k as f32) * 0.05).sin() * 0.6)
+            .collect();
+        app.handle_evt(crate::audio::Evt::TakeProgress {
+            track: 0,
+            at: 0,
+            frames: Arc::from(chunk),
+        });
+        let hit = galley_centers(&mut app, &ctx, "REC 1.0s", false);
+        assert!(!hit.is_empty(), "readout prints the captured seconds (48000 frames @ 48k)");
+        let bad = galley_centers(&mut app, &ctx, "REC 2.0s", false);
+        assert!(bad.is_empty(), "readout must never over-count the take");
+    }
+
     /// v172 AC: re-recording the same device gets the folder's unique-name
     /// suffix (`-2`, the MIDI-take "take"/"take-2" convention) — the first
     /// take's WAV is never overwritten.
