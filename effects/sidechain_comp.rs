@@ -6,12 +6,18 @@
 // window), and every hit on the source makes this track duck — the
 // classic pump of a pad under a kick, or a bed under a voice.
 //
-// This is slooper's reference ABI-v2 effect: it exports BOTH entry
+// This is slooper's reference sidechain effect: it exports BOTH entry
 // points, so it also loads in older hosts (there it simply passes
 // audio through — a sidechain compressor with no key does exactly
-// that). The engine delivers `sc`, one sample per sample, as the
-// mono sum of the selected source tracks from the previous audio
-// block (docs/SIDECHAIN.md). No routing → sc is 0.0 → no ducking.
+// that). The engine delivers `sc`, one sample per sample, as THIS
+// SLOT'S key row (v189/MIX-SC-1, docs/SIDECHAIN.md § per-consumer):
+// pick sources on the slot in the chain window ("listen") and `sc` is
+// EXCLUSIVELY the chosen tracks' mix (post sender gain/pan, immune to
+// their fader/mute); with no pick on the slot it falls back to the
+// track-level sidechain bus (bit-exact default law). No routing at all
+// → sc is 0.0 → no ducking. The same per-instance row feeds every
+// SC-capable stock effect (compressor/limiter/multiband `ext sc`,
+// vfilter's keyed wah, delay's echo duck, the vocoder modulator).
 //
 //   sc  --|det|--> gain computer --> g ── x input ──> out
 //                                     \--- (1-depth) dry leg
@@ -43,7 +49,7 @@ const P_DEPTH: usize = 5;     // 0..1 duck amount
 static NAME: &core::ffi::CStr = c"Sidechain Compressor";
 static AUTHOR: &core::ffi::CStr = c"slooper";
 static DESC_TEXT: &core::ffi::CStr =
-    c"Compressor whose detector hears other tracks (mixer: Sidechain in). Keys duck this track.";
+    c"Compressor whose detector listens to other tracks — pick them per effect (chain window: listen) or use the mixer Sidechain in bus. Keys duck this track.";
 
 static PARAMS: [EffectParamV1; 6] = [
     EffectParamV1 { label: c"Threshold (key dB)".as_ptr(), min: -60.0, max: 0.0, default: -24.0 },
