@@ -8,6 +8,19 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Sidechain lives in the mixer now.** Every mixer strip and MIX-page
+  column carries a `SC` control beside `Route`: one popup picks which
+  tracks key this chain (click to toggle, Shift+click to turn a run on,
+  `none` clears them all), each routed source row carries its own
+  receive level, and a small `SC2`-style badge on the strip tells you
+  at a glance how many keys are live (an `SC+` means the keys are set
+  per-effect). Individual sidechain-capable effects keep an override:
+  their chain row carries its own `SC` button for what THAT effect
+  listens to alone, with `track row` to hand it back to the track's
+  list. The old sidechain section inside the effects window is gone —
+  that window now just shows what is keyed where and points at the
+  mixer control.
+
 - **Sampler sample-looping engine.** A sample asset can now carry a loop
   region — `loop` on/off plus `loop start` / `loop end` within the
   sample — stored per sample with the project. A looping voice plays to
