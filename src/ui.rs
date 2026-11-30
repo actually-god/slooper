@@ -77836,4 +77836,432 @@ mod tests {
         assert_eq!(n, 1, "only the separator-resize drag may set the height, saw {n}");
         assert!(prod.contains("AUDIT (v208)"), "the caller audit comment must live above set_track_h");
     }
+
+    // ═════════════════════ v210 (card t_7f56fc97) keymap audit ══════════
+
+    /// AC4 + AC1 (the LAW): every bindable action has EXACTLY ONE binding
+    /// home — a SETTINGS global row, an SETTINGS editing row, or the
+    /// per-track combobox family — and every DISCRETE (non-value) action
+    /// has at least one. Continuous knobs are keyless by nature; the sole
+    /// sanctioned continuous row is v32's master-volume standard. This
+    /// extends the v32 contract (which pinned only the removal half).
+    #[test]
+    fn v210_every_action_has_one_binding_home() {
+        let mut wrong: Vec<String> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        for a in MidiAction::ALL.iter() {
+            if matches!(a, MidiAction::Reserved) {
+                continue;
+            }
+            let homes = [
+                SETTINGS_GLOBAL_ROWS.contains(a),
+                SETTINGS_EDITING_ROWS.contains(a),
+                per_track_binding_home(*a),
+            ];
+            let n = homes.iter().filter(|h| **h).count();
+            if a.is_continuous() {
+                // Value actions have NO keyboard menu row at all — their
+                // binding home is the project BIND picker (v32 deprecation)
+                // — the single sanctioned exception is the v32 standard
+                // master-volume knob, exactly once, in the global group.
+                let expected = if *a == MidiAction::VolMaster { 1 } else { 0 };
+                if n != expected {
+                    wrong.push(format!("{a:?} has {n} homes, expected {expected}"));
+                }
+            } else if n != 1 {
+                wrong.push(format!("{a:?} has {n} homes, expected 1"));
+            }
+            if !a.is_continuous() && n == 0 {
+                missing.push(format!("{a:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "actions with double or zero menu homes: {wrong:?}");
+        assert!(
+            missing.is_empty(),
+            "user-facing actions NOT bindable anywhere (v210 closes this class): {missing:?}"
+        );
+        // The continuous exception is exactly one action: VolMaster.
+        let extra: Vec<String> = SETTINGS_GLOBAL_ROWS
+            .iter()
+            .chain(SETTINGS_EDITING_ROWS.iter())
+            .filter(|a| a.is_continuous() && **a != MidiAction::VolMaster)
+            .map(|a| format!("{a:?}"))
+            .collect();
+        assert!(extra.is_empty(), "value-driven rows crept back into SETTINGS: {extra:?}");
+        assert!(SETTINGS_GLOBAL_ROWS.contains(&MidiAction::VolMaster));
+        // The reported bug: the go-to pair got its rows on the global side.
+        assert!(SETTINGS_GLOBAL_ROWS.contains(&MidiAction::GotoStart));
+        assert!(SETTINGS_GLOBAL_ROWS.contains(&MidiAction::GotoEnd));
+        // The menu must RENDER these consts — a forked literal list in the
+        // panel would let the pin and the product drift (source law on the
+        // col-0 `\nmod tests` boundary, per house rule).
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests at col 0")];
+        for needle in [
+            "for a in SETTINGS_GLOBAL_ROWS.iter().copied()",
+            "for a in SETTINGS_EDITING_ROWS.iter().copied()",
+            "MidiAction::MidiRec(app.bind_loop_sel)",
+        ] {
+            assert_eq!(
+                prod.matches(needle).count(),
+                1,
+                "the bindings section must render the pinned lists (needle {needle:?})"
+            );
+        }
+    }
+
+    /// AC1 (painted): the SETTINGS menu SCROLL-REACHES the go-to pair and
+    /// every editing row — the user's report verbatim ("skip to start/end
+    /// can't be bound"). v32 scroll idiom: wheel the panel and union what
+    /// paints. All GREEN only once SETTINGS_GLOBAL_ROWS/EDITING rows exist.
+    #[test]
+    fn v210_settings_lists_goto_and_editing_rows() {
+        let mut app = headless_app("v210rows");
+        let ctx = egui::Context::default();
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -6.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let want = [
+            "go to start (selection/loop/project)",
+            "go to end (selection/loop/project)",
+            "split clips at playhead",
+            "duplicate selection",
+            "merge selection",
+            "select all clips",
+            "delete selected clips",
+            "copy selection",
+            "cut selection",
+            "paste at playhead",
+            "command palette",
+            "mix page on / off",
+            "loop on / off",
+            "snap on / off",
+        ];
+        let mut seen: Vec<&str> = Vec::new();
+        for _step in 0..160 {
+            for w in want {
+                if !seen.contains(&w) && label_center(&mut app, &ctx, w).is_some() {
+                    seen.push(w);
+                }
+            }
+            if seen.len() == want.len() {
+                break;
+            }
+            frame(&mut app, &ctx, vec![wheel.clone()]);
+        }
+        let missing: Vec<&str> = want.iter().copied().filter(|w| !seen.contains(w)).collect();
+        assert!(
+            missing.is_empty(),
+            "SETTINGS bindings rows never painted: {missing:?}"
+        );
+        // The v32 removal half of the contract still holds after widening.
+        frame(&mut app, &ctx, vec![wheel.clone()]);
+        for dead in ["track 1: volume (knob)", "track 1: gain (knob)"] {
+            assert!(label_center(&mut app, &ctx, dead).is_none(), "deprecated value row back: {dead}");
+        }
+    }
+
+    /// AC2 (the REAL round trip): open SETTINGS, click the go-to-start
+    /// row's key cell (it advertises "Home"), press F7 — the binding
+    /// COMMITS, PERSISTS (config file carries "F7"), the OLD default is
+    /// gone, and F7 FIRES the jump through the real dispatch. key_ev +
+    /// key_up pairs per the v206 release law.
+    #[test]
+    fn v210_keybind_roundtrip_goto_start() {
+        let mut app = headless_app("v210rt");
+        let ctx = egui::Context::default();
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -6.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let row = "go to start (selection/loop/project)";
+        let mut home_cell = None;
+        for _step in 0..160 {
+            if label_center(&mut app, &ctx, row).is_some() {
+                // The go-to-start key cell is the ONLY "Home" text in this
+                // menu (defaults table: no other slot ships Home).
+                home_cell = label_center(&mut app, &ctx, "Home");
+                if home_cell.is_some() {
+                    break;
+                }
+            }
+            frame(&mut app, &ctx, vec![wheel.clone()]);
+        }
+        let cell = home_cell.expect("go-to-start row paints its Home key cell");
+        click_pt(&mut app, &ctx, cell);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            label_center(&mut app, &ctx, "press a key…").is_some(),
+            "clicking the key cell arms the learn mode"
+        );
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F7, egui::Modifiers::NONE),
+                key_up(egui::Key::F7, egui::Modifiers::NONE),
+            ],
+        );
+        let gs = MidiAction::idx(MidiAction::GotoStart);
+        assert_eq!(app.short_keys[gs], Some(egui::Key::F7), "learn commits on press");
+        let cfg = crate::config::Config::load();
+        assert_eq!(
+            cfg.shortcuts.get(gs).and_then(|s| s.as_deref()),
+            Some("F7"),
+            "the rebind reaches the config file"
+        );
+        // Fire: the OLD default is unbound, the NEW key jumps.
+        app.loop_tl = false;
+        app.send_loop_region();
+        app.goto_pos = None;
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::Home, egui::Modifiers::NONE),
+                key_up(egui::Key::Home, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.goto_pos, None, "rebound slot frees its default key");
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F7, egui::Modifiers::NONE),
+                key_up(egui::Key::F7, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.goto_pos, Some(0), "the rebound key fires the jump");
+    }
+
+    /// AC2/AC3 (split): `S` is the split slot's DEFAULT now — a null
+    /// 152-table heals to S, an explicit "!" marker KEEPS it unbound, and
+    /// while bound the live dispatch answers (the hardcoded branch is
+    /// gone: with "!" the key is DEAD, which it never used to be).
+    #[test]
+    fn v210_split_default_heals_and_unbind_clears() {
+        let mut app = headless_app("v210split");
+        let ctx = egui::Context::default();
+        frame_keys(&mut app, &ctx, vec![]);
+        let sp = MidiAction::idx(MidiAction::SplitSelection);
+        assert_eq!(app.short_keys[sp], Some(egui::Key::S), "S is the shipped default");
+        app.status = "sentinel-A".into();
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::S, egui::Modifiers::NONE),
+                key_up(egui::Key::S, egui::Modifiers::NONE),
+            ],
+        );
+        assert!(
+            app.status.contains("split: select a clip first"),
+            "S must dispatch the split slot live, got {:?}",
+            app.status
+        );
+        // Self-heal: full-width table with NO intent at 140.
+        let mut cfg = crate::config::Config::load();
+        let mut t: Vec<Option<String>> = vec![None; N_ACTIONS];
+        t[0] = Some("R".into());
+        cfg.shortcuts = t;
+        cfg.save().unwrap();
+        let app2 = App::new(Backend::start());
+        assert_eq!(
+            app2.short_keys[sp],
+            Some(egui::Key::S),
+            "null at 140 is no intent — S self-heals"
+        );
+        // Explicit unbind: the ONE marker survives restart, and S is DEAD
+        // (the pre-v210 hardcoded branch would have split anyway).
+        let mut cfg = crate::config::Config::load();
+        let mut t: Vec<Option<String>> = vec![None; N_ACTIONS];
+        t[sp] = Some(crate::ui::SHORTCUT_UNBOUND.into());
+        cfg.shortcuts = t;
+        cfg.save().unwrap();
+        let mut app3 = App::new(Backend::start());
+        let ctx3 = egui::Context::default();
+        frame_keys(&mut app3, &ctx3, vec![]);
+        assert_eq!(app3.short_keys[sp], None, "\"!\" stays unbound across restart");
+        app3.status = "sentinel-B".into();
+        frame_keys(
+            &mut app3,
+            &ctx3,
+            vec![
+                key_ev(egui::Key::S, egui::Modifiers::NONE),
+                key_up(egui::Key::S, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app3.status, "sentinel-B", "unbound S must no longer split (hardcoded branch removed)");
+    }
+
+    /// The class fix: a bare-key binding NEVER fires under Ctrl/Cmd/Alt
+    /// (Ctrl+Num1 used to ghost-fire "select track 2"; Ctrl+S would have
+    /// split AND saved once S became a default).
+    #[test]
+    fn v210_slot_fires_ignore_modified_keys() {
+        let mut app = headless_app("v210mod");
+        let ctx = egui::Context::default();
+        frame_keys(&mut app, &ctx, vec![]);
+        let gs = MidiAction::idx(MidiAction::GotoStart);
+        app.arm_key_slot(gs);
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F7, egui::Modifiers::NONE),
+                key_up(egui::Key::F7, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.short_keys[gs], Some(egui::Key::F7));
+        app.loop_tl = false;
+        app.send_loop_region();
+        app.goto_pos = None;
+        app.status = "sentinel-M".into();
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F7, egui::Modifiers::COMMAND),
+                key_up(egui::Key::F7, egui::Modifiers::COMMAND),
+            ],
+        );
+        assert_eq!(app.goto_pos, None, "Ctrl+F7 is control traffic, never the bare binding");
+        // The DEFAULT Num1 select likewise survives Ctrl unharmed…
+        app.selected = 3;
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::Num1, egui::Modifiers::COMMAND),
+                key_up(egui::Key::Num1, egui::Modifiers::COMMAND),
+            ],
+        );
+        assert_eq!(app.selected, 3, "Ctrl+Num1 must not ghost-fire select-track-1");
+        // …and plain F7 still lands.
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F7, egui::Modifiers::NONE),
+                key_up(egui::Key::F7, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.goto_pos, Some(0), "the bare press fires");
+    }
+
+    /// AC1: the de-dupe. The BIND picker's target list gains the gain trim
+    /// (its own settings copy always promised "vol / gain / pan / mute")
+    /// and DROPS master volume — that control's bind site is the SETTINGS
+    /// global row (v32 doctrine). The automation manager keeps its
+    /// master-volume curves: this is a picker de-dupe, not a behavior cut.
+    #[test]
+    fn v210_project_picker_homes() {
+        let mut app = headless_app("v210pick");
+        let ctx = egui::Context::default();
+        app.show_binds = true;
+        frame(&mut app, &ctx, vec![]);
+        let ids: Vec<String> = binding_target_choices(&app, 0).into_iter().map(|(i, _)| i).collect();
+        assert!(
+            ids.iter().any(|i| i == crate::automation::TARGET_TRACK_GAIN),
+            "track gain joins the bind picker (the section copy always promised it): {ids:?}"
+        );
+        assert!(
+            !ids.iter().any(|i| i == crate::automation::TARGET_MASTER_VOL),
+            "master volume has ONE bind site (SETTINGS VolMaster row) — the picker must not double it"
+        );
+        for want in [
+            crate::automation::TARGET_TRACK_VOL,
+            crate::automation::TARGET_TRACK_PAN,
+            crate::automation::TARGET_TRACK_MUTE,
+        ] {
+            assert!(ids.iter().any(|i| i == want), "track value {want} keeps its picker row");
+        }
+        let autos: Vec<String> = auto_targets(&app, 0).into_iter().map(|(i, _)| i).collect();
+        assert!(
+            autos.iter().any(|i| i == crate::automation::TARGET_MASTER_VOL),
+            "the AUTOMATION manager keeps master-volume curves (different feature, one home)"
+        );
+        assert!(
+            label_center(&mut app, &ctx, "project value bindings \u{b7} always linked to the main GUI")
+                .is_some(),
+            "the binds window paints its body (the picker lives there)"
+        );
+    }
+
+    /// AC1 (state): every appended action FIRES its seam — status echoes,
+    /// clipboard, selection, mix tab, loop and snap flags all move through
+    /// the SAME handlers the fixed keys use.
+    #[test]
+    fn v210_new_actions_fire_state() {
+        use MidiAction::*;
+        let mut app = headless_app("v210state");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame_keys(&mut app, &ctx, vec![]);
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        let n_clips = |app: &App| -> usize {
+            app.arr
+                .tracks
+                .iter()
+                .map(|tr| tr.lanes.iter().map(|l| l.clips.len()).sum::<usize>())
+                .sum()
+        };
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        assert_eq!(n_clips(&app), 1);
+        // Duplicate: clipboard-copy + paste at the playhead = one more.
+        app.sel_clips = vec![(0, 0, 0)];
+        app.fire_midi_action(DuplicateSelection);
+        assert_eq!(n_clips(&app), 2, "duplicate lands a second clip");
+        // SelectAll → clipboard → cut → paste → delete: the clipboard loop.
+        app.fire_midi_action(SelectAllClips);
+        assert_eq!(app.sel_clips.len(), 2, "select all picks both clips");
+        assert!(app.status.contains("selected 2 clip(s)"), "select-all echoes: {:?}", app.status);
+        app.fire_midi_action(CopyClips);
+        assert!(app.clipboard.is_some(), "copy fills the clipboard");
+        app.fire_midi_action(CutClips);
+        assert!(app.clipboard.is_some() && n_clips(&app) == 0, "cut copies AND removes");
+        app.fire_midi_action(PasteClips);
+        assert_eq!(n_clips(&app), 2, "paste restores both");
+        app.fire_midi_action(DeleteSelection);
+        assert_eq!(n_clips(&app), 0, "delete-selection clears the selection");
+        // Merge wants >= 2 same-kind clips: single selection = the honest echo.
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        app.sel_clips = vec![(0, 0, 0)];
+        app.fire_midi_action(MergeSelection);
+        assert!(app.status.contains("merge: select two or more"), "merge echoes its precondition: {:?}", app.status);
+        // Split's echo proves the wiring without engine position.
+        app.sel_clips = vec![];
+        app.fire_midi_action(SplitSelection);
+        assert!(app.status.contains("split: select a clip first"), "split echoes its precondition");
+        // Toggles.
+        let mix0 = app.mix_tab;
+        app.fire_midi_action(ToggleMixPage);
+        assert_ne!(app.mix_tab, mix0, "mix page flips");
+        let loop0 = app.loop_tl;
+        app.fire_midi_action(ToggleLoop);
+        assert_eq!(app.loop_tl, !loop0, "loop flips");
+        assert!(app.status.contains("loop: "), "loop echoes through the shared seam");
+        let snap0 = app.snap_on;
+        app.fire_midi_action(ToggleSnap);
+        assert_eq!(app.snap_on, !snap0, "snap flips");
+        assert!(app.status.contains("snap: "), "snap echo rides the shared seam: {:?}", app.status);
+        // Palette opens AND closes through the slot.
+        assert!(app.palette.is_none());
+        app.fire_midi_action(CommandPalette);
+        assert!(app.palette.is_some(), "palette opens");
+        app.fire_midi_action(CommandPalette);
+        assert!(app.palette.is_none(), "palette closes");
+    }
 }
