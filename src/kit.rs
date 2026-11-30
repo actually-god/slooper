@@ -17,7 +17,10 @@
 //! to the host verbatim, so a light canvas would silently hide them
 //! (documented for script authors in effect_api).
 
-use egui::{Color32, Key, PointerButton, Rect, Response, TextStyle, Ui, Visuals};
+use egui::{
+    Color32, FontId, Key, Painter, PointerButton, Rect, Response, Shape, Stroke, StrokeKind,
+    TextStyle, Ui, Visuals,
+};
 
 /// The one accent: selection frames, drag highlights, kit value readouts,
 /// the knob needle. Light-mode plugin editors borrow this same blue from
@@ -329,6 +332,57 @@ pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
             });
         });
     verdict
+}
+
+/// v209 (card t_f3198621): the ONE destination stroke for drag-move drop
+/// targets. While a move drag is in flight, untouched candidate rows paint
+/// NOTHING (the retired paint-all pattern bordered every folder in ACCENT,
+/// so the real destination was unknowable mid-pick); only the row that will
+/// actually receive the drop wears this — and callers gate on the SAME
+/// `contains_pointer()` rect their release handler uses, so paint == landing
+/// by construction. `DND_DEST_STROKE` distinguishes it from the retired 1px
+/// candidate border and the 1.2px marquee band.
+pub(crate) const DND_DEST_STROKE: f32 = 2.0;
+pub(crate) fn dnd_destination(painter: &Painter, rect: Rect) {
+    painter.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(DND_DEST_STROKE, ACCENT),
+        StrokeKind::Inside,
+    );
+}
+
+/// v209: the explicit affordance beside [`dnd_destination`] — a vector
+/// right-arrow (the '→' glyph is tofu in the default fonts) plus a "here"
+/// label, ACCENT-tinted, ANCHORED TO THE RIGHT EDGE of `rect` (the
+/// destination convention: the arrow points the drop inward). Crowded rows
+/// degrade to ARROW-ONLY, and if even the arrow has no room it paints
+/// NOTHING rather than covering the row's own content.
+pub(crate) fn dnd_here_hint(painter: &Painter, rect: Rect) {
+    let galley = painter.layout_no_wrap("here".to_owned(), FontId::proportional(10.0), ACCENT);
+    let total = galley.size().x + 12.0; // arrow (6) + gap (6)
+    let roomy = rect.width() >= total + 4.0;
+    if !roomy && rect.width() < 14.0 {
+        return;
+    }
+    let cy = rect.center().y;
+    let x0 = if roomy {
+        rect.max.x - 6.0 - total
+    } else {
+        rect.max.x - 12.0
+    };
+    painter.add(Shape::convex_polygon(
+        vec![
+            egui::pos2(x0, cy - 3.5),
+            egui::pos2(x0, cy + 3.5),
+            egui::pos2(x0 + 6.0, cy),
+        ],
+        ACCENT,
+        Stroke::NONE,
+    ));
+    if roomy {
+        painter.galley(egui::pos2(x0 + 9.0, cy), galley, ACCENT);
+    }
 }
 
 #[cfg(test)]
