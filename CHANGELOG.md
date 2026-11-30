@@ -136,6 +136,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Recording no longer resizes your tracks.** A take that landed where
+  a track's first lane was busy opened a child lane — and the row then
+  silently doubled its height to keep every lane the old size (a
+  three-input fan-out tripled it), whatever size you had configured.
+  A track's height now changes only when you drag its separator; lanes
+  divide the fixed row instead — a new child lane makes every lane
+  thinner, and removing one makes the rest thicker (the matching
+  shrink-on-remove is retired too). One protection stays: a pile of
+  lanes still floors the row at a minimum per-lane height so every lane
+  stays clickable.
+
 - **The go-to-start / go-to-end buttons say what they do — and their
   advertised keys work.** The two jump buttons' arrows pointed the wrong
   way: the go-to-start arrow aimed away from its bar. The hover also
