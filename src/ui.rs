@@ -67123,8 +67123,7 @@ mod tests {
         let item = galley_at_last(&mut app, &ctx, "Track 1").expect("the routed source item");
         let lv = galleys_all(&mut app, &ctx, "100 %")
             .into_iter()
-            .filter(|p| (p.y - item.center().y).abs() < 8.0 && p.x > item.center().x)
-            .last()
+            .rfind(|p| (p.y - item.center().y).abs() < 8.0 && p.x > item.center().x)
             .expect("the unity receive level sits on its item's row");
         let idx = |t: usize, s: usize| t * MAX_LOOPS + s;
         assert_eq!(app.sc_recv_gain[idx(1, 0)], 1.0, "unity until touched");
