@@ -123,6 +123,55 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Sample edits can no longer evaporate — and the rack now says which
+  samples carry one.** Edits made in **Edit sample** ride the project
+  file, so they used to survive a save+reopen only as long as the source
+  file stayed put; a recorded or edited take that was saved *with an
+  edit applied* got its edit baked into the project's audio copy and
+  frozen — the editor reopened blank, and *reset* could not bring the
+  raw take back. Saving now keeps such takes pristine inside the
+  project's own audio folder with the edit recorded on top, so a reopen
+  re-derives exactly what you heard, the editor still shows the edit
+  (adjust it or reset it — it stays a live edit), and the shared sample
+  folders are never written by a save. Every rack row whose sample
+  carries a project-side edit now wears a violet **edit** chip, in both
+  the folder tree and the project-assets section.
+- **What you watched is what got recorded.** The live recording ghost
+  moved correctly — and then the committed clip came up SHORTER and
+  sometimes LATER than the bar you had just watched: auto-quantize
+  silently deleted the take's leading and trailing silence (seconds of
+  it), and snap-on placement shifted the clip off the ghost's start by
+  up to half a grid line. Now the ghost's promise is honored exactly:
+  with auto-quantize off the clip lands at the arm position with the
+  full captured length (snap never moves a recorded take), and with
+  auto-quantize on the take's first transient still lands on the grid
+  but the tail you watched is never trimmed — both edges of the clip
+  agree with the ghost within one grid line.
+- **Your project's own sounds now live in a fixed, unmissable place —
+  and nothing removes them behind your back.** Recordings, edited
+  samples and files whose library folder left the rack used to be
+  listed at the very BOTTOM of the asset rack, in faded text, hidden
+  under the folder tree the moment the library grew — they looked
+  deleted. They now have a violet **project assets** section pinned at
+  the TOP of the rack: always visible (even with every folder collapsed
+  or scrolled away), counted, with its own little scroll so a big
+  project never pushes the folders out of view. Removing one is always
+  YOUR deliberate act: delete-file now opens the same standard
+  confirmation as every other dangerous action (what is lost, what
+  survives, Cancel loses nothing), the selected-asset *Remove* button
+  confirms before it discards clips (files on disk always stay), and a
+  re-scan — even one that hits an error mid-scan — can never touch a
+  file on disk or drop an asset row again.
+- **Recording one device lands one clip — unused inputs stay silent
+  ghosts no more.** With several inputs connected but only one carrying
+  signal, a live take became MULTIPLE clips: every connected-but-unused
+  input port recorded a blank take, and the clips piled into child
+  lanes — so the real recording often ended up off the main lane behind
+  a phantom child lane. A take that captured nothing (the input's signal
+  never reaches −100 dBFS) is now dropped instead of placed: exactly one
+  clip per input that actually captured, and it lands on the track's
+  base lane. Genuinely multi-device recording is unchanged — still one
+  named clip per capturing device.
 - **The smooth spectrum line is now actually smooth.** MASTER OUT's
   LINE trace still read spiky and square: the curve itself was fine,
   but it faithfully joined the analyzer's raw per-cell max-hold — a

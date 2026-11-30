@@ -119,6 +119,30 @@ pub fn quantize_asset(buf: &[f32], sr: u32, unit: f64) -> Option<Vec<f32>> {
     Some(out)
 }
 
+/// v201: the RECORD-time quantize law — same content re-grid as
+/// [`quantize_asset`] (first transient to the nearest grid line), but the
+/// take's TAIL IS NEVER TRIMMED: everything from the first transient to
+/// the buffer's end — the live take's trailing silence included — is kept.
+///
+/// This exists so the committed clip honors what the live ghost painted:
+/// the ghost previews the raw capture span (start = arm position, length
+/// = captured frames), and a trailing-silence trim deletes seconds the
+/// user just watched (the "committed clip is shorter than the preview"
+/// report). The total is rounded UP to whole grid units, so both clip
+/// edges agree with the ghost extent within one grid line — grow, never
+/// silent-shrink. `None` for pure silence, like `quantize_asset`.
+pub fn quantize_take(buf: &[f32], unit: f64) -> Option<Vec<f32>> {
+    let (s, _e) = trim_bounds(buf, db_to_amp(TRIM_FLOOR_DB))?;
+    let unit = unit.max(1.0).round() as usize;
+    // Same head law as quantize_asset: nearest grid line to the transient.
+    let new_start = ((s as f64 / unit as f64).round() as usize) * unit;
+    let content = buf.len() - s; // the tail the user watched is content too
+    let len = (new_start + content).div_ceil(unit) * unit;
+    let mut out = vec![0.0f32; len];
+    out[new_start..new_start + content].copy_from_slice(&buf[s..]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +220,48 @@ mod tests {
         // Pure silence yields None so the caller can keep the original.
         let silent = vec![0.0f32; 1000];
         assert!(trim_silence(&silent, sr).is_none());
+    }
+
+    /// v201: `quantize_take` head law — identical re-grid to
+    /// `quantize_asset` (first transient to the nearest line), content
+    /// between stays bit-identical, leading zeros replace the pre-roll.
+    #[test]
+    fn v201_quantize_take_head_regrids_like_asset() {
+        let u = 100.0f64;
+        let mut buf = vec![0.0f32; 1000];
+        buf[340] = 0.5;
+        for k in 1..600 {
+            buf[340 + k] = 0.25;
+        }
+        let t = quantize_take(&buf, u).unwrap();
+        // new_start = round(340/100)*100 = 300 (nearest line).
+        assert_eq!(t[300], 0.5, "first transient lands on the grid line");
+        assert!(t[..300].iter().all(|&v| v == 0.0), "pre-roll becomes zeros");
+        let a = quantize_asset(&buf, 48_000, u).unwrap();
+        assert_eq!(&t[..a.len()], &a[..], "same head law as quantize_asset");
+    }
+
+    /// v201: the tail law — everything to the buffer end survives; length
+    /// grows to whole grid units, never shrinks below the capture minus
+    /// one line; no transient-free buffer survives as `None`.
+    #[test]
+    fn v201_quantize_take_keeps_tail_grids_length() {
+        let u = 100.0f64;
+        let mut buf = vec![0.0f32; 1000];
+        buf[340] = 0.5;
+        buf[600] = 0.3;
+        let t = quantize_take(&buf, u).unwrap();
+        // content = 1000-340 = 660 kept; len = ceil(960/100)*100 = 1000.
+        assert_eq!(t.len(), 1000);
+        assert_eq!(t[560], 0.3, "last over-floor sample kept at its (shifted) slot");
+        assert!(t[960..].iter().all(|&v| v == 0.0), "silent tail kept as zeros");
+        // Rounding-up case: extend the buffer past a grid line at
+        // new_start+content — the length GROWS to the next whole unit.
+        buf.resize(1050, 0.0);
+        let t2 = quantize_take(&buf, u).unwrap();
+        assert_eq!(t2.len(), 1100, "length rounds UP to a whole unit — grow, never shrink");
+        assert!(t2[959..1050].iter().all(|&v| v == 0.0), "the kept tail + pad stays silent");
+        // Pure silence → None (caller keeps the original take).
+        assert!(quantize_take(&vec![0.0f32; 500], u).is_none());
     }
 }
