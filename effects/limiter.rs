@@ -4,15 +4,25 @@
 //
 // mode 0 = compressor, 1 = limiter (hard, fast, soft-knee ceiling),
 // mode 2 = noise gate. Same envelope machinery drives all three.
+//
+// v207 (MIX-SC-3): `ext sc` (0..1) blends this slot's sidechain key
+// into the shared detector: (1-amt)*|input| + amt*|key|. Mode 1 with a
+// key is the classic ducker; mode 2 with a key is a sidechain GATE
+// (opens while the chosen sources are hot). Sources are picked per slot
+// (chain window: listen, docs/SIDECHAIN.md § per-consumer); amt = 0
+// keeps the detector path bit-exact pre-v207. Pure v2 SC shape: this
+// mono script exports process_sc WITHOUT process_st so the loader flags
+// it sidechain-capable (that flag is what surfaces the slot picker).
 include!("effect_api.rs");
 
-const NPARAMS: usize = 6;
+const NPARAMS: usize = 7;
 const P_MODE: usize = 0; //  0..2
 const P_THR: usize = 1; //   -48..0 dB
 const P_RATIO: usize = 2; // 1..20 (compressor)
 const P_ATT: usize = 3; //   0.05..100 ms
 const P_REL: usize = 4; //   5..2000 ms
 const P_GAIN: usize = 5; //  0..2   makeup / output
+const P_EXT_SC: usize = 6; // 0..1  detector key blend (v207, appended)
 
 struct Env {
     e: f64, // linear peak envelope
@@ -59,6 +69,21 @@ fn tc(ms: f64, sr: f64) -> f64 {
 }
 
 extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const f32) -> f32 {
+    run(state, input, params, 0.0)
+}
+
+/// v2 entry (v207): `sc` is this slot's sidechain row; `ext sc` blends
+/// it into the shared envelope (duck/gate on the chosen sources).
+extern "C" fn process_sc(
+    state: *mut core::ffi::c_void,
+    input: f32,
+    params: *const f32,
+    sc: f32,
+) -> f32 {
+    run(state, input, params, sc)
+}
+
+fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -> f32 {
     if state.is_null() {
         return input;
     }
@@ -69,6 +94,7 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     let att = unsafe { *params.add(P_ATT) };
     let rel = unsafe { *params.add(P_REL) };
     let gain = unsafe { *params.add(P_GAIN) } as f64;
+    let amt = unsafe { *params.add(P_EXT_SC) }.clamp(0.0, 1.0) as f64;
 
     let x = input as f64;
     if !x.is_finite() {
@@ -92,7 +118,15 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     }
 
     // Peak envelope with separate attack/release one-poles.
+    // v207: ext sc blends the slot's key row into the follower target;
+    // amt = 0 leaves the original expression untouched (bit-exact).
     let a = x.abs();
+    let a = if amt > 0.0 {
+        let key = if sc.is_finite() { sc.abs() as f64 } else { 0.0 };
+        a + (key - a) * amt
+    } else {
+        a
+    };
     if a > s.env.e {
         s.env.e += (a - s.env.e) * (1.0 - s.c_att);
     } else {
@@ -162,33 +196,15 @@ static PARAMS: [EffectParamV1; NPARAMS] = [
     EffectParamV1 { label: c"attack ms".as_ptr(), min: 0.05, max: 100.0, default: 0.7 },
     EffectParamV1 { label: c"release ms".as_ptr(), min: 5.0, max: 2000.0, default: 160.0 },
     EffectParamV1 { label: c"gain".as_ptr(), min: 0.0, max: 2.0, default: 1.0 },
+    EffectParamV1 { label: c"ext sc".as_ptr(), min: 0.0, max: 1.0, default: 0.0 },
 ];
 
-// ---- ABI v4 (tier 6): mono graceful prefix + param metadata --------------
-// Metadata-only trip: mode picker + dB/ms engineering units in the auto
-// window; process_sc/process_st are the documented mid-channel fallbacks.
-
-extern "C" fn process_sc(
-    state: *mut core::ffi::c_void,
-    input: f32,
-    params: *const f32,
-    _sc: f32,
-) -> f32 {
-    process(state, input, params)
-}
-
-extern "C" fn process_st(
-    state: *mut core::ffi::c_void,
-    l: f32,
-    r: f32,
-    params: *const f32,
-    _sc: f32,
-    out_r: *mut f32,
-) -> f32 {
-    let y = process(state, ((l + r) * 0.5) as f32, params);
-    unsafe { *out_r = y };
-    y
-}
+// ---- ABI v4 (tier 6) + v207 SC upgrade ----------------------------------
+// Metadata: mode picker + dB/ms engineering units in the auto window.
+// v207: the pure-v2 SC shape (process_sc without process_st) — the
+// graceful mono st fallback is gone because the loader's sidechain
+// flag (and with it the v204 per-slot "listen" picker) is the EXACT-v2
+// shape. Mono slots are fed the mid by the engine either way.
 
 #[repr(C)]
 struct Labels<const N: usize>([*const core::ffi::c_char; N]);
@@ -205,10 +221,11 @@ static META: [ParamMetaV1; NPARAMS] = [
     ParamMetaV1 { unit: SLOOPER_UNIT_MS, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_MS, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
+    ParamMetaV1 { unit: SLOOPER_UNIT_PERCENT, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
 ];
 
 static DESC_TXT: &core::ffi::CStr =
-    c"Single-band dynamics three ways: compressor, transparent brickwall limiter (soft 0.98 ceiling) and noise gate.";
+    c"Single-band dynamics three ways: compressor, transparent brickwall limiter (soft 0.98 ceiling) and noise gate. ext sc keys the detector from this slot's sidechain sources (ducker / SC gate; chain window: listen).";
 
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
     abi: SLOOPER_EFFECT_ABI,
@@ -235,20 +252,6 @@ pub static DESC2: EffectInfoV2 = EffectInfoV2 {
     process_sc,
 };
 
-pub static DESC3: EffectInfoV3 = EffectInfoV3 {
-    abi: SLOOPER_EFFECT_ABI_V3,
-    name: c"Limiter".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description: DESC_TXT.as_ptr(),
-    n_params: NPARAMS as u32,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-    process_st,
-};
-
 pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     abi: SLOOPER_EFFECT_ABI_V4,
     name: c"Limiter".as_ptr(),
@@ -260,8 +263,8 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     destroy,
     process,
     process_sc: Some(process_sc),
-    process_st: Some(process_st),
-    // Mono by design: process_st above is the documented graceful fallback.
+    // Pure v2 SC shape (v207) — see the note above the META table.
+    process_st: None,
     stereo: 0,
     set_sync: None,
     param_meta: META.as_ptr(),
@@ -275,11 +278,6 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
     &DESC2
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v3() -> *const EffectInfoV3 {
-    &DESC3
 }
 
 #[no_mangle]
