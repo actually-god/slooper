@@ -48277,7 +48277,10 @@ mod tests {
     }
 
     /// v29: delete removes the clips AND the file, with a confirm step;
-    /// ids remap so later assets keep their meaning.
+    /// ids remap so later assets keep their meaning. v200 (card
+    /// t_f8d94d5c): the confirm rides the ONE standard seam
+    /// (pending_confirm / kit::confirm) — assertions retargeted from the
+    /// retired hand-rolled `rack_confirm_del` field.
     #[test]
     fn v29_rack_delete_asset_removes_clips_and_file() {
         let mut app = headless_app("v29del");
@@ -48298,7 +48301,7 @@ mod tests {
         rmb(&mut app, &ctx, h);
         let d = galley_centers(&mut app, &ctx, "delete file", true)[0];
         click_pt(&mut app, &ctx, d);
-        assert!(app.rack_confirm_del.is_some(), "confirm dialog opened");
+        assert!(app.pending_confirm.is_some(), "standard confirm opened");
         assert!(
             samples.join("kick.wav").exists(),
             "nothing deleted before confirm"
@@ -48306,7 +48309,7 @@ mod tests {
         let yes = galley_centers(&mut app, &ctx, "Delete", true)[0];
         click_pt(&mut app, &ctx, yes);
         assert!(!samples.join("kick.wav").exists(), "file deleted");
-        assert!(app.rack_confirm_del.is_none(), "dialog closed");
+        assert!(app.pending_confirm.is_none(), "dialog closed");
         assert_eq!(app.assets.len(), 1, "asset table shrank");
         assert_eq!(app.assets[0].name, "later", "id remap: later is now 0");
         let mut clips = Vec::new();
@@ -56428,7 +56431,13 @@ mod tests {
             .expect("rack_file_row missing")
             .min(home_at);
         let rack_body_at = prod.find("fn rack_body").expect("rack_body missing");
-        let rack_end = rack_body_at + prod[rack_body_at..].find("\nfn ").unwrap_or(0);
+        // v200: the region runs through rack_project_row too (the pinned
+        // project-assets renderer) — first col-0 fn after rack_body is
+        // rack_project_row, the second is the region end.
+        let rack_end = {
+            let a = rack_body_at + prod[rack_body_at..].find("\nfn ").unwrap_or(0);
+            a + 1 + prod[a + 1..].find("\nfn ").unwrap_or(0)
+        };
         let home = &prod[body_at..body_end];
         // Count CODE only: doc/prose mentions of the token must not
         // inflate the usage count.
@@ -56446,8 +56455,9 @@ mod tests {
         }
         assert_eq!(
             rack.matches("rack_kind_color(").count(),
-            4,
-            "def + badge + section header + projects label must share the home"
+            5,
+            "def + badge + section header + projects label + v200 pinned \
+             project-assets header must share the home"
         );
         assert_eq!(
             rack.matches("kit::DESTROY").count(),
@@ -74785,5 +74795,272 @@ mod tests {
             }
             _ => panic!("script row expected after load"),
         }
+    }
+    // ---- v200 (card t_f8d94d5c): PINNED project-assets area + trustworthy
+    // delete (never auto-remove). -----------------------------------------
+
+    /// v200 rig: rack folder "v200lib" (pad/ring wavs) + ONE out-of-rack
+    /// asset (solo.wav = project asset) + a clip using it. Returns
+    /// (app, ctx, solo_path) with one frame painted.
+    fn v200_rig(tag: &str) -> (App, egui::Context, std::path::PathBuf) {
+        let mut app = headless_app(tag);
+        let base = std::env::temp_dir().join(format!("sp-uity-{tag}"));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("v200lib");
+        v28_wav(&lib, "pad.wav");
+        v28_wav(&lib, "ring.wav");
+        v28_wav(&base, "solo.wav");
+        app.rack[0].path = lib.display().to_string();
+        app.rack[0].rescan();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let k = app.ensure_asset(&base.join("solo.wav")).unwrap();
+        app.arr
+            .insert(0, 0, crate::arrange::Clip::new(k as u32, 0));
+        (app, ctx, base.join("solo.wav"))
+    }
+
+    fn v200_clip_count(app: &App) -> usize {
+        app.arr
+            .tracks
+            .iter()
+            .flat_map(|t| t.lanes.iter())
+            .flat_map(|l| l.clips.iter())
+            .count()
+    }
+
+    /// v200 AC1: the project-assets section is PINNED above the folder
+    /// tree (header y ABOVE the folder title), keeps painting after
+    /// collapse-all, and paints its empty state too (stable affordance).
+    #[test]
+    fn v200_project_assets_pinned_above_folders() {
+        let (mut app, ctx, _o) = v200_rig("v200pin");
+        frame(&mut app, &ctx, vec![]);
+        let h = galley_centers(&mut app, &ctx, "project assets (1)", true);
+        assert_eq!(h.len(), 1, "counted section header paints once");
+        let lib = galley_centers(&mut app, &ctx, "v200lib", false);
+        assert!(!lib.is_empty(), "folder title paints");
+        assert!(
+            h[0].y < lib[0].y,
+            "project-assets header sits ABOVE the folder tree ({} vs {})",
+            h[0].y,
+            lib[0].y
+        );
+        // Collapse every folder group: the section keeps painting.
+        let cb = galley_centers(&mut app, &ctx, "collapse all", true)[0];
+        click_pt(&mut app, &ctx, cb);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets (1)", true).is_empty(),
+            "section survives collapse-all"
+        );
+        assert!(
+            !galley_centers(&mut app, &ctx, "solo", true).is_empty(),
+            "asset row survives collapse-all"
+        );
+        // A project with NO assets still paints the empty-state header.
+        let mut app2 = headless_app("v200empty");
+        let ctx2 = egui::Context::default();
+        frame(&mut app2, &ctx2, vec![]);
+        assert!(
+            !galley_centers(&mut app2, &ctx2, "project assets \u{b7} empty", true).is_empty(),
+            "the section paints (with hint) even empty"
+        );
+    }
+
+    /// v200 AC2: delete from the PROJECT row = standard seam (kind-tagged,
+    /// nothing lost pre-Yes), Yes unlinks the file, drops clips, echoes.
+    #[test]
+    fn v200_project_row_delete_confirms_then_unlinks() {
+        let (mut app, ctx, outside) = v200_rig("v200del");
+        frame(&mut app, &ctx, vec![]);
+        let h = galley_centers(&mut app, &ctx, "solo", true)[0];
+        rmb(&mut app, &ctx, h);
+        let d = galley_centers(&mut app, &ctx, "delete file", true)[0];
+        click_pt(&mut app, &ctx, d);
+        frame(&mut app, &ctx, vec![]);
+        {
+            let pc = app
+                .pending_confirm
+                .as_ref()
+                .expect("standard seam opened (no hand-rolled window)");
+            assert_eq!(pc.ask.kind, "rack_del", "the standard kind-tagged confirm");
+        }
+        assert!(outside.exists(), "nothing deleted before Yes");
+        assert_eq!(v200_clip_count(&app), 1, "no clip loss pre-Yes");
+        let yes = v170_click_target(&mut app, &ctx, "Delete");
+        click_pt(&mut app, &ctx, yes);
+        assert!(!outside.exists(), "Yes verdict unlinks the file");
+        assert!(app.pending_confirm.is_none(), "request dropped after verdict");
+        assert!(app.assets.is_empty(), "asset table shrank");
+        assert_eq!(v200_clip_count(&app), 0, "clip dropped with the asset");
+        assert!(
+            app.status.contains("deleted \u{201c}solo\u{201d}"),
+            "echo names the file: {:?}",
+            app.status
+        );
+    }
+
+    /// v200 AC2: Cancel is the safe default — file, asset, clips, and a
+    /// status echo that names what survived.
+    #[test]
+    fn v200_delete_cancel_keeps_everything() {
+        let (mut app, ctx, outside) = v200_rig("v200cancel");
+        frame(&mut app, &ctx, vec![]);
+        let h = galley_centers(&mut app, &ctx, "solo", true)[0];
+        rmb(&mut app, &ctx, h);
+        let d = galley_centers(&mut app, &ctx, "delete file", true)[0];
+        click_pt(&mut app, &ctx, d);
+        frame(&mut app, &ctx, vec![]);
+        let no = v170_click_target(&mut app, &ctx, "Cancel");
+        click_pt(&mut app, &ctx, no);
+        assert!(outside.exists(), "Cancel NEVER deletes the file");
+        assert_eq!(app.assets.len(), 1, "asset survives Cancel");
+        assert_eq!(v200_clip_count(&app), 1, "clip survives Cancel");
+        assert!(app.pending_confirm.is_none(), "request dropped after Cancel");
+        assert!(
+            app.status.contains("kept \u{201c}solo\u{201d}"),
+            "safe echo names what survived: {:?}",
+            app.status
+        );
+    }
+
+    /// v200 AC2: the toolbar "Remove" (asset leaves the PROJECT, file
+    /// stays) confirms when clips use the asset; a clipless asset leaves
+    /// directly with an echo.
+    #[test]
+    fn v200_toolbar_remove_gates_on_clips() {
+        let (mut app, ctx, outside) = v200_rig("v200rm");
+        frame(&mut app, &ctx, vec![]);
+        // Row click selects + auditions.
+        let h = galley_centers(&mut app, &ctx, "solo", true)[0];
+        click_pt(&mut app, &ctx, h);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sel_asset, Some(0), "row click selects the asset");
+        let rb = v170_click_target(&mut app, &ctx, "Remove");
+        click_pt(&mut app, &ctx, rb);
+        frame(&mut app, &ctx, vec![]);
+        {
+            let pc = app
+                .pending_confirm
+                .as_ref()
+                .expect("a clipped asset gates the toolbar Remove");
+            assert_eq!(pc.ask.kind, "asset_rm", "standard seam, asset kind");
+        }
+        assert_eq!(app.assets.len(), 1, "nothing removed before Yes");
+        // Two "Remove" galleys now exist (toolbar + dialog); windows
+        // paint LAST, and v170_click_target reads LAST (v50 law).
+        let yes = v170_click_target(&mut app, &ctx, "Remove");
+        click_pt(&mut app, &ctx, yes);
+        assert!(app.assets.is_empty(), "asset removed on Yes");
+        assert_eq!(v200_clip_count(&app), 0, "its clips died with it");
+        assert!(outside.exists(), "the FILE stays (this gate is not the file delete)");
+        assert!(
+            app.status.contains("its clips are gone"),
+            "echo names the loss: {:?}",
+            app.status
+        );
+        // A CLIPLESS asset leaves directly — no modal, but still echoed.
+        let k2 = app.ensure_asset(&outside).unwrap();
+        app.sel_asset = Some(k2);
+        frame(&mut app, &ctx, vec![]);
+        let rb2 = v170_click_target(&mut app, &ctx, "Remove");
+        click_pt(&mut app, &ctx, rb2);
+        assert!(
+            app.pending_confirm.is_none(),
+            "a clipless asset never raises the modal"
+        );
+        assert!(app.assets.is_empty(), "removed directly");
+        assert!(
+            app.status.contains("no clips used it"),
+            "direct-leave is echoed: {:?}",
+            app.status
+        );
+    }
+
+    /// v200 AC3: a rescan — the per-folder "scan" button AND the direct
+    /// RackFolder::rescan — NEVER unlinks anything and never drops the
+    /// project-asset row.
+    #[test]
+    fn v200_rescan_never_unlinks_files() {
+        let (mut app, ctx, outside) = v200_rig("v200scan");
+        let lib = std::env::temp_dir().join("sp-uity-v200scan/v200lib");
+        frame(&mut app, &ctx, vec![]);
+        let sc = galley_centers(&mut app, &ctx, "scan", true)[0];
+        click_pt(&mut app, &ctx, sc);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rack[0].files.len(), 2, "rescan re-lists both files");
+        assert!(
+            lib.join("pad.wav").exists() && lib.join("ring.wav").exists(),
+            "rescan never unlinks rack files"
+        );
+        assert!(outside.exists(), "rescan never unlinks project-asset files");
+        assert_eq!(app.assets.len(), 1, "the asset table is untouched by rescan");
+        // Direct rescan (the automatic path every folder re-add takes).
+        app.rack[0].rescan();
+        assert!(
+            lib.join("pad.wav").exists() && outside.exists(),
+            "direct rescan keeps every file"
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets (1)", true).is_empty(),
+            "the project-asset row still lists after rescans"
+        );
+    }
+
+    /// v200 AC3: a scan ERROR empties the listing but must never touch
+    /// disk, must never drop the asset table, and the orphaned asset
+    /// keeps PAINTING in the pinned section (gone-from-view = the user's
+    /// "assets vanish" complaint; pinned-and-listed = the fix).
+    #[test]
+    fn v200_scan_error_keeps_files_and_rows() {
+        let (mut app, ctx, outside) = v200_rig("v200scanerr");
+        let pad = std::env::temp_dir().join("sp-uity-v200scanerr/v200lib/pad.wav");
+        app.rack[0].path = pad.display().to_string(); // a FILE, not a dir -> read_dir fails
+        app.rack[0].rescan();
+        assert!(app.rack[0].err.is_some(), "the scan error surfaces");
+        assert!(app.rack[0].files.is_empty(), "the listing empties");
+        frame(&mut app, &ctx, vec![]);
+        assert!(pad.exists(), "the failed scan touched NOTHING on disk");
+        assert!(outside.exists(), "same for the project asset file");
+        assert_eq!(app.assets.len(), 1, "the asset table survived");
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets (1)", true).is_empty(),
+            "the orphaned asset still lists (pinned section)"
+        );
+        assert!(
+            !galley_centers(&mut app, &ctx, "solo", true).is_empty(),
+            "and its row paints"
+        );
+    }
+
+    /// v200 AC3 (source law): in PROD ui.rs the ONLY asset-file unlink is
+    /// inside `rack_del`, and `rack_del` has EXACTLY ONE prod caller — the
+    /// standard confirmation's RackDeleteFile dispatch. No rescan/load/
+    /// automatic path may unlink. Sabotage: add any remove_file or a
+    /// second `.rack_del(` call in prod and this reddens.
+    #[test]
+    fn v200_only_rack_del_unlinks_files() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("tests marker")];
+        let rmv: Vec<usize> = prod
+            .match_indices("std::fs::remove_file(")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(rmv.len(), 1, "exactly one unlink in prod ui.rs, saw {}", rmv.len());
+        let d0 = prod.find("fn rack_del(").expect("rack_del missing");
+        let d_end = d0 + prod[d0..].find("\n    fn ").expect("rack_del end");
+        assert!(
+            rmv[0] > d0 && rmv[0] < d_end,
+            "the unlink lives INSIDE rack_del (explicit+confirmed only)"
+        );
+        let calls: Vec<usize> = prod.match_indices(".rack_del(").map(|(i, _)| i).collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "rack_del has exactly one prod caller (the confirm dispatch), saw {}",
+            calls.len()
+        );
     }
 }
