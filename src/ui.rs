@@ -78198,4 +78198,42 @@ mod tests {
         let a = include_str!("assets.rs");
         assert_eq!(a.matches("fn folder_fingerprint(").count(), 1, "one walk home");
     }
+
+    /// The guard: while an in-app drag flies, the poll must NOT reflow the
+    /// rack rows under the gesture (rows stay frozen even though a folder
+    /// is due). After the drag ends the refresh resumes on its own gate.
+    #[test]
+    fn v211_rack_poll_skipped_mid_drag() {
+        let (mut app, samples) = v211_rig("v211drag", &["kit-a/filler.wav"]);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let ka = galley_centers(&mut app, &ctx, "kit-a", false)[0];
+        frame(&mut app, &ctx, vec![moved(ka)]);
+        frame(&mut app, &ctx, vec![btn(ka, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(ka + egui::vec2(40.0, 0.0))]);
+        assert!(
+            egui::DragAndDrop::has_payload_of_type::<FolderDrag>(&ctx),
+            "drag must arm (same gesture as the v50 folder-drag pins)"
+        );
+        // External write DURING the drag: due, but rows must not move.
+        v28_wav(&samples, "sneaky.wav");
+        for _ in 0..150 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            !app.rack[0].files.iter().any(|f| f.name == "sneaky"),
+            "no poll may reflow rack rows mid-drag"
+        );
+        // Release over dead space: no drop target, the gesture just ends.
+        frame(&mut app, &ctx, vec![moved(ka + egui::vec2(40.0, 420.0))]);
+        frame(&mut app, &ctx, vec![btn(ka + egui::vec2(40.0, 420.0), egui::PointerButton::Primary, false)]);
+        for _ in 0..60 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.rack[0].files.iter().any(|f| f.name == "sneaky"),
+            "after the drag the live refresh resumes by itself"
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v211drag"));
+    }
 }
