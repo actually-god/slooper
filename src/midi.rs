@@ -439,6 +439,32 @@ pub enum MidiAction {
     /// (no selection) the loop-region end while loop is on, else the
     /// project end. (Also the End-key default.)
     GotoEnd,
+    /// v210 (card t_7f56fc97): split the selected clip(s) at the playhead.
+    /// The bare `S` shipped hardcoded for ages — this slot makes it the
+    /// default, so the key is rebindable (and honestly unbindable).
+    SplitSelection,
+    /// v210: duplicate the selection at the playhead (Ctrl+D stays fixed).
+    DuplicateSelection,
+    /// v210: merge the selected same-kind clips into one asset (Ctrl+M stays).
+    MergeSelection,
+    /// v210: select every clip (Ctrl+A stays fixed).
+    SelectAllClips,
+    /// v210: remove the selected clips (Delete/Backspace vocabulary stays).
+    DeleteSelection,
+    /// v210: copy the selection (Ctrl+C stays fixed).
+    CopyClips,
+    /// v210: cut the selection (Ctrl+X stays fixed).
+    CutClips,
+    /// v210: paste the clipboard at the playhead (Ctrl+V stays fixed).
+    PasteClips,
+    /// v210: open/close the command palette (Ctrl+K stays fixed).
+    CommandPalette,
+    /// v210: flip the grid ↔ full-page mix view (F9 stays fixed).
+    ToggleMixPage,
+    /// v210: toggle playhead looping.
+    ToggleLoop,
+    /// v210: toggle the snap-to-grid master switch.
+    ToggleSnap,
     /// Catch-all for action names this build no longer knows (see the enum
     /// doc); never bindable, never fired.
     #[serde(other)]
@@ -455,9 +481,9 @@ impl MidiAction {
     /// v0.2 reshaped this table when overdub/import/dependent/undo/redo were
     /// removed; the old positional tables (length 140 / 25 / 9) are remapped
     /// on load (see `ui::migrate_shortcuts`). New actions must be APPENDED.
-    pub const ALL: [MidiAction; 140] = {
+    pub const ALL: [MidiAction; 152] = {
         // const-friendly construction: the layout is fully arithmetic.
-        let mut a = [MidiAction::Reserved; 140];
+        let mut a = [MidiAction::Reserved; 152];
         a[0] = MidiAction::RecSelected;
         a[1] = MidiAction::ClearSelected;
         a[2] = MidiAction::PlaySelected;
@@ -487,6 +513,22 @@ impl MidiAction {
         // v35 APPENDED: the go-to-beginning / go-to-end pair (138/139).
         a[138] = MidiAction::GotoStart;
         a[139] = MidiAction::GotoEnd;
+        // v210 APPENDED: the edit-command family (140..152) — every action
+        // that only ever had a hardcoded key, now a rebindable slot
+        // (card t_7f56fc97). Same append law as every earlier family:
+        // all positional tables up to 140 stay valid unchanged.
+        a[140] = MidiAction::SplitSelection;
+        a[141] = MidiAction::DuplicateSelection;
+        a[142] = MidiAction::MergeSelection;
+        a[143] = MidiAction::SelectAllClips;
+        a[144] = MidiAction::DeleteSelection;
+        a[145] = MidiAction::CopyClips;
+        a[146] = MidiAction::CutClips;
+        a[147] = MidiAction::PasteClips;
+        a[148] = MidiAction::CommandPalette;
+        a[149] = MidiAction::ToggleMixPage;
+        a[150] = MidiAction::ToggleLoop;
+        a[151] = MidiAction::ToggleSnap;
         a
     };
 
@@ -518,6 +560,18 @@ impl MidiAction {
             MidiAction::VolMaster => "master volume (knob)".into(),
             MidiAction::GotoStart => "go to start (selection/loop/project)".into(),
             MidiAction::GotoEnd => "go to end (selection/loop/project)".into(),
+            MidiAction::SplitSelection => "split clips at playhead".into(),
+            MidiAction::DuplicateSelection => "duplicate selection".into(),
+            MidiAction::MergeSelection => "merge selection".into(),
+            MidiAction::SelectAllClips => "select all clips".into(),
+            MidiAction::DeleteSelection => "delete selected clips".into(),
+            MidiAction::CopyClips => "copy selection".into(),
+            MidiAction::CutClips => "cut selection".into(),
+            MidiAction::PasteClips => "paste at playhead".into(),
+            MidiAction::CommandPalette => "command palette".into(),
+            MidiAction::ToggleMixPage => "mix page on / off".into(),
+            MidiAction::ToggleLoop => "loop on / off".into(),
+            MidiAction::ToggleSnap => "snap on / off".into(),
             MidiAction::Reserved => String::new(),
         }
     }
@@ -543,10 +597,11 @@ pub const N_ACTIONS: usize = MidiAction::ALL.len();
 ///
 /// The table is positional, so a config from an older build arrives with the
 /// old layout:
-/// Width **140** (v0.1.x: selected-track globals, import, overdub, dependent,
-/// undo/redo, a 4-slot per-loop block, vol/gain, pan) maps forward by
-/// remembering each surviving action's old slot; actions that no longer exist
-/// (overdub, import, dependent, undo, redo) are dropped. Width **25** (early
+/// Width **140** is the CURRENT-layout width for configs written v35..v209
+/// (identity map onto the first 140 slots; the v210 edit slots 140..151 start
+/// unbound) — v35 already trusted width 140, so the pre-v0.2 140-wide layout
+/// was given up back then (documented in the arm). Width **137** (v32) and
+/// **138** (v34) map forward by position. Width **25** (early
 /// v0.0.x, the 1-4-loop era) maps the few globals it had. Any other width
 /// cannot be trusted — the caller starts from the new defaults instead.
 ///
@@ -566,25 +621,17 @@ pub fn migrate_shortcuts(old: &[Option<egui::Key>]) -> Vec<Option<egui::Key>> {
             out[..138].copy_from_slice(old);
         }
         140 => {
-            // v0.1.x positional tables. NOTE: v35 made N_ACTIONS 140 (the
-            // go-to pair appended), so a length-140 table is now TRUSTED by
-            // the arm above and this remap is effectively unreachable. A
-            // direct v0.1.x -> v35+ upgrade keeps its keys mapped v0.1-style
-            // (rebind or reset in Settings); every build since v0.2 persists
-            // migrated tables, so no other config carries this shape.
-            // (old, new) slot pairs; removed actions have no entry.
-            for (o, n) in [(0, 0), (2, 1), (3, 2), (5, 3), (87, 68), (88, 69), (89, 70)] {
-                out[n] = old[o];
-            }
-            for i in 0..16 {
-                out[4 + i] = old[6 + i]; // Select
-                out[20 + i * 3] = old[22 + i * 4]; // record
-                out[21 + i * 3] = old[24 + i * 4]; // clear
-                out[22 + i * 3] = old[25 + i * 4]; // play
-                out[73 + i * 2] = old[92 + i * 2]; // volume knob
-                out[74 + i * 2] = old[93 + i * 2]; // gain knob
-                out[105 + i] = old[124 + i]; // pan knob
-            }
+            // v210 (card t_7f56fc97): the v35..v209 CURRENT-layout width.
+            // From v35 on, N_ACTIONS was 140, so the arm above TRUSTED
+            // width-140 tables as current — the old v0.1.x remap below it
+            // was already documented-unreachable (a direct v0.1.x upgrade
+            // kept its keys mapped v0.1-style; only that one build
+            // generation could carry such a table). Widening to 152 must
+            // preserve that de-facto law, else EVERY config written
+            // v35..v209 would silently fall into the dead remap and get
+            // scrambled — so width 140 keeps an identity map onto the
+            // first 140 slots and the 12 new edit slots start unbound.
+            out[..140].copy_from_slice(old);
         }
         25 => {
             for (o, n) in [(0, 4), (1, 5), (2, 6), (3, 7), (4, 0), (6, 1), (7, 2)] {

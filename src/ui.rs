@@ -689,6 +689,10 @@ const SHORTCUT_DEFAULTS: [Option<egui::Key>; N_ACTIONS] = {
                                     // v35 R3: the go-to pair — Home / End (rebindable in Settings).
     a[138] = Some(egui::Key::Home);
     a[139] = Some(egui::Key::End);
+    // v210 (card t_7f56fc97): the edit family (140..152) ships unbound
+    // EXCEPT the bare `S` that has always split — it moves from a
+    // hardcoded branch into this table so the key is honestly rebindable.
+    a[140] = Some(egui::Key::S); // split clips at playhead
     a
 };
 
@@ -3470,12 +3474,8 @@ impl App {
         // the palette while its own query box holds the keyboard.
         let pal = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K));
         if pal {
-            if self.palette.take().is_some() {
-                self.palette_armed = false;
-            } else {
-                self.palette = Some((String::new(), 0));
-                self.palette_armed = false;
-            }
+            // v210: the CommandPalette slot calls the SAME seam.
+            self.toggle_palette();
         }
 
         // Clip clipboard: Ctrl/Cmd+C copies the whole selection (a group of
@@ -3562,18 +3562,12 @@ impl App {
             self.merge_selection();
             return;
         }
-        // Bare S splits the selection at the playhead (plain keyboard only:
-        // Ctrl+S saved long before this point, and text fields returned).
-        if ctx.input(|i| {
-            i.key_pressed(egui::Key::S)
-                && !i.modifiers.command
-                && !i.modifiers.alt
-                && !i.modifiers.ctrl
-                && !i.modifiers.shift
-        }) {
-            self.split_selection();
-            return;
-        }
+        // v210 (card t_7f56fc97): the bare-S split that used to live HERE
+        // is now slot 140 (SplitSelection) with `S` as its DEFAULT key —
+        // rebindable, and an explicit Delete-unbind is finally honored
+        // (the hardcoded branch used to resurrect the split on every key
+        // press no matter what the user cleared). Ctrl+S still saves
+        // long before this point; text fields returned even earlier.
 
         // The knob wizard is its own learn mode: it does NOT set
         // `midi_learning_slot` (arm_knob_learn clears it), so it needs its
@@ -3737,6 +3731,13 @@ impl App {
         // per-slot closure locked the input state up to N_ACTIONS times per
         // frame). Press edges come from the event list so auto-repeat never
         // re-fires an action.
+        //
+        // v210 (card t_7f56fc97): MODIFIER GUARD — a press with Ctrl/Cmd/Alt
+        // held is CONTROL TRAFFIC, never a bare-binding fire. Before this,
+        // Ctrl+Num1 ghost-fired "select track 2" and every new bare-key
+        // default (S for split!) would have leaked through its Ctrl combo
+        // (Ctrl+S would have split AND saved). Shift passes: the shipped
+        // bindings never use Shift.
         let pressed_keys: Vec<egui::Key> = ctx.input(|i| {
             i.events
                 .iter()
@@ -3745,8 +3746,9 @@ impl App {
                         key,
                         pressed: true,
                         repeat: false,
+                        modifiers,
                         ..
-                    } => Some(*key),
+                    } if !modifiers.command && !modifiers.ctrl && !modifiers.alt => Some(*key),
                     _ => None,
                 })
                 .collect()
@@ -3783,13 +3785,13 @@ impl App {
         }
 
         // v68 (S4): F9 — FL's Mixing key — flips grid ↔ mix page.
-        // Deliberately NOT a MidiAction slot: the persisted shortcut
-        // tables address slots POSITIONALLY and every current one is
-        // 140 long; appending a 141st slot would make them all match
-        // the v0.1.x (coincidentally also 140-wide) remap arm of
-        // migrate_shortcuts and scramble keymaps on upgrade. Rides the
-        // Ctrl+zoom-key pattern instead. (A user who binds another
-        // action to F9 loses the race — this handler returns first.)
+        // v68 kept it OUT of the slot table for the width-140 migration
+        // reason; v210 (card t_7f56fc97) appended the edit family with a
+        // correct width-140 identity arm and added a rebindable
+        // ToggleMixPage row — F9 STAYS as the fixed alias here (muscle
+        // memory), the slot adds a second trigger. A user who binds
+        // another action to F9 still loses the race — this handler
+        // returns first.
         if pressed_keys.contains(&egui::Key::F9) {
             self.toggle_mix_page();
             return; // swallow the key
@@ -3827,6 +3829,55 @@ impl App {
     fn toggle_mix_page(&mut self) {
         self.mix_tab = !self.mix_tab;
         self.echo_mix_page();
+    }
+
+    /// v210 (card t_7f56fc97): the ONE palette toggle — the Ctrl+K branch
+    /// and the rebindable CommandPalette slot now share this seam (the
+    /// inline pair used to be duplicated knowledge of the tuple shape).
+    fn toggle_palette(&mut self) {
+        if self.palette.take().is_some() {
+            self.palette_armed = false;
+        } else {
+            self.palette = Some((String::new(), 0));
+            self.palette_armed = false;
+        }
+    }
+
+    /// v210: ONE loop-toggle home. The grid toolbar checkbox and the
+    /// ToggleLoop slot both land here — engine cmd, loop-region push,
+    /// persisted state and the status echo stay a single implementation.
+    fn set_loop_tl(&mut self, on: bool) {
+        self.loop_tl = on;
+        self.status = if on {
+            "loop: on \u{b7} playhead wraps at the loop region end".into()
+        } else {
+            "loop: off \u{b7} playhead parks at the project end".into()
+        };
+        self.backend.cmd(Cmd::SetLoop(self.loop_tl));
+        self.send_loop_region();
+        self.save_config();
+    }
+
+    fn toggle_loop_tl(&mut self) {
+        let on = !self.loop_tl;
+        self.set_loop_tl(on);
+    }
+
+    /// v210: ONE snap-toggle home (same law as set_loop_tl — the toolbar
+    /// checkbox and the ToggleSnap slot must never drift).
+    fn set_snap_on(&mut self, on: bool) {
+        self.snap_on = on;
+        self.status = if on {
+            format!("snap: on \u{b7} {} grid", SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].1)
+        } else {
+            "snap: off \u{b7} placement lands on any sample".into()
+        };
+        self.save_config();
+    }
+
+    fn toggle_snap(&mut self) {
+        let on = !self.snap_on;
+        self.set_snap_on(on);
     }
 
     /// v68: ONE status echo for both mix-page entry points.
@@ -20889,6 +20940,29 @@ impl App {
             MidiAction::MidiRec(i) => self.toggle_midi_rec(i),
             MidiAction::GotoStart => self.goto_edge(true),
             MidiAction::GotoEnd => self.goto_edge(false),
+            // v210 (card t_7f56fc97): the edit-command family. Every arm
+            // calls the SAME seam the fixed Ctrl key uses (or the toolbar
+            // checkbox's handler) — one behavior, one status voice, no
+            // second implementation to drift.
+            MidiAction::SplitSelection => self.split_selection(),
+            MidiAction::DuplicateSelection => self.duplicate_selection(),
+            MidiAction::MergeSelection => self.merge_selection(),
+            MidiAction::SelectAllClips => self.select_all_clips(),
+            MidiAction::DeleteSelection => self.delete_selection(),
+            MidiAction::CopyClips => self.clipboard_copy(),
+            MidiAction::CutClips => {
+                if self.sel_clips.is_empty() {
+                    self.status = "cut: select clips first".into();
+                } else {
+                    self.clipboard_copy();
+                    self.delete_selection();
+                }
+            }
+            MidiAction::PasteClips => self.clipboard_paste(),
+            MidiAction::CommandPalette => self.toggle_palette(),
+            MidiAction::ToggleMixPage => self.toggle_mix_page(),
+            MidiAction::ToggleLoop => self.toggle_loop_tl(),
+            MidiAction::ToggleSnap => self.toggle_snap(),
             MidiAction::Reserved => {}
         }
     }
@@ -26320,7 +26394,7 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
         .clone()
         .or_else(|| app.auto_edit.as_ref().map(|ed| ed.target.clone()))
         .unwrap_or_else(|| crate::automation::TARGET_TRACK_VOL.to_string());
-    let targets = auto_targets(app, track as usize);
+    let targets = binding_target_choices(app, track as usize);
     let q = target_search_box(ui, "filter binding target");
     let shown = filtered_targets(&targets, &q);
     let cur = targets
@@ -26468,11 +26542,37 @@ fn describe_binding_target(vb: &crate::config::ValueBind) -> String {
     }
 }
 
+/// v210 (card t_7f56fc97): the BIND-picker's target list = `auto_targets`
+/// minus **master volume** — per the v32 global-vs-project doctrine the
+/// master knob's home is the SETTINGS global row (VolMaster: one knob
+/// mapping for every project), so the project window must not offer a
+/// second binding site for the same control. This is a PICKER de-dupe,
+/// not a behavior change: master.vol value binds saved by older projects
+/// still fire (the dispatch is untouched) and still label themselves in
+/// the bound-controls list; the AUTOMATION manager keeps the full
+/// `auto_targets` list because master-volume curves are a different
+/// feature with exactly one home.
+fn binding_target_choices(app: &App, t: usize) -> Vec<(String, String)> {
+    auto_targets(app, t)
+        .into_iter()
+        .filter(|(id, _)| id != crate::automation::TARGET_MASTER_VOL)
+        .collect()
+}
+
 fn auto_targets(app: &App, t: usize) -> Vec<(String, String)> {
     let mut out = vec![
         (
             crate::automation::TARGET_TRACK_VOL.to_string(),
             "track volume (linear)".to_string(),
+        ),
+        // v210 (card t_7f56fc97): the gain trim was already automatable
+        // (v22), already bound via the mixer strip's right-click menu, and
+        // ALREADY promised verbatim by the settings section's copy
+        // ("track values (vol / gain / pan / mute …) bind in the MIDI
+        // BINDINGS window") — it just never joined this picker list.
+        (
+            crate::automation::TARGET_TRACK_GAIN.to_string(),
+            "track gain (linear)".to_string(),
         ),
         (
             crate::automation::TARGET_TRACK_PAN.to_string(),
@@ -30579,12 +30679,9 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             )
             .changed()
         {
-            app.status = if app.snap_on {
-                format!("snap: on \u{b7} {} grid", SUBDIVISIONS[app.snap_sub].1)
-            } else {
-                "snap: off \u{b7} placement lands on any sample".into()
-            };
-            app.save_config();
+            // v210: ONE snap-toggle home (the ToggleSnap slot shares it).
+            let on = app.snap_on;
+            app.set_snap_on(on);
         }
         ui.add_enabled_ui(app.snap_on, |ui| {
             let sresp = egui::ComboBox::from_id_salt("snap_sub_cb")
@@ -30616,15 +30713,8 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             )
             .changed()
         {
-            app.loop_tl = lt;
-            app.status = if lt {
-                "loop: on \u{b7} playhead wraps at the loop region end".into()
-            } else {
-                "loop: off \u{b7} playhead parks at the project end".into()
-            };
-            app.backend.cmd(Cmd::SetLoop(app.loop_tl));
-            app.send_loop_region();
-            app.save_config();
+            // v210: ONE loop-toggle home (the ToggleLoop slot shares it).
+            app.set_loop_tl(lt);
         }
         let mut mch = false;
         ui.add_enabled_ui(app.loop_tl, |ui| {
@@ -35512,7 +35602,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "MIDI + KEYBOARD BINDINGS",
-                "midi keyboard keys shortcut binding bindings reset defaults global track transport mixer scroll strips linked per-strip",
+                "midi keyboard keys shortcut binding bindings reset defaults global track transport mixer scroll strips linked per-strip split duplicate merge copy cut paste palette loop snap delete select all editing go to start end",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -35556,13 +35646,16 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     });
                 }
             });
-            // v68: the mix-page hotkey is intentionally NOT a slot row
-            // (see the F9 comment in `handle_shortcuts`) — say so here.
+            // v68 kept F9 a fixed key; v210 (card t_7f56fc97) added a
+            // rebindable MIX PAGE row below, so the note now tells the
+            // truth about which keys remain fixed (only the zoom trio and
+            // the convention Ctrl keys).
             ui.label(
                 RichText::new(
-                    "F9 flips the main view between the grid and the \
-                     full-page MIX PAGE (mixer) \u{b7} like the Ctrl +/- \
-                     zoom keys, it is not a rebindable slot.",
+                    "F9 still flips the grid \u{b7} full-page MIX PAGE, and the \
+                     flip now has a rebindable row below \u{b7} the Ctrl +/- / \
+                     Ctrl+0 zoom keys stay fixed, like the Ctrl+S save and the \
+                     Ctrl+C/V clipboard convention keys.",
                 )
                 .weak()
                 .small(),
@@ -35607,21 +35700,9 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 .small(),
             );
             ui.label(RichText::new("global").weak().small());
-            for a in [
-                MidiAction::RecSelected,
-                MidiAction::ClearSelected,
-                MidiAction::PlaySelected,
-                MidiAction::PlayAll,
-                MidiAction::StopAll,
-                MidiAction::Export,
-                MidiAction::Metronome,
-                MidiAction::SelectNext,
-                MidiAction::SelectPrev,
-                // v32: master volume is THE standard global knob — bound
-                // here it belongs to every project (the u8 value drives
-                // the top-bar master slider directly, -inf .. its top).
-                MidiAction::VolMaster,
-            ] {
+            // v210: the row set lives in SETTINGS_GLOBAL_ROWS (law-pinned),
+            // so the completeness pin and the menu can never drift apart.
+            for a in SETTINGS_GLOBAL_ROWS.iter().copied() {
                 bind_row(ui, app, a);
             }
             ui.label(RichText::new("per-track transport bindings").weak().small());
@@ -35643,6 +35724,14 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     3 => MidiAction::Select(app.bind_loop_sel),
                     _ => MidiAction::MidiRec(app.bind_loop_sel),
                 };
+                bind_row(ui, app, a);
+            }
+            // v210 (card t_7f56fc97): the edit commands finally joined the
+            // list — every action that used to ship only as a hardcoded
+            // Ctrl/F9 key has a rebindable slot row here (the convention
+            // keys themselves stay, see SETTINGS_EDITING_ROWS doc).
+            ui.label(RichText::new("editing").weak().small());
+            for a in SETTINGS_EDITING_ROWS.iter().copied() {
                 bind_row(ui, app, a);
             }
             // v32: the per-track volume/gain/pan KNOB rows are gone from
@@ -36184,6 +36273,71 @@ const SETTINGS_CHIPS: [(&str, &str); 9] = [
     ("automation", "automation"),
     ("tuning", "tuning"),
 ];
+
+/// v210 (card t_7f56fc97): the ONE source of truth for the SETTINGS
+/// "MIDI + KEYBOARD BINDINGS" section rows. The menu loops these lists,
+/// and pin `v210_every_action_has_one_binding_home` certifies the LAW:
+/// every non-continuous action of `MidiAction::ALL` has exactly ONE
+/// binding home (global row, per-track combobox family — see
+/// `per_track_binding_home` — or, for the knob family, the project MIDI
+/// BINDINGS window only); nothing appears in two menus. Continuous
+/// (value-driven) actions are excluded from keys BY NATURE; the single
+/// sanctioned continuous row is VolMaster (v32's global standard knob).
+const SETTINGS_GLOBAL_ROWS: [MidiAction; 12] = [
+    MidiAction::RecSelected,
+    MidiAction::ClearSelected,
+    MidiAction::PlaySelected,
+    MidiAction::PlayAll,
+    MidiAction::StopAll,
+    MidiAction::Export,
+    MidiAction::Metronome,
+    MidiAction::SelectNext,
+    MidiAction::SelectPrev,
+    // v210: the go-to pair always HAD slots + defaults (v35/v206 healed
+    // their keys) but no ROW — the user could never see or rebind them.
+    MidiAction::GotoStart,
+    MidiAction::GotoEnd,
+    // v32: master volume is THE standard global knob — bound
+    // here it belongs to every project (the u8 value drives
+    // the top-bar master slider directly, -inf .. its top).
+    MidiAction::VolMaster,
+];
+
+/// v210: the edit-command rows — everything that only ever had a hardcoded
+/// key (split, clipboard, palette, mix page, loop/snap) is now a slot row
+/// here, app-global like the rest of this menu. Their fixed Ctrl/Shift/F9
+/// shortcuts KEEP working (documented convention keys); the row adds the
+/// rebindable second trigger, never replaces the canonical one.
+const SETTINGS_EDITING_ROWS: [MidiAction; 12] = [
+    MidiAction::SplitSelection,
+    MidiAction::DuplicateSelection,
+    MidiAction::MergeSelection,
+    MidiAction::SelectAllClips,
+    MidiAction::DeleteSelection,
+    MidiAction::CopyClips,
+    MidiAction::CutClips,
+    MidiAction::PasteClips,
+    MidiAction::CommandPalette,
+    MidiAction::ToggleMixPage,
+    MidiAction::ToggleLoop,
+    MidiAction::ToggleSnap,
+];
+
+/// v210: the per-track combobox family of the same menu — `Select(i)`,
+/// `RecLoop(i)`, `ClearLoop(i)`, `PlayLoop(i)`, `MidiRec(i)` (row shown
+/// for the track picked in the "Track" combo). The LAW pin uses this as
+/// the family membership test; the menu's own combobox loop stays the
+/// renderer.
+fn per_track_binding_home(a: MidiAction) -> bool {
+    matches!(
+        a,
+        MidiAction::Select(_)
+            | MidiAction::RecLoop(_)
+            | MidiAction::ClearLoop(_)
+            | MidiAction::PlayLoop(_)
+            | MidiAction::MidiRec(_)
+    )
+}
 
 /// First-save (or Save As) name prompt.
 fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
