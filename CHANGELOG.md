@@ -126,6 +126,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   folders are never written by a save. Every rack row whose sample
   carries a project-side edit now wears a violet **edit** chip, in both
   the folder tree and the project-assets section.
+- **What you watched is what got recorded.** The live recording ghost
+  moved correctly — and then the committed clip came up SHORTER and
+  sometimes LATER than the bar you had just watched: auto-quantize
+  silently deleted the take's leading and trailing silence (seconds of
+  it), and snap-on placement shifted the clip off the ghost's start by
+  up to half a grid line. Now the ghost's promise is honored exactly:
+  with auto-quantize off the clip lands at the arm position with the
+  full captured length (snap never moves a recorded take), and with
+  auto-quantize on the take's first transient still lands on the grid
+  but the tail you watched is never trimmed — both edges of the clip
+  agree with the ghost within one grid line.
 - **Your project's own sounds now live in a fixed, unmissable place —
   and nothing removes them behind your back.** Recordings, edited
   samples and files whose library folder left the rack used to be
