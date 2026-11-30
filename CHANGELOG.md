@@ -128,6 +128,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   confirms before it discards clips (files on disk always stay), and a
   re-scan — even one that hits an error mid-scan — can never touch a
   file on disk or drop an asset row again.
+- **Recording one device lands one clip — unused inputs stay silent
+  ghosts no more.** With several inputs connected but only one carrying
+  signal, a live take became MULTIPLE clips: every connected-but-unused
+  input port recorded a blank take, and the clips piled into child
+  lanes — so the real recording often ended up off the main lane behind
+  a phantom child lane. A take that captured nothing (the input's signal
+  never reaches −100 dBFS) is now dropped instead of placed: exactly one
+  clip per input that actually captured, and it lands on the track's
+  base lane. Genuinely multi-device recording is unchanged — still one
+  named clip per capturing device.
 - **The smooth spectrum line is now actually smooth.** MASTER OUT's
   LINE trace still read spiky and square: the curve itself was fine,
   but it faithfully joined the analyzer's raw per-cell max-hold — a
