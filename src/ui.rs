@@ -19528,7 +19528,11 @@ impl App {
             return;
         }
         let audio_dir = dir.join(format!("{name} audio"));
-        for a in self.assets.iter_mut() {
+        // Index loop (not iter_mut): v202's pristine/re-key branch needs
+        // `sample_edits`/`se_source`/`rekey_path_state` while holding the
+        // asset mutable.
+        for ai in 0..self.assets.len() {
+            let a = &mut self.assets[ai];
             if !a.dirty && !a.path.as_os_str().is_empty() {
                 continue;
             }
@@ -19589,10 +19593,26 @@ impl App {
                     stem
                 }
             ));
+            // v202 (card t_150017ac): an EDITED asset must survive save
+            // +reopen non-destructively. Old behavior wrote the RENDERED
+            // buffer to the sidecar and left `sample_edits` keyed to the
+            // dead old path — after reload the edit was baked into bytes:
+            // un-adjustable, un-resettable, editor showed a default state.
+            // New law: the sidecar holds the PRISTINE buffer (the edit
+            // itself rides the project JSON), so a reload RE-DERIVES the
+            // render over pristine and the editor stays adjustable; the
+            // path-keyed edit/source entries follow the new sidecar path.
+            let old_key = a.path.to_string_lossy().into_owned();
+            let edited = self.sample_edits.contains_key(&old_key);
+            let src: &[f32] = if self.se_source.contains_key(&old_key) {
+                &self.se_source[&old_key]
+            } else {
+                &a.data
+            };
             match crate::audio_io::export(
                 &p,
                 self.sample_rate,
-                &a.data,
+                src,
                 crate::audio_io::ExportFormat::Wav,
             ) {
                 Ok(()) => {
@@ -19603,6 +19623,10 @@ impl App {
                     self.status = format!("save: {e}");
                     return;
                 }
+            }
+            if edited {
+                let n = self.assets[ai].path.to_string_lossy().into_owned();
+                self.rekey_path_state(&|k| (k == old_key).then(|| n.clone()));
             }
         }
         let pr = self.build_project(name.to_string());
@@ -26249,15 +26273,23 @@ fn rack_file_row(
     // leaving most of the row dead to clicks; available_size() sizing made
     // every row fill the panel (the "huge hat" bug).
     let w = ui.available_width();
+    // v202 (card t_150017ac): does this file carry a live sample edit?
+    // The row plays/auditions the RENDER, so the violet `edit` chip is
+    // the only in-place clue (the edit itself lives in the project JSON).
+    let edited = app
+        .sample_edits
+        .get(fp.to_string_lossy().as_ref())
+        .is_some_and(|e| !e.is_identity());
     let row = ui
         .horizontal(|ui| {
             if indent > 0.0 {
                 ui.add_space(indent);
             }
+            let chip_w = if edited { 34.0 } else { 0.0 };
             let rw = if indent > 0.0 {
-                (w - indent).max(24.0)
+                (w - indent - chip_w).max(24.0)
             } else {
-                w
+                (w - chip_w).max(24.0)
             };
             // v76 R4b: one line, HARD truncation. Button::truncate() and
             // RichText wrapping are BOTH word-based and Button overwrites
@@ -26295,10 +26327,25 @@ fn rack_file_row(
                     }
                 })
             };
-            ui.add_sized(
+            let b = ui.add_sized(
                 egui::vec2(rw, 20.0),
                 egui::Button::selectable(sel, RichText::new(short).small()),
-            )
+            );
+            if edited {
+                // v202: violet edit chip (rack_kind_color(3) — the ONE
+                // project-assets violet; v176 home count retargeted).
+                ui.label(
+                    RichText::new("edit")
+                        .small()
+                        .color(rack_kind_color(3)),
+                )
+                .on_hover_text(
+                    "sample edit active \u{b7} saved with the project \
+                     \u{b7} right-click the row \u2192 Edit sample to \
+                     adjust or reset",
+                );
+            }
+            b
         })
         .inner;
     // Right-edge kind badge (audio vs MIDI). Painted into the row's own
@@ -26625,7 +26672,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
     if n_extra == 0 {
         ui.label(
             RichText::new(
-                "no project assets yet \u{2014} recordings and edited samples \
+                "no project assets yet \u{2014} recordings and edits \
                  appear here",
             )
             .weak()
@@ -27453,19 +27500,49 @@ fn rack_project_row(
 ) {
         let sel = app.sel_asset == Some(k);
         let w = ui.available_width();
-        let row = ui.add_sized(
-            egui::vec2(w, 20.0),
-            egui::Button::selectable(
-                sel,
-                RichText::new(format!(
-                    "{}{}",
-                    name,
-                    if dirty { " *" } else { "" }
-                ))
-                .small(),
-            )
-            .truncate(),
-        );
+        // v202 (card t_150017ac): violet `edit` chip (the SAME marker the
+        // folder rows wear) — the project area's rows audition the RENDER,
+        // so mark the live edit in place.
+        let akey = app
+            .assets
+            .get(k)
+            .map(|a| a.path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let edited = app
+            .sample_edits
+            .get(&akey)
+            .is_some_and(|e| !e.is_identity());
+        let chip_w = if edited { 34.0 } else { 0.0 };
+        let row = ui
+            .horizontal(|ui| {
+                let b = ui.add_sized(
+                    egui::vec2((w - chip_w).max(24.0), 20.0),
+                    egui::Button::selectable(
+                        sel,
+                        RichText::new(format!(
+                            "{}{}",
+                            name,
+                            if dirty { " *" } else { "" }
+                        ))
+                        .small(),
+                    )
+                    .truncate(),
+                );
+                if edited {
+                    ui.label(
+                        RichText::new("edit")
+                            .small()
+                            .color(rack_kind_color(3)),
+                    )
+                    .on_hover_text(
+                        "sample edit active \u{b7} saved with the project \
+                         \u{b7} right-click the row \u2192 Edit sample to \
+                         adjust or reset",
+                    );
+                }
+                b
+            })
+            .inner;
         rack_kind_badge(ui, row.rect, kind);
         // Merged click+drag response (see rack rows above).
         let dr = ui.interact(
@@ -56484,9 +56561,10 @@ mod tests {
         }
         assert_eq!(
             rack.matches("rack_kind_color(").count(),
-            5,
+            7,
             "def + badge + section header + projects label + v200 pinned \
-             project-assets header must share the home"
+             project-assets header + v202 folder-row edit chip + v202 \
+             project-row edit chip must share the home"
         );
         assert_eq!(
             rack.matches("kit::DESTROY").count(),
@@ -75093,6 +75171,206 @@ mod tests {
             1,
             "rack_del has exactly one prod caller (the confirm dispatch), saw {}",
             calls.len()
+        );
+    }
+
+    // ---- v202 (card t_150017ac): never lose an unsaved sample edit ------
+    // Audit verdict (card comment): the sample-edit window commits every
+    // rendered field into `sample_edits` (path-keyed, project JSON) and
+    // `se_apply` re-renders on load; destructive rack transforms mutate +
+    // set `dirty`, and `do_save_now` writes dirty buffers to the project
+    // sidecar ("<proj> audio/"). The hole: a dirty asset that ALSO has an
+    // edit baked its rendered buffer into the sidecar and left the edit
+    // keyed to the dead old path — after reopen the editor showed a
+    // DEFAULT state while the edit was frozen in the bytes (un-adjustable,
+    // un-resettable). v202 law: the sidecar holds the PRISTINE buffer and
+    // the edit rides the JSON re-keyed to the sidecar path; the shared
+    // rack folders are never written by a save.
+
+    /// AC2: a clean shared asset carries a non-destructive edit through a
+    /// real save → load → re-render; the shared folder's bytes are untouched.
+    #[test]
+    fn v202_clean_asset_edit_survives_reopen() {
+        let mut app = headless_app("v202clean");
+        app.mcp05_test_set_sr(48_000);
+        let base = std::env::temp_dir().join("sp-uity-v202clean");
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("v202lib");
+        v28_wav(&lib, "pad.wav");
+        app.rack[0].path = lib.display().to_string();
+        app.rack[0].rescan();
+        let k = app.ensure_asset(&lib.join("pad.wav")).unwrap();
+        let key = app.assets[k].path.to_string_lossy().into_owned();
+        let pristine: Vec<f32> = app.assets[k].data.to_vec();
+        let disk0 = std::fs::read(lib.join("pad.wav")).unwrap();
+        // The edit the window would commit (pitch + fade: a real render).
+        let edit = SampleEdit {
+            pitch_cents: 300.0,
+            fade_in_ms: 5.0,
+            ..Default::default()
+        };
+        app.sample_edits.insert(key.clone(), edit.clone());
+        app.se_apply(&key);
+        assert_ne!(app.assets[k].data.len(), pristine.len(), "pitch renders");
+        app.project_dir = base.display().to_string();
+        app.do_save_now("v202c");
+        // AC3: saving never writes the SHARED folder.
+        assert_eq!(std::fs::read(lib.join("pad.wav")).unwrap(), disk0);
+        // Real reload: a fresh App + project::load + apply_load.
+        let pr =
+            crate::project::load(&crate::project::project_path(&base, "v202c")).unwrap();
+        assert!(pr.sample_edits.contains_key(&key), "JSON carries the edit");
+        let mut app2 = headless_app("v202clean2");
+        app2.mcp05_test_set_sr(48_000);
+        app2.apply_load(&base, &pr, &LoadSel::all());
+        let k2 = (0..app2.assets.len())
+            .find(|i| app2.assets[*i].path.to_string_lossy() == key)
+            .expect("asset resolves back to the shared file");
+        let want = crate::sample_edit::render(&pristine, 48_000, &edit);
+        assert_eq!(app2.assets[k2].data.len(), want.len(), "edited length returns");
+        let dev = app2.assets[k2]
+            .data
+            .iter()
+            .zip(&want)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dev < 1e-3, "edit re-derives bit-identically (dev {dev})");
+        assert!(
+            std::fs::read_dir(&base)
+                .unwrap()
+                .flatten()
+                .all(|e| e.file_name() != std::ffi::OsString::from("v202c audio")),
+            "a clean shared asset needs NO sidecar copy (JSON edit suffices)"
+        );
+    }
+
+    /// AC1+AC2: a dirty (recorded-style, unbacked) asset with an edit
+    /// saves the PRISTINE buffer to the PROJECT sidecar, re-keys the edit,
+    /// and re-derives the render on reload — the editor stays adjustable,
+    /// and reset still restores the take.
+    #[test]
+    fn v202_dirty_edited_save_writes_pristine_and_rekeys() {
+        let mut app = headless_app("v202dirty");
+        app.mcp05_test_set_sr(48_000);
+        let base = std::env::temp_dir().join("sp-uity-v202dirty");
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        app.project_dir = proj.display().to_string();
+        // A fresh take with no file yet (exactly how recordings arrive).
+        let pristine: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        app.assets.push(crate::assets::Asset::audio(
+            0,
+            "take".into(),
+            PathBuf::new(),
+            std::sync::Arc::from(pristine.clone()),
+            true,
+        ));
+        app.sample_edits
+            .insert(String::new(), SampleEdit { reverse: true, ..Default::default() });
+        app.se_apply("");
+        assert!(app.assets[0].data[0] != pristine[0], "rendered in place");
+        app.do_save_now("p");
+        // AC3: the cache lives under the PROJECT dir (chained joins — the
+        // Windows mixed-separator trap).
+        let side = proj.join("p audio").join("000-take.wav");
+        assert!(side.exists(), "project-local sidecar cache written");
+        let back = crate::audio_io::decode_to_mono(&side, 48_000).expect("sidecar decodes");
+        let dev = back
+            .iter()
+            .zip(&pristine)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dev < 1e-3, "sidecar holds the PRISTINE take, not the render (dev {dev})");
+        assert!(!app.assets[0].dirty, "sidecar write cleared dirty");
+        let skey = app.assets[0].path.to_string_lossy().into_owned();
+        assert!(app.sample_edits.contains_key(&skey), "edit re-keyed to the sidecar path");
+        assert!(!app.sample_edits.contains_key(""), "dead empty-path key forgotten");
+        // Reload: pristine decodes, the carried edit re-derives the render.
+        let pr = crate::project::load(&crate::project::project_path(&proj, "p")).unwrap();
+        let mut app2 = headless_app("v202dirty2");
+        app2.mcp05_test_set_sr(48_000);
+        app2.apply_load(&proj, &pr, &LoadSel::all());
+        assert_eq!(app2.assets.len(), 1);
+        assert_eq!(app2.assets[0].path, side, "asset resolves from the project sidecar");
+        let skey2 = app2.assets[0].path.to_string_lossy().into_owned();
+        let got = app2
+            .sample_edits
+            .get(&skey2)
+            .cloned()
+            .expect("the EDIT SURVIVES as an edit (adjustable)");
+        assert!(got.reverse, "the edit rides the JSON re-keyed");
+        let want = crate::sample_edit::render(&pristine, 48_000, &got);
+        let dev = app2.assets[0]
+            .data
+            .iter()
+            .zip(&want)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dev < 1e-3, "reopen re-derives the edited buffer (dev {dev})");
+        // The editor's RESET lands on the pristine take again.
+        app2.sample_edits.insert(skey2.clone(), SampleEdit::default());
+        app2.se_apply(&skey2);
+        assert!(!app2.sample_edits.contains_key(&skey2), "identity edit forgotten");
+        let dev = app2.assets[0]
+            .data
+            .iter()
+            .zip(&pristine)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dev < 1e-3, "reset restores the take (dev {dev})");
+    }
+
+    /// AC4: rack rows MARK edited assets — the violet `edit` chip paints
+    /// on a folder row and on a project-assets row ONLY while a live edit
+    /// exists (identity reset clears it; plain dirty alone does not mark).
+    #[test]
+    fn v202_rack_marks_edited_assets() {
+        let (mut app, ctx, _o) = v200_rig("v202mark");
+        app.mcp05_test_set_sr(48_000);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "edit", true).len(),
+            0,
+            "clean rows wear no marker (the empty-section hint must not count)"
+        );
+        // Folder-view row: reverse one of the scanned wavs.
+        let kp = app.rack[0].files.iter().find(|f| f.name == "pad").unwrap().path.clone();
+        let kk = app.ensure_asset(&kp).unwrap();
+        let key = kp.to_string_lossy().into_owned();
+        app.sample_edits
+            .insert(key.clone(), SampleEdit { reverse: true, ..Default::default() });
+        app.se_apply(&key);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "edit", true).len(),
+            1,
+            "the edited folder row wears the chip (asset {kk})"
+        );
+        // Identity reset forgets the edit -> marker clears.
+        app.sample_edits.insert(key.clone(), SampleEdit::default());
+        app.se_apply(&key);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(galley_centers(&mut app, &ctx, "edit", true).len(), 0, "reset clears the chip");
+        // Project-assets row: dirty + edited (the take from a recording).
+        let pristine: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        app.assets.push(crate::assets::Asset::audio(
+            app.assets.len() as u32,
+            "take".into(),
+            PathBuf::new(),
+            std::sync::Arc::from(pristine.clone()),
+            true,
+        ));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "edit", true).len(),
+            0,
+            "dirty ALONE is not an edit marker (the * stays the * flag)"
+        );
+        app.sample_edits
+            .insert(String::new(), SampleEdit { reverse: true, ..Default::default() });
+        app.se_apply("");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "edit", true).len(),
+            1,
+            "the project-assets row marks its edit too"
         );
     }
 }
