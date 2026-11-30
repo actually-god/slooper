@@ -957,9 +957,9 @@ mod tests {
         assert_eq!(m.len(), 152);
         assert_eq!(m[71], Some(egui::Key::Space));
         assert!(m[138..].iter().all(|k| k.is_none()));
-        let cur = migrate_shortcuts(&vec![Some(egui::Key::T); N_ACTIONS]);
+        let cur = migrate_shortcuts(&[Some(egui::Key::T); N_ACTIONS]);
         assert!(cur.iter().all(|k| *k == Some(egui::Key::T)), "current width trusted");
-        let junk = migrate_shortcuts(&vec![Some(egui::Key::R); 141]);
+        let junk = migrate_shortcuts(&[Some(egui::Key::R); 141]);
         assert_eq!(junk.len(), 152, "unknown width defaults at the NEW width");
         assert!(junk.iter().all(|k| k.is_none()));
     }
