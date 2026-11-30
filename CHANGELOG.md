@@ -123,6 +123,20 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   block. And stopping the take used to leave the project playing over
   what you had just captured; STOP now ends the pass on the same click —
   transport included.
+
+- **Sample edits can no longer evaporate — and the rack now says which
+  samples carry one.** Edits made in **Edit sample** ride the project
+  file, so they used to survive a save+reopen only as long as the source
+  file stayed put; a recorded or edited take that was saved *with an
+  edit applied* got its edit baked into the project's audio copy and
+  frozen — the editor reopened blank, and *reset* could not bring the
+  raw take back. Saving now keeps such takes pristine inside the
+  project's own audio folder with the edit recorded on top, so a reopen
+  re-derives exactly what you heard, the editor still shows the edit
+  (adjust it or reset it — it stays a live edit), and the shared sample
+  folders are never written by a save. Every rack row whose sample
+  carries a project-side edit now wears a violet **edit** chip, in both
+  the folder tree and the project-assets section.
 - **What you watched is what got recorded.** The live recording ghost
   moved correctly — and then the committed clip came up SHORTER and
   sometimes LATER than the bar you had just watched: auto-quantize
