@@ -48785,6 +48785,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// v199 AC3 (GUI half): ONE shipped take — the silent ports having
+    /// been dropped at ship time (pinned in audio::tests) — lands on the
+    /// track's BASE lane when free there, adds no child lane, and the
+    /// status echo says lane 1.
+    #[test]
+    fn v199_single_take_lands_lane_zero() {
+        let mut app = headless_app("v199lane0");
+        app.sample_rate = 48_000;
+        app.auto_quantize = false;
+        app.proj_name = "Set".into();
+        app.rack.clear(); // dirty-asset path: no WAV writes, no temp dir
+        let lanes0 = app.arr.tracks[0].lanes.len();
+        let n0 = app.assets.len();
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at: 4800,
+            data: Arc::from(vec![0.5f32; 240]),
+            preview: false,
+            device: Some("system:capture_2".into()),
+        });
+        assert_eq!(app.assets.len(), n0 + 1, "one asset for the one shipped take");
+        let per_lane: Vec<usize> =
+            app.arr.tracks[0].lanes.iter().map(|l| l.clips.len()).collect();
+        assert_eq!(per_lane.first().copied(), Some(1), "the real take lands on lane 0");
+        assert_eq!(per_lane.iter().skip(1).sum::<usize>(), 0, "no clip in any child lane");
+        assert_eq!(app.arr.tracks[0].lanes.len(), lanes0, "no phantom child lane");
+        assert!(app.status.contains("clip in lane 1"), "status names the base lane: {}", app.status);
+    }
+
     /// v172 AC: re-recording the same device gets the folder's unique-name
     /// suffix (`-2`, the MIDI-take "take"/"take-2" convention) — the first
     /// take's WAV is never overwritten.
