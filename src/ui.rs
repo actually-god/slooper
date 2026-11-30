@@ -692,6 +692,52 @@ const SHORTCUT_DEFAULTS: [Option<egui::Key>; N_ACTIONS] = {
     a
 };
 
+/// v206 (card t_e407bde3): an EXPLICIT key-binding unbind in the
+/// persisted table. `null` now means "no recorded intent" (see
+/// [`load_short_keys`]); a deliberate Delete-unbind persists as this
+/// marker so the default cannot silently resurrect it. Not a key name
+/// (`key_from_name` never resolves it), so an OLD app reading a new
+/// file treats it as unparseable → unbound: identical behavior.
+pub(crate) const SHORTCUT_UNBOUND: &str = "!";
+
+/// v206: THE keyboard-table loader — `App::new` and `mcp_apply_setting`
+/// used to fork this exact three-arm logic; now they share ONE seam.
+///
+/// This fixes the dead advertised defaults: a pre-v108 loader dropped
+/// Home/End on every load (they were missing from KEY_CANDIDATES) and
+/// the next save_config baked those holes into the file as explicit
+/// nulls; a full-width ("trusted") table then treated nulls as
+/// DELIBERATE unbinds forever — every config written between v35 and
+/// v108 advertised "default key: Home/End" on the go-to buttons while
+/// nothing was bound. From v206:
+/// * null (or an unparseable name — nothing usable was recorded) fills
+///   the [`SHORTCUT_DEFAULTS`] entry: poisoned tables self-heal on
+///   first load, trusted width or not;
+/// * only the [`SHORTCUT_UNBOUND`] marker means "user cleared this
+///   cell": it reloads as None and never re-defaults.
+fn load_short_keys(cfg_shortcuts: &[Option<String>]) -> [Option<egui::Key>; N_ACTIONS] {
+    let migrated = crate::midi::migrate_shortcuts(
+        &cfg_shortcuts
+            .iter()
+            .map(|s| {
+                s.as_deref()
+                    .filter(|s| *s != SHORTCUT_UNBOUND)
+                    .and_then(key_from_name)
+            })
+            .collect::<Vec<_>>(),
+    );
+    core::array::from_fn(|i| {
+        if matches!(cfg_shortcuts.get(i), Some(Some(s)) if s == SHORTCUT_UNBOUND) {
+            return None; // deliberate unbind — the ONE way to stay keyless
+        }
+        migrated
+            .get(i)
+            .copied()
+            .flatten()
+            .or(SHORTCUT_DEFAULTS[i])
+    })
+}
+
 /// Grid subdivisions, shared by the metronome click, the quantize grid and
 /// the clip snap grid: (steps per beat, display name).
 pub(crate) const SUBDIVISIONS: [(u32, &str); 6] = [
@@ -2660,20 +2706,10 @@ impl App {
                     .unwrap_or_default()
             })
             .collect();
-        // Keyboard table: this layout is trusted verbatim; older persisted
-        // layouts are remapped, then defaults fill the gaps.
-        let migrated = crate::midi::migrate_shortcuts(
-            &cfg.shortcuts
-                .iter()
-                .map(|s| s.as_deref().and_then(key_from_name))
-                .collect::<Vec<_>>(),
-        );
-        let trusted = cfg.shortcuts.len() == N_ACTIONS;
-        let short_keys = core::array::from_fn(|i| match migrated.get(i).copied().flatten() {
-            Some(k) => Some(k),
-            None if trusted => None,
-            None => SHORTCUT_DEFAULTS[i],
-        });
+        // Keyboard table (v206): ONE loader for the live app and MCP —
+        // nulls self-heal to the defaults, only "!" marks a deliberate
+        // unbind (see `load_short_keys` for the poisoned-table history).
+        let short_keys = load_short_keys(&cfg.shortcuts);
         let mut midi_binds = [None; N_ACTIONS];
         for b in &cfg.midi {
             let i = MidiAction::idx(b.action);
@@ -7240,7 +7276,16 @@ impl App {
             mcp_port: self.mcp_port,
             mcp_read_only: self.mcp_read_only,
             shortcuts: (0..N_ACTIONS)
-                .map(|i| self.short_keys[i].map(key_debug))
+                .map(|i| match self.short_keys[i] {
+                    Some(k) => Some(key_debug(k)),
+                    // v206: an empty cell on a default-keyed slot can
+                    // only be a deliberate Delete-unbind — persist the
+                    // marker so the loader's null-repair cannot
+                    // resurrect the key. Slots without a default stay
+                    // plain null (no marker noise).
+                    None if SHORTCUT_DEFAULTS[i].is_some() => Some(SHORTCUT_UNBOUND.into()),
+                    None => None,
+                })
                 .collect(),
             midi: MidiAction::ALL
                 .iter()
@@ -7437,22 +7482,9 @@ impl App {
     pub(crate) fn mcp_apply_setting(&mut self, name: &str, cfg: &Config) -> Result<(), String> {
         match name {
             "shortcuts" => {
-                // Same fill as App::new (migrate, trust exact-length
-                // tables, defaults-fill the rest).
-                let migrated = crate::midi::migrate_shortcuts(
-                    &cfg.shortcuts
-                        .iter()
-                        .map(|s| s.as_deref().and_then(key_from_name))
-                        .collect::<Vec<_>>(),
-                );
-                let trusted = cfg.shortcuts.len() == N_ACTIONS;
-                self.short_keys = core::array::from_fn(|i| {
-                    match migrated.get(i).copied().flatten() {
-                        Some(k) => Some(k),
-                        None if trusted => None,
-                        None => SHORTCUT_DEFAULTS[i],
-                    }
-                });
+                // v206: identical loader as App::new — ONE seam, no fork
+                // (migrate → marker → nulls-self-heal-to-defaults).
+                self.short_keys = load_short_keys(&cfg.shortcuts);
             }
             "midi" => {
                 let mut binds = [None; N_ACTIONS];
@@ -30167,22 +30199,36 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         }
         // v35 R3: skip to the beginning / end of the selection, loop, or
         // project. Vector glyphs (bar + triangle) — no font dependency.
+        // v206 (card t_e407bde3): the hover advertises the LIVE key —
+        // the old static "default key: Home/End" lied on poisoned
+        // pre-v108 configs and after every user rebind/unbind.
+        let key_hint = |slot: usize| -> String {
+            match app.short_keys[slot] {
+                Some(k) => format!("key: {}", key_display(k)),
+                None => match SHORTCUT_DEFAULTS[slot] {
+                    Some(d) => format!("unbound \u{2014} default key: {}", key_display(d)),
+                    None => "unbound".to_string(),
+                },
+            }
+        };
+        let hk_start = key_hint(MidiAction::idx(MidiAction::GotoStart));
+        let hk_end = key_hint(MidiAction::idx(MidiAction::GotoEnd));
         if skip_button(ui, true)
-            .on_hover_text(
-                "Go to start (default key: Home). With clips selected jumps to \
+            .on_hover_text(format!(
+                "Go to start ({hk_start}). With clips selected jumps to \
                  the start of the selection; with loop on, to the loop \
-                 start; otherwise to the project start.",
-            )
+                 start; otherwise to the project start."
+            ))
             .clicked()
         {
             app.goto_edge(true);
         }
         if skip_button(ui, false)
-            .on_hover_text(
-                "Go to end (default key: End). With clips selected jumps to \
+            .on_hover_text(format!(
+                "Go to end ({hk_end}). With clips selected jumps to \
                  the end of the selection; with loop on, to the loop end; \
-                 otherwise to the project end.",
-            )
+                 otherwise to the project end."
+            ))
             .clicked()
         {
             app.goto_edge(false);
@@ -30688,21 +30734,21 @@ fn skip_button(ui: &mut egui::Ui, to_start: bool) -> egui::Response {
         COL_SKIP_FG
     };
     let c = r.center().y;
-    let (tb, tip) = if to_start {
-        (r.min.x + 4.0, r.min.x + 16.0)
+    // v206 (card t_e407bde3): the arrow points INTO its bar — go-to-START
+    // is `|◀` (bar left, tip left) and go-to-END is `▶|`. v35 shipped the
+    // mirror pair (`|▶` / `◀|`) which reads backwards against every
+    // media convention; the ACTION wiring was always correct, only the
+    // glyph directions were swapped.
+    let (tb, tip, tx) = if to_start {
+        (r.min.x + 4.0, r.min.x + 8.0, r.min.x + 16.0)
     } else {
-        (r.max.x - 6.0, r.max.x - 16.0)
+        (r.max.x - 6.0, r.max.x - 8.0, r.max.x - 16.0)
     };
     p.rect_filled(
         egui::Rect::from_min_max(egui::pos2(tb, c - 5.0), egui::pos2(tb + 2.0, c + 5.0)),
         0.5,
         fg,
     );
-    let tx = if to_start {
-        r.min.x + 8.0
-    } else {
-        r.max.x - 8.0
-    };
     p.add(egui::Shape::convex_polygon(
         vec![
             egui::pos2(tx, c - 5.0),
