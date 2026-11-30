@@ -136,6 +136,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The go-to-start / go-to-end buttons say what they do — and their
+  advertised keys work.** The two jump buttons' arrows pointed the wrong
+  way: the go-to-start arrow aimed away from its bar. The hover also
+  promised "key: Home" / "key: End" while both keys did nothing in many
+  installs — older config files carry blank entries at those slots and
+  the whole keyboard table was trusted as-is on load, silently unbinding
+  exactly the keys being advertised. The arrows now point into the bar
+  they name; the keyboard table repairs blanks at default-keyed slots on
+  load; a deliberate unbind (clearing the cell in the keymap settings)
+  survives restarts, and the hover tells the truth: the live key, or
+  "unbound (default: Home)" when you cleared it.
+
 - **Recordings land in the folder you chose.** Right-clicking a rack
   folder and picking "use for recordings" moved the `*` marker and every
   later write — except recorded takes, which silently kept landing in
