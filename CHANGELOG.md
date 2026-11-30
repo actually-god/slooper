@@ -144,6 +144,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Moving a file now shows WHERE it will land.** While you drag a file
+  (or a whole folder) over the rack, every folder used to light up with
+  the same blue border, so the real destination was guesswork. Now just
+  the one row under your pointer gets the accent frame and an arrow
+  "here" label — and that exact row is where the drop lands.
+
 - **Recording no longer resizes your tracks.** A take that landed where
   a track's first lane was busy opened a child lane — and the row then
   silently doubled its height to keep every lane the old size (a
