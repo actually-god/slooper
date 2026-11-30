@@ -75238,7 +75238,7 @@ mod tests {
             std::fs::read_dir(&base)
                 .unwrap()
                 .flatten()
-                .all(|e| e.file_name() != std::ffi::OsString::from("v202c audio")),
+                .all(|e| e.file_name() != "v202c audio"),
             "a clean shared asset needs NO sidecar copy (JSON edit suffices)"
         );
     }
