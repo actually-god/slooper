@@ -123,6 +123,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Recordings land in the folder you chose.** Right-clicking a rack
+  folder and picking "use for recordings" moved the `*` marker and every
+  later write — except recorded takes, which silently kept landing in
+  the primary folder's root. Live takes (and merged audio, the same
+  oversight) now commit into the marked folder: the selected one, or —
+  with no explicit pick — the primary folder's top sub-folder, exactly
+  where the `*` says the next take goes.
+
 - **Playback now rolls with the record pass — and ends with it.**
   Pressing record started the transport and then lost it again: the
   engine's park-at-the-project-end rule raced the recorder arming and
