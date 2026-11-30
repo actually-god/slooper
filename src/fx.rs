@@ -2307,7 +2307,7 @@ mod tests {
                 assert!(!d.stereo, "{stem} keeps the pure-v2 SC shape (v207)");
             }
             assert_eq!(reg.desc("compressor").unwrap().params.len(), 8);
-            assert_eq!(reg.desc("limiter").unwrap().params.len(), 9);
+            assert_eq!(reg.desc("limiter").unwrap().params.len(), 7);
             assert_eq!(reg.desc("multiband").unwrap().params.len(), 15);
             assert_eq!(reg.desc("vfilter").unwrap().params.len(), 11);
             let dl = reg.desc("delay").unwrap();
