@@ -113,6 +113,21 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Your project's own sounds now live in a fixed, unmissable place —
+  and nothing removes them behind your back.** Recordings, edited
+  samples and files whose library folder left the rack used to be
+  listed at the very BOTTOM of the asset rack, in faded text, hidden
+  under the folder tree the moment the library grew — they looked
+  deleted. They now have a violet **project assets** section pinned at
+  the TOP of the rack: always visible (even with every folder collapsed
+  or scrolled away), counted, with its own little scroll so a big
+  project never pushes the folders out of view. Removing one is always
+  YOUR deliberate act: delete-file now opens the same standard
+  confirmation as every other dangerous action (what is lost, what
+  survives, Cancel loses nothing), the selected-asset *Remove* button
+  confirms before it discards clips (files on disk always stay), and a
+  re-scan — even one that hits an error mid-scan — can never touch a
+  file on disk or drop an asset row again.
 - **The smooth spectrum line is now actually smooth.** MASTER OUT's
   LINE trace still read spiky and square: the curve itself was fine,
   but it faithfully joined the analyzer's raw per-cell max-hold — a
