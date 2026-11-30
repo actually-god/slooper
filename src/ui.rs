@@ -36333,7 +36333,9 @@ const SETTINGS_EDITING_ROWS: [MidiAction; 12] = [
 /// `RecLoop(i)`, `ClearLoop(i)`, `PlayLoop(i)`, `MidiRec(i)` (row shown
 /// for the track picked in the "Track" combo). The LAW pin uses this as
 /// the family membership test; the menu's own combobox loop stays the
-/// renderer.
+/// renderer. `#[cfg(test)]`: the LAW pins are its only callers (the menu
+/// renders the combobox loop; production never needs the membership test).
+#[cfg(test)]
 fn per_track_binding_home(a: MidiAction) -> bool {
     matches!(
         a,
