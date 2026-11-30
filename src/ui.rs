@@ -77267,7 +77267,7 @@ mod tests {
         for cs in &out.shapes {
             match &cs.shape {
                 egui::epaint::Shape::Path(p) => {
-                    let pts: Vec<egui::Pos2> = p.points.iter().copied().collect();
+                    let pts: Vec<egui::Pos2> = p.points.to_vec();
                     if pts.len() == 3 && p.closed && p.fill == COL_SKIP_FG {
                         let rect = egui::Rect::from_points(&pts);
                         // The bar is vertical: two points share an x (the
@@ -77282,14 +77282,13 @@ mod tests {
                         tris.push((rect, apex));
                     }
                 }
-                egui::epaint::Shape::Rect(rs) => {
+                egui::epaint::Shape::Rect(rs)
                     if rs.fill == COL_SKIP_FG
                         && rs.rect.width() < 4.0
                         && rs.rect.height() > 8.0
-                        && rs.rect.height() < 12.0
-                    {
-                        bars.push(rs.rect.center().x);
-                    }
+                        && rs.rect.height() < 12.0 =>
+                {
+                    bars.push(rs.rect.center().x);
                 }
                 _ => {}
             }
