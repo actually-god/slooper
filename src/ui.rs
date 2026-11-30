@@ -75497,6 +75497,7 @@ mod tests {
         assert!(
             v198_seam_btn(&mut app, &ctx, "cosine").x > 0.0,
             "reopened panel paints the persisted seam curve"
+        );
     }
 
     /// v189 (MIX-SC-1): the App-side seam for per-consumer sidechain
