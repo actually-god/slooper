@@ -1269,6 +1269,11 @@ pub enum ChainRow {
         stem: String,
         params: Vec<f32>,
         bypass: bool,
+        /// v189 (MIX-SC-1): per-consumer sidechain sources for THIS slot
+        /// (bit s = track s keys this slot; 0 = legacy track-level feed,
+        /// non-zero = EXCLUSIVE list, docs/SIDECHAIN.md § per-consumer).
+        /// Rides the row so rebuild, save, and templates carry it alike.
+        sc_srcs: u128,
     },
     /// Hosted plugin. `entry` is None until it is opened at the engine
     /// sample rate (startup/Ready) or until an async load started by
@@ -1297,6 +1302,10 @@ pub enum ChainRow {
         program: Option<i32>,
         /// v80 (TS-005): per-slot mute (see `ChainRow::Script::bypass`).
         bypass: bool,
+        /// v189 (MIX-SC-1): per-consumer sidechain sources for this slot
+        /// (see `ChainRow::Script::sc_srcs`). Plugin slots STORE the pick;
+        /// the audible plugin SC bus is future work (docs/SIDECHAIN.md).
+        sc_srcs: u128,
     },
 }
 
@@ -1311,10 +1320,12 @@ impl Clone for ChainRow {
                 stem,
                 params,
                 bypass,
+                sc_srcs,
             } => ChainRow::Script {
                 stem: stem.clone(),
                 params: params.clone(),
                 bypass: *bypass,
+                sc_srcs: *sc_srcs,
             },
             ChainRow::Vst {
                 path,
@@ -1326,6 +1337,7 @@ impl Clone for ChainRow {
                 state,
                 program,
                 bypass,
+                sc_srcs,
                 ..
             } => ChainRow::Vst {
                 path: path.clone(),
@@ -1337,6 +1349,7 @@ impl Clone for ChainRow {
                 state: state.clone(),
                 program: *program,
                 bypass: *bypass,
+                sc_srcs: *sc_srcs,
                 open_rx: None,
             },
         }
@@ -1408,10 +1421,12 @@ fn chain_row_to_save(row: &ChainRow) -> ChainSave {
             stem,
             params,
             bypass,
+            sc_srcs,
         } => ChainSave::Fx {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
+            sc_srcs: crate::config::sc_srcs_from_mask(*sc_srcs),
         },
         ChainRow::Vst {
             path,
@@ -1424,6 +1439,7 @@ fn chain_row_to_save(row: &ChainRow) -> ChainSave {
             state,
             program,
             bypass,
+            sc_srcs,
         } => ChainSave::Vst {
             path: path.clone(),
             kind: kind.tag().to_string(),
@@ -1440,6 +1456,7 @@ fn chain_row_to_save(row: &ChainRow) -> ChainSave {
                 .map(|p| p as i32)
                 .or(*program),
             bypass: *bypass,
+            sc_srcs: crate::config::sc_srcs_from_mask(*sc_srcs),
         },
     }
 }
@@ -1454,10 +1471,12 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
             stem,
             params,
             bypass,
+            sc_srcs,
         } => Some(ChainRow::Script {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
+            sc_srcs: crate::config::sc_srcs_to_mask(sc_srcs),
         }),
         ChainSave::Vst {
             path,
@@ -1468,6 +1487,7 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
             state,
             program,
             bypass,
+            sc_srcs,
         } => {
             let kind = crate::vsthost::VstKind::parse(kind)?;
             Some(ChainRow::Vst {
@@ -1480,6 +1500,7 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
                 open_rx: None,
                 program: *program,
                 bypass: *bypass,
+                sc_srcs: crate::config::sc_srcs_to_mask(sc_srcs),
                 // v22: decode the persisted chunk so the first rebuild
                 // boots the plugin in the exact state the user saved.
                 state: state.as_deref().and_then(crate::config::b64_decode),
@@ -1978,8 +1999,9 @@ pub struct App {
     se_defer: Option<String>,
     /// v34 R15: create-subfolder dialog: (rack folder index, draft name).
     rack_newsub: Option<(usize, String)>,
-    /// v29: delete-file confirmation target (full path).
-    rack_confirm_del: Option<String>,
+    /// v29→v200: delete-file confirmation lives in `pending_confirm`
+    /// (kit::ConfirmAsk seam, card t_3d0dfae8 standard) — the pre-v170
+    /// hand-rolled `rack_confirm_del` window is retired.
     sel_asset: Option<usize>,
     /// Live input monitoring on/off (Settings → MONITORING, default on).
     monitor_enabled: bool,
@@ -2930,7 +2952,6 @@ impl App {
             se_drag: None,
             se_defer: None,
             rack_newsub: None,
-            rack_confirm_del: None,
             sel_asset: None,
             monitor_enabled: cfg.monitor_on,
             midi_live: cfg.midi_live,
@@ -3988,6 +4009,7 @@ impl App {
                     stem,
                     params,
                     bypass,
+                    sc_srcs,
                 } => {
                     if slots.len() >= fx::MAX_FX_PER_TRACK {
                         continue; // scripted slots share the historic cap; plugins are uncapped
@@ -4003,7 +4025,13 @@ impl App {
                     {
                         // v80: the row's mute flag rides into the slot —
                         // the RT/offline passes read it per block.
-                        slots.push(FxSlot::scripted(inst.clone(), desc).with_bypass(*bypass));
+                        // v189: the row's per-consumer SC mask rides too
+                        // (republish = the only publication path).
+                        slots.push(
+                            FxSlot::scripted(inst.clone(), desc)
+                                .with_bypass(*bypass)
+                                .with_sc_srcs(*sc_srcs),
+                        );
                         live.push(Some(inst));
                     } else {
                         live.push(None);
@@ -4020,6 +4048,7 @@ impl App {
                     state,
                     program,
                     bypass,
+                    sc_srcs,
                 } => {
                     // Open lazily (first rebuild after load, or after the
                     // folder rescan dropped a failed load). v16: rows with
@@ -4067,7 +4096,14 @@ impl App {
                     }
                     match entry {
                         Some(e) => {
-                            slots.push(FxSlot::vst(e.clone()).with_bypass(*bypass));
+                            // v189: plugin slots STORE the pick (round-trip
+                            // + union); the audible plugin SC bus is future
+                            // work (docs/SIDECHAIN.md § per-consumer).
+                            slots.push(
+                                FxSlot::vst(e.clone())
+                                    .with_bypass(*bypass)
+                                    .with_sc_srcs(*sc_srcs),
+                            );
                             live.push(None);
                         }
                         None => live.push(None), // keep row/instance alignment
@@ -4091,6 +4127,7 @@ impl App {
             stem: stem.to_string(),
             params: Vec::new(),
             bypass: false,
+            sc_srcs: 0,
         });
         self.rebuild_fx(i);
         self.fx_save_pending = true;
@@ -4102,6 +4139,30 @@ impl App {
             .map(|d| d.name.clone())
             .unwrap_or_else(|| stem.to_string());
         self.status = format!("added \u{201c}{name}\u{201d} to track {} chain", i + 1);
+    }
+
+    /// v189 (MIX-SC-1): the ONE seam for a per-consumer sidechain source
+    /// write — chain slot `k` of track `t` keys EXACTLY from `mask`
+    /// (bit s = track s; 0 = legacy track-level feed, non-zero =
+    /// EXCLUSIVE list — docs/SIDECHAIN.md § per-consumer). The self bit
+    /// is cleared here (the `set_sc_send`/v186 route-seater law). The
+    /// edit rides the row, so `rebuild_fx` republishes the whole chain
+    /// (v80 bypass law) and the engine refreshes the published
+    /// slot-source union; mixer routing is never touched
+    /// (docs/MIXER-ROUTING.md § 9). MIX-SC-2 ships the echo surface
+    /// (chain-window picker + status); the engine-side laws are pinned
+    /// in the audio RT harness.
+    #[allow(dead_code)] // v189: MIX-SC-2 wires this seam into the chain-window picker.
+    fn set_slot_sc_src(&mut self, t: usize, k: usize, mask: u128) {
+        let Some(row) = self.fx_rows.get_mut(t).and_then(|v| v.get_mut(k)) else {
+            return; // no such slot
+        };
+        let m = mask & !(1u128 << t);
+        match row {
+            ChainRow::Script { sc_srcs, .. } | ChainRow::Vst { sc_srcs, .. } => *sc_srcs = m,
+        }
+        self.rebuild_fx(t);
+        self.save_config();
     }
 
     /// v0.12: open a hosted plugin's own editor window, generation-aware.
@@ -5154,6 +5215,7 @@ impl App {
             open_rx: Some(rx),
             program: None,
             bypass: false,
+            sc_srcs: 0,
         });
         let row = self.fx_rows[i].len() - 1;
         self.vst_pending_gui.push((i, row));
@@ -16076,7 +16138,7 @@ impl App {
     /// (stem-or-plugin-name, params, bypass, is_hosted) of one chain row.
     pub(crate) fn mcp05_fx_row(&self, t: usize, r: usize) -> Option<(String, Vec<f32>, bool, bool)> {
         match self.fx_rows.get(t)?.get(r)? {
-            ChainRow::Script { stem, params, bypass } => {
+            ChainRow::Script { stem, params, bypass, .. } => {
                 Some((stem.clone(), params.clone(), *bypass, false))
             }
             ChainRow::Vst { name, params, bypass, .. } => {
@@ -16291,6 +16353,7 @@ impl App {
             state: None,
             program: None,
             bypass: false,
+            sc_srcs: 0,
         });
         self.rebuild_fx(t);
     }
@@ -18977,7 +19040,28 @@ impl App {
 
     /// A finished take becomes: optional content quantize → WAV into the
     /// primary rack folder (when set) → asset → clip placed at the take's
-    /// start position, snapped to the snap grid.
+    /// start position.
+    //
+    // v201 GHOST↔COMMIT CONTRACT (t_8dc61b94 — what the live ghost
+    // promises, and this pipeline is the only place it is paid out):
+    // the ghost previews the RAW CAPTURE SPAN — start = the arm position
+    // `at`, length = the frames captured — accurate to pump latency
+    // (≤ ~150 ms; the RT/pump frame math is exact, pinned by
+    // audio::tests::v201_ghost_fan_stream_equals_committed_take). The
+    // commit honors that span at BOTH edges:
+    // - auto-quantize OFF: EXACT — raw `at`, untouched buffer. Snap never
+    //   moves a recorded take (snap governs drags/drops; pins:
+    //   v201_ghost_match_commit_*).
+    // - auto-quantize ON (the explicit grid opt-in): content re-grids via
+    //   quantize::quantize_take — first transient onto the nearest grid
+    //   line, the take's TAIL NEVER TRIMMED — and placement snaps to the
+    //   grid. Every clip edge then agrees with the ghost's final extent
+    //   within ONE grid line, grow-side only (v201_auto_quantize_no_
+    //   silent_shrink). A pre-fix quantize_asset here deleted seconds of
+    //   trailing silence the user had just watched — the reported
+    //   "committed clip is shorter than the preview"; manual
+    //   transform_asset keeps that trim law, only RECORDING honors the
+    //   ghost.
     fn take_pipeline(
         &mut self,
         track: usize,
@@ -18990,7 +19074,9 @@ impl App {
             return;
         }
         let data = if self.auto_quantize {
-            match quantize::quantize_asset(&data, self.sample_rate, self.q_unit()) {
+            // v201: record-time law — re-grid the head, NEVER trim the tail
+            // (the ghost showed the whole capture; see the contract above).
+            match quantize::quantize_take(&data, self.q_unit()) {
                 Some(q) => Arc::from(q),
                 None => data,
             }
@@ -19044,7 +19130,15 @@ impl App {
         let len = data.len() as u64;
         self.assets.push(Asset::audio(id, name, path, data, dirty));
         self.sel_asset = Some(id as usize);
-        let pos = snap_start(at, self.snap_unit());
+        // v201: placement honors the ghost. Without the grid opt-in the
+        // clip lands EXACTLY where the ghost painted (snap governs drags,
+        // not a recorded take); with auto-quantize ON, placement stays on
+        // the snap grid so the re-gridded content keeps its on-grid law.
+        let pos = if self.auto_quantize {
+            snap_start(at, self.snap_unit())
+        } else {
+            at
+        };
         let nl0 = self.arr.tracks[track].lanes.len();
         let lane = self.arr.place_auto(
             track,
@@ -19582,7 +19676,11 @@ impl App {
             return;
         }
         let audio_dir = dir.join(format!("{name} audio"));
-        for a in self.assets.iter_mut() {
+        // Index loop (not iter_mut): v202's pristine/re-key branch needs
+        // `sample_edits`/`se_source`/`rekey_path_state` while holding the
+        // asset mutable.
+        for ai in 0..self.assets.len() {
+            let a = &mut self.assets[ai];
             if !a.dirty && !a.path.as_os_str().is_empty() {
                 continue;
             }
@@ -19643,10 +19741,26 @@ impl App {
                     stem
                 }
             ));
+            // v202 (card t_150017ac): an EDITED asset must survive save
+            // +reopen non-destructively. Old behavior wrote the RENDERED
+            // buffer to the sidecar and left `sample_edits` keyed to the
+            // dead old path — after reload the edit was baked into bytes:
+            // un-adjustable, un-resettable, editor showed a default state.
+            // New law: the sidecar holds the PRISTINE buffer (the edit
+            // itself rides the project JSON), so a reload RE-DERIVES the
+            // render over pristine and the editor stays adjustable; the
+            // path-keyed edit/source entries follow the new sidecar path.
+            let old_key = a.path.to_string_lossy().into_owned();
+            let edited = self.sample_edits.contains_key(&old_key);
+            let src: &[f32] = if self.se_source.contains_key(&old_key) {
+                &self.se_source[&old_key]
+            } else {
+                &a.data
+            };
             match crate::audio_io::export(
                 &p,
                 self.sample_rate,
-                &a.data,
+                src,
                 crate::audio_io::ExportFormat::Wav,
             ) {
                 Ok(()) => {
@@ -19657,6 +19771,10 @@ impl App {
                     self.status = format!("save: {e}");
                     return;
                 }
+            }
+            if edited {
+                let n = self.assets[ai].path.to_string_lossy().into_owned();
+                self.rekey_path_state(|k| (k == old_key).then(|| n.clone()));
             }
         }
         let pr = self.build_project(name.to_string());
@@ -19831,6 +19949,7 @@ impl App {
                         stem: s.stem.clone(),
                         params: s.params.clone(),
                         bypass: false, // legacy fx list predate per-slot mute
+                        sc_srcs: Vec::new(), // ... and per-slot SC feeds (v189)
                     })
                     .collect()
             };
@@ -19841,10 +19960,12 @@ impl App {
                         stem,
                         params,
                         bypass,
+                        sc_srcs,
                     } => Some(ChainRow::Script {
                         stem,
                         params,
                         bypass,
+                        sc_srcs: crate::config::sc_srcs_to_mask(&sc_srcs),
                     }),
                     ChainSave::Vst {
                         path,
@@ -19855,6 +19976,7 @@ impl App {
                         state,
                         program,
                         bypass,
+                        sc_srcs,
                     } => {
                         let kind = crate::vsthost::VstKind::parse(&kind)?;
                         Some(ChainRow::Vst {
@@ -19867,6 +19989,7 @@ impl App {
                             open_rx: None,
                             program,
                             bypass,
+                            sc_srcs: crate::config::sc_srcs_to_mask(&sc_srcs),
                             state: state.as_deref().and_then(crate::config::b64_decode),
                         })
                     }
@@ -22046,46 +22169,10 @@ impl App {
                 self.rack_newsub = Some((fi, draft));
             }
         }
-        // ---- v29: delete-file confirmation ----
-        if let Some(path) = self.rack_confirm_del.clone() {
-            let mut del = false;
-            let mut cancel = false;
-            let mut open = true;
-            egui::Window::new("Delete asset")
-                .id(egui::Id::new("rack_del_win"))
-                .default_pos([420.0, 320.0])
-                .default_size([340.0, 110.0])
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label(RichText::new(path.as_str()).monospace().small());
-                    ui.label(
-                        "Deletes the FILE and every clip that uses this asset. \u{43}annot be undone.",
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            // v179 (ts-028): the destructive-label red is
-                            // kit::DESTROY — the token frozen at exactly
-                            // this historical value.
-                            .button(RichText::new("Delete").color(crate::kit::DESTROY))
-                            .on_hover_text("the file itself is removed \u{b7} cannot be undone")
-                            .clicked()
-                        {
-                            del = true;
-                        }
-                        if ui.button("Cancel").on_hover_text("keep the file (nothing is deleted)").clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
-            if del {
-                self.rack_del(&path);
-                self.rack_confirm_del = None;
-            } else if cancel || !open {
-                self.rack_confirm_del = None;
-            }
-        }
+        // ---- v29→v200: delete-file confirmation runs through the ONE
+        // standard seam (pending_confirm / kit::confirm) — the pre-v170
+        // hand-rolled window that lived here is retired (card t_3d0dfae8
+        // standard, dispatch in standard_confirm_window).
         // ---- Set value dialog ----
         if let Some((track, target, mut txt)) = self.value_dialog.clone() {
             let unit = value_unit_label(&target);
@@ -26339,15 +26426,23 @@ fn rack_file_row(
     // leaving most of the row dead to clicks; available_size() sizing made
     // every row fill the panel (the "huge hat" bug).
     let w = ui.available_width();
+    // v202 (card t_150017ac): does this file carry a live sample edit?
+    // The row plays/auditions the RENDER, so the violet `edit` chip is
+    // the only in-place clue (the edit itself lives in the project JSON).
+    let edited = app
+        .sample_edits
+        .get(fp.to_string_lossy().as_ref())
+        .is_some_and(|e| !e.is_identity());
     let row = ui
         .horizontal(|ui| {
             if indent > 0.0 {
                 ui.add_space(indent);
             }
+            let chip_w = if edited { 34.0 } else { 0.0 };
             let rw = if indent > 0.0 {
-                (w - indent).max(24.0)
+                (w - indent - chip_w).max(24.0)
             } else {
-                w
+                (w - chip_w).max(24.0)
             };
             // v76 R4b: one line, HARD truncation. Button::truncate() and
             // RichText wrapping are BOTH word-based and Button overwrites
@@ -26385,10 +26480,25 @@ fn rack_file_row(
                     }
                 })
             };
-            ui.add_sized(
+            let b = ui.add_sized(
                 egui::vec2(rw, 20.0),
                 egui::Button::selectable(sel, RichText::new(short).small()),
-            )
+            );
+            if edited {
+                // v202: violet edit chip (rack_kind_color(3) — the ONE
+                // project-assets violet; v176 home count retargeted).
+                ui.label(
+                    RichText::new("edit")
+                        .small()
+                        .color(rack_kind_color(3)),
+                )
+                .on_hover_text(
+                    "sample edit active \u{b7} saved with the project \
+                     \u{b7} right-click the row \u{2192} Edit sample to \
+                     adjust or reset",
+                );
+            }
+            b
         })
         .inner;
     // Right-edge kind badge (audio vs MIDI). Painted into the row's own
@@ -26504,7 +26614,9 @@ fn rack_file_row(
             .on_hover_text("Removes every clip using this asset AND deletes the file on disk")
             .clicked()
         {
-            app.rack_confirm_del = Some(fp_disp.clone());
+            // v200 (card t_f8d94d5c): route through the ONE standard
+            // confirmation seam (pre-v200: the hand-rolled window).
+            app.request_rack_delete(&fp_disp);
             ui.close();
         }
     });
@@ -26657,6 +26769,79 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
             .small(),
         );
     }
+    // v200 (card t_f8d94d5c): PINNED project-assets section. These assets
+    // (recordings with no rack folder, dirty edits, files whose folder left
+    // the rack) used to render as the LAST block inside the folder
+    // ScrollArea — weak, below the fold, invisible exactly when the
+    // library grew (the user's "assets vanished" report). Now a distinct
+    // violet section ABOVE the folder tree, always painted — counted
+    // header, empty shows a hint — with a bounded inner scroll (v82
+    // law: fence both extents) so a big project can never push folders away.
+    ui.add_space(3.0);
+    ui.separator();
+    let extra: Vec<(usize, String, bool, u8)> = app
+        .assets
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            !app.rack
+                .iter()
+                .any(|f| f.files.iter().any(|r| r.path == a.path && !a.dirty))
+        })
+        .map(|(k, a)| {
+            (
+                k,
+                a.name.clone(),
+                a.dirty,
+                if a.is_auto() {
+                    2u8
+                } else if a.is_midi() {
+                    1
+                } else {
+                    0
+                },
+            )
+        })
+        .collect();
+    let n_extra = extra.len();
+    ui.label(
+        RichText::new(format!(
+            "project assets{}",
+            if n_extra == 0 {
+                " \u{b7} empty".to_string()
+            } else {
+                format!(" ({n_extra})")
+            }
+        ))
+        .strong()
+        .small()
+        .color(rack_kind_color(3)),
+    )
+    .on_hover_text(
+        "assets belonging to THIS project \u{2014} recordings, edited copies \
+         and files whose rack folder was removed; this section stays \
+         visible whatever the folders do",
+    );
+    if n_extra == 0 {
+        ui.label(
+            RichText::new(
+                "no project assets yet \u{2014} recordings and edits \
+                 appear here",
+            )
+            .weak()
+            .small(),
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .max_height(132.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (k, name, dirty, kind) in extra {
+                    rack_project_row(ui, app, k, &name, dirty, kind);
+                }
+            });
+    }
+    ui.add_space(2.0);
     egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -27357,180 +27542,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
 
-                    // Project-only assets: recordings with no rack folder,
-                    // dirty edits, and files whose folder was removed.
-                    let mut extra: Vec<(usize, String, bool, u8)> = Vec::new();
-                    for (k, a) in app.assets.iter().enumerate() {
-                        let in_rack = app
-                            .rack
-                            .iter()
-                            .any(|f| f.files.iter().any(|r| r.path == a.path && !a.dirty));
-                        if !in_rack {
-                            extra.push((
-                                k,
-                                a.name.clone(),
-                                a.dirty,
-                                if a.is_auto() {
-                                    2u8
-                                } else if a.is_midi() {
-                                    1
-                                } else {
-                                    0
-                                },
-                            ));
-                        }
-                    }
-                    if !extra.is_empty() {
-                        ui.add_space(3.0);
-                        ui.separator();
-                        ui.label(RichText::new("project assets").weak().small());
-                        for (k, name, dirty, kind) in extra {
-                            let sel = app.sel_asset == Some(k);
-                            let w = ui.available_width();
-                            let row = ui.add_sized(
-                                egui::vec2(w, 20.0),
-                                egui::Button::selectable(
-                                    sel,
-                                    RichText::new(format!(
-                                        "{}{}",
-                                        name,
-                                        if dirty { " *" } else { "" }
-                                    ))
-                                    .small(),
-                                )
-                                .truncate(),
-                            );
-                            rack_kind_badge(ui, row.rect, kind);
-                            // Merged click+drag response (see rack rows above).
-                            let dr = ui.interact(
-                                row.rect,
-                                ui.id().with(("assetdrag", k)),
-                                Sense::click_and_drag(),
-                            );
-                            if dr.clicked() {
-                                app.sel_asset = Some(k);
-                                app.preview_asset(k);
-                            }
-                            if dr.drag_started_by(egui::PointerButton::Primary) {
-                                dr.dnd_set_drag_payload(k);
-                            }
-                            // v29: same management menu as rack rows (the
-                            // file may live anywhere; move targets are the
-                            // PRIMARY folder's sub-folders).
-                            let apath = app
-                                .assets
-                                .get(k)
-                                .map(|a| a.path.clone())
-                                .unwrap_or_default();
-                            if !apath.as_os_str().is_empty() {
-                                let apdisp = apath.display().to_string();
-                                dr.context_menu(|ui| {
-                                    if let (Some(i), true) = (app.sel_asset, app.sel_asset != Some(k)) {
-                                        let selname = app
-                                            .assets
-                                            .get(i)
-                                            .map(|a| a.name.clone())
-                                            .unwrap_or_default();
-                                        if ui
-                                            .button(format!("merge into \u{201c}{selname}\u{201d}"))
-                                            .on_hover_text(
-                                                "Audio mixes both buffers; MIDI layers both \
-                                                 patterns. Automation never merges.",
-                                            )
-                                            .clicked()
-                                        {
-                                            app.merge_assets(k);
-                                            ui.close();
-                                        }
-                                    }
-                                    let is_audio = app.assets.iter().any(|a| {
-                                        a.path.to_string_lossy() == apdisp
-                                            && a.pattern.is_none()
-                                            && a.automation.is_none()
-                                    });
-                                    {
-                                        if is_audio
-                                            && ui
-                                            .button("Edit sample")
-                                            .on_hover_text(
-                                                "reverse, ping-pong, fades, pitch, bend, time \
-                                                 stretch \u{2014} saved with the project",
-                                            )
-                                            .clicked()
-                                        {
-                                            app.sample_edit_win = Some(apdisp.clone());
-                                            app.se_name = format!("{name} (edit)");
-                                            ui.close();
-                                        }
-                                    }
-                                    if ui.button("rename\u{2026}").on_hover_text("rename this file on disk").clicked() {
-                                        app.rack_rename =
-                                            Some((apdisp.clone(), name.clone(), true));
-                                        ui.close();
-                                    }
-                                    if !app.rack.is_empty() {
-                                        let mut mv: Option<std::path::PathBuf> = None;
-                                        ui.menu_button("move to", |ui| {
-                                            let f = &app.rack[0];
-                                            let pref = app
-                                                .rack_dir_order
-                                                .iter()
-                                                .find(|o| o.folder == f.path)
-                                                .map(|o| o.dirs.clone())
-                                                .unwrap_or_default();
-                                            if ui.button("(primary root)").on_hover_text("move this file into the library root").clicked() {
-                                                mv = Some(std::path::PathBuf::from(
-                                                    f.path.trim(),
-                                                ));
-                                                ui.close();
-                                            }
-                                            for d in f.dirs_in_order(&pref) {
-                                                if ui.button(d.as_str()).on_hover_text("move this file into this folder").clicked() {
-                                                    mv = Some(
-                                                        std::path::PathBuf::from(f.path.trim())
-                                                            .join(d.replace(
-                                                                '/',
-                                                                std::path::MAIN_SEPARATOR_STR,
-                                                            )),
-                                                    );
-                                                    ui.close();
-                                                }
-                                            }
-                                        })
-                                        .response
-                                        .on_hover_text("pick a folder to move this file into");
-                                        if let Some(dest) = mv {
-                                            app.rack_move(&apdisp, &dest);
-                                        }
-                                    }
-                                    if ui
-                                        .button(RichText::new("delete file").color(
-                                            crate::kit::DESTROY,
-                                        ))
-                                        .on_hover_text(
-                                            "permanently remove this file \u{b7} clips using it go silent",
-                                        )
-                                        .clicked()
-                                    {
-                                        app.rack_confirm_del = Some(apdisp.clone());
-                                        ui.close();
-                                    }
-                                });
-                            }
-                            row.on_hover_text(format!(
-                                "{}part of this project (not a rack file) \u{2014} draggable \
-                                 \u{b7} right-click to rename / move / delete",
-                                if apath.as_os_str().is_empty() {
-                                    String::new()
-                                } else {
-                                    // v76 R4b: same full-path affordance
-                                    // the rack rows have.
-                                    format!("{} \u{b7} ", apath.display())
-                                }
-                            ));
-                        }
-                    }
-
+                    // v200 (card t_f8d94d5c): the project-assets block that used to
+                    // live here is now the PINNED section at the TOP of the rack
+                    // (see rack_body's start + rack_project_row).
                     // v50 R6: saved PROJECTS live in the rack too — one
                     // row per project file (newest first). Clicking does
                     // NOT load directly: it opens the overwrite-safety
@@ -27603,7 +27617,11 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                     .on_hover_text("Remove this asset and its clips")
                                     .clicked()
                                 {
-                                    app.remove_asset_at(k);
+                                    // v200 (card t_f8d94d5c): gated — an
+                                    // asset whose clips would die rides
+                                    // the standard confirmation; an
+                                    // unused one leaves with an echo.
+                                    app.request_asset_removal(k);
                                 }
                             });
                         }
@@ -27617,6 +27635,198 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
 }
+
+/// v200 (card t_f8d94d5c): ONE renderer for a row of the PINNED project-assets
+/// section. Extracted verbatim from the rack_body tail block when the section
+/// moved from the bottom of the folder scroll to the top of the rack — the
+/// row semantics are unchanged: select + audition on click, dnd to lanes,
+/// the v29 management menu with v138 file-worded hovers. The one behavior
+/// change: "delete file" rides the standard confirmation seam now.
+#[allow(clippy::too_many_arguments)] // rides the rack row's shape
+fn rack_project_row(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    k: usize,
+    name: &str,
+    dirty: bool,
+    kind: u8,
+) {
+        let sel = app.sel_asset == Some(k);
+        let w = ui.available_width();
+        // v202 (card t_150017ac): violet `edit` chip (the SAME marker the
+        // folder rows wear) — the project area's rows audition the RENDER,
+        // so mark the live edit in place.
+        let akey = app
+            .assets
+            .get(k)
+            .map(|a| a.path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let edited = app
+            .sample_edits
+            .get(&akey)
+            .is_some_and(|e| !e.is_identity());
+        let chip_w = if edited { 34.0 } else { 0.0 };
+        let row = ui
+            .horizontal(|ui| {
+                let b = ui.add_sized(
+                    egui::vec2((w - chip_w).max(24.0), 20.0),
+                    egui::Button::selectable(
+                        sel,
+                        RichText::new(format!(
+                            "{}{}",
+                            name,
+                            if dirty { " *" } else { "" }
+                        ))
+                        .small(),
+                    )
+                    .truncate(),
+                );
+                if edited {
+                    ui.label(
+                        RichText::new("edit")
+                            .small()
+                            .color(rack_kind_color(3)),
+                    )
+                    .on_hover_text(
+                        "sample edit active \u{b7} saved with the project \
+                         \u{b7} right-click the row \u{2192} Edit sample to \
+                         adjust or reset",
+                    );
+                }
+                b
+            })
+            .inner;
+        rack_kind_badge(ui, row.rect, kind);
+        // Merged click+drag response (see rack rows above).
+        let dr = ui.interact(
+            row.rect,
+            ui.id().with(("assetdrag", k)),
+            Sense::click_and_drag(),
+        );
+        if dr.clicked() {
+            app.sel_asset = Some(k);
+            app.preview_asset(k);
+        }
+        if dr.drag_started_by(egui::PointerButton::Primary) {
+            dr.dnd_set_drag_payload(k);
+        }
+        // v29: same management menu as rack rows (the
+        // file may live anywhere; move targets are the
+        // PRIMARY folder's sub-folders).
+        let apath = app
+            .assets
+            .get(k)
+            .map(|a| a.path.clone())
+            .unwrap_or_default();
+        if !apath.as_os_str().is_empty() {
+            let apdisp = apath.display().to_string();
+            dr.context_menu(|ui| {
+                if let (Some(i), true) = (app.sel_asset, app.sel_asset != Some(k)) {
+                    let selname = app
+                        .assets
+                        .get(i)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_default();
+                    if ui
+                        .button(format!("merge into \u{201c}{selname}\u{201d}"))
+                        .on_hover_text(
+                            "Audio mixes both buffers; MIDI layers both \
+                             patterns. Automation never merges.",
+                        )
+                        .clicked()
+                    {
+                        app.merge_assets(k);
+                        ui.close();
+                    }
+                }
+                let is_audio = app.assets.iter().any(|a| {
+                    a.path.to_string_lossy() == apdisp
+                        && a.pattern.is_none()
+                        && a.automation.is_none()
+                });
+                {
+                    if is_audio
+                        && ui
+                        .button("Edit sample")
+                        .on_hover_text(
+                            "reverse, ping-pong, fades, pitch, bend, time \
+                             stretch \u{2014} saved with the project",
+                        )
+                        .clicked()
+                    {
+                        app.sample_edit_win = Some(apdisp.clone());
+                        app.se_name = format!("{name} (edit)");
+                        ui.close();
+                    }
+                }
+                if ui.button("rename\u{2026}").on_hover_text("rename this file on disk").clicked() {
+                    app.rack_rename =
+                        Some((apdisp.clone(), name.to_string(), true));
+                    ui.close();
+                }
+                if !app.rack.is_empty() {
+                    let mut mv: Option<std::path::PathBuf> = None;
+                    ui.menu_button("move to", |ui| {
+                        let f = &app.rack[0];
+                        let pref = app
+                            .rack_dir_order
+                            .iter()
+                            .find(|o| o.folder == f.path)
+                            .map(|o| o.dirs.clone())
+                            .unwrap_or_default();
+                        if ui.button("(primary root)").on_hover_text("move this file into the library root").clicked() {
+                            mv = Some(std::path::PathBuf::from(
+                                f.path.trim(),
+                            ));
+                            ui.close();
+                        }
+                        for d in f.dirs_in_order(&pref) {
+                            if ui.button(d.as_str()).on_hover_text("move this file into this folder").clicked() {
+                                mv = Some(
+                                    std::path::PathBuf::from(f.path.trim())
+                                        .join(d.replace(
+                                            '/',
+                                            std::path::MAIN_SEPARATOR_STR,
+                                        )),
+                                );
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("pick a folder to move this file into");
+                    if let Some(dest) = mv {
+                        app.rack_move(&apdisp, &dest);
+                    }
+                }
+                if ui
+                    .button(RichText::new("delete file").color(
+                        crate::kit::DESTROY,
+                    ))
+                    .on_hover_text(
+                        "permanently remove this file \u{b7} clips using it go silent",
+                    )
+                    .clicked()
+                {
+                    // v200 (card t_f8d94d5c): standard-seam confirmation (pre-v200: hand-rolled window).
+                                        app.request_rack_delete(&apdisp);
+                    ui.close();
+                }
+            });
+        }
+        row.on_hover_text(format!(
+            "{}part of this project (not a rack file) \u{2014} draggable \
+             \u{b7} right-click to rename / move / delete",
+            if apath.as_os_str().is_empty() {
+                String::new()
+            } else {
+                // v76 R4b: same full-path affordance
+                // the rack rows have.
+                format!("{} \u{b7} ", apath.display())
+            }
+        ));
+}
+
 
 /// v39 input guard: the RIGHT button must never change a value.
 /// egui 0.36 sliders/drag-values sense a bare `Sense::drag()`, and a drag
@@ -35719,6 +35929,15 @@ pub(crate) enum ConfirmEffect {
     /// restores every shortcut, clears every app-global MIDI binding
     /// and drops every knob calibration.
     ResetBindings,
+    /// v200 (card t_f8d94d5c): the rack "delete file" gate — `Yes` runs
+    /// the full `rack_del` (clips + asset + the FILE on disk). No
+    /// never-warn latch: unlinking a file is the most destructive
+    /// confirmation the app has.
+    RackDeleteFile { path: String },
+    /// v200: the toolbar "Remove" gate — the asset leaves the PROJECT
+    /// (and its clips go with it) but the file stays on disk. Only
+    /// raised when clips reference the asset.
+    RemoveAssetFromProject { asset: usize },
 }
 
 /// A modal request parked between frames: the dialog content + the
@@ -35766,6 +35985,100 @@ impl App {
                 never_warn: false,
             },
             effect: ConfirmEffect::RemoveLane { t },
+        });
+    }
+
+    /// v200 (card t_f8d94d5c): the ONE route from the rack "delete file"
+    /// menu items (rack rows AND pinned project-asset rows) into
+    /// `rack_del`. The confirmation states what is lost (the file + every
+    /// clip) and what survives (nothing on disk — no never-warn latch).
+    pub(crate) fn request_rack_delete(&mut self, path: &str) {
+        if self.pending_confirm.is_some() {
+            return; // one modal at a time
+        }
+        let stem = PathBuf::from(path)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.pending_confirm = Some(PendingConfirm {
+            ask: crate::kit::ConfirmAsk {
+                kind: "rack_del",
+                title: "Delete asset?",
+                body: format!(
+                    "Delete the file \u{201c}{stem}\u{201d} and every clip \
+                     that uses it? The file is removed FROM DISK."
+                ),
+                note: Some(
+                    "This cannot be undone \u{2014} other copies of the \
+                     file are untouched."
+                        .into(),
+                ),
+                confirm_label: "Delete",
+                alt_label: None,
+                alt_hover: None,
+                never_warn_label: None,
+                never_warn: false,
+            },
+            effect: ConfirmEffect::RackDeleteFile {
+                path: path.to_string(),
+            },
+        });
+    }
+
+    /// v200: how many clips on any track/lane use asset `k`.
+    fn asset_clip_count(&self, k: usize) -> usize {
+        self.arr
+            .tracks
+            .iter()
+            .flat_map(|t| t.lanes.iter())
+            .flat_map(|l| l.clips.iter())
+            .filter(|c| c.asset as usize == k)
+            .count()
+    }
+
+    /// v200 (card t_f8d94d5c): the toolbar "Remove" gate. An asset with
+    /// NO clips leaves directly (echoed — nothing was lost); an asset
+    /// whose clips would die rides the standard confirmation. The FILE
+    /// is never touched here — that is RackDeleteFile's job.
+    pub(crate) fn request_asset_removal(&mut self, k: usize) {
+        if self.pending_confirm.is_some() {
+            return; // one modal at a time
+        }
+        let name = match self.assets.get(k) {
+            Some(a) => a.name.clone(),
+            None => return,
+        };
+        let n = self.asset_clip_count(k);
+        if n == 0 {
+            self.remove_asset_at(k);
+            self.status = format!(
+                "asset \u{201c}{name}\u{201d} removed \u{2014} no clips \
+                 used it; the file stays on disk"
+            );
+            return;
+        }
+        self.pending_confirm = Some(PendingConfirm {
+            ask: crate::kit::ConfirmAsk {
+                kind: "asset_rm",
+                title: "Remove asset?",
+                body: format!(
+                    "Asset \u{201c}{name}\u{201d} holds {n} clip{}. \
+                     Removing it deletes those clips from the project.",
+                    if n == 1 { "" } else { "s" }
+                ),
+                note: Some(
+                    "The file on disk stays \u{2014} click it in the rack \
+                     to add the asset again."
+                        .into(),
+                ),
+                confirm_label: "Remove",
+                alt_label: None,
+                alt_hover: None,
+                never_warn_label: None,
+                never_warn: false,
+            },
+            effect: ConfirmEffect::RemoveAssetFromProject { asset: k },
         });
     }
 
@@ -35913,6 +36226,20 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                     app.do_save_now(&name);
                 }
                 ConfirmEffect::ResetBindings => app.reset_bindings_now(),
+                // v200: the ONLY caller of rack_del outside direct
+                // test/e2e use — the file leaves disk only through
+                // this accepted verdict.
+                ConfirmEffect::RackDeleteFile { path } => app.rack_del(&path),
+                ConfirmEffect::RemoveAssetFromProject { asset } => {
+                    if asset < app.assets.len() {
+                        let name = app.assets[asset].name.clone();
+                        app.remove_asset_at(asset);
+                        app.status = format!(
+                            "asset \u{201c}{name}\u{201d} removed \u{2014} its \
+                             clips are gone; the file stays on disk"
+                        );
+                    }
+                }
             }
         }
         // Cancel/Esc: nothing happened; the echo names what SURVIVED.
@@ -35935,6 +36262,21 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 ConfirmEffect::ResetBindings => {
                     "kept your bindings \u{2014} nothing was reset".into()
                 }
+                // v200: the safe-verdict echoes name what survived.
+                ConfirmEffect::RackDeleteFile { path } => format!(
+                    "kept \u{201c}{}\u{201d} \u{2014} nothing was deleted",
+                    PathBuf::from(path)
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                ),
+                ConfirmEffect::RemoveAssetFromProject { asset } => format!(
+                    "kept asset \u{201c}{}\u{201d} \u{2014} its clips are intact",
+                    app.assets
+                        .get(*asset)
+                        .map(|a| a.name.as_str())
+                        .unwrap_or("?")
+                ),
             };
         }
     }
@@ -45500,6 +45842,7 @@ mod tests {
         let entry = load.entry;
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: fixture.display().to_string(),
             kind: crate::vsthost::VstKind::V2,
             plugin_id: None,
@@ -45574,6 +45917,7 @@ mod tests {
         let entry = load.entry;
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: fixture.display().to_string(),
             kind: crate::vsthost::VstKind::V3,
             plugin_id: None,
@@ -45662,6 +46006,7 @@ mod tests {
             plugin_id: None,
             name: "v78".into(),
             bypass: false,
+            sc_srcs: 0,
             params: vec![],
             entry: Some(entry.clone()),            state: None,
             open_rx: None,
@@ -45739,6 +46084,7 @@ mod tests {
             .expect("fixture opens");
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: p.display().to_string(),
             kind: crate::vsthost::VstKind::Clap,
             plugin_id: Some("com.slooper.fixture-gain".into()),
@@ -45861,6 +46207,7 @@ mod tests {
         app.editor_probe.insert(App::probe_key(&wolf), (m, false));
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: wolf.clone(),
             kind: crate::vsthost::VstKind::V3,
             plugin_id: None,
@@ -46281,6 +46628,7 @@ mod tests {
         let ctx = egui::Context::default();
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: path.display().to_string(),
             kind: crate::vsthost::VstKind::Clap,
             plugin_id: Some("com.slooper.fixture-gain".into()),
@@ -46336,6 +46684,7 @@ mod tests {
         app.editor_probe.insert(App::probe_key(&wolf), (m, true));
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: wolf.clone(),
             kind: crate::vsthost::VstKind::V3,
             plugin_id: None,
@@ -48158,7 +48507,10 @@ mod tests {
     }
 
     /// v29: delete removes the clips AND the file, with a confirm step;
-    /// ids remap so later assets keep their meaning.
+    /// ids remap so later assets keep their meaning. v200 (card
+    /// t_f8d94d5c): the confirm rides the ONE standard seam
+    /// (pending_confirm / kit::confirm) — assertions retargeted from the
+    /// retired hand-rolled `rack_confirm_del` field.
     #[test]
     fn v29_rack_delete_asset_removes_clips_and_file() {
         let mut app = headless_app("v29del");
@@ -48179,7 +48531,7 @@ mod tests {
         rmb(&mut app, &ctx, h);
         let d = galley_centers(&mut app, &ctx, "delete file", true)[0];
         click_pt(&mut app, &ctx, d);
-        assert!(app.rack_confirm_del.is_some(), "confirm dialog opened");
+        assert!(app.pending_confirm.is_some(), "standard confirm opened");
         assert!(
             samples.join("kick.wav").exists(),
             "nothing deleted before confirm"
@@ -48187,7 +48539,7 @@ mod tests {
         let yes = galley_centers(&mut app, &ctx, "Delete", true)[0];
         click_pt(&mut app, &ctx, yes);
         assert!(!samples.join("kick.wav").exists(), "file deleted");
-        assert!(app.rack_confirm_del.is_none(), "dialog closed");
+        assert!(app.pending_confirm.is_none(), "dialog closed");
         assert_eq!(app.assets.len(), 1, "asset table shrank");
         assert_eq!(app.assets[0].name, "later", "id remap: later is now 0");
         let mut clips = Vec::new();
@@ -48333,6 +48685,7 @@ mod tests {
         // on track 7, stock mixer.
         app.fx_rows[0] = vec![ChainRow::Script {
             bypass: false,
+            sc_srcs: 0,
             stem: "LowPass".into(),
             params: vec![0.5, 0.5],
         }];
@@ -48829,6 +49182,209 @@ mod tests {
             .iter()
             .all(|f| f.starts_with("Live set-") && f.ends_with(".wav")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v199 AC3 (GUI half): ONE shipped take — the silent ports having
+    /// been dropped at ship time (pinned in audio::tests) — lands on the
+    /// track's BASE lane when free there, adds no child lane, and the
+    /// status echo says lane 1.
+    #[test]
+    fn v199_single_take_lands_lane_zero() {
+        let mut app = headless_app("v199lane0");
+        app.sample_rate = 48_000;
+        app.auto_quantize = false;
+        app.proj_name = "Set".into();
+        app.rack.clear(); // dirty-asset path: no WAV writes, no temp dir
+        let lanes0 = app.arr.tracks[0].lanes.len();
+        let n0 = app.assets.len();
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at: 4800,
+            data: Arc::from(vec![0.5f32; 240]),
+            preview: false,
+            device: Some("system:capture_2".into()),
+        });
+        assert_eq!(app.assets.len(), n0 + 1, "one asset for the one shipped take");
+        let per_lane: Vec<usize> =
+            app.arr.tracks[0].lanes.iter().map(|l| l.clips.len()).collect();
+        assert_eq!(per_lane.first().copied(), Some(1), "the real take lands on lane 0");
+        assert_eq!(per_lane.iter().skip(1).sum::<usize>(), 0, "no clip in any child lane");
+        assert_eq!(app.arr.tracks[0].lanes.len(), lanes0, "no phantom child lane");
+        assert!(app.status.contains("clip in lane 1"), "status names the base lane: {}", app.status);
+    }
+
+    /// v201 test fixture: a take buffer with 1.0 s of leading silence, an
+    /// impulse + 2.0 s of sine, then 2.5 s of trailing silence — exactly the
+    /// pre-roll/tail shape an arm-then-play live take carries (48 kHz).
+    #[cfg(test)]
+    fn v201_ghost_buffer() -> Vec<f32> {
+        let mut buf = vec![0.0f32; 264_000];
+        buf[48_000] = 0.5;
+        for k in 1..96_000usize {
+            buf[48_000 + k] = ((k as f32) * 0.11).sin() * 0.5;
+        }
+        buf
+    }
+
+    /// v201 helper: the placement clip of asset `id` on track `t`.
+    #[cfg(test)]
+    fn v201_find_clip(app: &App, t: usize, id: usize) -> crate::arrange::Clip {
+        app.arr.tracks[t]
+            .lanes
+            .iter()
+            .flat_map(|l| l.clips.iter())
+            .find(|c| c.asset as usize == id)
+            .cloned()
+            .expect("the take's clip was placed")
+    }
+
+    /// v201 AC2 (law, no grid opt-ins): with auto-quantize and snap OFF the
+    /// commit is EXACT — same length, same start as the ghost span.
+    #[test]
+    fn v201_ghost_match_commit_no_snap_no_quantize() {
+        let mut app = headless_app("v201plain");
+        app.sample_rate = 48_000;
+        app.auto_quantize = false;
+        app.snap_on = false;
+        app.rack.clear();
+        let at = 25_000u64;
+        let buf = v201_ghost_buffer();
+        app.handle_evt(crate::audio::Evt::TakeProgress {
+            track: 0,
+            at,
+            frames: Arc::from(buf.clone()),
+        });
+        let g = app.live_takes[0].as_ref().expect("ghost rolled");
+        let (g_at, g_len) = (g.at, g.frames.len());
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at,
+            data: Arc::from(buf.clone()),
+            preview: false,
+            device: None,
+        });
+        let id = app.assets.len() - 1;
+        let a = &app.assets[id];
+        assert_eq!(a.data.len(), g_len, "commit keeps the ghost's exact length");
+        let clip = v201_find_clip(&app, 0, id);
+        assert_eq!(clip.pos as usize, g_at as usize, "commit keeps the ghost's exact start");
+        assert_eq!(
+            (clip.pos as usize + a.data.len()) as u64,
+            g_at + g_len as u64,
+            "clip end == ghost end"
+        );
+    }
+
+    /// v201 AC2 (RED pre-fix): with auto-quantize OFF, SNAP ON must NOT
+    /// move a recorded take — the ghost painted from the raw arm position
+    /// `at`, so the clip lands there exactly. (Snap governs drags/drops;
+    /// the grid placement opt-in is auto-quantize, tested next.)
+    #[test]
+    fn v201_ghost_match_commit_snap_on_places_at_arm() {
+        let mut app = headless_app("v201snapat");
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.auto_quantize = false;
+        app.snap_on = true;
+        app.snap_sub = 1; // eighth notes -> 12 000 samples @ 120 BPM / 48 kHz
+        app.rack.clear();
+        let at = 25_000u64; // 1000 samples past an eighth-note line
+        let buf = vec![0.5f32; 9_600];
+        app.handle_evt(crate::audio::Evt::TakeProgress {
+            track: 0,
+            at,
+            frames: Arc::from(buf.clone()),
+        });
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at,
+            data: Arc::from(buf.clone()),
+            preview: false,
+            device: None,
+        });
+        let id = app.assets.len() - 1;
+        let clip = v201_find_clip(&app, 0, id);
+        assert_eq!(clip.pos, at, "snap must not shift a recorded take off the ghost's start");
+        assert_eq!(app.assets[id].data.len(), buf.len(), "and never its length");
+    }
+
+    /// v201 AC2 (RED pre-fix): auto-quantize is the explicit grid opt-in —
+    /// the take's content re-grids (first transient on a grid line) and the
+    /// placement snaps, but the take NEVER silently loses its tail: the
+    /// committed length lands within one grid line of the ghost (264 000
+    /// frames here), never multi-second shorter. HEAD shipped a 2.5 s
+    /// silent shrink (144 000 of 264 000 frames) on exactly this buffer.
+    #[test]
+    fn v201_auto_quantize_no_silent_shrink() {
+        let mut app = headless_app("v201ashrink");
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.auto_quantize = true;
+        app.q_sub = 1; // eighth notes -> 12 000 samples
+        app.snap_on = true;
+        app.snap_sub = 1;
+        app.rack.clear();
+        let at = 25_000u64;
+        let buf = v201_ghost_buffer();
+        app.handle_evt(crate::audio::Evt::TakeProgress {
+            track: 0,
+            at,
+            frames: Arc::from(buf.clone()),
+        });
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at,
+            data: Arc::from(buf.clone()),
+            preview: false,
+            device: None,
+        });
+        let id = app.assets.len() - 1;
+        let a = &app.assets[id];
+        let unit = 12_000usize;
+        let ghost_len = buf.len();
+        assert!(
+            (a.data.len() as i64 - ghost_len as i64).abs() <= unit as i64,
+            "auto-quantize must keep the ghost's length within one grid line: \
+             committed {} vs ghost {ghost_len}",
+            a.data.len()
+        );
+        assert_eq!(a.data.len() % unit, 0, "length still grids to whole units");
+        assert!((a.data[48_000] - 0.5).abs() < 1e-6, "leading head re-grids: first transient stays at its (on-grid) slot");
+        assert!(
+            a.data[144_000..].iter().all(|&v| v == 0.0),
+            "the tail the user watched is kept (as silence), never deleted"
+        );
+        let clip = v201_find_clip(&app, 0, id);
+        assert_eq!(clip.pos, 24_000, "auto-quantize ON: placement stays snapped to the grid line");
+        let ghost_end = at + ghost_len as u64;
+        let clip_end = clip.pos + a.data.len() as u64;
+        assert!(
+            (clip_end as i64 - ghost_end as i64).abs() <= unit as i64,
+            "clip end {clip_end} within one grid line of ghost end {ghost_end}"
+        );
+    }
+
+    /// v201 AC1 (law): the "REC s" readout prints the captured seconds —
+    /// 48 000 frames at 48 kHz paint "REC 1.0s" and nothing else.
+    #[test]
+    fn v201_ghost_readout_reports_capture_seconds() {
+        let mut app = headless_app("v201rec1s");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        frame(&mut app, &ctx, vec![]);
+        let chunk: Vec<f32> = (0..48_000)
+            .map(|k| ((k as f32) * 0.05).sin() * 0.6)
+            .collect();
+        app.handle_evt(crate::audio::Evt::TakeProgress {
+            track: 0,
+            at: 0,
+            frames: Arc::from(chunk),
+        });
+        let hit = galley_centers(&mut app, &ctx, "REC 1.0s", false);
+        assert!(!hit.is_empty(), "readout prints the captured seconds (48000 frames @ 48k)");
+        let bad = galley_centers(&mut app, &ctx, "REC 2.0s", false);
+        assert!(bad.is_empty(), "readout must never over-count the take");
     }
 
     /// v172 AC: re-recording the same device gets the folder's unique-name
@@ -56308,7 +56864,13 @@ mod tests {
             .expect("rack_file_row missing")
             .min(home_at);
         let rack_body_at = prod.find("fn rack_body").expect("rack_body missing");
-        let rack_end = rack_body_at + prod[rack_body_at..].find("\nfn ").unwrap_or(0);
+        // v200: the region runs through rack_project_row too (the pinned
+        // project-assets renderer) — first col-0 fn after rack_body is
+        // rack_project_row, the second is the region end.
+        let rack_end = {
+            let a = rack_body_at + prod[rack_body_at..].find("\nfn ").unwrap_or(0);
+            a + 1 + prod[a + 1..].find("\nfn ").unwrap_or(0)
+        };
         let home = &prod[body_at..body_end];
         // Count CODE only: doc/prose mentions of the token must not
         // inflate the usage count.
@@ -56326,8 +56888,10 @@ mod tests {
         }
         assert_eq!(
             rack.matches("rack_kind_color(").count(),
-            4,
-            "def + badge + section header + projects label must share the home"
+            7,
+            "def + badge + section header + projects label + v200 pinned \
+             project-assets header + v202 folder-row edit chip + v202 \
+             project-row edit chip must share the home"
         );
         assert_eq!(
             rack.matches("kit::DESTROY").count(),
@@ -57829,6 +58393,7 @@ mod tests {
         let mk_row = |path: String, entry: Option<std::sync::Arc<dyn crate::vsthost::StageEntry>>, program: Option<i32>| {
             ChainRow::Vst {
                 bypass: false,
+                sc_srcs: 0,
                 path,
                 kind: crate::vsthost::VstKind::V2,
                 plugin_id: None,
@@ -57971,6 +58536,7 @@ mod tests {
         let entry = load.entry;
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: fixture.display().to_string(),
             kind: crate::vsthost::VstKind::V2,
             plugin_id: None,
@@ -59298,6 +59864,7 @@ mod tests {
         });
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: "/dev/null".into(),
             kind: crate::vsthost::VstKind::Clap,
             plugin_id: Some("com.slooper.fixture-gain".into()),
@@ -59401,6 +59968,7 @@ mod tests {
         });
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: "/dev/null".into(),
             kind: crate::vsthost::VstKind::Clap,
             plugin_id: None,
@@ -61150,6 +61718,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: "/v74".into(),
             kind: crate::vsthost::VstKind::V2,
             plugin_id: None,
@@ -61956,6 +62525,7 @@ mod tests {
                 stem: (*s).to_string(),
                 params: Vec::new(),
                 bypass: false,
+                sc_srcs: 0,
             });
         }
         app.rebuild_fx(0);
@@ -62206,6 +62776,7 @@ mod tests {
             open_rx: None,
             program: None,
             bypass: false,
+            sc_srcs: 0,
         });
         app.fx_window = Some(0);
         frame(&mut app, &ctx, vec![]);
@@ -62831,6 +63402,7 @@ mod tests {
         app.editor_probe.insert(App::probe_key(&wolf), (m, true));
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: wolf.clone(),
             kind: crate::vsthost::VstKind::V3,
             plugin_id: None,
@@ -63318,7 +63890,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true; // never spawn a live rescan thread in pins
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false }];
+            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0 }];
         frame(&mut app, &ctx, vec![]);
         let r = painted_text_rect(&ctx, &mut app, "TS013CHAIN")
             .expect("the clipped name paints its prefix");
@@ -63353,7 +63925,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true;
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false }];
+            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0 }];
         frame(&mut app, &ctx, vec![]);
         // headless_app's registry HAS space_echo: the row paints its DESC
         // name (loaded, live family) — ~90 px, never clipped.
@@ -63585,6 +64157,7 @@ mod tests {
         frame(app, ctx, vec![]);
         app.fx_rows[0].push(ChainRow::Vst {
             bypass: false,
+            sc_srcs: 0,
             path: format!("/{tag}"),
             kind: crate::vsthost::VstKind::V2,
             plugin_id: None,
@@ -67089,6 +67662,7 @@ mod tests {
             open_rx: Some(rx),
             program: None,
             bypass: false,
+            sc_srcs: 0,
         });
     }
 
@@ -67218,6 +67792,7 @@ mod tests {
             stem: "definitely_not_a_stem".into(),
             params: Vec::new(),
             bypass: false,
+            sc_srcs: 0,
         });
         app.add_fx_script(0, "chorus");
         let id = v115_curve(&mut app, "v115prune", "fx:1:0", 0, 0);
@@ -72739,7 +73314,10 @@ mod tests {
             ("target {id}", 2),
             ("bind this curve to", 1),
             ("switching to bars quantizes", 1),
-            (".button(RichText::new(\"Delete\").color(crate::kit::DESTROY))", 1),
+            // v200 (card t_f8d94d5c): the hand-rolled red Delete button was
+            // retired with the pre-v170 window; the rack-delete gate's
+            // copy is the standard-seam Cancel echo (one write home).
+            ("kept \\u{201c}{}\\u{201d} \\u{2014} nothing was deleted", 1),
         ] {
             assert_eq!(
                 prod.matches(needle).count(),
@@ -74919,6 +75497,548 @@ mod tests {
         assert!(
             v198_seam_btn(&mut app, &ctx, "cosine").x > 0.0,
             "reopened panel paints the persisted seam curve"
+    }
+
+    /// v189 (MIX-SC-1): the App-side seam for per-consumer sidechain
+    /// sources. The ONE write home edits exactly (track, slot), clears
+    /// the self bit, refuses out-of-range targets, and republishes the
+    /// chain (v80 bypass law — `rebuild_fx` hands the live instances
+    /// over; the RT consumption of the published mask is pinned in the
+    /// audio harness, the mixer routing is NEVER touched — that law's
+    /// engine-side pins are `v189_sc_slot_edit_leaves_routing_bitexact`
+    /// / `v189_route_write_leaves_slot_state_bitexact`).
+    #[test]
+    fn v189_seam_set_slot_sc_src_republishes() {
+        let mut app = headless_app("v189seam");
+        let ctx = egui::Context::default();
+        v80_chain_with(&mut app, &ctx, &["compressor", "compressor"]);
+        app.set_slot_sc_src(0, 0, (1u128 << 5) | (1u128 << 0) | (1u128 << 9));
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(
+                *sc_srcs,
+                (1u128 << 5) | (1u128 << 9),
+                "self bit cleared on the way in (set_sc_send law)"
+            ),
+            _ => panic!("script row expected for slot 0"),
+        }
+        // The edit targets (track, slot) EXACTLY — the sibling row is
+        // untouched, so the exclusive law can't leak across slots.
+        match &app.fx_rows[0][1] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 0, "slot 1 unmoved"),
+            _ => panic!("script row expected for slot 1"),
+        }
+        // Out-of-range refusals: no slot 9, no chain on track 7 — no
+        // panic, no row invented.
+        app.set_slot_sc_src(0, 9, 1 << 3);
+        app.set_slot_sc_src(7, 0, 1 << 3);
+        assert_eq!(app.fx_rows[0].len(), 2, "refusal adds no row");
+        // The edit rode the republish: the rebuilt chain is live in the
+        // App mirror (instances for BOTH slots, row count preserved).
+        assert_eq!(app.fx_live[0].len(), 2, "chain republished");
+    }
+
+    /// v189 (MIX-SC-1): project round-trip of a per-slot pick —
+    /// seam -> save_config -> `Config::track_chain` (sorted u8 wire list
+    /// on the Fx row) -> the boot loader's `chain_row_from_save`
+    /// (exactly the conversion App::new runs over `cfg.chain()`), back
+    /// to the row's mask. What a restart shows.
+    #[test]
+    fn v189_slot_sc_srcs_save_load_round_trip() {
+        let mut app = headless_app("v189rt");
+        let ctx = egui::Context::default();
+        v80_chain_with(&mut app, &ctx, &["compressor"]);
+        app.set_slot_sc_src(0, 0, (1u128 << 40) | (1u128 << 7));
+        app.save_config();
+        let cfg = crate::config::Config::load();
+        let saved = cfg
+            .track_chain
+            .first()
+            .and_then(|v| v.first())
+            .expect("chain row saved");
+        match saved {
+            crate::config::ChainSave::Fx { sc_srcs, .. } => {
+                assert_eq!(*sc_srcs, vec![7u8, 40], "sorted u8 wire list");
+            }
+            other => panic!("expected the Fx row, got {other:?}"),
+        }
+        let back = chain_row_from_save(saved).expect("row loads back");
+        match back {
+            ChainRow::Script { sc_srcs, stem, .. } => {
+                assert_eq!(stem, "compressor");
+                assert_eq!(
+                    sc_srcs,
+                    (1u128 << 7) | (1u128 << 40),
+                    "mask survives save + load bit-for-bit"
+                );
+            }
+            _ => panic!("script row expected after load"),
+        }
+    }
+    // ---- v200 (card t_f8d94d5c): PINNED project-assets area + trustworthy
+    // delete (never auto-remove). -----------------------------------------
+
+    /// v200 rig: rack folder "v200lib" (pad/ring wavs) + ONE out-of-rack
+    /// asset (solo.wav = project asset) + a clip using it. Returns
+    /// (app, ctx, solo_path) with one frame painted.
+    fn v200_rig(tag: &str) -> (App, egui::Context, std::path::PathBuf) {
+        let mut app = headless_app(tag);
+        let base = std::env::temp_dir().join(format!("sp-uity-{tag}"));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("v200lib");
+        v28_wav(&lib, "pad.wav");
+        v28_wav(&lib, "ring.wav");
+        v28_wav(&base, "solo.wav");
+        app.rack[0].path = lib.display().to_string();
+        app.rack[0].rescan();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let k = app.ensure_asset(&base.join("solo.wav")).unwrap();
+        app.arr
+            .insert(0, 0, crate::arrange::Clip::new(k as u32, 0));
+        (app, ctx, base.join("solo.wav"))
+    }
+
+    fn v200_clip_count(app: &App) -> usize {
+        app.arr
+            .tracks
+            .iter()
+            .flat_map(|t| t.lanes.iter())
+            .flat_map(|l| l.clips.iter())
+            .count()
+    }
+
+    /// v200 AC1: the project-assets section is PINNED above the folder
+    /// tree (header y ABOVE the folder title), keeps painting after
+    /// collapse-all, and paints its empty state too (stable affordance).
+    #[test]
+    fn v200_project_assets_pinned_above_folders() {
+        let (mut app, ctx, _o) = v200_rig("v200pin");
+        frame(&mut app, &ctx, vec![]);
+        let h = galley_centers(&mut app, &ctx, "project assets (1)", true);
+        assert_eq!(h.len(), 1, "counted section header paints once");
+        let lib = galley_centers(&mut app, &ctx, "v200lib", false);
+        assert!(!lib.is_empty(), "folder title paints");
+        assert!(
+            h[0].y < lib[0].y,
+            "project-assets header sits ABOVE the folder tree ({} vs {})",
+            h[0].y,
+            lib[0].y
+        );
+        // Collapse every folder group: the section keeps painting.
+        let cb = galley_centers(&mut app, &ctx, "collapse all", true)[0];
+        click_pt(&mut app, &ctx, cb);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets (1)", true).is_empty(),
+            "section survives collapse-all"
+        );
+        assert!(
+            !galley_centers(&mut app, &ctx, "solo", true).is_empty(),
+            "asset row survives collapse-all"
+        );
+        // A project with NO assets still paints the empty-state header.
+        let mut app2 = headless_app("v200empty");
+        let ctx2 = egui::Context::default();
+        frame(&mut app2, &ctx2, vec![]);
+        assert!(
+            !galley_centers(&mut app2, &ctx2, "project assets \u{b7} empty", true).is_empty(),
+            "the section paints (with hint) even empty"
+        );
+    }
+
+    /// v200 AC2: delete from the PROJECT row = standard seam (kind-tagged,
+    /// nothing lost pre-Yes), Yes unlinks the file, drops clips, echoes.
+    #[test]
+    fn v200_project_row_delete_confirms_then_unlinks() {
+        let (mut app, ctx, outside) = v200_rig("v200del");
+        frame(&mut app, &ctx, vec![]);
+        let h = galley_centers(&mut app, &ctx, "solo", true)[0];
+        rmb(&mut app, &ctx, h);
+        let d = galley_centers(&mut app, &ctx, "delete file", true)[0];
+        click_pt(&mut app, &ctx, d);
+        frame(&mut app, &ctx, vec![]);
+        {
+            let pc = app
+                .pending_confirm
+                .as_ref()
+                .expect("standard seam opened (no hand-rolled window)");
+            assert_eq!(pc.ask.kind, "rack_del", "the standard kind-tagged confirm");
+        }
+        assert!(outside.exists(), "nothing deleted before Yes");
+        assert_eq!(v200_clip_count(&app), 1, "no clip loss pre-Yes");
+        let yes = v170_click_target(&mut app, &ctx, "Delete");
+        click_pt(&mut app, &ctx, yes);
+        assert!(!outside.exists(), "Yes verdict unlinks the file");
+        assert!(app.pending_confirm.is_none(), "request dropped after verdict");
+        assert!(app.assets.is_empty(), "asset table shrank");
+        assert_eq!(v200_clip_count(&app), 0, "clip dropped with the asset");
+        assert!(
+            app.status.contains("deleted \u{201c}solo\u{201d}"),
+            "echo names the file: {:?}",
+            app.status
+        );
+    }
+
+    /// v200 AC2: Cancel is the safe default — file, asset, clips, and a
+    /// status echo that names what survived.
+    #[test]
+    fn v200_delete_cancel_keeps_everything() {
+        let (mut app, ctx, outside) = v200_rig("v200cancel");
+        frame(&mut app, &ctx, vec![]);
+        let h = galley_centers(&mut app, &ctx, "solo", true)[0];
+        rmb(&mut app, &ctx, h);
+        let d = galley_centers(&mut app, &ctx, "delete file", true)[0];
+        click_pt(&mut app, &ctx, d);
+        frame(&mut app, &ctx, vec![]);
+        let no = v170_click_target(&mut app, &ctx, "Cancel");
+        click_pt(&mut app, &ctx, no);
+        assert!(outside.exists(), "Cancel NEVER deletes the file");
+        assert_eq!(app.assets.len(), 1, "asset survives Cancel");
+        assert_eq!(v200_clip_count(&app), 1, "clip survives Cancel");
+        assert!(app.pending_confirm.is_none(), "request dropped after Cancel");
+        assert!(
+            app.status.contains("kept \u{201c}solo\u{201d}"),
+            "safe echo names what survived: {:?}",
+            app.status
+        );
+    }
+
+    /// v200 AC2: the toolbar "Remove" (asset leaves the PROJECT, file
+    /// stays) confirms when clips use the asset; a clipless asset leaves
+    /// directly with an echo.
+    #[test]
+    fn v200_toolbar_remove_gates_on_clips() {
+        let (mut app, ctx, outside) = v200_rig("v200rm");
+        frame(&mut app, &ctx, vec![]);
+        // Row click selects + auditions.
+        let h = galley_centers(&mut app, &ctx, "solo", true)[0];
+        click_pt(&mut app, &ctx, h);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sel_asset, Some(0), "row click selects the asset");
+        let rb = v170_click_target(&mut app, &ctx, "Remove");
+        click_pt(&mut app, &ctx, rb);
+        frame(&mut app, &ctx, vec![]);
+        {
+            let pc = app
+                .pending_confirm
+                .as_ref()
+                .expect("a clipped asset gates the toolbar Remove");
+            assert_eq!(pc.ask.kind, "asset_rm", "standard seam, asset kind");
+        }
+        assert_eq!(app.assets.len(), 1, "nothing removed before Yes");
+        // Two "Remove" galleys now exist (toolbar + dialog); windows
+        // paint LAST, and v170_click_target reads LAST (v50 law).
+        let yes = v170_click_target(&mut app, &ctx, "Remove");
+        click_pt(&mut app, &ctx, yes);
+        assert!(app.assets.is_empty(), "asset removed on Yes");
+        assert_eq!(v200_clip_count(&app), 0, "its clips died with it");
+        assert!(outside.exists(), "the FILE stays (this gate is not the file delete)");
+        assert!(
+            app.status.contains("its clips are gone"),
+            "echo names the loss: {:?}",
+            app.status
+        );
+        // A CLIPLESS asset leaves directly — no modal, but still echoed.
+        let k2 = app.ensure_asset(&outside).unwrap();
+        app.sel_asset = Some(k2);
+        frame(&mut app, &ctx, vec![]);
+        let rb2 = v170_click_target(&mut app, &ctx, "Remove");
+        click_pt(&mut app, &ctx, rb2);
+        assert!(
+            app.pending_confirm.is_none(),
+            "a clipless asset never raises the modal"
+        );
+        assert!(app.assets.is_empty(), "removed directly");
+        assert!(
+            app.status.contains("no clips used it"),
+            "direct-leave is echoed: {:?}",
+            app.status
+        );
+    }
+
+    /// v200 AC3: a rescan — the per-folder "scan" button AND the direct
+    /// RackFolder::rescan — NEVER unlinks anything and never drops the
+    /// project-asset row.
+    #[test]
+    fn v200_rescan_never_unlinks_files() {
+        let (mut app, ctx, outside) = v200_rig("v200scan");
+        let lib = std::env::temp_dir().join("sp-uity-v200scan/v200lib");
+        frame(&mut app, &ctx, vec![]);
+        let sc = galley_centers(&mut app, &ctx, "scan", true)[0];
+        click_pt(&mut app, &ctx, sc);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rack[0].files.len(), 2, "rescan re-lists both files");
+        assert!(
+            lib.join("pad.wav").exists() && lib.join("ring.wav").exists(),
+            "rescan never unlinks rack files"
+        );
+        assert!(outside.exists(), "rescan never unlinks project-asset files");
+        assert_eq!(app.assets.len(), 1, "the asset table is untouched by rescan");
+        // Direct rescan (the automatic path every folder re-add takes).
+        app.rack[0].rescan();
+        assert!(
+            lib.join("pad.wav").exists() && outside.exists(),
+            "direct rescan keeps every file"
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets (1)", true).is_empty(),
+            "the project-asset row still lists after rescans"
+        );
+    }
+
+    /// v200 AC3: a scan ERROR empties the listing but must never touch
+    /// disk, must never drop the asset table, and the orphaned asset
+    /// keeps PAINTING in the pinned section (gone-from-view = the user's
+    /// "assets vanish" complaint; pinned-and-listed = the fix).
+    #[test]
+    fn v200_scan_error_keeps_files_and_rows() {
+        let (mut app, ctx, outside) = v200_rig("v200scanerr");
+        let pad = std::env::temp_dir().join("sp-uity-v200scanerr/v200lib/pad.wav");
+        app.rack[0].path = pad.display().to_string(); // a FILE, not a dir -> read_dir fails
+        app.rack[0].rescan();
+        assert!(app.rack[0].err.is_some(), "the scan error surfaces");
+        assert!(app.rack[0].files.is_empty(), "the listing empties");
+        frame(&mut app, &ctx, vec![]);
+        assert!(pad.exists(), "the failed scan touched NOTHING on disk");
+        assert!(outside.exists(), "same for the project asset file");
+        assert_eq!(app.assets.len(), 1, "the asset table survived");
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets (1)", true).is_empty(),
+            "the orphaned asset still lists (pinned section)"
+        );
+        assert!(
+            !galley_centers(&mut app, &ctx, "solo", true).is_empty(),
+            "and its row paints"
+        );
+    }
+
+    /// v200 AC3 (source law): in PROD ui.rs the ONLY asset-file unlink is
+    /// inside `rack_del`, and `rack_del` has EXACTLY ONE prod caller — the
+    /// standard confirmation's RackDeleteFile dispatch. No rescan/load/
+    /// automatic path may unlink. Sabotage: add any remove_file or a
+    /// second `.rack_del(` call in prod and this reddens.
+    #[test]
+    fn v200_only_rack_del_unlinks_files() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("tests marker")];
+        let rmv: Vec<usize> = prod
+            .match_indices("std::fs::remove_file(")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(rmv.len(), 1, "exactly one unlink in prod ui.rs, saw {}", rmv.len());
+        let d0 = prod.find("fn rack_del(").expect("rack_del missing");
+        let d_end = d0 + prod[d0..].find("\n    fn ").expect("rack_del end");
+        assert!(
+            rmv[0] > d0 && rmv[0] < d_end,
+            "the unlink lives INSIDE rack_del (explicit+confirmed only)"
+        );
+        let calls: Vec<usize> = prod.match_indices(".rack_del(").map(|(i, _)| i).collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "rack_del has exactly one prod caller (the confirm dispatch), saw {}",
+            calls.len()
+        );
+    }
+
+    // ---- v202 (card t_150017ac): never lose an unsaved sample edit ------
+    // Audit verdict (card comment): the sample-edit window commits every
+    // rendered field into `sample_edits` (path-keyed, project JSON) and
+    // `se_apply` re-renders on load; destructive rack transforms mutate +
+    // set `dirty`, and `do_save_now` writes dirty buffers to the project
+    // sidecar ("<proj> audio/"). The hole: a dirty asset that ALSO has an
+    // edit baked its rendered buffer into the sidecar and left the edit
+    // keyed to the dead old path — after reopen the editor showed a
+    // DEFAULT state while the edit was frozen in the bytes (un-adjustable,
+    // un-resettable). v202 law: the sidecar holds the PRISTINE buffer and
+    // the edit rides the JSON re-keyed to the sidecar path; the shared
+    // rack folders are never written by a save.
+
+    /// AC2: a clean shared asset carries a non-destructive edit through a
+    /// real save → load → re-render; the shared folder's bytes are untouched.
+    #[test]
+    fn v202_clean_asset_edit_survives_reopen() {
+        let mut app = headless_app("v202clean");
+        app.mcp05_test_set_sr(48_000);
+        let base = std::env::temp_dir().join("sp-uity-v202clean");
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("v202lib");
+        v28_wav(&lib, "pad.wav");
+        app.rack[0].path = lib.display().to_string();
+        app.rack[0].rescan();
+        let k = app.ensure_asset(&lib.join("pad.wav")).unwrap();
+        let key = app.assets[k].path.to_string_lossy().into_owned();
+        let pristine: Vec<f32> = app.assets[k].data.to_vec();
+        let disk0 = std::fs::read(lib.join("pad.wav")).unwrap();
+        // The edit the window would commit (pitch + fade: a real render).
+        let edit = SampleEdit {
+            pitch_cents: 300.0,
+            fade_in_ms: 5.0,
+            ..Default::default()
+        };
+        app.sample_edits.insert(key.clone(), edit.clone());
+        app.se_apply(&key);
+        assert_ne!(app.assets[k].data.len(), pristine.len(), "pitch renders");
+        app.project_dir = base.display().to_string();
+        app.do_save_now("v202c");
+        // AC3: saving never writes the SHARED folder.
+        assert_eq!(std::fs::read(lib.join("pad.wav")).unwrap(), disk0);
+        // Real reload: a fresh App + project::load + apply_load.
+        let pr =
+            crate::project::load(&crate::project::project_path(&base, "v202c")).unwrap();
+        assert!(pr.sample_edits.contains_key(&key), "JSON carries the edit");
+        let mut app2 = headless_app("v202clean2");
+        app2.mcp05_test_set_sr(48_000);
+        app2.apply_load(&base, &pr, &LoadSel::all());
+        let k2 = (0..app2.assets.len())
+            .find(|i| app2.assets[*i].path.to_string_lossy() == key)
+            .expect("asset resolves back to the shared file");
+        let want = crate::sample_edit::render(&pristine, 48_000, &edit);
+        assert_eq!(app2.assets[k2].data.len(), want.len(), "edited length returns");
+        let dev = app2.assets[k2]
+            .data
+            .iter()
+            .zip(&want)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dev < 1e-3, "edit re-derives bit-identically (dev {dev})");
+        assert!(
+            std::fs::read_dir(&base)
+                .unwrap()
+                .flatten()
+                .all(|e| e.file_name() != "v202c audio"),
+            "a clean shared asset needs NO sidecar copy (JSON edit suffices)"
+        );
+    }
+
+    /// AC1+AC2: a dirty (recorded-style, unbacked) asset with an edit
+    /// saves the PRISTINE buffer to the PROJECT sidecar, re-keys the edit,
+    /// and re-derives the render on reload — the editor stays adjustable,
+    /// and reset still restores the take.
+    #[test]
+    fn v202_dirty_edited_save_writes_pristine_and_rekeys() {
+        let mut app = headless_app("v202dirty");
+        app.mcp05_test_set_sr(48_000);
+        let base = std::env::temp_dir().join("sp-uity-v202dirty");
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        app.project_dir = proj.display().to_string();
+        // A fresh take with no file yet (exactly how recordings arrive).
+        let pristine: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        app.assets.push(crate::assets::Asset::audio(
+            0,
+            "take".into(),
+            PathBuf::new(),
+            std::sync::Arc::from(pristine.clone()),
+            true,
+        ));
+        app.sample_edits
+            .insert(String::new(), SampleEdit { reverse: true, ..Default::default() });
+        app.se_apply("");
+        assert!(app.assets[0].data[0] != pristine[0], "rendered in place");
+        app.do_save_now("p");
+        // AC3: the cache lives under the PROJECT dir (chained joins — the
+        // Windows mixed-separator trap).
+        let side = proj.join("p audio").join("000-take.wav");
+        assert!(side.exists(), "project-local sidecar cache written");
+        let back = crate::audio_io::decode_to_mono(&side, 48_000).expect("sidecar decodes");
+        let dev = back
+            .iter()
+            .zip(&pristine)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dev < 1e-3, "sidecar holds the PRISTINE take, not the render (dev {dev})");
+        assert!(!app.assets[0].dirty, "sidecar write cleared dirty");
+        let skey = app.assets[0].path.to_string_lossy().into_owned();
+        assert!(app.sample_edits.contains_key(&skey), "edit re-keyed to the sidecar path");
+        assert!(!app.sample_edits.contains_key(""), "dead empty-path key forgotten");
+        // Reload: pristine decodes, the carried edit re-derives the render.
+        let pr = crate::project::load(&crate::project::project_path(&proj, "p")).unwrap();
+        let mut app2 = headless_app("v202dirty2");
+        app2.mcp05_test_set_sr(48_000);
+        app2.apply_load(&proj, &pr, &LoadSel::all());
+        assert_eq!(app2.assets.len(), 1);
+        assert_eq!(app2.assets[0].path, side, "asset resolves from the project sidecar");
+        let skey2 = app2.assets[0].path.to_string_lossy().into_owned();
+        let got = app2
+            .sample_edits
+            .get(&skey2)
+            .cloned()
+            .expect("the EDIT SURVIVES as an edit (adjustable)");
+        assert!(got.reverse, "the edit rides the JSON re-keyed");
+        let want = crate::sample_edit::render(&pristine, 48_000, &got);
+        let dev = app2.assets[0]
+            .data
+            .iter()
+            .zip(&want)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dev < 1e-3, "reopen re-derives the edited buffer (dev {dev})");
+        // The editor's RESET lands on the pristine take again.
+        app2.sample_edits.insert(skey2.clone(), SampleEdit::default());
+        app2.se_apply(&skey2);
+        assert!(!app2.sample_edits.contains_key(&skey2), "identity edit forgotten");
+        let dev = app2.assets[0]
+            .data
+            .iter()
+            .zip(&pristine)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(dev < 1e-3, "reset restores the take (dev {dev})");
+    }
+
+    /// AC4: rack rows MARK edited assets — the violet `edit` chip paints
+    /// on a folder row and on a project-assets row ONLY while a live edit
+    /// exists (identity reset clears it; plain dirty alone does not mark).
+    #[test]
+    fn v202_rack_marks_edited_assets() {
+        let (mut app, ctx, _o) = v200_rig("v202mark");
+        app.mcp05_test_set_sr(48_000);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "edit", true).len(),
+            0,
+            "clean rows wear no marker (the empty-section hint must not count)"
+        );
+        // Folder-view row: reverse one of the scanned wavs.
+        let kp = app.rack[0].files.iter().find(|f| f.name == "pad").unwrap().path.clone();
+        let kk = app.ensure_asset(&kp).unwrap();
+        let key = kp.to_string_lossy().into_owned();
+        app.sample_edits
+            .insert(key.clone(), SampleEdit { reverse: true, ..Default::default() });
+        app.se_apply(&key);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "edit", true).len(),
+            1,
+            "the edited folder row wears the chip (asset {kk})"
+        );
+        // Identity reset forgets the edit -> marker clears.
+        app.sample_edits.insert(key.clone(), SampleEdit::default());
+        app.se_apply(&key);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(galley_centers(&mut app, &ctx, "edit", true).len(), 0, "reset clears the chip");
+        // Project-assets row: dirty + edited (the take from a recording).
+        let pristine: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        app.assets.push(crate::assets::Asset::audio(
+            app.assets.len() as u32,
+            "take".into(),
+            PathBuf::new(),
+            std::sync::Arc::from(pristine.clone()),
+            true,
+        ));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "edit", true).len(),
+            0,
+            "dirty ALONE is not an edit marker (the * stays the * flag)"
+        );
+        app.sample_edits
+            .insert(String::new(), SampleEdit { reverse: true, ..Default::default() });
+        app.se_apply("");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "edit", true).len(),
+            1,
+            "the project-assets row marks its edit too"
         );
     }
 }
