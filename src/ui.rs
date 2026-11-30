@@ -19116,34 +19116,36 @@ impl App {
         let mut name = base.clone();
         let mut path = PathBuf::new();
         let mut dirty = true;
-        if let Some(f) = self.rack.first_mut() {
-            let dir = PathBuf::from(f.path.trim());
-            if !dir.as_os_str().is_empty() && std::fs::create_dir_all(&dir).is_ok() {
-                let mut n = 1u32;
-                loop {
-                    name = if n == 1 {
-                        base.clone()
-                    } else {
-                        format!("{base}-{n}")
-                    };
-                    let p = dir.join(format!("{name}.wav"));
-                    if p.exists() {
-                        n += 1;
-                        continue;
-                    }
-                    if crate::audio_io::export(
-                        &p,
-                        self.sample_rate,
-                        &data,
-                        crate::audio_io::ExportFormat::Wav,
-                    )
-                    .is_ok()
-                    {
-                        path = p;
-                        dirty = false;
-                    }
-                    break;
+        // v205 (t_2a32a0c4): the take lands where `record_dir()` points —
+        // the explicit recordings target (v50 R5) or the implicit v29 top
+        // sub-folder — NEVER the hardcoded primary root. The root guard
+        // keeps the no-rack behavior: dirty asset, no write.
+        let dir = self.record_dir();
+        if !dir.as_os_str().is_empty() && std::fs::create_dir_all(&dir).is_ok() {
+            let mut n = 1u32;
+            loop {
+                name = if n == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}-{n}")
+                };
+                let p = dir.join(format!("{name}.wav"));
+                if p.exists() {
+                    n += 1;
+                    continue;
                 }
+                if crate::audio_io::export(
+                    &p,
+                    self.sample_rate,
+                    &data,
+                    crate::audio_io::ExportFormat::Wav,
+                )
+                .is_ok()
+                {
+                    path = p;
+                    dirty = false;
+                }
+                break;
             }
         }
         let id = self.assets.len() as u32;
@@ -19253,37 +19255,37 @@ impl App {
             let mut name = base.clone();
             let mut path = PathBuf::new();
             let mut dirty = true;
-            if let Some(f) = self.rack.first_mut() {
-                let d = PathBuf::from(f.path.trim());
-                if !d.as_os_str().is_empty() {
-                    let mut n = 1u32;
-                    loop {
-                        let stem = if n == 1 {
-                            base.clone()
-                        } else {
-                            format!("{base}-{n}")
-                        };
-                        let p = d.join(format!("{stem}.wav"));
-                        if !p.exists() {
-                            path = p;
-                            name = stem;
-                            break;
-                        }
-                        n += 1;
-                    }
-                    if std::fs::create_dir_all(&d).is_ok()
-                        && crate::audio_io::export(
-                            &path,
-                            self.sample_rate,
-                            &mixed,
-                            crate::audio_io::ExportFormat::Wav,
-                        )
-                        .is_ok()
-                    {
-                        dirty = false;
+            // v205 class sibling: audio merges share the take folder
+            // contract — `dir` is the `record_dir()` this fn already
+            // computed (and the MIDI branch already used).
+            if !dir.as_os_str().is_empty() {
+                let mut n = 1u32;
+                loop {
+                    let stem = if n == 1 {
+                        base.clone()
                     } else {
-                        path = PathBuf::new();
+                        format!("{base}-{n}")
+                    };
+                    let p = dir.join(format!("{stem}.wav"));
+                    if !p.exists() {
+                        path = p;
+                        name = stem;
+                        break;
                     }
+                    n += 1;
+                }
+                if std::fs::create_dir_all(&dir).is_ok()
+                    && crate::audio_io::export(
+                        &path,
+                        self.sample_rate,
+                        &mixed,
+                        crate::audio_io::ExportFormat::Wav,
+                    )
+                    .is_ok()
+                {
+                    dirty = false;
+                } else {
+                    path = PathBuf::new();
                 }
             }
             let id = self.assets.len() as u32;
@@ -76184,5 +76186,152 @@ mod tests {
             1,
             "the project-assets row marks its edit too"
         );
+    }
+
+    // ============ v205: takes honor the recordings target ============
+
+    /// v205 fixture helper: samples root with two sub-folders, standard
+    /// take settings, and the live-take commit driven through the real
+    /// `Evt::Take` seam (same path the RT pump uses).
+    #[cfg(test)]
+    fn v205_take_app(tag: &str, rels: &[&str]) -> (App, std::path::PathBuf) {
+        let mut app = headless_app(tag);
+        let samples = std::env::temp_dir().join(format!("sp-uity-{tag}/samples"));
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("sp-uity-{tag}")));
+        for r in rels {
+            v28_wav(&samples, r);
+        }
+        app.rack[0].path = samples.display().to_string();
+        app.rack[0].rescan();
+        app.sample_rate = 48_000;
+        app.auto_quantize = false;
+        app.proj_name = "Set".into();
+        (app, samples)
+    }
+
+    #[cfg(test)]
+    fn v205_commit_take(app: &mut App) {
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at: 0,
+            data: Arc::from(vec![0.25f32; 120]),
+            preview: false,
+            device: Some("Mic 1".into()),
+        });
+    }
+
+    /// v205 AC1 (RED pre-fix): select a rack sub-folder through the real
+    /// right-click menu ("use for recordings"), then commit a take — the
+    /// WAV must land in the selected folder, NEVER the primary root.
+    #[test]
+    fn v205_take_lands_in_recordings_target() {
+        let (mut app, samples) = v205_take_app("v205tgt", &["kit-a/filler.wav", "kit-b/deep.wav"]);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let kb = galley_centers(&mut app, &ctx, "kit-b", false)[0];
+        rmb(&mut app, &ctx, kb);
+        click_label(&mut app, &ctx, "use for recordings");
+        assert_eq!(app.record_dir(), samples.join("kit-b"), "menu sets the target");
+        v205_commit_take(&mut app);
+        let landed = samples.join("kit-b/Set-Mic 1-Track 1.wav");
+        assert!(landed.exists(), "the take must land in the selected folder");
+        assert!(
+            !samples.join("Set-Mic 1-Track 1.wav").exists(),
+            "the primary root must NOT receive the take"
+        );
+        let a = app.assets.last().unwrap();
+        assert_eq!(a.path, landed, "the asset follows the file");
+        assert!(!a.dirty, "the take is a clean on-disk asset");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v205tgt"));
+    }
+
+    /// v205 AC1b (RED pre-fix): with NO explicit target, the v29 implicit
+    /// rule (primary folder's top sub-folder) governs takes too.
+    #[test]
+    fn v205_take_follows_v29_subfolder_default() {
+        let (mut app, samples) = v205_take_app("v205v29d", &["kit-a/filler.wav", "kit-b/deep.wav"]);
+        assert_eq!(app.record_dir(), samples.join("kit-a"), "implicit rule");
+        v205_commit_take(&mut app);
+        assert!(
+            samples.join("kit-a/Set-Mic 1-Track 1.wav").exists(),
+            "the top sub-folder receives the take"
+        );
+        assert!(
+            !samples.join("Set-Mic 1-Track 1.wav").exists(),
+            "no take lands in the root while a sub-folder exists"
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v205v29d"));
+    }
+
+    /// v205 AC2 (landing half RED pre-fix): the folder wearing the '*'
+    /// marker is EXACTLY the folder the next take lands in — marker and
+    /// commit share the `record_dir()` source of truth.
+    #[test]
+    fn v205_star_marks_take_destination() {
+        let (mut app, samples) = v205_take_app("v205star", &["kit-a/filler.wav", "kit-b/deep.wav"]);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let kb = galley_centers(&mut app, &ctx, "kit-b", false)[0];
+        rmb(&mut app, &ctx, kb);
+        click_label(&mut app, &ctx, "use for recordings");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "- kit-b (1) *", true).len(),
+            1,
+            "the selected folder carries the '*' marker"
+        );
+        v205_commit_take(&mut app);
+        assert!(
+            samples.join("kit-b/Set-Mic 1-Track 1.wav").exists(),
+            "the marked folder is the folder that receives the take"
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v205star"));
+    }
+
+    /// v205 AC3 (guard pin, green before AND after): no sub-folders and no
+    /// target — the pre-v29 primary-root fallback is untouched.
+    #[test]
+    fn v205_take_falls_back_to_root() {
+        let (mut app, samples) = v205_take_app("v205root", &["hat.wav"]);
+        assert_eq!(app.record_dir(), samples, "no sub-folder: root is the target");
+        v205_commit_take(&mut app);
+        assert!(
+            samples.join("Set-Mic 1-Track 1.wav").exists(),
+            "fallback keeps takes in the primary root"
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v205root"));
+    }
+
+    /// v205 AC4 (RED pre-fix): class sibling — the audio MERGE writes the
+    /// same take folder contract (`record_dir()`), not the primary root.
+    #[test]
+    fn v205_merged_audio_lands_in_recordings_target() {
+        let (mut app, samples) = v205_take_app("v205mrg", &["kit-a/filler.wav", "kit-b/deep.wav"]);
+        app.record_target = samples.join("kit-b").display().to_string();
+        let buf: Vec<f32> = (0..120).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        let mk = |app: &mut App, name: &str| {
+            app.assets.push(crate::assets::Asset::audio(
+                app.assets.len() as u32,
+                name.into(),
+                PathBuf::new(),
+                std::sync::Arc::from(buf.clone()),
+                true,
+            ));
+        };
+        mk(&mut app, "m1");
+        let i1 = app.assets.len() - 1;
+        mk(&mut app, "m2");
+        let i2 = app.assets.len() - 1;
+        app.sel_asset = Some(i1);
+        app.merge_assets(i2);
+        let landed = samples.join("kit-b/merge-m1+m2.wav");
+        assert!(landed.exists(), "merged audio lands in the recordings target");
+        assert!(
+            !samples.join("merge-m1+m2.wav").exists(),
+            "the primary root must not receive the merge"
+        );
+        let a = app.assets.last().unwrap();
+        assert!(!a.dirty, "the merge wrote its file (clean asset)");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v205mrg"));
     }
 }
