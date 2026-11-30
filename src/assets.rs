@@ -217,6 +217,67 @@ fn scan_into(dir: &Path, rel: &str, depth: usize, out: &mut Vec<RackFile>) -> Re
     Ok(())
 }
 
+/// v211 (card t_e2a4aebd): cheap content fingerprint of a rack folder for
+/// the rack's live refresh — `App::rack_live_tick` runs it per folder on a
+/// throttled poll and rescans only when the value changed. The walk mirrors
+/// `scan_into` (same depth cap; hidden entries are invisible to both, so
+/// neither can cause flicker), and per-entry (name, kind, size, mtime) is
+/// folded into the hash ORDER-INDEPENDENTLY so a mere read_dir shuffle
+/// never fakes a change. `None` means the folder root itself is unreadable
+/// — also a meaningful transition worth one rescan (surfaces
+/// `RackFolder::err`). Unreadable SUB-folders are skipped quietly, exactly
+/// like `scan_into`.
+pub fn folder_fingerprint(dir: &Path) -> Option<u64> {
+    #[cfg(test)]
+    FINGERPRINT_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut h: u64 = FNV_OFF;
+    fp_into(dir, 0, &mut h).map(|()| h).ok()
+}
+
+/// Counts `folder_fingerprint` calls; test-only (the throttle pin asserts
+/// polls stay a small count vs the frame count).
+#[cfg(test)]
+pub static FINGERPRINT_WALKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const FNV_OFF: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fp_bytes(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(FNV_PRIME);
+    }
+}
+
+fn fp_into(dir: &Path, depth: usize, h: &mut u64) -> Result<(), ()> {
+    let rd = std::fs::read_dir(dir).map_err(|_| ())?;
+    for entry in rd.flatten() {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if fname.starts_with('.') {
+            continue; // hidden entries never enter a scan either
+        }
+        let Ok(md) = entry.metadata() else {
+            continue; // vanished mid-walk: the next poll settles it
+        };
+        let mt = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(-1i128, |d| d.as_nanos() as i128);
+        // Per-entry hash, folded additively => order-independent.
+        let mut eh: u64 = FNV_OFF;
+        fp_bytes(&mut eh, fname.as_bytes());
+        for v in [md.len(), md.is_dir() as u64, mt as u64, (mt >> 64) as u64] {
+            fp_bytes(&mut eh, &v.to_le_bytes());
+        }
+        if md.is_dir() && depth < MAX_DEPTH {
+            let _ = fp_into(&entry.path(), depth + 1, h);
+        }
+        *h = h.wrapping_add(eh);
+    }
+    Ok(())
+}
+
 /// A rack folder entry: the path plus its last scan result.
 pub struct RackFolder {
     pub path: String,
