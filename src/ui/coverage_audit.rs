@@ -917,6 +917,7 @@ const EXEMPTIONS: &[Ex] = &[
     // classes follow v72/v76/v80/v86 skip rules; `gap:` rows are OPEN work
     // seeded to ts-018 surface cards — the owning lane fixes the surface AND
     // deletes the row in the same PR (the pin goes RED on a stale row).
+    Ex { kind: "fn", site: "ui.rs\ttoggle_palette\ttoggle_palette", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*; v210 palette seam extraction from the Ctrl+K branch)" },
     Ex { kind: "blk", site: "ui.rs\tauto_inner\tself.auto_pick_open = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tdocked_head\tapp.side_dirty = true;", n: 1, why: "skip:internal-flag — repaint/pending-save plumbing, not user-visible state" },
     Ex { kind: "blk", site: "ui.rs\tdrum_win_body\tself.drum_commit_note = None;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
