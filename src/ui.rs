@@ -36942,20 +36942,26 @@ mod tests {
     fn shortcut_table_matches_actions() {
         assert_eq!(SHORTCUT_DEFAULTS.len(), N_ACTIONS);
         // 121 historical + 16 appended `MidiRec` slots + 1 appended v32
-        // `VolMaster` (action tables are appended-only: save files address
-        // slots by index).
-        assert_eq!(N_ACTIONS, 140);
+        // `VolMaster` + 14 appended v210 edit-command slots (action tables
+        // are appended-only: save files address slots by index).
+        assert_eq!(N_ACTIONS, 152);
         // Space is the global transport toggle; knob slots are never keyed.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
             Some(egui::Key::Space)
         );
-        // v35 R3: the ONLY defaults keyed at/beyond 73 are the two new
-        // goto-edge slots (Home/End); knob slots stay unkeyed.
+        // v35 R3: the ONLY defaults keyed at/beyond 73 were the two
+        // goto-edge slots (Home/End); knob slots stay unkeyed. v210
+        // (card t_7f56fc97) adds exactly one more: SplitSelection ships
+        // S — the key the app always honored hardcoded, now a slot row.
         let keyed: Vec<usize> = (73..N_ACTIONS)
             .filter(|i| SHORTCUT_DEFAULTS[*i].is_some())
             .collect();
-        assert_eq!(keyed, vec![138, 139], "only GotoStart/GotoEnd are keyed");
+        assert_eq!(
+            keyed,
+            vec![138, 139, 140],
+            "only GotoStart/GotoEnd/SplitSelection are keyed at/beyond 73"
+        );
         // Every default key is unique (learn mode enforces the same).
         let mut seen: Vec<egui::Key> = SHORTCUT_DEFAULTS.iter().flatten().copied().collect();
         seen.sort_by_key(|k| format!("{k:?}"));
@@ -42595,7 +42601,13 @@ mod tests {
 
         // --- S #1 at 48k: split, and the RIGHT half is what stays selected.
         app.backend.engine.seek_to(48_000);
-        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
+        // v210 harness law (v206): repeated presses ship press+release
+        // pairs — egui turns a second press-without-release into a
+        // repeat, and slot dispatch fires on true press edges only.
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::S, egui::Modifiers::NONE),
+            key_up(egui::Key::S, egui::Modifiers::NONE),
+        ]);
         {
             let lane = &app.arr.tracks[0].lanes[0];
             assert_eq!(lane.clips.len(), 2, "S #1 split the clip");
@@ -42615,7 +42627,11 @@ mod tests {
 
         // --- S #2 further right: the DOCUMENTED workflow — walks again.
         app.backend.engine.seek_to(72_000);
-        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
+        // v210 harness law (v206): press+release pairs for repeated keys.
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::S, egui::Modifiers::NONE),
+            key_up(egui::Key::S, egui::Modifiers::NONE),
+        ]);
         {
             let lane = &app.arr.tracks[0].lanes[0];
             assert_eq!(
@@ -42642,7 +42658,11 @@ mod tests {
         // (each piece's pos chain proves the selection tracked the right
         // pieces, not re-split leftovers).
         app.backend.engine.seek_to(84_000);
-        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
+        // v210 harness law (v206): press+release pairs for repeated keys.
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::S, egui::Modifiers::NONE),
+            key_up(egui::Key::S, egui::Modifiers::NONE),
+        ]);
         {
             let lane = &app.arr.tracks[0].lanes[0];
             assert_eq!(lane.clips.len(), 4, "S #3 keeps walking");
@@ -65988,12 +66008,16 @@ mod tests {
         app.show_settings = true;
         frame(&mut app, &ctx, vec![]);
         let want = format!("internal version: {}", crate::INTERNAL_VERSION);
-        let hits = v91_scan(&mut app, &ctx, 2600.0);
+        // v210 (card t_7f56fc97): the bindings section grew by ~35 rows,
+        // pushing the footer past the old 2600-px tall scan. Scan taller;
+        // the bottom bar rides ~90 px above the frame bottom, so the
+        // exclusion cap scales with the viewport.
+        let hits = v91_scan(&mut app, &ctx, 3600.0);
         // Settings panel band: leftmost 410 px, below the topbar, above
-        // the bottom bar (which rides ~y2560 in this tall frame).
+        // the bottom bar.
         let band: Vec<(String, egui::Rect)> = hits
             .into_iter()
-            .filter(|(_, r)| r.center().x < 410.0 && r.center().y > TOPBAR_H && r.center().y < 2000.0)
+            .filter(|(_, r)| r.center().x < 410.0 && r.center().y > TOPBAR_H && r.center().y < 3500.0)
             .collect();
         assert!(band.len() > 50, "panel actually painted its sections ({} rows)", band.len());
         let f: Vec<(String, egui::Rect)> =
