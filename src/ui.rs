@@ -18825,7 +18825,22 @@ impl App {
     /// position. Shared by the audio, MIDI and automation record arms so no
     /// recorder can drift from the "recording starts playback" contract.
     fn start_transport_now(&mut self) {
-        if self.sample_rate == 0 || self.backend.engine.transport_on() {
+        if self.sample_rate == 0 {
+            return;
+        }
+        // v203: publish the RT end-park exemption BEFORE the transport
+        // opens. RT parks AND switches off a transport running at the
+        // project end unless Engine::recording() is set (v37 R5); the
+        // per-frame mirror at the top of logic() publishes it a frame
+        // late and the recorder arms later still, so in that window the
+        // first RT block kills the transport we are about to start —
+        // and in LOOP mode the transport wraps a degenerate 1-sample
+        // region (empty project: proj_len floored to 1), i.e. a frozen
+        // playhead that reads as "playback does not roll". logic()'s
+        // mirror stays the OWNER: it clears this pre-set on the next
+        // frame if no recorder actually armed.
+        self.backend.engine.set_recording(true);
+        if self.backend.engine.transport_on() {
             return;
         }
         let e = &self.backend.engine;
@@ -18866,6 +18881,11 @@ impl App {
             if auto {
                 self.toggle_auto_rec(i);
             }
+            // v203: record stop ENDS the pass — playback must not keep
+            // rolling after the record button bounced (user contract,
+            // symmetric with the arm half below where recording means
+            // playback). Direct atomic poke, like start_transport_now.
+            self.backend.engine.set_transport(false);
             self.status = format!("track {}: recording stopped", i + 1);
             return;
         }
@@ -48664,7 +48684,8 @@ mod tests {
     /// v169 AC1: pressing the track REC button starts the transport right
     /// away from the current position — no separate Play. Both classic
     /// guards keep their veto, a MIDI-only arm shares the same seam, and
-    /// STOP must leave playback running ("playback behaves as normal").
+    /// STOP now halts playback too (v203 contract change; v169 originally
+    /// pinned "STOP must leave playback running").
     #[test]
     fn v169_record_toggle_starts_transport() {
         let mut app = headless_app("v169tplay");
@@ -48732,22 +48753,23 @@ mod tests {
             app.backend.engine.transport_on() && app.backend.engine.pos() == 0,
             "MIDI arm also plays, past-the-end restarts at the top"
         );
-        // STOP (GUI-visible MIDI arm): playback continues — record stop is
-        // NOT a transport stop.
+        // STOP (GUI-visible MIDI arm): v203 CHANGED THE CONTRACT — record
+        // stop ends the pass, playback halts with it (was: "stop does NOT
+        // stop playback", v169-era law, retired with user report).
         app.toggle_record_all(2);
         assert!(!app.midi_rec[2].armed, "stop disarms");
         assert!(
-            app.backend.engine.transport_on(),
-            "stop does NOT stop playback"
+            !app.backend.engine.transport_on(),
+            "v203: stop halts playback in the same action"
         );
         // Audio-take STOP via a directly armed engine take (NULL_AUDIO has
         // no manager to run the Cmd path, so arm the engine the way the
-        // manager would): the stop branch must also leave the transport on.
+        // manager would): the stop branch halts the transport likewise.
         app.backend.engine.start_rec(0);
         app.toggle_record_all(0);
         assert!(
-            app.backend.engine.transport_on(),
-            "audio-take stop leaves playback running"
+            !app.backend.engine.transport_on(),
+            "v203: audio-take stop halts playback"
         );
         assert!(app.status.contains("recording stopped"), "{}", app.status);
     }
@@ -75299,5 +75321,126 @@ mod tests {
             "rack_del has exactly one prod caller (the confirm dispatch), saw {}",
             calls.len()
         );
+    }
+
+    /// v203 (t_c47c97f4): RECORD must roll playback WITH the take: one REC
+    /// click starts playback immediately, one STOP click ends it in the
+    /// same action — in a populated project AND in an EMPTY one (the empty
+    /// case is where the RT end-park used to park the transport before the
+    /// take armed; the audio:: law pin holds that half). Frame-driven:
+    /// real galley clicks on the track's REC/STOP button.
+    #[test]
+    fn v203_record_start_stop_roll_playback() {
+        for (tag, len) in [("v203rollpop", 100_000u64), ("v203rollemt", 0)] {
+            let mut app = headless_app(tag);
+            app.show_master = false;
+            clear_canvas(&mut app);
+            let ctx = egui::Context::default();
+            frame(&mut app, &ctx, vec![]);
+            app.sample_rate = 48_000;
+            app.backend.engine.set_project(
+                Arc::new(vec![]),
+                Arc::new(crate::arrange::Arrangement::new()),
+                len,
+            );
+            app.rec_src[0] = RecSrc {
+                audio: true,
+                preview: false,
+                loop_rec: false,
+                midi: false,
+                auto: false,
+            };
+            assert!(
+                !app.backend.engine.transport_on(),
+                "{tag}: transport starts parked"
+            );
+            let recs = galley_centers(&mut app, &ctx, "REC", true);
+            assert!(!recs.is_empty(), "{tag}: the track strips paint REC");
+            let p0 = recs[0];
+            click_pt(&mut app, &ctx, p0);
+            frame(&mut app, &ctx, vec![]);
+            assert!(
+                app.backend.engine.transport_on(),
+                "{tag}: the REC click must roll playback at once"
+            );
+            // NULL audio never runs the manager, so arm the engine's take
+            // the way the manager would (v169 rig) — the button label and
+            // the stop branch key off the engine's take state.
+            app.backend.engine.start_rec(0);
+            let p1 = galley_centers(&mut app, &ctx, "STOP", true)
+                .into_iter()
+                .min_by(|a, b| {
+                    (*a - p0).length_sq().partial_cmp(&(*b - p0).length_sq()).unwrap()
+                })
+                .expect("the REC button became STOP");
+            click_pt(&mut app, &ctx, p1);
+            frame(&mut app, &ctx, vec![]);
+            assert!(
+                !app.backend.engine.transport_on(),
+                "{tag}: the STOP click must halt playback in the same action"
+            );
+            assert!(app.status.contains("recording stopped"), "{tag}: {}", app.status);
+        }
+    }
+
+    /// v203: the arm ACTION must publish the RT end-park exemption
+    /// (`Engine::recording()`, v37 R5) synchronously — the per-frame
+    /// mirror at the top of `logic()` lands up to a frame late, and RT
+    /// blocks park a transport running (near) the project end without the
+    /// exemption (audio::tests::v203_rt_transport_parks_at_end... holds
+    /// that law). Direct call: the asserts run in the click callback's
+    /// own sequence, before any frame tick. `logic()`'s mirror stays the
+    /// owner: it clears a pre-set whose recorder never armed next frame.
+    #[test]
+    fn v203_rec_arm_publishes_rt_exempt_flag() {
+        let mut app = headless_app("v203exempt");
+        app.sample_rate = 48_000;
+        app.backend.engine.set_project(
+            Arc::new(vec![]),
+            Arc::new(crate::arrange::Arrangement::new()),
+            100_000,
+        );
+        app.rec_src[0] = RecSrc {
+            audio: true,
+            preview: false,
+            loop_rec: false,
+            midi: false,
+            auto: false,
+        };
+        app.rec_src[2] = RecSrc {
+            audio: false,
+            preview: false,
+            loop_rec: false,
+            midi: true,
+            auto: false,
+        };
+        // Audio arm: exemption + transport must land in the SAME action.
+        app.toggle_record_all(0);
+        assert!(app.backend.engine.recording(), "arm action must pre-set the RT exemption");
+        assert!(app.backend.engine.transport_on(), "arm action starts the transport");
+        // MIDI arm shares the seam (exemption kept, transport already on).
+        app.toggle_record_all(2);
+        assert!(app.midi_rec[2].armed, "MIDI armed");
+        assert!(app.backend.engine.recording(), "MIDI arm keeps the exemption");
+        // STOP halves halt playback (v203 contract, mirrors the arm half).
+        app.backend.engine.start_rec(0); // the manager's part, headless
+        app.toggle_record_all(0);
+        assert!(!app.backend.engine.transport_on(), "take stop halts playback");
+        app.toggle_record_all(2);
+        assert!(!app.midi_rec[2].armed, "MIDI disarmed");
+        assert!(!app.backend.engine.transport_on(), "MIDI stop halts playback");
+        // The frame mirror re-owns the flag: finish the take the way the
+        // manager would (copy_take stores TR_IDLE), then run one logic()
+        // tick (the v40 rig — frame() only drives ui_root, the mirror
+        // lives in logic) — with every recorder disarmed the tick must
+        // clear the pre-set again.
+        app.backend.engine.copy_take(0);
+        {
+            use eframe::App as _;
+            let ctx = egui::Context::default();
+            let mut f = eframe::Frame::_new_kittest();
+            app.logic(&ctx, &mut f);
+        }
+        assert!(!app.backend.engine.recording(), "mirror clears a pre-set whose recorder never armed");
     }
 }
