@@ -37334,6 +37334,16 @@ mod tests {
         }
     }
 
+    fn key_up(key: egui::Key, m: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: m,
+        }
+    }
+
     /// One frame driving the REAL shortcut pipeline (logic's
     /// handle_shortcuts before ui_root), then run the widget tree.
     fn frame_keys(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
@@ -76333,5 +76343,378 @@ mod tests {
         let a = app.assets.last().unwrap();
         assert!(!a.dirty, "the merge wrote its file (clean asset)");
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v205mrg"));
+    }
+
+    // ═══ v206 (card t_e407bde3): go-to-start/end buttons ═══════════════
+    // Glyph↔action correspondence (icons read backwards) + the advertised
+    // default keys dead on poisoned configs (see `load_short_keys`).
+
+    /// v206: at the shared 1440-px headless viewport the top strip WRAPS
+    /// — the skip buttons land in a clipped overflow row (glyphs at
+    /// x≈1358, y≈56) where synthetic clicks die (measured: click lands,
+    /// zero response). Every real user window is wider; pins that
+    /// INTERACT with the strip drive a 2560-px frame so it stays one
+    /// row. Pure shape pins may keep 1440.
+    fn v206_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>, w: f32, h: f32) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, h),
+            )),
+            events,
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        out.textures_delta.clear();
+    }
+
+    fn v206_click(app: &mut App, ctx: &egui::Context, p: egui::Pos2, w: f32, h: f32) {
+        v206_frame(
+            app,
+            ctx,
+            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
+            w,
+            h,
+        );
+        v206_frame(app, ctx, vec![btn(p, egui::PointerButton::Primary, false)], w, h);
+    }
+
+    /// The two painted skip-button glyphs of the current frame, left to
+    /// right, as `(triangle bbox, apex x, paired bar center x)`. The
+    /// skip glyphs are the ONLY `COL_SKIP_FG` closed 3-point paths (fade
+    /// wedges paint black-alpha; these pins run with no clips anyway),
+    /// and each button's 2×10 bar rect carries the same fill.
+    fn v206_skip_glyphs(
+        app: &mut App,
+        ctx: &egui::Context,
+        w: f32,
+        h: f32,
+    ) -> Vec<(egui::Rect, f32, f32)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, h),
+            )),
+            events: vec![],
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut tris: Vec<(egui::Rect, f32)> = Vec::new();
+        let mut bars: Vec<f32> = Vec::new();
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Path(p) => {
+                    let pts: Vec<egui::Pos2> = p.points.iter().copied().collect();
+                    if pts.len() == 3 && p.closed && p.fill == COL_SKIP_FG {
+                        let rect = egui::Rect::from_points(&pts);
+                        // The bar is vertical: two points share an x (the
+                        // base) — the remaining one is the tip.
+                        let apex = if (pts[0].x - pts[1].x).abs() < 0.5 {
+                            pts[2].x
+                        } else if (pts[1].x - pts[2].x).abs() < 0.5 {
+                            pts[0].x
+                        } else {
+                            pts[1].x
+                        };
+                        tris.push((rect, apex));
+                    }
+                }
+                egui::epaint::Shape::Rect(rs) => {
+                    if rs.fill == COL_SKIP_FG
+                        && rs.rect.width() < 4.0
+                        && rs.rect.height() > 8.0
+                        && rs.rect.height() < 12.0
+                    {
+                        bars.push(rs.rect.center().x);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        out.textures_delta.clear();
+        tris.sort_by(|a, b| a.0.center().x.total_cmp(&b.0.center().x));
+        assert_eq!(tris.len(), 2, "both skip glyphs paint");
+        bars.sort_by(f32::total_cmp);
+        assert_eq!(bars.len(), 2, "both skip bars paint");
+        tris.into_iter()
+            .zip(bars)
+            .map(|((rect, apex), bar)| (rect, apex, bar))
+            .collect()
+    }
+
+    /// AC1a: the arrows point INTO their bars — `|◀` left (go-to-start),
+    /// `▶|` right (go-to-end). v35 shipped the mirror pair; the user's
+    /// "they read backwards".
+    #[test]
+    fn v206_skip_icons_point_at_their_bars() {
+        let mut app = headless_app("v206icon");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let g = v206_skip_glyphs(&mut app, &ctx, 1440.0, 853.0);
+        let (l, r) = (&g[0], &g[1]);
+        assert!(
+            l.1 < l.0.center().x,
+            "left glyph tip points LEFT, got apex {} of {:?}",
+            l.1,
+            l.0
+        );
+        assert!(
+            l.2 < l.0.min.x - 0.5,
+            "left glyph's bar sits at its left tip (bar {}, tri {l:?})",
+            l.2
+        );
+        assert!(
+            r.1 > r.0.center().x,
+            "right glyph tip points RIGHT, got apex {} of {:?}",
+            r.1,
+            r.0
+        );
+        assert!(
+            r.2 > r.0.max.x + 0.5,
+            "right glyph's bar sits at its right tip (bar {}, tri {r:?})",
+            r.2
+        );
+    }
+
+    /// AC1b: clicking the glyph whose arrow points LEFT jumps to the
+    /// START (and vice versa) — the glyph↔action correspondence, driven
+    /// through the real button, not `goto_edge` directly.
+    #[test]
+    fn v206_skip_button_click_matches_its_arrow() {
+        let mut app = headless_app("v206click");
+        let ctx = egui::Context::default();
+        v206_frame(&mut app, &ctx, vec![], 2560.0, 1400.0);
+        app.loop_tl = false;
+        app.send_loop_region();
+        let g = v206_skip_glyphs(&mut app, &ctx, 2560.0, 1400.0);
+        let end = app.total_len();
+        v206_click(&mut app, &ctx, g[0].0.center() + egui::vec2(5.0, 0.0), 2560.0, 1400.0);
+        assert_eq!(app.goto_pos, Some(0), "the left-pointing glyph jumps to the project start");
+        assert_eq!(app.goto_what, "project");
+        v206_click(&mut app, &ctx, g[1].0.center() + egui::vec2(5.0, 0.0), 2560.0, 1400.0);
+        assert_eq!(app.goto_pos, Some(end), "the right-pointing glyph jumps to the project end");
+        assert_eq!(app.goto_what, "project");
+    }
+
+    /// AC2: on a FRESH config the advertised defaults ARE live: Home/End
+    /// dispatch the jump through the real handle_shortcuts pipeline.
+    #[test]
+    fn v206_home_end_defaults_fire_empty_project() {
+        let mut app = headless_app("v206keys0");
+        let ctx = egui::Context::default();
+        frame_keys(&mut app, &ctx, vec![]);
+        let gs = MidiAction::idx(MidiAction::GotoStart);
+        let ge = MidiAction::idx(MidiAction::GotoEnd);
+        assert_eq!(app.short_keys[gs], Some(egui::Key::Home));
+        assert_eq!(app.short_keys[ge], Some(egui::Key::End));
+        app.loop_tl = false;
+        app.send_loop_region();
+        let end = app.total_len();
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::End, egui::Modifiers::NONE),
+                key_up(egui::Key::End, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.goto_pos, Some(end), "End jumps the playhead to the project end");
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::Home, egui::Modifiers::NONE),
+                key_up(egui::Key::Home, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.goto_pos, Some(0), "Home jumps the playhead to the project start");
+    }
+
+    /// AC2 (populated): same keys against a project with clips — whole
+    /// project unselected, selection scope when clips are selected.
+    #[test]
+    fn v206_home_end_defaults_fire_populated_project() {
+        let mut app = headless_app("v206keys1");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame_keys(&mut app, &ctx, vec![]);
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        let alen = app.asset_len(a);
+        app.arr.insert(0, 0, Clip::new(a, 3 * 48_000));
+        app.arr.insert(0, 0, Clip::new(a, 9 * 48_000 + 12_000));
+        app.loop_tl = false;
+        app.send_loop_region();
+        let end = app.total_len();
+        // Press+release per gesture (a real keyboard always releases).
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::End, egui::Modifiers::NONE),
+                key_up(egui::Key::End, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.goto_pos, Some(end), "End = whole-project end with no selection");
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::Home, egui::Modifiers::NONE),
+                key_up(egui::Key::Home, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.goto_pos, Some(0), "Home = whole-project start with no selection");
+        app.sel_clips = vec![(0, 0, 0), (0, 0, 1)];
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::Home, egui::Modifiers::NONE),
+                key_up(egui::Key::Home, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.goto_pos, Some(3 * 48_000), "Home jumps to the selection start");
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::End, egui::Modifiers::NONE),
+                key_up(egui::Key::End, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(
+            app.goto_pos,
+            Some(9 * 48_000 + 12_000 + alen),
+            "End jumps to the selection end"
+        );
+    }
+
+    /// AC2 (the user's real scenario): a full-width config with NULLS
+    /// at the go-to pair — exactly what the pre-v108 loader baked into
+    /// every config it round-tripped — must SELF-HEAL on load, and the
+    /// advertised key must fire afterwards.
+    #[test]
+    fn v206_poisoned_trusted_table_self_heals() {
+        let mut app = headless_app("v206pois");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let mut cfg = crate::config::Config::load();
+        let mut t: Vec<Option<String>> = vec![None; N_ACTIONS];
+        t[0] = Some("R".into());
+        t[1] = Some("C".into());
+        t[3] = Some("E".into());
+        for i in 0..4 {
+            t[4 + i] = Some(format!("Num{}", i + 1));
+        }
+        t[68] = Some("M".into());
+        t[71] = Some("Space".into());
+        cfg.shortcuts = t; // the go-to pair left null — the poison
+        cfg.save().unwrap();
+        let mut app2 = App::new(Backend::start());
+        let gs = MidiAction::idx(MidiAction::GotoStart);
+        let ge = MidiAction::idx(MidiAction::GotoEnd);
+        assert_eq!(
+            app2.short_keys[gs],
+            Some(egui::Key::Home),
+            "null at a default-keyed slot is NO INTENT, not an unbind — it self-heals"
+        );
+        assert_eq!(app2.short_keys[ge], Some(egui::Key::End));
+        frame(&mut app2, &ctx, vec![]);
+        app2.loop_tl = false;
+        app2.send_loop_region();
+        let end = app2.total_len();
+        frame_keys(&mut app2, &ctx, vec![key_ev(egui::Key::End, egui::Modifiers::NONE)]);
+        assert_eq!(
+            app2.goto_pos,
+            Some(end),
+            "the advertised End key works after a poisoned restart"
+        );
+    }
+
+    /// The repair must NOT resurrect keys the user deliberately cleared:
+    /// the unbind persists as the explicit marker and reloads as None.
+    #[test]
+    fn v206_explicit_unbind_marker_survives_restart() {
+        let mut app = headless_app("v206mark");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let gs = MidiAction::idx(MidiAction::GotoStart);
+        // The key-cell Delete gesture: clear the slot, persist.
+        app.short_keys[gs] = None;
+        app.save_config();
+        let cfg = crate::config::Config::load();
+        assert_eq!(
+            cfg.shortcuts[gs].as_deref(),
+            Some("!"),
+            "a deliberate unbind persists as the explicit marker, not null"
+        );
+        assert!(
+            cfg.shortcuts[2].is_none(),
+            "a slot WITHOUT a default still persists as plain null (no marker noise)"
+        );
+        let mut app2 = App::new(Backend::start());
+        assert_eq!(app2.short_keys[gs], None, "the marker reloads as a real unbind");
+        frame(&mut app2, &ctx, vec![]);
+        frame_keys(&mut app2, &ctx, vec![key_ev(egui::Key::Home, egui::Modifiers::NONE)]);
+        assert_eq!(app2.goto_pos, None, "unbound Home fires NOTHING — the marker is not a silent default");
+    }
+
+    /// AC1h: the tooltip advertises the LIVE binding ("key: Home");
+    /// after an unbind it says so and names the default, never a bare
+    /// key promise.
+    #[test]
+    fn v206_skip_tooltip_advertises_the_live_key() {
+        let mut app = headless_app("v206tip");
+        let ctx = egui::Context::default();
+        v206_frame(&mut app, &ctx, vec![], 2560.0, 1400.0);
+        let g = v206_skip_glyphs(&mut app, &ctx, 2560.0, 1400.0);
+        // hover_until_tip drives the shared 1440-px frame() — the strip
+        // wraps there (see v206_frame) — so this pin hovers at 2560.
+        let tip_at = |app: &mut App, p: egui::Pos2, needle: &str| -> Vec<String> {
+            v206_frame(app, &ctx, vec![moved(p)], 2560.0, 1400.0);
+            let mut texts = Vec::new();
+            for _ in 0..70 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(2560.0, 1400.0),
+                    )),
+                    events: vec![],
+                    time: Some(test_time()),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+                texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+                out.textures_delta.clear();
+                if texts.iter().any(|t| t.contains(needle)) {
+                    return texts;
+                }
+            }
+            texts
+        };
+        let tips = tip_at(&mut app, g[0].0.center(), "Go to start");
+        assert!(
+            tips.iter().any(|t| t.contains("Go to start") && t.contains("key: Home")),
+            "the hover names the LIVE key: {tips:?}"
+        );
+        app.short_keys[MidiAction::idx(MidiAction::GotoStart)] = None;
+        let tips = tip_at(&mut app, g[0].0.center(), "unbound");
+        assert!(
+            tips.iter().any(|t| t.contains("unbound") && t.contains("Home")),
+            "an unbound slot says so and names the default instead of promising a key: {tips:?}"
+        );
     }
 }
