@@ -2028,6 +2028,13 @@ pub struct App {
     save_overwrite_never_warn: bool,
     /// v29: group the rack by sub-folder instead of by asset type.
     rack_group_by_dir: bool,
+    /// v211 (card t_e2a4aebd): live-refresh state — egui time of the last
+    /// fingerprint sweep, per-folder cached fingerprints (keyed by the
+    /// folder path), and the last-known window focus (a focus GAIN forces a
+    /// sweep so returning to the window shows the disk immediately).
+    rack_poll_at: f64,
+    rack_fps: Vec<(String, u64)>,
+    rack_had_focus: bool,
     /// v29: rename dialog: (asset file path, draft stem, focus-once).
     rack_rename: Option<(String, String, bool)>,
     /// v50 R1: per-asset "Edit sample" settings (sample-window style),
@@ -2988,6 +2995,12 @@ impl App {
             lane_rm_never_warn: cfg.lane_rm_never_warn,
             save_overwrite_never_warn: cfg.save_overwrite_never_warn,
             rack_group_by_dir: cfg.rack_group_by_dir,
+            // v211: live-refresh state starts unprimed — the first painted
+            // frame sweeps (missing fingerprint entries make it due) and
+            // caches; every later sweep is time-gated.
+            rack_poll_at: 0.0,
+            rack_fps: Vec::new(),
+            rack_had_focus: true,
             rack_rename: None,
             sample_edits: Default::default(),
             se_source: Default::default(),
@@ -9025,6 +9038,94 @@ impl App {
             p.file_stem().unwrap_or_default().to_string_lossy()
         );
         self.push_project();
+    }
+
+    /// v211 (card t_e2a4aebd): the rack's LIVE refresh. Called at the top of
+    /// `rack_body` every painted frame (cost rides the repaint heartbeat
+    /// logic() already schedules, and pays nothing while the rack is not
+    /// shown). Every `RACK_POLL_SECS` — or on a window focus GAIN, or for a
+    /// folder not yet fingerprinted (first paint, a freshly added folder) —
+    /// fingerprint each rack folder (`assets::folder_fingerprint`: a stat
+    /// walk, no decode) and rescan ONLY the folders whose disk state moved.
+    /// The `rack updated · …` echo fires only when a visible file list
+    /// actually changed, so the in-app write sites that already rescan
+    /// (take commit, save, rename/move, delete) just re-prime the cache
+    /// silently instead of doubling the echo. Skipped while the rename
+    /// editor is open or an in-app move drag flies — rows never reflow
+    /// under the user's gesture.
+    fn rack_live_tick(&mut self, ctx: &egui::Context) {
+        // Bounded delay for external changes (card t_e2a4aebd: "otherwise
+        // frequent"). The idle repaint heartbeat (100 ms) bounds the jitter
+        // on top of this.
+        const RACK_POLL_SECS: f64 = 2.0;
+        if self.rack_rename.is_some() {
+            return; // never reflow rows mid-rename
+        }
+        if egui::DragAndDrop::has_payload_of_type::<usize>(ctx)
+            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ctx)
+        {
+            return; // a move drag is in flight (same payloads v209 arms)
+        }
+        let now = ctx.input(|i| i.time);
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let focus_edge = focused && !self.rack_had_focus;
+        self.rack_had_focus = focused;
+        let unstored = self.rack.iter().any(|f| {
+            !f.path.trim().is_empty() && !self.rack_fps.iter().any(|(k, _)| *k == f.path)
+        });
+        if !focus_edge && !unstored && now - self.rack_poll_at < RACK_POLL_SECS {
+            return;
+        }
+        self.rack_poll_at = now;
+        // u64::MAX = the "folder unreadable" sentinel (a real FNV digest
+        // hitting it is a one-in-2^64 non-event, and the fallout is a poll).
+        let mut added = 0usize;
+        let mut gone = 0usize;
+        for fi in 0..self.rack.len() {
+            let path = self.rack[fi].path.trim().to_string();
+            if path.is_empty() {
+                continue;
+            }
+            let cur = crate::assets::folder_fingerprint(std::path::Path::new(&path))
+                .unwrap_or(u64::MAX);
+            if let Some((_, known)) = self.rack_fps.iter().find(|(k, _)| *k == path) {
+                if *known == cur {
+                    continue; // disk unchanged since the last sweep
+                }
+            }
+            if let Some(e) = self.rack_fps.iter_mut().find(|(k, _)| *k == path) {
+                e.1 = cur;
+            } else {
+                self.rack_fps.push((path, cur));
+            }
+            // Diff the visible list so the echo counts REAL changes: a seed
+            // sweep over an already-current folder stays silent.
+            let old: Vec<std::path::PathBuf> =
+                self.rack[fi].files.iter().map(|f| f.path.clone()).collect();
+            self.rack[fi].rescan();
+            added += self.rack[fi]
+                .files
+                .iter()
+                .filter(|f| !old.contains(&f.path))
+                .count();
+            gone += old
+                .iter()
+                .filter(|p| !self.rack[fi].files.iter().any(|f| &f.path == *p))
+                .count();
+        }
+        let live: Vec<String> = self.rack.iter().map(|f| f.path.trim().to_string()).collect();
+        self.rack_fps.retain(|(k, _)| live.iter().any(|p| p == k));
+        if added + gone > 0 {
+            // Goal 1: the state change echoes, naming what moved.
+            let mut parts: Vec<String> = Vec::new();
+            if added > 0 {
+                parts.push(format!("+{added} new"));
+            }
+            if gone > 0 {
+                parts.push(format!("\u{2212}{gone} gone"));
+            }
+            self.status = format!("rack updated \u{b7} {}", parts.join(", "));
+        }
     }
 
     /// Saved-parameter snapshot + VST3 patch a synth rebuild must re-apply
@@ -26886,6 +26987,11 @@ fn rack_kind_badge(ui: &mut egui::Ui, row: egui::Rect, kind: u8) {
 /// draggable row per audio file, project-only assets below, and the
 /// selected-asset toolbar (quantize / trim / remove).
 fn rack_body(ui: &mut egui::Ui, app: &mut App) {
+    // v211 (card t_e2a4aebd): live refresh — a throttled disk-state poll so
+    // files copied in from outside (and takes/renders committed this
+    // session) appear in the rack WITHOUT hunting for the scan button.
+    // Costs nothing while the rack is not painted.
+    app.rack_live_tick(ui.ctx());
     ui.horizontal(|ui| {
         if ui
             .button("+ folder")
@@ -77931,5 +78037,203 @@ mod tests {
         let kit_src = include_str!("kit.rs");
         assert_eq!(kit_src.matches("fn dnd_destination(").count(), 1, "one definition home");
         assert_eq!(kit_src.matches("fn dnd_here_hint(").count(), 1, "one definition home");
+    }
+
+    // ---- v211 (card t_e2a4aebd): live rack refresh ----
+    // A throttled fingerprint poll inside rack_body replaces the "hunt for
+    // Rescan" workflow: external writes/deletions show themselves (~2 s +
+    // on focus gain), the echo names the delta, in-app rescan sites re-prime
+    // silently. Pins below drive real frames — NO scan click anywhere.
+
+    /// Shared rig (same shape as the v205 take rig): rack pointed at a
+    /// scratch folder holding `rels`.
+    fn v211_rig(tag: &str, rels: &[&str]) -> (App, std::path::PathBuf) {
+        let mut app = headless_app(tag);
+        let samples = std::env::temp_dir().join(format!("sp-uity-{tag}/samples"));
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("sp-uity-{tag}")));
+        for r in rels {
+            v28_wav(&samples, r);
+        }
+        app.rack[0].path = samples.display().to_string();
+        app.rack[0].rescan();
+        (app, samples)
+    }
+
+    /// AC1: a file written into the rack folder from OUTSIDE appears in the
+    /// rack within a bounded number of frames, with no manual rescan — and
+    /// the refresh echoes the delta in the status line.
+    #[test]
+    fn v211_rack_live_shows_new_file() {
+        let (mut app, samples) = v211_rig("v211new", &["base.wav"]);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]); // first frame primes the fingerprints
+        assert!(!app.rack[0].files.iter().any(|f| f.name == "late"));
+        v28_wav(&samples, "late.wav"); // the external copy
+        let mut seen = 0usize;
+        let mut found = false;
+        for i in 0..400 {
+            frame(&mut app, &ctx, vec![]);
+            if app.rack[0].files.iter().any(|f| f.name == "late") {
+                seen = i + 1;
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "external file never reached the rack without a scan click");
+        assert!(seen < 340, "bounded delay expected, took {seen} frames (~2 s poll + heartbeat)");
+        assert!(app.status.contains("rack updated"), "the refresh echoes: {}", app.status);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, "late", true).is_empty(),
+            "the new row must actually paint in the rack"
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v211new"));
+    }
+
+    /// AC2 (deletion half): a file removed on disk leaves the rack on its
+    /// own too — the row is gone, not a dead entry — and that echoes.
+    #[test]
+    fn v211_rack_live_hides_deleted_file() {
+        let (mut app, samples) = v211_rig("v211gone", &["doomed.wav"]);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rack[0].files.len(), 1, "rig starts with the file listed");
+        std::fs::remove_file(samples.join("doomed.wav")).unwrap();
+        let mut gone = false;
+        for _ in 0..400 {
+            frame(&mut app, &ctx, vec![]);
+            if app.rack[0].files.is_empty() {
+                gone = true;
+                break;
+            }
+        }
+        assert!(gone, "an external delete must leave the rack without a scan click");
+        assert!(app.status.contains("rack updated"), "the removal echoes too: {}", app.status);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_centers(&mut app, &ctx, "doomed", true).is_empty(),
+            "the deleted row must be un-painted"
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v211gone"));
+    }
+
+    /// AC1 (take half): a take committed THIS session shows in the rack
+    /// WITHOUT touching scan. take_pipeline does not rescan folder listings
+    /// (the take rides the pinned PROJECT ASSETS section immediately); the
+    /// folder row therefore arrives via the live poll — bounded, echoed.
+    #[test]
+    fn v211_rack_take_visible_without_rescan() {
+        let (mut app, samples) = v205_take_app("v211take", &["kit-a/filler.wav"]);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        v205_commit_take(&mut app);
+        let take = samples.join("kit-a/Set-Mic 1-Track 1.wav");
+        assert!(take.exists(), "the take committed (v205 owns the landing law)");
+        let mut seen = 0usize;
+        let mut found = false;
+        for i in 0..300 {
+            frame(&mut app, &ctx, vec![]);
+            if app.rack[0].files.iter().any(|f| f.path == take) {
+                seen = i + 1;
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "the committed take must reach the folder rows without a scan click");
+        assert!(seen < 250, "bounded poll delay expected, took {seen} frames");
+        assert!(
+            app.status.contains("rack updated"),
+            "the folder listing arriving late echoes honestly: {}",
+            app.status
+        );
+        assert!(
+            !galley_centers(&mut app, &ctx, "Set-Mic 1-Track 1", true).is_empty(),
+            "the take row paints in the rack"
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v211take"));
+    }
+
+    /// AC3: the poll is THROTTLED — over 300 frames (~4.7 s of the 1/64 s
+    /// test clock) on one rack folder the fingerprint walk fires on the
+    /// 2 s gate (seed + ~2 sweeps), never once per frame. Counter hook =
+    /// assets::FINGERPRINT_WALKS (cfg(test)).
+    #[test]
+    fn v211_rack_poll_throttled() {
+        let (mut app, _samples) = v211_rig("v211thr", &["base.wav"]);
+        let ctx = egui::Context::default();
+        crate::assets::FINGERPRINT_WALKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..300 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let walks = crate::assets::FINGERPRINT_WALKS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            (1..=6).contains(&walks),
+            "300 frames must not read_dir per frame: {walks} fingerprint sweeps"
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v211thr"));
+    }
+
+    /// Completeness audit (operating rule 4): the poll has exactly one
+    /// definition and ONE caller (rack_body), the fingerprint walk one home,
+    /// and production never touches the test-only counter.
+    #[test]
+    fn v211_rack_poll_home_single() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        assert_eq!(
+            prod.matches("rack_live_tick(").count(),
+            2,
+            "one definition + exactly one caller (rack_body)"
+        );
+        assert_eq!(
+            prod.matches("folder_fingerprint(").count(),
+            1,
+            "the single fingerprint call site is the tick"
+        );
+        assert_eq!(
+            prod.matches("FINGERPRINT_WALKS").count(),
+            0,
+            "the throttle counter must stay test-only (cfg(test) in assets.rs)"
+        );
+        let a = include_str!("assets.rs");
+        assert_eq!(a.matches("fn folder_fingerprint(").count(), 1, "one walk home");
+    }
+
+    /// The guard: while an in-app drag flies, the poll must NOT reflow the
+    /// rack rows under the gesture (rows stay frozen even though a folder
+    /// is due). After the drag ends the refresh resumes on its own gate.
+    #[test]
+    fn v211_rack_poll_skipped_mid_drag() {
+        let (mut app, samples) = v211_rig("v211drag", &["kit-a/filler.wav"]);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let ka = galley_centers(&mut app, &ctx, "kit-a", false)[0];
+        frame(&mut app, &ctx, vec![moved(ka)]);
+        frame(&mut app, &ctx, vec![btn(ka, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(ka + egui::vec2(40.0, 0.0))]);
+        assert!(
+            egui::DragAndDrop::has_payload_of_type::<FolderDrag>(&ctx),
+            "drag must arm (same gesture as the v50 folder-drag pins)"
+        );
+        // External write DURING the drag: due, but rows must not move.
+        v28_wav(&samples, "sneaky.wav");
+        for _ in 0..150 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            !app.rack[0].files.iter().any(|f| f.name == "sneaky"),
+            "no poll may reflow rack rows mid-drag"
+        );
+        // Release over dead space: no drop target, the gesture just ends.
+        frame(&mut app, &ctx, vec![moved(ka + egui::vec2(40.0, 420.0))]);
+        frame(&mut app, &ctx, vec![btn(ka + egui::vec2(40.0, 420.0), egui::PointerButton::Primary, false)]);
+        for _ in 0..60 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.rack[0].files.iter().any(|f| f.name == "sneaky"),
+            "after the drag the live refresh resumes by itself"
+        );
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v211drag"));
     }
 }

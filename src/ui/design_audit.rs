@@ -590,6 +590,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("vsthost.rs", "pub const VST_MAX_PARAMS: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub(crate) const MIDI_QUEUE_CAP: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub(crate) const VST3_K_IS_PROGRAM_CHANGE: u32 = 1 << 15;", 1), // non-UI file vsthost.rs: ABI/plumbing const
+    ("ui.rs", "const RACK_POLL_SECS: f64 = 2.0;", 1), // v211 (card t_e2a4aebd): rack live-refresh poll period — timing const (zero geometry), single home inside rack_live_tick (throttle pinned by v211_rack_poll_throttled)
 ];
 
 
