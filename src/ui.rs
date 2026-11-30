@@ -30038,9 +30038,6 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                     // v204 (MIX-SC-2): the SC editor folds here too —
                     // same shared renderer, so the interaction language
                     // and reachability floor hold at every strip height.
-                    ui.separator();
-                    ui.label(RichText::new("Sidechain").strong());
-                    sc_items(ui, app, t);
                 });
                 // v197 (MIX-RT-2): a mid-height strip (pan row shown)
                 // rides the compact badge-button right next to the fold —
@@ -67127,7 +67124,7 @@ mod tests {
         let lv = galleys_all(&mut app, &ctx, "100 %")
             .into_iter()
             .filter(|p| (p.y - item.center().y).abs() < 8.0 && p.x > item.center().x)
-            .next_back()
+            .last()
             .expect("the unity receive level sits on its item's row");
         let idx = |t: usize, s: usize| t * MAX_LOOPS + s;
         assert_eq!(app.sc_recv_gain[idx(1, 0)], 1.0, "unity until touched");
@@ -71538,6 +71535,12 @@ mod tests {
     fn v174_more_popup_stays_open() {
         let mut app = headless_app("v174more");
         let ctx = egui::Context::default();
+        // v204: the fold popup now carries the SC section too (taller
+        // Area) — the 0.36 Area open animation slides/premultiplies while
+        // `animation_time` runs, so an inside click sampled mid-animation
+        // can land outside the ANCHORED rect (the memory-law fix: freeze
+        // animations, exactly the color-pin precedent).
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
         clear_canvas(&mut app);
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
@@ -76620,6 +76623,9 @@ mod tests {
         app.mix_tab = true;
         app.n_tracks = 4;
         let ctx = egui::Context::default();
+        // 0.36 Area open-animation must not shift popup rects mid-pin
+        // (the v174 fold-pin lesson; memory law: animation_time = 0).
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -76681,6 +76687,7 @@ mod tests {
         app.show_master = false;
         app.n_tracks = 4;
         let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0); // v204: see v204_mix
         v80_chain_with(&mut app, &ctx, &["sidechain_comp", "compressor"]);
         // A fresh window's ScrollArea settles one frame late (v82).
         frame(&mut app, &ctx, vec![]);
@@ -76826,7 +76833,7 @@ mod tests {
             "the reopened window still paints the pick"
         );
         let cfg = crate::config::Config::load();
-        let saved = cfg.track_chain.get(0).and_then(|c| c.get(0)).map(|s| match s {
+        let saved = cfg.track_chain.first().and_then(|c| c.first()).map(|s| match s {
             crate::config::ChainSave::Fx { sc_srcs, .. } => sc_srcs.clone(),
             _ => vec![],
         });
