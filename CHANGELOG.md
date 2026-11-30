@@ -8,6 +8,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **The stock effects hear the sidechain now.** Compressor, Limiter and
+  Multiband grew an `ext sc` slider: their detectors follow your slot's
+  sidechain sources (pick them per effect — chain window: `listen`),
+  so a bassline ducks a pad from the pad's own compressor. Filter is a
+  keyed wah the same way, and Delay ducks its echoes on the chosen key.
+  `ext sc` at 0 is exactly the old behavior; with no picks the mixer
+  Sidechain-in bus answers, like always.
+
 - **Sidechain lives in the mixer now.** Every mixer strip and MIX-page
   column carries a `SC` control beside `Route`: one popup picks which
   tracks key this chain (click to toggle, Shift+click to turn a run on,
