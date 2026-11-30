@@ -895,11 +895,89 @@ mod tests {
             .map(|i| if i == 5 { Some(egui::Key::R) } else { None })
             .collect();
         let m = migrate_shortcuts(&old);
-        assert_eq!(m.len(), 140);
+        // v210 mirror-rule retarget: the migration TARGET width grows with
+        // the appended edit family (140 -> 152); the law it pins ("a
+        // 137-slot table keeps every binding, the new rows start unbound,
+        // a current-length table passes through") is unchanged.
+        assert_eq!(m.len(), N_ACTIONS);
         assert_eq!(m[5], Some(egui::Key::R));
         assert_eq!(m[137], None);
         let mut cur = m.clone();
         cur[137] = Some(egui::Key::Z);
         assert_eq!(migrate_shortcuts(&cur)[137], Some(egui::Key::Z));
+    }
+
+    /// v210 (card t_7f56fc97): widening N_ACTIONS 140 -> 152 must NOT
+    /// re-expose width-140 tables (every config written v35..v209) to the
+    /// dead pre-v0.2 remap arm. Since v35, width 140 was TRUSTED as the
+    /// current layout; the identity copy onto the first 140 slots preserves
+    /// that de-facto law, and the 12 appended edit slots start unbound.
+    /// This pin reddens if the width-140 arm ever regains a remap (the
+    /// exact sabotage this widening had to defuse).
+    #[test]
+    fn v210_migrate_width140_is_identity_in_152() {
+        let mut old: Vec<Option<egui::Key>> = vec![None; 140];
+        old[0] = Some(egui::Key::R);
+        old[4] = Some(egui::Key::Num1);
+        old[71] = Some(egui::Key::Space);
+        old[137] = Some(egui::Key::V); // a rebound VolMaster knob key
+        old[138] = Some(egui::Key::Home);
+        old[139] = Some(egui::Key::End);
+        let m = migrate_shortcuts(&old);
+        assert_eq!(m.len(), N_ACTIONS);
+        assert_eq!(m.len(), 152);
+        for (i, k) in [(0, egui::Key::R), (4, egui::Key::Num1), (71, egui::Key::Space), (137, egui::Key::V), (138, egui::Key::Home), (139, egui::Key::End)] {
+            assert_eq!(m[i], Some(k), "slot {i} survived the widening unchanged");
+        }
+        // A DEAD-REMAP sabotage signature: the remap arm would drop
+        // slot 71's Space (it maps from old slot 89) — assert the whole
+        // tail kept byte-identity, not just the probed slots.
+        assert_eq!(&m[..140], &old[..], "width-140 tables map 1:1, no remap");
+        assert!(m[140..].iter().all(|k| k.is_none()), "new edit slots start unbound");
+    }
+
+    /// v210: every other legacy width still lands in the 152-slot table —
+    /// 137 (v32) and 138 (v34) copy forward positionally, the current
+    /// width passes through, and an unknown width yields the all-None
+    /// "apply defaults" table of the NEW length (never the old 140).
+    #[test]
+    fn v210_migrate_all_widths_widen() {
+        let w137: Vec<Option<egui::Key>> = (0..137)
+            .map(|i| if i == 3 { Some(egui::Key::E) } else { None })
+            .collect();
+        let m = migrate_shortcuts(&w137);
+        assert_eq!(m.len(), 152);
+        assert_eq!(m[3], Some(egui::Key::E));
+        let w138: Vec<Option<egui::Key>> = (0..138)
+            .map(|i| if i == 71 { Some(egui::Key::Space) } else { None })
+            .collect();
+        let m = migrate_shortcuts(&w138);
+        assert_eq!(m.len(), 152);
+        assert_eq!(m[71], Some(egui::Key::Space));
+        assert!(m[138..].iter().all(|k| k.is_none()));
+        let cur = migrate_shortcuts(&vec![Some(egui::Key::T); N_ACTIONS]);
+        assert!(cur.iter().all(|k| *k == Some(egui::Key::T)), "current width trusted");
+        let junk = migrate_shortcuts(&vec![Some(egui::Key::R); 141]);
+        assert_eq!(junk.len(), 152, "unknown width defaults at the NEW width");
+        assert!(junk.iter().all(|k| k.is_none()));
+    }
+
+    /// v210: the appended family keeps the position law — everything below
+    /// 140 sits exactly where v35..v209 put it, and the new actions own
+    /// 140..152 in declared order (the layout is a one-way door).
+    #[test]
+    fn v210_edit_family_appended_positionally() {
+        assert_eq!(MidiAction::ALL[139], MidiAction::GotoEnd);
+        assert_eq!(MidiAction::ALL[140], MidiAction::SplitSelection);
+        assert_eq!(MidiAction::ALL[148], MidiAction::CommandPalette);
+        assert_eq!(MidiAction::ALL[151], MidiAction::ToggleSnap);
+        assert_eq!(MidiAction::ALL.len(), 152);
+        // None of the new actions is value-driven (keys can fire them all).
+        for a in MidiAction::ALL[140..152].iter() {
+            assert!(!a.is_continuous(), "{a:?} must be a discrete action");
+            assert!(!a.label().is_empty(), "{a:?} needs a settings label");
+        }
+        // idx() round-trips the new family.
+        assert_eq!(MidiAction::idx(MidiAction::SplitSelection), 140);
     }
 }
