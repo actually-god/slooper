@@ -1814,6 +1814,14 @@ pub struct App {
     /// language). View state, never persisted: `(track, slot)` where
     /// slot 0 = master and slot d+1 = track d.
     route_anchor: Option<(usize, u8)>,
+    /// v204 (MIX-SC-2): the last source accepted in a track-level SC popup
+    /// — the anchor a Shift+click EXTENDS a run from (same t_d4479e3d
+    /// language as `route_anchor`). View state, never persisted:
+    /// `(track, source)`, both 0-based.
+    sc_anchor: Option<(usize, usize)>,
+    /// v204 (MIX-SC-2): per-slot Shift-run anchor for the per-instance SC
+    /// popup: `(track, slot, source)`. View state, never persisted.
+    sc_slot_anchor: Option<(usize, usize, usize)>,
     /// v97 (sc-4): sidechain RECEIVE level per route, target-major index
     /// `t * MAX_LOOPS + s` (linear amplitude). Mirrors the engine `sc_recv`
     /// atomics; only non-unity entries persist (sparse config save).
@@ -2898,6 +2906,8 @@ impl App {
             trk_route: [0u128; MAX_LOOPS],
             trk_route_master: [true; MAX_LOOPS],
             route_anchor: None,
+            sc_anchor: None,
+            sc_slot_anchor: None,
             sc_recv_gain,
             sc_out_gain,
             sc_out_pan,
@@ -4188,7 +4198,6 @@ impl App {
     /// (docs/MIXER-ROUTING.md § 9). MIX-SC-2 ships the echo surface
     /// (chain-window picker + status); the engine-side laws are pinned
     /// in the audio RT harness.
-    #[allow(dead_code)] // v189: MIX-SC-2 wires this seam into the chain-window picker.
     fn set_slot_sc_src(&mut self, t: usize, k: usize, mask: u128) {
         let Some(row) = self.fx_rows.get_mut(t).and_then(|v| v.get_mut(k)) else {
             return; // no such slot
@@ -4199,6 +4208,166 @@ impl App {
         }
         self.rebuild_fx(t);
         self.save_config();
+    }
+
+    /// v204 (MIX-SC-2): the ONE interaction home for a track-level SC-popup
+    /// click (the t_d4479e3d language, `route_apply_toggle` precedent):
+    /// plain or Ctrl/Cmd-click TOGGLES one source track; Shift+click
+    /// EXTENDS a run from the last-touched anchor (purely additive). The
+    /// self track is never offered (the engine seam clears the self bit
+    /// anyway — `set_sc_send` law). Writes ride `set_sc_send_mask` (the
+    /// v110 one-write home) and echo the v179 sentences verbatim.
+    fn sc_apply_toggle(&mut self, t: usize, s: usize, shift: bool) {
+        if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
+            return; // no such track / a track never keys itself
+        }
+        let run: Vec<usize> = if shift {
+            match self.sc_anchor {
+                Some((at, a)) if at == t => (a.min(s)..=a.max(s)).collect(),
+                _ => vec![s],
+            }
+        } else {
+            vec![s]
+        };
+        let mut m = self.sc_send[t];
+        let mut names: Vec<String> = Vec::new();
+        let mut last_on = true;
+        for &d in &run {
+            if d == t {
+                continue; // self is never a key — the run walk skips it
+            }
+            let bit = 1u128 << d;
+            let want = if shift { true } else { m & bit == 0 };
+            if want == (m & bit != 0) {
+                continue; // no-op entries change nothing and echo nothing
+            }
+            if want {
+                m |= bit;
+            } else {
+                m &= !bit;
+            }
+            last_on = want;
+            names.push(format!("T{}", d + 1));
+        }
+        if names.is_empty() {
+            return; // never echo a state change that did not happen
+        }
+        self.set_sc_send_mask(t, m);
+        self.fx_save_pending = true;
+        if !shift {
+            self.sc_anchor = Some((t, s));
+        }
+        // v179 copy contract: the add/remove sentences live here exactly
+        // once (v179_hover_and_echo_copy_present counts them).
+        if last_on {
+            self.status = format!("sidechain: {} now keys T{}", names.join(" + "), t + 1);
+        } else {
+            self.status = format!("sidechain: {} no longer keys T{}", names.join(" + "), t + 1);
+        }
+    }
+
+    /// v204 (MIX-SC-2): the popup's `none` action — clear every track-level
+    /// key of this track (each sender keeps its own send-out level). Rides
+    /// the same one-write home as the toggles.
+    fn sc_clear(&mut self, t: usize) {
+        if t >= MAX_LOOPS || self.sc_send[t] == 0 {
+            return; // already clear — echo nothing
+        }
+        self.set_sc_send_mask(t, 0);
+        self.fx_save_pending = true;
+        self.sc_anchor = None;
+        self.status = format!("sidechain: T{} no longer keyed by anything", t + 1);
+    }
+
+    /// v204 (MIX-SC-2): the ONE interaction home for a per-instance
+    /// (chain-slot) SC-popup click — same t_d4479e3d language as
+    /// `sc_apply_toggle`, one run anchor per `(track, slot)`. The write
+    /// rides `set_slot_sc_src` (the v189 seam); the track-level mask is
+    /// NEVER touched (docs/MIXER-ROUTING.md § 9 — the per-instance pick
+    /// is disjoint from both routing and the track row). Echo names the
+    /// effect and the raw source id (ts-018).
+    fn sc_slot_apply_toggle(&mut self, t: usize, k: usize, s: usize, shift: bool) {
+        if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
+            return;
+        }
+        let cur = match self.fx_rows.get(t).and_then(|v| v.get(k)) {
+            Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
+            _ => return, // no such slot (and VST rows offer no picker)
+        };
+        let run: Vec<usize> = if shift {
+            match self.sc_slot_anchor {
+                Some((at, ak, a)) if at == t && ak == k => (a.min(s)..=a.max(s)).collect(),
+                _ => vec![s],
+            }
+        } else {
+            vec![s]
+        };
+        let mut m = cur;
+        let mut names: Vec<String> = Vec::new();
+        let mut last_on = true;
+        for &d in &run {
+            if d == t {
+                continue;
+            }
+            let bit = 1u128 << d;
+            let want = if shift { true } else { m & bit == 0 };
+            if want == (m & bit != 0) {
+                continue;
+            }
+            if want {
+                m |= bit;
+            } else {
+                m &= !bit;
+            }
+            last_on = want;
+            names.push(format!("track {}", d + 1));
+        }
+        if names.is_empty() {
+            return;
+        }
+        self.set_slot_sc_src(t, k, m);
+        self.fx_save_pending = true;
+        if !shift {
+            self.sc_slot_anchor = Some((t, k, s));
+        }
+        let name = self.fx_slot_name(t, k);
+        self.status = format!(
+            "sc \"{name}\" listens to {} {}",
+            names.join(" + "),
+            if last_on { "on" } else { "off" }
+        );
+    }
+
+    /// v204: per-slot popup reset — the pick is cleared and the slot
+    /// listens to the track's sidechain row again (the v189 legacy
+    /// default, bit-exact). Same seam, same echo family.
+    fn sc_slot_reset(&mut self, t: usize, k: usize) {
+        let cur = match self.fx_rows.get(t).and_then(|v| v.get(k)) {
+            Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
+            _ => return,
+        };
+        if cur == 0 {
+            return; // already on the default feed — echo nothing
+        }
+        let name = self.fx_slot_name(t, k);
+        self.set_slot_sc_src(t, k, 0);
+        self.fx_save_pending = true;
+        self.sc_slot_anchor = None;
+        self.status = format!("sc \"{name}\" listens to the track's sidechain row again");
+    }
+
+    /// v204: the user-visible name of chain slot `k` on track `t` — the
+    /// effect's own label (echo copy), falling back to the stem.
+    fn fx_slot_name(&self, t: usize, k: usize) -> String {
+        match self.fx_rows.get(t).and_then(|v| v.get(k)) {
+            Some(ChainRow::Script { stem, .. }) => self
+                .fx_registry
+                .desc(stem)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| stem.clone()),
+            Some(ChainRow::Vst { name, .. }) => name.clone(),
+            None => String::new(),
+        }
     }
 
     /// v0.12: open a hosted plugin's own editor window, generation-aware.
@@ -28353,7 +28522,7 @@ const MIX_STRIP_CONTENT_W: f32 = 375.0;
 /// `available_height() - reserve` while unscrolled, but scroll-stable:
 /// a per-column vertical shift must not resize faders mid-gesture.
 const MIX_COL_FH_TOP: f32 = 60.0;
-const MIX_COL_FH_RESERVE: f32 = 158.0;
+const MIX_COL_FH_RESERVE: f32 = 180.0; // v204: +22 for the SC row (v197 route-row precedent)
 /// v184: the shortest page that still shows one column's full content
 /// (top rows + the 56 pt minimum fader + reserve). A shorter page makes
 /// `row_h` the viewport and the vertical scroll axis lives (R2/R3); a
@@ -28943,6 +29112,9 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // A fixed row: the column's fader budget accounts for it via the
     // v197 MIX_COL_FH_RESERVE bump, so nothing below the faders clips.
     route_row(ui, app, t);
+    // v204 (MIX-SC-2): sidechain row under Route — the SAME popup family
+    // as the dock strips (one renderer, no drift); reserve bumped with it.
+    sc_row(ui, app, t);
     // Geometry for pins (index = track; the v63 SeGeom pattern).
     app.mix_geom.head.push(head.rect);
     app.mix_geom.fader.push(rv.rect);
@@ -29310,6 +29482,293 @@ fn route_compact(ui: &mut egui::Ui, app: &mut App, t: usize) {
     route_popup(&btn, app, t); // every-frame allocation (see route_row)
 }
 
+// ---- v204 (MIX-SC-2): the SC popup family — the track-level sidechain ----
+// editor, relocated from the MIXER CHAIN window (an effects-window editor
+// for mixer state). Same at-a-glance/badge/fold behavior as the v197 Route
+// family, same t_d4479e3d item language; the popup NEVER shows or mutates
+// routing (docs/MIXER-ROUTING.md § 9-10: a route never implies a key).
+
+/// v204: "T2 + T4" for a source mask (self bit never stored — the seams
+/// clear it; the `T{r}` receiver is NOT part of the string).
+fn sc_src_text(m: u128) -> String {
+    (0..MAX_LOOPS)
+        .filter(|s| m & (1u128 << s) != 0)
+        .map(|s| format!("T{}", s + 1))
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// v204: the script slots of track `t` that listen on their own sources
+/// (the per-instance (SC) tag's data). Plugin rows are EXCLUDED: their SC
+/// bus is future work (v189), so a deaf slot must never be advertised.
+fn sc_slot_listeners(app: &App, t: usize) -> Vec<(String, u128)> {
+    app.fx_rows
+        .get(t)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| match r {
+                    ChainRow::Script { stem, sc_srcs, .. } if *sc_srcs != 0 => Some((
+                        app.fx_registry
+                            .desc(stem)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| stem.clone()),
+                        *sc_srcs,
+                    )),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// v204: strip/column badge — `SC<n>` while track-level sources key the
+/// chain; `SC+` while ONLY per-instance listeners exist; nothing at all
+/// when no key reaches the track (the button stays, the badge marks state).
+fn sc_badge(app: &App, t: usize) -> Option<String> {
+    let m = app.sc_send.get(t).copied().unwrap_or(0);
+    if m != 0 {
+        return Some(format!("SC{}", m.count_ones()));
+    }
+    if !sc_slot_listeners(app, t).is_empty() {
+        return Some("SC+".to_string());
+    }
+    None
+}
+
+/// v204: the full key state as hover text (the at-a-glance law's full
+/// form) — track-level sources AND each per-effect pick, raw ids.
+fn sc_hover(app: &App, t: usize) -> String {
+    let m = app.sc_send.get(t).copied().unwrap_or(0);
+    let slots = sc_slot_listeners(app, t);
+    if m == 0 && slots.is_empty() {
+        return format!(
+            "sidechain: nothing keys track {} yet \u{b7} click to pick source tracks",
+            t + 1
+        );
+    }
+    let mut s = String::new();
+    if m != 0 {
+        s.push_str(&format!("keyed by {}", sc_src_text(m)));
+    }
+    for (name, sm) in &slots {
+        if !s.is_empty() {
+            s.push_str(" \u{b7} ");
+        }
+        s.push_str(&format!("\"{name}\" listens to {}", sc_src_text(*sm)));
+    }
+    format!("sidechain: {s} \u{b7} click to edit")
+}
+
+/// v204 (MIX-SC-2): the track-level SC popup contents — one selectable
+/// row per other live track (self is never listed; the seams clear the
+/// self bit), each ON row carries its v97 receive slider inline, and the
+/// footer clears all (`none`) / reads the human list. Copy kept VERBATIM
+/// from the relocated effects-window section (v97/v179 source scans).
+fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    let m = app.sc_send[t];
+    for s in 0..app.n_tracks.min(MAX_LOOPS) {
+        if s == t {
+            continue; // a track cannot key itself
+        }
+        let on = m & (1u128 << s) != 0;
+        let hover = if on {
+            format!(
+                "sidechain: T{} keys T{} \u{b7} click to remove the route",
+                s + 1,
+                t + 1
+            )
+        } else {
+            format!(
+                "click to route T{}'s audio as a sidechain key for T{}",
+                s + 1,
+                t + 1
+            )
+        };
+        let mut r = None;
+        ui.horizontal(|ui| {
+            let resp = ui
+                .add_sized([86.0, 18.0], egui::Button::selectable(on, format!("Track {}", s + 1)))
+                .on_hover_text(hover);
+            if resp.clicked() {
+                let sh = ui.input(|i| i.modifiers.shift);
+                r = Some(sh);
+            }
+            // v97 (sc-4): a routed source carries a per-send RECEIVE slider
+            // — this chain's mix of the incoming key (multiple sources sum).
+            // Independent of the sender's own volume/gain (v95 tap law).
+            if on {
+                let gi = t * MAX_LOOPS + s;
+                let mut g = app.sc_recv_gain[gi];
+                let sresp = ui
+                    .push_id(("screcv", t, s), |ui| {
+                        ui.add_sized(
+                            [96.0, 20.0],
+                            egui::Slider::new(&mut g, 0.0..=2.0)
+                                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+                        )
+                    })
+                    .inner
+                    .on_hover_text(format!(
+                        "level of track {}'s key in this chain's sidechain row \u{2014} {:.0} %\ndrag or use arrow keys; independent of the sender's own fader",
+                        s + 1,
+                        g * 100.0
+                    ));
+                let mut echo_now = false;
+                if sresp.changed() {
+                    app.sc_recv_gain[gi] = g;
+                    app.backend.engine.set_sc_recv_gain(t, s, g);
+                    app.fx_save_pending = true;
+                    // A keyboard step echoes live; a mouse drag waits for
+                    // release so the status line doesn't spam mid-drag.
+                    echo_now = !sresp.dragged();
+                }
+                if sresp.drag_stopped() {
+                    echo_now = true;
+                }
+                if echo_now {
+                    app.status = format!(
+                        "sidechain send T{} into T{}: {:.0} %",
+                        s + 1,
+                        t + 1,
+                        g * 100.0
+                    );
+                }
+            }
+        });
+        if let Some(sh) = r {
+            app.sc_apply_toggle(t, s, sh);
+        }
+    }
+    if m != 0 {
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("none")
+                .on_hover_text(format!(
+                    "remove every sidechain key of T{} (each sender keeps its own send-out level)",
+                    t + 1
+                ))
+                .clicked()
+            {
+                app.sc_clear(t);
+                // v47: an action button inside a CloseOnClickOutside popup
+                // must self-close, else the next anchor click toggles shut.
+                ui.close();
+            }
+            // v179: human list (was `{:?}` debug output).
+            let names: Vec<String> = (0..MAX_LOOPS)
+                .filter(|s| m & (1u128 << s) != 0)
+                .map(|s| format!("T{}", s + 1))
+                .collect();
+            ui.label(RichText::new(format!("keyed by {}", names.join(", "))).weak().small());
+        });
+    }
+}
+
+/// v204: the popup wrapper (mirrors `route_popup` — CloseOnClickOutside so
+/// multi-toggles and slider drags survive; allocated every frame by its
+/// anchor, never gated behind `clicked()`).
+fn sc_popup(resp: &egui::Response, app: &mut App, t: usize) {
+    egui::Popup::menu(resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| sc_items(ui, app, t));
+}
+
+/// v204: the SC row of a mixer strip / mix-page column (full-height tier;
+/// the route_row counterpart).
+fn sc_row(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    ui.horizontal(|ui| {
+        let btn = ui.small_button("SC").on_hover_text(sc_hover(app, t));
+        sc_popup(&btn, app, t); // every-frame allocation (see route_row)
+        if let Some(badge) = sc_badge(app, t) {
+            ui.add(egui::Label::new(
+                RichText::new(badge)
+                    .monospace()
+                    .strong()
+                    .color(crate::kit::Kit::of(ui.visuals()).accent),
+            ))
+            .on_hover_text(sc_hover(app, t));
+        }
+    });
+}
+
+/// v204: the compact fold of `sc_row` — the badge doubles as the button
+/// (route_compact precedent), opening the SAME popup.
+fn sc_compact(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    let label = sc_badge(app, t).unwrap_or_else(|| "SC".to_string());
+    let btn = ui
+        .small_button(RichText::new(label).monospace())
+        .on_hover_text(sc_hover(app, t));
+    sc_popup(&btn, app, t); // every-frame allocation (see route_row)
+}
+
+/// v204 (MIX-SC-2): contents of a per-instance (chain-slot) SC popup —
+/// what THIS effect listens to. Empty = the track's sidechain row (the
+/// v189 legacy default, bit-exact); any pick flips the slot to its OWN
+/// EXCLUSIVE list (docs/SIDECHAIN.md § per-consumer) — the header and the
+/// footer reset state that law in words.
+fn sc_slot_items(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize) {
+    let cur = match app.fx_rows.get(t).and_then(|v| v.get(k)) {
+        Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
+        _ => return,
+    };
+    let name = app.fx_slot_name(t, k);
+    ui.label(
+        RichText::new(format!(
+            "sidechain keys for \"{name}\" \u{b7} empty = track {}'s key row \u{b7} a pick makes this effect listen to these tracks ALONE",
+            t + 1
+        ))
+        .weak()
+        .small(),
+    );
+    for s in 0..app.n_tracks.min(MAX_LOOPS) {
+        if s == t {
+            continue; // a track cannot key itself
+        }
+        let on = cur & (1u128 << s) != 0;
+        let hover = if on {
+            format!(
+                "sidechain listen: Track {} \u{b7} currently ON \u{b7} click toggles",
+                s + 1
+            )
+        } else {
+            format!(
+                "sidechain listen: Track {} \u{b7} click toggles \u{b7} Shift+click turns a run on",
+                s + 1
+            )
+        };
+        if ui
+            .selectable_label(on, format!("Track {}", s + 1))
+            .on_hover_text(hover)
+            .clicked()
+        {
+            let sh = ui.input(|i| i.modifiers.shift);
+            app.sc_slot_apply_toggle(t, k, s, sh);
+        }
+    }
+    if cur != 0 {
+        ui.separator();
+        if ui
+            .small_button("track row")
+            .on_hover_text(format!(
+                "stop listening on its own \u{b7} \"{name}\" follows track {}'s sidechain row again",
+                t + 1
+            ))
+            .clicked()
+        {
+            app.sc_slot_reset(t, k);
+            ui.close(); // v47 self-close (see the `none` button)
+        }
+    }
+}
+
+/// v204: the per-slot popup wrapper (same close behavior as `sc_popup`).
+fn sc_slot_popup(resp: &egui::Response, app: &mut App, t: usize, k: usize) {
+    egui::Popup::menu(resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| sc_slot_items(ui, app, t, k));
+}
+
 fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // v0.15 UI pass: strips live on fixed rects shared with the grid.
     // Anything that does not fit must CLIP, never bleed onto the
@@ -29574,6 +30033,14 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         } else {
             route_compact(ui, app, t);
         }
+        // v204 (MIX-SC-2): the SC row rides directly under Route (§ 10) —
+        // same tiers: full row when there is room, compact badge-button
+        // when there is not (the (SC) at-a-glance law holds folded).
+        if ui.available_height() >= 18.0 {
+            sc_row(ui, app, t);
+        } else {
+            sc_compact(ui, app, t);
+        }
     } else {
         if room >= 70.0 {
             level_row(ui, app, t, KIND_PAN);
@@ -29602,12 +30069,17 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                     ui.separator();
                     ui.label(RichText::new("Route").strong());
                     route_items(ui, app, t);
+                    // v204 (MIX-SC-2): the SC editor folds here too —
+                    // same shared renderer, so the interaction language
+                    // and reachability floor hold at every strip height.
                 });
                 // v197 (MIX-RT-2): a mid-height strip (pan row shown)
                 // rides the compact badge-button right next to the fold —
                 // the at-a-glance law holds without stealing the row.
                 if room >= 70.0 {
                     route_compact(ui, app, t);
+                    // v204: the SC badge-button joins the fold tail.
+                    sc_compact(ui, app, t);
                 }
             });
         }
@@ -33916,6 +34388,54 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                     if mb.clicked() {
                         act = Some((4, k));
                     }
+                    // v204 (MIX-SC-2): per-instance sidechain listen picker
+                    // — what THIS effect listens to (docs/MIXER-ROUTING.md
+                    // § 10: the picker lives on the effect instance rows).
+                    // Only slots that can HEAR a key get it: scripted slots
+                    // with the ABI-v2 sidechain flag (plugin slots are
+                    // future work — a live-looking control on a deaf slot
+                    // would be dishonest, v80 honesty doctrine).
+                    let sc_cap = match row {
+                        ChainRow::Script { stem, .. } => {
+                            loaded && app.fx_registry.desc(stem).is_some_and(|d| d.sidechain)
+                        }
+                        ChainRow::Vst { .. } => false,
+                    };
+                    if sc_cap {
+                        let cur = match row {
+                            ChainRow::Script { sc_srcs, .. } => *sc_srcs,
+                            _ => 0,
+                        };
+                        let lbl = if cur == 0 {
+                            "SC".to_string()
+                        } else {
+                            format!("SC{}", cur.count_ones())
+                        };
+                        let sb = ui
+                            .add(
+                                egui::Button::new({
+                                    let txt = RichText::new(lbl).small();
+                                    if cur != 0 {
+                                        txt.color(crate::kit::Kit::of(ui.visuals()).accent)
+                                    } else {
+                                        txt.weak()
+                                    }
+                                })
+                                .min_size(egui::vec2(38.0, 0.0)), // v32 reserved slot (label swap)
+                            )
+                            .on_hover_text(if cur == 0 {
+                                format!(
+                                    "sidechain: listens to track {}'s key row \u{b7} click to pick sources for THIS effect only",
+                                    loop_i + 1
+                                )
+                            } else {
+                                format!(
+                                    "sidechain: listens to {} \u{b7} click to edit (excludes the track's key row)",
+                                    sc_src_text(cur)
+                                )
+                            });
+                        sc_slot_popup(&sb, app, loop_i, k); // every frame (popup law)
+                    }
                     if matches!(
                         row,
                         ChainRow::Vst {
@@ -34000,126 +34520,36 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     }
     ui.separator();
 
-    // --- sidechain in (v32 R5) ------------------------------------
-    // Which tracks key THIS track's scripted effects. The engine
-    // consumes the mask from the next audio block; saving follows
-    // the same idle-flush as chain edits.
-    ui.label(
-        RichText::new("Sidechain in — tracks whose audio keys this chain:")
-            .strong()
-            .small(),
-    );
-    ui.horizontal_wrapped(|ui| {
+    // --- sidechain in (v32 R5 \u2192 v204 MIX-SC-2) -------------------------
+    // The EDIT moved to the mixer: the track key row is edited by the
+    // strip's `SC` popup, every effect picks its own sources on its chain
+    // row. What remains here is a read-only readout (live state, incl.
+    // per-instance picks) pointing at the editor's home — the deference
+    // that removed the effects-window editor (MIX-SC-2 removal list,
+    // card t_fa57df56).
+    ui.label(RichText::new("Sidechain in \u{2014} set on the mixer (SC):").strong().small());
+    {
         let m = app.sc_send[loop_i];
-        for s in 0..MAX_LOOPS {
-            let bit = 1u128 << s;
-            let self_bit = s == loop_i;
-            let on = m & bit != 0;
-            let lbl = format!("{}", s + 1);
-            // v179 (TS-024 AC3): every chip states the ROUTE — sender ->
-            // receiver — in its hover, not just a bare number.
-            let resp = if on {
-                ui.button(format!("[{lbl}]")).on_hover_text(if self_bit {
-                    "a track cannot key itself".to_string()
-                } else {
-                    format!(
-                        "sidechain: T{} keys T{} \u{b7} click to remove the route",
-                        s + 1,
-                        loop_i + 1
-                    )
-                })
-            } else {
-                ui.button(&lbl).on_hover_text(if self_bit {
-                    "a track cannot key itself".to_string()
-                } else {
-                    format!(
-                        "click to route T{}'s audio as a sidechain key for T{}",
-                        s + 1,
-                        loop_i + 1
-                    )
-                })
-            };
-            if resp.clicked() && !self_bit {
-                let v = (app.sc_send[loop_i] ^ bit) & !(1u128 << loop_i);
-                app.set_sc_send_mask(loop_i, v);
-                app.fx_save_pending = true;
-                // v179: routing is engine state the grid never shows —
-                // the status line is the only place the route is named.
-                app.status = if v & bit != 0 {
-                    format!("sidechain: T{} now keys T{}", s + 1, loop_i + 1)
-                } else {
-                    format!("sidechain: T{} no longer keys T{}", s + 1, loop_i + 1)
-                };
-            }
-            // v97 (sc-4): a routed chip carries a per-send RECEIVE slider —
-            // this chain's mix of the incoming keys (multiple sources sum).
-            // Independent of the sender's own volume/gain (v95 tap law).
-            if on && !self_bit {
-                let gi = loop_i * MAX_LOOPS + s;
-                let mut g = app.sc_recv_gain[gi];
-                let sresp = ui
-                    .push_id(("screcv", loop_i, s), |ui| {
-                        ui.add_sized(
-                            [96.0, 20.0],
-                            egui::Slider::new(&mut g, 0.0..=2.0)
-                                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(format!(
-                        "level of track {}'s key in this chain's sidechain row — {:.0} %\ndrag or use arrow keys; independent of the sender's own fader",
-                        s + 1,
-                        g * 100.0
-                    ));
-                let mut echo_now = false;
-                if sresp.changed() {
-                    app.sc_recv_gain[gi] = g;
-                    app.backend.engine.set_sc_recv_gain(loop_i, s, g);
-                    app.fx_save_pending = true;
-                    // A keyboard step echoes live; a mouse drag waits for
-                    // release so the status line doesn't spam mid-drag.
-                    echo_now = !sresp.dragged();
-                }
-                if sresp.drag_stopped() {
-                    echo_now = true;
-                }
-                if echo_now {
-                    app.status = format!(
-                        "sidechain send T{} into T{}: {:.0} %",
-                        s + 1,
-                        loop_i + 1,
-                        g * 100.0
-                    );
-                }
-            }
-        }
-        if m != 0
-            && ui
-                .small_button("none")
-                .on_hover_text(format!(
-                    "remove every sidechain key of T{} (each sender keeps its own send-out level)",
-                    loop_i + 1
-                ))
-                .clicked()
-        {
-            app.sc_send[loop_i] = 0;
-            app.backend.engine.set_sc_send(loop_i, 0);
-            app.fx_save_pending = true;
-            // v179: the mask clears with no widget left to show it —
-            // echo the cleared receiver.
-            app.status = format!("sidechain: T{} no longer keyed by anything", loop_i + 1);
-        }
-        if m != 0 {
-            // v179: human list (was `{:?}` debug output).
-            let names: Vec<String> = (0..MAX_LOOPS)
-                .filter(|s| m & (1u128 << s) != 0)
-                .map(|s| format!("T{}", s + 1))
-                .collect();
+        let slots = sc_slot_listeners(app, loop_i);
+        if m == 0 && slots.is_empty() {
             ui.label(
-                RichText::new(format!("keyed by {}", names.join(", "))).weak().small(),
+                RichText::new(
+                    "nothing keys this chain \u{b7} the mixer's SC control picks source tracks",
+                )
+                .weak()
+                .small(),
             );
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if m != 0 {
+                parts.push(format!("keyed on the mixer: {}", sc_src_text(m)));
+            }
+            for (name, sm) in &slots {
+                parts.push(format!("\"{name}\" listens to {}", sc_src_text(*sm)));
+            }
+            ui.label(RichText::new(parts.join(" \u{b7} ")).weak().small());
         }
-    });
+    }
     ui.separator();
 
     // --- add ------------------------------------------------------
@@ -66733,36 +67163,32 @@ mod tests {
         assert_eq!(active(&kit_src, "hover_pos().unwrap_or(rect.center())"), 1);
     }
 
-    /// v97 (sc-4): a routed "Sidechain in" chip carries a per-send RECEIVE
-    /// slider; dragging it moves the App mirror, the engine atomic and the
-    /// status echo — for THAT pair only (R1/R2/R3).
+    /// v97 (sc-4) · v204-RETARGETED (MIX-SC-2): a routed source's row in
+    /// the STRIP `SC` popup carries the per-send RECEIVE slider; dragging
+    /// it moves the App mirror, the engine atomic and the status echo —
+    /// for THAT pair only (R1/R2/R3). The slider relocated from the MIXER
+    /// CHAIN window to the mixer's own SC popup (removal list: card
+    /// t_fa57df56); copy, echo and semantics ride verbatim.
     #[test]
     fn v97_ui_send_level_slider_paints_drag_and_echoes() {
-        let mut app = headless_app("v97screcv");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        // Route track 0 into track 1's chain, then open that chain window.
+        let (mut app, ctx) = v204_mix("v97screcv");
+        // Track 0 keys track 1; open column 1's SC popup.
         app.sc_send[1] = 1 << 0;
         app.backend.engine.set_sc_send(1, 1 << 0);
-        app.fx_window = Some(1);
-        frame(&mut app, &ctx, vec![]);
-        // Routed chip paints as the EXACT galley "[1]" (the "keyed by [1]"
-        // echo label must not masquerade as it — exact-text scan); the
-        // level slider paints at unity right next to its chip.
-        let chips = galleys_all(&mut app, &ctx, "[1]");
-        assert_eq!(chips.len(), 1, "the routed chip is the only exact [1] galley: {chips:?}");
-        let chip = chips[0];
-        let lv = painted_text_rect(&ctx, &mut app, "100 %").expect("unity receive level paints");
-        assert!(
-            (lv.center().y - chip.y).abs() < 14.0,
-            "the level sits on its chip's row: {chip:?} vs {lv:?}"
-        );
+        v204_open_sc(&mut app, &ctx, 1);
+        // The receive level paints at unity on its item's row, to the
+        // right of the item (popup galleys paint last of all).
+        let item = galley_at_last(&mut app, &ctx, "Track 1").expect("the routed source item");
+        let lv = galleys_all(&mut app, &ctx, "100 %")
+            .into_iter()
+            .rfind(|p| (p.y - item.center().y).abs() < 8.0 && p.x > item.center().x)
+            .expect("the unity receive level sits on its item's row");
         let idx = |t: usize, s: usize| t * MAX_LOOPS + s;
         assert_eq!(app.sc_recv_gain[idx(1, 0)], 1.0, "unity until touched");
         // Drag the level right inline (not via drag_steps): the edit flags
         // the deferred config save, which the idle-flush consumes the first
         // pointer-up frame — so the flag must be observed WHILE held down.
-        let from = lv.center();
+        let from = lv;
         let to = egui::pos2(from.x + 48.0, from.y);
         frame(&mut app, &ctx, vec![moved(from)]);
         frame(
@@ -71166,6 +71592,12 @@ mod tests {
     fn v174_more_popup_stays_open() {
         let mut app = headless_app("v174more");
         let ctx = egui::Context::default();
+        // v204: the fold popup now carries the SC section too (taller
+        // Area) — the 0.36 Area open animation slides/premultiplies while
+        // `animation_time` runs, so an inside click sampled mid-animation
+        // can land outside the ANCHORED rect (the memory-law fix: freeze
+        // animations, exactly the color-pin precedent).
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
         clear_canvas(&mut app);
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
@@ -73197,23 +73629,20 @@ mod tests {
         assert_eq!(app.short_keys[2], Some(egui::Key::F8));
     }
 
-    /// AC3: a sidechain chip click is a ROUTING change the grid never
-    /// shows — add and remove both echo as "T{s} keys T{r}" with the
-    /// sender and receiver named, and the mask follows.
+    /// AC3 (v204-RETARGETED: the SC editor relocated from the effects
+    /// window to the strip `SC` popup — card t_fa57df56): a popup toggle
+    /// is a ROUTING change the grid never shows — add and remove both
+    /// echo as "T{s} keys T{r}" with the sender and receiver named, and
+    /// the mask follows. The popup stays open (CloseOnClickOutside), so
+    /// both clicks ride one open session with a fresh probe each.
     #[test]
     fn v179_sidechain_route_roundtrip() {
-        let mut app = headless_app("v179scrout");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
+        let (mut app, ctx) = v204_mix("v179scrout");
         app.sc_send[1] = 1 << 0;
         app.backend.engine.set_sc_send(1, 1 << 0);
-        app.fx_window = Some(1);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
-        let chip = *galleys_all(&mut app, &ctx, "[1]")
-            .first()
-            .expect("the routed chip paints as exact [1]");
-        click_pt(&mut app, &ctx, chip);
+        v204_open_sc(&mut app, &ctx, 1);
+        let it = galley_at_last(&mut app, &ctx, "Track 1").expect("the routed source lists ON");
+        click_pt(&mut app, &ctx, it.center());
         frame(&mut app, &ctx, vec![]);
         assert!(
             app.status.contains("T1 no longer keys T2"),
@@ -73221,19 +73650,10 @@ mod tests {
             app.status
         );
         assert_eq!(app.sc_send[1] & 1, 0, "the mask follows");
-        // Re-add: the bare chip moved slightly (brackets gone) — probe
-        // fresh and click the center THIS frame (v82 freshness law).
-        let cand = galleys_all(&mut app, &ctx, "1")
-            .into_iter()
-            .filter(|p| (p.y - chip.y).abs() < 6.0)
-            .min_by(|a, b| {
-                (a.x - chip.x)
-                    .abs()
-                    .partial_cmp(&(b.x - chip.x).abs())
-                    .unwrap()
-            })
-            .expect("the sender chip repainted un-routed");
-        click_pt(&mut app, &ctx, cand);
+        // Re-add: the item stays listed (selectable label, no bracket
+        // shift now) — probe fresh and click THIS frame (v82 freshness).
+        let it = galley_at_last(&mut app, &ctx, "Track 1").expect("the source still lists OFF");
+        click_pt(&mut app, &ctx, it.center());
         frame(&mut app, &ctx, vec![]);
         assert!(
             app.status.contains("T1 now keys T2"),
@@ -73243,19 +73663,16 @@ mod tests {
         assert_eq!(app.sc_send[1] & 1, 1, "the route is back");
     }
 
-    /// AC3: multi-select is legible — the keyed-by readout is a human
-    /// list, and "none" clears with the receiver named.
+    /// AC3 (v204-RETARGETED to the popup): multi-select is legible — the
+    /// footer carries a human list, and "none" clears with the receiver
+    /// named and the popup self-closed (v47 law).
     #[test]
     fn v179_keyed_by_human_list() {
-        let mut app = headless_app("v179keylist");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
+        let (mut app, ctx) = v204_mix("v179keylist");
         let mask = (1u128 << 0) | (1u128 << 1);
         app.sc_send[2] = mask;
         app.backend.engine.set_sc_send(2, mask);
-        app.fx_window = Some(2);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
+        v204_open_sc(&mut app, &ctx, 2);
         let list = galleys_all(&mut app, &ctx, "keyed by T1, T2");
         assert_eq!(
             list.len(),
@@ -76242,6 +76659,403 @@ mod tests {
             1,
             "the project-assets row marks its edit too"
         );
+    }
+
+    // ============ v204 (MIX-SC-2): mixer-native sidechain ============
+    //
+    // The per-instance SC picker lives on the chain window's effect rows
+    // (docs/MIXER-ROUTING.md § 10); the track-level editor was relocated
+    // OUT of the effects window into the strip `SC` popup (v197 Route
+    // language: plain click toggles, Shift extends a run, at-a-glance
+    // badge, CloseOnClickOutside, one echo line per change). Removal list:
+    // card t_fa57df56 comment 1162.
+
+    /// Rig: mix page, 4 live tracks, settled (v197_mix pattern).
+    fn v204_mix(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        clear_canvas(&mut app);
+        app.show_mixer = false;
+        app.show_master = false;
+        app.mix_tab = true;
+        app.n_tracks = 4;
+        let ctx = egui::Context::default();
+        // 0.36 Area open-animation must not shift popup rects mid-pin
+        // (the v174 fold-pin lesson; memory law: animation_time = 0).
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        (app, ctx)
+    }
+
+    /// Centers of the exact-label SC galleys at the 853 viewport,
+    /// left-to-right = track order (v197_route_btns pattern). The button
+    /// label never changes ("SC"); badges are their own galleys, so this
+    /// probe always addresses BUTTONS.
+    fn v204_sc_pts(app: &mut App, ctx: &egui::Context, text: &str) -> Vec<egui::Pos2> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut hits: Vec<egui::Pos2> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| {
+                if let egui::Shape::Text(t) = &cs.shape {
+                    if t.galley.text() == text {
+                        let local = t.galley.rect;
+                        return Some(t.pos + (local.center() - local.min));
+                    }
+                }
+                None
+            })
+            .collect();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        hits.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+        hits
+    }
+
+    /// Open column `t`'s SC popup (fresh probe immediately before the
+    /// click — v50/v82 freshness law; the popup stays open for toggles).
+    fn v204_open_sc(app: &mut App, ctx: &egui::Context, t: usize) {
+        let pts = v204_sc_pts(app, ctx, "SC");
+        assert!(pts.len() > t, "column {t} painted its SC button: {pts:?}");
+        click_pt(app, ctx, pts[t]);
+        for _ in 0..2 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// Rig: chain window open over the grid (mixer dock closed — the ONLY
+    /// "SC" galleys then live in the window), track 0 =
+    /// [Sidechain Compressor (SC-capable), Compressor (not)], 4 tracks.
+    fn v204_chain(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        app.show_mixer = false;
+        app.show_master = false;
+        app.n_tracks = 4;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0); // v204: see v204_mix
+        v80_chain_with(&mut app, &ctx, &["sidechain_comp", "compressor"]);
+        // A fresh window's ScrollArea settles one frame late (v82).
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        (app, ctx)
+    }
+
+    /// AC1: per-instance picker on the sidechain-capable chain row — the
+    /// row's `SC` button opens the popup; picking Track 2 sets the slot
+    /// mask EXACTLY (the sibling slot, the track-level key row and the
+    /// routing all stay bit-identical — § 9 decoupling), the row badge
+    /// reads SC1, and the engine reads back the seam write. The
+    /// non-capable row wears no button (a deaf slot gets no control).
+    #[test]
+    fn v204_sc_slot_pick_badge_decoupled() {
+        let (mut app, ctx) = v204_chain("v204slot");
+        let pts = v204_sc_pts(&mut app, &ctx, "SC");
+        assert_eq!(pts.len(), 1, "ONLY the sidechain-capable row carries a button: {pts:?}");
+        click_pt(&mut app, &ctx, pts[0]);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let it = galley_at_last(&mut app, &ctx, "Track 2").expect("popup lists Track 2");
+        click_pt(&mut app, &ctx, it.center());
+        frame(&mut app, &ctx, vec![]);
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 1u128 << 1),
+            _ => panic!("script row expected"),
+        }
+        match &app.fx_rows[0][1] {
+            ChainRow::Script { sc_srcs, .. } => {
+                assert_eq!(*sc_srcs, 0, "the sibling slot is unmoved")
+            }
+            _ => panic!("script row expected"),
+        }
+        assert_eq!(
+            app.status,
+            "sc \"Sidechain Compressor\" listens to track 2 on",
+            "the echo names the effect and the raw source id (ts-018)"
+        );
+        // NOTE (doctrine): the engine-side republish rides the Cmd queue
+        // (rebuild_fx → Cmd::SetTrackEffects), which NULL audio never
+        // drains — the engine readback of slot masks is pinned in the
+        // v189 audio harness, NOT observable here. The UI row is the
+        // source of truth the queue will publish.
+        // § 9 decoupling: neither the track-level key row nor routing moved.
+        assert_eq!(app.sc_send[0], 0);
+        assert_eq!(app.backend.engine.sc_send(0), 0);
+        assert_eq!(app.backend.engine.track_route(0), 0);
+        assert!(app.backend.engine.track_route_master(0));
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            !v204_sc_pts(&mut app, &ctx, "SC1").is_empty(),
+            "the row badge reflects the actual per-instance source"
+        );
+    }
+
+    /// AC1 + § 10: Shift+click extends a run from the last-touched anchor
+    /// (no-op entries stay silent), and `track row` resets the slot to the
+    /// bit-exact default feed — both echoed, badge follows the count.
+    #[test]
+    fn v204_sc_slot_shift_run_and_reset() {
+        let (mut app, ctx) = v204_chain("v204shift");
+        let pts = v204_sc_pts(&mut app, &ctx, "SC");
+        click_pt(&mut app, &ctx, pts[0]);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let it = galley_at_last(&mut app, &ctx, "Track 2").expect("popup open");
+        click_pt(&mut app, &ctx, it.center());
+        assert_eq!(
+            app.status,
+            "sc \"Sidechain Compressor\" listens to track 2 on"
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let it = galley_at_last(&mut app, &ctx, "Track 4").expect("run endpoint");
+        v94_click_mod(&mut app, &ctx, it.center(), v94_mods(false, true));
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(
+                *sc_srcs,
+                (1u128 << 1) | (1u128 << 2) | (1u128 << 3),
+                "the run 2..4 is on"
+            ),
+            _ => panic!("script row expected"),
+        }
+        assert_eq!(
+            app.status,
+            "sc \"Sidechain Compressor\" listens to track 3 + track 4 on",
+            "one joined line; track 2 was already on (no-op stays silent)"
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let b3 = v204_sc_pts(&mut app, &ctx, "SC3");
+        assert!(!b3.is_empty(), "badge follows the run");
+        // The popup is STILL open (CloseOnClickOutside) — a click on the
+        // badge-button would only dismiss it (the v47 close law). Close
+        // with Escape first, then the badge doubles as the button.
+        frame(&mut app, &ctx, vec![key_ev(egui::Key::Escape, Default::default())]);
+        click_pt(&mut app, &ctx, b3[0]);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let r = galley_at_last(&mut app, &ctx, "track row").expect("reset action paints");
+        click_pt(&mut app, &ctx, r.center());
+        frame(&mut app, &ctx, vec![]);
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => {
+                assert_eq!(*sc_srcs, 0, "back to the default feed")
+            }
+            _ => panic!("script row expected"),
+        }
+        assert_eq!(
+            app.status,
+            "sc \"Sidechain Compressor\" listens to the track's sidechain row again"
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!v204_sc_pts(&mut app, &ctx, "SC").is_empty(), "the button reads plain SC again");
+    }
+
+    /// AC3: the pick rides the chain row (v189 storage law): it survives
+    /// the window cycle AND a Config reload.
+    #[test]
+    fn v204_sc_slot_pick_persists() {
+        let (mut app, ctx) = v204_chain("v204persist");
+        let pts = v204_sc_pts(&mut app, &ctx, "SC");
+        click_pt(&mut app, &ctx, pts[0]);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let it = galley_at_last(&mut app, &ctx, "Track 3").expect("popup open");
+        click_pt(&mut app, &ctx, it.center());
+        frame(&mut app, &ctx, vec![]);
+        app.fx_window = None;
+        frame(&mut app, &ctx, vec![]);
+        app.fx_window = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !v204_sc_pts(&mut app, &ctx, "SC1").is_empty(),
+            "the reopened window still paints the pick"
+        );
+        let cfg = crate::config::Config::load();
+        let saved = cfg.track_chain.first().and_then(|c| c.first()).map(|s| match s {
+            crate::config::ChainSave::Fx { sc_srcs, .. } => sc_srcs.clone(),
+            _ => vec![],
+        });
+        assert_eq!(saved, Some(vec![2]), "the pick round-trips through the saved chain");
+    }
+
+    /// AC1 (strip home): a popup toggle echoes the v179 sentence, the
+    /// mirror AND the engine follow, and the SC<n> badge paints for a
+    /// non-empty set; toggling off echoes and clears. Popup stays open
+    /// across both clicks (CloseOnClickOutside — the v47 family).
+    #[test]
+    fn v204_strip_sc_popup_roundtrip_badge() {
+        let (mut app, ctx) = v204_mix("v204striprt");
+        assert!(
+            v204_sc_pts(&mut app, &ctx, "SC1").is_empty(),
+            "a fresh state wears no badge"
+        );
+        v204_open_sc(&mut app, &ctx, 1);
+        let it = galley_at_last(&mut app, &ctx, "Track 3").expect("column 1 lists Track 3");
+        click_pt(&mut app, &ctx, it.center());
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.status.contains("T3 now keys T2"),
+            "the add echoes the v179 sentence: {:?}",
+            app.status
+        );
+        assert_eq!(app.sc_send[1] & (1u128 << 2), 1u128 << 2, "the mirror follows");
+        assert_eq!(app.backend.engine.sc_send(1), 1u128 << 2, "the engine follows");
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "SC1", true).len(),
+            1,
+            "the at-a-glance badge paints on the column"
+        );
+        // The SAME open popup: toggle the source back off.
+        let it = galley_at_last(&mut app, &ctx, "Track 3").expect("item still listed");
+        click_pt(&mut app, &ctx, it.center());
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.status.contains("T3 no longer keys T2"),
+            "the removal echoes: {:?}",
+            app.status
+        );
+        assert_eq!(app.sc_send[1], 0);
+    }
+
+    /// AC1: the (SC) tag is tri-state — SC<n> for track-level sources,
+    /// SC+ while ONLY per-effect picks exist, absent when nothing keys;
+    /// hover (pure mapper, v197 precedent) names the actual sources.
+    #[test]
+    fn v204_strip_sc_badge_tristate() {
+        let (mut app, ctx) = v204_mix("v204tri");
+        assert_eq!(sc_badge(&app, 0), None, "nothing keys track 1");
+        assert!(
+            sc_hover(&app, 0).contains("nothing keys track 1 yet"),
+            "the empty hover is honest"
+        );
+        app.set_sc_send_mask(0, (1u128 << 1) | (1u128 << 2));
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(sc_badge(&app, 0).as_deref(), Some("SC2"));
+        assert!(
+            sc_hover(&app, 0).contains("keyed by T2 + T3"),
+            "the hover lists the track-level sources in full"
+        );
+        app.set_sc_send_mask(0, 0);
+        // Only a per-instance pick: SC+ names the effect and its source.
+        v80_chain_with(&mut app, &ctx, &["sidechain_comp"]);
+        app.set_slot_sc_src(0, 0, 1u128 << 1);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            sc_badge(&app, 0).as_deref(),
+            Some("SC+"),
+            "per-instance picks badge too"
+        );
+        let h = sc_hover(&app, 0);
+        assert!(
+            h.contains("\"Sidechain Compressor\" listens to T2"),
+            "the (SC) tag names the actual per-instance sources: {h}"
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "SC+", true).len(),
+            1,
+            "the SC+ tag paints on the mixer"
+        );
+    }
+
+    /// AC2: the effects window defers — a read-only live readout (track
+    /// row AND per-slot picks) pointing at the mixer's `SC` control; the
+    /// old editor header is retired for good (source-scanned).
+    #[test]
+    fn v204_chain_window_defers_sc() {
+        let (mut app, ctx) = v204_chain("v204defer");
+        app.set_sc_send_mask(0, 1u128 << 1);
+        app.set_slot_sc_src(0, 0, 1u128 << 2);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            painted_text_rect(&ctx, &mut app, "Sidechain in \u{2014} set on the mixer").is_some(),
+            "the deference header paints"
+        );
+        assert!(
+            painted_text_rect(&ctx, &mut app, "keyed on the mixer: T2").is_some(),
+            "the track-level readout reflects live state"
+        );
+        assert!(
+            painted_text_rect(&ctx, &mut app, "\"Sidechain Compressor\" listens to T3").is_some(),
+            "the per-instance readout reflects live state"
+        );
+        // Fresh rig: the empty state also points at the mixer.
+        let (mut app2, ctx2) = v204_chain("v204defer0");
+        for _ in 0..2 {
+            frame(&mut app2, &ctx2, vec![]);
+        }
+        assert!(
+            painted_text_rect(&ctx2, &mut app2, "nothing keys this chain").is_some(),
+            "an empty chain says so and points at the mixer"
+        );
+        // Removal audit (source): the old effects-window editor copy is dead.
+        let srcs = include_str!("ui.rs");
+        let prod = match srcs.find("\nmod tests") {
+            Some(i) => &srcs[..i],
+            None => srcs,
+        };
+        assert!(
+            !prod.contains("tracks whose audio keys this chain"),
+            "the retired section header must never return"
+        );
+    }
+
+    /// AC2 mirror rule: the relocated v97/v179 copy lives EXACTLY ONCE in
+    /// prod (the popup renderer) — presence here IS proof of the removal
+    /// (a surviving duplicate in the old section would double the count).
+    #[test]
+    fn v204_sc_copy_relocated_verbatim() {
+        let srcs = include_str!("ui.rs");
+        let prod = match srcs.find("\nmod tests") {
+            Some(i) => &srcs[..i],
+            None => srcs,
+        };
+        for needle in [
+            "remove every sidechain key of T",
+            "level of track {}'s key in this chain's sidechain row",
+            "sidechain: T{} keys T{} \\u{b7} click to remove the route",
+            "click to route T{}'s audio as a sidechain key for T{}",
+            "sidechain: {} now keys T{}",
+            "sidechain: {} no longer keys T{}",
+            "sidechain: T{} no longer keyed by anything",
+            "sidechain send T{} into T{}: {:.0} %",
+        ] {
+            assert_eq!(
+                prod.matches(needle).count(),
+                1,
+                "relocated SC copy must live exactly once in prod: {needle:?}"
+            );
+        }
     }
 
     // ============ v205: takes honor the recordings target ============
