@@ -1999,8 +1999,9 @@ pub struct App {
     se_defer: Option<String>,
     /// v34 R15: create-subfolder dialog: (rack folder index, draft name).
     rack_newsub: Option<(usize, String)>,
-    /// v29: delete-file confirmation target (full path).
-    rack_confirm_del: Option<String>,
+    /// v29→v200: delete-file confirmation lives in `pending_confirm`
+    /// (kit::ConfirmAsk seam, card t_3d0dfae8 standard) — the pre-v170
+    /// hand-rolled `rack_confirm_del` window is retired.
     sel_asset: Option<usize>,
     /// Live input monitoring on/off (Settings → MONITORING, default on).
     monitor_enabled: bool,
@@ -2907,7 +2908,6 @@ impl App {
             se_drag: None,
             se_defer: None,
             rack_newsub: None,
-            rack_confirm_del: None,
             sel_asset: None,
             monitor_enabled: cfg.monitor_on,
             midi_live: cfg.midi_live,
@@ -21997,46 +21997,10 @@ impl App {
                 self.rack_newsub = Some((fi, draft));
             }
         }
-        // ---- v29: delete-file confirmation ----
-        if let Some(path) = self.rack_confirm_del.clone() {
-            let mut del = false;
-            let mut cancel = false;
-            let mut open = true;
-            egui::Window::new("Delete asset")
-                .id(egui::Id::new("rack_del_win"))
-                .default_pos([420.0, 320.0])
-                .default_size([340.0, 110.0])
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label(RichText::new(path.as_str()).monospace().small());
-                    ui.label(
-                        "Deletes the FILE and every clip that uses this asset. \u{43}annot be undone.",
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            // v179 (ts-028): the destructive-label red is
-                            // kit::DESTROY — the token frozen at exactly
-                            // this historical value.
-                            .button(RichText::new("Delete").color(crate::kit::DESTROY))
-                            .on_hover_text("the file itself is removed \u{b7} cannot be undone")
-                            .clicked()
-                        {
-                            del = true;
-                        }
-                        if ui.button("Cancel").on_hover_text("keep the file (nothing is deleted)").clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
-            if del {
-                self.rack_del(&path);
-                self.rack_confirm_del = None;
-            } else if cancel || !open {
-                self.rack_confirm_del = None;
-            }
-        }
+        // ---- v29→v200: delete-file confirmation runs through the ONE
+        // standard seam (pending_confirm / kit::confirm) — the pre-v170
+        // hand-rolled window that lived here is retired (card t_3d0dfae8
+        // standard, dispatch in standard_confirm_window).
         // ---- Set value dialog ----
         if let Some((track, target, mut txt)) = self.value_dialog.clone() {
             let unit = value_unit_label(&target);
@@ -26450,7 +26414,9 @@ fn rack_file_row(
             .on_hover_text("Removes every clip using this asset AND deletes the file on disk")
             .clicked()
         {
-            app.rack_confirm_del = Some(fp_disp.clone());
+            // v200 (card t_f8d94d5c): route through the ONE standard
+            // confirmation seam (pre-v200: the hand-rolled window).
+            app.request_rack_delete(&fp_disp);
             ui.close();
         }
     });
@@ -26603,6 +26569,79 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
             .small(),
         );
     }
+    // v200 (card t_f8d94d5c): PINNED project-assets section. These assets
+    // (recordings with no rack folder, dirty edits, files whose folder left
+    // the rack) used to render as the LAST block inside the folder
+    // ScrollArea — weak, below the fold, invisible exactly when the
+    // library grew (the user's "assets vanished" report). Now a distinct
+    // violet section ABOVE the folder tree, always painted — counted
+    // header, empty shows a hint — with a bounded inner scroll (v82
+    // law: fence both extents) so a big project can never push folders away.
+    ui.add_space(3.0);
+    ui.separator();
+    let extra: Vec<(usize, String, bool, u8)> = app
+        .assets
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            !app.rack
+                .iter()
+                .any(|f| f.files.iter().any(|r| r.path == a.path && !a.dirty))
+        })
+        .map(|(k, a)| {
+            (
+                k,
+                a.name.clone(),
+                a.dirty,
+                if a.is_auto() {
+                    2u8
+                } else if a.is_midi() {
+                    1
+                } else {
+                    0
+                },
+            )
+        })
+        .collect();
+    let n_extra = extra.len();
+    ui.label(
+        RichText::new(format!(
+            "project assets{}",
+            if n_extra == 0 {
+                " \u{b7} empty".to_string()
+            } else {
+                format!(" ({n_extra})")
+            }
+        ))
+        .strong()
+        .small()
+        .color(rack_kind_color(3)),
+    )
+    .on_hover_text(
+        "assets belonging to THIS project \u{2014} recordings, edited copies \
+         and files whose rack folder was removed; this section stays \
+         visible whatever the folders do",
+    );
+    if n_extra == 0 {
+        ui.label(
+            RichText::new(
+                "no project assets yet \u{2014} recordings and edited samples \
+                 appear here",
+            )
+            .weak()
+            .small(),
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .max_height(132.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (k, name, dirty, kind) in extra {
+                    rack_project_row(ui, app, k, &name, dirty, kind);
+                }
+            });
+    }
+    ui.add_space(2.0);
     egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -27303,180 +27342,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
 
-                    // Project-only assets: recordings with no rack folder,
-                    // dirty edits, and files whose folder was removed.
-                    let mut extra: Vec<(usize, String, bool, u8)> = Vec::new();
-                    for (k, a) in app.assets.iter().enumerate() {
-                        let in_rack = app
-                            .rack
-                            .iter()
-                            .any(|f| f.files.iter().any(|r| r.path == a.path && !a.dirty));
-                        if !in_rack {
-                            extra.push((
-                                k,
-                                a.name.clone(),
-                                a.dirty,
-                                if a.is_auto() {
-                                    2u8
-                                } else if a.is_midi() {
-                                    1
-                                } else {
-                                    0
-                                },
-                            ));
-                        }
-                    }
-                    if !extra.is_empty() {
-                        ui.add_space(3.0);
-                        ui.separator();
-                        ui.label(RichText::new("project assets").weak().small());
-                        for (k, name, dirty, kind) in extra {
-                            let sel = app.sel_asset == Some(k);
-                            let w = ui.available_width();
-                            let row = ui.add_sized(
-                                egui::vec2(w, 20.0),
-                                egui::Button::selectable(
-                                    sel,
-                                    RichText::new(format!(
-                                        "{}{}",
-                                        name,
-                                        if dirty { " *" } else { "" }
-                                    ))
-                                    .small(),
-                                )
-                                .truncate(),
-                            );
-                            rack_kind_badge(ui, row.rect, kind);
-                            // Merged click+drag response (see rack rows above).
-                            let dr = ui.interact(
-                                row.rect,
-                                ui.id().with(("assetdrag", k)),
-                                Sense::click_and_drag(),
-                            );
-                            if dr.clicked() {
-                                app.sel_asset = Some(k);
-                                app.preview_asset(k);
-                            }
-                            if dr.drag_started_by(egui::PointerButton::Primary) {
-                                dr.dnd_set_drag_payload(k);
-                            }
-                            // v29: same management menu as rack rows (the
-                            // file may live anywhere; move targets are the
-                            // PRIMARY folder's sub-folders).
-                            let apath = app
-                                .assets
-                                .get(k)
-                                .map(|a| a.path.clone())
-                                .unwrap_or_default();
-                            if !apath.as_os_str().is_empty() {
-                                let apdisp = apath.display().to_string();
-                                dr.context_menu(|ui| {
-                                    if let (Some(i), true) = (app.sel_asset, app.sel_asset != Some(k)) {
-                                        let selname = app
-                                            .assets
-                                            .get(i)
-                                            .map(|a| a.name.clone())
-                                            .unwrap_or_default();
-                                        if ui
-                                            .button(format!("merge into \u{201c}{selname}\u{201d}"))
-                                            .on_hover_text(
-                                                "Audio mixes both buffers; MIDI layers both \
-                                                 patterns. Automation never merges.",
-                                            )
-                                            .clicked()
-                                        {
-                                            app.merge_assets(k);
-                                            ui.close();
-                                        }
-                                    }
-                                    let is_audio = app.assets.iter().any(|a| {
-                                        a.path.to_string_lossy() == apdisp
-                                            && a.pattern.is_none()
-                                            && a.automation.is_none()
-                                    });
-                                    {
-                                        if is_audio
-                                            && ui
-                                            .button("Edit sample")
-                                            .on_hover_text(
-                                                "reverse, ping-pong, fades, pitch, bend, time \
-                                                 stretch \u{2014} saved with the project",
-                                            )
-                                            .clicked()
-                                        {
-                                            app.sample_edit_win = Some(apdisp.clone());
-                                            app.se_name = format!("{name} (edit)");
-                                            ui.close();
-                                        }
-                                    }
-                                    if ui.button("rename\u{2026}").on_hover_text("rename this file on disk").clicked() {
-                                        app.rack_rename =
-                                            Some((apdisp.clone(), name.clone(), true));
-                                        ui.close();
-                                    }
-                                    if !app.rack.is_empty() {
-                                        let mut mv: Option<std::path::PathBuf> = None;
-                                        ui.menu_button("move to", |ui| {
-                                            let f = &app.rack[0];
-                                            let pref = app
-                                                .rack_dir_order
-                                                .iter()
-                                                .find(|o| o.folder == f.path)
-                                                .map(|o| o.dirs.clone())
-                                                .unwrap_or_default();
-                                            if ui.button("(primary root)").on_hover_text("move this file into the library root").clicked() {
-                                                mv = Some(std::path::PathBuf::from(
-                                                    f.path.trim(),
-                                                ));
-                                                ui.close();
-                                            }
-                                            for d in f.dirs_in_order(&pref) {
-                                                if ui.button(d.as_str()).on_hover_text("move this file into this folder").clicked() {
-                                                    mv = Some(
-                                                        std::path::PathBuf::from(f.path.trim())
-                                                            .join(d.replace(
-                                                                '/',
-                                                                std::path::MAIN_SEPARATOR_STR,
-                                                            )),
-                                                    );
-                                                    ui.close();
-                                                }
-                                            }
-                                        })
-                                        .response
-                                        .on_hover_text("pick a folder to move this file into");
-                                        if let Some(dest) = mv {
-                                            app.rack_move(&apdisp, &dest);
-                                        }
-                                    }
-                                    if ui
-                                        .button(RichText::new("delete file").color(
-                                            crate::kit::DESTROY,
-                                        ))
-                                        .on_hover_text(
-                                            "permanently remove this file \u{b7} clips using it go silent",
-                                        )
-                                        .clicked()
-                                    {
-                                        app.rack_confirm_del = Some(apdisp.clone());
-                                        ui.close();
-                                    }
-                                });
-                            }
-                            row.on_hover_text(format!(
-                                "{}part of this project (not a rack file) \u{2014} draggable \
-                                 \u{b7} right-click to rename / move / delete",
-                                if apath.as_os_str().is_empty() {
-                                    String::new()
-                                } else {
-                                    // v76 R4b: same full-path affordance
-                                    // the rack rows have.
-                                    format!("{} \u{b7} ", apath.display())
-                                }
-                            ));
-                        }
-                    }
-
+                    // v200 (card t_f8d94d5c): the project-assets block that used to
+                    // live here is now the PINNED section at the TOP of the rack
+                    // (see rack_body's start + rack_project_row).
                     // v50 R6: saved PROJECTS live in the rack too — one
                     // row per project file (newest first). Clicking does
                     // NOT load directly: it opens the overwrite-safety
@@ -27549,7 +27417,11 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                     .on_hover_text("Remove this asset and its clips")
                                     .clicked()
                                 {
-                                    app.remove_asset_at(k);
+                                    // v200 (card t_f8d94d5c): gated — an
+                                    // asset whose clips would die rides
+                                    // the standard confirmation; an
+                                    // unused one leaves with an echo.
+                                    app.request_asset_removal(k);
                                 }
                             });
                         }
@@ -27563,6 +27435,168 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
 }
+
+/// v200 (card t_f8d94d5c): ONE renderer for a row of the PINNED project-assets
+/// section. Extracted verbatim from the rack_body tail block when the section
+/// moved from the bottom of the folder scroll to the top of the rack — the
+/// row semantics are unchanged: select + audition on click, dnd to lanes,
+/// the v29 management menu with v138 file-worded hovers. The one behavior
+/// change: "delete file" rides the standard confirmation seam now.
+#[allow(clippy::too_many_arguments)] // rides the rack row's shape
+fn rack_project_row(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    k: usize,
+    name: &str,
+    dirty: bool,
+    kind: u8,
+) {
+        let sel = app.sel_asset == Some(k);
+        let w = ui.available_width();
+        let row = ui.add_sized(
+            egui::vec2(w, 20.0),
+            egui::Button::selectable(
+                sel,
+                RichText::new(format!(
+                    "{}{}",
+                    name,
+                    if dirty { " *" } else { "" }
+                ))
+                .small(),
+            )
+            .truncate(),
+        );
+        rack_kind_badge(ui, row.rect, kind);
+        // Merged click+drag response (see rack rows above).
+        let dr = ui.interact(
+            row.rect,
+            ui.id().with(("assetdrag", k)),
+            Sense::click_and_drag(),
+        );
+        if dr.clicked() {
+            app.sel_asset = Some(k);
+            app.preview_asset(k);
+        }
+        if dr.drag_started_by(egui::PointerButton::Primary) {
+            dr.dnd_set_drag_payload(k);
+        }
+        // v29: same management menu as rack rows (the
+        // file may live anywhere; move targets are the
+        // PRIMARY folder's sub-folders).
+        let apath = app
+            .assets
+            .get(k)
+            .map(|a| a.path.clone())
+            .unwrap_or_default();
+        if !apath.as_os_str().is_empty() {
+            let apdisp = apath.display().to_string();
+            dr.context_menu(|ui| {
+                if let (Some(i), true) = (app.sel_asset, app.sel_asset != Some(k)) {
+                    let selname = app
+                        .assets
+                        .get(i)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_default();
+                    if ui
+                        .button(format!("merge into \u{201c}{selname}\u{201d}"))
+                        .on_hover_text(
+                            "Audio mixes both buffers; MIDI layers both \
+                             patterns. Automation never merges.",
+                        )
+                        .clicked()
+                    {
+                        app.merge_assets(k);
+                        ui.close();
+                    }
+                }
+                let is_audio = app.assets.iter().any(|a| {
+                    a.path.to_string_lossy() == apdisp
+                        && a.pattern.is_none()
+                        && a.automation.is_none()
+                });
+                {
+                    if is_audio
+                        && ui
+                        .button("Edit sample")
+                        .on_hover_text(
+                            "reverse, ping-pong, fades, pitch, bend, time \
+                             stretch \u{2014} saved with the project",
+                        )
+                        .clicked()
+                    {
+                        app.sample_edit_win = Some(apdisp.clone());
+                        app.se_name = format!("{name} (edit)");
+                        ui.close();
+                    }
+                }
+                if ui.button("rename\u{2026}").on_hover_text("rename this file on disk").clicked() {
+                    app.rack_rename =
+                        Some((apdisp.clone(), name.to_string(), true));
+                    ui.close();
+                }
+                if !app.rack.is_empty() {
+                    let mut mv: Option<std::path::PathBuf> = None;
+                    ui.menu_button("move to", |ui| {
+                        let f = &app.rack[0];
+                        let pref = app
+                            .rack_dir_order
+                            .iter()
+                            .find(|o| o.folder == f.path)
+                            .map(|o| o.dirs.clone())
+                            .unwrap_or_default();
+                        if ui.button("(primary root)").on_hover_text("move this file into the library root").clicked() {
+                            mv = Some(std::path::PathBuf::from(
+                                f.path.trim(),
+                            ));
+                            ui.close();
+                        }
+                        for d in f.dirs_in_order(&pref) {
+                            if ui.button(d.as_str()).on_hover_text("move this file into this folder").clicked() {
+                                mv = Some(
+                                    std::path::PathBuf::from(f.path.trim())
+                                        .join(d.replace(
+                                            '/',
+                                            std::path::MAIN_SEPARATOR_STR,
+                                        )),
+                                );
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("pick a folder to move this file into");
+                    if let Some(dest) = mv {
+                        app.rack_move(&apdisp, &dest);
+                    }
+                }
+                if ui
+                    .button(RichText::new("delete file").color(
+                        crate::kit::DESTROY,
+                    ))
+                    .on_hover_text(
+                        "permanently remove this file \u{b7} clips using it go silent",
+                    )
+                    .clicked()
+                {
+                    // v200 (card t_f8d94d5c): standard-seam confirmation (pre-v200: hand-rolled window).
+                                        app.request_rack_delete(&apdisp);
+                    ui.close();
+                }
+            });
+        }
+        row.on_hover_text(format!(
+            "{}part of this project (not a rack file) \u{2014} draggable \
+             \u{b7} right-click to rename / move / delete",
+            if apath.as_os_str().is_empty() {
+                String::new()
+            } else {
+                // v76 R4b: same full-path affordance
+                // the rack rows have.
+                format!("{} \u{b7} ", apath.display())
+            }
+        ));
+}
+
 
 /// v39 input guard: the RIGHT button must never change a value.
 /// egui 0.36 sliders/drag-values sense a bare `Sense::drag()`, and a drag
@@ -35665,6 +35699,15 @@ pub(crate) enum ConfirmEffect {
     /// restores every shortcut, clears every app-global MIDI binding
     /// and drops every knob calibration.
     ResetBindings,
+    /// v200 (card t_f8d94d5c): the rack "delete file" gate — `Yes` runs
+    /// the full `rack_del` (clips + asset + the FILE on disk). No
+    /// never-warn latch: unlinking a file is the most destructive
+    /// confirmation the app has.
+    RackDeleteFile { path: String },
+    /// v200: the toolbar "Remove" gate — the asset leaves the PROJECT
+    /// (and its clips go with it) but the file stays on disk. Only
+    /// raised when clips reference the asset.
+    RemoveAssetFromProject { asset: usize },
 }
 
 /// A modal request parked between frames: the dialog content + the
@@ -35712,6 +35755,100 @@ impl App {
                 never_warn: false,
             },
             effect: ConfirmEffect::RemoveLane { t },
+        });
+    }
+
+    /// v200 (card t_f8d94d5c): the ONE route from the rack "delete file"
+    /// menu items (rack rows AND pinned project-asset rows) into
+    /// `rack_del`. The confirmation states what is lost (the file + every
+    /// clip) and what survives (nothing on disk — no never-warn latch).
+    pub(crate) fn request_rack_delete(&mut self, path: &str) {
+        if self.pending_confirm.is_some() {
+            return; // one modal at a time
+        }
+        let stem = PathBuf::from(path)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        self.pending_confirm = Some(PendingConfirm {
+            ask: crate::kit::ConfirmAsk {
+                kind: "rack_del",
+                title: "Delete asset?",
+                body: format!(
+                    "Delete the file \u{201c}{stem}\u{201d} and every clip \
+                     that uses it? The file is removed FROM DISK."
+                ),
+                note: Some(
+                    "This cannot be undone \u{2014} other copies of the \
+                     file are untouched."
+                        .into(),
+                ),
+                confirm_label: "Delete",
+                alt_label: None,
+                alt_hover: None,
+                never_warn_label: None,
+                never_warn: false,
+            },
+            effect: ConfirmEffect::RackDeleteFile {
+                path: path.to_string(),
+            },
+        });
+    }
+
+    /// v200: how many clips on any track/lane use asset `k`.
+    fn asset_clip_count(&self, k: usize) -> usize {
+        self.arr
+            .tracks
+            .iter()
+            .flat_map(|t| t.lanes.iter())
+            .flat_map(|l| l.clips.iter())
+            .filter(|c| c.asset as usize == k)
+            .count()
+    }
+
+    /// v200 (card t_f8d94d5c): the toolbar "Remove" gate. An asset with
+    /// NO clips leaves directly (echoed — nothing was lost); an asset
+    /// whose clips would die rides the standard confirmation. The FILE
+    /// is never touched here — that is RackDeleteFile's job.
+    pub(crate) fn request_asset_removal(&mut self, k: usize) {
+        if self.pending_confirm.is_some() {
+            return; // one modal at a time
+        }
+        let name = match self.assets.get(k) {
+            Some(a) => a.name.clone(),
+            None => return,
+        };
+        let n = self.asset_clip_count(k);
+        if n == 0 {
+            self.remove_asset_at(k);
+            self.status = format!(
+                "asset \u{201c}{name}\u{201d} removed \u{2014} no clips \
+                 used it; the file stays on disk"
+            );
+            return;
+        }
+        self.pending_confirm = Some(PendingConfirm {
+            ask: crate::kit::ConfirmAsk {
+                kind: "asset_rm",
+                title: "Remove asset?",
+                body: format!(
+                    "Asset \u{201c}{name}\u{201d} holds {n} clip{}. \
+                     Removing it deletes those clips from the project.",
+                    if n == 1 { "" } else { "s" }
+                ),
+                note: Some(
+                    "The file on disk stays \u{2014} click it in the rack \
+                     to add the asset again."
+                        .into(),
+                ),
+                confirm_label: "Remove",
+                alt_label: None,
+                alt_hover: None,
+                never_warn_label: None,
+                never_warn: false,
+            },
+            effect: ConfirmEffect::RemoveAssetFromProject { asset: k },
         });
     }
 
@@ -35859,6 +35996,20 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                     app.do_save_now(&name);
                 }
                 ConfirmEffect::ResetBindings => app.reset_bindings_now(),
+                // v200: the ONLY caller of rack_del outside direct
+                // test/e2e use — the file leaves disk only through
+                // this accepted verdict.
+                ConfirmEffect::RackDeleteFile { path } => app.rack_del(&path),
+                ConfirmEffect::RemoveAssetFromProject { asset } => {
+                    if asset < app.assets.len() {
+                        let name = app.assets[asset].name.clone();
+                        app.remove_asset_at(asset);
+                        app.status = format!(
+                            "asset \u{201c}{name}\u{201d} removed \u{2014} its \
+                             clips are gone; the file stays on disk"
+                        );
+                    }
+                }
             }
         }
         // Cancel/Esc: nothing happened; the echo names what SURVIVED.
@@ -35881,6 +36032,21 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 ConfirmEffect::ResetBindings => {
                     "kept your bindings \u{2014} nothing was reset".into()
                 }
+                // v200: the safe-verdict echoes name what survived.
+                ConfirmEffect::RackDeleteFile { path } => format!(
+                    "kept \u{201c}{}\u{201d} \u{2014} nothing was deleted",
+                    PathBuf::from(path)
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                ),
+                ConfirmEffect::RemoveAssetFromProject { asset } => format!(
+                    "kept asset \u{201c}{}\u{201d} \u{2014} its clips are intact",
+                    app.assets
+                        .get(*asset)
+                        .map(|a| a.name.as_str())
+                        .unwrap_or("?")
+                ),
             };
         }
     }
@@ -48111,7 +48277,10 @@ mod tests {
     }
 
     /// v29: delete removes the clips AND the file, with a confirm step;
-    /// ids remap so later assets keep their meaning.
+    /// ids remap so later assets keep their meaning. v200 (card
+    /// t_f8d94d5c): the confirm rides the ONE standard seam
+    /// (pending_confirm / kit::confirm) — assertions retargeted from the
+    /// retired hand-rolled `rack_confirm_del` field.
     #[test]
     fn v29_rack_delete_asset_removes_clips_and_file() {
         let mut app = headless_app("v29del");
@@ -48132,7 +48301,7 @@ mod tests {
         rmb(&mut app, &ctx, h);
         let d = galley_centers(&mut app, &ctx, "delete file", true)[0];
         click_pt(&mut app, &ctx, d);
-        assert!(app.rack_confirm_del.is_some(), "confirm dialog opened");
+        assert!(app.pending_confirm.is_some(), "standard confirm opened");
         assert!(
             samples.join("kick.wav").exists(),
             "nothing deleted before confirm"
@@ -48140,7 +48309,7 @@ mod tests {
         let yes = galley_centers(&mut app, &ctx, "Delete", true)[0];
         click_pt(&mut app, &ctx, yes);
         assert!(!samples.join("kick.wav").exists(), "file deleted");
-        assert!(app.rack_confirm_del.is_none(), "dialog closed");
+        assert!(app.pending_confirm.is_none(), "dialog closed");
         assert_eq!(app.assets.len(), 1, "asset table shrank");
         assert_eq!(app.assets[0].name, "later", "id remap: later is now 0");
         let mut clips = Vec::new();
@@ -56291,7 +56460,13 @@ mod tests {
             .expect("rack_file_row missing")
             .min(home_at);
         let rack_body_at = prod.find("fn rack_body").expect("rack_body missing");
-        let rack_end = rack_body_at + prod[rack_body_at..].find("\nfn ").unwrap_or(0);
+        // v200: the region runs through rack_project_row too (the pinned
+        // project-assets renderer) — first col-0 fn after rack_body is
+        // rack_project_row, the second is the region end.
+        let rack_end = {
+            let a = rack_body_at + prod[rack_body_at..].find("\nfn ").unwrap_or(0);
+            a + 1 + prod[a + 1..].find("\nfn ").unwrap_or(0)
+        };
         let home = &prod[body_at..body_end];
         // Count CODE only: doc/prose mentions of the token must not
         // inflate the usage count.
@@ -56309,8 +56484,9 @@ mod tests {
         }
         assert_eq!(
             rack.matches("rack_kind_color(").count(),
-            4,
-            "def + badge + section header + projects label must share the home"
+            5,
+            "def + badge + section header + projects label + v200 pinned \
+             project-assets header must share the home"
         );
         assert_eq!(
             rack.matches("kit::DESTROY").count(),
@@ -72733,7 +72909,10 @@ mod tests {
             ("target {id}", 2),
             ("bind this curve to", 1),
             ("switching to bars quantizes", 1),
-            (".button(RichText::new(\"Delete\").color(crate::kit::DESTROY))", 1),
+            // v200 (card t_f8d94d5c): the hand-rolled red Delete button was
+            // retired with the pre-v170 window; the rack-delete gate's
+            // copy is the standard-seam Cancel echo (one write home).
+            ("kept \\u{201c}{}\\u{201d} \\u{2014} nothing was deleted", 1),
         ] {
             assert_eq!(
                 prod.matches(needle).count(),
@@ -74648,5 +74827,272 @@ mod tests {
             }
             _ => panic!("script row expected after load"),
         }
+    }
+    // ---- v200 (card t_f8d94d5c): PINNED project-assets area + trustworthy
+    // delete (never auto-remove). -----------------------------------------
+
+    /// v200 rig: rack folder "v200lib" (pad/ring wavs) + ONE out-of-rack
+    /// asset (solo.wav = project asset) + a clip using it. Returns
+    /// (app, ctx, solo_path) with one frame painted.
+    fn v200_rig(tag: &str) -> (App, egui::Context, std::path::PathBuf) {
+        let mut app = headless_app(tag);
+        let base = std::env::temp_dir().join(format!("sp-uity-{tag}"));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("v200lib");
+        v28_wav(&lib, "pad.wav");
+        v28_wav(&lib, "ring.wav");
+        v28_wav(&base, "solo.wav");
+        app.rack[0].path = lib.display().to_string();
+        app.rack[0].rescan();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let k = app.ensure_asset(&base.join("solo.wav")).unwrap();
+        app.arr
+            .insert(0, 0, crate::arrange::Clip::new(k as u32, 0));
+        (app, ctx, base.join("solo.wav"))
+    }
+
+    fn v200_clip_count(app: &App) -> usize {
+        app.arr
+            .tracks
+            .iter()
+            .flat_map(|t| t.lanes.iter())
+            .flat_map(|l| l.clips.iter())
+            .count()
+    }
+
+    /// v200 AC1: the project-assets section is PINNED above the folder
+    /// tree (header y ABOVE the folder title), keeps painting after
+    /// collapse-all, and paints its empty state too (stable affordance).
+    #[test]
+    fn v200_project_assets_pinned_above_folders() {
+        let (mut app, ctx, _o) = v200_rig("v200pin");
+        frame(&mut app, &ctx, vec![]);
+        let h = galley_centers(&mut app, &ctx, "project assets (1)", true);
+        assert_eq!(h.len(), 1, "counted section header paints once");
+        let lib = galley_centers(&mut app, &ctx, "v200lib", false);
+        assert!(!lib.is_empty(), "folder title paints");
+        assert!(
+            h[0].y < lib[0].y,
+            "project-assets header sits ABOVE the folder tree ({} vs {})",
+            h[0].y,
+            lib[0].y
+        );
+        // Collapse every folder group: the section keeps painting.
+        let cb = galley_centers(&mut app, &ctx, "collapse all", true)[0];
+        click_pt(&mut app, &ctx, cb);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets (1)", true).is_empty(),
+            "section survives collapse-all"
+        );
+        assert!(
+            !galley_centers(&mut app, &ctx, "solo", true).is_empty(),
+            "asset row survives collapse-all"
+        );
+        // A project with NO assets still paints the empty-state header.
+        let mut app2 = headless_app("v200empty");
+        let ctx2 = egui::Context::default();
+        frame(&mut app2, &ctx2, vec![]);
+        assert!(
+            !galley_centers(&mut app2, &ctx2, "project assets \u{b7} empty", true).is_empty(),
+            "the section paints (with hint) even empty"
+        );
+    }
+
+    /// v200 AC2: delete from the PROJECT row = standard seam (kind-tagged,
+    /// nothing lost pre-Yes), Yes unlinks the file, drops clips, echoes.
+    #[test]
+    fn v200_project_row_delete_confirms_then_unlinks() {
+        let (mut app, ctx, outside) = v200_rig("v200del");
+        frame(&mut app, &ctx, vec![]);
+        let h = galley_centers(&mut app, &ctx, "solo", true)[0];
+        rmb(&mut app, &ctx, h);
+        let d = galley_centers(&mut app, &ctx, "delete file", true)[0];
+        click_pt(&mut app, &ctx, d);
+        frame(&mut app, &ctx, vec![]);
+        {
+            let pc = app
+                .pending_confirm
+                .as_ref()
+                .expect("standard seam opened (no hand-rolled window)");
+            assert_eq!(pc.ask.kind, "rack_del", "the standard kind-tagged confirm");
+        }
+        assert!(outside.exists(), "nothing deleted before Yes");
+        assert_eq!(v200_clip_count(&app), 1, "no clip loss pre-Yes");
+        let yes = v170_click_target(&mut app, &ctx, "Delete");
+        click_pt(&mut app, &ctx, yes);
+        assert!(!outside.exists(), "Yes verdict unlinks the file");
+        assert!(app.pending_confirm.is_none(), "request dropped after verdict");
+        assert!(app.assets.is_empty(), "asset table shrank");
+        assert_eq!(v200_clip_count(&app), 0, "clip dropped with the asset");
+        assert!(
+            app.status.contains("deleted \u{201c}solo\u{201d}"),
+            "echo names the file: {:?}",
+            app.status
+        );
+    }
+
+    /// v200 AC2: Cancel is the safe default — file, asset, clips, and a
+    /// status echo that names what survived.
+    #[test]
+    fn v200_delete_cancel_keeps_everything() {
+        let (mut app, ctx, outside) = v200_rig("v200cancel");
+        frame(&mut app, &ctx, vec![]);
+        let h = galley_centers(&mut app, &ctx, "solo", true)[0];
+        rmb(&mut app, &ctx, h);
+        let d = galley_centers(&mut app, &ctx, "delete file", true)[0];
+        click_pt(&mut app, &ctx, d);
+        frame(&mut app, &ctx, vec![]);
+        let no = v170_click_target(&mut app, &ctx, "Cancel");
+        click_pt(&mut app, &ctx, no);
+        assert!(outside.exists(), "Cancel NEVER deletes the file");
+        assert_eq!(app.assets.len(), 1, "asset survives Cancel");
+        assert_eq!(v200_clip_count(&app), 1, "clip survives Cancel");
+        assert!(app.pending_confirm.is_none(), "request dropped after Cancel");
+        assert!(
+            app.status.contains("kept \u{201c}solo\u{201d}"),
+            "safe echo names what survived: {:?}",
+            app.status
+        );
+    }
+
+    /// v200 AC2: the toolbar "Remove" (asset leaves the PROJECT, file
+    /// stays) confirms when clips use the asset; a clipless asset leaves
+    /// directly with an echo.
+    #[test]
+    fn v200_toolbar_remove_gates_on_clips() {
+        let (mut app, ctx, outside) = v200_rig("v200rm");
+        frame(&mut app, &ctx, vec![]);
+        // Row click selects + auditions.
+        let h = galley_centers(&mut app, &ctx, "solo", true)[0];
+        click_pt(&mut app, &ctx, h);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sel_asset, Some(0), "row click selects the asset");
+        let rb = v170_click_target(&mut app, &ctx, "Remove");
+        click_pt(&mut app, &ctx, rb);
+        frame(&mut app, &ctx, vec![]);
+        {
+            let pc = app
+                .pending_confirm
+                .as_ref()
+                .expect("a clipped asset gates the toolbar Remove");
+            assert_eq!(pc.ask.kind, "asset_rm", "standard seam, asset kind");
+        }
+        assert_eq!(app.assets.len(), 1, "nothing removed before Yes");
+        // Two "Remove" galleys now exist (toolbar + dialog); windows
+        // paint LAST, and v170_click_target reads LAST (v50 law).
+        let yes = v170_click_target(&mut app, &ctx, "Remove");
+        click_pt(&mut app, &ctx, yes);
+        assert!(app.assets.is_empty(), "asset removed on Yes");
+        assert_eq!(v200_clip_count(&app), 0, "its clips died with it");
+        assert!(outside.exists(), "the FILE stays (this gate is not the file delete)");
+        assert!(
+            app.status.contains("its clips are gone"),
+            "echo names the loss: {:?}",
+            app.status
+        );
+        // A CLIPLESS asset leaves directly — no modal, but still echoed.
+        let k2 = app.ensure_asset(&outside).unwrap();
+        app.sel_asset = Some(k2);
+        frame(&mut app, &ctx, vec![]);
+        let rb2 = v170_click_target(&mut app, &ctx, "Remove");
+        click_pt(&mut app, &ctx, rb2);
+        assert!(
+            app.pending_confirm.is_none(),
+            "a clipless asset never raises the modal"
+        );
+        assert!(app.assets.is_empty(), "removed directly");
+        assert!(
+            app.status.contains("no clips used it"),
+            "direct-leave is echoed: {:?}",
+            app.status
+        );
+    }
+
+    /// v200 AC3: a rescan — the per-folder "scan" button AND the direct
+    /// RackFolder::rescan — NEVER unlinks anything and never drops the
+    /// project-asset row.
+    #[test]
+    fn v200_rescan_never_unlinks_files() {
+        let (mut app, ctx, outside) = v200_rig("v200scan");
+        let lib = std::env::temp_dir().join("sp-uity-v200scan/v200lib");
+        frame(&mut app, &ctx, vec![]);
+        let sc = galley_centers(&mut app, &ctx, "scan", true)[0];
+        click_pt(&mut app, &ctx, sc);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rack[0].files.len(), 2, "rescan re-lists both files");
+        assert!(
+            lib.join("pad.wav").exists() && lib.join("ring.wav").exists(),
+            "rescan never unlinks rack files"
+        );
+        assert!(outside.exists(), "rescan never unlinks project-asset files");
+        assert_eq!(app.assets.len(), 1, "the asset table is untouched by rescan");
+        // Direct rescan (the automatic path every folder re-add takes).
+        app.rack[0].rescan();
+        assert!(
+            lib.join("pad.wav").exists() && outside.exists(),
+            "direct rescan keeps every file"
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets (1)", true).is_empty(),
+            "the project-asset row still lists after rescans"
+        );
+    }
+
+    /// v200 AC3: a scan ERROR empties the listing but must never touch
+    /// disk, must never drop the asset table, and the orphaned asset
+    /// keeps PAINTING in the pinned section (gone-from-view = the user's
+    /// "assets vanish" complaint; pinned-and-listed = the fix).
+    #[test]
+    fn v200_scan_error_keeps_files_and_rows() {
+        let (mut app, ctx, outside) = v200_rig("v200scanerr");
+        let pad = std::env::temp_dir().join("sp-uity-v200scanerr/v200lib/pad.wav");
+        app.rack[0].path = pad.display().to_string(); // a FILE, not a dir -> read_dir fails
+        app.rack[0].rescan();
+        assert!(app.rack[0].err.is_some(), "the scan error surfaces");
+        assert!(app.rack[0].files.is_empty(), "the listing empties");
+        frame(&mut app, &ctx, vec![]);
+        assert!(pad.exists(), "the failed scan touched NOTHING on disk");
+        assert!(outside.exists(), "same for the project asset file");
+        assert_eq!(app.assets.len(), 1, "the asset table survived");
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets (1)", true).is_empty(),
+            "the orphaned asset still lists (pinned section)"
+        );
+        assert!(
+            !galley_centers(&mut app, &ctx, "solo", true).is_empty(),
+            "and its row paints"
+        );
+    }
+
+    /// v200 AC3 (source law): in PROD ui.rs the ONLY asset-file unlink is
+    /// inside `rack_del`, and `rack_del` has EXACTLY ONE prod caller — the
+    /// standard confirmation's RackDeleteFile dispatch. No rescan/load/
+    /// automatic path may unlink. Sabotage: add any remove_file or a
+    /// second `.rack_del(` call in prod and this reddens.
+    #[test]
+    fn v200_only_rack_del_unlinks_files() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("tests marker")];
+        let rmv: Vec<usize> = prod
+            .match_indices("std::fs::remove_file(")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(rmv.len(), 1, "exactly one unlink in prod ui.rs, saw {}", rmv.len());
+        let d0 = prod.find("fn rack_del(").expect("rack_del missing");
+        let d_end = d0 + prod[d0..].find("\n    fn ").expect("rack_del end");
+        assert!(
+            rmv[0] > d0 && rmv[0] < d_end,
+            "the unlink lives INSIDE rack_del (explicit+confirmed only)"
+        );
+        let calls: Vec<usize> = prod.match_indices(".rack_del(").map(|(i, _)| i).collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "rack_del has exactly one prod caller (the confirm dispatch), saw {}",
+            calls.len()
+        );
     }
 }
