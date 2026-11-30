@@ -19626,7 +19626,7 @@ impl App {
             }
             if edited {
                 let n = self.assets[ai].path.to_string_lossy().into_owned();
-                self.rekey_path_state(&|k| (k == old_key).then(|| n.clone()));
+                self.rekey_path_state(|k| (k == old_key).then(|| n.clone()));
             }
         }
         let pr = self.build_project(name.to_string());
@@ -26341,7 +26341,7 @@ fn rack_file_row(
                 )
                 .on_hover_text(
                     "sample edit active \u{b7} saved with the project \
-                     \u{b7} right-click the row \u2192 Edit sample to \
+                     \u{b7} right-click the row \u{2192} Edit sample to \
                      adjust or reset",
                 );
             }
@@ -27536,7 +27536,7 @@ fn rack_project_row(
                     )
                     .on_hover_text(
                         "sample edit active \u{b7} saved with the project \
-                         \u{b7} right-click the row \u2192 Edit sample to \
+                         \u{b7} right-click the row \u{2192} Edit sample to \
                          adjust or reset",
                     );
                 }
