@@ -352,31 +352,25 @@ pub(crate) fn dnd_destination(painter: &Painter, rect: Rect) {
     );
 }
 
-/// v209: where the "here" affordance sits inside the row's free space.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DndHintSide {
-    Left,
-    Center,
-    Right,
-}
-
 /// v209: the explicit affordance beside [`dnd_destination`] — a vector
 /// right-arrow (the '→' glyph is tofu in the default fonts) plus a "here"
-/// label, ACCENT-tinted. Placed inside `rect` at the `side`; when the
-/// row has no room for the whole affordance it paints NOTHING rather than
-/// covering the row's buttons.
-pub(crate) fn dnd_here_hint(painter: &Painter, rect: Rect, side: DndHintSide) {
+/// label, ACCENT-tinted, ANCHORED TO THE RIGHT EDGE of `rect` (the
+/// destination convention: the arrow points the drop inward). Crowded rows
+/// degrade to ARROW-ONLY, and if even the arrow has no room it paints
+/// NOTHING rather than covering the row's own content.
+pub(crate) fn dnd_here_hint(painter: &Painter, rect: Rect) {
     let galley = painter.layout_no_wrap("here".to_owned(), FontId::proportional(10.0), ACCENT);
     let total = galley.size().x + 12.0; // arrow (6) + gap (6)
-    if rect.width() < total + 4.0 {
+    let roomy = rect.width() >= total + 4.0;
+    if !roomy && rect.width() < 14.0 {
         return;
     }
-    let x0 = match side {
-        DndHintSide::Right => rect.max.x - 6.0 - total,
-        DndHintSide::Center => rect.center().x - total * 0.5,
-        DndHintSide::Left => rect.min.x + 4.0,
-    };
     let cy = rect.center().y;
+    let x0 = if roomy {
+        rect.max.x - 6.0 - total
+    } else {
+        rect.max.x - 12.0
+    };
     painter.add(Shape::convex_polygon(
         vec![
             egui::pos2(x0, cy - 3.5),
@@ -386,7 +380,9 @@ pub(crate) fn dnd_here_hint(painter: &Painter, rect: Rect, side: DndHintSide) {
         ACCENT,
         Stroke::NONE,
     ));
-    painter.galley(egui::pos2(x0 + 9.0, cy), galley, ACCENT);
+    if roomy {
+        painter.galley(egui::pos2(x0 + 9.0, cy), galley, ACCENT);
+    }
 }
 
 #[cfg(test)]
