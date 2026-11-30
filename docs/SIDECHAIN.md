@@ -155,6 +155,18 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
 * **Plugins**: a plugin slot STORES its pick (it persists and republishes
   like a script slot), but the audible plugin SC bus is future work —
   until then the mask on a VST row is inert plumbing (see Limitations).
+* **Stock effects ride the row too (v207, MIX-SC-3).** The bundled
+  dynamics + wah read their slot's row behind an appended `ext sc`
+  (0..1) slider — `det = (1-amt)*|input| + amt*|key|`, amt=0 keeping the
+  pre-v207 path bit-exact: **compressor / limiter / multiband** (all
+  detectors) duck on the chosen sources, **vfilter** becomes a keyed
+  wah (its follower rides the row), and **delay** ducks its wet tail on
+  it. vocoder and sidechain_comp consumed the row already. Picker
+  visibility follows the loader's EXACT-v2 flag: the three dynamics +
+  wah show the "listen" button; the v3-shape scripts (delay, vocoder,
+  space_echo…) receive the row through `process_st`'s `sc` argument but
+  their picker surfacing is future work (their masks stay inert until
+  then — default-feed behavior unchanged).
 
 ## Mixer integration
 
@@ -225,6 +237,15 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   append-time cap never returns.
 * `fx.rs`: v2 example compiles and loads, `sidechain` flag set; v1
   scripts still load through the v1 path.
+* `v207_sc_sweep_duck_recover_and_deaf_default` (`fx.rs`): each upgraded
+  stock script (compressor, limiter, multiband, vfilter, delay) ducks /
+  opens / tail-ducks on a live key through `call_sample_sc`, recovers
+  when it stops, and every leg carries an `ext sc = 0` DEAF control (the
+  pre-v207 behavior). `v207_stock_compressor_slot_keys_duck_only_chosen_source`
+  (`audio/mod.rs`): the REAL bundled compressor in a slot with a
+  per-instance source mask, through the render rig — the target ducks
+  only while the CHOSEN source carries material, recovers after it, and
+  an amt=0 leg stays untouched.
 * `e2e_sidechain_ducks_target_track`: real JACK loop — key panned hard
   left, target tone hard right, probe listens to the right bus only (the
   key's own energy can never bias the measurement). Asserts the tone is
