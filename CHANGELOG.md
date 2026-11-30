@@ -8,6 +8,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Export every track in one action.** The EXPORT window gained a
+  fourth scope: **Every track (one file per track)**. Pick a destination
+  folder and slooper renders each track that has clips on its own —
+  `track-1.wav`, `track-3.wav`, … — full project length, effects and
+  tails included, exactly what the single-track export does for one
+  track. Empty tracks are skipped and the status line counts them.
+
 - **The rack keeps up with the disk.** Copy a file into a rack folder —
   or finish a take, or a render — and it appears on its own: no hunting
   for `scan`. The rack quietly re-checks each folder about every two

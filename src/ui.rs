@@ -2485,6 +2485,12 @@ pub struct App {
     // --- export dialog ---
     show_export: bool,
     export_whole: bool,
+    /// v212: "Every track" batch scope — one file per sounding track into
+    /// the destination folder. Third scope bool (with export_sel /
+    /// export_whole); the EXPORT radios keep the v122 law "exactly one
+    /// lit, every clicked arm sets ALL bools" (single-track mode = NONE
+    /// of the three).
+    export_tracks: bool,
     /// Export only the current multi-clip selection.
     export_sel: bool,
     export_path: String,
@@ -3170,6 +3176,7 @@ impl App {
             bind_loop_sel: 0,
             show_export: false,
             export_whole: false,
+            export_tracks: false,
             export_sel: false,
             export_path: String::new(),
             kit_drop_rects: Vec::new(),
@@ -20876,6 +20883,13 @@ impl App {
         // move raced the first render's state.
         use crate::audio_io::ExportFormat;
         let fmt = ExportFormat::ALL[self.export_fmt];
+        // v212: the per-track batch scope owns a folder-shaped destination
+        // — it branches to its own path BEFORE any single-file logic, so
+        // the existing scopes' code below is untouched by it.
+        if self.export_tracks {
+            self.do_export_tracks(fmt);
+            return;
+        }
         let mut path = PathBuf::from(self.export_path.trim());
         // v34 R8: an export remembers where it went.
         if let Some(par) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -20998,6 +21012,125 @@ impl App {
                             format!("{n} clip(s)")
                         } else {
                             "mix".into()
+                        },
+                        t0.elapsed().as_secs_f32()
+                    ),
+                    Err(e) => format!("export: {e}"),
+                };
+                let _ = done.send(msg);
+            });
+        let _ = worker;
+        self.show_export = false;
+    }
+
+    /// v212: the "Every track" batch scope. Renders every track that has
+    /// placed clips through the SAME single-track path the "Track N"
+    /// scope uses (`render_track`: all lanes, play-flag ignored, chain
+    /// tails intact) and writes one file per track — `track-<N>.<ext>`,
+    /// stem through `sanitize_name` (Windows-reserved characters), 1-based
+    /// like every other track label — into the destination FOLDER. Empty
+    /// tracks are skipped and counted; the render rides the worker thread
+    /// against the engine snapshot applied synchronously first (v34 R10
+    /// law, identical to the single-file scopes).
+    fn do_export_tracks(&mut self, fmt: crate::audio_io::ExportFormat) {
+        let ext = fmt.extension();
+        let mut folder = PathBuf::from(self.export_path.trim());
+        if folder.as_os_str().is_empty() || folder.to_string_lossy() == "." {
+            // v34 R9 default, folder form: the project folder.
+            folder = self.projects_dir().join(&self.proj_name);
+        }
+        // A FILE path typed into the field exports into its folder —
+        // the forgiving fallback for users who pick a file name out of
+        // habit (the single-file scopes treat the field as a file).
+        if folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains('.'))
+        {
+            if let Some(par) = folder.parent().filter(|p| !p.as_os_str().is_empty()) {
+                folder = par.to_path_buf();
+            }
+        }
+        // An export remembers where it went (same memo key as the
+        // single-file scopes — one shared "last export place").
+        self.dir_memo
+            .insert("export".into(), folder.to_string_lossy().into_owned());
+        if std::fs::create_dir_all(&folder).is_err() {
+            self.status = format!("export: cannot create folder {}", folder.display());
+            return;
+        }
+        // Apply the on-screen truth to the engine NOW (v34 R10 mirror —
+        // same snapshot block as do_export; the queued copies below are
+        // harmless duplicates that keep the manager in sync).
+        self.push_project();
+        let engine = self.backend.engine.clone();
+        {
+            let table: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
+                self.assets
+                    .iter()
+                    .map(|a| a.data.clone())
+                    .collect::<Vec<_>>(),
+            );
+            engine.set_project(
+                table,
+                std::sync::Arc::new(self.arr.clone()),
+                self.total_len(),
+            );
+            engine.set_midi_assets(std::sync::Arc::new(
+                self.assets
+                    .iter()
+                    .map(|a| a.pattern.clone())
+                    .collect::<Vec<_>>(),
+            ));
+            engine.set_auto_assets(std::sync::Arc::new(
+                self.assets
+                    .iter()
+                    .map(|a| a.automation.clone())
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        let done = self.export_tx.clone();
+        let label = folder.display().to_string();
+        let ntr = self.n_tracks;
+        self.status = format!("exporting: {label} (one file per track) …");
+        let worker = std::thread::Builder::new()
+            .name("slooper-export".into())
+            .spawn(move || {
+                // v181: render+encode wall time, echoed on success.
+                let t0 = std::time::Instant::now();
+                let res = (|| -> Result<(usize, usize), String> {
+                    let mut written = 0usize;
+                    let mut skipped = 0usize;
+                    for t in 0..ntr {
+                        let Some(buf) = engine.render_track(t) else {
+                            skipped += 1;
+                            continue;
+                        };
+                        // Track numbers are 1-based everywhere in slooper;
+                        // sanitize_name guards the (future) named case.
+                        let stem = crate::project::sanitize_name(&format!("track-{}", t + 1));
+                        crate::audio_io::export(
+                            &folder.join(format!("{stem}.{ext}")),
+                            engine.sample_rate().max(1),
+                            &buf,
+                            fmt,
+                        )?;
+                        written += 1;
+                    }
+                    if written == 0 {
+                        return Err("no clips placed in any track".into());
+                    }
+                    Ok((written, skipped))
+                })();
+                let msg = match res {
+                    Ok((k, sk)) => format!(
+                        // v212: WHAT (per-track count + skip note), WHERE
+                        // (the folder) and HOW LONG (v181 duration law).
+                        "exported {k} track(s){} \u{b7} {label} \u{b7} {:.1} s",
+                        if sk > 0 {
+                            format!(" \u{b7} {sk} empty skipped")
+                        } else {
+                            String::new()
                         },
                         t0.elapsed().as_secs_f32()
                     ),
@@ -34297,7 +34430,12 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             // double-checked next to "Current selection" and clicking it
             // in that state was a no-op — single-track export was only
             // reachable by detouring through "Whole project".
-            let (mode_sel, mode_whole) = (app.export_sel, app.export_whole);
+            // v212: a fourth row (per-track batch) joins the family; the
+            // law survives with THREE bools — checked flags computed per
+            // row (track mode = NONE of them) and every clicked arm sets
+            // ALL three.
+            let (mode_sel, mode_whole, mode_tracks) =
+                (app.export_sel, app.export_whole, app.export_tracks);
             if ui
                 .add(egui::RadioButton::new(
                     mode_sel,
@@ -34307,16 +34445,29 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             {
                 app.export_sel = true;
                 app.export_whole = false;
+                app.export_tracks = false;
             }
             if ui
                 .add(egui::RadioButton::new(
-                    !mode_sel && !mode_whole,
+                    !mode_sel && !mode_whole && !mode_tracks,
                     format!("Track {} (selected)", app.selected + 1),
                 ))
                 .clicked()
             {
                 app.export_sel = false;
                 app.export_whole = false;
+                app.export_tracks = false;
+            }
+            if ui
+                .add(egui::RadioButton::new(
+                    mode_tracks,
+                    "Every track (one file per track)",
+                ))
+                .clicked()
+            {
+                app.export_sel = false;
+                app.export_whole = false;
+                app.export_tracks = true;
             }
             if ui
                 .add(egui::RadioButton::new(mode_whole, "Whole project"))
@@ -34324,6 +34475,7 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             {
                 app.export_sel = false;
                 app.export_whole = true;
+                app.export_tracks = false;
             }
             if app.export_sel && n_sel == 0 {
                 ui.label(
@@ -34339,11 +34491,36 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                         .small(),
                 );
             }
+            if app.export_tracks {
+                ui.label(
+                    RichText::new("Every track that has clips: one file per track (track-1, track-2, ...) in the destination folder; empty tracks are skipped.")
+                        .weak()
+                        .small(),
+                );
+            }
             ui.add_space(6.0);
-            ui.label("Destination:");
+            ui.label(if app.export_tracks {
+                "Destination folder:"
+            } else {
+                "Destination:"
+            });
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut app.export_path).desired_width(290.0));
                 if ui.button("Browse…").on_hover_text("choose the destination file").clicked() {
+                    if app.export_tracks {
+                        // v212: the batch scope writes MANY files — the
+                        // picker asks for the FOLDER they share.
+                        let mut dlg = rfd::FileDialog::new()
+                            .set_title("Export folder (one file per track)");
+                        if let Some(d) = app.pick_dir("export") {
+                            dlg = dlg.set_directory(d);
+                        }
+                        if let Some(p) = dlg.pick_folder() {
+                            app.note_dir("export", &p);
+                            app.export_path = p.to_string_lossy().into_owned();
+                        }
+                        return;
+                    }
                     // No extension here — the Format dropdown adds it at
                     // export time (see `do_export`), so changing the format
                     // never means re-picking the destination.
@@ -55037,6 +55214,9 @@ mod tests {
                     let txt = t.galley.text();
                     if txt.contains("Current selection (")
                         || txt.ends_with(" (selected)")
+                        // exact (like "Whole project"): the weak
+                        // explanation label also starts with "Every track".
+                        || txt == "Every track (one file per track)"
                         || txt == "Whole project"
                     {
                         let local = t.galley.rect;
@@ -55063,7 +55243,7 @@ mod tests {
         (rows, dots)
     }
 
-    /// Dots anchored to each label row (row order: sel, track, whole).
+    /// Dots anchored to each label row (row order: sel, track, every-track, whole).
     fn v122_dots_per_row(rows: &[egui::Rect], dots: &[egui::Pos2]) -> Vec<usize> {
         rows.iter()
             .map(|r| {
@@ -55090,10 +55270,10 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         // Fresh app = track mode: only the Track row checked.
         let (rows, dots) = v122_radio_snapshot(&mut app, &ctx);
-        assert_eq!(rows.len(), 3, "all three scope rows painted");
+        assert_eq!(rows.len(), 4, "all four scope rows painted");
         assert_eq!(
             v122_dots_per_row(&rows, &dots),
-            vec![0, 1, 0],
+            vec![0, 1, 0, 0],
             "fresh state = track mode, one dot on the Track row"
         );
         // Selection mode: the bug painted [1,1,0] (double-checked pair).
@@ -55102,7 +55282,7 @@ mod tests {
         let (rows, dots) = v122_radio_snapshot(&mut app, &ctx);
         assert_eq!(
             v122_dots_per_row(&rows, &dots),
-            vec![1, 0, 0],
+            vec![1, 0, 0, 0],
             "selection mode must light ONLY the selection row"
         );
         // Whole mode.
@@ -55112,8 +55292,18 @@ mod tests {
         let (rows, dots) = v122_radio_snapshot(&mut app, &ctx);
         assert_eq!(
             v122_dots_per_row(&rows, &dots),
-            vec![0, 0, 1],
+            vec![0, 0, 0, 1],
             "whole mode must light ONLY the whole row"
+        );
+        // v212: per-track batch mode lights ONLY its own (third) row.
+        app.export_whole = false;
+        app.export_tracks = true;
+        frame(&mut app, &ctx, vec![]);
+        let (rows, dots) = v122_radio_snapshot(&mut app, &ctx);
+        assert_eq!(
+            v122_dots_per_row(&rows, &dots),
+            vec![0, 0, 1, 0],
+            "per-track mode must light ONLY the Every-track row"
         );
     }
 
@@ -55141,7 +55331,7 @@ mod tests {
         let (rows, dots) = v122_radio_snapshot(&mut app, &ctx);
         assert_eq!(
             v122_dots_per_row(&rows, &dots),
-            vec![0, 1, 0],
+            vec![0, 1, 0, 0],
             "after the click the Track row is the only checked radio"
         );
         // Track -> whole -> selection round trip.
@@ -55153,6 +55343,9 @@ mod tests {
 
     /// R3: every clicked arm sets BOTH bools — 3 starting modes × 3 rows,
     /// each click lands exactly that radio's (export_sel, export_whole).
+    /// v212 retarget: FOUR rows and three scope bools (the track-scope
+    /// state is the all-false triple) — every arm sets ALL THREE, so no
+    /// two scopes can ever read lit together.
     #[test]
     fn v122_export_radio_click_matrix_sets_both_bools() {
         let mut app = headless_app("v122matrix");
@@ -55160,55 +55353,232 @@ mod tests {
         app.show_export = true;
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        type Case = ((bool, bool), [(&'static str, (bool, bool)); 3]);
-        let cases: [Case; 3] = [
-            // from track (0,0):
-            (
-                (false, false),
-                [
-                    ("Current selection (", (true, false)),
-                    (" (selected)", (false, false)),
-                    ("Whole project", (false, true)),
-                ],
-            ),
-            // from selection (1,0):
-            (
-                (true, false),
-                [
-                    ("Current selection (", (true, false)),
-                    (" (selected)", (false, false)),
-                    ("Whole project", (false, true)),
-                ],
-            ),
-            // from whole (0,1):
-            (
-                (false, true),
-                [
-                    ("Current selection (", (true, false)),
-                    (" (selected)", (false, false)),
-                    ("Whole project", (false, true)),
-                ],
-            ),
+        type Triple = (bool, bool, bool);
+        let sel: Triple = (true, false, false);
+        let trk: Triple = (false, false, false);
+        let bat: Triple = (false, false, true);
+        let whl: Triple = (false, true, false);
+        let clicks: [(&'static str, Triple); 4] = [
+            ("Current selection (", sel),
+            (" (selected)", trk),
+            ("Every track (one file per track)", bat),
+            ("Whole project", whl),
         ];
-        for (start, clicks) in cases {
+        for start in [trk, sel, whl, bat] {
             for (needle, want) in clicks {
                 app.export_sel = start.0;
                 app.export_whole = start.1;
+                app.export_tracks = start.2;
                 frame(&mut app, &ctx, vec![]);
-                if needle == "Whole project" {
-                    // exact: the weak explanation label ("Whole project =
-                    // every sounding track…") contains the same words.
+                if needle == "Whole project" || needle.starts_with("Every track") {
+                    // exact: the weak explanation labels ("Whole project =
+                    // every sounding track…", "Every track that has
+                    // clips: …") contain the same words.
                     click_last_exact(&mut app, &ctx, needle);
                 } else {
                     click_last(&mut app, &ctx, needle);
                 }
                 assert_eq!(
-                    (app.export_sel, app.export_whole),
+                    (app.export_sel, app.export_whole, app.export_tracks),
                     want,
                     "start {start:?} + click {needle:?}"
                 );
             }
         }
+    }
+
+    // ---- v212: EXPORT "Every track" batch scope ----------------------
+
+    /// v212 helper: one impulse asset, clips on `tracks` (pos 1200*k),
+    /// destination field + per-track scope armed — the whole do_export
+    /// preamble minus the click (the pins drive the REAL button seam).
+    fn v212_batch_setup(app: &mut App, path: &std::path::Path, tracks: &[usize]) {
+        use std::sync::Arc;
+        app.sample_rate = 48_000;
+        clear_canvas(app);
+        app.assets.clear();
+        let mut d = vec![0.0f32; 2400];
+        d[0] = 1.0;
+        app.assets.push(Asset::audio(
+            0,
+            "tick".into(),
+            std::path::PathBuf::from("tick.wav"),
+            Arc::from(d),
+            false,
+        ));
+        for (k, &t) in tracks.iter().enumerate() {
+            app.arr.tracks[t]
+                .lanes[0]
+                .clips
+                .push(Clip::new(0, 1200 * k as u64));
+        }
+        app.export_path = path.to_string_lossy().into_owned();
+        app.export_sel = false;
+        app.export_whole = false;
+        app.export_tracks = true;
+    }
+
+    /// v212 helper: poll for the finished-export echo (v34/v181 drain
+    /// pattern — the worker reports through the event queue).
+    fn v212_batch_wait(app: &mut App, contains: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.drain_events();
+            if app.status.contains(contains) || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// v212 helper: PCM16 mono WAV (44-byte canonical header) → f32.
+    fn v212_wav_samples(path: &std::path::Path) -> Vec<f32> {
+        let bytes = std::fs::read(path).expect("wav bytes");
+        bytes[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|w| i16::from_le_bytes([w[0], w[1]]) as f32 / 32767.0)
+            .collect()
+    }
+
+    /// AC2 + AC5: three sounding tracks (1, 3, 16 — 1-based) → EXACTLY
+    /// three files named for their tracks, each the FULL project length
+    /// (the render_track law: silence-padded past the last clip), the
+    /// impulse at the clip's pos (per-track placement), non-silent;
+    /// empty tracks are skipped and the count + v181 duration tail ride
+    /// the echo.
+    #[test]
+    fn v212_export_tracks_one_file_per_sounding_track() {
+        let mut app = headless_app("v212batch");
+        let out = std::env::temp_dir()
+            .join("sp-uity-v212batch")
+            .join("out");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        v212_batch_setup(&mut app, &out, &[0, 2, 15]);
+        let proj_len = app.total_len() as usize;
+        app.do_export();
+        v212_batch_wait(&mut app, "exported");
+        assert!(
+            app.status.contains("exported 3 track(s)")
+                && app.status.contains(&format!(
+                    "\u{b7} {} empty skipped",
+                    app.n_tracks - 3
+                ))
+                && app.status.ends_with(" s"),
+            "echo shape (count · skip · duration): {}",
+            app.status
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["track-1.wav", "track-16.wav", "track-3.wav"],
+            "exactly one file per sounding track, named track-<N>"
+        );
+        for (name, at) in [
+            ("track-1.wav", 0usize),
+            ("track-3.wav", 1200usize),
+            ("track-16.wav", 2400usize),
+        ] {
+            let got = v212_wav_samples(&out.join(name));
+            assert_eq!(got.len(), proj_len, "{name}: full project length");
+            assert!(
+                (got[at] - 1.0).abs() < 0.01,
+                "{name}: impulse at clip pos (per-track render)"
+            );
+            assert!(got.iter().any(|v| v.abs() > 0.5), "{name} must not be silent");
+        }
+    }
+
+    /// AC3: in batch mode the destination field is a FOLDER. A file path
+    /// typed out of habit exports into its PARENT folder; an empty field
+    /// falls back to the project folder (v34 R9 default, folder form).
+    /// Production law: the stem seam is the sanitized one.
+    #[test]
+    fn v212_export_tracks_folder_fallbacks() {
+        // (a) typed file path → parent folder, 1-based track numbers.
+        let mut app = headless_app("v212fold");
+        let out = std::env::temp_dir()
+            .join("sp-uity-v212fold")
+            .join("out");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        v212_batch_setup(&mut app, &out.join("mix.wav"), &[5]);
+        app.do_export();
+        v212_batch_wait(&mut app, "exported");
+        assert!(
+            out.join("track-6.wav").exists(),
+            "a typed FILE path must export into its folder: {}",
+            app.status
+        );
+        assert!(
+            !out.join("mix.wav").exists(),
+            "the typed name is a hint, never a written file"
+        );
+        // (b) empty field → the project folder.
+        app.proj_name = "batch212".into();
+        app.export_path = String::new();
+        let proj_dir = app.projects_dir().join("batch212");
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        app.do_export();
+        v212_batch_wait(&mut app, "exported");
+        assert!(
+            proj_dir.join("track-6.wav").exists(),
+            "empty destination = the project folder: {}",
+            app.status
+        );
+        // Production seam law (prod boundary — the needle lives only in
+        // prod, so the literal cannot self-match from the test region):
+        // exactly ONE sanitized track-stem call site.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let n = prod
+            .match_indices("sanitize_name(&format!(\"track-{}\"")
+            .count();
+        assert_eq!(n, 1, "exactly one sanitized track-stem seam, saw {n}");
+    }
+
+    /// AC1 UI half: entering the batch scope switches the destination
+    /// prompt to the FOLDER wording and paints the explanation; leaving
+    /// the scope takes both back (the field is a file again).
+    #[test]
+    fn v212_export_tracks_destination_label_switch() {
+        let mut app = headless_app("v212label");
+        clear_canvas(&mut app);
+        app.show_export = true;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at(&mut app, &ctx, "Destination:").is_some());
+        assert!(galley_at(&mut app, &ctx, "Destination folder:").is_none());
+        click_last_exact(&mut app, &ctx, "Every track (one file per track)");
+        assert!(
+            !app.export_sel && !app.export_whole && app.export_tracks,
+            "the fourth row arms the batch scope only"
+        );
+        assert!(
+            galley_at(
+                &mut app,
+                &ctx,
+                "Every track that has clips: one file per track (track-1, track-2, ...) in the destination folder; empty tracks are skipped."
+            )
+            .is_some(),
+            "the batch explanation paints with its scope"
+        );
+        assert!(
+            galley_at(&mut app, &ctx, "Destination folder:").is_some(),
+            "batch mode re-labels the destination as a folder"
+        );
+        click_last_exact(&mut app, &ctx, "Whole project");
+        assert!(
+            galley_at(&mut app, &ctx, "Destination:").is_some()
+                && galley_at(&mut app, &ctx, "Destination folder:").is_none(),
+            "leaving batch mode restores the file prompt"
+        );
     }
 
     // ---- v50 R2: clip-extension paints silence, not stretched content ----
