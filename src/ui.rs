@@ -6323,23 +6323,22 @@ impl App {
     }
 
     /// User height for track `t` (clamped to the lane floor and a sane max).
+    ///
+    /// AUDIT (v208, t_f660f6bc): production keeps exactly ONE call site —
+    /// the arrangement separator-resize drag, the only EXPLICIT user
+    /// height gesture. Retired with this law: the lane-grow seam (it
+    /// inflated the row when recording/fan-out added child lanes) and
+    /// `do_remove_lane`'s symmetric shrink — a lane-count change now
+    /// NEVER moves the user's height; the lanes divide the fixed row
+    /// (`lh = track_h(t) / nl` at paint time). The floor clamp below
+    /// (mirrored inside `track_h`) is the ONE sanctioned growth: a
+    /// pathological lane pile-up raises the row to exactly
+    /// `lanes × LANE_MIN_H` so every lane stays clickable. Law pinned by
+    /// ui::tests::v208_set_track_h_caller_audit.
     fn set_track_h(&mut self, t: usize, h: f32) {
         let floor = (self.arr.tracks[t].lanes.len().max(1) as f32 * LANE_MIN_H).max(TRACK_MIN_H);
         if let Some(s) = self.trk_height.get_mut(t) {
             *s = h.clamp(floor, 1600.0);
-        }
-    }
-
-    /// A new child lane must NOT shrink the lanes above it: grow the track
-    /// by one old-lane height so every lane keeps the height it had.
-    fn grow_for_lanes(&mut self, t: usize, old_lanes: usize) {
-        let old_lanes = old_lanes.max(1);
-        let new = self.arr.tracks[t].lanes.len().max(1);
-        if new > old_lanes {
-            let per = self.track_h(t) / old_lanes as f32;
-            let want = new as f32 * per;
-            let cur = self.trk_height.get(t).copied().unwrap_or(0.0);
-            self.set_track_h(t, cur.max(want));
         }
     }
 
@@ -7197,7 +7196,6 @@ impl App {
             .min(self.n_tracks - 1);
         let pos = self.backend.engine.pos();
         let mut sel: Vec<(usize, usize, usize)> = Vec::new();
-        let mut base_lanes: HashMap<usize, usize> = HashMap::new();
         // v0.15 bug hunt: asset ids inside the clipboard are kept in sync
         // with the table by remove_asset_at's remap; paste trusts it.
         for it in &cb.items {
@@ -7208,9 +7206,6 @@ impl App {
                 .map(|a| a.samples())
                 .unwrap_or(0);
             let span = it.pre_pad + it.play_len.unwrap_or(alen.saturating_sub(it.cut)).max(1);
-            let nl0 = *base_lanes
-                .entry(t)
-                .or_insert(self.arr.tracks[t].lanes.len());
             let lane = self.arr.place_auto(
                 t,
                 Clip {
@@ -7227,7 +7222,6 @@ impl App {
                 span,
                 &arr_alen(&self.assets, self.sample_rate),
             );
-            self.grow_for_lanes(t, nl0);
             let li = self.arr.tracks[t].lanes[lane].clips.len() - 1;
             sel.push((t, lane, li));
         }
@@ -9473,14 +9467,12 @@ impl App {
         ));
         self.last_auto_asset = Some(id); // v34 R1
         let pos = snap_start(start, self.snap_unit());
-        let nl0 = self.arr.tracks[i].lanes.len();
         let lane = self.arr.place_auto(
                 i,
                 Clip::new(id, pos),
                 len as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
-        self.grow_for_lanes(i, nl0);
         if let Some(f) = self.rack.first_mut() {
             f.rescan();
         }
@@ -10000,7 +9992,6 @@ impl App {
         let grid = self.drum.grid.clone();
         let pads: Vec<(Option<usize>, bool)> =
             self.kit(t).iter().map(|p| (p.asset, p.muted)).collect();
-        let nl0 = self.arr.tracks[t].lanes.len();
         let mut n = 0usize;
         // v52 R3: hits that could NOT stamp (pad silent/muted) must be
         // counted and explained, not dropped in silence.
@@ -10048,7 +10039,6 @@ impl App {
             return;
         }
         self.drum_commit_note = None;
-        self.grow_for_lanes(t, nl0);
         self.push_project();
         // v52 R3: make the result impossible to miss — the target track
         // becomes the selected track and every freshly stamped clip is
@@ -12401,7 +12391,6 @@ impl App {
         ));
         self.last_auto_asset = Some(id); // v34 R1: newest curve = overwrite fallback
         let pos = snap_start(self.backend.engine.pos(), self.snap_unit());
-        let nl0 = self.arr.tracks[track].lanes.len();
         let lane = self
             .arr
             .place_auto(
@@ -12410,7 +12399,6 @@ impl App {
                 auto.len_samples as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
-        self.grow_for_lanes(track, nl0);
         if let Some(f) = self.rack.first_mut() {
             f.rescan();
         }
@@ -12688,9 +12676,7 @@ impl App {
         self.assets
             .push(Asset::midi(id, name.clone(), path, pat, false));
         let pos = snap_start(start, self.snap_unit());
-        let nl0 = self.arr.tracks[t].lanes.len();
         let lane = self.arr.place_auto(t, Clip::new(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
-        self.grow_for_lanes(t, nl0);
         // Re-scan so the rack shows the new file instantly.
         if let Some(f) = self.rack.first_mut() {
             f.rescan();
@@ -15949,14 +15935,12 @@ impl App {
             .push(Asset::midi(id, name.clone(), path, pat, false));
         let pos = snap_start(self.backend.engine.pos(), self.snap_unit());
         let track = track.min(self.n_tracks - 1);
-        let nl0 = self.arr.tracks[track].lanes.len();
         let lane = self.arr.place_auto(
             track,
             Clip::new(id, pos),
             len,
             &arr_alen(&self.assets, self.sample_rate),
         );
-        self.grow_for_lanes(track, nl0);
         if let Some(f) = self.rack.first_mut() {
             f.rescan();
         }
@@ -19362,14 +19346,12 @@ impl App {
         } else {
             at
         };
-        let nl0 = self.arr.tracks[track].lanes.len();
         let lane = self.arr.place_auto(
             track,
             Clip::new(id, pos),
             len,
             &arr_alen(&self.assets, self.sample_rate),
         );
-        self.grow_for_lanes(track, nl0);
         self.push_project();
         self.status = format!(
             "track {}: {} · clip in lane {}",
@@ -29982,7 +29964,6 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             .clicked()
         {
             app.arr.add_lane(t);
-            app.grow_for_lanes(t, nl);
             app.push_project();
             // v174 (TS-020): echo the new lane count.
             app.status = format!(
@@ -31949,14 +31930,12 @@ fn lane_row(
                         continue;
                     };
                     let id = ai as u32;
-                    let nl0 = app.arr.tracks[t].lanes.len();
                     let lane = app.arr.place_auto(
                         t,
                         Clip::new(id, pos),
                         app.asset_len(id),
                         &arr_alen(&app.assets, app.sample_rate),
                     );
-                    app.grow_for_lanes(t, nl0);
                     let li = app
                         .arr
                         .tracks
@@ -36660,19 +36639,20 @@ impl App {
     }
 
     /// v170: the ONLY live caller of `arr.remove_lane` (pin-enforced).
-    /// Geometry bookkeeping is the pre-v170 call-site rule, unchanged:
-    /// the strip height shrinks by exactly one lane's share. `never`
-    /// persists the checkbox verdict before the removal echo.
+    /// v208 (t_f660f6bc): the pre-v170 geometry rule ("the strip height
+    /// shrinks by exactly one lane's share") is RETIRED — symmetric with
+    /// the retired lane-grow law: a lane-count change never moves the
+    /// user's height; the remaining lanes simply divide the same fixed
+    /// row. `never` persists the checkbox verdict before the removal
+    /// echo.
     fn do_remove_lane(&mut self, t: usize, never: bool) {
         let nl = self.arr.tracks[t].lanes.len();
         if nl <= 1 {
             return; // base lane only — nothing to remove
         }
-        let per = self.track_h(t) / nl as f32;
         if !self.arr.remove_lane(t, nl - 1) {
             return;
         }
-        self.set_track_h(t, per * (nl - 1).max(1) as f32);
         if never {
             self.lane_rm_never_warn = true;
             self.save_config();
@@ -37676,21 +37656,24 @@ mod tests {
     }
 
     #[test]
-    fn new_lane_duplicates_a_lanes_height() {
-        // The child lane must not steal room from the parent: the track
-        // grows by one old-lane height so every lane keeps its size.
+    fn v208_lanes_share_the_users_height() {
+        // v208 re-target of `new_lane_duplicates_a_lanes_height`: the old
+        // grow law ("a child lane grows the track by one old-lane height")
+        // is RETIRED — recording must not override the user's size. The
+        // lanes share whatever the user set; an explicit resize still
+        // clamps to the (lane-count-aware) floor.
         let mut app = headless_app("grow");
         app.set_track_h(0, 200.0);
         app.arr.tracks[0].add_lane();
-        app.grow_for_lanes(0, 1);
-        assert_eq!(app.track_h(0), 400.0, "two lanes at the old lane height");
+        app.arr.tracks[0].add_lane();
+        assert_eq!(app.track_h(0), 200.0, "three lanes share the user's 200");
         // One number for the family: the lanes share whatever the user sets.
         app.set_track_h(0, 120.0);
         assert_eq!(app.track_h(0), 120.0);
-        // ... but never below the track floor (two squeeze-able lanes
-        // still can't shrink the block under TRACK_MIN_H).
+        // ... and never below the floor of the lane count in play (3
+        // squeeze-able lanes floor at 3 × LANE_MIN_H).
         app.set_track_h(0, 40.0);
-        assert_eq!(app.track_h(0), TRACK_MIN_H);
+        assert_eq!(app.track_h(0), 3.0 * LANE_MIN_H, "clamped to the 3-lane floor");
     }
 
     #[test]
@@ -77575,5 +77558,120 @@ mod tests {
             tips.iter().any(|t| t.contains("unbound") && t.contains("Home")),
             "an unbound slot says so and names the default instead of promising a key: {tips:?}"
         );
+    }
+
+    // ---- v208 (t_f660f6bc): the track height belongs to the user ----
+    // LAW: a lane-count change NEVER changes a track's user-set height;
+    // the lanes divide the fixed row (lh = track_h / nl). Only the
+    // separator-resize drag may call set_track_h, and the LANE_MIN_H
+    // floor valve inside track_h is the sole sanctioned growth.
+
+    #[test]
+    fn v208_record_take_keeps_user_height() {
+        // AC1: a take that FORCES a new child lane (lane 0 occupied at
+        // that span) must not inflate the user's track height.
+        let mut app = headless_app("v208take");
+        app.sample_rate = 48_000;
+        app.auto_quantize = false;
+        app.rack.clear(); // dirty-asset path: no WAV writes
+        // A resident clip fills lane 0 so place_auto must spill a child.
+        let rid = app.assets.len() as u32;
+        app.assets.push(Asset::audio(
+            rid,
+            "resident".into(),
+            std::path::PathBuf::new(),
+            Arc::from(vec![0.25f32; 4800]),
+            false,
+        ));
+        app.arr.insert(0, 0, Clip::new(rid, 0));
+        app.set_track_h(0, 300.0);
+        let h0 = app.track_h(0);
+        let lanes0 = app.arr.tracks[0].lanes.len();
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at: 0,
+            data: Arc::from(vec![0.5f32; 2400]),
+            preview: false,
+            device: Some("system:capture_1".into()),
+        });
+        assert_eq!(app.arr.tracks[0].lanes.len(), lanes0 + 1, "overlap forced a child lane");
+        assert_eq!(app.track_h(0), h0, "RECORDING must not touch the user's track height");
+        let per_lane: Vec<usize> =
+            app.arr.tracks[0].lanes.iter().map(|l| l.clips.len()).collect();
+        assert_eq!(per_lane[1], 1, "the take landed in the new child lane");
+        let lh = app.track_h(0) / app.arr.tracks[0].lanes.len() as f32;
+        assert!(lh >= LANE_MIN_H, "every lane still clears the floor: {lh}");
+    }
+
+    #[test]
+    fn v208_fanout_takes_keep_user_height() {
+        // AC1 (fan-out half): three overlapping takes take three lanes —
+        // the row stays exactly what the user configured.
+        let mut app = headless_app("v208fanout");
+        app.sample_rate = 48_000;
+        app.auto_quantize = false;
+        app.rack.clear();
+        app.set_track_h(0, 300.0);
+        let h0 = app.track_h(0);
+        for d in 1..=3 {
+            app.handle_evt(crate::audio::Evt::Take {
+                track: 0,
+                at: 0,
+                data: Arc::from(vec![0.5f32; 2400]),
+                preview: false,
+                device: Some(format!("system:capture_{d}")),
+            });
+        }
+        assert_eq!(app.arr.tracks[0].lanes.len(), 3, "each overlapping take took its own lane");
+        assert_eq!(app.track_h(0), h0, "fan-out must not inflate the user's track height");
+        let per_lane: Vec<usize> =
+            app.arr.tracks[0].lanes.iter().map(|l| l.clips.len()).collect();
+        assert!(per_lane.iter().all(|&n| n == 1), "one clip per lane: {per_lane:?}");
+        let lh = app.track_h(0) / 3.0;
+        assert!(lh >= LANE_MIN_H, "three lanes still clear the floor: {lh}");
+    }
+
+    #[test]
+    fn v208_lane_removal_keeps_user_height() {
+        // Symmetry half of the law: removing a child lane must not shrink
+        // the row either — lanes re-divide the same fixed height.
+        let mut app = headless_app("v208rmlane");
+        app.arr.tracks[0].add_lane();
+        app.arr.tracks[0].add_lane();
+        app.set_track_h(0, 300.0);
+        app.request_lane_removal(0); // last child empty -> v170 direct path
+        assert_eq!(app.arr.tracks[0].lanes.len(), 2, "child lane removed");
+        assert_eq!(app.track_h(0), 300.0, "removing a lane must not shrink the user's height");
+    }
+
+    #[test]
+    fn v208_floor_valve_is_the_only_growth() {
+        // AC2: a pathological lane pile-up may raise the row ONLY to the
+        // LANE_MIN_H floor — exactly, no more (grow_for_lanes amplified
+        // growth is retired).
+        let mut app = headless_app("v208valve");
+        app.set_track_h(0, 100.0);
+        for _ in 0..4 {
+            app.arr.tracks[0].add_lane();
+        }
+        let want = (5.0 * LANE_MIN_H).max(TRACK_MIN_H);
+        assert_eq!(app.track_h(0), want, "the floor valve reports the FLOOR, nothing else");
+        let lh = app.track_h(0) / 5.0;
+        assert!(lh >= LANE_MIN_H, "lanes clear the floor by construction: {lh}");
+    }
+
+    #[test]
+    fn v208_set_track_h_caller_audit() {
+        // AC4 as a LAW pin: production keeps exactly ONE set_track_h call
+        // site (the separator-resize drag) and grow_for_lanes is gone.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
+        assert!(
+            !prod.contains("grow_for_lanes"),
+            "the lane-grow seam must be gone from production (v208 law)"
+        );
+        let n = prod.match_indices(".set_track_h(").count();
+        assert_eq!(n, 1, "only the separator-resize drag may set the height, saw {n}");
+        assert!(prod.contains("AUDIT (v208)"), "the caller audit comment must live above set_track_h");
     }
 }
