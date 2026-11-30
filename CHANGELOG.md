@@ -113,6 +113,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **What you watched is what got recorded.** The live recording ghost
+  moved correctly — and then the committed clip came up SHORTER and
+  sometimes LATER than the bar you had just watched: auto-quantize
+  silently deleted the take's leading and trailing silence (seconds of
+  it), and snap-on placement shifted the clip off the ghost's start by
+  up to half a grid line. Now the ghost's promise is honored exactly:
+  with auto-quantize off the clip lands at the arm position with the
+  full captured length (snap never moves a recorded take), and with
+  auto-quantize on the take's first transient still lands on the grid
+  but the tail you watched is never trimmed — both edges of the clip
+  agree with the ghost within one grid line.
 - **Recording one device lands one clip — unused inputs stay silent
   ghosts no more.** With several inputs connected but only one carrying
   signal, a live take became MULTIPLE clips: every connected-but-unused
