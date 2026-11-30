@@ -18923,7 +18923,28 @@ impl App {
 
     /// A finished take becomes: optional content quantize → WAV into the
     /// primary rack folder (when set) → asset → clip placed at the take's
-    /// start position, snapped to the snap grid.
+    /// start position.
+    //
+    // v201 GHOST↔COMMIT CONTRACT (t_8dc61b94 — what the live ghost
+    // promises, and this pipeline is the only place it is paid out):
+    // the ghost previews the RAW CAPTURE SPAN — start = the arm position
+    // `at`, length = the frames captured — accurate to pump latency
+    // (≤ ~150 ms; the RT/pump frame math is exact, pinned by
+    // audio::tests::v201_ghost_fan_stream_equals_committed_take). The
+    // commit honors that span at BOTH edges:
+    // - auto-quantize OFF: EXACT — raw `at`, untouched buffer. Snap never
+    //   moves a recorded take (snap governs drags/drops; pins:
+    //   v201_ghost_match_commit_*).
+    // - auto-quantize ON (the explicit grid opt-in): content re-grids via
+    //   quantize::quantize_take — first transient onto the nearest grid
+    //   line, the take's TAIL NEVER TRIMMED — and placement snaps to the
+    //   grid. Every clip edge then agrees with the ghost's final extent
+    //   within ONE grid line, grow-side only (v201_auto_quantize_no_
+    //   silent_shrink). A pre-fix quantize_asset here deleted seconds of
+    //   trailing silence the user had just watched — the reported
+    //   "committed clip is shorter than the preview"; manual
+    //   transform_asset keeps that trim law, only RECORDING honors the
+    //   ghost.
     fn take_pipeline(
         &mut self,
         track: usize,
@@ -18936,7 +18957,9 @@ impl App {
             return;
         }
         let data = if self.auto_quantize {
-            match quantize::quantize_asset(&data, self.sample_rate, self.q_unit()) {
+            // v201: record-time law — re-grid the head, NEVER trim the tail
+            // (the ghost showed the whole capture; see the contract above).
+            match quantize::quantize_take(&data, self.q_unit()) {
                 Some(q) => Arc::from(q),
                 None => data,
             }
@@ -18990,7 +19013,15 @@ impl App {
         let len = data.len() as u64;
         self.assets.push(Asset::audio(id, name, path, data, dirty));
         self.sel_asset = Some(id as usize);
-        let pos = snap_start(at, self.snap_unit());
+        // v201: placement honors the ghost. Without the grid opt-in the
+        // clip lands EXACTLY where the ghost painted (snap governs drags,
+        // not a recorded take); with auto-quantize ON, placement stays on
+        // the snap grid so the re-gridded content keeps its on-grid law.
+        let pos = if self.auto_quantize {
+            snap_start(at, self.snap_unit())
+        } else {
+            at
+        };
         let nl0 = self.arr.tracks[track].lanes.len();
         let lane = self.arr.place_auto(
             track,
