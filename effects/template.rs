@@ -31,7 +31,11 @@
 // effect can grow without breaking older hosts:
 //   * v2 — sidechain key. Export `slooper_effect_info_v2`; the real work
 //     moves to `process_sc(state, input, params, sc)`, where `sc` is the
-//     key signal other tracks route to this strip (0.0 when nothing is).
+//     key row for THIS SLOT: sources picked on the effect itself (chain
+//     window "listen") feed it exclusively, else the strip's sidechain
+//     bus (0.0 when nothing is routed). Mono SC effects export the pure
+//     v2 shape (process_sc WITHOUT process_st) — that is what flags the
+//     slot as listen-capable.
 //   * v3 — stereo pair. Export `slooper_effect_info_v3`; the real work
 //     moves to `process_st(state, l, r, params, sc, out_r)`: return LEFT,
 //     write RIGHT through `out_r`. Your output pair survives to the track

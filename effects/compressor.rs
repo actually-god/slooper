@@ -15,6 +15,12 @@
 // With threshold at 0 dB the unit is an exact pass-through, so it can
 // sit on any chain while you set it up.
 //
+// v207 (MIX-SC-3): the detector follows (1-amt)*|input| + amt*|key|,
+// where `key` is this slot's sidechain row and `ext sc` (0..1) is the
+// blend. With sources picked on the slot (chain window, "listen") the
+// key is EXCLUSIVELY those tracks (docs/SIDECHAIN.md § per-consumer);
+// amt = 0 keeps the detector path untouched — bit-exact pre-v207.
+//
 // ---------------------------------------------------------------------------
 // The five pieces of a slooper effect: include!("effect_api.rs"), a state
 // struct, create/process/destroy, a DESC descriptor, the entry point.
@@ -37,8 +43,9 @@ const P_RATIO: usize = 1;     // 1..24
 const P_ATTACK: usize = 2;    // 0.1..50 ms
 const P_RELEASE: usize = 3;   // 10..800 ms
 const P_KNEE: usize = 4;      // 0..24 dB
-const P_MAKEUP: usize = 5;    // 0..4 linear
-const P_MIX: usize = 6;       // 0..1 dry/wet
+const P_MAKEUP: usize = 5;   // 0..4 linear
+const P_MIX: usize = 6;      // 0..1 dry/wet
+const P_EXT_SC: usize = 7;   // 0..1 detector key blend (v207, appended)
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     Box::into_raw(Box::new(Compressor { sr: sample_rate.max(1.0), env: 0.0 }))
@@ -59,6 +66,22 @@ fn db(x: f32) -> f32 {
 }
 
 extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const f32) -> f32 {
+    run(state, input, params, 0.0)
+}
+
+/// v2 entry (v207): `sc` is this slot's sidechain row — the per-instance
+/// source feed (docs/SIDECHAIN.md § per-consumer). `ext sc` blends it
+/// into the detector; at 0 this is bit-identical to the v1 path.
+extern "C" fn process_sc(
+    state: *mut core::ffi::c_void,
+    input: f32,
+    params: *const f32,
+    sc: f32,
+) -> f32 {
+    run(state, input, params, sc)
+}
+
+fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -> f32 {
     if state.is_null() {
         return input;
     }
@@ -71,9 +94,12 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     let knee = unsafe { *params.add(P_KNEE) }.clamp(0.0, 24.0);
     let makeup = unsafe { *params.add(P_MAKEUP) }.clamp(0.0, 4.0) as f64;
     let mix = unsafe { *params.add(P_MIX) }.clamp(0.0, 1.0);
+    let amt = unsafe { *params.add(P_EXT_SC) }.clamp(0.0, 1.0);
 
     // Threshold 0 dB with makeup at unity = pass-through (skip the maths).
-    if threshold >= -0.01 && (makeup - 1.0).abs() < 0.01 {
+    // With an external key blended (amt > 0) the KEY can drive reduction
+    // even at 0 dB threshold, so the skip must stay amt-only.
+    if threshold >= -0.01 && (makeup - 1.0).abs() < 0.01 && amt <= 0.0 {
         st.env = 0.0;
         return input;
     }
@@ -83,9 +109,17 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
 
     // --- detector: one-pole peak follower, attack on rising, release on
     // falling. Coefficients are time constants at the current sample rate.
+    // v207: `ext sc` blends the follower target toward the slot's key row;
+    // amt = 0 leaves the original target expression untouched (bit-exact).
     let a = (-(1.0 / (attack as f64 * 0.001 * sr))).exp() as f32;
     let r = (-(1.0 / (release as f64 * 0.001 * sr))).exp() as f32;
     let target = x.abs();
+    let target = if amt > 0.0 {
+        let key = if sc.is_finite() { sc.abs() } else { 0.0 };
+        target + (key - target) * amt
+    } else {
+        target
+    };
     let k = if target > st.env { a } else { r };
     st.env = target + (st.env - target) * k;
     if !st.env.is_finite() {
@@ -116,7 +150,7 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     }
 }
 
-static PARAMS: [EffectParamV1; 7] = [
+static PARAMS: [EffectParamV1; 8] = [
     EffectParamV1 { label: c"threshold".as_ptr(), min: -60.0, max: 0.0, default: -18.0 },
     EffectParamV1 { label: c"ratio".as_ptr(), min: 1.0, max: 24.0, default: 4.0 },
     EffectParamV1 { label: c"attack ms".as_ptr(), min: 0.1, max: 50.0, default: 5.0 },
@@ -124,6 +158,7 @@ static PARAMS: [EffectParamV1; 7] = [
     EffectParamV1 { label: c"knee dB".as_ptr(), min: 0.0, max: 24.0, default: 6.0 },
     EffectParamV1 { label: c"makeup".as_ptr(), min: 0.0, max: 4.0, default: 1.3 },
     EffectParamV1 { label: c"mix".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
+    EffectParamV1 { label: c"ext sc".as_ptr(), min: 0.0, max: 1.0, default: 0.0 },
 ];
 
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
@@ -131,19 +166,33 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     name: c"Compressor".as_ptr(),
     author: c"slooper".as_ptr(),
     description:
-        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through.".as_ptr(),
-    n_params: 7,
+        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen).".as_ptr(),
+    n_params: 8,
     params: PARAMS.as_ptr(),
     create,
     destroy,
     process,
 };
 
+pub static DESC2: EffectInfoV2 = EffectInfoV2 {
+    abi: SLOOPER_EFFECT_ABI_V2,
+    name: c"Compressor".as_ptr(),
+    author: c"slooper".as_ptr(),
+    description:
+        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen).".as_ptr(),
+    n_params: 8,
+    params: PARAMS.as_ptr(),
+    create,
+    destroy,
+    process,
+    process_sc,
+};
+
 // ---------------------------------------------------------------------------
 // PARAM DISPLAY METADATA (ABI v4). Units drive the auto window + v53 kit
 // tooltips; steps/pickers mirror the quantization `process` already applies.
 // ---------------------------------------------------------------------------
-static META: [ParamMetaV1; 7] = [
+static META: [ParamMetaV1; 8] = [
     ParamMetaV1 { unit: SLOOPER_UNIT_DB, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_TIMES, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_MS, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
@@ -151,6 +200,7 @@ static META: [ParamMetaV1; 7] = [
     ParamMetaV1 { unit: SLOOPER_UNIT_DB, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_TIMES, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
+    ParamMetaV1 { unit: SLOOPER_UNIT_PERCENT, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
 ];
 
 pub static DESC4: EffectInfoV4 = EffectInfoV4 {
@@ -158,13 +208,16 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     name: c"Compressor".as_ptr(),
     author: c"slooper".as_ptr(),
     description:
-        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through.".as_ptr(),
-    n_params: 7,
+        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen).".as_ptr(),
+    n_params: 8,
     params: PARAMS.as_ptr(),
     create,
     destroy,
     process,
-    process_sc: None,
+    process_sc: Some(process_sc),
+    // Pure v2 SC shape (v207): no process_st — the loader flags this
+    // script sidechain-capable, which is what surfaces the per-slot
+    // "listen" picker (docs/SIDECHAIN.md § per-consumer).
     process_st: None,
     stereo: 0,
     set_sync: None,
@@ -174,6 +227,11 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
+}
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
+    &DESC2
 }
 
 #[no_mangle]

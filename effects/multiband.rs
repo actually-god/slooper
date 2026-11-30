@@ -6,9 +6,17 @@
 // Crossovers are Linkwitz-Riley (2nd-order Butterworth pairs) — the summed
 // output stays near flat, which is what mastering needs. Each band runs a
 // peak-envelope compressor/limiter; bands are recombined and trimmed.
+//
+// v207 (MIX-SC-3): `ext sc` (0..1) blends this slot's sidechain key row
+// into EVERY band detector: det = (1-amt)*|band| + amt*|key| — a single
+// external key ducks/maximises all three bands (standard ext-SC
+// multiband). Sources are picked per slot (chain window: listen,
+// docs/SIDECHAIN.md § per-consumer); amt = 0 is bit-exact pre-v207.
+// Pure v2 SC shape (process_sc, no process_st) so the loader flags this
+// script sidechain-capable and the slot picker appears.
 include!("effect_api.rs");
 
-const NPARAMS: usize = 14;
+const NPARAMS: usize = 15;
 // Crossovers
 const P_LO: usize = 0; //   40..800   Hz  low/mid
 const P_HI: usize = 1; //   1000..8000 Hz mid/high
@@ -23,8 +31,9 @@ const P_RATIO: usize = 8; // 1..12
 const P_ATT: usize = 9; //  0.05..50 ms
 const P_REL: usize = 10; // 5..800 ms
 const P_MIX: usize = 11; // 0..1
-const P_OUT: usize = 12; // 0..2
+const P_OUT: usize = 12; //  0..2
 const P_MODE: usize = 13; // 0..1 0 = compress down, 1 = maximise (limit up)
+const P_EXT_SC: usize = 14; // 0..1 band-detector key blend (v207, appended)
 
 /// A 2nd-order Butterworth section (low or high). Coefficients recomputed
 /// only when the crossover frequency moves.
@@ -107,8 +116,12 @@ struct Band {
 }
 
 impl Band {
-    fn run(&mut self, x: f64, thr: f64, ratio: f64, c_att: f64, c_rel: f64, maxim: bool) -> f64 {
+    /// `key`/`amt`: v207 external-key blend into this band's follower
+    /// target — (1-amt)*|x| + amt*|key|. amt = 0 keeps the |x| path
+    /// untouched (bit-exact pre-v207).
+    fn run(&mut self, x: f64, thr: f64, ratio: f64, c_att: f64, c_rel: f64, maxim: bool, key: f64, amt: f64) -> f64 {
         let a = x.abs();
+        let a = if amt > 0.0 { a + (key - a) * amt } else { a };
         if a > self.env {
             self.env += (a - self.env) * (1.0 - c_att);
         } else {
@@ -199,6 +212,21 @@ fn tc(ms: f64, sr: f64) -> f64 {
 }
 
 extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const f32) -> f32 {
+    run(state, input, params, 0.0)
+}
+
+/// v2 entry (v207): `sc` is this slot's sidechain row; `ext sc` blends
+/// it into all three band detectors.
+extern "C" fn process_sc(
+    state: *mut core::ffi::c_void,
+    input: f32,
+    params: *const f32,
+    sc: f32,
+) -> f32 {
+    run(state, input, params, sc)
+}
+
+fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -> f32 {
     if state.is_null() {
         return input;
     }
@@ -211,6 +239,8 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     let mix = unsafe { *params.add(P_MIX) } as f64;
     let out = unsafe { *params.add(P_OUT) } as f64;
     let maxim = (unsafe { *params.add(P_MODE) } as f64) > 0.5;
+    let amt = unsafe { *params.add(P_EXT_SC) }.clamp(0.0, 1.0) as f64;
+    let key = if amt > 0.0 && sc.is_finite() { sc.abs() as f64 } else { 0.0 };
 
     let x = input as f64;
     if !x.is_finite() {
@@ -252,9 +282,9 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
 
     // ---- per-band dynamics ------------------------------------------------
     let db2lin = |d: f32| (d as f64 * 0.05).exp2();
-    low = s.lo_env.run(low, db2lin(unsafe { *params.add(P_THR_LO) }), ratio, s.c_att, s.c_rel, maxim);
-    mid = s.mid_env.run(mid, db2lin(unsafe { *params.add(P_THR_MID) }), ratio, s.c_att, s.c_rel, maxim);
-    hi = s.hi_env.run(hi, db2lin(unsafe { *params.add(P_THR_HI) }), ratio, s.c_att, s.c_rel, maxim);
+    low = s.lo_env.run(low, db2lin(unsafe { *params.add(P_THR_LO) }), ratio, s.c_att, s.c_rel, maxim, key, amt);
+    mid = s.mid_env.run(mid, db2lin(unsafe { *params.add(P_THR_MID) }), ratio, s.c_att, s.c_rel, maxim, key, amt);
+    hi = s.hi_env.run(hi, db2lin(unsafe { *params.add(P_THR_HI) }), ratio, s.c_att, s.c_rel, maxim, key, amt);
 
     low *= unsafe { *params.add(P_GAIN_LO) } as f64;
     mid *= unsafe { *params.add(P_GAIN_MID) } as f64;
@@ -283,18 +313,35 @@ static PARAMS: [EffectParamV1; NPARAMS] = [
     EffectParamV1 { label: c"mix".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
     EffectParamV1 { label: c"out".as_ptr(), min: 0.0, max: 2.0, default: 1.0 },
     EffectParamV1 { label: c"maximise".as_ptr(), min: 0.0, max: 1.0, default: 0.0 },
+    EffectParamV1 { label: c"ext sc".as_ptr(), min: 0.0, max: 1.0, default: 0.0 },
 ];
+
+const DESC_TXT: &core::ffi::CStr =
+    c"Three-band dynamics (LR crossovers): independent compressor or maximiser per band with per-band gain. ext sc keys all band detectors from this slot's sidechain sources (chain window: listen).";
 
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
     abi: SLOOPER_EFFECT_ABI,
     name: c"Multiband".as_ptr(),
     author: c"slooper".as_ptr(),
-    description: c"Three-band dynamics (LR crossovers): independent compressor or maximiser per band with per-band gain.".as_ptr(),
+    description: DESC_TXT.as_ptr(),
     n_params: NPARAMS as u32,
     params: PARAMS.as_ptr(),
     create,
     destroy,
     process,
+};
+
+pub static DESC2: EffectInfoV2 = EffectInfoV2 {
+    abi: SLOOPER_EFFECT_ABI_V2,
+    name: c"Multiband".as_ptr(),
+    author: c"slooper".as_ptr(),
+    description: DESC_TXT.as_ptr(),
+    n_params: NPARAMS as u32,
+    params: PARAMS.as_ptr(),
+    create,
+    destroy,
+    process,
+    process_sc,
 };
 
 // ---------------------------------------------------------------------------
@@ -322,19 +369,22 @@ static META: [ParamMetaV1; NPARAMS] = [
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_TIMES, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: MODE_LABELS.0.as_ptr(), n_labels: 2 },
+    ParamMetaV1 { unit: SLOOPER_UNIT_PERCENT, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
 ];
 
 pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     abi: SLOOPER_EFFECT_ABI_V4,
     name: c"Multiband".as_ptr(),
     author: c"slooper".as_ptr(),
-    description: c"Three-band dynamics (LR crossovers): independent compressor or maximiser per band with per-band gain.".as_ptr(),
+    description: DESC_TXT.as_ptr(),
     n_params: NPARAMS as u32,
     params: PARAMS.as_ptr(),
     create,
     destroy,
     process,
-    process_sc: None,
+    process_sc: Some(process_sc),
+    // Pure v2 SC shape (v207): no process_st — the loader flags this
+    // script sidechain-capable, which surfaces the per-slot picker.
     process_st: None,
     stereo: 0,
     set_sync: None,
@@ -344,6 +394,11 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
+}
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
+    &DESC2
 }
 
 #[no_mangle]

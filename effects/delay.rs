@@ -31,7 +31,7 @@
 // input into the +/-4 clamp and poisoning the loop (v125 pin found it).
 include!("effect_api.rs");
 
-const NPARAMS: usize = 10;
+const NPARAMS: usize = 11;
 const P_TIME: usize = 0; //   5..2000 ms
 const P_FB: usize = 1; //    0..0.95
 const P_TONE: usize = 2; //  150..18000 Hz feedback LP
@@ -42,6 +42,7 @@ const P_LEVEL: usize = 6; // 0..1.5 wet trim
 const P_MIX: usize = 7; //   0..1
 const P_OUT: usize = 8; //   out trim
 const P_PP: usize = 9; //    0..1 ping-pong spread (tier-4, appended)
+const P_EXT_SC: usize = 10; // 0..1 duck-key blend (v207, appended)
 
 const MAXD: usize = 1 << 18; // 262144 samples ring (~5.9 s @ 44.1 k)
 const D_MASK: usize = MAXD - 1;
@@ -115,14 +116,20 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     (ol + or) * 0.5
 }
 
-/// v2 entry (no sidechain key is used — the duck is internal by design).
+/// v2 entry (v207): `sc` is this slot's sidechain row; `ext sc` blends
+/// it into the wet-duck envelope — echoes duck on the CHOSEN sources.
 extern "C" fn process_sc(
     state: *mut core::ffi::c_void,
     input: f32,
     params: *const f32,
-    _sc: f32,
+    sc: f32,
 ) -> f32 {
-    process(state, input, params)
+    if state.is_null() {
+        return input;
+    }
+    let mut or = input;
+    let ol = process_st(state, input, input, params, sc, &mut or);
+    (ol + or) * 0.5
 }
 
 /// The v3 stereo step: real pair in, real pair out.
@@ -131,7 +138,7 @@ extern "C" fn process_st(
     l: f32,
     r: f32,
     params: *const f32,
-    _sc: f32,
+    sc: f32,
     out_r: *mut f32,
 ) -> f32 {
     if state.is_null() {
@@ -195,7 +202,17 @@ extern "C" fn process_st(
     s.widx = s.widx.wrapping_add(1);
 
     // Duck the wet with the dry envelope (the classic duck).
+    // v207: `ext sc` blends this slot's sidechain row into the duck
+    // follower target; amt = 0 leaves the original expression untouched
+    // (bit-exact pre-v207 — echoes still duck on their own dry).
+    let amt = unsafe { *params.add(P_EXT_SC) }.clamp(0.0, 1.0) as f64;
     let a = mid.abs();
+    let a = if amt > 0.0 {
+        let key = if sc.is_finite() { sc.abs() as f64 } else { 0.0 };
+        a + (key - a) * amt
+    } else {
+        a
+    };
     if a > s.dry_env {
         s.dry_env += (a - s.dry_env) * 0.01;
     } else {
@@ -237,6 +254,7 @@ static PARAMS: [EffectParamV1; NPARAMS] = [
     EffectParamV1 { label: c"mix".as_ptr(), min: 0.0, max: 1.0, default: 0.35 },
     EffectParamV1 { label: c"out".as_ptr(), min: 0.0, max: 2.0, default: 1.0 },
     EffectParamV1 { label: c"ping-pong".as_ptr(), min: 0.0, max: 1.0, default: 0.7 },
+    EffectParamV1 { label: c"ext sc".as_ptr(), min: 0.0, max: 1.0, default: 0.0 },
 ];
 
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
@@ -296,6 +314,7 @@ static META: [ParamMetaV1; NPARAMS] = [
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_TIMES, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
+    ParamMetaV1 { unit: SLOOPER_UNIT_PERCENT, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
 ];
 
 pub static DESC4: EffectInfoV4 = EffectInfoV4 {
