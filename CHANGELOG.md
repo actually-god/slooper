@@ -144,6 +144,20 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Every command can be bound to a key now.** The Settings ▸
+  bindings menu had silently fallen behind the app: the editing
+  commands — split, duplicate, merge, select-all, delete, copy, cut,
+  paste, command palette, mix page, loop and snap — shipped only with
+  their fixed Ctrl/F9 keys and had no row to rebind, and `S` for split
+  was a hardcoded key that ignored your bindings entirely. All twelve
+  got proper binding rows (with `S` and `F9` kept as shipped defaults,
+  so nothing you type today changes); a bare-key binding no longer
+  ghost-fires inside Ctrl/Alt chords, and clearing a binding in the
+  menu now really clears it across restarts. While auditing, the
+  de-dupe contract got teeth: track volume/gain/pan/mute bind in the
+  MIDI bindings window (per project), master volume binds in exactly
+  one place, and no action has two menu homes.
+
 - **Recording no longer resizes your tracks.** A take that landed where
   a track's first lane was busy opened a child lane — and the row then
   silently doubled its height to keep every lane the old size (a
