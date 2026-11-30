@@ -63002,7 +63002,10 @@ mod tests {
     fn v80_chain_bypass_toggle_echo() {
         let mut app = headless_app("v80byp");
         let ctx = egui::Context::default();
-        v80_chain_with(&mut app, &ctx, &["compressor"]);
+        // v207 retarget: compressor now carries the SC badge/row (it is
+        // sidechain-capable); the bypass contract is stem-agnostic, so the
+        // rig rides a deaf script to keep the row geometry this pin clicks.
+        v80_chain_with(&mut app, &ctx, &["crush"]);
         let lab = painted_text_rect(&ctx, &mut app, "click to open controls")
             .expect("loaded row invites a click");
         frame(&mut app, &ctx, vec![moved(lab.center())]);
@@ -63021,7 +63024,7 @@ mod tests {
             "the click muted the slot"
         );
         assert!(
-            app.status.contains("muted \u{201c}compressor\u{201d}")
+            app.status.contains("muted \u{201c}crush\u{201d}")
                 && app.status.contains("audio passes through"),
             "mute echoes label + semantics; status {:?}",
             app.status
@@ -63050,7 +63053,7 @@ mod tests {
             "second click un-mutes"
         );
         assert!(
-            app.status.contains("unmuted \u{201c}compressor\u{201d}"),
+            app.status.contains("unmuted \u{201c}crush\u{201d}"),
             "un-mute echoes too; status {:?}",
             app.status
         );
@@ -64204,7 +64207,10 @@ mod tests {
     fn v86_chain_widget_tips_paint() {
         let mut app = headless_app("v86tips");
         let ctx = egui::Context::default();
-        v80_chain_with(&mut app, &ctx, &["compressor"]);
+        // v207 retarget: see v80_chain_bypass_toggle_echo — the SC widgets
+        // on the (now SC-capable) compressor row sit exactly where this
+        // pin's geometry expects the mute button. crush keeps the old row.
+        v80_chain_with(&mut app, &ctx, &["crush"]);
         frame(&mut app, &ctx, vec![]);
         let xs = v80_row_x_centers(&mut app, &ctx);
         let texts = hover_until_tip(&mut app, &ctx, xs[0], &["Remove from chain"]);
