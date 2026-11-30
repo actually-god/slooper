@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::mcp::testkit::{self, call, cfg_text, is_error, structured};
 use crate::mcp_settings;
-use crate::ui::{headless_app, App};
+use crate::ui::{headless_app, App, SHORTCUT_UNBOUND};
 
 fn settings_list(app: &mut App) -> Vec<Value> {
     let s = structured(app, "settings.list", json!({}));
@@ -137,14 +137,22 @@ fn v108_settings_shortcuts_live_fill() {
     let home_i = table.iter().position(|v| *v == json!("Home")).expect("default Home bind");
     let end_i = table.iter().position(|v| *v == json!("End")).expect("default End bind");
     table[0] = json!("Q"); // real rename
-    table[1] = json!(null); // explicit unbind
-    table[3] = json!("ZogZogNotAKey"); // unparseable -> unbound (trusted table)
+    table[1] = json!(SHORTCUT_UNBOUND); // explicit unbind (v206: only '!' stays unbound)
+    table[3] = json!("ZogZogNotAKey"); // unparseable -> no recorded intent -> v206 re-fills the default
     structured(&mut app, "settings.set", json!({"name": "shortcuts", "value": table}));
     let got = get_value(&mut app, "shortcuts");
     let got = got.as_array().unwrap();
     assert_eq!(got[0], json!("Q"), "parsed shortcut applied live");
-    assert_eq!(got[1], json!(null), "explicit unbind honored");
-    assert_eq!(got[3], json!(null), "unparseable name unbinds (trusted table)");
+    assert_eq!(
+        got[1],
+        json!(SHORTCUT_UNBOUND),
+        "explicit unbind honored — snapshot persists the v206 marker"
+    );
+    assert_eq!(
+        got[3],
+        json!("E"),
+        "v206: an unparseable name is NO INTENT, so the default (E) heals in"
+    );
     assert_eq!(got[home_i], json!("Home"), "Home survives the round trip (bug fix)");
     assert_eq!(got[end_i], json!("End"), "End survives the round trip (bug fix)");
     // And a persisted file carrying Home/End reaches a fresh Config load.
