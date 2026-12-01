@@ -18274,7 +18274,7 @@ impl App {
                 ui.allocate_at_least(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
             let dragging = egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
                         // v0.13: an OS-level file drag hovering the window
-                        // lights the zone too (winit feeds raw.hovered_files).
+                        // lights the zone too (winit feeds hovered files).
                         || ui.input(|i| !i.raw.hovered_files.is_empty());
             let col = if dragging {
                 crate::kit::ACCENT
@@ -79757,7 +79757,7 @@ mod tests {
             events,
             hovered_files: hovered_files
                 .into_iter()
-                .map(|p| egui::data::input::HoveredFile {
+                .map(|p| egui::HoveredFile {
                     path: Some(p),
                     mime: String::new(),
                 })
@@ -79882,42 +79882,45 @@ mod tests {
             pads[2]
         );
         assert!(x.is_empty(), "an inner-app drag must not paint OS dashes: {x:?}");
-        // The treatment FOLLOWS the pointer.
+        // The treatment FOLLOWS the pointer. Pad 2 (row 0) is the other
+        // drop-proven-visible row (v34/OS pins land there); deeper rows
+        // sink under the kit editor's ScrollArea fold and get NO hover
+        // response, so the sweep stays in the visible band.
         let (d2, _x2, _, _) =
-            v220_dest_scan(&mut app, &ctx, vec![moved(pads[4].center())], vec![]);
+            v220_dest_scan(&mut app, &ctx, vec![moved(pads[1].center())], vec![]);
         assert_eq!(d2.len(), 1, "still exactly one treated pad");
         assert!(
-            pads[4].intersects(d2[0]) && !pads[2].intersects(d2[0]),
-            "treatment moved with the pointer: {:?} vs pad4 {:?}",
+            pads[1].intersects(d2[0]) && !pads[2].intersects(d2[0]),
+            "treatment moved with the pointer: {:?} vs pad1 {:?}",
             d2[0],
-            pads[4]
+            pads[1]
         );
     }
 
     #[test]
     fn v220_kit_pad_paint_matches_landing() {
-        // Paint == landing: the ONLY framed pad is pad 5; releasing there
+        // Paint == landing: the ONLY framed pad is pad 3; releasing there
         // must adopt the asset exactly there (both halves key on the same
         // pointer-containment gate).
         let (mut app, ctx, pads) = v220_kit_rig("v220land");
         let a = v220_arm_inner(&mut app, &ctx);
-        app.kit_mut(0)[4].asset_path.clear();
+        app.kit_mut(0)[2].asset_path.clear();
         let (d, _x, _, _) =
-            v220_dest_scan(&mut app, &ctx, vec![moved(pads[4].center())], vec![]);
-        assert_eq!(d.len(), 1, "one framed pad while hovering pad 5");
-        assert!(pads[4].intersects(d[0]), "the mark points at pad 5");
+            v220_dest_scan(&mut app, &ctx, vec![moved(pads[2].center())], vec![]);
+        assert_eq!(d.len(), 1, "one framed pad while hovering pad 3");
+        assert!(pads[2].intersects(d[0]), "the mark points at pad 3");
         frame(
             &mut app,
             &ctx,
-            vec![btn(pads[4].center(), egui::PointerButton::Primary, false)],
+            vec![btn(pads[2].center(), egui::PointerButton::Primary, false)],
         );
         frame(&mut app, &ctx, vec![]);
         assert_eq!(
-            app.kit(0)[4].asset_path,
+            app.kit(0)[2].asset_path,
             app.assets[a].path.to_string_lossy(),
             "the drop landed where it was painted"
         );
-        assert!(app.status.contains("pad 5 <-"), "status echo kept: {}", app.status);
+        assert!(app.status.contains("pad 3 <-"), "status echo kept: {}", app.status);
     }
 
     #[test]
@@ -79982,15 +79985,37 @@ mod tests {
         let (mut app, ctx) = v89_open_map_app("v220smap");
         v89_set_slots(&mut app, 3);
         frame(&mut app, &ctx, vec![]);
-        let (kx, ky, lx, ly, rw) = app.smap_probe.expect("map painted");
+        let (kx, ky, lx, ly, _rw) = app.smap_probe.expect("map painted");
         v220_arm_inner(&mut app, &ctx);
-        let lane1 = egui::pos2(lx + rw * 0.75, ly + SMAP_LANE_H * 1.5);
+        let g1 = galley_centers(&mut app, &ctx, "v89_pad1", false);
+        let kp0 = app.smap_black_probe;
+        eprintln!("DIAGS: probe=({kx},{ky},{lx},{ly}) g1={g1:?} kp0={kp0:?} payload={}",
+            egui::DragAndDrop::has_payload_of_type::<usize>(&ctx));
+        // NOTE: roll_w is the FULL 128-key width (1800px) — far wider than
+        // the window; hover points must hug the roll's LEFT edge, never
+        // its center.
+        let lane1 = egui::pos2(lx + 120.0, ly + SMAP_LANE_H * 1.5);
         let off = egui::pos2(lx - SMAP_HDR_W * 0.5, ly + SMAP_LANE_H * 0.5);
-        let key = egui::pos2(kx + rw * 0.5, ky + SMAP_KEY_H * 0.5);
+        let key = egui::pos2(kx + 120.0, ky + SMAP_KEY_H * 0.5);
         let (d0, _x0, h0, _) = v220_dest_scan(&mut app, &ctx, vec![moved(off)], vec![]);
         assert!(d0.is_empty(), "pointer off every zone lights nothing: {d0:?}");
         assert!(!h0, "no here-hint in this window (frame-only surfaces)");
         let (d1, _x1, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(lane1)], vec![]);
+        let hits = ctx.viewport(|vp| {
+            vp.hits
+                .contains_pointer
+                .iter()
+                .map(|w| {
+                    (
+                        format!("{:?}", w.id),
+                        w.rect.min,
+                        w.rect.max,
+                        format!("{:?}", w.layer_id),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        eprintln!("DIAGH lane1={lane1:?} d1={d1:?} hits={hits:?}");
         assert_eq!(d1.len(), 1, "exactly one zone treated under the pointer: {d1:?}");
         assert!(
             (d1[0].center().y - lane1.y).abs() < SMAP_LANE_H,
@@ -80005,14 +80030,25 @@ mod tests {
             d2[0]
         );
         // The EMPTY map keeps the same law (empty row + key strip co-exist).
+        // NOTE: smap_probe keeps STALE lane/key coords when zero rows paint
+        // (it only updates when a lane row exists) — re-aim the key point
+        // off the fresh per-frame `smap_black_probe` instead.
         v89_set_slots(&mut app, 0);
+        app.smap_black_probe = None;
         frame(&mut app, &ctx, vec![]);
         let lbl = galley_centers(&mut app, &ctx, "no samples mapped", false)[0];
         let (e1, _ex, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(lbl)], vec![]);
         assert_eq!(e1.len(), 1, "empty row treated under the pointer — and alone");
         assert!((e1[0].center().y - lbl.y).abs() < 10.0, "the frame is the empty row: {:?}", e1[0]);
-        let (e2, _e2x, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(key)], vec![]);
+        let kp = app.smap_black_probe.expect("keys painted after emptying");
+        let (e2, _e2x, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(kp.center())], vec![]);
         assert_eq!(e2.len(), 1, "over the key strip the empty row is plain again");
+        assert!(
+            e2[0].intersects(kp),
+            "the treated zone is the (moved-up) key strip: {:?} vs {:?}",
+            e2[0],
+            kp
+        );
     }
 
     #[test]
@@ -80023,9 +80059,10 @@ mod tests {
         let (mut app, ctx) = v89_open_map_app("v220smapland");
         v89_set_slots(&mut app, 2);
         frame(&mut app, &ctx, vec![]);
-        let (_kx, _ky, lx, ly, rw) = app.smap_probe.expect("map painted");
+        let (_kx, _ky, lx, ly, _rw) = app.smap_probe.expect("map painted");
         let a = v220_arm_inner(&mut app, &ctx);
-        let l0 = egui::pos2(lx + rw * 0.75, ly + SMAP_LANE_H * 0.5);
+        // hug the roll's LEFT edge — roll_w (1800px) far exceeds the window
+        let l0 = egui::pos2(lx + 120.0, ly + SMAP_LANE_H * 0.5);
         let (d, _x, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(l0)], vec![]);
         assert_eq!(d.len(), 1, "one lit zone while hovering lane 0");
         assert!((d[0].center().y - l0.y).abs() < SMAP_LANE_H, "the mark points at lane 0");
