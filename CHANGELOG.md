@@ -8,6 +8,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **The note bar itself bends.** A note carrying a drawn pitch curve now
+  renders DEFORMED along that curve — the bar's body rides the curve like
+  Septabee — instead of a flat rectangle under a separate squiggle; the
+  teal centerline and the grab-handles stay, and unselected curved notes
+  now hint their editable dots faintly. Grabbing a handle on a cold note
+  selects and grabs in ONE press (drag = live cents). Deeper bends land:
+  drawing a curve deeper than your track's announced bend range now
+  auto-raises that range (bump-only — it never shrinks; re-announced to
+  the plugin via RPN0 and persisted), so the art dictates audible depth
+  across the full ±24-semitone curve range.
 - **Overlapping clips crossfade on the same lane.** Stack two samples so
   they overlap on one track's primary lane and the meeting now blends
   instead of hard-summing: the later clip fades in while the earlier
