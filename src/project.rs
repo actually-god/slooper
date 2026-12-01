@@ -82,6 +82,12 @@ pub struct ProjTrack {
     pub pan: u8,
     /// Per-track play/stop ("armed to sound while the transport runs").
     pub on: bool,
+    /// v215 (card t_0a148554): per-track SOLO. Additive multi-solo; only
+    /// the master mix mirrors it (solo law in audio/mod.rs) — explicit
+    /// per-track renders ignore it like the play flag. `serde(default)`:
+    /// pre-v215 files load with no solos.
+    #[serde(default)]
+    pub solo: bool,
     #[serde(default)]
     pub fx: Vec<TrackFxSave>,
     /// Full mixer chain (scripts + plugins). Preferred over `fx` when
@@ -348,6 +354,7 @@ mod tests {
                 gain: 80,
                 pan: 64,
                 on: true,
+                solo: false, // v215 field (fixture default)
                 poly: false,
                 color: None,
                 fx: vec![TrackFxSave {
@@ -614,6 +621,7 @@ mod tests {
                 gain: 80,
                 pan: 64,
                 on: true,
+                solo: false, // v215 field (fixture default)
                 fx: Vec::new(),
                 chain: Vec::new(),
                 lanes: vec![vec![clip]],
