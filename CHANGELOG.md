@@ -201,6 +201,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Plugin editor windows stop stuttering after your first knob twist.**
+  Once you touched any parameter in a plugin's own window, slooper kept
+  re-serializing that plugin's ENTIRE state every half second for as long
+  as the window stayed open — harmless for small effects, but sampler-
+  class plugins carry megabytes of state, and every heavy save ran on
+  the one thread that pumps ALL plugin editors, so open/close actions
+  queued and editors lagged. State still persists while the window is
+  open — now once per change-burst (after a two-second pause), plus the
+  full save at close, exactly as before.
+
 - **Recordings capture your inputs, never slooper's own mix.** If an
   old setup had wired slooper's own output back into an input port, every
   plain (audio) recording gained a phantom extra clip named
