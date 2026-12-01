@@ -7211,6 +7211,251 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert_eq!(code.matches(".sin()").count(), 1, "exactly the per-sample tap LFO sin()");
         assert_eq!(code.matches(".sin_cos()").count(), 1, "exactly the shared bank clock sin_cos()");
     }
+    // ---------------------------------------------------------------------
+    // v230 OPT-R2 fleet k_* sweep (13 scripts + template). Doctrine:
+    // refs/dsp-audio-probe.md (absolute-window dBFS goldens + negative
+    // control), v226 space_echo is the single-file precedent.
+    //
+    // Driver: 14400 frames @48k of sine+gated-LCG-noise, sc = delayed
+    // input (exercises SC-shape scripts), and a three-phase all-knob
+    // program — hold 0.5 (ramp over 100 frames), hold 0.75, JUMP to 0.25
+    // at 9600. Every knob-derived guard fires on the ramp AND the jump;
+    // an sr-only guard is proven by the frame-0 sentinel/rebuild.
+    // Six 2400-frame max-side RMS windows capture the tail response.
+    //
+    // Re-anchor procedure: `git stash push -m <tag> effects/` (fx.rs
+    // keeps this module), then
+    // `SLOOPER_V230_CAPTURE=1 cargo test --lib v230_fleet_golden -- --nocapture`,
+    // paste the printed const, `git stash pop`, re-run green. Tolerance
+    // 0.05 dB: LSB reassociation sits ~1e-6 dB away; a frozen coefficient
+    // shifts windows by several dB. Silence control: a fresh instance on
+    // silence stays at/below its captured leak floor (normally exactly
+    // 0.0, so -240.000).
+    // ---------------------------------------------------------------------
+    const V230_FLEET: &[&str] = &[
+        "compressor",
+        "sidechain_comp",
+        "transient",
+        "enhancer",
+        "delay",
+        "autopan",
+        "vocoder",
+        "spread",
+        "shifter",
+        "gater",
+        "chorus",
+        "flanger",
+        "phaser",
+    ];
+
+    struct V230Golden {
+        /// Six 2400-frame max-side RMS windows, dBFS.
+        win: [f64; 6],
+        /// Silence negative control: peak dBFS over 2000 silent frames.
+        sil: f64,
+    }
+
+    /// Anchored from PRE-v230 HEAD (main @ 1e42082) by the capture run.
+    const V230_GOLDS: &[(&str, V230Golden)] = &[
+        ("compressor", V230Golden { win: [-10.991, -13.692, -4.357, -4.133, -13.864, -14.012], sil: -240.000 }),
+        ("sidechain_comp", V230Golden { win: [-16.050, -20.087, -12.832, -12.711, -19.231, -19.454], sil: -240.000 }),
+        ("transient", V230Golden { win: [-10.792, -10.500, -3.936, -3.591, -18.357, -18.502], sil: -240.000 }),
+        ("enhancer", V230Golden { win: [-7.219, -5.966, -1.368, -1.075, -12.803, -14.035], sil: -240.000 }),
+        ("delay", V230Golden { win: [-17.390, -17.098, -23.137, -23.091, -13.534, -13.680], sil: -240.000 }),
+        ("autopan", V230Golden { win: [-13.379, -13.648, -13.592, -14.538, -21.592, -19.217], sil: -240.000 }),
+        ("vocoder", V230Golden { win: [-17.389, -17.096, -23.133, -23.087, -13.530, -13.677], sil: -240.000 }),
+        ("spread", V230Golden { win: [-8.026, -8.160, -6.520, -5.677, -16.466, -16.739], sil: -240.000 }),
+        ("shifter", V230Golden { win: [-16.931, -16.562, -10.672, -10.379, -19.271, -19.451], sil: -240.000 }),
+        ("gater", V230Golden { win: [-12.421, -12.334, -9.961, -12.158, -17.717, -18.448], sil: -240.000 }),
+        ("chorus", V230Golden { win: [-14.542, -14.075, -12.477, -14.700, -18.450, -17.659], sil: -240.000 }),
+        ("flanger", V230Golden { win: [-16.305, -14.376, -12.814, -12.513, -18.016, -17.927], sil: -240.000 }),
+        ("phaser", V230Golden { win: [-12.163, -11.996, -6.588, -4.708, -18.763, -19.196], sil: -240.000 }),
+        ("v230_trem", V230Golden { win: [-12.799, -12.785, -11.370, -9.578, -17.968, -17.751], sil: -240.000 }),
+    ];
+
+    /// The knob program at frame `i`: every param rides its DECLARED
+    /// range at phase t (hold 0.5, ramp to 0.75 over 100 frames, JUMP to
+    /// 0.25 at 9600) — range mapping is what makes the goldens
+    /// sensitive: a raw 0.5 on an attack knob spanning 0.1..100 ms is a
+    /// no-op, its midpoint is not.
+    fn v230_program(d: &EffectDesc, i: usize) -> [f32; MAX_PARAMS] {
+        let t = if i < 4800 {
+            0.5f32
+        } else if i < 4900 {
+            0.5 + (0.75 - 0.5) * ((i - 4800) as f32 / 100.0)
+        } else if i < 9600 {
+            0.75
+        } else {
+            0.25
+        };
+        core::array::from_fn(|k| match d.params.get(k) {
+            Some(p) => p.min + (p.max - p.min) * t,
+            None => 0.0,
+        })
+    }
+
+    fn v230_drive(inst: &Instance, d: &EffectDesc) -> Vec<[f32; 2]> {
+        let mut out = Vec::with_capacity(14400);
+        let mut s = 0x5DEECE66u64;
+        let mut prev = 0.0f32;
+        for i in 0..14400usize {
+            let ns = {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((s >> 40) as f32) / 8388608.0 - 1.0
+            };
+            let x = 0.35
+                * (2.0 * std::f32::consts::PI * 233.0 * i as f32 / 48000.0).sin()
+                + if i / 1200 % 2 == 0 { 0.3 * ns } else { 0.0 };
+            let p = v230_program(d, i);
+            // R slightly unequal: stereo-shape scripts must actually run.
+            let (l, r) = unsafe { inst.process_raw((x, 0.9 * x), prev, &p) };
+            prev = x;
+            out.push([l, r]);
+        }
+        out
+    }
+
+    fn v230_windows(out: &[[f32; 2]]) -> [f64; 6] {
+        core::array::from_fn(|w| {
+            let a = &out[w * 2400..(w + 1) * 2400];
+            let rms = |side: usize| -> f64 {
+                (a.iter().map(|f| (f[side] as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt()
+            };
+            20.0 * rms(0).max(rms(1)).max(1e-12).log10()
+        })
+    }
+
+    fn v230_silence(inst: &Instance, d: &EffectDesc) -> f64 {
+        let p = v230_program(d, 0);
+        let mut peak = 0.0f32;
+        for _ in 0..2000 {
+            let (l, r) = unsafe { inst.process_raw((0.0, 0.0), 0.0, &p) };
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        20.0 * (peak as f64).max(1e-12).log10()
+    }
+
+    #[test]
+    fn v230_fleet_golden_windows() {
+        if !rustc_available() {
+            return;
+        }
+        let capture = std::env::var("SLOOPER_V230_CAPTURE").is_ok();
+        let dir = temp_dir("v230fleet");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        // The template ships OUTSIDE EXAMPLES (it seeds the user effects
+        // folder); drop it in under a unique stem so the registry
+        // compiles it like any user script — the idiom it teaches must
+        // behave, not just read well.
+        std::fs::write(dir.join("v230_trem.rs"), TEMPLATE_SRC).unwrap();
+        reg.rescan();
+        let mut report = String::new();
+        for stem in V230_FLEET.iter().chain(["v230_trem"].iter()) {
+            let inst = reg
+                .create_instance(stem, 48000.0, &[])
+                .unwrap_or_else(|| panic!("{stem}: instance (does it ship in EXAMPLES?)"));
+            let d = reg.desc(stem).expect("desc");
+            let win = v230_windows(&v230_drive(&inst, d));
+            // Fresh instance for silence (a driven instance carries state).
+            let fresh = reg.create_instance(stem, 48000.0, &[]).expect("fresh");
+            let sil = v230_silence(&fresh, d);
+            if capture {
+                report.push_str(&format!(
+                    "    (\"{stem}\", V230Golden {{ win: [{}], sil: {sil:.3} }}),\n",
+                    win.map(|v| format!("{v:.3}")).join(", ")
+                ));
+                continue;
+            }
+            let gold = &V230_GOLDS
+                .iter()
+                .find(|(n, _)| n == stem)
+                .unwrap_or_else(|| panic!("no v230 golden captured for {stem}"))
+                .1;
+            for (w, (&got, &want)) in win.iter().zip(gold.win.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() <= 0.05,
+                    "{stem} window {w}: {got:+.3} dBFS vs golden {want:+.3} \
+                     (delta {:.3} dB > 0.05)",
+                    (got - want).abs()
+                );
+            }
+            assert!(
+                sil <= gold.sil + 0.02,
+                "{stem} silence control leaked to {sil:.1} dBFS (golden floor {:.1})",
+                gold.sil
+            );
+        }
+        if capture {
+            println!("=== V230_GOLDS paste ===\n{report}=== END ===");
+        }
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Source law: the swept scripts must KEEP their k_* guards (the
+    /// behavior pins cannot see a guard quietly deleted once goldens
+    /// pass), with the two legitimate init idioms — NAN sentinel, or
+    /// desc-default seed + rebuild() (vocoder: defaults are consistent
+    /// values, so a param that never moves never needs the guard).
+    #[test]
+    fn v230_fleet_guard_source_law() {
+        let expected: &[(&str, usize)] = &[
+            ("compressor.rs", 3),
+            ("sidechain_comp.rs", 3),
+            ("transient.rs", 2),
+            ("enhancer.rs", 0),
+            ("delay.rs", 2),
+            ("autopan.rs", 3),
+            ("vocoder.rs", 6),
+            ("spread.rs", 2),
+            ("shifter.rs", 2),
+            ("gater.rs", 2),
+            ("chorus.rs", 3),
+            ("flanger.rs", 2),
+            ("phaser.rs", 2),
+        ];
+        for (name, want) in expected {
+            let src = EXAMPLES
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, s)| *s)
+                .unwrap_or_else(|| panic!("{name} ships in EXAMPLES"));
+            let guards = src
+                .lines()
+                .filter(|l| !l.trim().starts_with("//") && l.contains("!= ") && l.contains(".k_"))
+                .count();
+            assert_eq!(guards, *want, "{name}: active k_* guard lines");
+            if *want > 0 {
+                let init_ok = src.contains("f32::NAN")
+                    || src.contains("f64::NAN")
+                    || src.contains("rebuild(&mut st)");
+                assert!(init_ok, "{name}: guards need a NAN sentinel or rebuild seed");
+            }
+        }
+        // enhancer: all THREE sr-only poles live in create() — the file
+        // may contain exp() exactly three times, never in the hot path.
+        let enh = EXAMPLES
+            .iter()
+            .find(|(n, _)| *n == "enhancer.rs")
+            .map(|(_, s)| *s)
+            .expect("enhancer");
+        assert_eq!(
+            enh.matches(".exp()").count(),
+            3,
+            "enhancer sr-only poles: exactly three exp() calls, all in create()"
+        );
+        // The template must TEACH the idiom (new user scripts inherit it).
+        assert!(TEMPLATE_SRC.contains("k_rate: f32::NAN"), "template NAN sentinel");
+        assert_eq!(
+            TEMPLATE_SRC.matches("if rate != st.k_rate {").count(),
+            1,
+            "template guard must own exactly one active line"
+        );
+    }
+
 }
 
 #[cfg(test)]
@@ -7348,228 +7593,6 @@ mod v114_probe_tests {
                  failure legs (spawn map_err + non-zero status); found {n}"
             );
         }
-    }
-
-    // ---------------------------------------------------------------------
-    // v230 OPT-R2 fleet k_* sweep (13 scripts + template). Doctrine:
-    // refs/dsp-audio-probe.md (absolute-window dBFS goldens + negative
-    // control), v226 space_echo is the single-file precedent.
-    //
-    // Driver: 14400 frames @48k of sine+gated-LCG-noise, sc = delayed
-    // input (exercises SC-shape scripts), and a three-phase all-knob
-    // program — hold 0.5 (ramp over 100 frames), hold 0.75, JUMP to 0.25
-    // at 9600. Every knob-derived guard fires on the ramp AND the jump;
-    // an sr-only guard is proven by the frame-0 sentinel/rebuild.
-    // Six 2400-frame max-side RMS windows capture the tail response.
-    //
-    // Re-anchor procedure: `git stash push -m <tag> effects/` (fx.rs
-    // keeps this module), then
-    // `SLOOPER_V230_CAPTURE=1 cargo test --lib v230_fleet_golden -- --nocapture`,
-    // paste the printed const, `git stash pop`, re-run green. Tolerance
-    // 0.05 dB: LSB reassociation sits ~1e-6 dB away; a frozen coefficient
-    // shifts windows by several dB. Silence control: a fresh instance on
-    // silence stays at/below its captured leak floor (normally exactly
-    // 0.0, so -240.000).
-    // ---------------------------------------------------------------------
-    const V230_FLEET: &[&str] = &[
-        "compressor",
-        "sidechain_comp",
-        "transient",
-        "enhancer",
-        "delay",
-        "autopan",
-        "vocoder",
-        "spread",
-        "shifter",
-        "gater",
-        "chorus",
-        "flanger",
-        "phaser",
-    ];
-
-    struct V230Golden {
-        /// Six 2400-frame max-side RMS windows, dBFS.
-        win: [f64; 6],
-        /// Silence negative control: peak dBFS over 2000 silent frames.
-        sil: f64,
-    }
-
-    /// Anchored from PRE-v230 HEAD (main @ 1e42082) by the capture run.
-    const V230_GOLDS: &[(&str, V230Golden)] = &[];
-
-    /// The all-knob program at frame `i` (see header for the phases).
-    fn v230_program(np: usize, i: usize) -> [f32; MAX_PARAMS] {
-        let t = if i < 4800 {
-            0.5f32
-        } else if i < 4900 {
-            0.5 + (0.75 - 0.5) * ((i - 4800) as f32 / 100.0)
-        } else if i < 9600 {
-            0.75
-        } else {
-            0.25
-        };
-        core::array::from_fn(|k| if k < np { t } else { 0.0 })
-    }
-
-    fn v230_drive(inst: &Instance) -> Vec<[f32; 2]> {
-        let np = inst.n_params().min(MAX_PARAMS);
-        let mut out = Vec::with_capacity(14400);
-        let mut s = 0x5DEECE66u64;
-        let mut prev = 0.0f32;
-        for i in 0..14400usize {
-            let ns = {
-                s = s
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                ((s >> 40) as f32) / 8388608.0 - 1.0
-            };
-            let x = 0.35
-                * (2.0 * std::f32::consts::PI * 233.0 * i as f32 / 48000.0).sin()
-                + if i / 1200 % 2 == 0 { 0.3 * ns } else { 0.0 };
-            let p = v230_program(np, i);
-            // R slightly unequal: stereo-shape scripts must actually run.
-            let (l, r) = unsafe { inst.process_raw((x, 0.9 * x), prev, &p) };
-            prev = x;
-            out.push([l, r]);
-        }
-        out
-    }
-
-    fn v230_windows(out: &[[f32; 2]]) -> [f64; 6] {
-        core::array::from_fn(|w| {
-            let a = &out[w * 2400..(w + 1) * 2400];
-            let rms = |side: usize| -> f64 {
-                (a.iter().map(|f| (f[side] as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt()
-            };
-            20.0 * rms(0).max(rms(1)).max(1e-12).log10()
-        })
-    }
-
-    fn v230_silence(inst: &Instance) -> f64 {
-        let np = inst.n_params().min(MAX_PARAMS);
-        let p = v230_program(np, 0);
-        let mut peak = 0.0f32;
-        for _ in 0..2000 {
-            let (l, r) = unsafe { inst.process_raw((0.0, 0.0), 0.0, &p) };
-            peak = peak.max(l.abs()).max(r.abs());
-        }
-        20.0 * (peak as f64).max(1e-12).log10()
-    }
-
-    #[test]
-    fn v230_fleet_golden_windows() {
-        if !rustc_available() {
-            return;
-        }
-        let capture = std::env::var("SLOOPER_V230_CAPTURE").is_ok();
-        let dir = temp_dir("v230fleet");
-        let mut reg = Registry::open(dir.clone());
-        reg.rescan();
-        // The template ships OUTSIDE EXAMPLES (it seeds the user effects
-        // folder); drop it in under a unique stem so the registry
-        // compiles it like any user script — the idiom it teaches must
-        // behave, not just read well.
-        std::fs::write(dir.join("effects").join("v230_trem.rs"), TEMPLATE_SRC).unwrap();
-        reg.rescan();
-        let mut report = String::new();
-        for stem in V230_FLEET.iter().chain(["v230_trem"].iter()) {
-            let inst = reg
-                .create_instance(stem, 48000.0, &[])
-                .unwrap_or_else(|| panic!("{stem}: instance (does it ship in EXAMPLES?)"));
-            let win = v230_windows(&v230_drive(&inst));
-            // Fresh instance for silence (a driven instance carries state).
-            let fresh = reg.create_instance(stem, 48000.0, &[]).expect("fresh");
-            let sil = v230_silence(&fresh);
-            if capture {
-                report.push_str(&format!(
-                    "    (\"{stem}\", V230Golden {{ win: [{}], sil: {sil:.3} }}),\n",
-                    win.map(|v| format!("{v:.3}")).join(", ")
-                ));
-                continue;
-            }
-            let gold = &V230_GOLDS
-                .iter()
-                .find(|(n, _)| n == stem)
-                .unwrap_or_else(|| panic!("no v230 golden captured for {stem}"))
-                .1;
-            for (w, (&got, &want)) in win.iter().zip(gold.win.iter()).enumerate() {
-                assert!(
-                    (got - want).abs() <= 0.05,
-                    "{stem} window {w}: {got:+.3} dBFS vs golden {want:+.3} \
-                     (delta {:.3} dB > 0.05)",
-                    (got - want).abs()
-                );
-            }
-            assert!(
-                sil <= gold.sil + 0.02,
-                "{stem} silence control leaked to {sil:.1} dBFS (golden floor {:.1})",
-                gold.sil
-            );
-        }
-        if capture {
-            println!("=== V230_GOLDS paste ===\n{report}=== END ===");
-        }
-        drop(reg);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Source law: the swept scripts must KEEP their k_* guards (the
-    /// behavior pins cannot see a guard quietly deleted once goldens
-    /// pass), with the two legitimate init idioms — NAN sentinel, or
-    /// desc-default seed + rebuild() (vocoder: defaults are consistent
-    /// values, so a param that never moves never needs the guard).
-    #[test]
-    fn v230_fleet_guard_source_law() {
-        let expected: &[(&str, usize)] = &[
-            ("compressor.rs", 3),
-            ("sidechain_comp.rs", 3),
-            ("transient.rs", 2),
-            ("enhancer.rs", 0),
-            ("delay.rs", 2),
-            ("autopan.rs", 3),
-            ("vocoder.rs", 6),
-            ("spread.rs", 2),
-            ("shifter.rs", 2),
-            ("gater.rs", 2),
-            ("chorus.rs", 3),
-            ("flanger.rs", 2),
-            ("phaser.rs", 2),
-        ];
-        for (name, want) in expected {
-            let src = EXAMPLES
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, s)| *s)
-                .unwrap_or_else(|| panic!("{name} ships in EXAMPLES"));
-            let guards = src
-                .lines()
-                .filter(|l| !l.trim().starts_with("//") && l.contains("!= ") && l.contains(".k_"))
-                .count();
-            assert_eq!(guards, *want, "{name}: active k_* guard lines");
-            let init_ok = src.contains("f32::NAN")
-                || src.contains("f64::NAN")
-                || src.contains("rebuild(&mut st)");
-            assert!(init_ok, "{name}: guards need a NAN sentinel or rebuild seed");
-        }
-        // enhancer: all THREE sr-only poles live in create() — the file
-        // may contain exp() exactly three times, never in the hot path.
-        let enh = EXAMPLES
-            .iter()
-            .find(|(n, _)| *n == "enhancer.rs")
-            .map(|(_, s)| *s)
-            .expect("enhancer");
-        assert_eq!(
-            enh.matches(".exp()").count(),
-            3,
-            "enhancer sr-only poles: exactly three exp() calls, all in create()"
-        );
-        // The template must TEACH the idiom (new user scripts inherit it).
-        assert!(TEMPLATE_SRC.contains("k_rate: f32::NAN"), "template NAN sentinel");
-        assert_eq!(
-            TEMPLATE_SRC.matches("if rate != st.k_rate {").count(),
-            1,
-            "template guard must own exactly one active line"
-        );
     }
 
 }
