@@ -79,6 +79,13 @@ pub fn run(
     // tick watches both (pure rule: `rt_recovery::jack_alive`).
     let liveness = Arc::new(AtomicU64::new(0));
     let server_dead = Arc::new(AtomicBool::new(false));
+    // v224 (OPT-R2): port-push coalescing slot. Registration notifications
+    // from JACK's client-notification thread ONLY mark this flag; the
+    // manager's idle tick drains it into one full Evt::Ports. A PipeWire
+    // graph storm (browser tabs churning ports) then costs O(ticks)
+    // enumerations instead of O(events), and the hidden-clients lookups
+    // (pactl + 2× pw-cli spawns) never run off the notify thread.
+    let ports_dirty = Arc::new(AtomicBool::new(false));
     let ctx = RecoverCtx {
         gain,
         peak,
@@ -91,6 +98,7 @@ pub fn run(
         mask_out_r: mask_out_r.clone(),
         liveness: liveness.clone(),
         server_dead: server_dead.clone(),
+        ports_dirty: ports_dirty.clone(),
     };
     let active = match bring_up(evt_tx, &ctx) {
         Ok(a) => a,
@@ -127,6 +135,7 @@ pub fn run(
         midi_sources,
         liveness,
         server_dead,
+        ports_dirty,
         desired: None,
         loss: rt_recovery::JackLoss::new(0),
         t0: std::time::Instant::now(),
@@ -158,6 +167,7 @@ struct RecoverCtx {
     mask_out_r: Arc<AtomicU64>,
     liveness: Arc<AtomicU64>,
     server_dead: Arc<AtomicBool>,
+    ports_dirty: Arc<AtomicBool>,
 }
 
 /// `bring_up` failure stage. The distinction drives the v118 budget:
@@ -191,6 +201,7 @@ fn bring_up(
         mask_out_r,
         liveness,
         server_dead,
+        ports_dirty,
     } = ctx;
     let (client, status) = match Client::new(CLIENT_NAME, ClientOptions::NO_START_SERVER) {
         Ok(c) => c,
@@ -245,6 +256,7 @@ fn bring_up(
         tx: evt_tx.clone(),
         xruns: xruns.clone(),
         server_dead: server_dead.clone(),
+        ports_dirty: ports_dirty.clone(),
     };
     let proc = JackProc {
         proc: new_proc(
@@ -469,15 +481,11 @@ fn apply_layout(
 
 /// Enumerate remote audio ports, hiding those whose client belongs to a
 /// disabled device (see [`crate::ports`]), and push them to the GUI.
+/// Manager-thread only (v224): may allocate the full list and — on the
+/// hidden-clients cache expiry — run the pactl/pw-cli lookups.
 fn send_ports(client: &Client, tx: &SyncSender<Evt>) {
     let (ins, outs) = enumerate_visible_ports(client);
     let _ = tx.send(Evt::Ports { ins, outs });
-}
-
-/// Like `send_ports`, but non-blocking (for JACK's notification thread).
-fn send_ports_try(client: &Client, tx: &SyncSender<Evt>) {
-    let (ins, outs) = enumerate_visible_ports(client);
-    let _ = tx.try_send(Evt::Ports { ins, outs });
 }
 
 /// Re-derive which remote MIDI source ports feed `slooper:midi_in` and
@@ -622,6 +630,8 @@ struct JackSession {
     // and its Option-ness marks a session that may still come back.
     liveness: Arc<AtomicU64>,
     server_dead: Arc<AtomicBool>,
+    // v224: registration-storm slot (see run() and the idle drain).
+    ports_dirty: Arc<AtomicBool>,
     loss: rt_recovery::JackLoss,
     desired: Option<Patch>,
     t0: std::time::Instant,
@@ -809,10 +819,21 @@ impl ManagerBackend for JackSession {
                 let JackSession {
                     client,
                     midi_sources,
+                    ports_dirty,
                     ..
                 } = self;
                 if let Some(c) = client.as_ref() {
                     rescan_midi_sources(c.as_client(), tx, midi_sources);
+                    // v224: coalesced port push. Registration notifications
+                    // (notify thread) only set the flag; one drain per idle
+                    // tick enumerates the CURRENT graph and sends the full
+                    // list — latest-wins, so intermediate states may be
+                    // skipped and that is the documented safe contract.
+                    // The enumerate + hidden-clients (pactl/pw-cli) work
+                    // therefore runs HERE, on the manager thread.
+                    if ports_dirty.swap(false, Ordering::Relaxed) {
+                        send_ports(c.as_client(), tx);
+                    }
                 }
                 return;
             }
@@ -847,24 +868,34 @@ impl ManagerBackend for JackSession {
     }
 }
 
-/// Notification handler: keeps the GUI port list live, counts xruns, and
-/// latches server death (v118) for the manager thread to act on.
+/// Notification handler: marks the GUI port list dirty, counts xruns, and
+/// latches server death (v118) for the manager thread to act on. NOTHING
+/// here enumerates or spawns processes (v224) — this runs on JACK's
+/// client-notification thread.
 struct Notif {
     tx: SyncSender<Evt>,
     xruns: Arc<AtomicU64>,
     server_dead: Arc<AtomicBool>,
+    // v224: registration storms land here — flag only; the manager's idle
+    // tick turns the flag into ONE full list (see run()).
+    ports_dirty: Arc<AtomicBool>,
 }
 
 impl NotificationHandler for Notif {
-    fn port_registration(&mut self, client: &Client, _port_id: PortId, _is_registered: bool) {
-        // Remote ports appeared/disappeared — refresh the GUI list.
-        // try_send: this runs on JACK's client thread; a full list is carried in
-        // every Ports event, so dropping stale ones while the GUI lags is safe.
-        send_ports_try(client, &self.tx);
+    fn port_registration(&mut self, _client: &Client, _port_id: PortId, _is_registered: bool) {
+        // Remote ports appeared/disappeared — coalesce instead of reacting
+        // (v224): the manager's idle tick pushes one fresh full list. The
+        // old per-event `send_ports_try` cost a full remote-port enumeration
+        // — 2 String allocs per port — and, on the 2 s hidden-clients cache
+        // expiry, pactl + 2× pw-cli process spawns ON THE NOTIFY THREAD.
+        // Latest-wins is the documented contract: "a full list is carried
+        // in every Ports event".
+        self.ports_dirty.store(true, Ordering::Relaxed);
     }
 
-    fn client_registration(&mut self, client: &Client, _name: &str, _is_registered: bool) {
-        send_ports_try(client, &self.tx);
+    fn client_registration(&mut self, _client: &Client, _name: &str, _is_registered: bool) {
+        // Same coalescing path as port_registration (v224).
+        self.ports_dirty.store(true, Ordering::Relaxed);
     }
 
     fn xrun(&mut self, _client: &Client) -> Control {
