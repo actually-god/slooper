@@ -8,6 +8,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Which build is this?** The Settings footer now reads
+  `internal version: v130 · build <git describe>` — the per-build part
+  is baked at compile time from the checkout's git state (or `nogit` for
+  builds without git metadata), so one screenshot proves which commit a
+  running binary came from. The internal series stamp stays frozen.
 - **Solo any number of tracks.** Every track gained a **solo** button
   (mixer dock strips, mix-page columns and the track-head menu): solo one
   track or five, and the mix plays their UNION while the solos are on —
