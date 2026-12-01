@@ -76693,15 +76693,6 @@ mod tests {
         }
     }
 
-    /// Count exact-match `needle` galleys inside the docked-mixer band
-    /// (x > 1000, y < 853 — the v94-proven strip territory).
-    fn v197_band(app: &mut App, ctx: &egui::Context, needle: &str, exact: bool) -> usize {
-        galley_centers(app, ctx, needle, exact)
-            .into_iter()
-            .filter(|p| p.x > 1000.0 && p.y < 853.0)
-            .count()
-    }
-
     /// v218 (MIX-DENSE): the Route galleys of the docked mixer strips.
     fn v197_routes(app: &mut App, ctx: &egui::Context) -> Vec<egui::Pos2> {
         galley_centers(app, ctx, "Route", true)
@@ -80699,7 +80690,7 @@ mod tests {
         }
         // 12 slots NEVER fit one 296pt row — the cap must engage, and
         // at least one chip must stay inline (the row is not all-fold).
-        assert!(shown >= 1 && shown < 12, "some chips show, the rest cap: {shown}");
+        assert!((1..12).contains(&shown), "some chips show, the rest cap: {shown}");
         click_pt(&mut app, &ctx, plus[0].center());
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
