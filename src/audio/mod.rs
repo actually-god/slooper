@@ -12828,6 +12828,114 @@ mod v118_tests {
         assert_eq!(src.matches("self.mourn(now, tx)").count(), 1);
     }
 
+    // ---- v224 (OPT-R2 core): port-registration storm coalescing. ----
+    // Sweep opt-sweep-20261130-core #1: every port/client registration
+    // notification used to run a FULL remote-port enumeration on JACK's
+    // notify thread (and, on the hidden-clients cache expiry, spawn
+    // pactl + 2× pw-cli). New law: notify thread only marks `ports_dirty`;
+    // the manager's idle tick drains it into ONE full Evt::Ports.
+
+    #[test]
+    fn v224_notify_path_only_marks_dirty() {
+        let src = code();
+        let start = src
+            .find("impl NotificationHandler for Notif {")
+            .expect("Notif impl lost");
+        // The two registration handlers are the region from the impl head
+        // to `fn xrun` (everything below xrun is out of scope).
+        let end = start + src[start..].find("fn xrun").expect("xrun region end");
+        let body = &src[start..end];
+        // Old contract FORBIDDEN on the notify thread: no enumeration, no
+        // process-spawning cache, no direct push helper. (code() strips
+        // `//` comments, so a commented-out call can never satisfy the
+        // presence half below — and never trips these either.)
+        for banned in [
+            "send_ports_try",
+            "enumerate_visible_ports",
+            "hidden_clients_cached",
+        ] {
+            assert!(!body.contains(banned), "notify thread `{banned}` is back");
+        }
+        // New contract: exact active-form store, exactly one per handler.
+        assert_eq!(
+            body.matches("self.ports_dirty.store(true, Ordering::Relaxed);")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn v224_idle_drains_dirty_flag_with_full_list() {
+        let src = code();
+        let start = src
+            .find("fn idle(&mut self, tx: &SyncSender<Evt>) {")
+            .expect("idle lost its recovery-aware body");
+        let end = start + src[start..].find("fn teardown").expect("idle region end");
+        let body = &src[start..end];
+        // Exact-form conditional swap: the `if` prefix makes the v216
+        // `if false && <swap>` sabotage a MISS, not a vacuous pass.
+        assert_eq!(
+            body.matches("if ports_dirty.swap(false, Ordering::Relaxed) {")
+                .count(),
+            1
+        );
+        // The drain body is a FULL manager-thread send (the same seam
+        // `refresh` uses), inside the drain block.
+        let d = body
+            .find("if ports_dirty.swap(false, Ordering::Relaxed) {")
+            .unwrap();
+        assert!(
+            body[d..].contains("send_ports(c.as_client(), tx);"),
+            "port drain no longer sends the full list"
+        );
+        // Placement law: the drain lives in the ALIVE block — after the
+        // live MIDI rescan, before the death transition. (A drain moved
+        // into the dead path would never push while audio is healthy.)
+        let drain = d;
+        let rescan = body
+            .find("rescan_midi_sources(c.as_client(), tx, midi_sources);")
+            .expect("live MIDI rescan vanished");
+        let mourn = body.find("self.mourn(now, tx);").expect("mourn vanished");
+        assert!(
+            rescan < drain && drain < mourn,
+            "port drain left the alive path"
+        );
+    }
+
+    #[test]
+    fn v224_send_ports_try_retired() {
+        // The whole-file sweep: the notify-thread push helper must not
+        // resurrect under its old name (zero occurrences in jack.rs).
+        assert_eq!(code().matches("send_ports_try").count(), 0);
+    }
+
+    #[test]
+    fn v224_dirty_slot_single_origin() {
+        let src = code();
+        // Single-slot plumbing (liveness/server_dead idiom): exactly one
+        // Arc origin in run()...
+        assert_eq!(
+            src.matches("let ports_dirty = Arc::new(AtomicBool::new(false));")
+                .count(),
+            1
+        );
+        // ...three struct fields (JackSession + RecoverCtx + Notif),
+        assert_eq!(src.matches("ports_dirty: Arc<AtomicBool>,").count(), 3);
+        // ...two clone hand-offs: run() hands the slot to the rebuild
+        // context, bring_up re-hands it to every fresh Notif (first boot
+        // + every rebuild go through that ONE construction site).
+        assert_eq!(
+            src.matches("ports_dirty: ports_dirty.clone(),").count(),
+            2
+        );
+        // ...and exactly the two notify-side stores as writers (the idle
+        // drain is counted by the pin above).
+        assert_eq!(
+            src.matches("ports_dirty.store(true, Ordering::Relaxed);").count(),
+            2
+        );
+    }
+
     #[test]
     fn v118_jack_user_gets_exactly_one_message_per_stage() {
         // Status-line contract (R2/R3): one death announcement, one
