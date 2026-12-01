@@ -14394,6 +14394,30 @@ let desc = reg.desc("v80quarter").unwrap().clone();
     }
 
     #[test]
+    fn v219_render_selection_shares_the_law() {
+        // The export-of-selection render applies the SAME overlap law to
+        // same-lane items — and a cross-lane selection stays additive.
+        let e = v219_xf_project(1, vec![]);
+        let (from, out) = e
+            .render_selection(&[(0, 0, 0), (0, 0, 1)])
+            .expect("selection renders");
+        assert!(from <= 1500, "selection starts at/before the overlap");
+        let i = 1500 - from as usize;
+        let want = v219_expect(1, &[], 1500);
+        assert!((out[i] - want).abs() < 1e-4, "selection xf mid {} vs {want}", out[i]);
+        let e = v219_xf_project_at(1, vec![], 1, 1000);
+        let (from, out) = e
+            .render_selection(&[(0, 0, 0), (0, 1, 0)])
+            .expect("cross-lane selection renders");
+        let i = 1500 - from as usize;
+        assert!(
+            (out[i] - 3.0).abs() < 1e-4,
+            "cross-lane selection must stack additively, got {}",
+            out[i]
+        );
+    }
+
+    #[test]
     fn v219_render_track_matches_project_mix() {
         // render_track (stem/FAN path) shares the same ramp law: a single
         // track's stem equals the project mix sample-for-sample.
