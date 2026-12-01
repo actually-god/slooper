@@ -80359,4 +80359,130 @@ mod tests {
             "the BIND picker lists track solo"
         );
     }
+
+    // v218 TEMPORARY AUDIT PROBE (deleted before the PR): painted-rect
+    // anatomy dumps for the mixer strip and one mix-page column.
+    fn v218_probe_dump(app: &mut App, ctx: &egui::Context, band: egui::Rect, xhi: f32) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let shapes = std::mem::take(&mut out.shapes);
+        out.textures_delta.clear();
+        let mut items: Vec<(f32, f32, f32, f32, String)> = Vec::new();
+        for cs in &shapes {
+            let r = cs.shape.visual_bounding_rect();
+            if r.min.y < band.min.y - 2.0 || r.max.y > band.min.y + band.height() + 2.0 {
+                continue;
+            }
+            if r.min.x > band.min.x + xhi || r.max.x < band.min.x - 4.0 {
+                continue;
+            }
+            match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let s: String = t
+                        .galley
+                        .rows
+                        .iter()
+                        .map(|row| row.text())
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    items.push((r.min.x, r.min.y, r.max.x, r.max.y, format!("T {s:?}")));
+                }
+                egui::epaint::Shape::Rect(_) => {
+                    if (11.0..=22.0).contains(&r.height()) && (5.0..=330.0).contains(&r.width()) {
+                        items.push((r.min.x, r.min.y, r.max.x, r.max.y, "R".into()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        items.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+        let mut row: Vec<&(f32, f32, f32, f32, String)> = Vec::new();
+        let mut row_max_y = f32::MIN;
+        let flush = |row: &mut Vec<&(f32, f32, f32, f32, String)>| {
+            if row.is_empty() {
+                return;
+            }
+            let x0 = row.iter().map(|i| i.0).fold(f32::MAX, f32::min);
+            let x1 = row.iter().map(|i| i.2).fold(f32::MIN, f32::max);
+            let cells = row
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{:.0}-{:.0}{}",
+                        i.0 - band.min.x,
+                        i.2 - band.min.x,
+                        if i.4 == "R" {
+                            String::new()
+                        } else {
+                            format!(" {}", i.4)
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" , ");
+            eprintln!(
+                "PROBE ROW y={:.1} span={:.1}..{:.1} w={:.1} | {}",
+                row.first().unwrap().1,
+                x0 - band.min.x,
+                x1 - band.min.x,
+                x1 - x0,
+                cells
+            );
+            row.clear();
+        };
+        for it in &items {
+            if !row.is_empty() && it.1 > row_max_y + 3.0 {
+                flush(&mut row);
+            }
+            row_max_y = row_max_y.max(it.3);
+            row.push(it);
+        }
+        flush(&mut row);
+    }
+
+    #[test]
+    fn v218_probe_strip_anatomy() {
+        let mut app = headless_app("v218auds");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.side_wins.mixer[2] = 390.0;
+        app.trk_color[0] = Some(2);
+        app.arr.add_lane(0);
+        eprintln!("PROBE n_tracks={} track_h0={}", app.n_tracks, app.track_h(0));
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let bands: Vec<(usize, egui::Rect)> = app.mix_strip_rects.iter().take(2).copied().collect();
+        for (t, band) in bands {
+            eprintln!("PROBE BAND t={t} {:?} panel={:?}", band, app.mix_panel_rect);
+            v218_probe_dump(&mut app, &ctx, band, 460.0);
+        }
+    }
+
+    #[test]
+    fn v218_probe_mixcol_anatomy() {
+        let mut app = headless_app("v218audm");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        v184_mix_open(&mut app, &ctx);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let head = app.mix_geom.head[0];
+        eprintln!("PROBE COL0 head={:?}", head);
+        let band = egui::Rect::from_min_size(
+            egui::pos2(head.min.x - 2.0, head.min.y),
+            egui::vec2(MIX_COL_W + 4.0, 460.0),
+        );
+        v218_probe_dump(&mut app, &ctx, band, MIX_COL_W + 6.0);
+    }
 }
