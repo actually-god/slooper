@@ -111,6 +111,23 @@ pub struct ProjTrack {
     /// built-in kind colors).
     #[serde(default)]
     pub color: Option<u8>,
+    /// v219 (CLIP-XF): curve applied to SAME-LANE clip overlaps on this
+    /// track — the `xfcurve` transport id (0 linear, 1 sine, 2 cosine,
+    /// 3 exp in, 4 exp out, 5 log, 255 = Custom named preset). serde
+    /// default = sine: pre-v219 files load with overlap crossfades ON
+    /// (equal power is the new normal — card t_9fa8e8ad AC1).
+    #[serde(default = "default_clip_xf")]
+    pub clip_xf: u8,
+    /// v219: the named crossfade preset when `clip_xf` = 255 (resolved
+    /// against the track's crossfade preset store at publish; a dangling
+    /// name degrades to linear — the SAMPLER-XFADE § 4 law).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clip_xf_name: String,
+}
+
+/// v219: the pre-v219-file default — equal power (sine), id 1.
+fn default_clip_xf() -> u8 {
+    crate::xfcurve::XfCurve::Sine.id()
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -357,6 +374,8 @@ mod tests {
                 solo: false, // v215 field (fixture default)
                 poly: false,
                 color: None,
+                clip_xf: 1,          // v219 field (fixture default: sine)
+                clip_xf_name: String::new(),
                 fx: vec![TrackFxSave {
                     stem: "template".into(),
                     params: vec![1.0],
@@ -628,6 +647,8 @@ mod tests {
                 poly: false,
                 h: 0.0,
                 color: Some(3),
+                clip_xf: 1, // v219 field (fixture default: sine)
+                clip_xf_name: String::new(),
             }],
             assets: vec![ProjAsset {
                 name: "kick".into(),
@@ -850,5 +871,51 @@ mod tests {
             "legacy project defaults to standard tuning"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v219 (CLIP-XF, card t_9fa8e8ad AC2): a pre-v219 file (no fields)
+    /// loads with the equal-power default; an explicit arm + custom name
+    /// round-trips through the file bytes.
+    #[test]
+    fn v219_clip_xf_fields_roundtrip_and_legacy_default() {
+        let pr = sample();
+        let txt = serde_json::to_string_pretty(&pr).unwrap();
+        assert!(txt.contains("\"clip_xf\": 1"), "fixture serializes the arm");
+        // Legacy file: drop the field from every track via the JSON tree
+        // (string surgery would dangle a comma when it serializes last).
+        let mut v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+        if let Some(arr) = v.get_mut("tracks").and_then(|t| t.as_array_mut()) {
+            for tr in arr {
+                if let Some(o) = tr.as_object_mut() {
+                    o.remove("clip_xf");
+                    o.remove("clip_xf_name");
+                }
+            }
+        }
+        let legacy = v.to_string();
+        assert!(!legacy.contains("clip_xf"), "both fields gone");
+        let back: Project = serde_json::from_str(&legacy).unwrap();
+        for t in &back.tracks {
+            assert_eq!(
+                t.clip_xf,
+                crate::xfcurve::XfCurve::Sine.id(),
+                "pre-v219 files crossfade overlaps equal-power by default"
+            );
+            assert!(t.clip_xf_name.is_empty());
+        }
+        // Explicit values round-trip (name travels even when the store
+        // that resolves it lives in the sampler-map record).
+        let mut pr2 = sample();
+        pr2.tracks[0].clip_xf = crate::xfcurve::XF_CUSTOM_ID;
+        pr2.tracks[0].clip_xf_name = "soft hold".into();
+        let back: Project =
+            serde_json::from_str(&serde_json::to_string(&pr2).unwrap()).unwrap();
+        assert_eq!(back.tracks[0].clip_xf, crate::xfcurve::XF_CUSTOM_ID);
+        assert_eq!(back.tracks[0].clip_xf_name, "soft hold");
+        // A default-valued track skips nothing (compact saves carry the
+        // sine default; only the empty name is skipped).
+        assert!(serde_json::to_string(&sample())
+            .unwrap()
+            .contains("\"clip_xf\":1"));
     }
 }
