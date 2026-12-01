@@ -148,6 +148,19 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The mixer got dense and readable.** A strip's natural width drops
+  from 375pt to **296pt** and every control shows at the minimum lane
+  height — no more “… more” fold: identity row (name with color chip,
+  **REC**, the five `a p l m x` source **toggles** — now buttons in the
+  mute/solo language, **mute**, **solo**), vol / trim / pan rows with
+  dB readouts, the FX chip row (+N cap lists the rest on hover), then
+  synth, **Route**, **SC** and the lane `+`/`−` with counter, all
+  painted inline. Six rows fill any strip height (leftover space
+  becomes even gaps, not a dead band), the mix-page columns fill their
+  width (the send `%` readout finally lands inside the column), and an
+  old overflow bug is gone: at the default dock the lane `−` and the
+  clips/lanes counter had been silently clipped out of existence.
+
 - **Record groups live in the selection now.** The mixer strip's `G`
   checkbox is retired — the track HEAD MENU carries both directions for
   the whole selection at once: *REC group (selection)* joins every
