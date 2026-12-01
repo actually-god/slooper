@@ -360,6 +360,26 @@ pub type OutSel = (String, u8);
 /// as one Arc whenever the rack changes. Clip lengths are the asset lengths.
 pub type AssetTable = Vec<Arc<[f32]>>;
 
+/// v219 (CLIP-XF): one track's clip-overlap crossfade setting, published
+/// by the GUI (the arrangement never carries it). `id` is the `xfcurve`
+/// transport id (0..=5 built-ins, 255 = Custom node curve); `nodes` is
+/// the RESOLVED node table for id 255 (the GUI resolves the named preset
+/// at publish — a dangling name publishes empty, and the § 4 degradation
+/// law evaluates linear, never a panic, never silence). The DEFAULT is
+/// id 1 = `Sine` = equal power: same-lane clip overlaps crossfade out of
+/// the box (card t_9fa8e8ad AC1).
+#[derive(Clone)]
+pub struct ClipXfCfg {
+    pub id: u8,
+    pub nodes: Arc<[crate::xfcurve::XfNode]>,
+}
+
+impl Default for ClipXfCfg {
+    fn default() -> Self {
+        Self { id: crate::xfcurve::XfCurve::Sine.id(), nodes: Arc::new([]) }
+    }
+}
+
 /// One MIDI-ish event as the RT queues and audition voices carry it:
 /// `(sample_offset, status_hi, channel, note, velocity)`.
 pub type MidiEv = (u64, u8, u8, u8, u8);
@@ -1203,6 +1223,12 @@ pub struct Engine {
     assets_gen: AtomicU64,
     arr: std::sync::Mutex<Arc<Arrangement>>,
     arr_gen: AtomicU64,
+    // ---- v219 (CLIP-XF): per-track clip-overlap crossfade --------------
+    /// Per-track curve table (parallel to tracks) + gen; the RT swaps the
+    /// Arc on a gen bump (the v46 refresh discipline). Setters are
+    /// GUI-rate only (pick from the track-head menu / project load).
+    clip_xf: std::sync::Mutex<Arc<Vec<ClipXfCfg>>>,
+    clip_xf_gen: AtomicU64,
     // ---- MIDI snapshots ---------------------------------------------------
     /// MIDI pattern table, indexed in parallel with `assets` (audio slots
     /// hold `None`); pushed together with the project by the GUI.
@@ -1410,6 +1436,10 @@ impl Engine {
             assets_gen: AtomicU64::new(0),
             arr: std::sync::Mutex::new(Arc::new(Arrangement::new())),
             arr_gen: AtomicU64::new(0),
+            clip_xf: std::sync::Mutex::new(Arc::new(
+                (0..MAX_LOOPS).map(|_| ClipXfCfg::default()).collect(),
+            )),
+            clip_xf_gen: AtomicU64::new(0),
             midi: std::sync::Mutex::new(Arc::new(Vec::new())),
             midi_gen: AtomicU64::new(0),
             auto: std::sync::Mutex::new(Arc::new(Vec::new())),
@@ -2244,6 +2274,34 @@ impl Engine {
         *self.midi.lock().unwrap() = midi;
         self.midi_gen.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// v219 (CLIP-XF): publish track `t`'s overlap-crossfade setting
+    /// (xfcurve transport id + resolved Custom node table; pass an empty
+    /// table for built-ins or a dangling preset name — `weights` then
+    /// degrades to linear per the § 4 law). GUI-thread rate only.
+    pub fn set_clip_xf(&self, t: usize, id: u8, nodes: Arc<[crate::xfcurve::XfNode]>) {
+        let mut v: Vec<ClipXfCfg> = (**self.clip_xf.lock().unwrap()).clone();
+        if let Some(slot) = v.get_mut(t) {
+            *slot = ClipXfCfg { id, nodes };
+        }
+        *self.clip_xf.lock().unwrap() = Arc::new(v);
+        self.clip_xf_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whole per-track clip-xf table (RT-snapshot shape; pins use it too).
+    pub fn clip_xf_cfg(&self) -> Arc<Vec<ClipXfCfg>> {
+        self.clip_xf.lock().unwrap().clone()
+    }
+
+    /// Readback for the UI / pins: track `t`'s (id, nodes) — default when
+    /// the table is somehow shorter than MAX_LOOPS.
+    pub fn clip_xf_at(&self, t: usize) -> ClipXfCfg {
+        self.clip_xf_cfg().get(t).cloned().unwrap_or_default()
+    }
+
+    pub fn clip_xf_gen(&self) -> u64 {
+        self.clip_xf_gen.load(Ordering::Relaxed)
+    }
     pub fn midi(&self) -> Arc<Vec<Option<Arc<crate::midipat::Pattern>>>> {
         self.midi.lock().unwrap().clone()
     }
@@ -2725,8 +2783,21 @@ impl Engine {
             // Audio clips: the clip is pinned at `pos` and the source
             // starts at `cut` (identical to the live callback); `play_len`
             // past the source contributes silence (nothing summed).
+            // v219 (CLIP-XF): same-lane overlap pairs, SAME law as the
+            // live callback — the earlier clip of a pair takes w_lo over
+            // the shared span, the later w_hi (weights = the ONE
+            // xfcurve law; outside any window the multiply is skipped and
+            // the arithmetic is the historical expression bit-for-bit).
+            let (xcv, x_nodes) = {
+                let cfg = self.clip_xf_cfg();
+                let c = cfg.get(t).cloned().unwrap_or_default();
+                (crate::xfcurve::XfCurve::from_id(c.id), c.nodes)
+            };
             for lane in &arr.tracks[t].lanes {
-                for cl in &lane.clips {
+                let pairs = crate::arrange::lane_xf_pairs(lane, &|id| {
+                    assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0)
+                });
+                for (cj, cl) in lane.clips.iter().enumerate() {
                     let data = match assets.get(cl.asset as usize) {
                         Some(d) if !d.is_empty() => d,
                         _ => continue, // empty (MIDI) or dangling asset
@@ -2745,7 +2816,19 @@ impl Engine {
                     let dend = dend.max(dstart as u64) as usize;
                     for k in dstart..dend {
                         let s = data[(cl.cut + (k as u64 - cl.data_start())) as usize];
-                        trk[k] += s * scale * cl.gain * cl.fade_at(k as u64, alen);
+                        let mut v = s * scale * cl.gain * cl.fade_at(k as u64, alen);
+                        let ks = k as u64;
+                        for &(a, b, x0, x1) in pairs.iter() {
+                            if (a == cj || b == cj) && ks >= x0 && ks < x1 {
+                                let (lo, hi) = crate::xfcurve::weights(
+                                    xcv,
+                                    &x_nodes,
+                                    (ks - x0) as f32 / (x1 - x0) as f32,
+                                );
+                                v *= if a == cj { lo } else { hi };
+                            }
+                        }
+                        trk[k] += v;
                     }
                 }
             }
@@ -3068,12 +3151,15 @@ impl Engine {
         let assets = self.assets();
         let midi = self.midi();
         let sr = self.sample_rate().max(1);
-        let clips: Vec<(usize, crate::arrange::Clip)> = items
+        let clips: Vec<(usize, u32, crate::arrange::Clip)> = items
             .iter()
             .filter_map(|(t, k, c)| {
                 let cl = arr.tracks.get(*t)?.lanes.get(*k)?.clips.get(*c).copied()?;
                 if assets.get(cl.asset as usize).is_some() {
-                    Some((*t, cl))
+                    // v219: keep the LANE id — overlap pairing (below) is
+                    // same-lane only, a cross-lane selection must never
+                    // crossfade.
+                    Some((*t, *k as u32, cl))
                 } else {
                     None
                 }
@@ -3088,8 +3174,8 @@ impl Engine {
                     .unwrap_or(0),
             }
         };
-        let from = clips.iter().map(|(_, c)| c.pos).min()?;
-        let to = clips.iter().map(|(_, c)| c.end(alen(c))).max()?;
+        let from = clips.iter().map(|(_, _, c)| c.pos).min()?;
+        let to = clips.iter().map(|(_, _, c)| c.end(alen(c))).max()?;
         if to <= from {
             return None;
         }
@@ -3102,11 +3188,11 @@ impl Engine {
         // across clips and ring to the window end (state from before the
         // window is, by definition, not part of a range render; sidechain
         // sends feed the aligned dry taps of the SELECTED clips only).
-        let mut bytrk: Vec<(usize, Vec<crate::arrange::Clip>)> = Vec::new();
-        for (t, cl) in &clips {
+        let mut bytrk: Vec<(usize, Vec<(u32, crate::arrange::Clip)>)> = Vec::new();
+        for (t, ln, cl) in &clips {
             match bytrk.iter_mut().find(|(k, _)| *k == *t) {
-                Some(e) => e.1.push(*cl),
-                None => bytrk.push((*t, vec![*cl])),
+                Some(e) => e.1.push((*ln, *cl)),
+                None => bytrk.push((*t, vec![(*ln, *cl)])),
             }
         }
         for (t, tclips) in bytrk {
@@ -3117,7 +3203,7 @@ impl Engine {
             // MIDI clips through one fresh synth copy (window-aligned).
             let mut ev: Vec<(u64, u8, u8, u8, u8)> = Vec::new();
             let mut has_midi = false;
-            for cl in &tclips {
+            for (_, cl) in &tclips {
                 if let Some(Some(pat)) = midi.get(cl.asset as usize) {
                     has_midi = true;
                     stage_midi_events(pat, cl, sr, &mut ev);
@@ -3134,7 +3220,23 @@ impl Engine {
             }
             // Audio clips: same clip-pinned-at-pos mapping as live playback
             // and render_tracks; the selection window slices the output.
-            for cl in &tclips {
+            // v219 (CLIP-XF): same-lane pairs over the SELECTED clips
+            // (lane-keyed — a cross-lane selection never crossfades; the
+            // law is the live callback's, weights included).
+            let sel_clips: Vec<crate::arrange::Clip> =
+                tclips.iter().map(|&(_, c)| c).collect();
+            let sel_keys: Vec<u32> = tclips.iter().map(|&(l, _)| l).collect();
+            let pairs = crate::arrange::clips_xf_pairs(
+                &sel_clips,
+                &sel_keys,
+                &|id| assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0),
+            );
+            let (xcv, x_nodes) = {
+                let cfg = self.clip_xf_cfg();
+                let c = cfg.get(t).cloned().unwrap_or_default();
+                (crate::xfcurve::XfCurve::from_id(c.id), c.nodes)
+            };
+            for (cj, &(_, cl)) in tclips.iter().enumerate() {
                 let data = match assets.get(cl.asset as usize) {
                     Some(d) if !d.is_empty() => d,
                     _ => continue,
@@ -3148,7 +3250,19 @@ impl Engine {
                         break;
                     }
                     let s = data[(cl.cut + (k as u64 - cl.data_start())) as usize];
-                    trk[o] += s * tamp * cl.gain * cl.fade_at(k as u64, alen_u);
+                    let mut v = s * tamp * cl.gain * cl.fade_at(k as u64, alen_u);
+                    let ks = k as u64;
+                    for &(a, b, x0, x1) in pairs.iter() {
+                        if (a == cj || b == cj) && ks >= x0 && ks < x1 {
+                            let (lo, hi) = crate::xfcurve::weights(
+                                xcv,
+                                &x_nodes,
+                                (ks - x0) as f32 / (x1 - x0) as f32,
+                            );
+                            v *= if a == cj { lo } else { hi };
+                        }
+                    }
+                    trk[o] += v;
                 }
             }
             run_chain_over(
@@ -3665,7 +3779,23 @@ struct ClipEntry {
     fo_start: u64,
     fo_end: u64,
     fo_step: f32,
+    /// v219 (CLIP-XF): inline overlap ramps (resolved from the pair table
+    /// at collect time via the clip's walk-order serial) — for sample `s`
+    /// in `[xf_s[r], xf_e[r])` multiply by w_lo (this clip is the EARLIER
+    /// of the pair) or w_hi (`xf_hi[r]`: the LATER). Outside every window
+    /// the multiply is skipped entirely ⇒ non-overlap samples run the
+    /// exact historical expression (bit-identical). More than `MAX_XF_R`
+    /// pairs on one clip keeps the first `MAX_XF_R` (documented degradation
+    /// for a pathologic clip pile — a real lane never reaches this density).
+    xf_s: [u64; MAX_XF_R],
+    xf_e: [u64; MAX_XF_R],
+    xf_span: [f32; MAX_XF_R],
+    xf_hi: [bool; MAX_XF_R],
+    xf_n: u8,
 }
+
+/// v219: inline overlap-ramp slots per clip entry (see `ClipEntry`).
+const MAX_XF_R: usize = 4;
 
 unsafe impl Send for ClipEntry {}
 
@@ -5438,6 +5568,19 @@ struct Proc {
     /// Reusable per-block clip window list (taken out of self during the
     /// block so the sample loop can call `&mut self` effect code freely).
     clip_buf: Vec<ClipEntry>,
+    /// v219 (CLIP-XF): same-lane overlap pairs `(track, serial_a,
+    /// serial_b, s, e)` rebuilt from arr+assets on a gen bump (dirty flag;
+    /// user edit-rate amortization, persistent Vec ⇒ allocation-free once
+    /// warm). Serial keying = the `track_xf_serial_pairs` walk order,
+    /// which `collect_clips` mirrors, so entries resolve their ramps with
+    /// no side channel. Empty (the common case) ⇒ the sample loop never
+    /// touches the crossfade path at all.
+    xf_pairs: Vec<(u8, u32, u32, u64, u64)>,
+    xf_dirty: bool,
+    /// v219: per-track curve snapshot (gen swap, v46 discipline). RT only
+    /// reads it after the swap; weights() is allocation-free.
+    xf_cfg: Arc<Vec<ClipXfCfg>>,
+    xf_cfg_gen: u64,
     // ---- MIDI playback ------------------------------------------------------
     synths_cache: Arc<[Option<Arc<SynthHandle>>; MAX_LOOPS]>,
     synths_cache_gen: u64,
@@ -5715,6 +5858,10 @@ fn new_proc(
         preview_curs: Vec::new(),
         preview_live: false,
         clip_buf: Vec::new(),
+        xf_pairs: Vec::new(),
+        xf_dirty: true,
+        xf_cfg: engine.clip_xf_cfg(),
+        xf_cfg_gen: engine.clip_xf_gen(),
         synths_cache: engine.synths(),
         synths_cache_gen: engine.synths_gen(),
         mix_l: Vec::new(),
@@ -6112,6 +6259,26 @@ impl Proc {
         }
     }
 
+    /// v219 (CLIP-XF): rebuild the same-lane overlap pair table. Called
+    /// from `process_block` when `xf_dirty` (arr/assets gen bump = user
+    /// edit rate). RT-safe: clears the persistent Vec (no re-alloc after
+    /// warm) and only pushes tuples; `track_xf_serial_pairs` itself
+    /// allocates into a local — amortized per gen bump, mirroring how
+    /// `curve_regions` derives on the MIDI gen swap.
+    fn rebuild_xf_pairs(&mut self) {
+        self.xf_pairs.clear();
+        let arr = self.arr.clone();
+        let assets = self.assets.clone();
+        let alen = |id: u32| -> u64 {
+            assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0)
+        };
+        for t in 0..MAX_LOOPS {
+            for (a, b, s, e) in arr.track_xf_serial_pairs(t, &alen) {
+                self.xf_pairs.push((t as u8, a, b, s, e));
+            }
+        }
+    }
+
     fn collect_clips(
         &self,
         p0: u64,
@@ -6135,8 +6302,13 @@ impl Proc {
             {
                 continue;
             }
+            // v219: serial counts EVERY clip of the walk (empty/MIDI ones
+            // too) — the exact order `track_xf_serial_pairs` numbered.
+            let mut serial = 0u32;
             for lane in &track.lanes {
                 for cl in &lane.clips {
+                    let my_serial = serial;
+                    serial += 1;
                     let data = match self.assets.get(cl.asset as usize) {
                         Some(d) if !d.is_empty() => d,
                         _ => continue,
@@ -6164,6 +6336,25 @@ impl Proc {
                         let span = cl.span(alen);
                         let fi = cl.fade_in.min(span / 2);
                         let fo = cl.fade_out.min(span / 2);
+                        // v219: attach this clip's overlap ramps (empty pair
+                        // table — the common case — short-circuits at zero cost).
+                        let mut xf_s = [0u64; MAX_XF_R];
+                        let mut xf_e = [0u64; MAX_XF_R];
+                        let mut xf_span = [0.0f32; MAX_XF_R];
+                        let mut xf_hi = [false; MAX_XF_R];
+                        let mut xf_n = 0u8;
+                        for &(pt, a, b, s0, e0) in self.xf_pairs.iter() {
+                            if pt as usize == t
+                                && (a == my_serial || b == my_serial)
+                                && (xf_n as usize) < MAX_XF_R
+                            {
+                                xf_s[xf_n as usize] = s0;
+                                xf_e[xf_n as usize] = e0;
+                                xf_span[xf_n as usize] = (e0 - s0) as f32;
+                                xf_hi[xf_n as usize] = b == my_serial;
+                                xf_n += 1;
+                            }
+                        }
                         entries.push(ClipEntry {
                             track: t as u8,
                             ptr: base,
@@ -6176,6 +6367,11 @@ impl Proc {
                             fo_start: if fo > 0 { cl.end(alen) - fo } else { u64::MAX },
                             fo_end: cl.end(alen),
                             fo_step: if fo > 0 { 1.0 / fo as f32 } else { 0.0 },
+                            xf_s,
+                            xf_e,
+                            xf_span,
+                            xf_hi,
+                            xf_n,
                         });
                     }
                 }
@@ -6355,6 +6551,7 @@ impl Proc {
             if let Ok(a) = self.engine.arr.try_lock() {
                 self.arr = a.clone();
                 self.arr_cache_gen = ag;
+                self.xf_dirty = true; // v219: pair geometry changed
             }
         }
         let asg = self.engine.assets_gen();
@@ -6362,6 +6559,16 @@ impl Proc {
             if let Ok(a) = self.engine.assets.try_lock() {
                 self.assets = a.clone();
                 self.assets_cache_gen = asg;
+                self.xf_dirty = true; // v219: clip spans ride asset lengths
+            }
+        }
+        // v219 (CLIP-XF): per-track curve table (try_lock + gen swap — the
+        // RT can never block on the UI thread).
+        let cxg = self.engine.clip_xf_gen();
+        if cxg != self.xf_cfg_gen {
+            if let Ok(c) = self.engine.clip_xf.try_lock() {
+                self.xf_cfg = c.clone();
+                self.xf_cfg_gen = cxg;
             }
         }
         let sg = self.engine.synths_gen();
@@ -6708,6 +6915,12 @@ impl Proc {
         // Build this block's clip windows over [p0, p0 + block_n). The list
         // lives in a local (taken out of self) so the sample loop below can
         // call `&mut self` effect code while iterating it.
+        // v219: same-lane overlap pair table refreshed first (dirty on an
+        // arr/assets gen bump = user edit rate; allocation-free once warm).
+        if self.xf_dirty {
+            self.rebuild_xf_pairs();
+            self.xf_dirty = false;
+        }
         let mut entries = std::mem::take(&mut self.clip_buf);
         entries.clear();
         if clip_sound || env_held {
@@ -7557,6 +7770,28 @@ impl Proc {
                                 v *= (s - e.pos) as f32 * e.fi_step;
                             } else if s >= e.fo_start {
                                 v *= (e.fo_end - s) as f32 * e.fo_step;
+                            }
+                            // v219 (CLIP-XF): same-lane overlap crossfade.
+                            // Weights are evaluated ONLY inside an overlap
+                            // window (outside, the sample keeps the exact
+                            // historical expression — bit-identical); the
+                            // curve + Custom node table are the per-track
+                            // snapshot, and the pair's EARLIER clip takes
+                            // w_lo, the LATER w_hi. Degradation (empty /
+                            // dangling table → linear) is `weights`' § 4 law.
+                            if e.xf_n != 0 {
+                                let cfg = &self.xf_cfg[e.track as usize];
+                                let cv = crate::xfcurve::XfCurve::from_id(cfg.id);
+                                for r in 0..e.xf_n as usize {
+                                    if s >= e.xf_s[r] && s < e.xf_e[r] {
+                                        let (lo, hi) = crate::xfcurve::weights(
+                                            cv,
+                                            &cfg.nodes,
+                                            (s - e.xf_s[r]) as f32 / e.xf_span[r],
+                                        );
+                                        v *= if e.xf_hi[r] { hi } else { lo };
+                                    }
+                                }
                             }
                             acc[e.track as usize] += v;
                         }

@@ -254,11 +254,26 @@ fn data_span(cl: &Clip, alen: u64) -> Option<(u64, u64)> {
 /// span. Strict overlap only — clips that merely touch (`s == e`) do
 /// NOT pair (adjacent placement stays bit-identical to plain playback).
 pub fn lane_xf_pairs(lane: &Lane, alen: &dyn Fn(u32) -> u64) -> Vec<(usize, usize, u64, u64)> {
+    let keys: Vec<u32> = vec![0; lane.clips.len()];
+    clips_xf_pairs(&lane.clips, &keys, alen)
+}
+
+/// The same law for an ARBITRARY clip list plus a lane key per clip:
+/// pairs only form within one key (selection renders carry the real
+/// lane id so a cross-lane selection is never crossfaded together).
+pub fn clips_xf_pairs(
+    clips: &[Clip],
+    lane_key: &[u32],
+    alen: &dyn Fn(u32) -> u64,
+) -> Vec<(usize, usize, u64, u64)> {
     let mut out = Vec::new();
     let spans: Vec<Option<(u64, u64)>> =
-        lane.clips.iter().map(|c| data_span(c, alen(c.asset))).collect();
+        clips.iter().map(|c| data_span(c, alen(c.asset))).collect();
     for i in 0..spans.len() {
         for j in (i + 1)..spans.len() {
+            if lane_key.get(i) != lane_key.get(j) {
+                continue;
+            }
             if let (Some((s0, e0)), Some((s1, e1))) = (spans[i], spans[j]) {
                 let (s, e) = (s0.max(s1), e0.min(e1));
                 if s < e {
