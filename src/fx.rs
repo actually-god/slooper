@@ -4896,15 +4896,21 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let src = include_str!("../effects/space_echo.rs");
         // (No concat! guard here: the scanned text is effects/space_echo.rs,
         // a DIFFERENT file than this literal's — no self-match to guard.)
-        let tone_law = "let tone_c = one_c(g(P_TONE) as f64, sr);";
-        let damp_law = "let damp_c = one_c(g(P_DAMP) as f64, sr);";
-        let inverted = concat!("let damp_c = 1.0", " - one_c(g(P_DAMP) as f64, sr);");
-        assert!(
-            src.contains(tone_law),
+        // v226 RETARGET: the coefficients became k_*-guarded state fields
+        // (per-frame exp() retirement), so the law now lives in the guard
+        // bodies — same contract: damp feeds the comb loop the RAW one_c
+        // state coefficient, exactly mirroring the tone path.
+        let tone_law = "st.tone_c = one_c(tone_p as f64, sr);";
+        let damp_law = "st.damp_c = one_c(damp_p as f64, sr);";
+        let inverted = concat!("st.damp_c = 1.0", " - one_c(damp_p");
+        assert_eq!(
+            src.lines().filter(|l| l.trim() == tone_law).count(),
+            1,
             "tone path's one_c law anchor moved — retarget this pin together with the damp law, never drop it silently"
         );
-        assert!(
-            src.contains(damp_law),
+        assert_eq!(
+            src.lines().filter(|l| l.trim() == damp_law).count(),
+            1,
             "damp_c must feed the comb loop the raw one_c(P_DAMP) state coefficient, mirroring the tone path"
         );
         assert!(
@@ -6916,6 +6922,281 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         );
     }
 
+
+    // ---- v226 (OPT-R2 space_echo): coefficient hoist + shared-clock trig ----
+    // effects/space_echo.rs per-frame cost 278 -> 122 ns (bench dlopen rig,
+    // taskset -c 2, interleaved): the 16 per-sample comb sin() became one
+    // shared sin_cos(vphase) + per-comb create-time offset constants; the
+    // four per-sample one_c() exp() calls became two create-time constants
+    // (AIR_FC, FEED_CAP_FC) + two k_*-guarded recomputes (limiter.rs idiom);
+    // hot-loop `%` idivs became branch wraps. Golden windows + the flip pin
+    // below recorded from the PRE-v226 HEAD build (probe rig, probe.py next
+    // to this card's scratch dir); post-change they replay at 0.000 dB.
+
+    fn v226_space_echo_src() -> &'static str {
+        EXAMPLES
+            .iter()
+            .find(|(n, _)| *n == "space_echo.rs")
+            .map(|(_, s)| *s)
+            .expect("space_echo.rs ships in EXAMPLES")
+    }
+
+    /// Absolute-window RMS dBFS golden windows over the bright-room tail
+    /// (v14 snap recipe: LCG snaps + decaying body, 3 hits, 9 s render),
+    /// recorded from the PRE-v226 HEAD build on the dsp-audio-probe rig.
+    /// The v226 refactor is value-preserving (trig identity + arithmetic
+    /// wraps + cached exp), so the tolerance is tight (0.2 dB): a lost
+    /// comb bank, a modulation-depth slip or a frozen coefficient moves a
+    /// window by far more. Silence control: a fresh instance outputs
+    /// EXACT 0.0 forever on a silent input.
+    #[test]
+    fn v226_space_echo_tail_golden_windows() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v226gold");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        // Same bright preset as v14_space_echo_snap_glitch (width stays at
+        // its PARAMS default 1.0, as in the pre-tier-5 arrays).
+        let bright = [
+            0.38f32, 0.62, 8000.0, 0.35, 0.55, 0.9, 15000.0, 1.9, 0.65, 0.3, 1.0,
+        ];
+        let inst = reg
+            .create_instance("space_echo", 48000.0, &bright)
+            .expect("bright room instance");
+        let sr = 48000usize;
+        let hits: [usize; 3] = [600usize, 1800, 3000].map(|ms| ms * sr / 1000);
+        let mut out: Vec<f32> = Vec::with_capacity(9 * sr);
+        let mut s = 12345u64;
+        for i in 0..9 * sr {
+            let mut x = 0.0f32;
+            for &h in &hits {
+                if i >= h {
+                    let off = i - h;
+                    if off < sr / 1667 {
+                        s = s.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
+                        x += 0.5 * ((s as f32 / 0x7FFF_FFFF as f32) * 2.0 - 1.0);
+                    }
+                    if off < sr / 20 {
+                        x += 0.6
+                            * (-(off as f32) / (0.006 * sr as f32)).exp()
+                            * (2.0 * std::f32::consts::PI * 52.0 * off as f32 / sr as f32).sin();
+                    }
+                }
+            }
+            out.push(inst.process_private(x));
+        }
+        let rms_db = |a: usize, b: usize| -> f64 {
+            let t = &out[a..b];
+            let rms =
+                (t.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / t.len() as f64).sqrt();
+            20.0 * rms.max(1e-12).log10()
+        };
+        // (hit index, open ms, close ms, dBFS) — hit 0 skipped (cold room).
+        let golden: [(usize, usize, usize, f64); 8] = [
+            (1, 20, 100, -72.222),
+            (1, 200, 600, -42.987),
+            (1, 1000, 2000, -44.955),
+            (1, 3000, 4000, -68.074),
+            (2, 20, 100, -71.456),
+            (2, 200, 600, -43.218),
+            (2, 1000, 2000, -57.775),
+            (2, 3000, 4000, -82.784),
+        ];
+        for (hi, a_ms, b_ms, g) in golden {
+            let h = hits[hi];
+            let db = rms_db(h + a_ms * sr / 1000, h + b_ms * sr / 1000);
+            assert!(
+                (db - g).abs() <= 0.2,
+                "tail window h{hi}+{a_ms}-{b_ms}ms at {db:+.3} dBFS vs golden {g:+.3} \
+                 (delta {:.3} dB > 0.2)",
+                (db - g).abs()
+            );
+        }
+        // Negative control: silence passes through EXACTLY zero.
+        let fresh = reg
+            .create_instance("space_echo", 48000.0, &bright)
+            .expect("fresh instance");
+        for i in 0..20000 {
+            assert_eq!(fresh.process_private(0.0), 0.0, "silence frame {i} not 0");
+        }
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The k_* coefficient guards must RE-FIRE when a knob moves: the room
+    /// starts DARK (damp 400 Hz), damp jumps to 14 kHz at 1.0 s, and the
+    /// SECOND snap (2.2 s) must answer like a statically bright room.
+    /// Anchors from the probe rig (HF first-difference dBFS, 2.2 s snap
+    /// +150..300 ms): dark-static -130.4, bright-static -108.7, flipped
+    /// -108.9 — the flip lands on bright, 21.5 dB above dark. A guard that
+    /// froze the coefficient (or a k_ initial that swallowed the first
+    /// change) keeps the room dark and reddens this pin.
+    #[test]
+    fn v226_space_echo_damp_flip_voices_room() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v226dampflip");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let sr = 48000usize;
+        let h1 = 600 * sr / 1000;
+        let h2 = 2200 * sr / 1000;
+        let flip = sr; // damp 400 -> 14000 at 1.0 s (between the snaps)
+        let render = |flip_at: Option<usize>| -> Vec<f32> {
+            let p = [
+                0.38f32, 0.62, 8000.0, 0.35, 0.55, 0.9, 400.0, 1.9, 0.65, 0.3, 1.0,
+            ];
+            let inst = reg
+                .create_instance("space_echo", 48000.0, &p)
+                .expect("dark room instance");
+            let mut out: Vec<f32> = Vec::with_capacity(5 * sr);
+            let mut s = 12345u64;
+            for i in 0..5 * sr {
+                if Some(i) == flip_at {
+                    inst.set_param(6, 14000.0);
+                }
+                let mut x = 0.0f32;
+                for &h in &[h1, h2] {
+                    if i >= h {
+                        let off = i - h;
+                        if off < sr / 1667 {
+                            s = s.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
+                            x += 0.5 * ((s as f32 / 0x7FFF_FFFF as f32) * 2.0 - 1.0);
+                        }
+                        if off < sr / 20 {
+                            x += 0.6
+                                * (-(off as f32) / (0.006 * sr as f32)).exp()
+                                * (2.0 * std::f32::consts::PI * 52.0 * off as f32 / sr as f32)
+                                    .sin();
+                        }
+                    }
+                }
+                out.push(inst.process_private(x));
+            }
+            out
+        };
+        let hf_db = |t: &[f32]| -> f64 {
+            let e = t[1..]
+                .iter()
+                .zip(&t[..t.len() - 1])
+                .map(|(u, v)| (*u as f64 - *v as f64).powi(2))
+                .sum::<f64>()
+                / (t.len() - 1) as f64;
+            10.0 * e.max(1e-18).log10()
+        };
+        let win = |out: &[f32]| hf_db(&out[h2 + sr * 15 / 1000..h2 + sr * 30 / 1000]);
+        let dark = win(&render(None));
+        let flipped = win(&render(Some(flip)));
+        assert!(
+            flipped > -120.0,
+            "damp knob moved mid-set but the flipped room stays dark: {flipped:.1} dBFS"
+        );
+        assert!(
+            dark < -125.0,
+            "dark room baseline moved (window uncalibrated?): {dark:.1} dBFS"
+        );
+        assert!(
+            flipped - dark > 5.0,
+            "flipped room not brighter than dark (frozen guard?): \
+             flipped {flipped:.1} vs dark {dark:.1}"
+        );
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Structural law (source scan of the shipped EXAMPLES copy, comment
+    /// lines stripped — the v224 `code()` idiom): the fixed-FC poles live
+    /// in create(), the knob poles sit behind EXACT-FORM k_* guards (the
+    /// v216 law: a presence-scan sabotage like `if false !=` trips these),
+    /// the comb bank shares ONE trig per frame, and the echo-LFO tap sin
+    /// (bit-exact tap timing, the card's named risk) stays per-sample.
+    #[test]
+    fn v226_space_echo_coeff_guard_source_law() {
+        let src = v226_space_echo_src();
+        // Create-time constants. The v133 `1.0 - one_c(...)` AIR form must
+        // survive verbatim (its glitch-floor calibration measured the pole
+        // as built) — hoisted, not re-formulated.
+        assert_eq!(
+            src.matches("air_c: 1.0 - one_c(AIR_FC, sr),").count(),
+            1,
+            "AIR pole must be computed exactly once, in create(), v133 form"
+        );
+        assert_eq!(
+            src.matches("cap_c: one_c(FEED_CAP_FC, sr),").count(),
+            1,
+            "FEED_CAP pole must be computed exactly once, in create()"
+        );
+        // k_* guards: exact active lines (single-homed exp()s inside them).
+        for guard in ["if tone_p != st.k_tone {", "if damp_p != st.k_damp {"] {
+            assert_eq!(
+                src.lines().filter(|l| l.trim() == guard).count(),
+                1,
+                "guard {guard} must own exactly one active line"
+            );
+        }
+        assert_eq!(
+            src.matches("st.tone_c = one_c(tone_p as f64, sr);").count(),
+            1,
+            "tone exp() single-homed inside its guard"
+        );
+        assert_eq!(
+            src.matches("st.damp_c = one_c(damp_p as f64, sr);").count(),
+            1,
+            "damp exp() single-homed inside its guard"
+        );
+        assert_eq!(
+            src.matches("let feed_c = tone_c.max(st.cap_c);").count(),
+            1,
+            "feed cap must be a max() against the create-time constant"
+        );
+        // Shared-clock comb trig: ONE sin_cos per frame, one identity FMA
+        // per comb, the per-sample per-comb sin() FORBIDDEN.
+        assert_eq!(
+            src.lines()
+                .filter(|l| l.trim() == "let (sv, cv) = st.vphase.sin_cos();")
+                .count(),
+            1,
+            "the bank must share exactly one sin_cos line"
+        );
+        assert_eq!(
+            src.matches("sv * self.c_off + cv * self.s_off").count(),
+            1,
+            "the comb modulation identity must be single-homed"
+        );
+        assert!(
+            !src.contains("(phase + self.off).sin()"),
+            "per-comb per-sample sin() must not return"
+        );
+        // Tap timing law: the echo LFO keeps its per-sample sin() EXACTLY.
+        assert_eq!(
+            src.matches("wobble * 0.01 * st.phase.sin()").count(),
+            1,
+            "echo-LFO tap modulation must stay per-sample bit-exact"
+        );
+        // Modulo law: `%` idivs retired from the hot wraps (same value).
+        assert_eq!(
+            src.matches("let dim = if di >= n { di % n } else { di };").count(),
+            1,
+            "comb index reduction must keep the guarded branch-wrap form"
+        );
+        for retired in ["(di % n)) % n", "(i0 + n - 1) % n", "% self.buf.len()"] {
+            assert!(!src.contains(retired), "idiv form {retired} must not return");
+        }
+        // Per-frame budget in process_st (comments stripped so doc prose
+        // cannot satisfy or mask a count): exactly two one_c() calls — the
+        // two guard bodies — zero exp(), exactly one sin() and one sin_cos().
+        let ps = &src[src.find("extern \"C\" fn process_st(").expect("process_st")
+            ..src.find("Custom child GUI").expect("gui section")];
+        let code: Vec<&str> = ps.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let code = code.join("\n");
+        assert_eq!(code.matches("one_c(").count(), 2, "only the two guard one_c() calls may run per frame");
+        assert_eq!(code.matches(".exp()").count(), 0, "no exp() outside one_c's guards");
+        assert_eq!(code.matches(".sin()").count(), 1, "exactly the per-sample tap LFO sin()");
+        assert_eq!(code.matches(".sin_cos()").count(), 1, "exactly the shared bank clock sin_cos()");
+    }
 }
 
 #[cfg(test)]
@@ -7054,4 +7335,5 @@ mod v114_probe_tests {
             );
         }
     }
+
 }
