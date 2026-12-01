@@ -37,9 +37,11 @@ Everything runs on the realtime thread with zero allocations and no locks:
   fades + its live/pattern MIDI synth output). The tap sits **after the
   sender's gain and pan stages** — the gain knob and the pan law are
   *preserved on the key* — and **before, and completely independent of,
-  the volume fader and every mute** (play switch, automation mute,
-  transport stop of the sender aside). Muting the sender in the main mix
-  or dragging its fader to zero silences its AUDIO but never its KEY;
+  the volume fader, every mute, and track SOLO (v215)** (play
+  switch, automation mute, transport stop of the sender aside). Muting
+  the sender in the main mix, dragging its fader to zero, or filtering it
+  out behind another track's solo silences its AUDIO but never its KEY
+  (`v215_solo_never_gates_sc_taps`);
   the master gain also never scales the key.
   The pan factor is the track's own mono-downmix law — centre pan =
   unity (pre-v95 routes keep their level), hard L/R = 0.707 — because
@@ -63,7 +65,7 @@ Everything runs on the realtime thread with zero allocations and no locks:
   *before* the sum — so a target fed by several sources can MIX its keys
   (50 % kick + 100 % bass etc.). The level lives on the receiver's side
   only: the sender's own gain/pan still ride the key per the tap law, and
-  its fader/mute still never touch it. RT reads the table once per block
+  its fader/mute/solo still never touch it. RT reads the table once per block
   into the edge list (`e_gain` -> folded into `e_scale`); the live bus and
   the offline mirror apply the identical factor. The slider in the mixer
   (see below) is the only editor; old project/config files carry no
