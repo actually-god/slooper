@@ -201,6 +201,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **EDO key labels stop re-decoding your notation font pack every frame.**
+  With a notation font pack bound to the live tuning, every painted key
+  row of the piano roll and the sampler-map strip re-ran the label lookup
+  and copied the ENTIRE pack along the way — the whole validated font
+  file (hundreds of KB) per row per frame, tens of MB/s of GUI-thread
+  churn at 60 fps. The names a tuning paints are static between tuning
+  and pack changes, so slooper now builds the row names once per change
+  and a repaint just reuses them: scrolling and repainting with a bound
+  pack (especially zoomed out, all 128 rows showing) got dramatically
+  lighter, and nothing about the names or the glyphs changed.
+
 - **Plugin editor windows stop stuttering after your first knob twist.**
   Once you touched any parameter in a plugin's own window, slooper kept
   re-serializing that plugin's ENTIRE state every half second for as long
