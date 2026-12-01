@@ -27545,8 +27545,9 @@ fn rack_kind_badge(ui: &mut egui::Ui, row: egui::Rect, kind: u8) {
 }
 
 /// v225 (test-only): counts pinned-assets path-set REBUILDS so a pin can
-/// prove the set is built on rack change, never per frame (mirrors v211's
-/// FINGERPRINT_WALKS throttle hook; the law pin keeps it cfg(test)).
+/// prove the set is built on rack change, never per frame (the same counter
+/// hook shape v211 uses for the fingerprint sweeps; the law pin keeps it
+/// cfg(test)).
 #[cfg(test)]
 pub(crate) static RACK_SET_BUILDS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
