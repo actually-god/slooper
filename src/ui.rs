@@ -29191,7 +29191,7 @@ const MIX_STRIP_POLY_W: f32 = 38.0;
 /// re-sizes with its label would reflow every neighbour (v32 law), so
 /// long device names clip inside this slot (v87 pre-paint probe +
 /// full-identity hover, unchanged).
-const MIX_STRIP_SYNTH_W: f32 = 48.0;
+const MIX_STRIP_SYNTH_W: f32 = 56.0;
 /// v184: fixed flow rows ABOVE the mix-page faders (probe: EXACTLY 60.0
 /// pt at every viewport height — headers + rec/mute row + labels +
 /// spacing) and the v99 reserve BELOW them. The fader budget becomes
@@ -30876,15 +30876,41 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     };
     // v174 (TS-020) -> v218: truncation is detected PRE-PAINT against the
     // RESERVED SLOT (the single pre-paint home, kit::label_clipped).
-    let label_txt = format!("\u{266a} {show}");
+    let label_full = format!("\u{266a} {show}");
     let avail = MIX_STRIP_SYNTH_W - ui.spacing().button_padding.x * 2.0 - 2.0;
-    let cut = crate::kit::label_clipped(
-        ui,
-        &label_txt,
-        avail.max(12.0),
-        egui::TextStyle::Button,
-        Some(26.0),
-    );
+    // v218 (MIX-DENSE): the drawn label must FIT the reserved cell. The
+    // old code painted the FULL name and let egui wrap it inside a
+    // add_sized cell — at the 15pt floor a long name became a 29-row
+    // galley whose response rect dangled hundreds of points BELOW the
+    // strip (hover probes missed the control; the v174 base-hover pin
+    // caught it). Measure first, then single-line-truncate with an
+    // ellipsis; the hover always carries the full identity.
+    let mut label_txt = label_full.clone();
+    // Measure with the SAME style the chip paints (.small()) and the REAL
+    // cell height — a Button-style measurement over-reads height (17.5 vs
+    // 15) and truncated short names that fit perfectly at the 15pt floor.
+    let fits = |txt: &str, hmax: Option<f32>| -> bool {
+        !crate::kit::label_clipped(ui, txt, avail.max(12.0), egui::TextStyle::Small, hmax)
+    };
+    let cut = !fits(&label_txt, Some(h));
+    if cut {
+        let mut chars = label_full.chars().collect::<Vec<char>>();
+        loop {
+            let cand = {
+                let base: String = chars.iter().collect();
+                format!("{base}\u{2026}")
+            };
+            if fits(&cand, None) {
+                label_txt = cand;
+                break;
+            }
+            if chars.len() <= 1 {
+                label_txt = "\u{266a} \u{2026}".to_string();
+                break;
+            }
+            chars.pop();
+        }
+    }
     let sr = ui.add_sized(
         [MIX_STRIP_SYNTH_W, h],
         egui::Button::new(RichText::new(label_txt).small()),
@@ -52728,9 +52754,12 @@ mod tests {
             let head = galley_centers(app, ctx, "Track 1", false)
                 .into_iter()
                 .find(|c| c.x > 1000.0)?;
+            // v218 (MIX-DENSE): lane ops moved from the header row to the
+            // strip tail (bottom of the strip, before any other strip's
+            // header) — same no-reflow law, new band.
             let plus = galley_centers(app, ctx, "+", true)
                 .into_iter()
-                .find(|c| c.x > 1000.0 && (c.y - head.y).abs() < 8.0)?;
+                .find(|c| c.x > 1000.0 && c.y > head.y + 8.0 && c.y < head.y + 200.0)?;
             Some(plus.x)
         };
         let at = |app: &mut App, ctx: &egui::Context, want: &str| -> Option<f32> {
@@ -72552,7 +72581,10 @@ mod tests {
                     || line.contains(".button(")
                     || line.contains(".checkbox(")
                     || line.contains("Button::selectable")
-                    || line.contains("selectable_label");
+                    || line.contains("selectable_label")
+                    // v218 (MIX-DENSE): strip cells became add_sized cells —
+                    // the button payload line is the affordance statement.
+                    || line.contains("egui::Button::new(");
                 if !is_aff {
                     continue;
                 }
@@ -72615,7 +72647,11 @@ mod tests {
                     "loop linked to",
                     "\"muted\" } else { \"unmuted\"",
                     "child lane added (",
-                    "CloseOnClickOutside",
+                    // v218 (MIX-DENSE): the "… more" fold popup (which owned
+                    // CloseOnClickOutside here) is retired — route/SC/lane
+                    // render inline; the tail lane hover carries the strip's
+                    // explanation contract now.
+                    "stacked lanes play ADDITIVELY",
                     "kit::DANGER",
                     "clips on this track",
                 ],
@@ -72744,11 +72780,13 @@ mod tests {
         let lines: Vec<&str> = region.lines().collect();
         let mut minus = None;
         let mut plus = None;
+        // v218 (MIX-DENSE): the lane buttons are fixed-size cells now
+        // (add_sized), so the needles ride the RichText payloads.
         for (i, l) in lines.iter().enumerate() {
-            if l.contains(".small_button(\"+\")") {
+            if l.contains("RichText::new(\"+\").small())") {
                 plus = Some(i);
             }
-            if l.contains(".small_button(RichText::new(\"-\")") {
+            if l.contains("RichText::new(\"-\").color(crate::kit::DANGER).small()") {
                 minus = Some(i);
             }
         }
@@ -72840,8 +72878,13 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        let plus = galley_at(&mut app, &ctx, "+").expect("'+' paints on the strip");
-        click_pt(&mut app, &ctx, plus.center());
+        // v218 (MIX-DENSE): every strip tail carries a '+', so the probe
+        // takes the FIRST right-dock one (= track 1's strip, painted top-down).
+        let plus = galleys_all(&mut app, &ctx, "+")
+            .into_iter()
+            .find(|p| p.x > 1000.0)
+            .expect("'+' paints on the strip");
+        click_pt(&mut app, &ctx, plus);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -73018,24 +73061,43 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        let g = galley_at(&mut app, &ctx, "\u{266a} Z").expect("the device row paints");
-        let p = g.center();
+        // v218 (MIX-DENSE): the synth chip is a fixed cell; its galley keeps
+        // the FULL (wrapped) label and truncation rides the hover — so the
+        // probe locates the chip by prefix inside the right dock.
+        let p = {
+            let band = app.mix_strip_rects[0].1;
+            v56_texts(&mut app, &ctx)
+                .into_iter()
+                .find(|(tx, c)| tx.starts_with("\u{266a} Z") && band.contains(*c))
+                .map(|(_, c)| c)
+                .expect("the device row paints")
+        };
         let texts = hover_until_tip(&mut app, &ctx, p, &["name cut by the strip edge"]);
         assert!(
             texts.iter().any(|t| t.contains("name cut by the strip edge")
                 && t.contains("synth: ZZ")),
             "clipped device row must carry the full identity"
         );
-        // Negative polarity: a fitting row stays plain.
+        // Negative polarity: a fitting row stays plain. (v218: the demo
+        // track's real synth name is LONG, so plant a short one — a fitting
+        // name must paint whole with the base hover.)
         let mut app = headless_app("v174id2");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         app.trk_height[0] = 340.0;
+        app.track_synth[0] = Some("piano".to_string());
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        let g = galley_at(&mut app, &ctx, "\u{266a}").expect("synth row paints");
-        let texts = hover_until_tip(&mut app, &ctx, g.center(), &["synthesizer"]);
+        let p0 = {
+            let band = app.mix_strip_rects[0].1;
+            v56_texts(&mut app, &ctx)
+                .into_iter()
+                .find(|(tx, c)| tx == "\u{266a} piano" && band.contains(*c))
+                .map(|(_, c)| c)
+                .expect("the short device name paints whole")
+        };
+        let texts = hover_until_tip(&mut app, &ctx, p0, &["synthesizer"]);
         assert!(
             texts.iter().any(|t| t.contains("synthesizer")),
             "the row keeps its base hover"
@@ -75757,10 +75819,11 @@ mod tests {
         assert!(app.mix_col_x[1] > 5.0, "the per-strip offset survived the mode switch");
     }
 
-    /// v184 helper: narrow the RIGHT dock to 260 pt (a strip's natural
-    /// content is 375) and prove the scene really overflows.
+    /// v184 helper: narrow the RIGHT dock to 200 pt (below a strip's
+    /// v218 natural floor of 296 — its widest row measures 272) and prove
+    /// the scene really overflows.
     fn v184_dock_narrow(app: &mut App, ctx: &egui::Context) {
-        app.side_wins.mixer[2] = 260.0;
+        app.side_wins.mixer[2] = 200.0;
         for _ in 0..3 {
             frame(app, ctx, vec![]);
         }
@@ -75769,7 +75832,7 @@ mod tests {
             "the docked mixer painted its panel rect"
         );
         assert!(
-            app.mix_panel_rect.width() < 375.0,
+            app.mix_panel_rect.width() < 271.0,
             "the scene must overflow for the horizontal axis: {:.1}",
             app.mix_panel_rect.width()
         );
@@ -76639,6 +76702,14 @@ mod tests {
             .count()
     }
 
+    /// v218 (MIX-DENSE): the Route galleys of the docked mixer strips.
+    fn v197_routes(app: &mut App, ctx: &egui::Context) -> Vec<egui::Pos2> {
+        galley_centers(app, ctx, "Route", true)
+            .into_iter()
+            .filter(|p| p.x > 1000.0 && p.y < 853.0)
+            .collect()
+    }
+
     /// R1 + R2 + R6: the full loop through the REAL popup — toggle a bus
     /// on (echo + badge), toggle master off (echo, bus-only set), back.
     #[test]
@@ -76879,11 +76950,19 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert_eq!(
-            v197_band(&mut app, &ctx, "Route", true),
-            4,
-            "EVERY strip height paints the full Route control (fold tiers retired)"
-        );
+        // v218 (MIX-DENSE): the law is now PER-BAND — every painted strip
+        // band holds exactly one full Route (viewport count depends on the
+        // height mix, so count per band, not in the viewport).
+        let routes: Vec<egui::Pos2> = v197_routes(&mut app, &ctx);
+        let bands = app.mix_strip_rects.clone();
+        for (t, (_, band)) in bands.iter().enumerate() {
+            if band.min.y < 0.0 || band.max.y > 853.0 {
+                continue; // vertically clipped by the scroll fold
+            }
+            let n = routes.iter().filter(|p| band.contains(**p)).count();
+            assert_eq!(n, 1, "strip {t} ({band:?}) paints exactly one full Route (fold tiers retired)");
+        }
+        assert!(!bands.is_empty(), "the strip band table painted");
         // The 96pt floor strip carries the REAL control: y-sorted =
         // strip order, rs[2] = track 2 (a 96pt default strip).
         let mut rs: Vec<egui::Pos2> = galley_centers(&mut app, &ctx, "Route", true)
@@ -76918,12 +76997,20 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let mut rs: Vec<egui::Pos2> = galley_centers(&mut app, &ctx, "Route", true)
-            .into_iter()
-            .filter(|p| p.x > 1000.0 && p.y < 853.0)
-            .collect();
+        let mut rs = v197_routes(&mut app, &ctx);
         rs.sort_by(|a, b| a.y.total_cmp(&b.y));
-        assert_eq!(rs.len(), 4, "all strips paint the full Route: {rs:?}");
+        // v218 (MIX-DENSE): no compact tier — every strip band holds its
+        // own full Route; probe each band to prove the count.
+        let bands = app.mix_strip_rects.clone();
+        for (t, (_, band)) in bands.iter().enumerate() {
+            if band.min.y < 0.0 || band.max.y > 853.0 {
+                continue; // vertically clipped by the scroll fold
+            }
+            assert!(
+                rs.iter().any(|p| band.contains(*p)),
+                "strip {t} carries a full Route control: {rs:?}"
+            );
+        }
         click_pt(&mut app, &ctx, rs[1]);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
