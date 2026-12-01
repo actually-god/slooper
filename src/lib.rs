@@ -68,6 +68,15 @@ pub use midi::{MidiAction, MidiBind, MidiMsg};
 /// Never rendered in the header (pins v91_* hold that seam).
 pub const INTERNAL_VERSION: &str = "v130";
 
+/// v217 (card t_e894ae51): per-build provenance stamp — `git describe
+/// --always --dirty --abbrev=7` of the checkout this binary was compiled
+/// from, or the sentinel `nogit` when git metadata was unavailable at
+/// build time (release tarballs, hosts without git). Baked by build.rs;
+/// unlike the frozen chain stamp above this CHANGES with every commit, so
+/// one Settings-footer screenshot proves which build is running (desktop
+/// freshness triage). Pins v217_* hold the wiring and the sentinel.
+pub const BUILD_STAMP: &str = env!("SLOOPER_BUILD_SHA");
+
 /// Arm the vendor-teardown hush (v73/S8, shared body): SIGTRAP becomes
 /// `_exit(0)`. Built for the production Unix path (below) and, as before,
 /// for every test build on both OSes (`any(unix, test)` keeps Windows
