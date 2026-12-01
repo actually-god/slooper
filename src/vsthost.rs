@@ -7481,6 +7481,40 @@ mod tests {
         assert_eq!(bend_rescale(5462, 8), 4097, "negative depth preserved");
     }
 
+    #[test]
+    fn v228_ceiling_picker12_documented() {
+        // AC1 documentation pin (card t_ae5b5ea8): the exact ceiling
+        // ladder for LIVE bends (wheel / legacy glide lane, roll-space
+        // kind-5 currency). The user's "~4 whole steps" wall is the track
+        // bend range: audible depth = min(|st|, range), and the roll space
+        // itself walls at ±12 st (BEND_FULL_ST). At picker 12 the full
+        // ±12 deflection survives with depth preserved at every level;
+        // at the DEFAULT 2 the wheel is fully deflected but the announced
+        // RPN0 caps the audible depth at 2 st — v228 auto-raises the table
+        // from drawn curves so the art dictates the depth. (Z-DRAWN curves
+        // are NOT on this ladder: direct-currency + RT auto-widen reach
+        // the plugin cap of ±24 st — v167_curve_hosted_full_range.)
+        let full = crate::midipat::st_to_bend(12.0);
+        assert_eq!(bend_rescale(full, 12), 16383, "picker 12: wheel top = plugin full");
+        assert_eq!(
+            bend_rescale(crate::midipat::st_to_bend(-12.0), 12),
+            1,
+            "picker 12: wheel bottom = plugin floor"
+        );
+        assert_eq!(
+            bend_rescale(crate::midipat::st_to_bend(6.0), 12),
+            12288,
+            "picker 12: +6 st lands EXACTLY half-deflected"
+        );
+        // The wall case: depth clamps at the ANNOUNCED range (plugin
+        // obeys RPN0 2 -> a full-wheel bend sounds 2 st).
+        assert_eq!(bend_rescale(full, 2), 16383, "range 2: wheel saturates");
+        assert!(
+            crate::midipat::st_to_bend(13.0) == full,
+            "roll space itself walls at ±12 st (beyond cannot be authored)"
+        );
+    }
+
     /// RPN0 must REACH THE LIBRARY, not just the host: the w6 fixture
     /// parses every effProcessEvents block and counts CC6 writes that
     /// land while RPN slot 0/0 is selected (opcode 9000), the last MSB
