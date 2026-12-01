@@ -326,6 +326,12 @@ pub const TARGET_TRACK_VOL: &str = "track.vol";
 pub const TARGET_TRACK_GAIN: &str = "track.gain";
 pub const TARGET_TRACK_PAN: &str = "track.pan";
 pub const TARGET_TRACK_MUTE: &str = "track.mute";
+/// v215 (card t_0a148554): per-track SOLO value-bind target (≥0.5 =
+/// soloed). Deliberately NOT in the automation-manager list (solo is a
+/// momentary audition switch, not a curve target — per-bar solo curves
+/// would make exports non-deterministic); the BIND picker and the value
+/// dispatch know it directly.
+pub const TARGET_TRACK_SOLO: &str = "track.solo";
 pub const TARGET_MASTER_VOL: &str = "master.vol";
 pub const TARGET_MASTER_TEMPO: &str = "master.tempo";
 
@@ -363,6 +369,7 @@ pub fn describe_target(t: &str) -> String {
         TARGET_TRACK_GAIN => "track gain".into(),
         TARGET_TRACK_PAN => "track pan".into(),
         TARGET_TRACK_MUTE => "track mute".into(),
+        TARGET_TRACK_SOLO => "track solo".into(),
         TARGET_MASTER_VOL => "master volume".into(),
         TARGET_MASTER_TEMPO => "tempo (bpm)".into(),
         _ if t.starts_with("synth:") => {
@@ -389,6 +396,7 @@ pub fn target_range(t: &str) -> (f32, f32) {
         TARGET_TRACK_GAIN => (0.0, 3.162),
         TARGET_TRACK_PAN => (-1.0, 1.0),
         TARGET_TRACK_MUTE => (0.0, 1.0),
+        TARGET_TRACK_SOLO => (0.0, 1.0),
         TARGET_MASTER_VOL => (0.0, 2.0),
         TARGET_MASTER_TEMPO => (20.0, 300.0),
         _ => (0.0, 1.0),
