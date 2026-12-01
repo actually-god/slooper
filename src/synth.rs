@@ -3897,31 +3897,34 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let flat = v214_pair_render(&reg, None, None);
         let fb = win(&flat, 42_000, 46_000);
         let fb0 = win(&flat, 26_000, 29_000);
-        // A ends +12 st; B's OWN curve ramps 0 -> -12 st across B.
+        // A ramps 0 -> +12 st; B's OWN curve is a CONSTANT -12 st hold —
+        // it emits exactly one carrier event at its onset, so ANY bend
+        // state landing on the channel after that event (a misplaced or
+        // late re-center, a leaked latch with the wrong order) permanently
+        // stabs B off its own curve.
         let pair = v214_pair_render(
             &reg,
             Some(vec![(0.0, 0.0), (1.0, 1200.0)]),
-            Some(vec![(0.0, 0.0), (1.0, -1200.0)]),
+            Some(vec![(0.0, -1200.0), (1.0, -1200.0)]),
         );
-        // Early B window (t_B ~0.1): own curve ~0 st. With the leak it sits
-        // at A's +12 st end value = 2x flat.
+        // Early B window: A's release tail may still add base-pitch
+        // cycles, so the -12 st signature is proven by the LATE window;
+        // the leak (~2x flat) must not appear early either.
         let b0 = win(&pair, 26_000, 29_000);
-        // Late B window (t_B ~0.9): own curve near -12 st ~ 0.5x flat.
-        // With the leak the whole curve rides +12 st up -> ~1x flat.
+        // Late B window: B holds -12 st = ~0.5x flat. A stomp (channel
+        // re-centered after B's single hold event) or a leak (~2x) both
+        // leave the (0.35, 0.85) band.
         let b1 = win(&pair, 42_000, 46_000);
         eprintln!(
             "v214 pair B: early {fb0} -> {b0} ({:.3}x), late {fb} -> {b1} ({:.3}x)",
             b0 / fb0, b1 / fb
         );
+        assert!(b0 / fb0 < 1.1, "B's early window must not sit at A's +12 st leak: {:.3}x", b0 / fb0);
+        let r = b1 / fb;
         assert!(
-            b0 / fb0 < 1.3,
-            "B's early window inherited note A's end bend: {:.3}x",
-            b0 / fb0
-        );
-        assert!(
-            b1 / fb < 0.8,
-            "B's late window must reach ~0.5x of flat (its own -12 st): {:.3}x",
-            b1 / fb
+            r > 0.35 && r < 0.85,
+            "B must hold ITS OWN -12 st (~0.5x flat): got {:.3}x — stomped or leaked",
+            r
         );
     }
 
