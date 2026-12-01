@@ -72530,6 +72530,44 @@ mod tests {
         assert!(include_str!("mcp_settings/mod.rs").contains("\"edo_packs\""));
     }
 
+    #[test]
+    fn v222_pack_lookup_never_deep_clones_registry() {
+        // OPT-R2 (card t_ee0bd359): the hot label lookup reads the pack
+        // registry through HELD guards and clones only its OWN output
+        // strings. Each entry carries the pack's whole validated font
+        // file (TTF bytes); cloning an entry charged 100-500 KB per
+        // painted key row per frame (the sweep's HIGH finding). Split
+        // literals per the source-pin law; the scan target is the tune
+        // home's pack_part_for BODY (its doc sits outside the slice).
+        let tune_src = include_str!("tune.rs");
+        let start = tune_src
+            .find(concat!("fn pack_part_", "for("))
+            .expect("the pack lookup home");
+        let body =
+            &tune_src[start..start + tune_src[start..].find("\n}\n").expect("lookup close") + 3];
+        assert!(
+            body.contains(concat!("let packs = rd(&", "PACKS);")),
+            "the lookup holds the registry read guard"
+        );
+        assert!(
+            !body.contains(concat!(".clon", "ed()")),
+            "no deep clone of a registry entry survives in the hot lookup"
+        );
+        // The memo's invalidation law lives in the publications: BOTH
+        // setters bump the epoch, and the label wrapper stamps each table
+        // with the epoch it read (prod span only — the v172 slice idiom).
+        let prod = &tune_src[..tune_src.find("#[cfg(test)]").expect("test mod marker")];
+        assert_eq!(
+            prod.matches(concat!("PACKS_GEN.fetch_add", "(1,")).count(),
+            2,
+            "both publications bump the epoch"
+        );
+        assert!(
+            prod.contains(concat!("let gen = PACKS_", "GEN.load")),
+            "the label wrapper stamps the table with the epoch it read"
+        );
+    }
+
     // =================================================================
     // v174 — TS-020: MIXER STRIPS + MASTER OUT GUI pass (epic ts-018).
     // Surface scope per the ts-019 map @ 0d71dd6: the MIDI MONITOR window
