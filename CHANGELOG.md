@@ -159,6 +159,21 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Drag a docked panel, and it stays docked.** Grabbing a docked
+  window's header used to pop it out into a fake float mid-drag: the
+  layout re-flowed under your hand and a ghost window trailed the cursor
+  whether you meant to move it or not. Now the dock holds its shape for
+  the whole drag — the window you grabbed rides on a blue title chip at
+  your cursor, and its slot keeps its outline — and it only lifts out
+  when you let go in mid-screen. Let go over an edge and it docks,
+  stacking where you dropped it, exactly as before.
+- **The MIDI BINDINGS panel resizes again.** Its saved size was being
+  clobbered by the phantom drag above: every docking cycle saved the
+  shrunk ghost's dimensions as if you had resized it, so the panel lost
+  rows until the divider seemed to do nothing. A saved size is now only
+  recorded when you actually drag a divider — a plain header press can
+  no longer rewrite your window sizes.
+
 - **Every command can be bound to a key now.** The Settings ▸
   bindings menu had silently fallen behind the app: the editing
   commands — split, duplicate, merge, select-all, delete, copy, cut,
