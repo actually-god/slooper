@@ -158,6 +158,19 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The master loudness meter stopped growing.** It used to store every
+  100 ms loudness window of the entire session (~300 KB/hour, even
+  through total silence) and, four times a second, rebuild
+  session-length worklists: integrated re-gated the whole list, LRA
+  rebuilt **and re-sorted** it. Window powers now live in a fixed
+  64-slot ring; integrated is handed its gating blocks pre-gated and
+  pre-sorted the moment each window closes — still exact EBU R128 over
+  the whole session since the last I-reset — and LRA keeps its
+  short-term series incrementally sorted over the last six hours, so
+  both readings are near-O(1) and allocation-free. The incremental
+  path agrees with the old algorithm to <0.000001 LU on a pinned 60 s
+  mixed-material replay (the old algorithm ships inside the test as
+  the oracle).
 - **Echo + Reverb now costs less than half as much.** The bundled
   room's per-sample inner loop was restructured: the sixteen modulated
   comb lines share one trigonometric evaluation per sample instead of
