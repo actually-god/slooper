@@ -222,6 +222,106 @@ impl Track {
     }
 }
 
+// ---- v219 (CLIP-XF): same-lane overlap detection -------------------------
+// The crossfade LAW lives in `xfcurve::weights`; these helpers only find
+// WHERE it applies: pairs of clips in ONE lane whose DATA-BACKED timeline
+// spans overlap. The span mirrors the live path's window math EXACTLY
+// (`collect_clips`: window `[data_start, min(data_end, end))`), so a
+// sample the engine actually plays is crossfaded iff it lies in a pair's
+// `[s, e)` — and MIDI/dangling clips (empty audio asset) never pair.
+// `i < j` is LANE WALK ORDER (clips' Vec order): the EARLIER row fades
+// OUT (its weight is `w_lo`), the later fades IN (`w_hi`). Ties in `pos`
+// keep that deterministic order — the later row still wins the tail.
+
+/// The data-backed timeline span of one clip against its asset length:
+/// `[data_start, min(data_end(alen), end(alen)))`. `alen == 0` (MIDI /
+/// dangling audio id) yields `None` — such clips contribute nothing here.
+fn data_span(cl: &Clip, alen: u64) -> Option<(u64, u64)> {
+    if alen == 0 {
+        return None;
+    }
+    let s = cl.data_start();
+    let e = cl.data_end(alen).min(cl.end(alen));
+    if e > s {
+        Some((s, e))
+    } else {
+        None
+    }
+}
+
+/// Overlap pairs of ONE lane, indexed by position in `lane.clips`:
+/// `(i, j, s, e)` with `i < j` and `[s, e)` = the shared data-backed
+/// span. Strict overlap only — clips that merely touch (`s == e`) do
+/// NOT pair (adjacent placement stays bit-identical to plain playback).
+pub fn lane_xf_pairs(lane: &Lane, alen: &dyn Fn(u32) -> u64) -> Vec<(usize, usize, u64, u64)> {
+    let keys: Vec<u32> = vec![0; lane.clips.len()];
+    clips_xf_pairs(&lane.clips, &keys, alen)
+}
+
+/// The same law for an ARBITRARY clip list plus a lane key per clip:
+/// pairs only form within one key (selection renders carry the real
+/// lane id so a cross-lane selection is never crossfaded together).
+pub fn clips_xf_pairs(
+    clips: &[Clip],
+    lane_key: &[u32],
+    alen: &dyn Fn(u32) -> u64,
+) -> Vec<(usize, usize, u64, u64)> {
+    let mut out = Vec::new();
+    let spans: Vec<Option<(u64, u64)>> =
+        clips.iter().map(|c| data_span(c, alen(c.asset))).collect();
+    for i in 0..spans.len() {
+        for j in (i + 1)..spans.len() {
+            if lane_key.get(i) != lane_key.get(j) {
+                continue;
+            }
+            if let (Some((s0, e0)), Some((s1, e1))) = (spans[i], spans[j]) {
+                let (s, e) = (s0.max(s1), e0.min(e1));
+                if s < e {
+                    out.push((i, j, s, e));
+                }
+            }
+        }
+    }
+    out
+}
+
+impl Arrangement {
+    /// v219: overlap pairs of one track across ALL its lanes, keyed by
+    /// clip SERIAL — the walk order `for lane in lanes { for cl in
+    /// lane.clips }` with serial counting EVERY clip (audio, MIDI,
+    /// dangling alike). The live table and `collect_clips` share that
+    /// exact walk, so serials match entries with no side channel. Clips
+    /// in DIFFERENT lanes never pair (cross-lane stacking stays
+    /// additively stacked — the documented lane law).
+    pub fn track_xf_serial_pairs(
+        &self,
+        t: usize,
+        alen: &dyn Fn(u32) -> u64,
+    ) -> Vec<(u32, u32, u64, u64)> {
+        let mut out = Vec::new();
+        let Some(tr) = self.tracks.get(t) else { return out };
+        let mut serial = 0u32;
+        for lane in &tr.lanes {
+            let mut spans: Vec<(Option<(u64, u64)>, u32)> = Vec::with_capacity(lane.clips.len());
+            for cl in &lane.clips {
+                spans.push((data_span(cl, alen(cl.asset)), serial));
+                serial += 1;
+            }
+            for i in 0..spans.len() {
+                for j in (i + 1)..spans.len() {
+                    if let (Some((s0, e0)), Some((s1, e1))) = (spans[i].0, spans[j].0) {
+                        let (s, e) = (s0.max(s1), e0.min(e1));
+                        if s < e {
+                            out.push((spans[i].1, spans[j].1, s, e));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// The whole project's musical content: exactly `MAX_LOOPS` tracks.
 #[derive(Clone, Debug)]
 pub struct Arrangement {
@@ -676,5 +776,77 @@ mod tests {
         };
         assert_eq!(flat.fade_at(1000, alen), 1.0);
         assert_eq!(flat.fade_at(1999, alen), 1.0);
+    }
+
+    #[test]
+    fn v219_lane_pairs_span_order_and_guards() {
+        // v219 (CLIP-XF): pair detection law. Two overlapping audio clips
+        // in ONE lane pair with the EXACT shared data span and walk-order
+        // (i < j); a non-overlapping third stays out.
+        let alen = |id: u32| -> u64 { if id < 2 { 2000 } else { 0 } };
+        let mut lane = Lane::default();
+        lane.clips.push(Clip::new(0, 0)); // data [0,2000)
+        lane.clips.push(Clip::new(1, 1000)); // data [1000,3000)
+        lane.clips.push(Clip::new(1, 5000)); // data [5000,7000) — disjoint
+        assert_eq!(
+            lane_xf_pairs(&lane, &alen),
+            vec![(0, 1, 1000, 2000)],
+            "pair = walk order, strict data-span intersection, disjoint excluded"
+        );
+        // Touching placement (s == e) is NOT an overlap: adjacent clips
+        // stay bit-identical plain playback (no crossfade of silence).
+        let mut touch = Lane::default();
+        touch.clips.push(Clip::new(0, 0));
+        touch.clips.push(Clip::new(1, 2000));
+        assert!(lane_xf_pairs(&touch, &alen).is_empty(), "adjacent placement never crossfades");
+        // Dangling / MIDI-backed clips (alen == 0 on the AUDIO table) never
+        // pair — the same guard the live window skip uses.
+        let mut mid = Lane::default();
+        mid.clips.push(Clip::new(0, 0));
+        mid.clips.push(Clip::new(9, 500));
+        assert_eq!(lane_xf_pairs(&mid, &alen), vec![]);
+        // Fully trimmed clip (cut at/past the source end) has no data span:
+        let mut stub = Lane::default();
+        stub.clips.push(Clip::new(0, 0));
+        stub.clips.push(Clip { cut: 2000, ..Clip::new(1, 500) });
+        assert_eq!(lane_xf_pairs(&stub, &alen), vec![], "zero-data clip has no span to pair");
+        // Triple overlap = three pairwise pairs (the product law for N-way
+        // overlaps is documented at the mix site; detection stays pairwise).
+        let mut tri = Lane::default();
+        tri.clips.push(Clip::new(0, 0)); // [0,2000)
+        tri.clips.push(Clip::new(1, 500)); // [500,2500)
+        tri.clips.push(Clip::new(1, 1000)); // [1000,3000)
+        assert_eq!(
+            lane_xf_pairs(&tri, &alen),
+            vec![(0, 1, 500, 2000), (0, 2, 1000, 2000), (1, 2, 1000, 2500)]
+        );
+    }
+
+    #[test]
+    fn v219_serial_pairs_lane_isolation_and_walk_parity() {
+        // Serial keying counts EVERY clip in the walk `lanes × clips`
+        // (MIDI/dangling consume a serial too — collect_clips walks the
+        // same way, so entry serials match with no side channel), and
+        // clips in DIFFERENT lanes never pair.
+        let alen = |id: u32| -> u64 { if id < 4 { 1000 } else { 0 } };
+        let mut arr = Arrangement::new();
+        arr.insert(3, 0, Clip::new(0, 0)); // serial 0: [0,1000)
+        arr.insert(3, 0, Clip::new(1, 500)); // serial 1: [500,1500)
+        arr.insert(3, 1, Clip::new(2, 0)); // serial 2: same span as 0, OTHER lane
+        arr.insert(3, 1, Clip::new(3, 500)); // serial 3
+        assert_eq!(
+            arr.track_xf_serial_pairs(3, &alen),
+            vec![(0, 1, 500, 1000), (2, 3, 500, 1000)],
+            "within-lane pairs only; serials count across lanes"
+        );
+        let mut b = Arrangement::new();
+        b.insert(5, 0, Clip::new(9, 0)); // serial 0, alen 0 (MIDI/dangling)
+        b.insert(5, 0, Clip::new(0, 100)); // serial 1: [100,1100)
+        b.insert(5, 0, Clip::new(1, 500)); // serial 2: [500,1500)
+        assert_eq!(
+            b.track_xf_serial_pairs(5, &alen),
+            vec![(1, 2, 500, 1100)],
+            "serials survive a skipped MIDI row (1,2 not 0,1)"
+        );
     }
 }
