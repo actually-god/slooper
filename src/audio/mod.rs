@@ -11464,6 +11464,175 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---- v215 (card t_0a148554): additive track SOLO ------------------
+    // Solo law (design note on the card): the master mix plays the UNION
+    // of any number of soloed tracks; N=0 disables the filter; mute wins
+    // over solo; explicit per-track renders IGNORE solo like the play
+    // flag (stems always complete); the sidechain tap is never gated.
+
+    fn v215_solo_engine() -> (Engine, usize) {
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        let n = 1024usize;
+        let mut arr = Arrangement::new();
+        // Three windows, one per track, spatially DISJOINT so every
+        // assertion attributes the master to exactly one track.
+        let a0 = Arc::from({
+            let mut v = vec![0.0f32; n];
+            v[..400].fill(0.25);
+            v
+        });
+        let a1 = Arc::from({
+            let mut v = vec![0.0f32; n];
+            v[400..800].fill(0.5);
+            v
+        });
+        let a2 = Arc::from({
+            let mut v = vec![0.0f32; n];
+            v[800..].fill(1.0);
+            v
+        });
+        arr.insert(0, 0, Clip::new(0, 0));
+        arr.insert(1, 0, Clip::new(1, 0));
+        arr.insert(2, 0, Clip::new(2, 0));
+        e.set_project(Arc::new(vec![a0, a1, a2]), Arc::new(arr), n as u64);
+        e.set_transport(true);
+        (e, n)
+    }
+
+    #[test]
+    fn v215_solo_two_of_three_project_render() {
+        // AC2: two of three tracks soloed -> the master render holds
+        // exactly their union; removing every solo restores the full mix
+        // bit-for-bit (N=0 = filter off).
+        let (e, n) = v215_solo_engine();
+        let base = e.render_tracks(None, n).expect("base export");
+        assert!(
+            (base[100] - 0.25).abs() < 1e-6
+                && (base[500] - 0.5).abs() < 1e-6
+                && (base[900] - 1.0).abs() < 1e-6,
+            "no-solo baseline must carry all three windows: {} {} {}",
+            base[100],
+            base[500],
+            base[900]
+        );
+        assert!(!e.solo_active(), "fresh engine: filter off");
+        e.set_track_solo(0, true);
+        e.set_track_solo(2, true);
+        assert!(e.solo_active(), "two solos engage the filter");
+        let soloed = e.render_tracks(None, n).expect("solo export");
+        assert_eq!(
+            soloed[500], 0.0,
+            "the un-soloed track must leave the master render entirely"
+        );
+        assert_eq!(
+            (soloed[0], soloed[100], soloed[200], soloed[399]),
+            (base[0], base[100], base[200], base[399]),
+            "solo must not reshape the soloed tracks' own material"
+        );
+        assert_eq!(
+            (soloed[800], soloed[900], soloed[1023]),
+            (base[800], base[900], base[1023])
+        );
+        e.set_track_solo(0, false);
+        e.set_track_solo(2, false);
+        assert!(!e.solo_active());
+        let back = e.render_tracks(None, n).expect("restored export");
+        assert_eq!(v186_bits(&base), v186_bits(&back));
+    }
+
+    #[test]
+    fn v215_solo_mute_precedence() {
+        // AC3a: mute wins over solo — solo never revives a muted track
+        // (and while it is the only solo, the whole render goes silent);
+        // unmuting re-applies the solo filter, unsoloing the full mix.
+        let (e, n) = v215_solo_engine();
+        let base = e.render_tracks(None, n).expect("base export");
+        e.set_track_solo(1, true);
+        e.set_track_on(1, false);
+        let sm = e.render_tracks(None, n).expect("solo+muted export");
+        assert!(
+            sm.iter().all(|v| *v == 0.0),
+            "the only solo is MUTED: mute wins, the mix must be silent"
+        );
+        e.set_track_on(1, true);
+        let un = e.render_tracks(None, n).expect("unmuted, still soloed");
+        assert!((un[500] - base[500]).abs() < 1e-6, "unmute re-filters");
+        assert_eq!(un[100], 0.0);
+        assert_eq!(un[900], 0.0);
+        e.set_track_solo(1, false);
+        let back = e.render_tracks(None, n).expect("restored export");
+        assert_eq!(v186_bits(&base), v186_bits(&back));
+    }
+
+    #[test]
+    fn v215_solo_stem_render_ignores_solo() {
+        // AC3c: explicit per-track renders (the EXPORT Track-N scope and
+        // the v212 batch) ignore solo exactly like the play flag — stems
+        // always come out complete, no matter what is soloed.
+        let (e, n) = v215_solo_engine();
+        let plain2 = e.render_track(2).expect("track 2 stem, filter off");
+        assert!(plain2.iter().any(|v| v.abs() > 0.5));
+        e.set_track_solo(0, true); // track 2 NOT soloed
+        let stem2 = e.render_track(2).expect("track 2 stem, solo elsewhere");
+        assert_eq!(v186_bits(&plain2), v186_bits(&stem2));
+        // Muted stem renders too (pre-existing play-flag law; the solo
+        // filter is symmetric with it here).
+        e.set_track_on(2, false);
+        let stem2m = e.render_track(2).expect("muted stem still renders");
+        assert_eq!(v186_bits(&plain2), v186_bits(&stem2m));
+    }
+
+    #[test]
+    fn v215_solo_never_gates_sc_taps() {
+        // v95 tap law extended to solo (v215): a soloed-away source loses
+        // its AUDIO but never its KEY — the consumer stays ducked exactly
+        // as under the mute/volume mirrors above.
+        let Some((reg, dir)) = v189_rig("v215solo") else { return };
+        let n = 1536usize;
+        let mut arr = Arrangement::new();
+        arr.insert(1, 0, Clip::new(1, 1200)); // slot consumer (click)
+        arr.insert(7, 0, Clip::new(1, 1300)); // control (never keyed)
+        for s in V189_B1 {
+            arr.insert(s, 0, Clip::new(0, 0)); // audible sources
+        }
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_project(
+            Arc::new(vec![v189_const(0.01, n), v48_click(64)]),
+            Arc::new(arr),
+            n as u64,
+        );
+        let mut m1 = 0u128;
+        for s in V189_B1 {
+            m1 |= 1u128 << s;
+        }
+        v189_duck_track(&e, &reg, 1, m1);
+        let base = e.render_tracks(None, n).expect("export");
+        assert!(
+            (base[1200] - 1.05).abs() < 0.03,
+            "baseline duck of a slot consumer: {} want 1.05",
+            base[1200]
+        );
+        // SOLO the consumer: every source + the control fall out of the
+        // mix, but their keys must keep driving the ducked click.
+        e.set_track_solo(1, true);
+        let soloed = e.render_tracks(None, n).expect("solo export");
+        assert!(
+            (soloed[1200] - 0.55).abs() < 0.02,
+            "solo lifted the export key (THE BUG): {} want 0.55 (1.0 = \
+             tap died with the audio)",
+            soloed[1200]
+        );
+        // The filter really filtered: the un-soloed control's click and
+        // the sources' 0.5 DC bed are gone from the master.
+        assert!(
+            soloed[1300..1344].iter().all(|v| v.abs() < 1e-4),
+            "un-soloed control must vanish from the soloed master"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn v189_slot_many_slots_all_key() {
         // NO-SILENT-CAP law, chain side: ONE track carries 300 duck
