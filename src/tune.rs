@@ -37,8 +37,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// Inclusive clamp bounds for the divisions-per-octave setting.
 pub const EDO_MIN: u32 = 1;
@@ -136,6 +136,7 @@ pub fn std_name(midi: i32) -> String {
 
 /// The display label of one physical key at a tuning, plus whether it sits
 /// on a standard 12-EDO row.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteLabel {
     /// Anchor: the standard name (`"C#4"`); intermediate: the nearest
     /// standard name plus an explicit-signed residual in cents
@@ -197,7 +198,42 @@ pub fn is_anchor(n: u32, root: u8, k: u8) -> bool {
 ///   half-semitone tie takes the LOWER row, so 50-cent steps always render
 ///   as `<lower>+50c` (the card's `C4+50c`), never a root/sign-dependent
 ///   mix of `+50c` and `-50c`.
+///
+/// v222 (card t_ee0bd359, OPT-R2): paint-path memo. The piano-roll key
+/// strip asks for every visible row EVERY frame, and with a bound pack
+/// the uncached path paid two registry locks plus a `format!` per row
+/// (and the old entry clone its TTF bytes on top). The whole 0..=127
+/// table at one `(n, root)` + registry epoch is static content, so the
+/// wrapper caches it and a repaint only clones; retunes re-key (one
+/// rebuild), pack/binding publications bump the epoch (see `memo_hit`).
 pub fn label(n: u32, root: u8, k: u8) -> NoteLabel {
+    let gen = PACKS_GEN.load(Ordering::Relaxed);
+    if let Some(row) = memo_hit(n, root, gen, k) {
+        return row;
+    }
+    if k as usize >= LABEL_MEMO_ROWS {
+        // A synthetic row past the keyboard (reachable only through the
+        // i32 continuous-pitch path's callers) — stay on the direct twin.
+        return label_direct(n, root, k);
+    }
+    // Build OUTSIDE the memo lock (it must never nest the registry locks)
+    // and stamp the gen read above: a publication racing the build leaves
+    // the stamp stale, and the next read rebuilds — never a stale paint.
+    let table = Arc::new(LabelTable {
+        n,
+        root,
+        gen,
+        rows: (0..LABEL_MEMO_ROWS as u8).map(|kk| label_direct(n, root, kk)).collect(),
+    });
+    let out = table.rows[k as usize].clone();
+    LABEL_MEMO_BUILDS.fetch_add(1, Ordering::Relaxed);
+    *LABEL_MEMO.write().unwrap_or_else(|p| p.into_inner()) = Some(table);
+    out
+}
+
+/// The uncached builder — the memo pins' twin (`v222_memo_table_equals_
+/// direct_every_tuning` asserts memo == direct for every key and tuning).
+fn label_direct(n: u32, root: u8, k: u8) -> NoteLabel {
     let tk = key(n, root, k);
     if is_anchor(n, root, k) {
         return NoteLabel {
@@ -346,11 +382,49 @@ fn rd<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     l.read().unwrap_or_else(|p| p.into_inner())
 }
 
+// v222 (card t_ee0bd359, OPT-R2): the label memo (see `label`). The epoch
+// is bumped AFTER each map is replaced, so a table can never be stamped
+// fresh against stale registry content; the (n, root) pair keys the table,
+// so a retune rebuilds once and steady frames clone.
+
+/// Registry epoch for the label memo (invalidation law, see `label`).
+static PACKS_GEN: AtomicU64 = AtomicU64::new(0);
+/// The cached 0..=127 label table for one `(n, root)` + epoch.
+static LABEL_MEMO: RwLock<Option<Arc<LabelTable>>> = RwLock::new(None);
+/// Cold-path diagnostic: one increment per TABLE build, never per row.
+/// The paint-shape pin proves a steady repaint costs at most one.
+pub(crate) static LABEL_MEMO_BUILDS: AtomicU64 = AtomicU64::new(0);
+/// Rows cached per table: the physical keyboard. `label` calls with a
+/// higher k (synthetic rows past 127 — the i32 pitch path's callers) stay
+/// on the direct builder.
+const LABEL_MEMO_ROWS: usize = 128;
+
+struct LabelTable {
+    n: u32,
+    root: u8,
+    gen: u64,
+    rows: Vec<NoteLabel>,
+}
+
+/// Memo fast path: clone the row only when key AND epoch match. The read
+/// guard dies with this call — the build path never holds it while taking
+/// the registry locks (the memo lock is a leaf: nothing nests under it).
+fn memo_hit(n: u32, root: u8, gen: u64, k: u8) -> Option<NoteLabel> {
+    let m = rd(&LABEL_MEMO);
+    let t = m.as_ref()?;
+    if t.n == n && t.root == root && t.gen == gen {
+        t.rows.get(k as usize).cloned()
+    } else {
+        None
+    }
+}
+
 /// Publish the discovered packs (callers MUST install the egui families
 /// first — see the edo-3 law block above).
 pub fn set_packs(packs: Vec<PackInfo>) {
     let mut w = PACKS.write().unwrap_or_else(|p| p.into_inner());
     *w = packs.into_iter().map(|p| (p.name.clone(), p)).collect();
+    PACKS_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The discovered packs, sorted by name.
@@ -362,6 +436,7 @@ pub fn packs() -> Vec<PackInfo> {
 pub fn set_pack_bindings(map: BTreeMap<u32, String>) {
     let mut w = PACK_BINDINGS.write().unwrap_or_else(|p| p.into_inner());
     *w = map;
+    PACKS_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The live bindings (UI list, settings echo, pins).
@@ -392,20 +467,27 @@ pub fn pack_family_name(name: &str) -> String {
 /// label builder — the single home). `None` (=> default text) when nothing
 /// is bound to `n`, the bound name is not (or no longer) on disk, or the
 /// pack's glyph table has no entry for these exact cents.
+///
+/// v222 (card t_ee0bd359, OPT-R2): the lookup reads through HELD guards
+/// and clones only its OWN output strings. An entry carries the pack's
+/// whole validated font file (`font_bytes`) — copying one here charged
+/// 100–500 KB per painted key row per frame (the sweep's HIGH finding).
 fn pack_part_for(n: u32, cents: i64, base: &str, text: &str) -> Option<PackPart> {
-    let name = rd(&PACK_BINDINGS).get(&n).cloned()?;
-    let p = rd(&PACKS).get(&name).cloned()?;
+    let binds = rd(&PACK_BINDINGS);
+    let name = binds.get(&n)?;
+    let packs = rd(&PACKS);
+    let p = packs.get(name)?;
     if p.glyphs.is_empty() {
         return Some(PackPart::Whole {
             text: text.to_owned(),
-            family: p.family,
+            family: p.family.clone(),
         });
     }
     let glyph = p.glyphs.get(&cents)?.clone();
     Some(PackPart::Glyph {
         base: base.to_owned(),
         glyph,
-        family: p.family,
+        family: p.family.clone(),
     })
 }
 
@@ -1194,5 +1276,96 @@ mod tests {
         let none = scan_packs_at(&root.join("no-such-dir"));
         assert!(none.packs.is_empty() && none.errors.is_empty());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // ---- v222 (card t_ee0bd359, OPT-R2): label memo + guard-only lookup ----
+
+    #[test]
+    fn v222_memo_table_equals_direct_every_tuning() {
+        // The memo is a pure cache: for EVERY physical key at a spread of
+        // tunings it must return what the direct twin computes — text,
+        // anchor flag AND pack part, byte-identical. Unbound first, then
+        // bound with a glyph pack (24) and a whole-family pack (19).
+        let _g = PackGuard::new();
+        for &n in &[1u32, 12, 16, 19, 24, 31, 53, 72, 128] {
+            for &root in &[0u8, 59, 60, 72, 127] {
+                for k in 0u8..=127 {
+                    assert_eq!(label(n, root, k), label_direct(n, root, k), "n{n} r{root} k{k}");
+                }
+            }
+        }
+        set_packs(vec![
+            v172_pack("half", &[(50, "\u{03A6}")], None),
+            v172_pack("redraw", &[], None),
+        ]);
+        set_pack_bindings(
+            [(24u32, "half".to_owned()), (19, "redraw".to_owned())].into_iter().collect(),
+        );
+        for (n, root) in [(24u32, 60u8), (19, 60), (24, 0), (19, 127)] {
+            for k in 0u8..=127 {
+                assert_eq!(label(n, root, k), label_direct(n, root, k), "bound n{n} r{root} k{k}");
+            }
+        }
+    }
+
+    #[test]
+    fn v222_memo_rebuild_economy_paint_shape() {
+        // The whole point of the memo: a steady repaint of the worst-case
+        // strip (all 128 rows, 3 frames) builds the table at most ONCE,
+        // and the ONLY invalidation events are publications and retunes —
+        // each of which costs exactly one rebuild, never one per row.
+        let _g = PackGuard::new();
+        let back = get();
+        set(24, 60);
+        set_packs(vec![v172_pack("half", &[(50, "\u{03A6}")], None)]);
+        set_pack_bindings([(24u32, "half".to_owned())].into_iter().collect());
+        let b0 = LABEL_MEMO_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..3 {
+            for k in 0u8..=127 {
+                std::hint::black_box(label_live(k));
+            }
+        }
+        let b1 = LABEL_MEMO_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(b1 <= b0 + 1, "steady paint rebuilt the memo {} times (law: <=1)", b1 - b0);
+        // Unbinding (a publication) forces exactly one rebuild on the next label.
+        set_pack_bindings(BTreeMap::new());
+        std::hint::black_box(label_live(61));
+        let b2 = LABEL_MEMO_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(b2, b1 + 1, "a publication forces exactly one rebuild");
+        // A retune re-keys the table — again exactly one rebuild.
+        set(53, 60);
+        for k in 0u8..=127 {
+            std::hint::black_box(label_live(k));
+        }
+        assert_eq!(
+            LABEL_MEMO_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
+            b2 + 1,
+            "retune rebuilds once, not per row"
+        );
+        set(back.0, back.1);
+    }
+
+    #[test]
+    fn v222_memo_invalidation_both_setters() {
+        // Same (n, root) keys the table, so invalidation rides the epoch:
+        // (1) set_packs swapping a pack's CONTENT under the SAME binding
+        // name must repaint the new glyph; (2) set_pack_bindings removing
+        // the binding must restore the bare default immediately.
+        let _g = PackGuard::new();
+        let back = get();
+        set(24, 60);
+        let glyph_of = |l: NoteLabel| match l.pack {
+            Some(PackPart::Glyph { ref glyph, .. }) => Some(glyph.clone()),
+            _ => None,
+        };
+        set_packs(vec![v172_pack("half", &[(50, "\u{03A6}")], None)]);
+        set_pack_bindings([(24u32, "half".to_owned())].into_iter().collect());
+        assert_eq!(glyph_of(label_live(61)).as_deref(), Some("\u{03A6}"));
+        set_packs(vec![v172_pack("half", &[(50, "Z")], None)]);
+        assert_eq!(glyph_of(label_live(61)).as_deref(), Some("Z"), "pack swap repaints");
+        set_pack_bindings(BTreeMap::new());
+        assert!(label_live(61).pack.is_none(), "unbind repaints");
+        assert_eq!(label_live(61).text, "C4+50c", "default text never rewritten");
+        set(back.0, back.1);
     }
 }
