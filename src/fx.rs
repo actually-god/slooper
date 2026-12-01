@@ -7046,7 +7046,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let h2 = 2200 * sr / 1000;
         let flip = sr; // damp 400 -> 14000 at 1.0 s (between the snaps)
         let render = |flip_at: Option<usize>| -> Vec<f32> {
-            let mut p = [
+            let p = [
                 0.38f32, 0.62, 8000.0, 0.35, 0.55, 0.9, 400.0, 1.9, 0.65, 0.3, 1.0,
             ];
             let inst = reg
