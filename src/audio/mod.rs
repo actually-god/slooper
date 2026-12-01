@@ -2818,15 +2818,8 @@ impl Engine {
                         let s = data[(cl.cut + (k as u64 - cl.data_start())) as usize];
                         let mut v = s * scale * cl.gain * cl.fade_at(k as u64, alen);
                         let ks = k as u64;
-                        for &(a, b, x0, x1) in pairs.iter() {
-                            if (a == cj || b == cj) && ks >= x0 && ks < x1 {
-                                let (lo, hi) = crate::xfcurve::weights(
-                                    xcv,
-                                    &x_nodes,
-                                    (ks - x0) as f32 / (x1 - x0) as f32,
-                                );
-                                v *= if a == cj { lo } else { hi };
-                            }
+                        if !pairs.is_empty() {
+                            v *= pair_xf_gain(&pairs, cj, xcv, &x_nodes, ks);
                         }
                         trk[k] += v;
                     }
@@ -3252,15 +3245,8 @@ impl Engine {
                     let s = data[(cl.cut + (k as u64 - cl.data_start())) as usize];
                     let mut v = s * tamp * cl.gain * cl.fade_at(k as u64, alen_u);
                     let ks = k as u64;
-                    for &(a, b, x0, x1) in pairs.iter() {
-                        if (a == cj || b == cj) && ks >= x0 && ks < x1 {
-                            let (lo, hi) = crate::xfcurve::weights(
-                                xcv,
-                                &x_nodes,
-                                (ks - x0) as f32 / (x1 - x0) as f32,
-                            );
-                            v *= if a == cj { lo } else { hi };
-                        }
+                    if !pairs.is_empty() {
+                        v *= pair_xf_gain(&pairs, cj, xcv, &x_nodes, ks);
                     }
                     trk[o] += v;
                 }
@@ -3796,6 +3782,54 @@ struct ClipEntry {
 
 /// v219: inline overlap-ramp slots per clip entry (see `ClipEntry`).
 const MAX_XF_R: usize = 4;
+
+/// v219: the ONE offline overlap-gain law — multiply `clip j`'s sample by
+/// the pair weights of every window covering sample `ks` (earlier clip of
+/// a pair takes w_lo, later w_hi; `weights` owns the curve + § 4 custom
+/// degradation). `1.0` when no window covers — and callers keep an
+/// `is_empty` guard so a pair-free render stays bit-identical arithmetic.
+/// Shared by the project/track render AND the selection render (one law,
+/// one pin surface); the live RT callback carries the same law as inline
+/// arrays on the clip entry (`clip_xf_gain`).
+#[inline]
+pub(crate) fn pair_xf_gain(
+    pairs: &[(usize, usize, u64, u64)],
+    cj: usize,
+    cv: crate::xfcurve::XfCurve,
+    nodes: &[crate::xfcurve::XfNode],
+    ks: u64,
+) -> f32 {
+    let mut g = 1.0f32;
+    for &(a, b, x0, x1) in pairs.iter() {
+        if (a == cj || b == cj) && ks >= x0 && ks < x1 {
+            let (lo, hi) =
+                crate::xfcurve::weights(cv, nodes, (ks - x0) as f32 / (x1 - x0) as f32);
+            g *= if a == cj { lo } else { hi };
+        }
+    }
+    g
+}
+
+/// v219: the live-callback twin of `pair_xf_gain` over the per-entry
+/// inline ramp arrays (allocation-free; RT hot loop). Product of every
+/// window's weight at `s`; the caller's `xf_n != 0` guard keeps the
+/// pair-free path bit-identical.
+#[inline]
+pub(crate) fn clip_xf_gain(cfg: &ClipXfCfg, e: &ClipEntry, s: u64) -> f32 {
+    let cv = crate::xfcurve::XfCurve::from_id(cfg.id);
+    let mut g = 1.0f32;
+    for r in 0..e.xf_n as usize {
+        if s >= e.xf_s[r] && s < e.xf_e[r] {
+            let (lo, hi) = crate::xfcurve::weights(
+                cv,
+                &cfg.nodes,
+                (s - e.xf_s[r]) as f32 / e.xf_span[r],
+            );
+            g *= if e.xf_hi[r] { hi } else { lo };
+        }
+    }
+    g
+}
 
 unsafe impl Send for ClipEntry {}
 
@@ -7780,18 +7814,7 @@ impl Proc {
                             // w_lo, the LATER w_hi. Degradation (empty /
                             // dangling table → linear) is `weights`' § 4 law.
                             if e.xf_n != 0 {
-                                let cfg = &self.xf_cfg[e.track as usize];
-                                let cv = crate::xfcurve::XfCurve::from_id(cfg.id);
-                                for r in 0..e.xf_n as usize {
-                                    if s >= e.xf_s[r] && s < e.xf_e[r] {
-                                        let (lo, hi) = crate::xfcurve::weights(
-                                            cv,
-                                            &cfg.nodes,
-                                            (s - e.xf_s[r]) as f32 / e.xf_span[r],
-                                        );
-                                        v *= if e.xf_hi[r] { hi } else { lo };
-                                    }
-                                }
+                                v *= clip_xf_gain(&self.xf_cfg[e.track as usize], e, s);
                             }
                             acc[e.track as usize] += v;
                         }
@@ -14427,5 +14450,91 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         assert_eq!(proj.len(), trk.len());
         let diff = proj.iter().zip(trk.iter()).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
         assert!(diff < 1e-9, "render_track diverged by {diff}");
+    }
+
+    #[test]
+    fn v219_pair_xf_gain_units() {
+        // The shared offline law, isolated: no covering window = 1.0
+        // (identity), earlier clip takes w_lo, later takes w_hi, and a
+        // clip paired on BOTH sides gets the PRODUCT of both windows.
+        let pairs = vec![(0usize, 1usize, 100u64, 200u64), (1, 2, 100, 200)];
+        let cv = crate::xfcurve::XfCurve::Linear;
+        assert_eq!(pair_xf_gain(&[], 0, cv, &[], 150), 1.0, "no pairs = identity");
+        assert_eq!(pair_xf_gain(&pairs, 0, cv, &[], 50), 1.0, "outside any window");
+        assert!((pair_xf_gain(&pairs, 0, cv, &[], 150) - 0.5).abs() < 1e-6, "earlier = lo");
+        assert!((pair_xf_gain(&pairs, 1, cv, &[], 150) - 0.25).abs() < 1e-6, "middle = hi·lo");
+        assert!((pair_xf_gain(&pairs, 2, cv, &[], 150) - 0.5).abs() < 1e-6, "later = hi");
+        // Custom with a dangling (empty) table degrades to linear (§ 4).
+        let (lo, hi) = crate::xfcurve::weights(crate::xfcurve::XfCurve::Custom, &[], 0.5);
+        assert!((pair_xf_gain(&pairs, 0, crate::xfcurve::XfCurve::Custom, &[], 150) - lo).abs() < 1e-6);
+        let _ = hi;
+    }
+
+    #[test]
+    fn v219_rt_ramp_gain_matches_the_offline_law() {
+        // The RT callback's array-based twin computes the SAME product
+        // (this is the only behavioral pin for the live mix multiply —
+        // Proc itself is RT-inline and cannot be built in unit tests).
+        let e = ClipEntry {
+            track: 0,
+            ptr: std::ptr::null(),
+            i0: 0,
+            i1: 0,
+            gain: 1.0,
+            pos: 0,
+            fi_end: 0,
+            fi_step: 0.0,
+            fo_start: u64::MAX,
+            fo_end: 0,
+            fo_step: 0.0,
+            xf_s: [100, 400, 0, 0],
+            xf_e: [200, 500, 0, 0],
+            xf_span: [100.0, 100.0, 0.0, 0.0],
+            xf_hi: [true, false, false, false],
+            xf_n: 2,
+        };
+        let cfg = ClipXfCfg { id: 0, nodes: std::sync::Arc::new([]) };
+        assert_eq!(clip_xf_gain(&cfg, &e, 50), 1.0, "outside every window");
+        assert!((clip_xf_gain(&cfg, &e, 150) - 0.5).abs() < 1e-6, "hi-slot weight");
+        assert!((clip_xf_gain(&cfg, &e, 450) - 0.5).abs() < 1e-6, "lo-slot weight");
+        // Cross-check every arm sample-for-sample against pair_xf_gain.
+        let pairs = vec![(9usize, 7usize, 100u64, 200u64), (7, 8, 400, 500)];
+        for id in 0..=5u8 {
+            let cv = crate::xfcurve::XfCurve::from_id(id);
+            for s in [100u64, 133, 200, 402, 499] {
+                let want = pair_xf_gain(&pairs, 7, cv, &[], s);
+                let got = clip_xf_gain(&ClipXfCfg { id, nodes: std::sync::Arc::new([]) }, &e, s);
+                assert!((want - got).abs() < 1e-6, "arm {id} @ {s}: {got} vs {want}");
+            }
+        }
+    }
+
+    /// Wiring pins (source-scan, active lines only): the RT loop and both
+    /// offline renders must actually CALL the shared law, and the RT
+    /// ramp-attach must survive in `collect_clips`. Needles are concat-
+    /// split so this test's own text can never satisfy them.
+    #[test]
+    fn v219_every_mix_path_wires_the_shared_law() {
+        let src = include_str!("mod.rs");
+        let active = |needle: &str| {
+            src.lines()
+                .filter(|l| l.contains(needle) && !l.trim_start().starts_with("//"))
+                .count()
+        };
+        assert_eq!(
+            active(concat!("v *= clip_xf_ga", "in(&self.xf_cfg[e.track as usize], e, s);")),
+            1,
+            "the live RT multiply calls the RT twin exactly once"
+        );
+        assert_eq!(
+            active(concat!("v *= pair_xf_ga", "in(&pairs, cj, xcv, &x_nodes, ks);")),
+            2,
+            "project/track render AND selection render each call the offline law"
+        );
+        assert_eq!(
+            active(concat!("xf_hi[xf_n as usi", "ze] = b == my_serial;")),
+            1,
+            "collect_clips still attaches the serial-tagged ramps (RT path)"
+        );
     }
 }
