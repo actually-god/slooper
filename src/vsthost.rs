@@ -7880,4 +7880,108 @@ mod tests {
         assert_eq!(rt.v2_probe(9000), 2, "no RPN0 re-burst per bend");
         assert_eq!(e.midi_drops(), 0);
     }
+
+    // ---- v227 (card t_4a538e7e): deliver_midi rides the try_lock doctrine ----
+    // Source laws for the RT-thread control-ring policy. Needles are assembled
+    // at RUN time (format!) so this module's own bytes never contain a
+    // matchable needle (vacuity guard, same-file scan), and every scan STRIPS
+    // `//`-comment lines (the fix comment documents the old blocking call —
+    // prose must not poison a FORBID verdict). v141_fn_body semantics.
+
+    /// Function body from `header` to the next 4-space `fn`, comments stripped.
+    fn v227_fn_body(src: &str, header: &str) -> String {
+        let at = src
+            .find(header)
+            .unwrap_or_else(|| panic!("missing fn header {header:?}"));
+        let rest = &src[at..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len());
+        rest[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Whole-file scan with `//`-comment lines stripped.
+    fn v227_code(src: &str) -> String {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn v227_deliver_midi_uses_try_lock_only() {
+        let vst = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
+        let body = v227_fn_body(vst, "fn deliver_midi");
+        let blocking = format!("self.control.{}ock()", "l");
+        assert!(
+            !body.contains(&blocking),
+            "v227: deliver_midi runs on the RT audio thread (SCHED_FIFO) — a blocking \
+             wait on the control ring parks the audio callback for a full timeslice on \
+             one priority inversion; poll_params/set_param_rt doctrine is try_lock, \
+             contention goes through the bounded re-queue seam"
+        );
+        let tryl = format!("self.control.{}ock()", "try_l");
+        assert!(
+            body.contains(&tryl),
+            "v227: deliver_midi must take the control lock via try_lock"
+        );
+    }
+
+    #[test]
+    fn v227_contention_seam_law() {
+        let vst = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
+        // One seam call from deliver_midi — no inline re-queue policy.
+        let body = v227_fn_body(vst, "fn deliver_midi");
+        let call = format!("Self::deliver_{}(", "contention");
+        assert_eq!(
+            body.matches(call.as_str()).count(),
+            1,
+            "v227: deliver_midi must route contention through exactly one \
+             bounded-seam call (the policy is unit-tested through that seam)"
+        );
+        // The seam: bounded retries, order-safe head re-queue, counted exhaustion.
+        let seam = v227_fn_body(vst, "fn deliver_contention");
+        assert!(
+            seam.contains(&format!("std::mem::{}(pending, deliver)", "swap"))
+                && seam.contains(&format!("pending.{}(deliver)", "append")),
+            "v227: re-queue must be swap+append (both Vec fields stay alive — \
+             v141 no-churn law: destroying/re-allocating a staging field per \
+             block is the RT heap-churn class)"
+        );
+        assert!(
+            seam.contains("MIDI_RETRY_MAX"),
+            "v227: re-queue must be bounded by the retry budget (an unbounded \
+             retry pins stale events to the RT queue forever)"
+        );
+        assert!(
+            seam.contains(&format!("deliver.{}()", "clear")),
+            "v227: budget exhaustion must COUNT the run into midi_drops and \
+             clear it (never silently retry forever, never silently drop)"
+        );
+        assert!(
+            !seam.contains("lock"),
+            "v227: the contention seam is pure state — it must never touch \
+             the mutex (the try_lock lives in the caller)"
+        );
+    }
+
+    #[test]
+    fn v227_rt_state_retry_field() {
+        let code = v227_code(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/vsthost.rs"
+        )));
+        assert_eq!(
+            code.matches(&format!("{}: u32", "midi_retries")).count(),
+            1,
+            "v227: exactly one RT-thread retry counter field on RtState"
+        );
+        assert_eq!(
+            code.matches(&format!("{}: 0,", "midi_retries")).count(),
+            1,
+            "v227: the retry counter initializes in the sole RtState literal"
+        );
+    }
 }
