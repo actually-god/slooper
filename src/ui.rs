@@ -9431,6 +9431,56 @@ impl App {
             .unwrap_or(crate::vsthost::DEFAULT_BEND_RANGE)
     }
 
+    /// v228 (card t_ae5b5ea8): the editor-side demand leg — `Pattern::
+    /// curve_demand_st` FINALLY gets its caller (it shipped dead in v167).
+    /// When a drawn curve wants a deeper wheel than a track announces,
+    /// RAISE the per-track bend range (bump-only — never lower: the user's
+    /// picker value and shallower redraws must not shrink it), push the
+    /// live entry so RT re-announces RPN0, and persist. The RT choke point
+    /// already auto-widens per-event for hosted feeds (v167); raising the
+    /// TABLE makes the wall honest everywhere else: the picker caption,
+    /// live-wheel / legacy-lane depth (kind-5 roll law rescales to this
+    /// value), and the saved config. Tracks scanned via the clips that
+    /// reference the edited asset; returns the tracks it raised.
+    fn raise_bend_range_for_curve_demand(
+        &mut self,
+        pat: &Pattern,
+        asset: Option<u32>,
+    ) -> Vec<(usize, u8)> {
+        let demand = pat.curve_demand_st();
+        let Some(a) = asset.filter(|_| demand > 0) else {
+            return Vec::new();
+        };
+        let mut raised = Vec::new();
+        for t in 0..self.arr.tracks.len().min(self.n_tracks) {
+            let uses = self.arr.tracks[t]
+                .lanes
+                .iter()
+                .any(|l| l.clips.iter().any(|c| c.asset == a));
+            if !uses || self.bend_range_for(t) >= demand {
+                continue;
+            }
+            if self.track_bend_range.len() < MAX_LOOPS {
+                self.track_bend_range
+                    .resize(MAX_LOOPS, crate::vsthost::DEFAULT_BEND_RANGE);
+            }
+            self.track_bend_range[t] = demand;
+            if let Some(crate::audio::SynthHandle::Vst(e)) = self
+                .track_synth_inst
+                .get(t)
+                .and_then(|s| s.as_ref())
+                .map(Arc::as_ref)
+            {
+                e.set_bend_range(demand);
+            }
+            raised.push((t, demand));
+        }
+        if !raised.is_empty() {
+            self.save_config();
+        }
+        raised
+    }
+
     /// Land a loaded synth binding: retire this track's editor (the
     /// engine may drop the old plugin the moment the command lands, and
     /// the editor thread must not outlive the AEffect it drives), then
@@ -13994,7 +14044,19 @@ impl App {
         // v105 (pb-3): the curve-edit echo survives the audition echo —
         // "what you did · what you're hearing" in one line (placed pattern).
         if let Some(e) = curve_echo.take() {
-            self.status = format!("{e} \u{b7} {}", self.status);
+            // v228 (card t_ae5b5ea8): a committed curve may want a deeper
+            // wheel than the track announces — the demand auto-raises the
+            // track bend range (bump-only) and the echo says so. This is
+            // the editor->demand->RPN0 chain the ~8 st wall report lacked.
+            let raised = self.raise_bend_range_for_curve_demand(&roll.pat, roll.edit_asset);
+            let suffix = match raised.first() {
+                Some(&(t, r)) => format!(
+                    " \u{b7} bend range raised to {r} st (auto for curve, track {})",
+                    t + 1
+                ),
+                None => String::new(),
+            };
+            self.status = format!("{e}{suffix} \u{b7} {}", self.status);
         }
         // v38 R4: STOP is a first-class state now — the button, SPACE and
         // the roll closing all land here, and the status line confirms.
@@ -14643,6 +14705,7 @@ impl App {
         // knob (row_h grows → trail_half grows → cents-per-pixel shrink).
         let trail_half = (2.0 * roll.row_h).max(24.0);
         let px_per_cent = trail_half / 1200.0;
+        let row_h_px = roll.row_h; // v228: captured for the bent-band hit test
         let nb_of = |n: &crate::midipat::Note| -> Option<&crate::midipat::NoteBend> {
             n.bend
                 .and_then(|i| roll.pat.note_bends.get(i as usize))
@@ -14677,20 +14740,60 @@ impl App {
             } else {
                 COL_NOTE
             };
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(x0.max(grid_x0), y + 1.0),
-                    egui::pos2(x1, y + roll.row_h - 1.0),
-                ),
-                2.0,
-                col,
-            );
-            if is_sel {
-                for ex in [x0, x1] {
+            // v228 (card t_ae5b5ea8, Septabee parity): a note that OWNS a
+            // pitch curve paints its BODY bent — a closed band sampled along
+            // `cents_at`, so the bar silhouette *is* the curve (the old flat
+            // rect + overlay trail read as two objects). Flat notes paint
+            // exactly as before; the teal centerline stroke below stays on
+            // curved notes (trail identity, v105/v168 contracts).
+            let nb = nb_of(note);
+            let body_half = roll.row_h * 0.5 - 1.0;
+            let bend_c = |tx: f32| -> f32 {
+                nb.map_or(0.0, |b| {
+                    b.cents_at(((sec_at(tx) - s0) / dur.max(1e-6)).clamp(0.0, 1.0) as f32)
+                })
+            };
+            let bx0 = x0.max(grid_x0);
+            if nb.is_some() && x1 - bx0 > 1.0 {
+                // Per-column sweep (the sample-editor sweep-line idiom):
+                // one rect per 2 px column, placed at the curve's own
+                // center — a deformed bar that can never tear (egui path
+                // fill is convex-only) with 0.5 px overlap to kill AA
+                // seams. 2 px keeps slope stair-stepping sub-pixel-ish at
+                // default zoom; the centerline trail below shares the 3 px
+                // sampling law.
+                let step = 2.0f32;
+                let mut tx = bx0;
+                while tx < x1 {
+                    let yc = y_of_c(n, bend_c((tx + step * 0.5).min(x1)));
                     painter.rect_filled(
                         egui::Rect::from_min_max(
-                            egui::pos2((ex - 2.0).max(grid_x0), y + 1.0),
-                            egui::pos2((ex + 2.0).min(rect.max.x), y + roll.row_h - 1.0),
+                            egui::pos2(tx, yc - body_half),
+                            egui::pos2((tx + step + 0.5).min(x1), yc + body_half),
+                        ),
+                        0.0,
+                        col,
+                    );
+                    tx += step;
+                }
+            } else {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(bx0, y + 1.0),
+                        egui::pos2(x1, y + roll.row_h - 1.0),
+                    ),
+                    2.0,
+                    col,
+                );
+            }
+            if is_sel {
+                // End caps RIDE the curve ends (resize handles stay on the bar).
+                for (ex, cc) in [(x0, bend_c(x0)), (x1, bend_c(x1))] {
+                    let ycc = y_of_c(n, cc) - roll.row_h * 0.5;
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2((ex - 2.0).max(grid_x0), ycc + 1.0),
+                            egui::pos2((ex + 2.0).min(rect.max.x), ycc + roll.row_h - 1.0),
                         ),
                         1.0,
                         COL_ROLL_SEL,
@@ -14727,6 +14830,24 @@ impl App {
                             y_of_c(n, *pt_c),
                         );
                         painter.circle_filled(q, if endp { 4.0 } else { 3.0 }, tcol);
+                    }
+                } else {
+                    // v228: unselected notes with a curve show DIM dots — the
+                    // grab-to-edit affordance is visible BEFORE selecting, and
+                    // grabbing one now auto-selects (dot drag = 2 gestures).
+                    // Dim (alpha < 255) keeps every a=255 trail/color probe
+                    // of the old contract exact.
+                    for (k, (pt_t, pt_c)) in nb.pts.iter().enumerate() {
+                        let endp = k == 0 || k + 1 == nb.pts.len();
+                        let q = egui::pos2(
+                            x_of(s0 + *pt_t as f64 * dur),
+                            y_of_c(n, *pt_c),
+                        );
+                        painter.circle_filled(
+                            q,
+                            if endp { 3.0 } else { 2.0 },
+                            tcol.linear_multiply(0.55),
+                        );
                     }
                 }
             }
@@ -14905,20 +15026,44 @@ impl App {
         }
         // Topmost note under a point (last drawn wins). Notes are
         // passed in as an arg so the helper borrows nothing mutable.
-        let note_hit =
-            |notes: &[crate::midipat::Note], pt: egui::Pos2| -> Option<(usize, f64, f64)> {
-                let sec = sec_at(pt.x);
-                let row = row_at(pt.y);
-                if !(0..=127).contains(&row) {
+        let note_hit = |notes: &[crate::midipat::Note],
+                        bends: &[crate::midipat::NoteBend],
+                        pt: egui::Pos2|
+         -> Option<(usize, f64, f64)> {
+            let sec = sec_at(pt.x);
+            let row = row_at(pt.y);
+            if !(0..=127).contains(&row) {
+                return None;
+            }
+            notes.iter().enumerate().rev().find_map(|(i, n)| {
+                let n0 = t_of(n.start);
+                let n1 = n0 + t_of(n.len.max(1));
+                if !(sec >= n0 - 1e-6 && sec <= n1 + 1e-6) {
                     return None;
                 }
-                notes.iter().enumerate().rev().find_map(|(i, n)| {
-                    let n0 = t_of(n.start);
-                    let n1 = n0 + t_of(n.len.max(1));
-                    (n.note as i32 == row && sec >= n0 - 1e-6 && sec <= n1 + 1e-6)
-                        .then_some((i, n0, n1))
-                })
-            };
+                if n.note as i32 == row {
+                    return Some((i, n0, n1));
+                }
+                // v228 (Septabee render): the body of a curved note PAINTS
+                // wherever the curve carries it — the hit band follows the
+                // deformed bar, but only where the bar is actually displaced
+                // off its home row (a shallow curve must never steal the
+                // neighbour rows' clicks; home-row hit stays exact above).
+                let nb = n
+                    .bend
+                    .and_then(|c| bends.get(c as usize))
+                    .filter(|b| b.active())?;
+                let disp = {
+                    let d = (n1 - n0).max(1e-6);
+                    nb.cents_at(((sec - n0) / d).clamp(0.0, 1.0) as f32) * px_per_cent
+                };
+                if disp.abs() <= row_h_px * 0.5 + 2.0 {
+                    return None;
+                }
+                let yc = row_c(n.note as i32) - disp;
+                ((pt.y - yc).abs() <= row_h_px * 0.5 + 2.0).then_some((i, n0, n1))
+            })
+        };
         // v52 R6: glide/velocity lane hit tests — same no-borrow idiom
         // as note_hit (the collection is an explicit argument).
         let d2seg = |q: egui::Pos2, a: egui::Pos2, b: egui::Pos2| -> f32 {
@@ -14975,26 +15120,26 @@ impl App {
                 (sec >= s0 - 1e-6 && sec <= s0 + t_of(n.len.max(1)) + 1e-6).then_some(i)
             })
         };
-        // v105 (pb-3): in-roll curve control-dot hit test — selected notes
-        // only, same no-borrow idiom as note_hit (returns note idx + point
-        // idx; the dots are painted for exactly these rows).
+        // v105 (pb-3): in-roll curve control-dot hit test. v228: dots grab
+        // on ANY note with a curve (grab auto-selects — the dim dots paint
+        // for a reason); selected notes are scanned first, then the rest
+        // topmost-first. Same no-borrow idiom as note_hit (returns note idx
+        // + point idx).
         let nb_dot_hit = |notes: &[crate::midipat::Note],
                           sel: &[usize],
                           bends: &[crate::midipat::NoteBend],
                           pt: egui::Pos2|
          -> Option<(usize, usize)> {
-            for &ni in sel.iter().rev() {
-                let Some(n) = notes.get(ni) else { continue };
-                let Some(ci) = n.bend else { continue };
-                let Some(nb) = bends.get(ci as usize).filter(|nb| nb.active()) else {
-                    continue;
-                };
+            let scan = |ni: usize| -> Option<(usize, usize)> {
+                let n = notes.get(ni)?;
+                let ci = n.bend?;
+                let nb = bends.get(ci as usize).filter(|nb| nb.active())?;
                 let s0 = t_of(n.start);
                 let dur = t_of(n.len.max(1)).max(1e-6);
                 let x0 = x_of(s0);
                 let x1 = (x_of(s0 + dur)).max(x0 + 2.0);
                 if pt.x < x0 - 8.0 || pt.x > x1 + 8.0 {
-                    continue;
+                    return None;
                 }
                 for (pi, (pt_t, pt_c)) in nb.pts.iter().enumerate() {
                     let q = egui::pos2(
@@ -15004,6 +15149,20 @@ impl App {
                     if (pt - q).length() <= 8.0 {
                         return Some((ni, pi));
                     }
+                }
+                None
+            };
+            for &ni in sel.iter().rev() {
+                if let Some(h) = scan(ni) {
+                    return Some(h);
+                }
+            }
+            for ni in (0..notes.len()).rev() {
+                if sel.contains(&ni) {
+                    continue;
+                }
+                if let Some(h) = scan(ni) {
+                    return Some(h);
                 }
             }
             None
@@ -15018,7 +15177,7 @@ impl App {
         // drive the cursor under the topmost note's body.
         let hover_icon = hover.and_then(|hp| {
             if in_grid(hp) {
-                match note_hit(&roll.pat.notes, hp) {
+                match note_hit(&roll.pat.notes, &roll.pat.note_bends, hp) {
                     Some((_, n0, n1)) => {
                         if (x_of(n0) - hp.x).abs() <= EDGE_PX || (x_of(n1) - hp.x).abs() <= EDGE_PX
                         {
@@ -15042,7 +15201,7 @@ impl App {
             // v168 (pbc-2): the hover probe answers for the note body AND
             // for curve dots — a dot's readout works even when the dot
             // rides above/below the body (big curves, small rows).
-            let hit = note_hit(&roll.pat.notes, hp);
+            let hit = note_hit(&roll.pat.notes, &roll.pat.note_bends, hp);
             let dot_hit = nb_dot_hit(&roll.pat.notes, &roll.sel_notes, &roll.pat.note_bends, hp);
             let note_i = hit.map(|(i, _, _)| i).or_else(|| dot_hit.map(|(ni, _)| ni));
             if let Some(i) = note_i {
@@ -15127,7 +15286,7 @@ impl App {
                             roll.changed = true;
                             self.status = "glide deleted".into();
                         }
-                    } else if let Some((i, _, _)) = note_hit(&roll.pat.notes, pt) {
+                    } else if let Some((i, _, _)) = note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
                         let has_curve = roll
                             .pat
                             .notes
@@ -15266,13 +15425,13 @@ impl App {
                         };
                     }
                 } else if ui.input(|i| i.key_down(egui::Key::Z))
-                    && note_hit(&roll.pat.notes, pt).is_some()
+                    && note_hit(&roll.pat.notes, &roll.pat.note_bends, pt).is_some()
                 {
                     // v105 (pb-3, spec § 4): Z+drag ON a note draws the pitch
                     // curve ON the note body (septabee parity). Alt+Z on a
                     // note that already has a curve = whole-curve magnitude
                     // warp. The v52 lane-creating Z-drag is retired here.
-                    let (idx, _, _) = note_hit(&roll.pat.notes, pt).unwrap();
+                    let (idx, _, _) = note_hit(&roll.pat.notes, &roll.pat.note_bends, pt).unwrap();
                     if !roll.sel_notes.contains(&idx) {
                         roll.sel_notes = vec![idx];
                         roll.sel_anchor = Some(idx);
@@ -15306,14 +15465,19 @@ impl App {
                     nb_dot_hit(&roll.pat.notes, &roll.sel_notes, &roll.pat.note_bends, pt)
                 {
                     // v105: grabbing a control dot edits that curve point
-                    // (dots exist on SELECTED notes — the press that grabs
-                    // one never reaches the note-move branch below).
+                    // (the press that grabs never reaches the note-move
+                    // branch below). v228: the grab SELECTS an unselected
+                    // note too — grab -> drag stays two gestures from cold.
+                    if !roll.sel_notes.contains(&idx) {
+                        roll.sel_notes = vec![idx];
+                        roll.sel_anchor = Some(idx);
+                    }
                     roll.gesture = RollGesture::NbPt { idx, pi };
                     self.status =
                         "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents"
                             .into();
                 } else {
-                match note_hit(&roll.pat.notes, pt) {
+                match note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
                     Some((idx, n0, n1)) => {
                         let x1p = x_of(n1);
                         let x0p = x_of(n0);
@@ -15899,7 +16063,7 @@ impl App {
                     None => RollRmbHit::Empty,
                 }
             } else {
-                match note_hit(&roll.pat.notes, p) {
+                match note_hit(&roll.pat.notes, &roll.pat.note_bends, p) {
                     Some((ni, _, _)) => RollRmbHit::Note(ni),
                     None => RollRmbHit::Empty,
                 }
@@ -81460,5 +81624,307 @@ mod tests {
             "mcp_mixer rescans only through app.rack_rescan"
         );
         assert_eq!(mcp.matches(concat!("app.rack_resca", "n(")).count(), 2);
+    }
+
+    // ================= v228 (card t_ae5b5ea8) =================
+    // Bend ceiling documentation + Septabee note-bar-bend render +
+    // interaction pass. Ceiling ladder (measured, PR-documented):
+    //   Z-drawn curve: ±24 st model cap, full depth to plugin (v167 pins)
+    //   live wheel / legacy lane: ±12 st roll-space law, audible depth =
+    //   track bend range -> v228 auto-raises the table from drawn curves.
+
+    fn v228_one_curve_note(app: &mut App, pts: Vec<(f32, f32)>, len: u32) {
+        let r = app.piano_roll.as_mut().unwrap();
+        r.pat.notes.push(crate::midipat::Note {
+            ch: 0,
+            note: 60,
+            vel: 100,
+            press: 0,
+            start: 0,
+            len,
+            bend: None,
+        });
+        let ci = r.pat.note_bends.len() as u32;
+        r.pat.note_bends.push(crate::midipat::NoteBend::new(pts));
+        let idx = r.pat.notes.len() - 1;
+        r.pat.notes[idx].bend = Some(ci);
+        r.pat.bake_bends();
+        r.sel_notes.clear();
+    }
+
+    /// Z+drag a curve across the one-note rig, ending `up_px` above the
+    /// row center (1 px = 50 cents at the default 11 px row).
+    fn v228_zdraw(app: &mut App, ctx: &egui::Context, grid_x0: f32, row60: f32, up_px: f32) {
+        let z = |down: bool| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = egui::pos2(grid_x0 + 50.0, row60);
+        let rel = egui::pos2(grid_x0 + 150.0, row60 - up_px);
+        frame(
+            app,
+            ctx,
+            vec![z(true), moved(start), btn(start, egui::PointerButton::Primary, true)],
+        );
+        for dx in [80.0, 110.0, 135.0] {
+            let dy = -up_px * ((dx - 50.0) / 100.0);
+            frame(app, ctx, vec![moved(egui::pos2(grid_x0 + dx, row60 + dy))]);
+        }
+        frame(
+            app,
+            ctx,
+            vec![moved(rel), btn(rel, egui::PointerButton::Primary, false), z(false)],
+        );
+        frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn v228_bent_bar_paints_displaced_body() {
+        // AC2: the bar ITSELF bends — sampled columns of the note fill
+        // deviate off the flat row along the curve (up to +24 px at 1200¢
+        // default zoom), while an unbent neighbour paints only its flat
+        // rect. Bent-vs-unbent silhouettes are distinguishable at default
+        // zoom from the shape stream alone.
+        let mut app = headless_app("v228bent");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        v228_one_curve_note(&mut app, vec![(0.0, 0.0), (0.5, 1200.0), (1.0, 0.0)], 480);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 64,
+                vel: 100,
+                press: 0,
+                start: 960,
+                len: 480,
+                bend: None,
+            });
+        }
+        frame(&mut app, &ctx, vec![]);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        let row64 = c.max.y - 10.0 + 500.0 - 11.0 * 64.5;
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let mut bent_cols = 0usize;
+        let mut unbent_dev = 0usize;
+        for cs in &shapes {
+            if let egui::epaint::Shape::Rect(rs) = &cs.shape {
+                let (r0, g0, b0, a0) = rs.fill.to_tuple();
+                if !(a0 == 255 && r0 == 80 && g0 == 150 && b0 == 245) {
+                    continue;
+                }
+                let cx = (rs.rect.min.x + rs.rect.max.x) * 0.5;
+                let cy = (rs.rect.min.y + rs.rect.max.y) * 0.5;
+                if cx > grid_x0 - 2.0 && cx < grid_x0 + 162.0 {
+                    // bent note's x span: deviate from ITS row center
+                    let dev = (row60 - cy).abs();
+                    if dev > 8.0 && dev < 30.0 {
+                        bent_cols += 1;
+                    }
+                } else if cx > grid_x0 + 318.0 && cx < grid_x0 + 482.0 {
+                    // unbent neighbour: every body rect sits on row 64
+                    if (row64 - cy).abs() > 2.0 {
+                        unbent_dev += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            bent_cols >= 20,
+            "bent bar paints displaced body columns along the curve ({bent_cols})"
+        );
+        assert_eq!(unbent_dev, 0, "unbent notes keep the flat silhouette");
+        // AC2 companion: dim control dots hint on UNSELECTED curved notes
+        // — the grab-to-edit affordance is visible pre-select. Compare
+        // against the SAME expression the paint uses.
+        let dim = COL_NOTE_CURVE.linear_multiply(0.55);
+        let (dr, dg, db, da) = dim.to_tuple();
+        let dim_dots = shapes
+            .iter()
+            .filter(|cs| {
+                matches!(&cs.shape, egui::epaint::Shape::Circle(c)
+                    if {
+                        // Painter::circle_filled = Shape::Circle; the
+                        // color lives in the FILL (stroke = NONE).
+                        let (r0, g0, b0, a0) = c.fill.to_tuple();
+                        a0 > 0 && a0 < 255 && r0 == dr && g0 == dg && b0 == db && a0 == da
+                    })
+            })
+            .count();
+        assert!(dim_dots >= 2, "unselected curve shows its dim dot hints ({dim_dots})");
+    }
+
+    #[test]
+    fn v228_dot_grab_selects_and_drags() {
+        // AC3: from COLD (note not selected) grabbing a control dot takes
+        // two gestures total — press grabs AND selects, drag edits. The
+        // endpoint rides from +300 to ~+1500 cents (+24 px at 50 ¢/px).
+        let mut app = headless_app("v228grab");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        v228_one_curve_note(&mut app, vec![(0.0, 0.0), (1.0, 300.0)], 480);
+        frame(&mut app, &ctx, vec![]);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        let dot = egui::pos2(grid_x0 + 160.0, row60 - 6.0); // (1.0, +300 cents)
+        let up = egui::pos2(dot.x, dot.y - 24.0);
+        frame(&mut app, &ctx, vec![moved(dot), btn(dot, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(up)]);
+        assert!(
+            app.status.contains("curve point") && app.status.contains("+1500"),
+            "live cents readout mid-drag: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![moved(up), btn(up, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            assert_eq!(r.sel_notes, vec![0], "the dot grab selected the note");
+            let ci = r.pat.notes[0].bend.unwrap() as usize;
+            let end = r.pat.note_bends[ci].pts[1].1;
+            assert!((end - 1500.0).abs() < 60.0, "endpoint dragged to ~+1500 c: {end}");
+        }
+        assert!(
+            app.status.contains("curve point"),
+            "release echo names the edit: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v228_hit_follows_bent_bar() {
+        // AC2/AC3 coherence: a press on the DISPLACED body of a bent bar
+        // grabs the note (home-row hit stays valid, a distant miss still
+        // rubber-bands — a shallow curve never steals neighbour rows).
+        let mut app = headless_app("v228band");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        v228_one_curve_note(&mut app, vec![(0.0, 0.0), (0.5, 1200.0), (1.0, 0.0)], 960);
+        frame(&mut app, &ctx, vec![]);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        // Mid-note the +1200c curve carries the bar ~24 px above the row;
+        // press at t~0.31 (dev ~ +18 px) — clear of the mid control dot.
+        let on_bar = egui::pos2(grid_x0 + 100.0, row60 - 18.0);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(on_bar), btn(on_bar, egui::PointerButton::Primary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(on_bar), btn(on_bar, egui::PointerButton::Primary, false)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            assert!(
+                r.sel_notes.contains(&0),
+                "press on the displaced bar selected the note: sel={:?} status={}",
+                r.sel_notes,
+                app.status
+            );
+        }
+        // Miss both bands: 42 px above the bar centerline at that x.
+        // Empty-grid press with Cmd = rubber-band (a bare tap PLACES a
+        // note), so the box drags with COMMAND held and must land on the
+        // "by box" echo with the selection unchanged.
+        let miss = egui::pos2(grid_x0 + 100.0, row60 - 60.0);
+        let miss2 = miss + egui::vec2(26.0, 16.0);
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                moved(miss),
+                btn(miss, egui::PointerButton::Primary, true),
+            ],
+        );
+        // The move needs its OWN frame: egui only marks the drag started
+        // after a motion event while held (a press+move+release in one
+        // frame collapses to a click - v38 R2 family).
+        frame(&mut app, &ctx, vec![moved(miss2)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                btn(miss2, egui::PointerButton::Primary, false),
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.status.contains("by box"),
+            "a distant press rubber-bands: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v228_demand_raise_on_curve_commit() {
+        // AC1 fix: the ~8 st wall WAS the track bend-range clamp with no
+        // demand leg — curve_demand_st shipped dead. Drawing a +7 st curve
+        // over a track whose picker sits at 2 must RAISE the table (bump-
+        // only) and echo it; a shallower redraw never lowers it.
+        let mut app = headless_app("v228raise");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        v228_one_curve_note(&mut app, vec![(0.0, 0.0), (1.0, 0.0)], 480);
+        {
+            // clear the dummy straight curve — we DRAW below (keep the note)
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes[0].bend = None;
+            r.edit_asset = Some(7);
+        }
+        app.arr.tracks[0].lanes[0]
+            .clips
+            .push(crate::arrange::Clip::new(7, 0));
+        assert_eq!(app.bend_range_for(0), 2, "fresh app defaults to ±2 st");
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        v228_zdraw(&mut app, &ctx, grid_x0, row60, 14.0); // +700 cents -> demand 7 st
+        assert_eq!(
+            app.track_bend_range[0], 7,
+            "the drawn curve auto-raised the track bend range: {}",
+            app.status
+        );
+        assert!(
+            app.status.contains("bend range raised to 7 st"),
+            "the raise echoes: {}",
+            app.status
+        );
+        v228_zdraw(&mut app, &ctx, grid_x0, row60, 2.0); // shallower: NEVER lowers
+        assert_eq!(app.track_bend_range[0], 7, "bump-only: shallow redraw keeps 7 st");
+    }
+
+    #[test]
+    fn v228_render_keeps_trail_contract() {
+        // The old contracts survive the bent body: the teal a=255
+        // centerline still spans the curve (v105/v168 probe law) even on
+        // the deformed bar. (v105_migrated_curve_paints_on_note and
+        // v168_axis_2oct_trail_paints_full_height stay the tripwires; this
+        // is the bent-body-local mirror.)
+        let mut app = headless_app("v228trail");
+        let ctx = egui::Context::default();
+        let _c = v52_roll_rig(&mut app, &ctx);
+        v228_one_curve_note(&mut app, vec![(0.0, 0.0), (0.5, 1200.0), (1.0, 0.0)], 480);
+        frame(&mut app, &ctx, vec![]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let segs = shapes
+            .iter()
+            .filter(|cs| {
+                matches!(&cs.shape, egui::epaint::Shape::LineSegment { stroke, .. }
+                    if {
+                        let (r0, g0, b0, a0) = stroke.color.to_tuple();
+                        a0 == 255 && r0 == 90 && g0 == 220 && b0 == 170
+                    })
+            })
+            .count();
+        assert!(segs >= 30, "curved bar keeps its teal centerline ({segs} segs)");
     }
 }
