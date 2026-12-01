@@ -79849,6 +79849,77 @@ mod tests {
         assert!(!app.backend.engine.track_solo(0), "flip-back lands");
     }
 
+    /// AC5 mirror: the track-head RMB menu carries the same law — Solo
+    /// toggles + echoes (direct atomic set: the head menu is observable
+    /// headless), and *Unsolo all* only paints while the filter is
+    /// engaged, then clears every track. Fresh anchor per popup (v50 (e)
+    /// re-arm law: each head opens the menu at most once per app).
+    #[test]
+    fn v215_solo_head_menu_paints() {
+        let mut app = headless_app("v215hmenu");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        frame(&mut app, &ctx, vec![]);
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F9, egui::Modifiers::NONE),
+                // release: without it egui reclassifies the next press
+                // as auto-repeat (v68 idiom).
+                egui::Event::Key {
+                    key: egui::Key::F9,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        frame(&mut app, &ctx, vec![]);
+        // Phase 1: fresh app = no solos -> the toggle paints as "Solo"
+        // and the bulk entry is correctly ABSENT (filter off).
+        let h = app.mix_geom.head[1];
+        assert!(h.height() > 0.0, "column 2 visible");
+        rmb(&mut app, &ctx, h.center());
+        assert!(
+            galley_at_last(&mut app, &ctx, "Unsolo all").is_none(),
+            "*Unsolo all* hides while the filter is off"
+        );
+        let sol = galley_at_last(&mut app, &ctx, "Solo")
+            .expect("head menu carries the Solo toggle");
+        click_pt(&mut app, &ctx, sol.center());
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.backend.engine.track_solo(1), "menu Solo engages");
+        assert_eq!(app.status, "track 2: soloed", "menu echo parity");
+        // Phase 2: a SECOND solo (engine-direct is fine — only the menu
+        // clicks need anchors), then open track 1's head: track 1 is NOT
+        // soloed so its toggle again paints "Solo", and *Unsolo all*
+        // paints now that solo_active; clicking it clears every flag.
+        app.backend.engine.set_track_solo(0, true);
+        app.status = String::new();
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let h0 = app.mix_geom.head[0];
+        rmb(&mut app, &ctx, h0.center());
+        let ua = galley_at_last(&mut app, &ctx, "Unsolo all")
+            .expect("*Unsolo all* paints while solo_active");
+        click_pt(&mut app, &ctx, ua.center());
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            !app.backend.engine.track_solo(0) && !app.backend.engine.track_solo(1),
+            "Unsolo all clears every track"
+        );
+        assert!(!app.backend.engine.solo_active(), "filter off");
+        assert_eq!(app.status, "all solos cleared", "bulk echo");
+    }
+
     /// AC4a: solo rides the project file (new `solo` field per track) and
     /// reload restores it engine-side — beside mute, same lifecycle.
     #[test]
