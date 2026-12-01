@@ -11470,7 +11470,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     // over solo; explicit per-track renders IGNORE solo like the play
     // flag (stems always complete); the sidechain tap is never gated.
 
-    fn v215_solo_engine() -> (Engine, usize) {
+    fn v215_solo_engine() -> (Arc<Engine>, usize) {
         let e = Engine::new();
         e.set_sample_rate(48000);
         let n = 1024usize;
@@ -11550,10 +11550,10 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let base = e.render_tracks(None, n).expect("base export");
         e.set_track_solo(1, true);
         e.set_track_on(1, false);
-        let sm = e.render_tracks(None, n).expect("solo+muted export");
         assert!(
-            sm.iter().all(|v| *v == 0.0),
-            "the only solo is MUTED: mute wins, the mix must be silent"
+            e.render_tracks(None, n).is_none(),
+            "the only solo is MUTED: mute wins — the mix must be silent \
+             (None = empty mix, same law as muting every track)"
         );
         e.set_track_on(1, true);
         let un = e.render_tracks(None, n).expect("unmuted, still soloed");
@@ -11570,7 +11570,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         // AC3c: explicit per-track renders (the EXPORT Track-N scope and
         // the v212 batch) ignore solo exactly like the play flag — stems
         // always come out complete, no matter what is soloed.
-        let (e, n) = v215_solo_engine();
+        let (e, _n) = v215_solo_engine();
         let plain2 = e.render_track(2).expect("track 2 stem, filter off");
         assert!(plain2.iter().any(|v| v.abs() > 0.5));
         e.set_track_solo(0, true); // track 2 NOT soloed

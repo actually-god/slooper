@@ -8,6 +8,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Solo any number of tracks.** Every track gained a **solo** button
+  (mixer dock strips, mix-page columns and the track-head menu): solo one
+  track or five, and the mix plays their UNION while the solos are on —
+  clear them all (or use *Unsolo all*) and everything sounds again. Solo
+  is audition: mute still wins over solo, a sidechain key from a
+  soloed-away track keeps ducking its target, recordings are never
+  filtered, and per-track stem exports always come out complete. The
+  project file remembers your solos. Bind `track solo` to any knob or
+  switch in the MIDI BINDINGS window. A project export renders what you
+  hear — with solos, exactly like mutes.
+
 - **Export every track in one action.** The EXPORT window gained a
   fourth scope: **Every track (one file per track)**. Pick a destination
   folder and slooper renders each track that has clips on its own —
