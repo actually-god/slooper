@@ -14792,7 +14792,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             "the sweep builder is called exactly once — in set_project"
         );
         // PLACEMENT law: the table Arc-swap precedes clip-window build.
-        let body = super::w4_tests::extract_fn(&src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(src, "pub fn process_block(");
         let swap = body
             .find(concat!("if xf_table_swap", "_ok("))
             .expect("pair-table swap guard missing from process_block");
