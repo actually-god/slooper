@@ -2382,6 +2382,14 @@ struct QueuedMidi {
 /// the plugin stopped consuming, and the overflow is COUNTED, never silent.
 pub(crate) const MIDI_QUEUE_CAP: usize = 8192;
 
+/// v227 (card t_4a538e7e): how many consecutive blocks `deliver_midi` may
+/// defer a due run while the VST3 command-ring producer end is contended
+/// before the run is COUNTED into `midi_drops`. At `VST_BLOCK` 512 that is
+/// ~10 ms at 48 kHz — far more than the µs-long ring pushes the UI holds
+/// for (worst case one preemption timeslice), yet bounded, so a poisoned
+/// or retired control can never pin stale events onto the RT queue.
+pub(crate) const MIDI_RETRY_MAX: u32 = 4;
+
 // ------------------------------------------------------------ rt state ---
 
 /// Mutable audio-thread state of a stage entry. Touched exclusively by
@@ -2417,6 +2425,9 @@ struct RtState {
     pending_midi: Vec<QueuedMidi>,
     /// Scratch: this internal block's due events, sorted by position.
     deliver: Vec<QueuedMidi>,
+    /// v227: consecutive control-lock contentions that deferred the due
+    /// run (see `deliver_contention`). RT thread only.
+    midi_retries: u32,
     /// Input samples fed / plugin-rendered since load (the MIDI clock).
     abs_fed: i64,
     abs_processed: i64,
@@ -2457,7 +2468,9 @@ struct RtState {
 pub struct RtStageEntry {
     state: UnsafeCell<RtState>,
     /// VST3-only: UI-thread producer end of the runner's command ring.
-    /// Never locked on the audio thread (zero contention).
+    /// Audio-thread callers take it with `try_lock` ONLY (v227):
+    /// `poll_params`, `set_param_rt`, `deliver_midi` — losing the race
+    /// defers the write, it never blocks the RT thread.
     control: Mutex<Option<vst3_host::realtime::RtControl>>,
     params: Arc<VstParams>,
     descs: Vec<VstParamDesc>,
@@ -3235,6 +3248,7 @@ fn assemble(
         echo: FxRing::with_capacity(RING_CAP),
         pending_midi: Vec::with_capacity(256),
         deliver: Vec::new(),
+        midi_retries: 0,
         abs_fed: 0,
         abs_processed: 0,
         midi_drops: midi_drops.clone(),
@@ -4231,7 +4245,9 @@ impl RtStageEntry {
     }
 
     /// Messages dropped on queue/ring overflow since load. The RT path is
-    /// structurally drop-free below `MIDI_QUEUE_CAP`; this counter exists
+    /// structurally drop-free below `MIDI_QUEUE_CAP` while the control ring
+    /// stays reachable; v227 adds one more COUNTED case — a re-queued run
+    /// whose retry budget (`MIDI_RETRY_MAX`) expired. This counter exists
     /// so a regression can never hide.
     pub fn midi_drops(&self) -> u64 {
         self.midi_drops.load(std::sync::atomic::Ordering::Relaxed)
@@ -4273,16 +4289,29 @@ impl RtStageEntry {
         // `ev_pool`, `ev_batch` and `backend` as disjoint fields at once.
         let RtState {
             deliver,
+            pending_midi,
             ev_pool,
             ev_batch,
             backend,
             midi_drops,
+            midi_retries,
             ..
         } = s;
         if matches!(backend, Backend::V3(_)) {
-            // The UI holds this lock only for µs-long ring pushes; a brief
-            // wait here is bounded well below any block period.
-            if let Ok(mut g) = self.control.lock() {
+            // v227 (card t_4a538e7e): NEVER block here — this is the RT audio
+            // thread. Every other RT-side site on this mutex already rides
+            // try_lock (`poll_params`, `set_param_rt`); the old blocking wait
+            // stayed µs-long only while the UI holder was never preempted
+            // mid-hold — under SCHED_FIFO a single priority inversion parked
+            // the audio callback for a full timeslice. Losing the race
+            // re-queues this block's due run (absolute positions kept — the
+            // send loop's delta clamp lands it at sample 0 of the NEXT
+            // block: one block late, never lost) under the bounded retry
+            // budget of `deliver_contention`; drops are counted only when
+            // that budget expires. Covers WouldBlock AND Poisoned — a
+            // poisoned ring gets the same bounded, counted treatment.
+            if let Ok(mut g) = self.control.try_lock() {
+                *midi_retries = 0;
                 if let Some(c) = g.as_mut() {
                     use vst3_host::midi::MidiEvent;
                     for q in deliver.iter() {
@@ -4350,6 +4379,13 @@ impl RtStageEntry {
                         }
                     }
                 }
+            } else {
+                Self::deliver_contention(
+                    pending_midi,
+                    deliver,
+                    midi_drops,
+                    midi_retries,
+                );
             }
             return;
         }
@@ -4437,6 +4473,40 @@ impl RtStageEntry {
             // what the VST2 spec prescribes for >2 events.
             let events = unsafe { &*(base as *const api::Events) };
             inst.0.process_events(events);
+        }
+    }
+
+    /// v227 (card t_4a538e7e): contention policy for the VST3 command-ring
+    /// producer end — `deliver_midi` tried try_lock, lost, and hands us this
+    /// block's due run. Push it back at the HEAD of `pending` with its
+    /// ABSOLUTE positions intact: order-safe by construction, because every
+    /// delivered pos is below the block end and every kept pos is at or
+    /// above it, so deliver+kept stays non-decreasing (the feed-order
+    /// invariant the partition and the stable sort rely on). The send loop's
+    /// delta clamp lands the deferred run at sample 0 of the next block —
+    /// one block late, never lost. Inside the budget `midi_drops` stays
+    /// untouched (a preempted UI holder clears within a block or two); past
+    /// `MIDI_RETRY_MAX` the run is COUNTED and cleared, so a permanently
+    /// poisoned/retired lock cannot pin stale events onto the RT queue
+    /// forever. swap+append keeps both Vec fields alive across the re-queue
+    /// (v141 no-churn law: a staging field is never destroyed; growth
+    /// amortizes to the watermark exactly like `push_q`).
+    fn deliver_contention(
+        pending: &mut Vec<QueuedMidi>,
+        deliver: &mut Vec<QueuedMidi>,
+        drops: &AtomicU64,
+        retries: &mut u32,
+    ) {
+        *retries += 1;
+        if *retries > MIDI_RETRY_MAX {
+            for _ in deliver.iter() {
+                drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            deliver.clear();
+            *retries = 0;
+        } else {
+            std::mem::swap(pending, deliver);
+            pending.append(deliver);
         }
     }
 
@@ -7879,5 +7949,398 @@ mod tests {
         e.process_with_midi(&inp, &mut outp, &[(8, msg)]);
         assert_eq!(rt.v2_probe(9000), 2, "no RPN0 re-burst per bend");
         assert_eq!(e.midi_drops(), 0);
+    }
+
+    // ---- v227 (card t_4a538e7e): deliver_midi rides the try_lock doctrine ----
+    // Source laws for the RT-thread control-ring policy. Needles are assembled
+    // at RUN time (format!) so this module's own bytes never contain a
+    // matchable needle (vacuity guard, same-file scan), and every scan STRIPS
+    // `//`-comment lines (the fix comment documents the old blocking call —
+    // prose must not poison a FORBID verdict). v141_fn_body semantics.
+
+    /// Function body from `header` to the next 4-space `fn`, comments stripped.
+    fn v227_fn_body(src: &str, header: &str) -> String {
+        let at = src
+            .find(header)
+            .unwrap_or_else(|| panic!("missing fn header {header:?}"));
+        let rest = &src[at..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len());
+        rest[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Whole-file scan with `//`-comment lines stripped.
+    fn v227_code(src: &str) -> String {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn v227_deliver_midi_uses_try_lock_only() {
+        let vst = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
+        let body = v227_fn_body(vst, "fn deliver_midi");
+        let blocking = format!("self.control.{}ock()", "l");
+        assert!(
+            !body.contains(&blocking),
+            "v227: deliver_midi runs on the RT audio thread (SCHED_FIFO) — a blocking \
+             wait on the control ring parks the audio callback for a full timeslice on \
+             one priority inversion; poll_params/set_param_rt doctrine is try_lock, \
+             contention goes through the bounded re-queue seam"
+        );
+        let tryl = format!("self.control.{}ock()", "try_l");
+        assert!(
+            body.contains(&tryl),
+            "v227: deliver_midi must take the control lock via try_lock"
+        );
+    }
+
+    #[test]
+    fn v227_contention_seam_law() {
+        let vst = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
+        // One seam call from deliver_midi — no inline re-queue policy.
+        let body = v227_fn_body(vst, "fn deliver_midi");
+        let call = format!("Self::deliver_{}(", "contention");
+        assert_eq!(
+            body.matches(call.as_str()).count(),
+            1,
+            "v227: deliver_midi must route contention through exactly one \
+             bounded-seam call (the policy is unit-tested through that seam)"
+        );
+        // The seam: bounded retries, order-safe head re-queue, counted exhaustion.
+        let seam = v227_fn_body(vst, "fn deliver_contention");
+        assert!(
+            seam.contains(&format!("std::mem::{}(pending, deliver)", "swap"))
+                && seam.contains(&format!("pending.{}(deliver)", "append")),
+            "v227: re-queue must be swap+append (both Vec fields stay alive — \
+             v141 no-churn law: destroying/re-allocating a staging field per \
+             block is the RT heap-churn class)"
+        );
+        assert!(
+            seam.contains("MIDI_RETRY_MAX"),
+            "v227: re-queue must be bounded by the retry budget (an unbounded \
+             retry pins stale events to the RT queue forever)"
+        );
+        assert!(
+            seam.contains(&format!("deliver.{}()", "clear")),
+            "v227: budget exhaustion must COUNT the run into midi_drops and \
+             clear it (never silently retry forever, never silently drop)"
+        );
+        assert!(
+            !seam.contains("lock"),
+            "v227: the contention seam is pure state — it must never touch \
+             the mutex (the try_lock lives in the caller)"
+        );
+    }
+
+    #[test]
+    fn v227_rt_state_retry_field() {
+        let code = v227_code(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/vsthost.rs"
+        )));
+        assert_eq!(
+            code.matches(&format!("{}: u32", "midi_retries")).count(),
+            1,
+            "v227: exactly one RT-thread retry counter field on RtState"
+        );
+        assert_eq!(
+            code.matches(&format!("{}: 0,", "midi_retries")).count(),
+            1,
+            "v227: the retry counter initializes in the sole RtState literal"
+        );
+    }
+
+    /// v227 behavior rig: the v66 VST3 fixture + the v165 event sequence.
+    /// Contention is simulated by HOLDING the command-ring lock on the same
+    /// thread before driving a block: `try_lock` on a held std Mutex
+    /// deterministically returns WouldBlock (unlike `lock()` — which would
+    /// self-deadlock, making this rig a live proof that the RT path no
+    /// longer blocks: it COMPLETES while the lock is held).
+    const V227_EVENTS: [(usize, [u8; 3]); 5] = [
+        (8, [0x91, 60, 100]),   // note-on  ch1
+        (16, [0xB1, 7, 99]),    // CC7      ch1
+        (24, [0xD2, 77, 0]),    // ch-AT    ch2
+        (28, [0xE1, 127, 127]), // full-scale bend ch1 (auto RPN0 burst)
+        (32, [0x81, 60, 0]),    // note-off ch1
+    ];
+
+    struct V227Rig {
+        load: VstLoad,
+        inp: Vec<f32>,
+        outp: Vec<f32>,
+    }
+
+    impl V227Rig {
+        fn open() -> Self {
+            let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+            let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
+                .expect("v66 fixture opens");
+            Self {
+                load,
+                inp: vec![0.0; VST_BLOCK],
+                outp: vec![0.0; VST_BLOCK],
+            }
+        }
+        fn rt(&self) -> &RtStageEntry {
+            self.load
+                .entry
+                .as_any()
+                .downcast_ref::<RtStageEntry>()
+                .expect("RtStageEntry")
+        }
+        fn block(&mut self) {
+            let (i, o) = (&self.inp, &mut self.outp);
+            self.load.entry.process(i, o);
+        }
+        fn eventful(&mut self) {
+            let (i, o) = (&self.inp, &mut self.outp);
+            self.load.entry.process_with_midi(i, o, &V227_EVENTS);
+        }
+        /// Fixture MIDI observer (v165's parser): [legacy, cc, bend, at, pc,
+        /// native, num, ch, val, val2, cc_sum, blsb, bmsb].
+        fn observe(&self) -> [i32; 13] {
+            let save = self.rt().save_state().expect("fixture state save");
+            v165_midi_state(&save).expect("observer block must parse")
+        }
+        /// Direct RTState read (test drives the entry alone — same contract
+        /// as `save_state`): the pending queue as (abs pos, message).
+        fn pending(&self) -> Vec<(i64, [u8; 3])> {
+            let s = unsafe { &*self.rt().state.get() };
+            s.pending_midi.iter().map(|q| (q.pos, q.m)).collect()
+        }
+    }
+
+    #[test]
+    fn v227_contention_requeues_then_delivers_intact() {
+        // Baseline run: no contention at all.
+        let mut a = V227Rig::open();
+        a.block(); // block 0: v103 eager ch0 init burst delivered
+        a.eventful();
+        a.block();
+        a.block();
+        let base = a.observe();
+        assert_eq!(a.rt().midi_drops(), 0, "baseline drop-free");
+        assert!(base[0] > 0, "observer must have counted the init burst");
+
+        // Contended run: lock held across the eventful block + one quiet
+        // block (two deferred attempts, both inside the retry budget).
+        let mut b = V227Rig::open();
+        b.block();
+        // The guard is anchored to a LOCAL Arc clone (not the rig), so the
+        // rig stays drivable while the lock is held — that IS the contented
+        // RT path completing instead of blocking.
+        let hold_e = b.load.entry.clone();
+        let hold_rt = hold_e
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry");
+        let hold = hold_rt.control.lock().unwrap();
+        b.eventful();
+        b.block();
+        assert_eq!(
+            b.rt().midi_drops(),
+            0,
+            "v227: deferral inside the budget must not count drops"
+        );
+        assert!(
+            !b.pending().is_empty(),
+            "v227: the lost run must be re-queued, not dropped on contention"
+        );
+        drop(hold);
+        b.block(); // deferred run lands here (delta clamp -> sample 0)
+        b.block();
+        assert_eq!(
+            b.observe(),
+            base,
+            "v227: deferred delivery must be INDISTINGUISHABLE from baseline — \
+             same counts, same order, same last event (sample-exact, one block late)"
+        );
+        assert_eq!(
+            b.rt().midi_drops(),
+            0,
+            "v227: contention inside the budget must end drop-free"
+        );
+    }
+
+    #[test]
+    fn v227_contention_order_preserved() {
+        let mut r = V227Rig::open();
+        r.block();
+        assert!(
+            r.pending().is_empty(),
+            "init burst delivers in block 0 (lock free)"
+        );
+        let pend_len_base = 5 + 6; // 5 fed msgs + ch1 RPN0 burst (v165 counts)
+        let hold_e = r.load.entry.clone();
+        let hold_rt = hold_e
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry");
+        let hold = hold_rt.control.lock().unwrap();
+        r.eventful();
+        let pend = r.pending();
+        assert_eq!(
+            pend.len(),
+            pend_len_base,
+            "v227: the whole deferred run (bursts included) rides the queue"
+        );
+        assert!(
+            pend.windows(2).all(|w| w[0].0 <= w[1].0),
+            "v227: re-queued run must leave pending_midi non-decreasing \
+             in ABSOLUTE position — due pos < block end <= kept pos"
+        );
+        assert_eq!(
+            pend[0],
+            (520, [0x91, 60, 100]),
+            "v227: head-of-queue insert must preserve the earliest event \
+             at its absolute position (512 base + offset 8)"
+        );
+        let bend = pend
+            .iter()
+            .position(|q| q.1[0] & 0xF0 == 0xE0)
+            .expect("the bend is still queued");
+        let offs = pend
+            .iter()
+            .position(|q| q.1[0] & 0xF0 == 0x80)
+            .expect("the note-off is still queued");
+        assert!(bend < offs, "v227: bend-before-note-off order survives");
+        let rpn = pend
+            .iter()
+            .position(|q| q.1 == [0xB1, 7, 99])
+            .expect("CC7 survives");
+        assert!(rpn < bend, "v227: feed order preserved at equal-ish pos");
+        assert_eq!(
+            pend.last().expect("non-empty").1,
+            [0x81, 60, 0],
+            "v227: timeline tail stays the tail"
+        );
+        drop(hold);
+        r.block();
+        assert_eq!(r.rt().midi_drops(), 0, "within budget: drop-free");
+        assert!(r.pending().is_empty(), "released queue fully drains");
+    }
+
+    #[test]
+    fn v227_retry_budget_counts_drops() {
+        let mut r = V227Rig::open();
+        r.block();
+        let init = r.observe();
+        let hold_e = r.load.entry.clone();
+        let hold_rt = hold_e
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry");
+        let hold = hold_rt.control.lock().unwrap();
+        r.eventful();
+        assert_eq!(r.rt().midi_drops(), 0, "first contention defers, never counts");
+        let mut prev = r.pending().len();
+        assert!(prev > 0, "the run is queued");
+        let mut exhausted = false;
+        for k in 0..6 {
+            // Read the queue length BEFORE the block: on the exhaustion
+            // block that is exactly the run that must get counted.
+            let before = r.pending().len();
+            r.block();
+            let d = r.rt().midi_drops();
+            if d > 0 {
+                assert_eq!(
+                    d, before as u64,
+                    "v227: budget exhaustion must COUNT the whole deferred \
+                     run exactly once (k={k})"
+                );
+                assert!(
+                    r.pending().is_empty(),
+                    "v227: an exhausted run must be cleared — no stale forever"
+                );
+                exhausted = true;
+                break;
+            }
+            assert_eq!(before, prev, "deferred run stays intact while inside budget");
+            prev = before;
+        }
+        assert!(
+            exhausted,
+            "v227: the retry budget must be finite — contention cannot \
+             defer a run forever (a dead/poisoned controller must not pin \
+             stale events onto the RT queue)"
+        );
+        let d_final = r.rt().midi_drops();
+        for _ in 0..6 {
+            r.block(); // still held, queue empty
+        }
+        assert_eq!(
+            r.rt().midi_drops(),
+            d_final,
+            "v227: an empty queue cannot keep counting"
+        );
+        assert_eq!(
+            r.observe()[0],
+            init[0],
+            "v227: the exhausted run must NOT arrive at the plugin"
+        );
+        drop(hold);
+        r.eventful();
+        r.block();
+        assert_eq!(
+            r.rt().midi_drops(),
+            d_final,
+            "v227: budget reset at exhaustion — a fresh run delivers clean"
+        );
+        assert!(
+            r.observe()[0] > init[0],
+            "v227: delivery resumes after the holder clears"
+        );
+    }
+
+    #[test]
+    fn v227_retry_budget_resets_after_success() {
+        // The retry budget is PER EPISODE: successful deliveries must reset
+        // it, else intermittent contention (a UI that blips every few bars)
+        // drains a cumulative counter and starts dropping healthy runs.
+        let mut r = V227Rig::open();
+        r.block();
+        // Episode 1: two contentions, then the holder clears and delivery
+        // succeeds — the reset point.
+        let hold_e = r.load.entry.clone();
+        let hold_rt = hold_e
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry");
+        let hold = hold_rt.control.lock().unwrap();
+        r.eventful();
+        r.block();
+        drop(hold);
+        r.block(); // successful delivery — must zero the retry counter
+        assert_eq!(r.rt().midi_drops(), 0, "episode 1 delivered clean");
+        // Episode 2: fresh hold. A full budget means FOUR deferred blocks
+        // before exhaustion (MIDI_RETRY_MAX=4); an unreset counter from
+        // episode 1 (total 2) would exhaust TWO blocks early.
+        let hold_e2 = r.load.entry.clone();
+        let hold_rt2 = hold_e2
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry");
+        let _hold2 = hold_rt2.control.lock().unwrap();
+        r.eventful();
+        let n = r.pending().len();
+        assert!(n > 0, "episode 2 run is queued");
+        for k in 0..3 {
+            r.block();
+            assert_eq!(
+                r.rt().midi_drops(),
+                0,
+                "v227: attempts 2..=4 of episode 2 must still be inside the \
+                 budget — a counter that survived episode 1 exhausts early \
+                 (k={k})"
+            );
+            assert_eq!(r.pending().len(), n, "deferred run intact at k={k}");
+        }
+        r.block(); // 5th attempt: exhaustion lands here (pin C proves the count)
+        assert!(r.rt().midi_drops() > 0, "budget is finite in every episode");
     }
 }
