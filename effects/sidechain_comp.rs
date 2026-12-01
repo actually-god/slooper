@@ -36,6 +36,21 @@ struct ScComp {
     sr: f64,
     /// Detector envelope (linear, follows |sc|).
     env: f32,
+    // v230 (OPT-R2, k_* guard idiom — effects/limiter.rs): attack/release
+    // one-poles and the gain-computer's knob-only pieces (knee half, the
+    // quadratic knee coefficient's denominator, the hard-slope factor)
+    // used to cost two exp()s plus divisions EVERY sample. f32::NAN
+    // sentinels (v226 space_echo idiom) force the first-frame recompute.
+    k_att: f32,
+    k_rel: f32,
+    c_att: f32,
+    c_rel: f32,
+    k_ratio: f32,
+    k_knee: f32,
+    half: f32,
+    knum: f32,
+    kden: f32,
+    slope: f32,
 }
 
 /// Slider indices — keep in sync with PARAMS / n_params below.
@@ -61,7 +76,20 @@ static PARAMS: [EffectParamV1; 6] = [
 ];
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(ScComp { sr: sample_rate.max(1.0), env: 0.0 })) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(ScComp {
+        sr: sample_rate.max(1.0),
+        env: 0.0,
+        k_att: f32::NAN,
+        k_rel: f32::NAN,
+        c_att: 0.9,
+        c_rel: 0.99,
+        k_ratio: f32::NAN,
+        k_knee: f32::NAN,
+        half: 0.001,
+        knum: 0.0,
+        kden: 0.002,
+        slope: 0.0,
+    })) as *mut core::ffi::c_void
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
@@ -98,8 +126,28 @@ extern "C" fn process_sc(state: *mut core::ffi::c_void, input: f32, params: *con
 
     // --- detector: one-pole peak follower on the KEY signal -------------
     let sr = st.sr;
-    let a = (-(1.0 / (attack as f64 * 0.001 * sr))).exp() as f32;
-    let r = (-(1.0 / (release as f64 * 0.001 * sr))).exp() as f32;
+    if attack != st.k_att {
+        st.k_att = attack;
+        st.c_att = (-(1.0 / (attack as f64 * 0.001 * sr))).exp() as f32;
+    }
+    if release != st.k_rel {
+        st.k_rel = release;
+        st.c_rel = (-(1.0 / (release as f64 * 0.001 * sr))).exp() as f32;
+    }
+    if ratio != st.k_ratio || knee != st.k_knee {
+        st.k_ratio = ratio;
+        st.k_knee = knee;
+        st.half = (knee * 0.5).max(0.001);
+        // Keep the ORIGINAL evaluation order/rounding, just pre-evaluated:
+        // reduction = knum * over * over / kden with knum = (ratio - 1.0)
+        // and kden = 2.0 * half * ratio.max(1.0001) — same f32 values the
+        // per-sample form produced, so the ducking stays bit-exact.
+        st.knum = ratio - 1.0;
+        st.kden = 2.0 * st.half * ratio.max(1.0001);
+        st.slope = 1.0 - 1.0 / ratio;
+    }
+    let a = st.c_att;
+    let r = st.c_rel;
     let k = if key > st.env { a } else { r };
     st.env = key + (st.env - key) * k;
     if !st.env.is_finite() {
@@ -109,13 +157,13 @@ extern "C" fn process_sc(state: *mut core::ffi::c_void, input: f32, params: *con
     // --- soft-knee gain computer on the envelope level (dB domain) ------
     let lvl = db(st.env);
     let over = lvl - threshold;
-    let half = (knee * 0.5).max(0.001);
+    let half = st.half;
     let reduction_db = if over <= 0.0 {
         0.0
     } else if over < half && knee > 0.0 {
-        ((ratio - 1.0) * over * over) / (2.0 * half * ratio.max(1.0001))
+        (st.knum * over * over) / st.kden
     } else {
-        over * (1.0 - 1.0 / ratio)
+        over * st.slope
     };
     // Duck amount scales the computed reduction; silence on the key can
     // never request gain (reduction >= 0), so this can only attenuate.

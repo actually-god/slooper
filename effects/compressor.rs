@@ -35,6 +35,17 @@ struct Compressor {
     sr: f64,
     /// Detector envelope (linear), smoothed toward |input|.
     env: f32,
+    // v230 (OPT-R2, k_* guard idiom — effects/limiter.rs): the follower
+    // one-poles and the ratio slope depend ONLY on knobs, never on the
+    // signal, yet the old code ran two exp()s and a division on EVERY
+    // sample. Cache them and recompute only while a knob moves. f32::NAN
+    // sentinels (v226 space_echo idiom) guarantee the first frame fires.
+    k_att: f32,
+    k_rel: f32,
+    k_ratio: f32,
+    c_att: f32,
+    c_rel: f32,
+    slope: f32,
 }
 
 /// Slider indices — keep in sync with PARAMS / n_params below.
@@ -48,8 +59,16 @@ const P_MIX: usize = 6;      // 0..1 dry/wet
 const P_EXT_SC: usize = 7;   // 0..1 detector key blend (v207, appended)
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(Compressor { sr: sample_rate.max(1.0), env: 0.0 }))
-        as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Compressor {
+        sr: sample_rate.max(1.0),
+        env: 0.0,
+        k_att: f32::NAN,
+        k_rel: f32::NAN,
+        k_ratio: f32::NAN,
+        c_att: 0.9,
+        c_rel: 0.99,
+        slope: -0.75,
+    })) as *mut core::ffi::c_void
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
@@ -111,8 +130,20 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     // falling. Coefficients are time constants at the current sample rate.
     // v207: `ext sc` blends the follower target toward the slot's key row;
     // amt = 0 leaves the original target expression untouched (bit-exact).
-    let a = (-(1.0 / (attack as f64 * 0.001 * sr))).exp() as f32;
-    let r = (-(1.0 / (release as f64 * 0.001 * sr))).exp() as f32;
+    if attack != st.k_att {
+        st.k_att = attack;
+        st.c_att = (-(1.0 / (attack as f64 * 0.001 * sr))).exp() as f32;
+    }
+    if release != st.k_rel {
+        st.k_rel = release;
+        st.c_rel = (-(1.0 / (release as f64 * 0.001 * sr))).exp() as f32;
+    }
+    if ratio != st.k_ratio {
+        st.k_ratio = ratio;
+        st.slope = 1.0 / ratio - 1.0;
+    }
+    let a = st.c_att;
+    let r = st.c_rel;
     let target = x.abs();
     let target = if amt > 0.0 {
         let key = if sc.is_finite() { sc.abs() } else { 0.0 };
@@ -134,9 +165,9 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     let gr = if over <= 0.0 {
         0.0
     } else if knee > 0.0 && over < knee {
-        (1.0 / ratio - 1.0) * over * over / (2.0 * knee)
+        st.slope * over * over / (2.0 * knee)
     } else {
-        (1.0 / ratio - 1.0) * (over - 0.5 * knee)
+        st.slope * (over - 0.5 * knee)
     };
     let gain = (gr as f64 * 0.16610).exp2() as f32; // 10^(gr/20) = 2^(gr*log2(10)/20)
 
