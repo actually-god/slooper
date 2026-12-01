@@ -201,6 +201,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Drum pads and the sampler map mark only the real drop target.** The
+  move-by-drag fix from before was unfinished business: while a drag was
+  armed, EVERY drum-pad row in the kit editor lit up (and OS-file drags
+  painted nothing at all), and the sampler map framed all its lane rows
+  plus the key strip at once — "everything looks like the target" again.
+  Now only the pad, lane row, empty-state row or key strip the pointer
+  actually sits on wears the destination frame; kit rows additionally get
+  the arrow + `here` affordance, and OS-file drags paint a distinct
+  DASHED frame on the single pad the drop will adopt (a genuinely
+  window-wide landing, honestly shown). The frame == the landing by
+  construction on every surface.
 - **EDO key labels stop re-decoding your notation font pack every frame.**
   With a notation font pack bound to the live tuning, every painted key
   row of the piano roll and the sampler-map strip re-ran the label lookup

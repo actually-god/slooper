@@ -17769,13 +17769,17 @@ impl App {
                     ui.id().with(("smapdrop", t, i)),
                     egui::Sense::hover(),
                 );
-                if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx()) {
-                    ui.painter().rect_stroke(
-                        lr,
-                        2.0,
-                        egui::Stroke::new(1.0, crate::kit::ACCENT),
-                        egui::StrokeKind::Inside,
-                    );
+                // v220 (DND-SWEEP): destination-only paint (the v209 rack
+                // bug class — the retired code bordered EVERY layer row
+                // while any asset drag flew). Gate on the SAME rect the
+                // dnd_release handler below consumes, so paint == landing.
+                // OS-file drops land window-level in this window (the
+                // sampler-editor branch at the frame-end drain), so only
+                // the inner-app payload arms a per-row destination here.
+                if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
+                    && dz.contains_pointer()
+                {
+                    crate::kit::dnd_destination(ui.painter(), lr);
                 }
                 if let Some(a) = dz.dnd_release_payload::<usize>() {
                     let a = *a;
@@ -17850,13 +17854,13 @@ impl App {
             );
             // v90: the empty area is a drop target too — first layer at C3.
             let ez = lbl.interact(egui::Sense::hover());
-            if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx()) {
-                ui.painter().rect_stroke(
-                    lbl.rect,
-                    2.0,
-                    egui::Stroke::new(1.0, crate::kit::ACCENT),
-                    egui::StrokeKind::Inside,
-                );
+            // v220 (DND-SWEEP): destination-only (see the lane-row gate
+            // above) — the key strip below co-exists, so this zone paints
+            // only under the pointer.
+            if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
+                && ez.contains_pointer()
+            {
+                crate::kit::dnd_destination(ui.painter(), lbl.rect);
             }
             if let Some(a) = ez.dnd_release_payload::<usize>() {
                 let a = *a;
@@ -17997,13 +18001,14 @@ impl App {
                 ui.id().with(("smapdropkey", t)),
                 egui::Sense::hover(),
             );
-            if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx()) {
-                ui.painter().rect_stroke(
-                    kr,
-                    2.0,
-                    egui::Stroke::new(1.0, crate::kit::ACCENT),
-                    egui::StrokeKind::Inside,
-                );
+            // v220 (DND-SWEEP): destination-only — the strip is ONE zone
+            // (any release on it lands on some key), but it must light
+            // only when the pointer is actually over it, never together
+            // with the lane rows above.
+            if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
+                && kz.contains_pointer()
+            {
+                crate::kit::dnd_destination(ui.painter(), kr);
             }
             if let Some(a) = kz.dnd_release_payload::<usize>() {
                 let a = *a;
@@ -18269,7 +18274,7 @@ impl App {
                 ui.allocate_at_least(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
             let dragging = egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
                         // v0.13: an OS-level file drag hovering the window
-                        // lights the zone too (winit feeds raw.hovered_files).
+                        // lights the zone too (winit feeds hovered files).
                         || ui.input(|i| !i.raw.hovered_files.is_empty());
             let col = if dragging {
                 crate::kit::ACCENT
@@ -18621,19 +18626,25 @@ impl App {
                     // directly; OS files are hit-tested centrally against
                     // the rect registered just below.
                     self.kit_drop_rects.push((t, p, rowr.response.rect));
-                    let armed = egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
-                        || ui.input(|i| !i.raw.hovered_files.is_empty());
-                    if armed {
-                        ui.painter().rect_stroke(
-                            rowr.response.rect,
-                            3.0,
-                            egui::Stroke::new(1.0, crate::kit::ACCENT),
-                            egui::StrokeKind::Inside,
-                        );
+                    // v220 (DND-SWEEP): destination-only for BOTH arms.
+                    // The retired code bordered EVERY pad while any drag
+                    // flew (the v209 rack bug class), with no way to tell
+                    // an inner-app move from an OS file drag. One hover
+                    // interact drives paint AND the release handler, so
+                    // both arms' paint == landing by construction: the
+                    // inner-app gate is this response's pointer containment
+                    // (= its own dnd_release gate) and the OS gate matches
+                    // the frame-end landing hit-test, which resolves
+                    // pointer.hover_pos() against these very rects.
+                    let padz = rowr.response.interact(egui::Sense::hover());
+                    if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
+                        && padz.contains_pointer()
+                    {
+                        crate::kit::dnd_destination(ui.painter(), rowr.response.rect);
+                    } else if crate::kit::dnd_os_armed(ui.ctx()) && padz.contains_pointer() {
+                        crate::kit::dnd_destination_os(ui.painter(), rowr.response.rect);
                     }
-                    if let Some(a) = rowr
-                        .response
-                        .interact(egui::Sense::hover())
+                    if let Some(a) = padz
                         .dnd_release_payload::<usize>()
                         .map(|a| *a)
                     {
@@ -79725,29 +79736,431 @@ mod tests {
     #[test]
     fn v209_drop_paint_home_single() {
         // Completeness audit (v54/v72 family): the destination treatment has
-        // ONE home (kit); the rack wires it at exactly the two drop sites;
-        // the retired paint-all border is gone from rack_body. Needles are
-        // concat-split so this pin cannot assert against its own literals.
+        // ONE home (kit); the rack wires it at its two drop sites, and
+        // v220 converted the remaining multi-zone surfaces (sampler-map
+        // lanes/empty-row/key-strip + drum-kit pads) onto the SAME home —
+        // total six inner-app callers. The retired paint-all border is gone
+        // from all three owning functions. Needles are concat-split so
+        // this pin cannot assert against its own literals.
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
         let home = concat!("kit::dnd_", "destination(");
         let hint = concat!("kit::dnd_", "here_hint(");
         assert_eq!(
             prod.matches(home).count(),
-            2,
-            "the destination stroke has exactly the two rack drop-site callers"
+            6,
+            "one destination home, six drop sites (rack x2, smap x3, kit pads x1)"
         );
         assert_eq!(prod.matches(hint).count(), 2, "the hint shares the one home");
-        let region = v86_fn_region(prod, "fn rack_body(");
         let retired = "Stroke::new(1.0, crate::kit::ACCENT)";
-        assert_eq!(
-            region.matches(retired).count(),
-            0,
-            "the paint-all border must be retired from rack_body"
-        );
+        for anchor in ["fn rack_body(", "fn smap_body(", "fn synth_sliders_body("] {
+            let region = v86_fn_region(prod, anchor);
+            assert_eq!(
+                region.matches(retired).count(),
+                0,
+                "the paint-all border must be retired from {anchor}"
+            );
+        }
         let kit_src = include_str!("kit.rs");
         assert_eq!(kit_src.matches("fn dnd_destination(").count(), 1, "one definition home");
         assert_eq!(kit_src.matches("fn dnd_here_hint(").count(), 1, "one definition home");
+    }
+
+    // ---- v220 (card t_b15d5f14): destination-only drop-paint sweep ----
+    // The v209 paint-all class at the remaining drop zones: drum-kit pad
+    // rows (both payload arms) and the sampler-map lane rows / empty row /
+    // key strip. Same destination home (kit::dnd_destination); the OS-file
+    // arm uses the DASHED sibling (kit::dnd_destination_os) so the two arms
+    // stay distinguishable. The "→ here" hint stays rack-only — every row
+    // here has busy right edges (mute/kill buttons, key geometry).
+
+    /// v220 scan: one frame with `events` + OS `hovered_files` ->
+    /// (inner-app destination frames, OS dash mid-points, hint-galley
+    /// present, arrow count). Solid frames are Rect prims of
+    /// kit::DND_DEST_STROKE; the dashed frame arrives as individual
+    /// LineSegment prims (epaint's dashes_from_line splits it), whose
+    /// mid-points attribute dashes to a row.
+    fn v220_dest_scan(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        hovered_files: Vec<std::path::PathBuf>,
+        bounds: egui::Rect,
+    ) -> (Vec<egui::Rect>, Vec<egui::Pos2>, bool, usize) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            events,
+            hovered_files: hovered_files
+                .into_iter()
+                .map(|p| egui::HoveredFile {
+                    path: Some(p),
+                    mime: String::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let dest: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r)
+                    if (r.stroke.width - crate::kit::DND_DEST_STROKE).abs() < 0.01
+                        && r.stroke.color == crate::kit::ACCENT
+                        && bounds.intersects(r.rect) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let dashes: Vec<egui::Pos2> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if (stroke.width - crate::kit::DND_DEST_STROKE).abs() < 0.01
+                        && stroke.color == crate::kit::ACCENT
+                        && bounds.contains(points[0].lerp(points[1], 0.5)) =>
+                {
+                    Some(points[0].lerp(points[1], 0.5))
+                }
+                _ => None,
+            })
+            .collect();
+        let hint = out.shapes.iter().any(|cs| {
+            // EXACT match (v209 trap): the hint galley text is "here".
+            matches!(&cs.shape, egui::epaint::Shape::Text(t)
+                if t.galley.job.text == "here")
+        });
+        let arrows = out
+            .shapes
+            .iter()
+            .filter(|cs| {
+                matches!(&cs.shape, egui::epaint::Shape::Path(p)
+                    if p.fill == crate::kit::ACCENT && p.closed && p.points.len() == 3)
+            })
+            .count();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        (dest, dashes, hint, arrows)
+    }
+
+    /// v220 rig: synth window over track 0 with the DRUM KIT editor open
+    /// (v34 R5 idiom). Returns the painted pad drop-rects in row order.
+    fn v220_kit_rig(tag: &str) -> (App, egui::Context, Vec<egui::Rect>) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let kick = std::env::temp_dir().join(format!("sp-uity-{tag}/samples/kick.wav"));
+        if app.assets.is_empty() {
+            app.ensure_asset(&kick).expect("sandbox kick.wav imports");
+        }
+        app.set_track_synth_stem(0, "piano");
+        app.synth_win = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !v25_hits(&mut app, &ctx, "DRUM KIT").is_empty(),
+            "kit editor open"
+        );
+        let pads: Vec<egui::Rect> = app
+            .kit_drop_rects
+            .iter()
+            .filter(|(t, _, _)| *t == 0)
+            .map(|(_, _, r)| *r)
+            .collect();
+        assert!(pads.len() >= 5, "kit pad rows registered: {}", pads.len());
+        (app, ctx, pads)
+    }
+
+    /// v220: arm the inner-app asset payload (what a rack-row drag carries).
+    fn v220_arm_inner(app: &mut App, ctx: &egui::Context) -> usize {
+        let a = app
+            .assets
+            .iter()
+            .position(|a| !a.is_midi() && !a.is_auto())
+            .expect("an audio asset is available");
+        egui::DragAndDrop::set_payload(ctx, a);
+        a
+    }
+
+    #[test]
+    fn v220_kit_pads_plain_without_drag() {
+        // No drag in flight: hovering a pad adds NOTHING (with plain hover
+        // the retired paint-all wore the same border a real destination
+        // wore — that is how the two became indistinguishable).
+        let (mut app, ctx, pads) = v220_kit_rig("v220plain");
+        let (d0, x0, h0, _a0) = v220_dest_scan(&mut app, &ctx, vec![], vec![], egui::Rect::EVERYTHING);
+        assert!(d0.is_empty() && x0.is_empty(), "baseline paint carries no destination treatment: {d0:?} {x0:?}");
+        assert!(!h0);
+        let (d1, x1, h1, _a1) =
+            v220_dest_scan(&mut app, &ctx, vec![moved(pads[2].center())], vec![], egui::Rect::EVERYTHING);
+        assert!(d1.is_empty(), "plain hover adds no destination frame: {d1:?}");
+        assert!(x1.is_empty(), "and no OS dashes: {x1:?}");
+        assert_eq!(h0, h1);
+        assert!(!h1, "no hint without a drag in flight");
+    }
+
+    #[test]
+    fn v220_kit_pad_marks_only_hovered() {
+        // Inner-app drag armed: EXACTLY ONE pad wears the destination
+        // treatment — the one under the pointer — and it follows the
+        // pointer (the retired bug bordered all 16 pads at once).
+        let (mut app, ctx, pads) = v220_kit_rig("v220hover");
+        v220_arm_inner(&mut app, &ctx);
+        let (d, x, _h, _ar) =
+            v220_dest_scan(&mut app, &ctx, vec![moved(pads[2].center())], vec![], egui::Rect::EVERYTHING);
+        assert_eq!(d.len(), 1, "exactly one pad wears the destination frame: {d:?}");
+        assert!(
+            pads[2].intersects(d[0]),
+            "framed pad is the hovered one: {:?} vs {:?}",
+            d[0],
+            pads[2]
+        );
+        assert!(x.is_empty(), "an inner-app drag must not paint OS dashes: {x:?}");
+        // The treatment FOLLOWS the pointer. Pad row 1 is the other
+        // drop-proven-visible row (v34/OS pins land there); deeper rows
+        // sink under the kit editor's ScrollArea fold and get NO hover
+        // response, so the sweep stays in the visible band.
+        let (d2, _x2, _, _) =
+            v220_dest_scan(&mut app, &ctx, vec![moved(pads[1].center())], vec![], egui::Rect::EVERYTHING);
+        assert_eq!(d2.len(), 1, "still exactly one treated pad");
+        assert!(
+            pads[1].intersects(d2[0]) && !pads[2].intersects(d2[0]),
+            "treatment moved with the pointer: {:?} vs pad1 {:?}",
+            d2[0],
+            pads[1]
+        );
+    }
+
+    #[test]
+    fn v220_kit_pad_paint_matches_landing() {
+        // Paint == landing: the ONLY framed pad is pad 3; releasing there
+        // must adopt the asset exactly there (both halves key on the same
+        // pointer-containment gate).
+        let (mut app, ctx, pads) = v220_kit_rig("v220land");
+        let a = v220_arm_inner(&mut app, &ctx);
+        app.kit_mut(0)[2].asset_path.clear();
+        let (d, _x, _, _) =
+            v220_dest_scan(&mut app, &ctx, vec![moved(pads[2].center())], vec![], egui::Rect::EVERYTHING);
+        assert_eq!(d.len(), 1, "one framed pad while hovering pad 3");
+        assert!(pads[2].intersects(d[0]), "the mark points at pad 3");
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(pads[2].center(), egui::PointerButton::Primary, false)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.kit(0)[2].asset_path,
+            app.assets[a].path.to_string_lossy(),
+            "the drop landed where it was painted"
+        );
+        assert!(app.status.contains("pad 3 <-"), "status echo kept: {}", app.status);
+    }
+
+    #[test]
+    fn v220_kit_pad_os_arm_dashed_destination() {
+        // An OS file-manager drag lights the pad under the pointer with the
+        // DASHED frame — arm-distinct from the solid inner-app one, and no
+        // other candidate treated. The real OS drop lands on that very pad
+        // (the frame-end landing hit-test resolves pointer.hover_pos()
+        // against the same rects — paint == landing for the OS arm).
+        let (mut app, ctx, pads) = v220_kit_rig("v220osarm");
+        let dir = std::env::temp_dir().join("sp-uity-v220osarm");
+        v28_wav(&dir, "samples/kick2.wav");
+        let kick = dir.join("samples/kick2.wav");
+        let dashed_on = |rect: egui::Rect, dashes: &[egui::Pos2]| {
+            dashes
+                .iter()
+                .filter(|q| rect.expand(1.5).contains(**q))
+                .count()
+        };
+        let (d, x, h, _ar) = v220_dest_scan(
+            &mut app,
+            &ctx,
+            vec![moved(pads[1].center())],
+            vec![kick.clone()],
+            egui::Rect::EVERYTHING,
+        );
+        assert!(d.is_empty(), "the OS arm must paint no solid (inner-app) frames: {d:?}");
+        assert!(
+            dashed_on(pads[1], &x) >= 4,
+            "the hovered pad carries the dashed frame ({} dashes of {x:?})",
+            dashed_on(pads[1], &x)
+        );
+        let others: usize = pads
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 1)
+            .map(|(_, r)| dashed_on(*r, &x))
+            .sum();
+        assert_eq!(others, 0, "no other pad carries OS dashes: {x:?}");
+        assert!(!h, "frame-only language on pad rows: no hint galley");
+        // Landing: the OS drop here makes the PAINTED pad adopt the file.
+        frame_files(
+            &mut app,
+            &ctx,
+            vec![moved(pads[1].center())],
+            vec![kick.clone()],
+        );
+        assert_eq!(
+            app.kit(0)[1].asset_path,
+            kick.to_string_lossy(),
+            "the file landed on the dashed pad"
+        );
+        assert!(app.status.contains("pad 2 <-"), "OS adoption echo kept: {}", app.status);
+    }
+
+    #[test]
+    fn v220_smap_rows_marks_only_hovered() {
+        // The sampler map carries co-existing drop zones (lane rows, the
+        // empty-state row, the key strip): while armed, EXACTLY the zone
+        // under the pointer is treated and everything else stays plain —
+        // the retired code bordered EVERY lane row plus the key strip at
+        // once. Also proves the empty map (empty row + key strip) obeys.
+        let (mut app, ctx) = v89_open_map_app("v220smap");
+        // The map lives in a float Area: egui 0.36 fade-in premultiplies
+        // every shape color on that layer until animation_time elapses, and
+        // headless test time never elapses it — zero it up front (card rule).
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        // The rack search field keeps keyboard focus; its focus ring is
+        // ALSO 2.0px ACCENT (egui focused_stroke == selection color) and
+        // would masquerade as a destination frame in a full-screen scan.
+        // Park focus on a phantom id — no such widget paints, so no ring.
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("v220-scan-focus-void")));
+        v89_set_slots(&mut app, 3);
+        frame(&mut app, &ctx, vec![]);
+        let (kx, ky, lx, ly, _rw) = app.smap_probe.expect("map painted");
+        // The window's single-zone drop box (compliant per card: the whole
+        // window IS its landing) also paints 2px ACCENT whenever a drag is
+        // armed, so the map scan only looks at the map body below it.
+        let map_band = egui::Rect::from_min_max(
+            egui::pos2(0.0, ly - SMAP_LANE_H * 0.5),
+            egui::pos2(3000.0, 2000.0),
+        );
+        v220_arm_inner(&mut app, &ctx);
+        // NOTE: roll_w is the FULL 128-key width (1800px) — far wider than
+        // the window; hover points must hug the roll's LEFT edge, never
+        // its center.
+        let lane1 = egui::pos2(lx + 120.0, ly + SMAP_LANE_H * 1.5);
+        let off = egui::pos2(lx - SMAP_HDR_W * 0.5, ly + SMAP_LANE_H * 0.5);
+        let key = egui::pos2(kx + 120.0, ky + SMAP_KEY_H * 0.5);
+        let (d0, _x0, h0, _) = v220_dest_scan(&mut app, &ctx, vec![moved(off)], vec![], map_band);
+        assert!(d0.is_empty(), "pointer off every zone lights nothing: {d0:?}");
+        assert!(!h0, "no here-hint in this window (frame-only surfaces)");
+        let (d1, _x1, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(lane1)], vec![], map_band);
+        assert_eq!(d1.len(), 1, "exactly one zone treated under the pointer: {d1:?}");
+        assert!(
+            (d1[0].center().y - lane1.y).abs() < SMAP_LANE_H,
+            "the treated zone is lane row 1: {:?}",
+            d1[0]
+        );
+        let (d2, _x2, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(key)], vec![], map_band);
+        assert_eq!(d2.len(), 1, "key strip under the pointer — still exactly one");
+        assert!(
+            (d2[0].center().y - key.y).abs() < SMAP_KEY_H,
+            "the treated zone is the key strip: {:?}",
+            d2[0]
+        );
+        // The EMPTY map keeps the same law (empty row + key strip co-exist).
+        // NOTE: smap_probe keeps STALE lane/key coords when zero rows paint
+        // (it only updates when a lane row exists) — re-aim the key point
+        // off the fresh per-frame `smap_black_probe` instead.
+        v89_set_slots(&mut app, 0);
+        app.smap_black_probe = None;
+        frame(&mut app, &ctx, vec![]);
+        let lbl = galley_centers(&mut app, &ctx, "no samples mapped", false)[0];
+        let (e1, _ex, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(lbl)], vec![], map_band);
+        assert_eq!(e1.len(), 1, "empty row treated under the pointer — and alone");
+        assert!((e1[0].center().y - lbl.y).abs() < 10.0, "the frame is the empty row: {:?}", e1[0]);
+        let kp = app.smap_black_probe.expect("keys painted after emptying");
+        let (e2, _e2x, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(kp.center())], vec![], map_band);
+        assert_eq!(e2.len(), 1, "over the key strip the empty row is plain again");
+        assert!(
+            e2[0].intersects(kp),
+            "the treated zone is the (moved-up) key strip: {:?} vs {:?}",
+            e2[0],
+            kp
+        );
+    }
+
+    #[test]
+    fn v220_smap_paint_matches_landing() {
+        // Paint == landing: the only lit zone is lane row 0; releasing
+        // there replaces exactly THAT velocity layer (the existing v90
+        // drop behavior) — never another lane, never a whole key.
+        let (mut app, ctx) = v89_open_map_app("v220smapland");
+        // Float-Area fade premultiplies colors (see sibling pin comment);
+        // the search-field focus ring is also 2.0px ACCENT (see sibling).
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("v220-scan-focus-void")));
+        v89_set_slots(&mut app, 2);
+        frame(&mut app, &ctx, vec![]);
+        let (_kx, _ky, lx, ly, _rw) = app.smap_probe.expect("map painted");
+        // Below the window's always-armed drop box (see sibling pin note).
+        let map_band = egui::Rect::from_min_max(
+            egui::pos2(0.0, ly - SMAP_LANE_H * 0.5),
+            egui::pos2(3000.0, 2000.0),
+        );
+        let a = v220_arm_inner(&mut app, &ctx);
+        // hug the roll's LEFT edge — roll_w (1800px) far exceeds the window
+        let l0 = egui::pos2(lx + 120.0, ly + SMAP_LANE_H * 0.5);
+        let (d, _x, _, _) = v220_dest_scan(&mut app, &ctx, vec![moved(l0)], vec![], map_band);
+        assert_eq!(d.len(), 1, "one lit zone while hovering lane 0");
+        assert!((d[0].center().y - l0.y).abs() < SMAP_LANE_H, "the mark points at lane 0");
+        frame(&mut app, &ctx, vec![btn(l0, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let want = app.assets[a].path.to_string_lossy().into_owned();
+        let m = app.sampler_maps[0].as_ref().expect("map");
+        assert_eq!(m.slots[0].asset, want, "layer 0 adopted where the frame painted");
+        assert_ne!(m.slots[1].asset, want, "the other layer is untouched");
+    }
+
+    #[test]
+    fn v220_drop_paint_home_single() {
+        // Completeness audit (v54/v72/v209 family): the converted surfaces
+        // paint drop destinations ONLY through the kit — solid for the
+        // inner-app arm, dashed (ONE call site, drum pads) for the OS arm,
+        // whose gate is the ONE kit helper over raw.hovered_files. The
+        // sampler-editor drop box stays the window's sole raw.hovered_files
+        // reader (single zone — compliant per card). Needles are
+        // concat-split so this pin cannot assert against its own literals.
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let os_home = concat!("kit::dnd_", "destination_os(");
+        let os_arm = concat!("kit::dnd_", "os_armed(");
+        assert_eq!(
+            prod.matches(os_home).count(),
+            1,
+            "the dashed OS frame has exactly one drop-site caller (drum pads)"
+        );
+        assert_eq!(
+            prod.matches(os_arm).count(),
+            1,
+            "the OS arm gate goes through the kit helper at that one site"
+        );
+        for anchor in ["fn smap_body(", "fn synth_sliders_body("] {
+            let region = v86_fn_region(prod, anchor);
+            let want = if anchor == "fn synth_sliders_body(" {
+                1 // the single-zone sampler-editor drop box, untouched
+            } else {
+                0
+            };
+            assert_eq!(
+                region.matches("raw.hovered_files").count(),
+                want,
+                "raw.hovered_files stays behind the kit helper in {anchor}"
+            );
+        }
+        let kit_src = include_str!("kit.rs");
+        assert_eq!(kit_src.matches("fn dnd_destination_os(").count(), 1, "one OS frame home");
+        assert_eq!(kit_src.matches("fn dnd_os_armed(").count(), 1, "one OS arm gate home");
     }
 
     // ---- v211 (card t_e2a4aebd): live rack refresh ----
