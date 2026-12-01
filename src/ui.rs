@@ -80197,6 +80197,127 @@ mod tests {
         assert!(app.backend.engine.solo_active());
     }
 
+    /// v219 (CLIP-XF, card t_9fa8e8ad AC2/AC4): the track-head menu's
+    /// *Clip crossfade* submenu lists the six built-in arms (equal power
+    /// = the sine default marked selected); picking one mirrors it into
+    /// `App::track_xf`, publishes it to the engine, and echoes in the
+    /// status line. Menu clicked through the real mixer head (rmb).
+    #[test]
+    fn v219_clip_xf_head_menu_pick_publishes() {
+        let mut app = headless_app("v219menu");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        frame(&mut app, &ctx, vec![]);
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F9, egui::Modifiers::NONE),
+                egui::Event::Key {
+                    key: egui::Key::F9,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.backend.engine.clip_xf_at(1).id, 1, "sine default");
+        let h = app.mix_geom.head[1];
+        assert!(h.height() > 0.0, "column 2 visible");
+        rmb(&mut app, &ctx, h.center());
+        let par =
+            galley_at_last(&mut app, &ctx, "Clip crossfade").expect("submenu entry paints");
+        click_pt(&mut app, &ctx, par.center());
+        frame(&mut app, &ctx, vec![]);
+        // The default arm reads selected; a preset-less track shows the
+        // guidance line instead of custom rows.
+        assert!(
+            galley_at_last(&mut app, &ctx, "sine (equal power)").is_some(),
+            "built-in arms paint in the submenu"
+        );
+        assert!(
+            galley_at_last(&mut app, &ctx, "no custom presets").is_some(),
+            "empty store shows the sampler-map hint"
+        );
+        let eo = galley_at_last(&mut app, &ctx, "exp out").expect("exp out row");
+        click_pt(&mut app, &ctx, eo.center());
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.track_xf[1].0, 4, "app mirror set");
+        assert_eq!(app.backend.engine.clip_xf_at(1).id, 4, "published to engine");
+        assert_eq!(app.status, "track 2 clip crossfade: exp out", "echo parity");
+    }
+
+    /// v219 AC2 (GUI half): a named crossfade preset from the track's
+    /// sampler-map store lists in the submenu; picking it publishes
+    /// custom id 255 + the RESOLVED node table to the engine and persists
+    /// through a real save/load (`do_save` → `do_load`).
+    #[test]
+    fn v219_clip_xf_custom_preset_pick_and_roundtrip() {
+        let mut app = headless_app("v219cust");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.sampler_maps[1] = Some(crate::config::SamplerMapSave {
+            xf_curves: vec![crate::xfcurve::NamedXfCurve {
+                name: "soft hold".into(),
+                nodes: vec![
+                    crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 },
+                    crate::xfcurve::XfNode { t: 0.5, v: 0.25, c: 1.0 },
+                    crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+                ],
+            }],
+            ..Default::default()
+        });
+        frame(&mut app, &ctx, vec![]);
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F9, egui::Modifiers::NONE),
+                egui::Event::Key {
+                    key: egui::Key::F9,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        frame(&mut app, &ctx, vec![]);
+        let h = app.mix_geom.head[1];
+        rmb(&mut app, &ctx, h.center());
+        let par =
+            galley_at_last(&mut app, &ctx, "Clip crossfade").expect("submenu entry paints");
+        click_pt(&mut app, &ctx, par.center());
+        frame(&mut app, &ctx, vec![]);
+        let row = galley_at_last(&mut app, &ctx, "soft hold").expect("preset row lists");
+        click_pt(&mut app, &ctx, row.center());
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.track_xf[1], (255, "soft hold".to_string()));
+        let cfg = app.backend.engine.clip_xf_at(1);
+        assert_eq!(cfg.id, crate::xfcurve::XF_CUSTOM_ID, "custom published");
+        assert_eq!(cfg.nodes.len(), 3, "named preset resolved to its nodes");
+        assert_eq!(app.status, "track 2 clip crossfade: custom \u{b7} soft hold");
+        // Real file round-trip through the project save path.
+        app.do_save("v219cust");
+        let p = project::project_path(&app.projects_dir(), "v219cust");
+        assert!(p.exists(), "save wrote the project file: {p:?}");
+        app.track_xf[1] = (0, String::new());
+        app.publish_clip_xf(1);
+        app.do_load(&p);
+        assert_eq!(app.track_xf[1], (255, "soft hold".to_string()), "load restores pick");
+        let cfg = app.backend.engine.clip_xf_at(1);
+        assert_eq!(cfg.id, crate::xfcurve::XF_CUSTOM_ID);
+        assert_eq!(cfg.nodes.len(), 3, "publish resolves against loaded store");
+    }
+
     /// AC4b: `track.solo` is a first-class value-bind target: a SWITCH
     /// binding toggles both ways, a KNOB drives it with the ≥0.5 law —
     /// and the BIND picker lists it (the v32 project-bindings split).
