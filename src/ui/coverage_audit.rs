@@ -926,6 +926,7 @@ const EXEMPTIONS: &[Ex] = &[
     // the other scope bools (v122 exclusivity law: every arm sets ALL).
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = false;", n: 3, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = true;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
+    Ex { kind: "blk", site: "ui.rs\tfx_buttons\tapp.fx_window = Some(i);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*) (v218 card t_53082dbc: strip FX chip shares the mix-column chain button's exact action + hover)" },
     Ex { kind: "blk", site: "ui.rs\tgrid_context_menu\tapp.sample_edit_win = Some(key);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
