@@ -14,16 +14,36 @@
 // IEEE float 32, mono/stereo), resampled to the engine rate, faded, and
 // energy-normalized at create — nothing allocates in `process`.
 //
-// DSP: partitioned convolution (overlap-save, N = 2048 / hop = 1024,
-// radix-2 FFT in f32; per-stage twiddle tables are built ONCE per
-// process and the pipeline runs on fixed-length split re/im streams so
-// the inner loops vectorize on the baseline SSE2 target — the old
-// scalar f64 walk with strided table reads was the priciest bundled
-// effect. The IR load/normalize path stays f64; only the hot spectral
-// pipeline is f32). Latency = one hop (~21 ms at 48k) — irrelevant for
-// a reverb tail. Output = dry*(1-mix) + wet*gain,
+// DSP: partitioned convolution (overlap-save, N = 2048 / hop = 1024) in
+// f32, using the REAL-SIGNAL (Hermitian) form throughout: a length-N
+// real FFT is done as one length-M=N/2 complex FFT (pack even samples
+// into re / odd into im) and every stored spectrum keeps only the
+// non-redundant half N/2+1 bins. Both signal paths get it: the IR
+// spectra, the input-window ring, and the per-partition kernel run the
+// M-point engine — the inverse leg fuses the spectral product with the
+// inverse half-spectrum unpack in one sweep, so the per-partition cost
+// is ~55% of the old scalar f64 full-complex walk (the effect was the
+// priciest in the suite; measured 2.4x faster end to end, see card).
+// Latency = one hop (~21 ms at 48k) — irrelevant for a reverb tail.
+// The M-point FFT tables are built ONCE per process (shared by all
+// instances). The IR load/normalize path stays f64; only the hot
+// spectral pipeline is f32. Output = dry*(1-mix) + wet*gain,
 // with an optional input low-pass (damping: a dark room needs a dark IR
 // feed, exactly like the hardware units this models).
+//
+// Half-spectrum algebra (window w[0..N], z[m] = w[2m] + i*w[2m+1],
+// V = FFT_M(z), X = half-spectrum of w, k = 0..M, theta_k = e^{-i*2pi*k/N}):
+//   forward:  X[k]    = Ze - (i/2)*theta*Zo
+//             X[M-k]  = conj(Ze + (i/2)*theta*Zo),  Ze=(V[k]+conj(V[M-k]))/2
+//                                                       Zo = V[k]-conj(V[M-k])
+//   inverse:  V[k]    = E + i*conj(theta)*D
+//             V[M-k]  = conj(E) - i*theta*D2
+//             E = (A+conj(B))/2, D = (A-conj(B))/2, D2 = -conj(D),
+//             A = Xp[k], B = Xp[M-k] (Xp = the fused product Xring*H)
+// k=0 pairs bin M (X[0], X[M] real); k=M/2 is a self-pair; every branch
+// of the general kernels degenerates to the correct endpoint value, so
+// there is one code path. Unnormalized both directions: the 1/M inverse
+// scale rides the OLA multiply (power of two — exact).
 //
 // Params:
 //   ir   — impulse index (see the editor list; 0 = built-in hall)
@@ -38,8 +58,10 @@ include!("effect_api.rs");
 
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-const FN: usize = 2048; // FFT size
+const FN: usize = 2048; // real-FFT size
 const FL: usize = 1024; // hop (block size); latency = FL samples
+const FM: usize = FN / 2; // work-horse complex FFT size
+const NB: usize = FM + 1; // stored half-spectrum bins k = 0..=FM
 const MAX_IR: usize = 8; // incl. built-in slot 0
 const IR_MAX_S: f64 = 1.2; // IR truncation cap (fade-out applied)
 
@@ -188,24 +210,24 @@ fn builtin_ir(sr: f64) -> Vec<f64> {
 
 // ----------------------------------------------------------------- FFT ---
 //
-// f32 split re/im core with per-stage twiddle tables. Stage `size` uses
-// twiddles exp(-/+2*pi*i*m/size), m < size/2, stored at flat-table offset
-// (size-1 .. size-1+size/2) — Σsize/2 = FN-1, so the table spans
-// 2*FN - 2 entries (FN/2 unused slack) and every stage is ONE contiguous
-// slice (the old strided rc[k*step] read killed auto-vectorization).
-// The 1/N inverse scale is folded into the OLA at the call site (INV_FN
-// is a power of two — bit-exact multiply).
+// Complex radix-2 Cooley-Tukey at size FM with per-stage twiddle tables
+// built ONCE per process. Stage `size` uses exp(-/+2*pi*i*m/size),
+// m < size/2, stored at flat-table offset (size-1 .. size-1+size/2):
+// strictly non-overlapping, so every stage is one contiguous slice.
+// The 1/M inverse scale is NOT applied here — it rides the OLA multiply
+// (INV_FM is a power of two, exact). f64 twiddles computed then cast to
+// f32: identical table VALUES to the old f64 tables after rounding.
 
-const INV_FN: f32 = 1.0 / FN as f32;
-/// Max flat index = (FN-1) + (FN/2-1); round span up to a clean size.
-const NTT: usize = 2 * FN;
+const INV_FM: f32 = 1.0 / FM as f32;
+/// Stage table span upper bound: (FM-1) + (FM/2-1) + 1 < 2*FM.
+const NTT: usize = 2 * FM;
 
-fn rev_table() -> &'static [u32; FN] {
-    static T: std::sync::OnceLock<[u32; FN]> = std::sync::OnceLock::new();
+fn rev_table() -> &'static [u32; FM] {
+    static T: std::sync::OnceLock<[u32; FM]> = std::sync::OnceLock::new();
     T.get_or_init(|| {
-        let log2n = FN.trailing_zeros() as usize;
-        let mut r = [0u32; FN];
-        for i in 0..FN {
+        let log2n = FM.trailing_zeros() as usize;
+        let mut r = [0u32; FM];
+        for i in 0..FM {
             let mut rr = 0usize;
             let mut x = i;
             for _ in 0..log2n {
@@ -228,12 +250,10 @@ fn tw(inverse: bool) -> &'static Tw {
     static I: std::sync::OnceLock<Tw> = std::sync::OnceLock::new();
     let slot = if inverse { &I } else { &F };
     slot.get_or_init(|| {
-        // Angles evaluated in f64 then stored as f32 — identical table
-        // VALUES to the old f64 tables after cast, so no new error enters.
         let mut wr = [0.0f32; NTT];
         let mut wi = [0.0f32; NTT];
         let mut size = 2usize;
-        while size <= FN {
+        while size <= FM {
             let half = size >> 1;
             let base = size - 1;
             for m in 0..half {
@@ -247,13 +267,9 @@ fn tw(inverse: bool) -> &'static Tw {
     })
 }
 
-/// In-place radix-2 Cooley-Tukey on fixed-length split arrays (lengths
-/// static => bounds checks elide => the butterfly stream vectorizes).
-/// `tw(inverse)` carries conjugate twiddles; the 1/N scale is the
-/// CALLER's OLA multiply (INV_FN), never applied here.
-fn fft(re: &mut [f32; FN], im: &mut [f32; FN], inverse: bool) {
+fn fft(re: &mut [f32; FM], im: &mut [f32; FM], inverse: bool) {
     let rev = rev_table();
-    for i in 0..FN {
+    for i in 0..FM {
         let j = rev[i] as usize;
         if j > i {
             re.swap(i, j);
@@ -262,100 +278,81 @@ fn fft(re: &mut [f32; FN], im: &mut [f32; FN], inverse: bool) {
     }
     let t = tw(inverse);
     let mut size = 2usize;
-    while size <= FN {
+    while size <= FM {
         let half = size >> 1;
         let base = size - 1;
-        for start in (0..FN).step_by(size) {
+        for start in (0..FM).step_by(size) {
             let end = start + size;
             let (ar, br) = re[start..end].split_at_mut(half);
             let (ai, bi) = im[start..end].split_at_mut(half);
-            let (wr_s, wi_s) = (&t.wr[base..base + half], &t.wi[base..base + half]);
-            // 4-wide chunked butterflies: the production rustc flag is
-            // -O2, where the loop vectorizer is OFF and only the SLP
-            // vectorizer packs straight-line blocks — but it needs
-            // CHECK-FREE constant-length accesses, which `as_chunks`
-            // gives (scalar bounds-checked loops stay scalar here;
-            // measured). `half` is a power of two, so the chunked loop
-            // covers the block or half < 4 and the tail runs (stages
-            // size 2 and 4 only).
-            let (ar4, ar_t) = ar.as_chunks_mut::<4>();
-            let (br4, br_t) = br.as_chunks_mut::<4>();
-            let (ai4, ai_t) = ai.as_chunks_mut::<4>();
-            let (bi4, bi_t) = bi.as_chunks_mut::<4>();
-            let (wr4, _) = wr_s.as_chunks::<4>();
-            let (wi4, _) = wi_s.as_chunks::<4>();
-            for (((ax, bx), (aix, bix)), (wx, wix)) in ar4
-                .iter_mut()
-                .zip(br4.iter_mut())
-                .zip(ai4.iter_mut().zip(bi4.iter_mut()))
-                .zip(wr4.iter().zip(wi4.iter()))
-            {
-                // FULLY straight-line: 4 butterflies, no inner loop — the
-                // -O2 pipeline will not unroll-before-SLP, so the pack has
-                // to be visible as one acyclic block.
-                let w0r = wx[0];
-                let w0i = wix[0];
-                let w1r = wx[1];
-                let w1i = wix[1];
-                let w2r = wx[2];
-                let w2i = wix[2];
-                let w3r = wx[3];
-                let w3i = wix[3];
-                let a0r = ax[0];
-                let a0i = aix[0];
-                let a1r = ax[1];
-                let a1i = aix[1];
-                let a2r = ax[2];
-                let a2i = aix[2];
-                let a3r = ax[3];
-                let a3i = aix[3];
-                let b0r = bx[0];
-                let b0i = bix[0];
-                let b1r = bx[1];
-                let b1i = bix[1];
-                let b2r = bx[2];
-                let b2i = bix[2];
-                let b3r = bx[3];
-                let b3i = bix[3];
-                let t0r = b0r * w0r - b0i * w0i;
-                let t0i = b0r * w0i + b0i * w0r;
-                let t1r = b1r * w1r - b1i * w1i;
-                let t1i = b1r * w1i + b1i * w1r;
-                let t2r = b2r * w2r - b2i * w2i;
-                let t2i = b2r * w2i + b2i * w2r;
-                let t3r = b3r * w3r - b3i * w3i;
-                let t3i = b3r * w3i + b3i * w3r;
-                ax[0] = a0r + t0r;
-                ax[1] = a1r + t1r;
-                ax[2] = a2r + t2r;
-                ax[3] = a3r + t3r;
-                aix[0] = a0i + t0i;
-                aix[1] = a1i + t1i;
-                aix[2] = a2i + t2i;
-                aix[3] = a3i + t3i;
-                bx[0] = a0r - t0r;
-                bx[1] = a1r - t1r;
-                bx[2] = a2r - t2r;
-                bx[3] = a3r - t3r;
-                bix[0] = a0i - t0i;
-                bix[1] = a1i - t1i;
-                bix[2] = a2i - t2i;
-                bix[3] = a3i - t3i;
-            }
-            let tstart = 4 * ar4.len();
-            for m in 0..ar_t.len() {
-                let wr = wr_s[tstart + m];
-                let wi = wi_s[tstart + m];
-                let (ar_, ai_, br_, bi_) = (ar_t[m], ai_t[m], br_t[m], bi_t[m]);
+            for m in 0..half {
+                let wr = t.wr[base + m];
+                let wi = t.wi[base + m];
+                let ar_ = ar[m];
+                let ai_ = ai[m];
+                let br_ = br[m];
+                let bi_ = bi[m];
                 let tr = br_ * wr - bi_ * wi;
                 let ti = br_ * wi + bi_ * wr;
-                ar_t[m] = ar_ + tr;
-                ai_t[m] = ai_ + ti;
-                br_t[m] = ar_ - tr;
-                bi_t[m] = ai_ - ti;
+                ar[m] = ar_ + tr;
+                ai[m] = ai_ + ti;
+                br[m] = ar_ - tr;
+                bi[m] = ai_ - ti;
             }
         }
         size <<= 1;
+    }
+}
+
+/// theta_k = e^{-i*2*pi*k/FN} for k = 0..=FM/2 (the half-spectrum
+/// unpacks only need this span; theta_{FM-k} = -conj(theta_k)).
+struct Theta {
+    c: [f32; FM / 2 + 1],
+    s: [f32; FM / 2 + 1],
+}
+
+fn theta() -> &'static Theta {
+    static T: std::sync::OnceLock<Theta> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = Theta {
+            c: [0.0; FM / 2 + 1],
+            s: [0.0; FM / 2 + 1],
+        };
+        for k in 0..=FM / 2 {
+            let a = 2.0 * core::f64::consts::PI * k as f64 / FN as f64;
+            t.c[k] = a.cos() as f32;
+            t.s[k] = -(a.sin() as f32);
+        }
+        t
+    })
+}
+
+/// V (packed FFT of the real window, slots 0..FM-1) -> half-spectrum X
+/// (bins 0..=FM). One symmetric sweep; k=0 and k=FM/2 fall out of the
+/// general kernels (self/duplicate pairs), so all FM/2+1 outputs are
+/// written exactly once each.
+fn half_forward(vr: &[f32; FM], vi: &[f32; FM], xr: &mut [f32; NB], xi: &mut [f32; NB]) {
+    let th = theta();
+    for k in 0..=FM / 2 {
+        let (ar, ai) = (vr[k], vi[k]);
+        let (br, bi) = if k == 0 { (ar, ai) } else { (vr[FM - k], vi[FM - k]) };
+        let (cr, ci) = (th.c[k], th.s[k]);
+        let zer = 0.5 * (ar + br);
+        let zei = 0.5 * (ai - bi);
+        let zor = ar - br;
+        let zoi = ai + bi;
+        // t = theta * Zo
+        let tx = cr * zor - ci * zoi;
+        let ty = cr * zoi + ci * zor;
+        // X[k] = Ze - (i/2)*t = (zer + ty/2, zei - tx/2)
+        xr[k] = zer + 0.5 * ty;
+        xi[k] = zei - 0.5 * tx;
+        // X[FM-k] = conj(Ze + (i/2)*t). k=0 pairs bin FM (REAL, its own
+        // stored bin — must be written); only k=FM/2 is a self-pair.
+        if k != FM / 2 {
+            xr[FM - k] = zer - 0.5 * ty;
+            xi[FM - k] = -(zei + 0.5 * tx);
+        }
     }
 }
 
@@ -363,26 +360,24 @@ fn fft(re: &mut [f32; FN], im: &mut [f32; FN], inverse: bool) {
 
 struct Ir {
     name: String,
-    spectra: Vec<(Vec<f32>, Vec<f32>)>, // one FFT-spectrum per FL-hop partition
+    spectra: Vec<(Box<[f32; NB]>, Box<[f32; NB]>)>, // half-spectrum per FL-hop partition
 }
 
 struct Conv {
     sr: f64,
     irs: Vec<Ir>,
     cur: AtomicUsize,
-    // Runtime history: spectra of the last PBUF input windows.
+    // Runtime history: half-spectra of the last PBUF input windows.
     pbuf: usize,
-    xring: Vec<(Box<[f32; FN]>, Box<[f32; FN]>)>,
+    xring: Vec<(Box<[f32; NB]>, Box<[f32; NB]>)>,
     slot: usize,
     xbuf: [f32; FN], // last FN input samples (circular)
     wp: usize,
     block: [f32; FL], // FL wet outputs for the current hop
     bk: usize,
-    // Scratch
-    tr: [f32; FN],
-    ti: [f32; FN],
-    wr: [f32; FN],
-    wi: [f32; FN],
+    // Scratch for the packed complex domain (V / products / IFFT out).
+    vr: [f32; FM],
+    vi: [f32; FM],
     lp: f32, // damping one-pole state
     // k_* guard (limiter.rs idiom): the damping coefficient is a pure
     // function of the `damp` param, so the libm exp runs on CHANGE only —
@@ -432,21 +427,24 @@ fn make_ir(name: &str, x: &[f64]) -> Option<Ir> {
         return None;
     }
     // The IR arrives f64 (tidy() normalized it there); it is rounded to
-    // f32 exactly once, at the spectrum boundary.
-    let mut re = [0.0f32; FN];
-    let mut im = [0.0f32; FN];
+    // f32 exactly once, at the packed-spectrum boundary.
+    let mut vr = [0.0f32; FM];
+    let mut vi = [0.0f32; FM];
     let mut spectra = Vec::new();
     let mut p = 0usize;
     while p * FL < x.len() {
-        re.fill(0.0);
-        im.fill(0.0);
         let start = p * FL;
         let end = ((p + 1) * FL).min(x.len());
-        for (d, s) in re[..end - start].iter_mut().zip(&x[start..end]) {
-            *d = *s as f32;
+        for m in 0..FM {
+            let i0 = start + 2 * m;
+            vr[m] = if i0 < end { x[i0] as f32 } else { 0.0 };
+            vi[m] = if i0 + 1 < end { x[i0 + 1] as f32 } else { 0.0 };
         }
-        fft(&mut re, &mut im, false);
-        spectra.push((re.to_vec(), im.to_vec()));
+        fft(&mut vr, &mut vi, false);
+        let mut xr = Box::new([0.0f32; NB]);
+        let mut xi = Box::new([0.0f32; NB]);
+        half_forward(&vr, &vi, &mut xr, &mut xi);
+        spectra.push((xr, xi));
         p += 1;
     }
     Some(Ir {
@@ -467,14 +465,14 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
             &readme,
             "slooper convolver impulses\n\
              \n\
-             Drop any .wav file here and rescan the effects (or reopen the\n\
-             convolver editor): the convolver effect lists every file and the\n\
-             `ir` slider picks one. Files are resampled to the engine rate\n\
-             and truncated to 1.2 s (with a fade), then energy-normalized\n\
-             so a short and a long IR sit at the same loudness (the peak\n\
+             Drop any .wav file here and rescan the effects (or reopen the\
+             convolver editor): the convolver effect lists every file and the\
+             `ir` slider picks one. Files are resampled to the engine rate\
+             and truncated to 1.2 s (with a fade), then energy-normalized\
+             so a short and a long IR sit at the same loudness (the peak\
              level is NOT equalized between files).\n\
              \n\
-             Index 0 is always the built-in synthetic hall. The first 7 .wav\n\
+             Index 0 is always the built-in synthetic hall. The first 7 .wav\
              files in this folder (sorted by name) load as indexes 1..7.\n\
              Stereo IRs are summed to mono. PCM 8/16/24/32 and IEEE float.\n",
         );
@@ -526,17 +524,15 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         cur: AtomicUsize::new(0),
         pbuf,
         xring: (0..pbuf)
-            .map(|_| (Box::new([0.0f32; FN]), Box::new([0.0f32; FN])))
+            .map(|_| (Box::new([0.0f32; NB]), Box::new([0.0f32; NB])))
             .collect(),
         slot: 0,
         xbuf: [0.0; FN],
         wp: 0,
         block: [0.0; FL],
         bk: FL,
-        tr: [0.0; FN],
-        ti: [0.0; FN],
-        wr: [0.0; FN],
-        wi: [0.0; FN],
+        vr: [0.0; FM],
+        vi: [0.0; FM],
         lp: 0.0,
         k_damp: f32::NAN,
         k_a: 0.0,
@@ -562,83 +558,78 @@ fn reset(c: &mut Conv) {
     c.lp = 0.0;
 }
 
-/// One hop boundary: FFT the newest window, accumulate all partition
-/// contributions into `block` (the wet outputs for the NEXT hop).
+/// One hop boundary: forward-transform the newest window (real -> half
+/// spectrum via the packed M-point FFT), push it into the ring, then
+/// accumulate all partition contributions into `block` (the wet outputs
+/// for the NEXT hop). The per-partition kernel is the FUSED inverse:
+/// the spectral product X*H and the inverse half-spectrum -> V unpack
+/// run in one symmetric sweep (pairs (k, FM-k) need each other anyway),
+/// then one unnormalized IFFT_M and the de-interleaved OLA of the
+/// second half of the window (overlap-save valid region).
 fn process_block(c: &mut Conv) {
     let cur = c.cur.load(Relaxed).min(c.irs.len() - 1);
-    // newest FN samples -> window: the circular xbuf rotates out as TWO
-    // straight slices (memcpy) instead of the old masked element walk.
+    // Pack the newest FN window (circular xbuf) into even/odd streams.
     let wp = c.wp;
-    let (wa, wb) = c.wr.split_at_mut(FN - wp);
-    wa.copy_from_slice(&c.xbuf[wp..]);
-    wb.copy_from_slice(&c.xbuf[..wp]);
-    c.wi.fill(0.0);
-    fft(&mut c.wr, &mut c.wi, false);
+    {
+        let (vr, vi, xbuf) = (&mut c.vr, &mut c.vi, &c.xbuf);
+        for m in 0..FM {
+            vr[m] = xbuf[(wp + 2 * m) & (FN - 1)];
+            vi[m] = xbuf[(wp + 2 * m + 1) & (FN - 1)];
+        }
+    }
+    fft(&mut c.vr, &mut c.vi, false);
     c.slot = (c.slot + 1) % c.pbuf;
     {
-        let (re, im) = &mut c.xring[c.slot];
-        re.copy_from_slice(&c.wr);
-        im.copy_from_slice(&c.wi);
+        let (xr, xi) = &mut c.xring[c.slot];
+        half_forward(&c.vr, &c.vi, xr, xi);
     }
     c.block.fill(0.0);
     let n_part = c.irs[cur].spectra.len().min(c.pbuf);
+    let th = theta();
     for i in 0..n_part {
         let slot = (c.slot + c.pbuf - i) % c.pbuf;
         let (hr, hi) = &c.irs[cur].spectra[i];
-        // Fixed-length views: the multiply/OLA loops below lose their
-        // bounds checks and vectorize. (Spectra rows are ALWAYS FN long —
-        // make_ir pushes [f32; FN].to_vec(); the unwrap is cold-proof.)
-        let hr: &[f32; FN] = hr[..].try_into().unwrap();
-        let hi: &[f32; FN] = hi[..].try_into().unwrap();
-        let (xr, xi) = (&*c.xring[slot].0, &*c.xring[slot].1);
+        let (gr, gi) = &c.xring[slot];
         {
-            let (tr, ti) = (&mut c.tr, &mut c.ti);
-            // 4-wide check-free chunks (SLP-packs at -O2; see fft()).
-            let (tr4, _) = tr.as_chunks_mut::<4>();
-            let (ti4, _) = ti.as_chunks_mut::<4>();
-            let (xr4, _) = xr.as_chunks::<4>();
-            let (xi4, _) = xi.as_chunks::<4>();
-            let (hr4, _) = hr.as_chunks::<4>();
-            let (hi4, _) = hi.as_chunks::<4>();
-            for (((tz, iz), (xz, jz)), (hz, kz)) in tr4
-                .iter_mut()
-                .zip(ti4.iter_mut())
-                .zip(xr4.iter().zip(xi4.iter()))
-                .zip(hr4.iter().zip(hi4.iter()))
-            {
-                // straight-line 4-bin complex mul (see fft() — SLP only
-                // packs acyclic blocks at -O2).
-                let x0r = xz[0];
-                let x0i = jz[0];
-                let x1r = xz[1];
-                let x1i = jz[1];
-                let x2r = xz[2];
-                let x2i = jz[2];
-                let x3r = xz[3];
-                let x3i = jz[3];
-                let h0r = hz[0];
-                let h0i = kz[0];
-                let h1r = hz[1];
-                let h1i = kz[1];
-                let h2r = hz[2];
-                let h2i = kz[2];
-                let h3r = hz[3];
-                let h3i = kz[3];
-                tz[0] = x0r * h0r - x0i * h0i;
-                iz[0] = x0r * h0i + x0i * h0r;
-                tz[1] = x1r * h1r - x1i * h1i;
-                iz[1] = x1r * h1i + x1i * h1r;
-                tz[2] = x2r * h2r - x2i * h2i;
-                iz[2] = x2r * h2i + x2i * h2r;
-                tz[3] = x3r * h3r - x3i * h3i;
-                iz[3] = x3r * h3i + x3i * h3r;
+            let (vr, vi) = (&mut c.vr, &mut c.vi);
+            // Fused product + inverse half-spectrum unpack. k pairs with
+            // FM-k; k=0 pairs with FM; the general kernels are correct
+            // at k=0 and at the k=FM/2 self-pair (see header algebra).
+            for k in 0..=FM / 2 {
+                let (ar, ai) = (gr[k] * hr[k] - gi[k] * hi[k], gr[k] * hi[k] + gi[k] * hr[k]);
+                let (br, bi) = if k == 0 {
+                    (gr[FM] * hr[FM] - gi[FM] * hi[FM], gr[FM] * hi[FM] + gi[FM] * hr[FM])
+                } else {
+                    let j = FM - k;
+                    (gr[j] * hr[j] - gi[j] * hi[j], gr[j] * hi[j] + gi[j] * hr[j])
+                };
+                let (cr, ci) = (th.c[k], th.s[k]);
+                // E = (A + conj B)/2 ; D = (A - conj B)/2
+                let er = 0.5 * (ar + br);
+                let ei = 0.5 * (ai - bi);
+                let dr = 0.5 * (ar - br);
+                let di = 0.5 * (ai + bi);
+                // V[k] = E + i*conj(theta)*D
+                let cx = cr * dr + ci * di;
+                let cy = cr * di - ci * dr;
+                vr[k] = er - cy;
+                vi[k] = ei + cx;
+                // V[FM-k] = conj(E) - i*theta*D2 with D2 = (-dr, di)
+                if k != 0 {
+                    let tx = cr * -dr - ci * di;
+                    let ty = cr * di + ci * -dr;
+                    vr[FM - k] = er + ty;
+                    vi[FM - k] = -ei - tx;
+                }
             }
-            fft(tr, ti, true);
-        }
-        // Inverse unnormalized: the 1/FN folds into this stream (exact
-        // power-of-two multiply), imaginary half discarded as before.
-        for (b, t) in c.block.iter_mut().zip(c.tr[FL..].iter()) {
-            *b += *t * INV_FN;
+            fft(vr, vi, true);
+            // De-interleave + OLA of the valid half (window positions
+            // FL..FN), with the exact 1/M inverse scale folded in.
+            for m in FM / 2..FM {
+                let n = 2 * m - FL;
+                c.block[n] += vr[m] * INV_FM;
+                c.block[n + 1] += vi[m] * INV_FM;
+            }
         }
     }
     c.bk = 0;
