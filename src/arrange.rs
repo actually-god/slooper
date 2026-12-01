@@ -285,14 +285,79 @@ pub fn clips_xf_pairs(
     out
 }
 
+/// v229 (OPT-R2): one row of the live pair table as the RT holds it:
+/// `(track, serial_a, serial_b, s, e)` — `[s, e)` is the shared span,
+/// the earlier serial fades out (`w_lo`), the later fades in (`w_hi`).
+pub type XfPair = (u8, u32, u32, u64, u64);
+
 impl Arrangement {
+    /// v229 (OPT-R2): the WHOLE project's pair table, pre-built for the
+    /// RT snapshot — one output Vec, per lane a position-sorted sweep
+    /// with early exit (skip MIDI/dangling rows, `break` past the last
+    /// possible overlap) instead of the naive all-pairs walk. Output is
+    /// EXACTLY the flat map of `track_xf_serial_pairs` over all tracks,
+    /// pair order included (lane pairs are re-sorted by serial), so the
+    /// first-`MAX_XF_R` truncation in `collect_clips` sees the identical
+    /// sequence. Build it OFF the RT thread (v219 rebuild-in-process
+    /// starved blocks on dense-lane clip drags).
+    pub fn xf_pair_table(&self, alen: &dyn Fn(u32) -> u64) -> Vec<XfPair> {
+        let mut out: Vec<XfPair> = Vec::new();
+        // Reused per lane (the builder runs at user-edit rate, but a
+        // drag fires it at frame rate — amortize the bookkeeping).
+        let mut spans: Vec<(u64, u64, u32)> = Vec::new();
+        let mut lane_pairs: Vec<(u32, u32, u64, u64)> = Vec::new();
+        for t in 0..MAX_LOOPS {
+            let Some(tr) = self.tracks.get(t) else { continue };
+            let mut serial = 0u32;
+            for lane in &tr.lanes {
+                spans.clear();
+                for cl in &lane.clips {
+                    // Serial counts EVERY clip (the `track_xf_serial_pairs`
+                    // walk law); only data-backed rows join the sweep.
+                    if let Some((s, e)) = data_span(cl, alen(cl.asset)) {
+                        spans.push((s, e, serial));
+                    }
+                    serial += 1;
+                }
+                // Sort by start (serial tie-break = deterministic): the
+                // inner sweep stops at the first clip starting past the
+                // current end — no overlap exists beyond it.
+                spans.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+                lane_pairs.clear();
+                for i in 0..spans.len() {
+                    for j in (i + 1)..spans.len() {
+                        if spans[j].0 >= spans[i].1 {
+                            break;
+                        }
+                        // Sorted starts ⇒ the shared span starts at j's
+                        // start; normalize serials to walk order (the
+                        // earlier clip fades out).
+                        let (a, b) = if spans[i].2 < spans[j].2 {
+                            (spans[i].2, spans[j].2)
+                        } else {
+                            (spans[j].2, spans[i].2)
+                        };
+                        lane_pairs.push((a, b, spans[j].0, spans[i].1.min(spans[j].1)));
+                    }
+                }
+                // Restore walk order (lexicographic by serial) so the
+                // flat table equals the pinned per-track scan's output.
+                lane_pairs.sort_unstable();
+                out.extend(lane_pairs.drain(..).map(|(a, b, s, e)| (t as u8, a, b, s, e)));
+            }
+        }
+        out
+    }
+
     /// v219: overlap pairs of one track across ALL its lanes, keyed by
     /// clip SERIAL — the walk order `for lane in lanes { for cl in
     /// lane.clips }` with serial counting EVERY clip (audio, MIDI,
     /// dangling alike). The live table and `collect_clips` share that
     /// exact walk, so serials match entries with no side channel. Clips
     /// in DIFFERENT lanes never pair (cross-lane stacking stays
-    /// additively stacked — the documented lane law).
+    /// additively stacked — the documented lane law). v229: the live
+    /// table now builds through `xf_pair_table` (off-thread); this scan
+    /// stays the pinned detection law the sweep twins against.
     pub fn track_xf_serial_pairs(
         &self,
         t: usize,
@@ -848,5 +913,67 @@ mod tests {
             vec![(1, 2, 500, 1100)],
             "serials survive a skipped MIDI row (1,2 not 0,1)"
         );
+    }
+
+    #[test]
+    fn v229_dense_pair_table_twin() {
+        // v229 (OPT-R2): the position-sorted sweep builder is
+        // pair-for-pair AND ORDER-equal to the pinned per-track scan
+        // across randomized content — dense and sparse lanes, child
+        // lanes, MIDI/dangling serial holes, left trims past the
+        // source, play_len padding, touching placements, and one
+        // 300-clip dense lane (the drag-starvation fixture class).
+        // Order equality matters: `collect_clips` keeps only the
+        // first MAX_XF_R pairs per clip, in table order.
+        let mut st = 0x5EED_2290_1201_1129u64;
+        let mut rnd = move || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        let lens: [u64; 6] = [0, 1, 300, 1000, 5000, 100_000];
+        let alen = |id: u32| -> u64 { lens[(id as usize) % lens.len()] };
+        for trial in 0..40u32 {
+            let mut arr = Arrangement::new();
+            let ntracks = 1 + (rnd() % 16) as usize;
+            for t in 0..ntracks {
+                for _ in 1..(rnd() % 3) {
+                    arr.add_lane(t);
+                }
+                let nlane = arr.tracks[t].lanes.len();
+                for lane in 0..nlane {
+                    let nclips = if trial == 0 && t == 0 && lane == 0 {
+                        300 // dense-lane class: 44k all-pair tests the old way
+                    } else {
+                        (rnd() % 14) as usize
+                    };
+                    for _ in 0..nclips {
+                        let mut cl = Clip::new((rnd() % 8) as u32, (rnd() % 6000) as u64);
+                        if rnd() % 4 == 0 {
+                            cl.cut = (rnd() % 7000) as u64; // may zero the span
+                        }
+                        if rnd() % 5 == 0 {
+                            cl.play_len = Some((rnd() % 8000) as u64);
+                        }
+                        arr.insert(t, lane, cl);
+                    }
+                }
+            }
+            let want: Vec<XfPair> = (0..MAX_LOOPS)
+                .flat_map(|t| {
+                    arr.track_xf_serial_pairs(t, &alen)
+                        .into_iter()
+                        .map(move |(a, b, s, e)| (t as u8, a, b, s, e))
+                })
+                .collect();
+            let got = arr.xf_pair_table(&alen);
+            assert_eq!(got, want, "trial {trial}: sweep diverged from the pinned scan");
+            // Sanity: a table exists at all (the randomizer does place
+            // overlaps — a silently-empty twin would prove nothing).
+            if trial == 0 {
+                assert!(got.len() > 50, "fixture lost its overlaps? {} pairs", got.len());
+            }
+        }
     }
 }
