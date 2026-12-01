@@ -1823,8 +1823,16 @@ mod tests {
         write_sine(&mut loud, sr, 1000.0, 0.1, 4_800); // −20 dBFS
         let mut quiet = Vec::new();
         write_sine(&mut quiet, sr, 1000.0, 0.004, 4_800); // ≈ −48 dBFS
+        // NON-STATIONARY by design (an early S5-class miss: steady
+        // duty-cycled material has identical head/tail LRA, so a frozen
+        // first-cap eviction window slips through): windows 0..750 all
+        // loud (head LRA ≈ 0), then 60-window loud/quiet runs — longer
+        // than the 30-window ST span, so tail ST samples actually reach
+        // both plateaus (tail LRA ≈ 25 LU). Only a CORRECT sliding
+        // window produces that; a wrong-end eviction returns ≈0.
         for i in 0..1500 {
-            let blk = if i % 3 == 2 { &quiet } else { &loud };
+            let is_loud = i < 750 || (i / 60) % 2 == 0;
+            let blk = if is_loud { &loud } else { &quiet };
             m.push_stereo(blk);
             r.push_stereo(blk);
         }
@@ -1842,6 +1850,7 @@ mod tests {
         let mut tail: Vec<f64> = ref_sts[ref_sts.len() - CAP..].to_vec();
         tail.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let want = (loudness_lufs(v231_pct(&tail, 0.95)) - loudness_lufs(v231_pct(&tail, 0.10))).max(0.0);
+        assert!(want > 5.0, "tail material must swing multi-LU or this pin is vacuous: {want}");
         let got = m.lra().expect("capped lra");
         assert!((got - want).abs() < 1e-5, "evicted-window LRA {got} vs {want}");
         // Integrated still sees ALL 1500 windows (the old oracle does):
