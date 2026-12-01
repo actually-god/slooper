@@ -44266,6 +44266,12 @@ mod tests {
 
     /// Real window drag: grab a window's title bar and park it clear of
     /// the rack panel so rack rows and drop zone are both clickable.
+    /// v218 (MIX-DENSE) pin law: the needle must be the window's EXACT
+    /// title text — strip chips carry short labels ("\u{266a} sampler")
+    /// that collide with truncated needles, and dragging a chip parks
+    /// the window over the rack (its 1150pt body then steals every
+    /// press). Full titles ("\u{266a} sampler \u{b7} track 1") are
+    /// collision-free.
     fn park_window(app: &mut App, ctx: &egui::Context, title_needle: &str, to: egui::Vec2) {
         let title = galley_at(app, ctx, title_needle).expect("window title visible");
         let from = title.center();
@@ -45551,9 +45557,37 @@ mod tests {
         // Paint order in the mixer: master strip first, then track 1.
         let readout = format!("{:>5}", db_num(1.0));
         let hits = galleys_all(&mut app, &ctx, &readout);
-        let p = *hits
-            .get(1)
-            .unwrap_or_else(|| panic!("expected master + track-1 dB readouts, got {hits:?}"));
+        assert!(!hits.is_empty(), "dB readouts painted: {hits:?}");
+        // v218 (MIX-DENSE): vol AND gain readouts render "+0.0", and the
+        // strip shows all three rows at the floor — index-guessing the
+        // VOL hit is dead. Probe each hit: the one whose RMB menu binds
+        // track-1 volume is our control (menu open creates nothing).
+        let mut p = None;
+        for h in hits.iter() {
+            rmb(&mut app, &ctx, *h);
+            frame(&mut app, &ctx, vec![]);
+            let vol_menu = app
+                .value_menu
+                .as_ref()
+                .is_some_and(|(_, target, _, _)| target == crate::automation::TARGET_TRACK_VOL);
+            if vol_menu {
+                // The menu is STILL OPEN (clearing value_menu would close
+                // it and the probe could never reach the item).
+                click_label(&mut app, &ctx, "Create automation clip");
+                frame(&mut app, &ctx, vec![]);
+                let host1 = app.auto_edit.as_ref().is_some_and(|e| e.host == Some(1));
+                if host1 {
+                    p = Some(*h);
+                }
+            }
+            app.value_menu = None;
+            app.auto_edit = None;
+            frame(&mut app, &ctx, vec![]);
+            if p.is_some() {
+                break;
+            }
+        }
+        let p = p.expect("a track-1 VOL dB readout among the hits");
         let n0 = app.assets.len();
         rmb(&mut app, &ctx, p);
         frame(&mut app, &ctx, vec![]);
@@ -46234,10 +46268,37 @@ mod tests {
         app.add_fx_script(0, "spread");
         app.fx_window = Some(0);
         frame(&mut app, &ctx, vec![]);
-        let name = galley_at(&mut app, &ctx, "stereo spread").expect("chain row name painted");
-        let tag = galley_at(&mut app, &ctx, "[fx:st]").expect("stereo badge painted");
+        // v218 (MIX-DENSE): the strip tail row shows the chip label too
+        // (right dock, x > 600) — the chain WINDOW cascades left, so
+        // BOTH the name and the badge are taken from the window side
+        // (x < 600) to keep the comparison inside one window's row.
+        // The scripted instance instantiates async (probe-pump law):
+        // the badge appears a frame or two after the row name.
+        let mut tags = Vec::new();
+        for _ in 0..8 {
+            tags = galleys_all(&mut app, &ctx, "[fx:st]");
+            if !tags.is_empty() {
+                break;
+            }
+            frame(&mut app, &ctx, vec![]);
+        }
+        let name = *galleys_all(&mut app, &ctx, "stereo spread")
+            .iter()
+            .find(|p| p.x < 600.0)
+            .expect("chain row name painted (window side)");
+        assert!(!tags.is_empty(), "stereo badge painted");
+        let tag = *tags
+            .iter()
+            .filter(|p| p.x < 600.0)
+            .min_by(|a, b| {
+                (a.y - name.y)
+                    .abs()
+                    .partial_cmp(&(b.y - name.y).abs())
+                    .unwrap()
+            })
+            .expect("badge on the chain row");
         assert!(
-            (tag.center().y - name.center().y).abs() < 12.0,
+            (tag.y - name.y).abs() < 12.0,
             "badge shares the script's row ({tag:?} vs {name:?})"
         );
         // A mono script on the same track must NOT get the badge.
@@ -66473,7 +66534,7 @@ mod tests {
         app.sample_rate = 44100;
         v90_set_map(&mut app, &[(k, 12, 127), (z, 19, 64), (s, 26, 100)]);
         v90_open(&mut app, &ctx);
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         // Settle (v82 law), then read the row '×' centers top-down.
         let mut xs = v135_xs(&mut app, &ctx);
         let ys = v135_xs(&mut app, &ctx);
@@ -66635,7 +66696,7 @@ mod tests {
         app.smap_probe.expect("key map painted");
         // The auto-sized key-map window cascades over the rack dock:
         // park it clear of the left panel before dragging rows (v50).
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let before = v90_live_map(&app);
         assert!(!before.is_empty(), "seeded map for the control");
         let row = galley_at(&mut app, &ctx, "zap").expect("zap rack row").center();
@@ -66671,7 +66732,7 @@ mod tests {
         app.sample_rate = 44100; // NULL engine: audition bookkeeping (v56 idiom)
         v90_set_map(&mut app, &[(k, 12, 127), (k, 19, 64)]);
         v90_open(&mut app, &ctx);
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let (_kx, _ky, lx, ly, _rw) = app.smap_probe.unwrap();
         let row = galley_at(&mut app, &ctx, "zap").expect("zap rack row").center();
         let to = egui::pos2(lx + 300.0, ly + 24.0 * 1.5); // lane row 1
@@ -66712,7 +66773,7 @@ mod tests {
         // Two velocity layers on C0 (12) + one on G0 (19).
         v90_set_map(&mut app, &[(k, 12, 127), (k, 12, 64), (s, 19, 127)]);
         v90_open(&mut app, &ctx);
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let (kx, ky, _lx, _ly, _rw) = app.smap_probe.unwrap();
         let row = galley_at(&mut app, &ctx, "zap").expect("zap rack row").center();
         let to = egui::pos2(smap_note_center(kx, 12), ky + 10.0);
@@ -66767,7 +66828,7 @@ mod tests {
         assert!(app.assets[m].is_midi(), "fixture is a MIDI asset");
         v90_set_map(&mut app, &[(k, 12, 127)]);
         v90_open(&mut app, &ctx);
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let before = app.sampler_maps[0].as_ref().unwrap().slots.clone();
         let live_before = v90_live_map(&app);
         let (_kx, _ky, lx, ly, _rw) = app.smap_probe.unwrap();
@@ -66835,7 +66896,7 @@ mod tests {
         app.push_sampler_map(0);
         app.synth_win = Some(0);
         frame(&mut app, &ctx, vec![]);
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let lbl = v56_texts(&mut app, &ctx)
             .into_iter()
             .find(|(s, _)| s.contains("no samples mapped"))
@@ -80463,6 +80524,17 @@ mod tests {
             "vol ", "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
         ];
         let got = v218_strip_texts(&mut app, &ctx);
+        for needle in need {
+            assert!(
+                got.iter().any(|(t, _)| t.as_str() == needle),
+                "control {needle:?} missing at the 296pt clamp: {:?}",
+                got.iter().map(|(t, _)| t).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            got.iter().any(|(t, _)| t.starts_with('\u{266a}')),
+            "the synth chip paints"
+        );
         let right = got.iter().map(|(_, r)| r.max.x).fold(0.0f32, f32::max);
         let left = got.iter().map(|(_, r)| r.min.x).fold(1e9f32, f32::min);
         eprintln!("PROBE v218 band: left={left:.1} right={right:.1} span={:.1}", right - left);
