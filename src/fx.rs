@@ -6249,6 +6249,225 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---- v223: OPT-R2 convolver Hermitian-core parity gates -------------
+    //      (card t_8fdcf81d). The f64 full-complex partitioned pipeline
+    //      became a half-spectrum (real-signal) f32 core at 2.3-2.6x the
+    //      speed. Pins prove the DSP is the same machine:
+    //      (a) exact time-domain FIR reference through the multi-partition
+    //          ring (delay/gain/scale/partition-alignment drift shows at
+    //          O(1e-2); f32 pipeline noise measures O(1e-5) on the rig),
+    //      (b) built-in hall tail golden windows recorded FROM THE OLD f64
+    //          BUILD on the dsp-audio-probe rig (absolute dBFS, v14 law),
+    //      (c) source law for the new hot path (exact-form needles per the
+    //          v216/v221 doctrine).
+
+    /// Float32 mono WAV writer — twin of convolver_folder_ir_delta's.
+    fn v223_wav_f32(path: &std::path::Path, sr: u32, x: &[f32]) {
+        let data: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        // NB: u32 — an usize to_le_bytes() is EIGHT bytes (header shift).
+        b.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        b.extend_from_slice(&1u16.to_le_bytes()); // mono
+        b.extend_from_slice(&sr.to_le_bytes());
+        b.extend_from_slice(&(sr * 4).to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        b.extend_from_slice(&data);
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// Deterministic drive stream — the v14-family LCG, amp 0.3, bit-exact
+    /// with the probe rig that recorded the golden windows.
+    fn v223_lcg_frame(s: &mut u32) -> f32 {
+        *s = s.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
+        (0.3 * ((*s as f64 / 2147483647.0) * 2.0 - 1.0)) as f32
+    }
+
+    #[test]
+    fn v223_convolver_partitioned_fir_matches_reference() {
+        // Four known taps spanning partitions 0,1,2 (FL=1024): the wet
+        // output must equal the exact time-domain FIR of the damped input,
+        //     y[T] = sum_j h'[j] * x_lp[T - FL + 1 - j]
+        // (index convention verified IDENTICAL on the f64 HEAD build via
+        // the probe rig; energy-normalized taps: h' = h / ||h||).
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v223fir");
+        let imp = dir.join("impulses");
+        std::fs::create_dir_all(&imp).unwrap();
+        std::env::set_var("SLOOPER_IMPULSES_DIR", &imp);
+        let taps: [(usize, f32); 4] = [(0, 1.0), (37, -0.5), (1500, 0.3), (2100, 0.2)];
+        let mut ir = vec![0.0f32; 2101];
+        for (j, v) in taps {
+            ir[j] = v;
+        }
+        v223_wav_f32(&imp.join("a-taps.wav"), 48_000, &ir);
+        let e = taps
+            .iter()
+            .fold(0.0f64, |m, &(_, v)| m + (v as f64) * (v as f64))
+            .sqrt();
+
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let mut p = [0.0f32; MAX_PARAMS];
+        p[0] = 1.0; // folder IR (index 1)
+        p[1] = 1.0; // full wet
+        p[2] = 1.0;
+        p[3] = 20_000.0;
+        let inst = reg
+            .create_instance("convolver", 48_000.0, &p)
+            .expect("convolver with folder IR");
+
+        // Reference one-pole — same coefficient expression the script's
+        // k_* guard computes for damp=20000 @ 48k.
+        let a = (1.0 - (-(2.0 * std::f64::consts::PI) * 20000.0 / 48000.0).exp()) as f64;
+        let mut lp = 0.0f64;
+        let mut xlp: Vec<f64> = Vec::with_capacity(24000);
+        let mut y: Vec<f32> = Vec::with_capacity(24000);
+        let mut s = 12345u32;
+        for _ in 0..24000usize {
+            let x = v223_lcg_frame(&mut s);
+            lp += (x as f64 - lp) * a;
+            xlp.push(lp);
+            y.push(unsafe { inst.call_sample(x, &p) });
+        }
+        let mut worst = 0.0f64;
+        let mut worst_t = 0usize;
+        for t in 1024 + 12000..24000 - 8 {
+            let mut want = 0.0f64;
+            for (j, v) in taps {
+                want += (v as f64 / e) * xlp[t - 1024 + 1 - j];
+            }
+            let d = (y[t] as f64 - want).abs();
+            if d > worst {
+                worst = d;
+                worst_t = t;
+            }
+        }
+        assert!(
+            worst < 1.0e-4,
+            "partitioned FIR drift: max|diff| {worst:.2e} at T={worst_t} — structural \
+             drift shows >=1e-2; f32 pipeline noise floor measured ~1e-5"
+        );
+        drop(inst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v223_convolver_hall_tail_golden_windows() {
+        // Absolute dBFS windows over the built-in hall tail recorded from
+        // the OLD f64 build on the dsp-audio-probe rig (same LCG drive,
+        // 48k, damp 14k, full wet). The refactor must not move the room:
+        // +-0.5 dB tolerance; f32 core vs f64 measured <0.005 dB apart.
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v223gold");
+        let imp = dir.join("impulses");
+        std::fs::create_dir_all(&imp).unwrap();
+        std::env::set_var("SLOOPER_IMPULSES_DIR", &imp);
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let mut p = [0.0f32; MAX_PARAMS];
+        p[0] = 0.0; // built-in hall
+        p[1] = 1.0;
+        p[2] = 1.0;
+        p[3] = 14_000.0;
+        let inst = reg
+            .create_instance("convolver", 48_000.0, &p)
+            .expect("convolver built-in hall");
+        let mut y: Vec<f32> = Vec::with_capacity(120000);
+        let mut s = 12345u32;
+        for i in 0..120000usize {
+            let x = if i < 24000 { v223_lcg_frame(&mut s) } else { 0.0 };
+            y.push(unsafe { inst.call_sample(x, &p) });
+        }
+        // Windows open after the noise ENDS (frame 24000).
+        let golden: [(f64, usize, usize); 3] = [
+            (-30.19, 24000 + 9600, 24000 + 12480),  // 200-260 ms
+            (-54.55, 24000 + 24000, 24000 + 26880), // 500-560 ms
+            (-86.86, 24000 + 43200, 24000 + 46080), // 900-960 ms
+        ];
+        for (g, a, b) in golden {
+            let rms = (y[a..b].iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>()
+                / (b - a) as f64)
+                .sqrt();
+            let db = 20.0 * rms.max(1e-12).log10();
+            assert!(
+                (db - g).abs() <= 0.5,
+                "hall tail window {a}..{b} at {db:+.2} dBFS vs golden {g:+.2} \
+                 (delta {:.2} dB > 0.5)",
+                (db - g).abs()
+            );
+        }
+        drop(inst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v223_convolver_hermitian_core_source_law() {
+        let src = v146_convolver_src();
+        // The engine is the half-size packed complex FFT on fixed-length
+        // f32 streams (bounds-check-free => vectorizable; f64 walk is the
+        // retired design).
+        assert!(
+            src.contains("const FM: usize = FN / 2;"),
+            "packed-engine size lost"
+        );
+        assert!(
+            src.contains("const NB: usize = FM + 1;"),
+            "half-spectrum bin count lost"
+        );
+        assert!(
+            src.contains("fn fft(re: &mut [f32; FM], im: &mut [f32; FM], inverse: bool)"),
+            "fft engine must be the f32 fixed-length FM twin"
+        );
+        // Half-spectrum storage: IR spectra AND the runtime ring. The
+        // f64 Vec-pair tuple is the retired spectral state — forbidden.
+        assert_eq!(
+            src.matches("Vec<(Box<[f32; NB]>, Box<[f32; NB]>)>").count(),
+            2,
+            "Ir.spectra + Conv.xring must both be NB-long f32 half-spectra"
+        );
+        assert!(
+            !src.contains("(Vec<f64>, Vec<f64>)"),
+            "f64 spectral state must not return"
+        );
+        // The 1/M inverse scale rides the OLA (exact power-of-two) — on
+        // BOTH de-interleaved streams, nowhere else.
+        assert_eq!(
+            src.matches("* INV_FM").count(),
+            2,
+            "OLA must fold the 1/M scale exactly once per stream (vr, vi)"
+        );
+        // k_* damp guard: EXACT-FORM active line (a reworded or
+        // `if false &&` form trips this per the v216 law).
+        let guard = "if damp != c.k_damp {";
+        assert_eq!(
+            src.lines().filter(|l| l.trim() == guard).count(),
+            1,
+            "k_* damp guard must own exactly one active line"
+        );
+        assert_eq!(
+            src.matches(") * damp as f64 / c.sr).exp()").count(),
+            1,
+            "the per-frame damp exp() must stay single-homed inside the guard"
+        );
+        // Both spectrum producers share the forward half-unpack.
+        assert_eq!(
+            src.matches("half_forward(&").count(),
+            2,
+            "make_ir + process_block must call the shared half_forward"
+        );
+    }
+
     // --- W3 (WINDOWS-PORT): script artifacts follow the target suffix --------
 
     #[test]
