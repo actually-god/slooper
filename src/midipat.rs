@@ -555,6 +555,17 @@ impl Pattern {
             }
         }
         items.sort();
+        // v214 (card t_924382a8): per-note law mirrors playback — the lane
+        // hands the channel BACK to center at each curve note's end tick,
+        // suppressed while ANOTHER curve note strictly contains that tick
+        // (channel-agnostic here: the export lane is itself single-channel,
+        // every entry flattened to ch 0). The put law already keeps stored
+        // lane entries (seed onset u32::MAX) and later onsets on top, so
+        // explicit hand-imported bends and overlapping curves still win.
+        let owned: Vec<(u32, u32)> = items
+            .iter()
+            .map(|&(_, _, ns, nl)| (ns, ns + nl.max(1)))
+            .collect();
         for (_, ci, ns, nl) in items {
             let nb = &self.note_bends[ci];
             let len = nl.max(1) as f32;
@@ -569,6 +580,11 @@ impl Pattern {
                 let tn = ((at as f32 - ns as f32) / len).clamp(0.0, 1.0);
                 // pts are CENTS; the lane speaks semitones.
                 put(&mut lane, at, ns, st_to_bend(nb.cents_at(tn) * 0.01));
+            }
+            let r_end = ns + nl.max(1);
+            if nb.cents_at(1.0) != 0.0 && !owned.iter().any(|&(s, e)| s < r_end && r_end < e)
+            {
+                put(&mut lane, r_end, ns, st_to_bend(0.0));
             }
         }
         lane.into_iter()
@@ -1576,11 +1592,15 @@ mod tests {
     #[test]
     fn v101_curve_bakes_dense_on_the_lane_and_holds_last() {
         // A -12 st -> +12 st slide over a 480-tick note: dense 8-tick
-        // grid, first sample -full-scale, last +full-scale, and NO
-        // return-to-0 sample past the note end (hold-last semantics).
+        // grid, first sample -full-scale, LAST IN-SPAN sample +full-scale
+        // (hold-last while the note sounds).
         // v167 (pbc-1) RETARGETED: this is the EXPORT law now — the
         // audible lane never carries owned curves (they play as
         // sample-accurate kind-7 events; see v167_curve_* pins).
+        // v214 (card t_924382a8) RETARGETED again: bends are PER-NOTE —
+        // the lane's FINAL entry (at the note-end tick) hands the channel
+        // back to center; the sweep itself still never returns inside the
+        // note.
         let mut p = Pattern::new(120);
         let mut n = Note {
             ch: 0,
@@ -1602,12 +1622,23 @@ mod tests {
         assert_eq!(lane.first().unwrap().at, 0);
         assert_eq!(lane.first().unwrap().val, st_to_bend(-12.0), "starts at -full");
         assert_eq!(lane.last().unwrap().at, 480);
-        assert_eq!(lane.last().unwrap().val, st_to_bend(12.0), "ends at +full");
+        assert_eq!(
+            lane.last().unwrap().val,
+            st_to_bend(0.0),
+            "v214: the end tick hands the channel back to center"
+        );
+        let top = lane.iter().rfind(|b| b.at < 480).unwrap();
+        assert_eq!(
+            (top.at, top.val),
+            (472, st_to_bend(11.6)),
+            "last in-span sample rides just under +full (11.6 st at tick 472)"
+        );
         let mid = lane.iter().find(|b| b.at == 240).unwrap();
         assert_eq!(mid.val, st_to_bend(0.0), "midpoint crosses zero");
         assert_eq!(lane.len(), 61, "dense 8-tick grid, same density as bake_seg");
-        // Monotonic — no wobble, no post-note return samples.
-        for w in lane.windows(2) {
+        // Monotonic across the span — no wobble (only the v214 end
+        // hand-back may step down, and only at the note-end tick).
+        for w in lane.windows(2).filter(|w| w[1].at < 480) {
             assert!(w[0].val < w[1].val, "monotonic sweep, ticks {}->{}", w[0].at, w[1].at);
             assert_eq!(w[1].at - w[0].at, 8);
         }
@@ -1748,7 +1779,7 @@ mod tests {
             curve: 0.0,
         });
         p.bake_bends();
-        let legacy_lane = p.bends.clone();
+        let mut legacy_lane = p.bends.clone();
         assert_eq!(legacy_lane.len(), 61);
         p.migrate_bend_segs();
         p.bake_bends();
@@ -1756,7 +1787,10 @@ mod tests {
         // sample-accurate kind-7 events (lane EXCLUDES it), but the
         // EXPORT law must stay bit-identical to the legacy bake_seg —
         // that is what foreign MIDI consumers still receive.
+        // v214 (card t_924382a8): +the center hand-back at the note-end
+        // tick (the lane's final entry) — everything else stays exact.
         assert!(p.bends.is_empty(), "v167: owned curve left the audible lane");
+        legacy_lane.last_mut().unwrap().val = st_to_bend(0.0);
         assert_eq!(
             p.bake_bends_for_export(),
             legacy_lane,
@@ -1933,9 +1967,13 @@ mod tests {
         // tails).
         let lane = p.bake_bends_for_export();
         assert!(lane.len() < lane_both, "export lane shrank with the deleted curve");
-        for b in lane.iter().filter(|b| b.at >= 480) {
+        // v214 (card t_924382a8): the survivor's sweep runs to its note-end
+        // tick 720, where the lane hands the channel back to center.
+        for b in lane.iter().filter(|b| b.at >= 480 && b.at < 720) {
             assert_eq!(b.val, st_to_bend(9.0), "post-survival lane is pure survivor");
         }
+        let last = lane.last().unwrap();
+        assert_eq!((last.at, last.val), (720, st_to_bend(0.0)), "v214 end re-set at the survivor's end tick");
         assert!(
             !lane.iter().take_while(|b| b.at < 480).any(|b| (b.val as i32 - st_to_bend(-6.0) as i32).abs() < 4),
             "deleted note's curve fully GONE from the export lane"
@@ -1994,14 +2032,17 @@ mod tests {
         assert!(p.bends.is_empty(), "migrated owned curves left the audible lane");
         let ev = crate::audio::pattern_curve_events(&p, 48_000);
         assert!(!ev.is_empty() && ev.iter().all(|e| e.1 == crate::audio::KIND_CURVE));
-        // SMF consumers get the OLD shape, bit-identically.
+        // SMF consumers get the OLD shape, bit-identically — with ONE
+        // v214 addition: the exported lane hands the channel back to
+        // CENTER at the curve note's end tick (the lane's final entry).
         let mut legacy = Vec::new();
         bake_seg(&BendSeg { t0: 0, t1: 480, v0: 0.0, v1: 6.0, curve: 0.0 }, 8, &mut legacy);
         legacy.sort_by_key(|b| b.at);
+        legacy.last_mut().unwrap().val = st_to_bend(0.0);
         assert_eq!(
             p.bake_bends_for_export(),
             legacy,
-            "migrated curve's export bake == old bake_seg, bit-identical"
+            "migrated curve's export bake == old bake_seg (v214: +center hand-back at end)"
         );
     }
 
@@ -2067,9 +2108,17 @@ mod tests {
         let lane = p.bake_bends_for_export();
         assert!(!lane.is_empty(), "curve must populate the export lane");
         // Hard wire clamp: beyond full scale the bake lands on the raw
-        // extremes themselves (0 = full down, 16383 = full up).
+        // extremes themselves (0 = full down, 16383 = full up) — reached
+        // at the LAST in-span sample; v214's center hand-back terminates
+        // the lane AT the note-end tick (480) after the extremes.
         assert_eq!(lane.first().unwrap().val, 0, "starts clamped at the wire floor");
-        assert_eq!(lane.last().unwrap().val, 16383, "ends clamped at the wire top");
+        assert_eq!(
+            lane.iter().rfind(|b| b.at < 480).unwrap().val,
+            16383,
+            "wire top reached at the last in-span sample"
+        );
+        let last = lane.last().unwrap();
+        assert_eq!((last.at, last.val), (480, st_to_bend(0.0)), "v214 end re-set");
         // No mid-span excursion past the extremes either: the crossing
         // through 0 st must be a real mid-wire sample, not an artifact.
         let mid = lane.iter().find(|b| b.val >= 8000 && b.val <= 8500).expect("mid-wire sample");
@@ -2079,6 +2128,86 @@ mod tests {
         assert!(!ev.is_empty());
         let mx = ev.iter().map(|e| crate::audio::curve_st(e.3, e.4).abs()).fold(0f32, f32::max);
         assert!(mx > 23.9, "playback reaches +-24 st unclamped: {mx}");
+    }
+
+    // ---- v214 (card t_924382a8): bends are PER-NOTE — export law mirrors ----
+    //
+    // The playback carrier re-centers the channel at each curve note's END
+    // (suppressed while a same-channel curve note owns that tick); the
+    // export lane must AGREE, else a re-import or a DAW playback keeps the
+    // leak the user reported.
+
+    #[test]
+    fn v214_export_lane_recenters_at_note_end() {
+        let mut p = Pattern::new(120);
+        p.notes.push(Note {
+            ch: 0,
+            note: 60,
+            vel: 100,
+            press: 0,
+            start: 0,
+            len: 480,
+            bend: Some(0),
+        });
+        p.notes.push(Note {
+            ch: 0,
+            note: 64,
+            vel: 100,
+            press: 0,
+            start: 480,
+            len: 480,
+            bend: None,
+        });
+        p.note_bends.push(NoteBend::new(vec![(0.0, 0.0), (1.0, 600.0)]));
+        let lane = p.bake_bends_for_export();
+        // Curve ramp is still baked dense up to the note end…
+        let pre = lane.iter().rfind(|b| b.at < 480).expect("ramp");
+        assert!(pre.val > 8192, "ramp must climb toward +600 cents: {pre:?}");
+        // …and the lane's FINAL entry is the center re-set AT the note-end
+        // tick — before v214 it was the curve's end value (the leak).
+        let last = lane.last().expect("non-empty export lane");
+        assert_eq!(last.at, 480, "re-set sits at note A's end tick");
+        assert_eq!(last.val, st_to_bend(0.0), "re-set is true center");
+        assert_eq!(lane.iter().filter(|b| b.at >= 480).count(), 1, "nothing after");
+    }
+
+    #[test]
+    fn v214_export_reset_suppressed_under_overlap() {
+        // A ends INSIDE B's span and B owns its own curve there: A must not
+        // stab the single lane back to center mid-B (same law as playback;
+        // the export lane is itself single-channel, so overlap is judged
+        // across channels).
+        let mut p = Pattern::new(120);
+        p.notes.push(Note {
+            ch: 0,
+            note: 60,
+            vel: 100,
+            press: 0,
+            start: 0,
+            len: 480,
+            bend: Some(0),
+        });
+        p.notes.push(Note {
+            ch: 0,
+            note: 64,
+            vel: 100,
+            press: 0,
+            start: 240,
+            len: 960,
+            bend: Some(1),
+        });
+        p.note_bends.push(NoteBend::new(vec![(0.0, 0.0), (1.0, 600.0)]));
+        p.note_bends.push(NoteBend::new(vec![(0.0, 300.0), (1.0, 300.0)]));
+        let lane = p.bake_bends_for_export();
+        assert!(
+            !lane.iter().any(|b| b.at == 480 && b.val == st_to_bend(0.0)),
+            "A's reset must be suppressed inside B's curve: {:?}",
+            lane.iter().filter(|b| (440..520).contains(&b.at)).collect::<Vec<_>>()
+        );
+        // B ends free: its own re-set lands at its end tick (1200).
+        let last = lane.last().expect("non-empty export lane");
+        assert_eq!(last.at, 1200);
+        assert_eq!(last.val, st_to_bend(0.0), "B recenters at its own end");
     }
 
     /// Hardware/controller flows survive: orphan segments + hand-imported
