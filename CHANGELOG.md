@@ -8,6 +8,19 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Overlapping clips crossfade on the same lane.** Stack two samples so
+  they overlap on one track's primary lane and the meeting now blends
+  instead of hard-summing: the later clip fades in while the earlier
+  fades out across exactly the overlap span, at full sample accuracy and
+  with the same curve applied everywhere clips meet (live, stems and
+  exports). Pick the curve per track — **equal gain (linear)**, **equal
+  power (sine — the default: power held across the crossover)**, **S-curve
+  (cosine)**, **exponential in / out** and a new **log** arm — or choose
+  one of your own **crossfade presets** from the sampler map's curve
+  library (same presets, same editor — nothing new to draw). Child
+  tracks (placement's automatic second voices) keep stacking additively
+  as always. Right-click the track head → **Clip crossfade**; the choice
+  is remembered with the project.
 - **Which build is this?** The Settings footer now reads
   `internal version: v130 · build <git describe>` — the per-build part
   is baked at compile time from the checkout's git state (or `nogit` for
