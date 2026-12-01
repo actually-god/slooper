@@ -355,6 +355,22 @@ fn apply_layout(
             }
         }
         if let Some(src) = new_in {
+            // v216: slooper's own output ports are never wired back into an
+            // input slot. Such a patch (persisted from a pre-v216 setup)
+            // made EVERY 'aud' fan run capture the master mix as an extra
+            // "slooper-out0" take — and the picker cannot even untick it,
+            // because `enumerate_visible_ports` hides own ports. Echo by
+            // name so the user can clear the stale entry in Settings.
+            // (Another slooper instance keeps its renamed ports:
+            // `is_self_output_port` is keyed to THIS client's live name.)
+            if is_self_output_port(client.name(), &src) {
+                let msg = format!(
+                    "ignoring input {src}: slooper's own output is never captured (use the 'prev' recording source)"
+                );
+                eprintln!("[slooper] {msg}");
+                let _ = tx.try_send(Evt::Notice(msg));
+                continue;
+            }
             match connect_retry(client, &src, &pool_name) {
                 Ok(()) => {
                     // Only start reading once the connection exists.
@@ -701,6 +717,14 @@ impl ManagerBackend for JackSession {
     /// v172: slot-major port names for the per-device take fan-out labels.
     fn input_names(&self) -> Vec<Option<String>> {
         self.cur_in.clone()
+    }
+    /// v216: own-output classification keyed to the LIVE client name, so a
+    /// renamed second instance's ports ("slooper-1:out0") stay legitimate
+    /// external inputs for this session.
+    fn is_self_output(&self, name: &str) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|c| is_self_output_port(c.as_client().name(), name))
     }
     fn refresh(&mut self, tx: &SyncSender<Evt>) {
         // Dead-safe (v118): while the server is gone there is nothing to
