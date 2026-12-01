@@ -3792,7 +3792,7 @@ const MAX_XF_R: usize = 4;
 /// one pin surface); the live RT callback carries the same law as inline
 /// arrays on the clip entry (`clip_xf_gain`).
 #[inline]
-pub(crate) fn pair_xf_gain(
+fn pair_xf_gain(
     pairs: &[(usize, usize, u64, u64)],
     cj: usize,
     cv: crate::xfcurve::XfCurve,
@@ -3815,7 +3815,7 @@ pub(crate) fn pair_xf_gain(
 /// window's weight at `s`; the caller's `xf_n != 0` guard keeps the
 /// pair-free path bit-identical.
 #[inline]
-pub(crate) fn clip_xf_gain(cfg: &ClipXfCfg, e: &ClipEntry, s: u64) -> f32 {
+fn clip_xf_gain(cfg: &ClipXfCfg, e: &ClipEntry, s: u64) -> f32 {
     let cv = crate::xfcurve::XfCurve::from_id(cfg.id);
     let mut g = 1.0f32;
     for r in 0..e.xf_n as usize {
