@@ -4896,15 +4896,21 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let src = include_str!("../effects/space_echo.rs");
         // (No concat! guard here: the scanned text is effects/space_echo.rs,
         // a DIFFERENT file than this literal's — no self-match to guard.)
-        let tone_law = "let tone_c = one_c(g(P_TONE) as f64, sr);";
-        let damp_law = "let damp_c = one_c(g(P_DAMP) as f64, sr);";
-        let inverted = concat!("let damp_c = 1.0", " - one_c(g(P_DAMP) as f64, sr);");
-        assert!(
-            src.contains(tone_law),
+        // v226 RETARGET: the coefficients became k_*-guarded state fields
+        // (per-frame exp() retirement), so the law now lives in the guard
+        // bodies — same contract: damp feeds the comb loop the RAW one_c
+        // state coefficient, exactly mirroring the tone path.
+        let tone_law = "st.tone_c = one_c(tone_p as f64, sr);";
+        let damp_law = "st.damp_c = one_c(damp_p as f64, sr);";
+        let inverted = concat!("st.damp_c = 1.0", " - one_c(damp_p");
+        assert_eq!(
+            src.lines().filter(|l| l.trim() == tone_law).count(),
+            1,
             "tone path's one_c law anchor moved — retarget this pin together with the damp law, never drop it silently"
         );
-        assert!(
-            src.contains(damp_law),
+        assert_eq!(
+            src.lines().filter(|l| l.trim() == damp_law).count(),
+            1,
             "damp_c must feed the comb loop the raw one_c(P_DAMP) state coefficient, mirroring the tone path"
         );
         assert!(
@@ -6916,144 +6922,6 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         );
     }
 
-}
-
-#[cfg(test)]
-/// v114 (card t_d3820fa6): the rustc availability probe must be
-/// self-healing — installing/repairing/removed Rust mid-session flips the
-/// W3 answer WITHOUT an app restart. These pins swap PATH inside the
-/// shared libtest process; the suite is single-threaded
-/// (`.cargo/config.toml`), and the guard restores PATH and re-probes the
-/// cache back to TRUE on the way out — even on panic — so every later
-/// script-compiling pin still sees a healthy toolchain (R5).
-mod v114_probe_tests {
-    use super::{rustc_available, rustc_probe_stale};
-
-    /// Points PATH at a private empty dir (rustc unresolvable), restores
-    /// the real PATH + refreshes the probe cache to TRUE on drop.
-    struct PathSwap {
-        saved: Option<std::ffi::OsString>,
-        empty: std::path::PathBuf,
-    }
-    impl PathSwap {
-        fn to_empty() -> Self {
-            let saved = std::env::var_os("PATH");
-            // scratch OUTSIDE the repo (v32 trap (e): never poison CWD)
-            let empty = std::env::temp_dir().join(format!(
-                "slooper-v114-empty-{}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&empty).unwrap();
-            std::env::set_var("PATH", &empty);
-            Self { saved, empty }
-        }
-        fn restore(&mut self) {
-            match &self.saved {
-                Some(p) => std::env::set_var("PATH", p),
-                None => std::env::remove_var("PATH"),
-            }
-        }
-    }
-    impl Drop for PathSwap {
-        fn drop(&mut self) {
-            self.restore();
-            // Leave the shared cache TRUE for later pins, panic or not:
-            // PATH is back, so this probe reflects the real host.
-            rustc_probe_stale();
-            let _ = std::fs::remove_dir(&self.empty);
-        }
-    }
-
-    #[test]
-    fn v114_rustc_probe_negative_answer_expires() {
-        let mut swap = PathSwap::to_empty();
-        assert!(
-            !rustc_probe_stale(),
-            "R1 setup: an unreachable rustc must probe as unavailable"
-        );
-        swap.restore();
-        // R2: inside the TTL window the cached NO is served — the banner
-        // path never spawns `rustc --version` per frame.
-        assert!(
-            !rustc_available(),
-            "R2: negative answers must be rate-limited, not re-probed per call"
-        );
-        // R1: past the TTL the next read re-probes and finds the toolchain
-        // — no app restart needed after an install.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert!(
-            rustc_available(),
-            "R1: an installed toolchain must be picked up without an app restart"
-        );
-    }
-
-    #[test]
-    fn v114_rustc_probe_stale_sees_vanished_toolchain() {
-        // Healthy box (cargo test itself needs rustc): start positive.
-        assert!(rustc_available(), "R3 setup: rustc is present under cargo test");
-        let mut swap = PathSwap::to_empty();
-        // R3: positives are NOT re-probed periodically — a healthy machine
-        // pays no spawn cost; only a failed compile triggers a re-probe.
-        assert!(
-            rustc_available(),
-            "R3: cached positives stay served (no periodic spawn)"
-        );
-        // The compile paths call this on BOTH rustc failure legs (pin below):
-        // the forced probe sees the vanished toolchain immediately.
-        assert!(
-            !rustc_probe_stale(),
-            "R3: the failed-compile re-probe must see the vanished toolchain"
-        );
-        swap.restore();
-        assert!(
-            rustc_probe_stale(),
-            "R5: probe cache left TRUE for the rest of the suite"
-        );
-    }
-
-    #[test]
-    fn v114_rustc_probe_stale_wired_into_compile_paths() {
-        // Active-line counting (W12e trap: a `//`-commented call must NOT
-        // count). Both failure legs of both compile fns must actively call
-        // the hook — sabotage-proven by hand-commenting one call site.
-        fn active_calls(src: &str, marker: &str) -> usize {
-            src.lines()
-                .filter(|l| {
-                    let t = l.trim_start();
-                    l.contains(marker) && !t.starts_with("//") && !t.starts_with("///")
-                })
-                .count()
-        }
-        for (path, fname, marker) in [
-            ("src/fx.rs", "compile_effect", "rustc_probe_stale();"),
-            ("src/synth.rs", "compile_synth", "crate::fx::rustc_probe_stale();"),
-        ] {
-            let full = std::fs::read_to_string(std::path::Path::new(env!(
-                "CARGO_MANIFEST_DIR"
-            ))
-            .join(path))
-            .unwrap();
-            let start = full
-                .find(&format!("fn {fname}("))
-                .unwrap_or_else(|| panic!("{fname} not found in {path}"));
-            // Slice to the next TOP-LEVEL fn so the body is exact — other
-            // occurrences of the marker (this test's own literals!) must
-            // never count (vacuous-pin trap).
-            let rest = &full[start..];
-            let end = ["\nfn ", "\nunsafe fn ", "\npub fn ", "\npub(crate) fn "]
-                .iter()
-                .filter_map(|p| rest[1..].find(p).map(|i| i + 1))
-                .min()
-                .unwrap_or(rest.len());
-            let body = &rest[..end];
-            let n = active_calls(body, marker);
-            assert!(
-                n >= 2,
-                "{path}: {fname} must actively call the probe hook on BOTH \
-                 failure legs (spawn map_err + non-zero status); found {n}"
-            );
-        }
-    }
 
     // ---- v226 (OPT-R2 space_echo): coefficient hoist + shared-clock trig ----
     // effects/space_echo.rs per-frame cost 278 -> 122 ns (bench dlopen rig,
@@ -7329,4 +7197,143 @@ mod v114_probe_tests {
         assert_eq!(code.matches(".sin()").count(), 1, "exactly the per-sample tap LFO sin()");
         assert_eq!(code.matches(".sin_cos()").count(), 1, "exactly the shared bank clock sin_cos()");
     }
+}
+
+#[cfg(test)]
+/// v114 (card t_d3820fa6): the rustc availability probe must be
+/// self-healing — installing/repairing/removed Rust mid-session flips the
+/// W3 answer WITHOUT an app restart. These pins swap PATH inside the
+/// shared libtest process; the suite is single-threaded
+/// (`.cargo/config.toml`), and the guard restores PATH and re-probes the
+/// cache back to TRUE on the way out — even on panic — so every later
+/// script-compiling pin still sees a healthy toolchain (R5).
+mod v114_probe_tests {
+    use super::{rustc_available, rustc_probe_stale};
+
+    /// Points PATH at a private empty dir (rustc unresolvable), restores
+    /// the real PATH + refreshes the probe cache to TRUE on drop.
+    struct PathSwap {
+        saved: Option<std::ffi::OsString>,
+        empty: std::path::PathBuf,
+    }
+    impl PathSwap {
+        fn to_empty() -> Self {
+            let saved = std::env::var_os("PATH");
+            // scratch OUTSIDE the repo (v32 trap (e): never poison CWD)
+            let empty = std::env::temp_dir().join(format!(
+                "slooper-v114-empty-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&empty).unwrap();
+            std::env::set_var("PATH", &empty);
+            Self { saved, empty }
+        }
+        fn restore(&mut self) {
+            match &self.saved {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+    impl Drop for PathSwap {
+        fn drop(&mut self) {
+            self.restore();
+            // Leave the shared cache TRUE for later pins, panic or not:
+            // PATH is back, so this probe reflects the real host.
+            rustc_probe_stale();
+            let _ = std::fs::remove_dir(&self.empty);
+        }
+    }
+
+    #[test]
+    fn v114_rustc_probe_negative_answer_expires() {
+        let mut swap = PathSwap::to_empty();
+        assert!(
+            !rustc_probe_stale(),
+            "R1 setup: an unreachable rustc must probe as unavailable"
+        );
+        swap.restore();
+        // R2: inside the TTL window the cached NO is served — the banner
+        // path never spawns `rustc --version` per frame.
+        assert!(
+            !rustc_available(),
+            "R2: negative answers must be rate-limited, not re-probed per call"
+        );
+        // R1: past the TTL the next read re-probes and finds the toolchain
+        // — no app restart needed after an install.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(
+            rustc_available(),
+            "R1: an installed toolchain must be picked up without an app restart"
+        );
+    }
+
+    #[test]
+    fn v114_rustc_probe_stale_sees_vanished_toolchain() {
+        // Healthy box (cargo test itself needs rustc): start positive.
+        assert!(rustc_available(), "R3 setup: rustc is present under cargo test");
+        let mut swap = PathSwap::to_empty();
+        // R3: positives are NOT re-probed periodically — a healthy machine
+        // pays no spawn cost; only a failed compile triggers a re-probe.
+        assert!(
+            rustc_available(),
+            "R3: cached positives stay served (no periodic spawn)"
+        );
+        // The compile paths call this on BOTH rustc failure legs (pin below):
+        // the forced probe sees the vanished toolchain immediately.
+        assert!(
+            !rustc_probe_stale(),
+            "R3: the failed-compile re-probe must see the vanished toolchain"
+        );
+        swap.restore();
+        assert!(
+            rustc_probe_stale(),
+            "R5: probe cache left TRUE for the rest of the suite"
+        );
+    }
+
+    #[test]
+    fn v114_rustc_probe_stale_wired_into_compile_paths() {
+        // Active-line counting (W12e trap: a `//`-commented call must NOT
+        // count). Both failure legs of both compile fns must actively call
+        // the hook — sabotage-proven by hand-commenting one call site.
+        fn active_calls(src: &str, marker: &str) -> usize {
+            src.lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    l.contains(marker) && !t.starts_with("//") && !t.starts_with("///")
+                })
+                .count()
+        }
+        for (path, fname, marker) in [
+            ("src/fx.rs", "compile_effect", "rustc_probe_stale();"),
+            ("src/synth.rs", "compile_synth", "crate::fx::rustc_probe_stale();"),
+        ] {
+            let full = std::fs::read_to_string(std::path::Path::new(env!(
+                "CARGO_MANIFEST_DIR"
+            ))
+            .join(path))
+            .unwrap();
+            let start = full
+                .find(&format!("fn {fname}("))
+                .unwrap_or_else(|| panic!("{fname} not found in {path}"));
+            // Slice to the next TOP-LEVEL fn so the body is exact — other
+            // occurrences of the marker (this test's own literals!) must
+            // never count (vacuous-pin trap).
+            let rest = &full[start..];
+            let end = ["\nfn ", "\nunsafe fn ", "\npub fn ", "\npub(crate) fn "]
+                .iter()
+                .filter_map(|p| rest[1..].find(p).map(|i| i + 1))
+                .min()
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            let n = active_calls(body, marker);
+            assert!(
+                n >= 2,
+                "{path}: {fname} must actively call the probe hook on BOTH \
+                 failure legs (spawn map_err + non-zero status); found {n}"
+            );
+        }
+    }
+
 }
