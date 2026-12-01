@@ -64,6 +64,93 @@ pub fn editor_slot_points(size_px: (i32, i32), ppp: f32) -> (f32, f32) {
     (size_px.0.max(8) as f32 / ppp, size_px.1.max(8) as f32 / ppp)
 }
 
+// ------------------------------------------------------ v221 harvest gate
+//
+use std::time::{Duration, Instant};
+
+/// v221: harvest bookkeeping shared by both editor twins (`x11.rs`,
+/// `win32.rs`). The periodic housekeeping `save_state` and the teardown
+/// harvest need DIFFERENT triggers and must never share one flag:
+///
+/// * [`is_changed`](Self::is_changed) — the sticky "something behind this
+///   shadow changed" verdict (v20 semantics). It gates the teardown
+///   harvest, which is MORE than `save_state`: the v20 silent-block flush
+///   and the param-snapshot (`pcell`) run ONLY there, so resetting this
+///   flag after a periodic save would silently drop host-set values from
+///   the chunk (the v20 PROBE FACT).
+/// * [`due`](Self::due) → [`commit`](Self::commit) — the periodic gate:
+///   edge-triggered and quiescence-gated. Before v221 the flag behind it
+///   was the sticky one, so the FIRST parameter touch — or a single idle
+///   model-sync jitter — serialized the FULL plugin state on EVERY 500 ms
+///   housekeeping beat for the editor's entire open lifetime, with a
+///   fresh Vec per beat, on the one vst2-gui pump thread that services
+///   all editors (HIGH finding, opt-sweep-20261130-host). Now: at most
+///   one serialization per change-quiet-period; a continuous drag or
+///   jitter defers serialization until quiescence instead of storming
+///   the pump; the teardown harvest still guarantees the final state.
+#[derive(Clone, Copy)]
+pub(crate) struct HarvestGate {
+    changed: bool,
+    pending: bool,
+    last_change: Instant,
+}
+
+impl HarvestGate {
+    /// No new change may have arrived for this long before a periodic
+    /// `save_state` runs. The crash-loss window grows from one beat
+    /// (500 ms) to `QUIESCE + one beat` (~2.5 s) — the accepted cost
+    /// (card t_6e3b3bfe); every non-crash close is covered by the
+    /// teardown harvest regardless.
+    pub(crate) const QUIESCE: Duration = Duration::from_millis(2000);
+
+    pub(crate) fn new() -> Self {
+        Self {
+            changed: false,
+            pending: false,
+            last_change: Instant::now(),
+        }
+    }
+
+    /// A demonstrable state change (plugin-UI edit, model-sync diff,
+    /// restartComponent announcement, host injection): arms the periodic
+    /// harvest and restarts the quiescence timer. ALL edit sites route
+    /// through here.
+    pub(crate) fn mark_edit(&mut self) {
+        self.changed = true;
+        self.pending = true;
+        self.last_change = Instant::now();
+    }
+
+    /// The sticky teardown-harvest gate (v20). Never reset while open.
+    pub(crate) fn is_changed(&self) -> bool {
+        self.changed
+    }
+
+    /// A periodic `save_state` is due: harvest armed, and nothing new
+    /// arrived for [`QUIESCE`](Self::QUIESCE).
+    pub(crate) fn due(&self) -> bool {
+        self.pending_at(Instant::now())
+    }
+
+    /// [`due`](Self::due) against an explicit clock — deterministic hook
+    /// for the beat-simulating pins; production calls [`due`](Self::due).
+    pub(crate) fn pending_at(&self, now: Instant) -> bool {
+        self.pending && now.saturating_duration_since(self.last_change) >= Self::QUIESCE
+    }
+
+    /// A chunk landed in the shared cell: disarm until the next change.
+    /// A FAILED save does not commit — the next beat retries.
+    pub(crate) fn commit(&mut self) {
+        self.pending = false;
+    }
+}
+
+impl Default for HarvestGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ------------------------------------------------------------------ seam
 //
 // Source-consistency pins for the twin split (slooper-dev standing order:
@@ -720,5 +807,186 @@ mod seam_tests {
             assert_eq!(c.matches("\n        identity,").count(), 2, "{os}: both constructors set it");
             assert!(c.contains("let identity = title.clone();"), "{os}: handle must keep its own copy (title moves into the GUI-thread closure)");
         }
+    }
+}
+
+// ---------------------------------------------------------- v221 gate pins
+//
+// opt-sweep-20261130-host finding #1 (HIGH, card t_6e3b3bfe): the VST3
+// editor housekeeping serialized the FULL plugin state every 500 ms once
+// the sticky `changed` flag latched. These pins lock the HarvestGate law
+// (quiescence + edge-trigger + sticky teardown half) and the wiring in
+// BOTH twins. Quick tier: pure logic + source scans, no plugin, no X.
+#[cfg(test)]
+mod harvest_gate_tests {
+    use super::HarvestGate;
+    use std::time::{Duration, Instant};
+
+    /// HOUSEKEEPING beat (twins keep their own private const; 500 ms has
+    /// been the contract since v16 — the law pins below must stay beat-
+    /// aligned if that ever moves).
+    const BEAT: Duration = Duration::from_millis(500);
+
+    #[test]
+    fn v221_gate_quiescence_law() {
+        assert!(HarvestGate::QUIESCE > BEAT, "quiescence must outlast one beat");
+        let mut g = HarvestGate::new();
+        assert!(!g.is_changed(), "fresh gate must not claim a change");
+        assert!(!g.pending_at(Instant::now() + HarvestGate::QUIESCE * 10));
+        g.mark_edit();
+        let base = g.last_change;
+        assert!(g.is_changed(), "mark_edit arms the teardown harvest");
+        assert!(!g.pending_at(base), "a fresh change must not save immediately");
+        assert!(!g.pending_at(base + HarvestGate::QUIESCE - Duration::from_millis(1)));
+        assert!(g.pending_at(base + HarvestGate::QUIESCE), "quiescence opens the gate");
+        assert!(g.pending_at(base + HarvestGate::QUIESCE * 3));
+        // A new change restarts the window...
+        g.mark_edit();
+        let base2 = g.last_change;
+        assert!(base2 >= base);
+        assert!(!g.pending_at(base2 + HarvestGate::QUIESCE - Duration::from_millis(1)));
+        // ...and commit() closes the gate until the next change.
+        g.commit();
+        assert!(!g.pending_at(base2 + HarvestGate::QUIESCE * 10));
+        g.mark_edit();
+        assert!(g.pending_at(g.last_change + HarvestGate::QUIESCE), "re-arms");
+    }
+
+    #[test]
+    fn v221_gate_serialization_count_over_beats() {
+        // The report-named count pin: at most N serializations for M
+        // beats. M = 40 beats (20 s). The pre-v221 law (sticky bool,
+        // unconditional save per beat) produced 40 after ONE edit.
+        let mut g = HarvestGate::new();
+        g.mark_edit();
+        let base = g.last_change;
+        let mut saves = 0;
+        for k in 1..=40u32 {
+            if g.pending_at(base + BEAT * k) {
+                saves += 1;
+                g.commit();
+            }
+        }
+        assert_eq!(saves, 1, "a single edit must serialize exactly once over 20 s, not once per beat");
+
+        // Three edit episodes (t = 0, 5 s, 10 s): exactly 3 saves, and
+        // never back-to-back — each lands only after its quiescence.
+        let mut g = HarvestGate::new();
+        g.mark_edit();
+        let base = g.last_change;
+        let mut saves = 0;
+        let mut last_save = Option::<Duration>::None;
+        for k in 1..=40u32 {
+            let t = BEAT * k;
+            if t == Duration::from_millis(5000) || t == Duration::from_millis(10000) {
+                g.mark_edit();
+                g.last_change = base + t;
+            }
+            if g.pending_at(base + t) {
+                if let Some(prev) = last_save {
+                    assert!(t - prev >= HarvestGate::QUIESCE, "two saves at {prev:?} and {t:?} broke quiescence");
+                }
+                last_save = Some(t);
+                saves += 1;
+                g.commit();
+            }
+        }
+        assert_eq!(saves, 3, "one save per edit-quiet-period, no more");
+    }
+
+    #[test]
+    fn v221_gate_idle_jitter_defers_until_quiet() {
+        // A jittering vendor model (idle model-sync diffs) must never
+        // storm the pump: while changes keep arriving inside QUIESCE the
+        // harvest defers; ONE save lands once quiet; nothing is lost —
+        // the sticky teardown half stays armed throughout.
+        let mut g = HarvestGate::new();
+        g.mark_edit();
+        let base = g.last_change;
+        let mut saves = 0;
+        for k in 1..=40u32 {
+            if k <= 30 {
+                // jitter: a new change lands (simulated at beat time)
+                g.mark_edit();
+                g.last_change = base + BEAT * k;
+            }
+            if g.pending_at(base + BEAT * k) {
+                saves += 1;
+                g.commit();
+            }
+        }
+        assert_eq!(saves, 1, "30 jitter beats then quiet: exactly one deferred save, not 40");
+        assert!(g.is_changed(), "teardown harvest stays armed whatever the periodic gate did");
+    }
+
+    #[test]
+    fn v221_gate_commit_keeps_teardown_harvest_armed() {
+        // Regression guard for the sweep's literal proposal ("reset
+        // changed after save_state"): the periodic commit must NOT
+        // disarm the sticky teardown half — the v20 silent-block flush +
+        // param snapshot run ONLY at the teardown harvest, so disarming
+        // it would drop host-set values from the chunk (v20 PROBE FACT).
+        let mut g = HarvestGate::new();
+        g.mark_edit();
+        g.commit();
+        assert!(!g.due(), "commit disarms the periodic save");
+        assert!(g.is_changed(), "commit must NOT disarm the teardown harvest");
+    }
+
+    // ---- twin wiring scans (source, native-runnable, both OSes) ----
+
+    /// Local copy of the seam helper (strip comments, cut the test tail)
+    /// so doc prose and needle literals can never self-satisfy.
+    fn code_lines(path: &str) -> String {
+        let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let body = src.split("\n#[cfg(test)]").next().unwrap_or("");
+        body.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn twin_wiring(os: &str) {
+        let path = format!("{}/src/vstedit/{}.rs", env!("CARGO_MANIFEST_DIR"), os);
+        let code = code_lines(&path);
+        // Exact active-line forms (concat-split so the literals never
+        // live verbatim in this file; an `if false && ...`-style
+        // sabotage drops the `if` needle -> red, v216 presence law).
+        for needle in [
+            concat!("if self.harvest", ".due() {"),
+            concat!("self.harvest", ".commit();"),
+            concat!("if !self.harvest", ".is_changed() {"),
+        ] {
+            assert!(code.contains(needle), "{os}: harvest wiring lost `{needle}`");
+        }
+        // EVERY edit site routes through the gate (5 per twin: verify
+        // drain, live drain, model-sync, restartComponent, inject_edit).
+        assert_eq!(
+            code.matches(concat!("self.harvest", ".mark_edit();")).count(),
+            5,
+            "{os}: 5 edit sites must feed the gate"
+        );
+        assert!(
+            !code.contains(concat!("self.changed", " = true;")),
+            "{os}: a raw `self.changed = true` site bypasses the harvest gate"
+        );
+        // Exactly one periodic save block and one commit (no storm path
+        // may be re-added alongside).
+        assert_eq!(code.matches("plugin.save_state()").count(), 1, "{os}: periodic block only");
+        assert_eq!(
+            code.matches(concat!("self.harvest", ".commit();")).count(),
+            1,
+            "{os}: single commit site"
+        );
+    }
+
+    #[test]
+    fn v221_x11_twin_harvest_wiring() {
+        twin_wiring("x11");
+    }
+
+    #[test]
+    fn v221_win32_twin_harvest_wiring() {
+        twin_wiring("win32");
     }
 }
