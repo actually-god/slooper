@@ -8296,4 +8296,51 @@ mod tests {
             "v227: delivery resumes after the holder clears"
         );
     }
+
+    #[test]
+    fn v227_retry_budget_resets_after_success() {
+        // The retry budget is PER EPISODE: successful deliveries must reset
+        // it, else intermittent contention (a UI that blips every few bars)
+        // drains a cumulative counter and starts dropping healthy runs.
+        let mut r = V227Rig::open();
+        r.block();
+        // Episode 1: two contentions, then the holder clears and delivery
+        // succeeds — the reset point.
+        let hold_e = r.load.entry.clone();
+        let hold_rt = hold_e
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry");
+        let hold = hold_rt.control.lock().unwrap();
+        r.eventful();
+        r.block();
+        drop(hold);
+        r.block(); // successful delivery — must zero the retry counter
+        assert_eq!(r.rt().midi_drops(), 0, "episode 1 delivered clean");
+        // Episode 2: fresh hold. A full budget means FOUR deferred blocks
+        // before exhaustion (MIDI_RETRY_MAX=4); an unreset counter from
+        // episode 1 (total 2) would exhaust TWO blocks early.
+        let hold_e2 = r.load.entry.clone();
+        let hold_rt2 = hold_e2
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry");
+        let hold2 = hold_rt2.control.lock().unwrap();
+        r.eventful();
+        let n = r.pending().len();
+        assert!(n > 0, "episode 2 run is queued");
+        for k in 0..3 {
+            r.block();
+            assert_eq!(
+                r.rt().midi_drops(),
+                0,
+                "v227: attempts 2..=4 of episode 2 must still be inside the \
+                 budget — a counter that survived episode 1 exhausts early \
+                 (k={k})"
+            );
+            assert_eq!(r.pending().len(), n, "deferred run intact at k={k}");
+        }
+        r.block(); // 5th attempt: exhaustion lands here (pin C proves the count)
+        assert!(r.rt().midi_drops() > 0, "budget is finite in every episode");
+    }
 }
