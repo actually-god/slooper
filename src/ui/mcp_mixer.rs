@@ -797,8 +797,8 @@ fn chain_remove(app: &mut App, args: &Value) -> ToolResult {
 fn assets_list(app: &mut App, _args: &Value) -> ToolResult {
     // Fresh scan first (asset.rs: scanning only LISTs candidate files and
     // is cheap) — an agent must never see a stale folder snapshot.
-    for f in app.rack.iter_mut() {
-        f.rescan();
+    for fi in 0..app.rack.len() {
+        app.rack_rescan(fi);
     }
     let racks: Vec<Value> = app
         .rack
@@ -857,14 +857,15 @@ fn assets_import(app: &mut App, args: &Value) -> ToolResult {
     }
     if p.is_dir() {
         // The drop-a-folder seam verbatim: new rack root + rescan + persist.
-        let mut f = crate::assets::RackFolder::new(p.to_string_lossy().into_owned());
-        f.rescan();
-        let n = f.files.len();
+        let f = crate::assets::RackFolder::new(p.to_string_lossy().into_owned());
         let label = p
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| p.display().to_string());
+        let fi = app.rack.len();
         app.rack.push(f);
+        app.rack_rescan(fi);
+        let n = app.rack[fi].files.len();
         app.save_config();
         app.status = format!("rack: added folder {label} ({n} file(s))");
         return Ok(json!({
