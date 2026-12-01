@@ -428,6 +428,16 @@ pub enum Cmd {
     ToggleTrackOn {
         i: usize,
     },
+    /// v215: set / toggle a track's SOLO. Additive multi-solo: while any
+    /// track is soloed, only soloed tracks reach the master mix; solo
+    /// never gates the sidechain tap, the chain drive or recording.
+    SetTrackSolo {
+        i: usize,
+        on: bool,
+    },
+    ToggleTrackSolo {
+        i: usize,
+    },
     /// Start the global transport from the current playhead position.
     PlayAll,
     /// Stop the global transport; the playhead holds its position.
@@ -1066,6 +1076,16 @@ pub struct Engine {
     /// Per-track play/stop flag (mirror — the GUI is the source of truth;
     /// MIDI/keybinds fire through the GUI too).
     track_on: [AtomicU8; MAX_LOOPS],
+    /// v215 (card t_0a148554): per-track SOLO flag. Additive multi-solo:
+    /// while `solo_n > 0`, only soloed tracks reach the master mix (the
+    /// union); `solo_n == 0` disables the filter entirely. Solo gates the
+    /// MIX OUTPUT only — never the v95 sidechain tap, the chain drive,
+    /// recording, or clip windows ("solo = mute everything except the
+    /// soloed set"; mute still wins over solo).
+    solo: [AtomicU8; MAX_LOOPS],
+    /// Count of currently-soloed tracks (RT reads it once per block:
+    /// 0 = the solo filter is off, so the per-track loads are skipped).
+    solo_n: AtomicU64,
     /// Per-track playback volume (linear amplitude as f32 bits; 1.0 = 0 dB).
     /// Applied to each clip's playback contribution only — recorded takes
     /// always stay at raw input level.
@@ -1319,6 +1339,8 @@ impl Engine {
             // Cmd::SetProject on every edit.
             proj_len: AtomicU64::new(LOOP_CAP as u64),
             track_on: core::array::from_fn(|_| AtomicU8::new(1)),
+            solo: core::array::from_fn(|_| AtomicU8::new(0)),
+            solo_n: AtomicU64::new(0),
             poly_voices: std::sync::Mutex::new(Arc::new(Vec::new())),
             poly_gen: AtomicU64::new(0),
             track_poly: core::array::from_fn(|_| AtomicU8::new(0)),
@@ -1840,6 +1862,33 @@ impl Engine {
 
     pub fn set_track_on(&self, i: usize, on: bool) {
         self.track_on[i].store(on as u8, Ordering::Relaxed);
+    }
+
+    /// v215: is track `i` soloed?
+    pub fn track_solo(&self, i: usize) -> bool {
+        self.solo[i].load(Ordering::Relaxed) != 0
+    }
+
+    /// v215: does ANY track carry a solo right now? (`false` = the solo
+    /// filter is off; every track passes.)
+    pub fn solo_active(&self) -> bool {
+        self.solo_n.load(Ordering::Relaxed) > 0
+    }
+
+    /// v215: set track `i`'s solo flag (off-RT setter — GUI thread and the
+    /// manager's command handler only; keeps `solo_n` exact).
+    pub fn set_track_solo(&self, i: usize, on: bool) {
+        let i = i.min(MAX_LOOPS - 1);
+        let prev = self.solo[i].swap(on as u8, Ordering::Relaxed);
+        match (prev != 0, on) {
+            (false, true) => {
+                self.solo_n.fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false) => {
+                self.solo_n.fetch_sub(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
     }
 
     /// Latency compensation in samples (0 = off). Each fresh take discards
@@ -2670,6 +2719,12 @@ impl Engine {
         // Target tracks: the export scope (an explicit track export
         // ignores that track's play/stop flag; a project export mirrors
         // the live mute state).
+        // v215: the live SOLO state is part of the mix a PROJECT render
+        // mirrors (solo law: what the speakers hear is what the file
+        // holds — same law as the mute mirror below). An EXPLICIT
+        // per-track render (only=Some) ignores solo exactly like the
+        // play/stop flag: stem exports always come out complete.
+        let solo_filter = self.solo_active();
         let mut targets: Vec<usize> = Vec::new();
         for t in 0..MAX_LOOPS {
             if let Some(w) = only {
@@ -2678,6 +2733,8 @@ impl Engine {
                 }
             } else if !self.track_on(t) {
                 continue; // exports mirror the live mix
+            } else if solo_filter && !self.track_solo(t) {
+                continue; // v215: exports mirror the live solo state too
             }
             targets.push(t);
         }
@@ -2817,7 +2874,9 @@ impl Engine {
                 if only == Some(t) {
                     true
                 } else {
-                    self.track_on(t)
+                    // v215: solo joins the mute cascade — an un-soloed
+                    // node forwards nothing (§ 4.3 cascade law).
+                    self.track_on(t) && (!solo_filter || self.track_solo(t))
                 }
             };
             let mut rt_acc: Vec<Option<Vec<f32>>> = vec![None; MAX_LOOPS];
@@ -3349,6 +3408,14 @@ fn manager_loop(
                 let i = i.min(MAX_LOOPS - 1);
                 let on = !engine.track_on(i);
                 engine.set_track_on(i, on);
+            }
+            Ok(Cmd::SetTrackSolo { i, on }) => {
+                engine.set_track_solo(i.min(MAX_LOOPS - 1), on);
+            }
+            Ok(Cmd::ToggleTrackSolo { i }) => {
+                let i = i.min(MAX_LOOPS - 1);
+                let on = !engine.track_solo(i);
+                engine.set_track_solo(i, on);
             }
             Ok(Cmd::PlayAll) => {
                 // Playing at (or past) the end starts over from the top.
@@ -6848,6 +6915,9 @@ impl Proc {
         // Runs even while stopped — a seek must re-anchor the position.
         self.refresh_sync(p0, transport);
         let auto = self.auto_last;
+        // v215: additive multi-solo gate — read the solo count ONCE per
+        // block; 0 means the filter is OFF and per-track checks skip.
+        let solo_filter = self.engine.solo_active();
         // v34 R11: publish the live automation values for the GUI.
         for t in 0..MAX_LOOPS {
             let nan = f32::NAN.to_bits();
@@ -6876,6 +6946,14 @@ impl Proc {
                 pgr[t] = r;
             }
             if auto.muted[t] {
+                amp[t] = 0.0;
+            }
+            // v215: a NOT-soloed track drops out of the mix while any solo
+            // is active ("solo = mute everything except the soloed set").
+            // Zeroes at the mute site so the block-edge ramp fades it like
+            // a mute; the chain drive, the v95 tap and recording ride
+            // `audible`, never `amp` — solo never gates a key or a take.
+            if solo_filter && self.engine.solo[t].load(Ordering::Relaxed) == 0 {
                 amp[t] = 0.0;
             }
         }
