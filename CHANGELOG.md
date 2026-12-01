@@ -213,6 +213,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **VST3 instruments stop hiccupping when the UI is busy.** Delivering
+  MIDI to a VST3 instrument used to make the audio thread *wait* for the
+  plugin editor's command channel — the lone exception to the try-and-go
+  policy every other realtime path follows. If the interface thread
+  happened to be preempted while holding that channel, the audio callback
+  waited out a whole timeslice: a faint per-block stutter whenever a busy
+  machine collided with a note. A lost race now re-queues that block's
+  due notes untouched at the head of the queue and delivers them the very
+  next block — sample-exact, one block late, nothing dropped, nothing
+  reordered. And if a plugin's channel really is dead, the notes are
+  counted as the drops they are after a few retries instead of jamming
+  the queue forever.
 - **Big libraries stay light at idle.** With the orchestral packs loaded,
   the asset rack used to compare every project asset against every file in
   every rack folder on EVERY repaint — hundreds of thousands of path
