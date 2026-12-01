@@ -6327,7 +6327,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
 
         // Reference one-pole — same coefficient expression the script's
         // k_* guard computes for damp=20000 @ 48k.
-        let a = (1.0 - (-(2.0 * std::f64::consts::PI) * 20000.0 / 48000.0).exp()) as f64;
+        let a = 1.0 - (-(2.0 * std::f64::consts::PI) * 20000.0 / 48000.0).exp();
         let mut lp = 0.0f64;
         let mut xlp: Vec<f64> = Vec::with_capacity(24000);
         let mut y: Vec<f32> = Vec::with_capacity(24000);
