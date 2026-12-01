@@ -1151,6 +1151,42 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
     if track_color_submenu(ui, app, t) {
         ui.close();
     }
+    // v215 (card t_0a148554): solo audition, reachable from every track
+    // header entry point (same command as the strip / mix-page buttons).
+    let sol = app.backend.engine.track_solo(t);
+    if ui
+        .button(if sol { "Unsolo" } else { "Solo" })
+        .on_hover_text(
+            "Toggle this track's solo \u{b7} while ANY track is soloed only \
+             the soloed tracks reach the mix (their union; mute wins over \
+             solo; sidechain keys, recordings and stem exports are never \
+             gated)",
+        )
+        .clicked()
+    {
+        app.backend.cmd(Cmd::ToggleTrackSolo { i: t });
+        app.status = format!(
+            "track {}: {}",
+            t + 1,
+            if sol { "unsoloed" } else { "soloed" }
+        );
+        ui.close();
+    }
+    if app.backend.engine.solo_active()
+        && ui
+            .button("Unsolo all")
+            .on_hover_text(
+                "clear every track's solo (the audition filter turns off; \
+                 mutes, levels and routing untouched)",
+            )
+            .clicked()
+    {
+        for k in 0..MAX_LOOPS {
+            app.backend.cmd(Cmd::SetTrackSolo { i: k, on: false });
+        }
+        app.status = "all solos cleared".to_string();
+        ui.close();
+    }
     // v94 (sc-1): the selection replaces one-by-one checkbox joins — every
     // selected track joins the RECORD GROUP here (ascending order, v52
     // loop-inherit contract via the shared `rec_group_join` seam).
@@ -9700,6 +9736,11 @@ impl App {
                 if self.apply_target_value(trk, &vb.target, if on { 1.0 } else { 0.0 }) {
                     self.note_auto(trk, &vb.target, if on { 1.0 } else { 0.0 });
                 }
+            } else if vb.target == crate::automation::TARGET_TRACK_SOLO {
+                // v215: toggle solo (≥0.5 = soloed — pass the INVERTED
+                // current state; no note_auto, solo is not automatable).
+                let on = self.backend.engine.track_solo(trk);
+                self.apply_target_value(trk, &vb.target, if on { 0.0 } else { 1.0 });
             } else {
                 let (mn, mx) = crate::automation::target_range(&vb.target);
                 let _ = mn;
@@ -10264,6 +10305,15 @@ impl App {
                 let want_on = v < 0.5;
                 if self.backend.engine.track_on(track) != want_on {
                     self.backend.cmd(Cmd::ToggleTrackOn { i: track });
+                }
+            }
+            TARGET_TRACK_SOLO => {
+                // v215: solo — ≥0.5 = soloed (no inversion, unlike the
+                // mute target whose convention is "0 = unmute").
+                let want = v >= 0.5;
+                if self.backend.engine.track_solo(track) != want {
+                    self.backend
+                        .cmd(Cmd::SetTrackSolo { i: track, on: want });
                 }
             }
             TARGET_MASTER_VOL => {
@@ -19899,6 +19949,7 @@ impl App {
                 gain: self.trk_gain[t],
                 pan: self.trk_pan[t],
                 on: self.backend.engine.track_on(t),
+                solo: self.backend.engine.track_solo(t),
                 poly: self.track_poly.get(t).copied().unwrap_or(false),
                 fx: self.fx_rows[t]
                     .iter()
@@ -20280,6 +20331,8 @@ impl App {
                 self.backend.engine.set_loop_gain(t, gain_amp(pt.gain));
                 self.backend.engine.set_loop_pan(t, pan01(pt.pan));
                 self.backend.cmd(Cmd::SetTrackOn { i: t, on: pt.on });
+                // v215: solo is mixer state too — load beside mute.
+                self.backend.cmd(Cmd::SetTrackSolo { i: t, on: pt.solo });
                 // v46: mono/poly synth mode (copies get (re)spawned once
                 // the patch section has bound the instrument — the rebind
                 // hook does; a stale-free no-op until then).
@@ -24049,6 +24102,13 @@ fn target_preview_frac(app: &App, track: usize, id: &str) -> f32 {
                 1.0
             }
         }
+        TARGET_TRACK_SOLO => {
+            if app.backend.engine.track_solo(track) {
+                1.0
+            } else {
+                0.0
+            }
+        }
         TARGET_MASTER_VOL => app.master_midi as f32 / 127.0,
         TARGET_MASTER_TEMPO => {
             let bpm: f32 = app.metro_bpm.trim().parse().unwrap_or(120.0);
@@ -24092,7 +24152,7 @@ fn value_unit_label(target: &str) -> &'static str {
         | TARGET_PSEUDO_GAIN => "dB",
         crate::automation::TARGET_TRACK_PAN => "-100..+100",
         crate::automation::TARGET_MASTER_TEMPO => "BPM",
-        crate::automation::TARGET_TRACK_MUTE => "0 / 1",
+        crate::automation::TARGET_TRACK_MUTE | crate::automation::TARGET_TRACK_SOLO => "0 / 1",
         _ => "%",
     }
 }
@@ -24110,7 +24170,7 @@ fn value_user_display(target: &str, v: f32) -> String {
         TARGET_TRACK_VOL | TARGET_MASTER_VOL | TARGET_PSEUDO_GAIN => db_num(v),
         TARGET_TRACK_PAN => format!("{}", (v * 200.0 - 100.0).round() as i32),
         TARGET_MASTER_TEMPO => format!("{v:.0}"),
-        TARGET_TRACK_MUTE => format!("{v:.0}"),
+        TARGET_TRACK_MUTE | TARGET_TRACK_SOLO => format!("{v:.0}"),
         _ => format!("{:.1}", v * 100.0),
     }
 }
@@ -24140,6 +24200,7 @@ fn value_user_parse(target: &str, s: &str) -> Option<f32> {
         }
         TARGET_MASTER_TEMPO => num(&t).map(|bpm| bpm.clamp(20.0, 300.0)),
         TARGET_TRACK_MUTE => num(&t).map(|m| m.clamp(0.0, 1.0)),
+        TARGET_TRACK_SOLO => num(&t).map(|m| m.clamp(0.0, 1.0)),
         _ => {
             let p = num(&t)?;
             Some((p / 100.0).clamp(0.0, 1.0))
@@ -26885,10 +26946,19 @@ fn describe_binding_target(vb: &crate::config::ValueBind) -> String {
 /// `auto_targets` list because master-volume curves are a different
 /// feature with exactly one home.
 fn binding_target_choices(app: &App, t: usize) -> Vec<(String, String)> {
-    auto_targets(app, t)
+    let mut out: Vec<(String, String)> = auto_targets(app, t)
         .into_iter()
         .filter(|(id, _)| id != crate::automation::TARGET_MASTER_VOL)
-        .collect()
+        .collect();
+    // v215 (card t_0a148554): SOLO is BINDABLE but deliberately NOT in
+    // `auto_targets` (no automation curve for solo — audition switch,
+    // see the constant's doc in automation.rs). The BIND picker offers
+    // it; the dispatch applies it directly.
+    out.push((
+        crate::automation::TARGET_TRACK_SOLO.to_string(),
+        "track solo (\u{2265}0.5 = soloed)".to_string(),
+    ));
+    out
 }
 
 fn auto_targets(app: &App, t: usize) -> Vec<(String, String)> {
@@ -28957,7 +29027,7 @@ const MIX_STRIP_CONTENT_W: f32 = 375.0;
 /// `(viewport - top - reserve)` — identical to today's
 /// `available_height() - reserve` while unscrolled, but scroll-stable:
 /// a per-column vertical shift must not resize faders mid-gesture.
-const MIX_COL_FH_TOP: f32 = 60.0;
+const MIX_COL_FH_TOP: f32 = 82.0; // v215: +22 for the SOLO row (v204 row-bump precedent)
 const MIX_COL_FH_RESERVE: f32 = 180.0; // v204: +22 for the SC row (v197 route-row precedent)
 /// v184: the shortest page that still shows one column's full content
 /// (top rows + the 56 pt minimum fader + reserve). A shorter page makes
@@ -29271,6 +29341,31 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             app.status = format!("track {}: {}", t + 1, if on { "muted" } else { "unmuted" });
         }
     });
+    // v215 (card t_0a148554): SOLO row — full-width button, pressed =
+    // soloed. Own row because the REC+mute row has no room for a third
+    // 56px slot in the 130px column (56+4+56 is the whole budget); the
+    // height rides MIX_COL_FH_TOP (v204 row-bump precedent).
+    let sol = app.backend.engine.track_solo(t);
+    let solo_resp = ui
+        .add_sized(
+            [MIX_COL_W - 4.0, 18.0],
+            egui::Button::selectable(sol, "solo").small(),
+        )
+        .on_hover_text(
+            "Solo: while ANY track is soloed, only soloed tracks reach the \
+             mix \u{b7} the mix plays their UNION (mute wins over solo; a \
+             solo never silences a sidechain key, a recording or a \
+             per-track stem export)",
+        );
+    if solo_resp.clicked() {
+        app.backend.cmd(Cmd::ToggleTrackSolo { i: t });
+        // v72 echo contract, mute-language (strip parity).
+        app.status = format!(
+            "track {}: {}",
+            t + 1,
+            if sol { "unsoloed" } else { "soloed" }
+        );
+    }
     // Fader labels above (auto-state marker parity with the strip).
     let (vshow, vauto) = level_shown(app, t, KIND_VOL);
     let (gshow, gauto) = level_shown(app, t, KIND_GAIN);
@@ -30408,6 +30503,31 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             app.backend.cmd(Cmd::ToggleTrackOn { i: t });
             // v174 (TS-020): name + value of the flip (v72 echo contract).
             app.status = format!("track {}: {}", t + 1, if on { "muted" } else { "unmuted" });
+        }
+        // v215 (card t_0a148554): SOLO — additive multi-solo audition,
+        // reserved slot beside mute ("solo = mute everything except the
+        // soloed set"; mute still wins; keys/takes/stems never gated).
+        let sol = app.backend.engine.track_solo(t);
+        let solo_btn = egui::Button::selectable(sol, "solo")
+            .small()
+            .min_size(egui::vec2(38.0, 0.0));
+        if ui
+            .add(solo_btn)
+            .on_hover_text(
+                "Solo: while ANY track is soloed, only soloed tracks reach \
+                 the mix \u{b7} the mix plays their UNION (mute wins over \
+                 solo; a solo never silences a sidechain key, a recording \
+                 or a per-track stem export)",
+            )
+            .clicked()
+        {
+            app.backend.cmd(Cmd::ToggleTrackSolo { i: t });
+            // v72 echo contract, mute-language.
+            app.status = format!(
+                "track {}: {}",
+                t + 1,
+                if sol { "unsoloed" } else { "soloed" }
+            );
         }
         if ui
             .small_button("+")
