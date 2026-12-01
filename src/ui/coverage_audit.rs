@@ -922,7 +922,9 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\tdocked_head\tapp.side_dirty = true;", n: 1, why: "skip:internal-flag — repaint/pending-save plumbing, not user-visible state" },
     Ex { kind: "blk", site: "ui.rs\tdrum_win_body\tself.drum_commit_note = None;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_path = p.to_string_lossy().into_owned();", n: 1, why: "skip:file-dialog — the picked path shows in the field/panel it follows" },
-    Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = false;", n: 2, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
+    // v212: n 2->3 — the fourth scope radio adds one more arm that clears
+    // the other scope bools (v122 exclusivity law: every arm sets ALL).
+    Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = false;", n: 3, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_sel = true;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tgrid_context_menu\tapp.sample_edit_win = Some(key);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
