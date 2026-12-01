@@ -36752,11 +36752,17 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // The public release version shows under the project name in
             // the top bar, never here; the value reads the single source,
             // crate::INTERNAL_VERSION (pins v91_* hold both seams).
+            // v217 (card t_e894ae51): the row gained the per-build
+            // provenance stamp (git describe of the checkout, sentinel
+            // `nogit`) — the chain number says the era, the build stamp
+            // says the exact commit (desktop-freshness triage). Pins
+            // v217_* + the updated v91 pin hold the format.
             ui.separator();
             ui.label(
                 RichText::new(format!(
-                    "internal version: {}",
-                    crate::INTERNAL_VERSION
+                    "internal version: {} \u{00b7} build {}",
+                    crate::INTERNAL_VERSION,
+                    crate::BUILD_STAMP
                 ))
                 .weak()
                 .small(),
@@ -36764,7 +36770,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             .on_hover_text(
                 "Internal development series (docs / PR chain). The public \
                  release version shows under the project name at the top \
-                 of the window.",
+                 of the window. The build part is the git state this binary \
+                 was compiled from ('nogit' if built without git metadata).",
             );
         });
     });
@@ -66722,7 +66729,15 @@ mod tests {
         let ctx = egui::Context::default();
         app.show_settings = true;
         frame(&mut app, &ctx, vec![]);
-        let want = format!("internal version: {}", crate::INTERNAL_VERSION);
+        // v217 (card t_e894ae51): the footer now also carries the per-build
+        // provenance stamp. The single-home + last-row laws are UNCHANGED —
+        // this `want` must stay equal to the render format (the footer row
+        // in the settings page); a format drift turns RED here.
+        let want = format!(
+            "internal version: {} \u{00b7} build {}",
+            crate::INTERNAL_VERSION,
+            crate::BUILD_STAMP
+        );
         // v210 (card t_7f56fc97): the bindings section grew by ~35 rows,
         // pushing the footer past the old 2600-px tall scan. Scan taller;
         // the bottom bar rides ~90 px above the frame bottom, so the
@@ -66751,6 +66766,105 @@ mod tests {
         let foot = painted_text_rect(&ctx, &mut app, &want)
             .expect("footer renders even with all sections hidden");
         assert!(foot.min.y > dead.max.y, "footer below the dead-end label: {dead:?} {foot:?}");
+    }
+
+    // ---- v217 (card t_e894ae51): per-build provenance stamp -------------
+    // The frozen chain stamp (v130) says WHICH ERA; BUILD_STAMP (baked by
+    // build.rs, git describe --always --dirty --abbrev=7, sentinel `nogit`)
+    // says WHICH COMMIT. Footer law (v91) unchanged: one row, last row.
+
+    /// Settings-panel band galleys via the v91 tall scan: leftmost 410 px,
+    /// below the topbar, above the bottom bar (same geometry v91 uses).
+    fn v217_footer_band(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Rect)> {
+        v91_scan(app, ctx, 3600.0)
+            .into_iter()
+            .filter(|(_, r)| {
+                r.center().x < 410.0 && r.center().y > TOPBAR_H && r.center().y < 3500.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn v217_build_stamp_renders_in_footer() {
+        // R1/R2: the footer row carries the chain stamp AND the baked
+        // build stamp; and the baked value has a legal shape — the
+        // build.rs fallback path must NEVER produce an empty, padded or
+        // multi-line value ("nogit" is the legal git-absent sentinel).
+        let stamp = crate::BUILD_STAMP;
+        assert!(!stamp.is_empty(), "build stamp must never be empty");
+        assert_eq!(stamp.split_whitespace().count(), 1, "one token: {stamp:?}");
+        assert!(stamp.len() >= 4, "realistic stamp: {stamp:?}");
+        let mut app = headless_app("v217stamp");
+        let ctx = egui::Context::default();
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        let want = format!(
+            "internal version: {} \u{00b7} build {}",
+            crate::INTERNAL_VERSION,
+            stamp
+        );
+        let band = v217_footer_band(&mut app, &ctx);
+        let hits: Vec<&(String, egui::Rect)> =
+            band.iter().filter(|(t, _)| t.contains(&want)).collect();
+        assert_eq!(
+            hits.len(),
+            1,
+            "exactly one footer row in the new format: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn v217_footer_build_segment_last_row() {
+        // R3: with the build segment added, the v91 law still holds — the
+        // footer is the bottom-most painted row of the settings panel.
+        let mut app = headless_app("v217last");
+        let ctx = egui::Context::default();
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        let want = format!(
+            "internal version: {} \u{00b7} build {}",
+            crate::INTERNAL_VERSION,
+            crate::BUILD_STAMP
+        );
+        let band = v217_footer_band(&mut app, &ctx);
+        let f: Vec<&(String, egui::Rect)> =
+            band.iter().filter(|(t, _)| t.contains(&want)).collect();
+        assert_eq!(f.len(), 1, "footer painted exactly once");
+        let ymax = band.iter().map(|(_, r)| r.max.y).fold(0.0f32, f32::max);
+        assert!(
+            (f[0].1.max.y - ymax).abs() < 0.5,
+            "footer is still the bottom-most row: footer={:?} ymax={ymax}",
+            f[0].1
+        );
+    }
+
+    #[test]
+    fn v217_build_stamp_source_seams() {
+        // R2 (build-time half): build.rs must (a) bake SLOOPER_BUILD_SHA
+        // through rustc-env, (b) derive from `git describe --always` (never
+        // fails without tags), and (c) keep the `nogit` fallback sentinel
+        // on an ACTIVE line — W12e trap (1): skip comment lines or a
+        // commented-out fallback passes this vacuously. The sentinel needle
+        // is concat-split so this test file holds no single-piece literal.
+        let brs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs"))
+            .expect("build.rs");
+        let active = |needle: &str| {
+            brs.lines()
+                .map(|l| l.trim_start())
+                .any(|l| !l.starts_with("//") && l.contains(needle))
+        };
+        assert!(
+            active("cargo:rustc-env=SLOOPER_BUILD_SHA="),
+            "build.rs must bake SLOOPER_BUILD_SHA via rustc-env"
+        );
+        assert!(
+            active(concat!("\"", "nogit", "\"")),
+            "build.rs must keep the nogit fallback sentinel on an active line"
+        );
+        assert!(
+            active("describe") && active("--always"),
+            "stamp must derive from git describe --always (tag-less repos)"
+        );
     }
 
     #[test]
@@ -68030,11 +68144,19 @@ mod tests {
         // v128 = MCP-05 claimed v128, renumbered when the chain overtook (v127 in flight);
         // v129 pad-label lane + v131 master-meter lane merged with NO bump;
         // v130 = autopan hold latch fix (the current bump).
+        // v217 (card t_e894ae51) NEW TRUTH: the chain stamp STAYS frozen at
+        // v130 — later passes ship NO bump; per-build freshness moved to
+        // BUILD_STAMP (baked by build.rs from git describe), so a footer
+        // screenshot still identifies the exact build. Assert BOTH seams.
         let librs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
             .expect("lib.rs");
         assert!(
             librs.contains("INTERNAL_VERSION: &str = \"v130\""),
-            "INTERNAL_VERSION must be bumped to v130"
+            "INTERNAL_VERSION chain stamp stays frozen at v130; provenance = BUILD_STAMP"
+        );
+        assert!(
+            librs.contains("BUILD_STAMP: &str = env!(\"SLOOPER_BUILD_SHA\")"),
+            "BUILD_STAMP must bake the build.rs SLOOPER_BUILD_SHA at compile time"
         );
     }
 

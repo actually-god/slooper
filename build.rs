@@ -7,6 +7,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/ffiguard/ffiguard.cpp");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    // v217 (card t_e894ae51): bake the per-build provenance stamp. Emitted
+    // BEFORE the Windows early-return so winrel, gnullvm and the MSVC CI
+    // all get a value (or the sentinel) — no git on the build host is a
+    // normal fallback path, never a build failure.
+    emit_build_stamp();
     // W7: bake the path of the slooper executable THIS build produces so
     // unit tests can re-exec it as a probe child (the test-harness binary
     // cannot re-exec itself — libtest would reject `--slooper-probe`).
@@ -53,4 +58,64 @@ fn main() {
         .opt_level(2)
         .warnings(false)
         .compile("slooper_ffiguard");
+}
+
+/// v217 (card t_e894ae51): bake `git describe --always --dirty --abbrev=7`
+/// of the checkout being built into `SLOOPER_BUILD_SHA` (read at compile
+/// time as `crate::BUILD_STAMP`, painted by the settings footer). A fixed
+/// `--abbrev` length keeps releases byte-deterministic per commit — a
+/// byte-identical checkout must produce a byte-identical binary, that is
+/// exactly how the desktop-freshness triage (skill Triage-1) proves a
+/// rebuild matches an install. ANY failure (no git binary, not a repo,
+/// non-zero status, empty or non-UTF8 output) falls back to the sentinel
+/// `nogit`: never empty, never panics. Pins v217_* hold the seams.
+fn emit_build_stamp() {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+    // Cache invalidation: watch the files git resolves HEAD through, so a
+    // commit/checkout re-runs this script and a warm target dir can never
+    // serve a stale stamp. Only EXISTING files: a non-existent
+    // rerun-if-changed path makes cargo re-run the script on every build,
+    // recompiling the C++ firewall shim each time (dev-loop poison).
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(&dir)
+        .output()
+    {
+        if out.status.success() {
+            let rel = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let git_dir = std::path::Path::new(&dir).join(rel);
+            let head = git_dir.join("HEAD");
+            if head.is_file() {
+                println!("cargo:rerun-if-changed={}", head.display());
+                if let Ok(txt) = std::fs::read_to_string(&head) {
+                    if let Some(r) = txt.trim().strip_prefix("ref: ") {
+                        let rf = git_dir.join(r.trim());
+                        if rf.is_file() {
+                            println!("cargo:rerun-if-changed={}", rf.display());
+                        }
+                    }
+                }
+            }
+            let packed = git_dir.join("packed-refs");
+            if packed.is_file() {
+                println!("cargo:rerun-if-changed={}", packed.display());
+            }
+        }
+    }
+    let stamp = match std::process::Command::new("git")
+        .args(["describe", "--always", "--dirty", "--abbrev=7"])
+        .current_dir(&dir)
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() {
+                "nogit".to_string()
+            } else {
+                s
+            }
+        }
+        _ => "nogit".to_string(),
+    };
+    println!("cargo:rustc-env=SLOOPER_BUILD_SHA={stamp}");
 }
