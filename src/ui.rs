@@ -22413,8 +22413,12 @@ impl App {
     }
     /// True while the dock pass owns the window this frame — the owner
     /// must skip its floating copy (dynamic windows only).
+    /// v213 (DOCK-HOLD): a carried docked window stays IN the dock, so the
+    /// owner skips EVEN WHILE carried — its floating copy used to ghost at
+    /// the pointer and write its live rect back into the docked config
+    /// rect (the "subwindow shrinks a little every drag" corruption).
     fn dyn_dock_skip(&self, idx: usize) -> bool {
-        is_docked(self, idx) && self.free_drag.map(|(i, _)| i != idx).unwrap_or(true)
+        is_docked(self, idx)
     }
 
     /// v0.15: the two right-click popups every automatable value answers
@@ -24036,10 +24040,15 @@ fn over_side_window(app: &App, pt: egui::Pos2) -> bool {
 // v30-batch-2: DOCKING. Windows 0 = asset rack, 1 = MIDI bindings,
 // 2 = MIDI monitor, 3 = mixer. Each is either docked into an edge slot
 // (0 left / 1 right / 2 bottom, ordered outermost-first within the edge)
-// or a free-floating window. Grab any header/title bar and drag: release
-// over a screen edge (highlighted) to snap in, release mid-screen to pull
-// it out again. Dropping at a different spot along an edge RE-ORDERS the
-// windows stacked there. All state lives in `config.side_wins`.
+// or a free-floating window. Grab any header/title bar and drag: WHILE
+// HELD the dock stays exactly as-is (v213 DOCK-HOLD: the carried window
+// keeps its slot, a title chip rides the pointer, and the predicted drop
+// slot lights up over a target); release over a screen edge (highlighted)
+// to snap in, release over another docked header to tab into it, release
+// mid-screen to snap back — a docked window leaves the dock via double-
+// click or its header's "float" button, never via an aborted drag.
+// Dropping at a different spot along an edge RE-ORDERS the windows
+// stacked there. All state lives in `config.side_wins`.
 // ---------------------------------------------------------------------------
 
 /// What a dynamic window is; also its stable registry key (v35 R5).
@@ -24502,12 +24511,13 @@ fn tab_group(app: &App, idx: usize) -> Vec<usize> {
         .collect()
 }
 
-/// The group members that draw this frame: visible and not carried.
+/// The group members that draw this frame: the visible ones.
+/// v213 (DOCK-HOLD): the carried member KEEPS its tab — the strip and the
+/// group's slot must not re-flow while the user is still holding it.
 fn tab_group_drawn(app: &App, idx: usize) -> Vec<usize> {
-    let carried = app.free_drag.map(|(i, _)| i);
     tab_group(app, idx)
         .into_iter()
-        .filter(|i| win_visible(app, *i) && carried != Some(*i))
+        .filter(|i| win_visible(app, *i))
         .collect()
 }
 
@@ -25455,6 +25465,25 @@ fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rec
     let dragging = ui.ctx().input(|i| i.pointer.any_down());
     let edge = dock_edge(app, idx);
     let cross_h = edge == 2 || edge == 3;
+    // v213 (DOCK-HOLD): the latch fires on a REAL-TIME delta — this
+    // dimension MOVED THIS FRAME under a held pointer, i.e. an actual
+    // divider drag. The old pocket-vs-painted test also latched a boot
+    // fair-share COMPROMISE the moment the user merely HELD ANY header
+    // (button down + carried window painted its compromised share: probe
+    // recorded 375 vs painted 205 -> 205 persisted without a single
+    // resize — v98 rule (b) says a compromise is never user intent, and
+    // `any_down` was too blind to tell the two apart).
+    let rem_id = egui::Id::new(("dock-remember", idx));
+    let prev = ui
+        .ctx()
+        .data(|d| d.get_temp::<[f32; 4]>(rem_id))
+        .unwrap_or([0.0; 4]);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            rem_id,
+            [outer.min.x, outer.min.y, outer.width(), outer.height()],
+        )
+    });
     let mut dirty = false;
     {
         let wr = match idx {
@@ -25470,7 +25499,10 @@ fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rec
         } else {
             (outer.width(), outer.height())
         };
-        if dragging && (wr[ci] - size_c).abs() > 2.0 {
+        let (pi, pa) = if cross_h { (3usize, 2usize) } else { (2usize, 3usize) };
+        let moved_c = dragging && (size_c - prev[pi]).abs() > 2.0;
+        let moved_a = dragging && (size_a - prev[pa]).abs() > 2.0;
+        if moved_c {
             wr[ci] = size_c;
             dirty = true;
         } else if wr[ci] < 40.0 && size_c > 40.0 {
@@ -25482,7 +25514,7 @@ fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rec
         // pre-v98 fair-share CAP used to mask exactly this). LONE call
         // sites pass latch_along=false; multi-member sites latch shares.
         if latch_along {
-            if dragging && (wr[ai] - size_a).abs() > 2.0 {
+            if moved_a {
                 wr[ai] = size_a;
                 dirty = true;
             } else if wr[ai] < 40.0 && size_a > 40.0 {
@@ -25570,8 +25602,8 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 title
                     .clone()
                     .on_hover_text(format!(
-                        "{} \u{b7} right-click for dock/tab/close \u{b7} drag out of the \
-                         dock to float",
+                        "{} \u{b7} right-click for dock/tab/close \u{b7} drag to re-dock \u{b7} \
+                         double-click or the \u{201c}float\u{201d} button take it out",
                         win_title(app, idx)
                     ));
                 // v30-batch-2: one-stop dock menu on the header title — every
@@ -26210,13 +26242,22 @@ fn docked_window(ui: &mut egui::Ui, app: &mut App, idx: usize) {
 const COL_DOCK_BTN: egui::Color32 = egui::Color32::from_rgb(48, 52, 60);
 const COL_DOCK_BTN_HOT: egui::Color32 = egui::Color32::from_rgb(70, 96, 128);
 const COL_DOCK_TAB_BG: egui::Color32 = egui::Color32::from_rgb(24, 26, 30);
+/// v213 (DOCK-HOLD): background of the cursor chip painted while a DOCKED
+/// window is carried — same chrome family, one shared value.
+const COL_CARRY_CHIP: egui::Color32 = COL_DOCK_TAB_BG;
 
 fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     let old = win_rect(app, idx);
     let known = old[2] > 80.0 && old[3] > 60.0;
     let fb = float_footprint(app, idx);
-    let dragging = app.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
-    let just = app.dock_just_floated == Some(idx);
+    // v213 (DOCK-HOLD): draw_float may NEVER paint a still-docked window.
+    // side_frames no longer routes one here (the dock paints it in place
+    // even while carried); `!is_docked` is the structural stop for the
+    // rect write-back below, which used to store the pointer-following
+    // ghost's live rect as the window's docked size every carry frame.
+    let dragging =
+        app.free_drag.map(|(i, _)| i == idx).unwrap_or(false) && !is_docked(app, idx);
+    let just = app.dock_just_floated == Some(idx) && !is_docked(app, idx);
     if just {
         app.dock_just_floated = None;
     }
@@ -26287,8 +26328,11 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
 }
 
 /// THE side-window pass: docked panels claim their edge slots first
-/// (outermost first), floats (and the window currently being carried)
-/// draw on top, and the snap-zone highlight rides above everything.
+/// (outermost first), floats draw on top, and the snap-zone highlight
+/// rides above everything. v213 (DOCK-HOLD): a carried DOCKED window is
+/// not special — the dock keeps painting it in its slot for the whole
+/// carry (layout frozen); only the ghost overlays move. Floats, carried
+/// or not, draw as windows on top (float drags still follow the cursor).
 /// MUST run before `central_panels` so docked panels reserve their edge.
 fn side_frames(ui: &mut egui::Ui, app: &mut App) {
     free_drag_pass(ui, app);
@@ -26300,10 +26344,10 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
     for edge in 0..4i16 {
         let mut ids: Vec<usize> = (0..n)
             .filter(|i| {
-                win_visible(app, *i)
-                    && is_docked(app, *i)
-                    && dock_edge(app, *i) == edge
-                    && carried != Some(*i)
+                // v213 (DOCK-HOLD): NO carried exclusion — the carried
+                // window keeps painting its slot so nothing re-flows
+                // until the drop decides.
+                win_visible(app, *i) && is_docked(app, *i) && dock_edge(app, *i) == edge
             })
             .collect();
         ids.sort_by_key(|i| dock_order(app, *i));
@@ -26338,7 +26382,10 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
         // state the generic owner cannot host). Drawing them here too
         // painted every floating dynamic window TWICE (head probe:
         // body galley x2), one copy fighting the owner for the rect.
-        if i < 4 && win_visible(app, i) && (!is_docked(app, i) || carried == Some(i)) {
+        if i < 4 && win_visible(app, i) && !is_docked(app, i) {
+            // v213: a carried DOCKED primary is painted by the dock pass
+            // above; it must never ghost through draw_float (which used to
+            // write the ghost's rect into the window's docked config rect).
             draw_float(ui, app, i);
         }
     }
@@ -26404,6 +26451,51 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                         );
                     }
                 }
+            }
+            // v213 (DOCK-HOLD): the carried window stays IN its slot, so
+            // the cursor carries its own lightweight preview: an accent
+            // title chip riding next to the pointer; while still off any
+            // drop target, a thin accent ring marks the source slot as
+            // "in flight". Both strokes ride width 1.0 so they never
+            // impersonate the predicted-slot ghost (pinned at > 1.0).
+            if is_docked(app, ci) {
+                let p = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("dock-carry"),
+                ));
+                let on_target = merge_host_hit(app, pt, ci).is_some()
+                    || snap_zone(vp, pt).is_some();
+                let dr = app.dock_rects[ci];
+                if !on_target && dr[2] > 8.0 {
+                    p.rect_stroke(
+                        egui::Rect::from_min_max(
+                            egui::pos2(dr[0], dr[1]),
+                            egui::pos2(dr[0] + dr[2], dr[1] + dr[3]),
+                        ),
+                        3.0,
+                        egui::Stroke::new(1.0, crate::kit::ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let fid = ui.style().text_styles[&egui::TextStyle::Small].clone();
+                let galley = p.layout_no_wrap(win_title(app, ci), fid, crate::kit::ACCENT);
+                let csz = galley.size() + egui::vec2(12.0, 6.0);
+                let mut cmin = pt + egui::vec2(12.0, 16.0);
+                if cmin.x + csz.x > vp.max.x - 4.0 {
+                    cmin.x = (pt.x - csz.x - 12.0).max(vp.min.x + 4.0);
+                }
+                if cmin.y + csz.y > vp.max.y - 4.0 {
+                    cmin.y = (pt.y - csz.y - 16.0).max(vp.min.y + 4.0);
+                }
+                let chip = egui::Rect::from_min_size(cmin, csz);
+                p.rect_filled(chip, 3.0, COL_CARRY_CHIP);
+                p.rect_stroke(
+                    chip,
+                    3.0,
+                    egui::Stroke::new(1.0, crate::kit::ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+                p.galley(chip.min + egui::vec2(6.0, 3.0), galley, crate::kit::ACCENT);
             }
         }
     }
@@ -78892,4 +78984,330 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v211drag"));
     }
+
+    // ==================== v213 (DOCK-HOLD) pins ====================
+    // Dragging a DOCKED window must NOT re-flow the dock nor corrupt its
+    // config rect: the layout freezes while held, a title chip rides the
+    // pointer, and only the RELEASE docks/re-orders/floats. Pre-v213 the
+    // carry instantly ghosted the window through draw_float, and that
+    // live ghost rect was written back into the window's docked config
+    // rect every frame (probe: MIDI BINDINGS 375x235 -> 340x153 per
+    // carry) — the "cannot expand / fake float" report, card t_ef7f5094.
+
+    /// One probe frame at a held `pt` while a carry is live: returns the
+    /// ACCENT-stroked rects split by stroke width (predicted-slot/merge
+    /// ghosts stroke at 2.0; the carry chip + source ring ride 1.0 by
+    /// design), plus centers of every exact-`needle` galley painted.
+    fn v213_carry_probe(
+        app: &mut App,
+        ctx: &egui::Context,
+        held: egui::Pos2,
+        needle: &str,
+    ) -> (Vec<egui::Rect>, Vec<egui::Rect>, Vec<egui::Pos2>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            events: vec![moved(held), btn(held, egui::PointerButton::Primary, true)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut thick = Vec::new();
+        let mut thin = Vec::new();
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    if r.stroke.color == crate::kit::ACCENT {
+                        if r.stroke.width > 1.0 {
+                            thick.push(r.rect);
+                        } else if r.stroke.width == 1.0 {
+                            thin.push(r.rect);
+                        }
+                    }
+                }
+                egui::epaint::Shape::Text(t) => {
+                    if t.galley.text() == needle {
+                        let local = t.galley.rect;
+                        texts.push(t.pos + (local.center() - local.min));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        (thick, thin, texts)
+    }
+
+    /// Plain 853-viewport probe: centers of exact-`needle` galleys,
+    /// pointer parked in the top-right corner (hits no row hover).
+    fn v213_galleys(app: &mut App, ctx: &egui::Context, needle: &str) -> Vec<egui::Pos2> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            events: vec![moved(egui::pos2(1430.0, 5.0))],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let hits = out
+            .shapes
+            .iter()
+            .filter_map(|cs| {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    if t.galley.text() == needle {
+                        let local = t.galley.rect;
+                        return Some(t.pos + (local.center() - local.min));
+                    }
+                }
+                None
+            })
+            .collect();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        hits
+    }
+
+    #[test]
+    fn v213_dock_carry_holds_layout() {
+        let mut app = headless_app("v213hold");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            is_docked(&app, 1) && dock_edge(&app, 1) == 2,
+            "BINDINGS starts docked on the bottom edge"
+        );
+        // Settle first: MASTER OUT registers its right-edge dock a frame
+        // or two after boot, which re-shares the bottom strip once (a boot
+        // compromise, not a carry effect — measure after it lands).
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let pre_rects: Vec<[f32; 4]> = (0..4).map(|i| app.dock_rects[i]).collect();
+        let pre_pocket = app.side_wins.binds;
+        let pre_dock = app.side_wins.dock;
+        let h = pre_rects[1];
+        let from = egui::pos2(h[0] + 30.0, h[1] + 12.0);
+        frame(&mut app, &ctx, vec![moved(from)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
+        );
+        assert_eq!(
+            app.free_drag.map(|(i, _)| i),
+            Some(1),
+            "press arms the carry (unchanged v37/v43 state semantics)"
+        );
+        let mid = egui::pos2(700.0, 400.0);
+        frame(&mut app, &ctx, vec![moved(mid)]);
+        // The dock is FROZEN mid-carry: every slot exactly where it was.
+        for i in 0..4usize {
+            assert!(
+                (0..4).all(|k| (app.dock_rects[i][k] - pre_rects[i][k]).abs() < 0.5),
+                "slot {i} re-flowed mid-carry: {:?} -> {:?}",
+                pre_rects[i],
+                app.dock_rects[i]
+            );
+        }
+        // The carried window's config rect is UNTOUCHED (pre-v213 the
+        // pointer ghost overwrote it live — the shrink ratchet).
+        assert_eq!(app.side_wins.binds, pre_pocket, "pocket rect corrupted mid-carry");
+        assert_eq!(app.side_wins.dock, pre_dock, "dock table mutated mid-carry");
+        // Cursor preview paints: chip near the pointer, ring on the still
+        // -held source slot, and NO predicted-slot ghost off-band.
+        let (thick, thin, texts) = v213_carry_probe(&mut app, &ctx, mid, "MIDI BINDINGS");
+        assert!(thick.is_empty(), "no slot ghost off-band: {thick:?}");
+        assert_eq!(texts.len(), 2, "header + cursor chip: {texts:?}");
+        let d = |c: &egui::Pos2| (*c - mid).length();
+        let mut ts = texts.clone();
+        ts.sort_by(|a, b| d(a).partial_cmp(&d(b)).unwrap());
+        assert!(d(&ts[0]) < 120.0, "chip rides the pointer: {texts:?}");
+        assert!(d(&ts[1]) > 150.0, "the header stayed in its slot: {texts:?}");
+        let ring = thin.iter().any(|r| {
+            (r.min.x - h[0]).abs() < 1.5
+                && (r.min.y - h[1]).abs() < 1.5
+                && (r.width() - h[2]).abs() < 1.5
+                && (r.height() - h[3]).abs() < 1.5
+        });
+        assert!(ring, "source-slot ring on the carried dock rect: thin={thin:?}");
+    }
+
+    #[test]
+    fn v213_release_mid_screen_snaps_back_clean() {
+        let mut app = headless_app("v213back");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let pre_pocket = app.side_wins.binds;
+        let pre_dock = app.side_wins.dock;
+        let h = app.dock_rects[1];
+        let from = egui::pos2(h[0] + 30.0, h[1] + 12.0);
+        frame(&mut app, &ctx, vec![moved(from)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
+        );
+        let mid = egui::pos2(700.0, 400.0);
+        frame(&mut app, &ctx, vec![moved(mid)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(mid, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // v44 R3: a docked-start carry released off-band RETURNS to slot —
+        // and post-v213 it lands byte-identical (pre-v213 this release
+        // silently re-sized the window: probe 375x235 -> 340x153).
+        assert!(app.free_drag.is_none(), "carry ended");
+        assert!(is_docked(&app, 1), "mid-screen release stayed docked");
+        assert_eq!(app.side_wins.dock, pre_dock, "dock table unchanged");
+        assert_eq!(
+            app.side_wins.binds, pre_pocket,
+            "pocket byte-identical (no ghost-frame write-back)"
+        );
+    }
+
+    #[test]
+    fn v213_release_edge_reorders() {
+        let mut app = headless_app("v213edge");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            is_docked(&app, 0) && dock_edge(&app, 0) == 0,
+            "RACK starts docked left"
+        );
+        let h = app.dock_rects[0];
+        let from = egui::pos2(h[0] + 30.0, h[1] + 12.0);
+        frame(&mut app, &ctx, vec![moved(from)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
+        );
+        let dst = egui::pos2(1380.0, 300.0); // right snap band
+        frame(&mut app, &ctx, vec![moved(egui::pos2(700.0, 300.0))]);
+        frame(&mut app, &ctx, vec![moved(dst)]);
+        let (thick, _thin, _t) = v213_carry_probe(&mut app, &ctx, dst, "ASSET RACK");
+        assert_eq!(thick.len(), 1, "exactly one predicted slot: {thick:?}");
+        let g = thick[0];
+        // The slot hugs the RIGHT border at the real edge-strip width
+        // (mixer + MASTER OUT make the default right strip 560 wide) and
+        // is a sized share inside the band, never the whole band.
+        assert!(
+            g.max.x > 1435.0 && g.width() > 150.0 && g.width() < 700.0,
+            "right-edge slot hugs the border: {g:?}"
+        );
+        assert!(
+            g.min.y > 44.0 && g.max.y < 853.0 && g.height() > 100.0 && g.height() < 700.0,
+            "sized slot inside the band: {g:?}"
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(dst, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            is_docked(&app, 0) && dock_edge(&app, 0) == 1,
+            "released over the right edge -> re-docked right"
+        );
+        // (The right edge stacks MIXER + MASTER OUT by default: the drop
+        // at y=300 lands BETWEEN them — rank 1 — exactly where the ghost
+        // painted, which the next assert cross-checks.)
+        assert_eq!(dock_order(&app, 0), 1, "inserted at the drop rank");
+        assert_eq!(dock_order(&app, 3), 0, "the mixer keeps the outer slot");
+        assert!(app.dock_rects[0][2] > 8.0, "rack painted in its new slot");
+        // The landed slot shares the ghost's X-band (the edge strip). Its
+        // ALONG extent differs from the preview: `dock_slot_rect` predates
+        // v98's proportional fair-share (its loop comment claims an
+        // equality the paint side moved away from) — a PRE-EXISTING
+        // looseness, flagged as a follow-up; the drop rank itself is
+        // asserted exactly above.
+    }
+
+    #[test]
+    fn v213_bindings_grows_via_divider_keeps_content() {
+        let mut app = headless_app("v213grow");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        // Five bound-control rows push the BINDINGS body taller than the
+        // bottom strip: the tail clips (v44 body doctrine) until the user
+        // GROWS the strip — and the growth must persist (v98 contract).
+        for i in 0..5u8 {
+            app.value_binds.push(crate::config::ValueBind {
+                target: crate::automation::TARGET_TRACK_VOL.to_string(),
+                track: 0,
+                bind: crate::midi::MidiBind { ty: 1, ch: 0, d1: 20 + i },
+                kind: 0,
+                lo: 0,
+                hi: 127,
+            });
+        }
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            is_docked(&app, 1) && dock_edge(&app, 1) == 2,
+            "BINDINGS on the default bottom strip"
+        );
+        let before = app.dock_rects[1];
+        // Rows below the window (clipped) also fall below the 853-px
+        // viewport, where egui culls them from the paint — the visible
+        // count in the REAL viewport is the honest clip metric.
+        let rows = v213_galleys(&mut app, &ctx, "relearn");
+        assert!(
+            rows.len() < 5,
+            "tail rows clipped before growth: only {}/5 inside the view",
+            rows.len()
+        );
+        // Drag the bottom strip's TOP divider up — the same handle the
+        // user grabs to expand the window (v32 recipe).
+        let strip_top = app.dock_rects[1][1].min(app.dock_rects[2][1]);
+        assert!(strip_top > 100.0, "bottom strip visible: {strip_top}");
+        let x = ctx.viewport_rect().center().x;
+        drag_pt(
+            &mut app,
+            &ctx,
+            egui::pos2(x, strip_top - 3.0),
+            egui::pos2(x, strip_top - 260.0),
+        );
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let after = app.dock_rects[1];
+        assert!(
+            after[3] > before[3] + 40.0,
+            "BINDINGS window grew via the divider: {} -> {}",
+            before[3],
+            after[3]
+        );
+        assert!(
+            app.side_wins.binds[3] > before[3] + 40.0,
+            "the grown height PERSISTS (side_wins.binds[3] = {})",
+            app.side_wins.binds[3]
+        );
+        let rows = v213_galleys(&mut app, &ctx, "relearn");
+        assert_eq!(
+            rows.len(),
+            5,
+            "content scaled: all five rows now inside the grown window"
+        );
+        assert!(
+            rows.iter().all(|p| p.y > after[1] && p.y < after[1] + after[3]),
+            "all rows sit INSIDE the grown dock rect: {rows:?} vs {after:?}"
+        );
+    }
+
 }
