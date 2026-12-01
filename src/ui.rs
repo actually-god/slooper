@@ -79028,11 +79028,9 @@ mod tests {
                         }
                     }
                 }
-                egui::epaint::Shape::Text(t) => {
-                    if t.galley.text() == needle {
-                        let local = t.galley.rect;
-                        texts.push(t.pos + (local.center() - local.min));
-                    }
+                egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                    let local = t.galley.rect;
+                    texts.push(t.pos + (local.center() - local.min));
                 }
                 _ => {}
             }
@@ -79109,11 +79107,10 @@ mod tests {
         let mid = egui::pos2(700.0, 400.0);
         frame(&mut app, &ctx, vec![moved(mid)]);
         // The dock is FROZEN mid-carry: every slot exactly where it was.
-        for i in 0..4usize {
+        for (i, &pre) in pre_rects.iter().enumerate() {
             assert!(
-                (0..4).all(|k| (app.dock_rects[i][k] - pre_rects[i][k]).abs() < 0.5),
-                "slot {i} re-flowed mid-carry: {:?} -> {:?}",
-                pre_rects[i],
+                (0..4).all(|k| (app.dock_rects[i][k] - pre[k]).abs() < 0.5),
+                "slot {i} re-flowed mid-carry: {pre:?} -> {:?}",
                 app.dock_rects[i]
             );
         }
