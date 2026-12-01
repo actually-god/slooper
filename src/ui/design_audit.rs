@@ -315,6 +315,7 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "Color32::from_gray(120),", 2), // drift filed to ts-022 follow-up (t_2076e182 audit)
     ("ui.rs", "Color32::from_gray(140)", 1), // single-site disabled-row tint; frozen not tokenized (one site), token candidate noted in audit report
     ("ui.rs", "Color32::from_gray(140),", 4), // drift filed to v174/ts-022 filed (t_2076e182 audit)
+    ("ui.rs", "RichText::new(format!(\"+{n}\")).small().color(Color32::from_gray(140)),", 1), // v218 card t_53082dbc: chain "+N" overflow chip — same disabled-row tint family as the two lines above
     ("ui.rs", "Color32::from_gray(150),", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
     ("ui.rs", "Color32::from_gray(160)", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
     ("ui.rs", "Color32::from_gray(160),", 1), // drift filed to v174/ts-022 filed (t_2076e182 audit)
@@ -441,7 +442,24 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const SYNTH_WIN_DEF_H: f32 = 430.0;", 1), // v180 card t_bd658af5 synth-window default size home (values frozen by v180_synth_win_default_home)
     ("ui.rs", "const SAMPLER_WIN_DEF_W: f32 = 1150.0;", 1), // v180 card t_bd658af5 synth-window default size home (values frozen by v180_synth_win_default_home)
     ("ui.rs", "const SAMPLER_WIN_DEF_H: f32 = 520.0;", 1), // v180 card t_bd658af5 synth-window default size home (values frozen by v180_synth_win_default_home)
-    ("ui.rs", "const MIX_STRIP_CONTENT_W: f32 = 375.0;", 1), // v184 card t_ef31d00d mixer strip natural-width home (probe-measured 361.6+chip; clamp floor for the dock horizontal scroller)
+    ("ui.rs", "const MIX_STRIP_CONTENT_W: f32 = 296.0;", 1), // v218 card t_53082dbc MIX-DENSE: probe-proof natural width at the 296pt floor (was v184's 375 = 444 with fold retired); clamp floor for the dock horizontal scroller. Row-law homes: MIX_STRIP_ROW_MIN_H/MAX/GAP + MIX_STRIP_SYNTH_W in the same const block.
+    ("ui.rs", "const MIX_STRIP_COL_GAP: f32 = 3.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_FX_W: f32 = 18.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_GAP_MAX: f32 = 10.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_GAP_MIN: f32 = 4.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_GUI_W: f32 = 26.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_LANE_W: f32 = 16.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_MUTE_W: f32 = 38.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_NAME_W: f32 = 56.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_POLY_W: f32 = 38.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_REC_W: f32 = 40.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_RESET_W: f32 = 15.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_ROUTE_W: f32 = 38.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_ROW_MAX_H: f32 = 26.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_ROW_MIN_H: f32 = 15.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_SC_W: f32 = 24.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_SRC_W: f32 = 12.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_SYNTH_W: f32 = 56.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_COL_FH_TOP: f32 = 82.0;", 1), // v184 top home; v215 (t_0a148554) 60->82: one SOLO cell row joins the mix-page row stack (uniform with the dock strips' v109 stack — the v184 probe law keeps the fader height viewport-invariant)
     ("ui.rs", "const MIX_COL_FH_RESERVE: f32 = 180.0;", 1), // v204 card t_fa57df56: +22 SC row (sidechain popup joins the parity row family); v197 card t_ccd5ffbe: v184 reserve 140 + 18px Route row under the column fader (mix page parity row); v184 card t_ef31d00d
     ("ui.rs", "const BEND_LANE_H: f32 = 46.0;", 1), // lane geometry home (filed to ts-022 follow-up)

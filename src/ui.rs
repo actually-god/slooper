@@ -29149,7 +29149,49 @@ const MIX_COL_GAP: f32 = 8.0;
 /// tail into view instead of silently dropping it (the v30 horizontal
 /// clip trap). Dock horizontal clamp = this minus the panel width; at
 /// the comfortable 390 default the clamp is 0 and nothing changes.
-const MIX_STRIP_CONTENT_W: f32 = 375.0;
+/// v218 (MIX-DENSE): 375 -> 296. The header row had grown past the
+/// floor (true natural ≈444 after v215's SOLO: "+", "-" and the counter
+/// were SILENTLY DROPPED at the 390 default — the v30 trap the floor
+/// exists to prevent, firing because the const went stale). v218 splits
+/// the row load (lane ops + counter to the tail row, checkbox cluster
+/// to 16pt toggle buttons, chip painted inside the name frame) so the
+/// widest row fits a 296pt natural width PROBE-MEASURED at worst-case
+/// content (synth slot + GUI + both badges + +/- + counter).
+const MIX_STRIP_CONTENT_W: f32 = 296.0;
+/// v218 (MIX-DENSE): the strip fills ANY height with no dead band:
+/// 6 rows (header / vol / gain / pan / chain / tail); row_h = clamp((h -
+/// 5*GAP_MIN)/6, MIN, MAX), leftover becomes uniform gaps (capped
+/// GAP_MAX; taller strips center). At the 96pt floor this yields row_h
+/// ~15pt — every control paints at the floor, which is what retired the
+/// "… more" fold (R1).
+const MIX_STRIP_ROW_MIN_H: f32 = 15.0;
+const MIX_STRIP_ROW_MAX_H: f32 = 26.0;
+const MIX_STRIP_GAP_MIN: f32 = 4.0;
+const MIX_STRIP_GAP_MAX: f32 = 10.0;
+/// v218: horizontal cell gap INSIDE a strip row (tighter than the
+/// vertical row gap; the probe budget is the law: header =
+/// name+REC+5 sources+mute+solo, tail = synth+Route+SC+badges+lane+-
+/// readout — both rows' worst case must fit MIX_STRIP_CONTENT_W,
+/// pinned by v218_strip_natural_width_296).
+const MIX_STRIP_COL_GAP: f32 = 3.0;
+/// v218 single-home cell widths of the strip rows (buttons reserve
+/// slots — v32 no-reflow law).
+const MIX_STRIP_NAME_W: f32 = 56.0;
+const MIX_STRIP_REC_W: f32 = 40.0;
+const MIX_STRIP_SRC_W: f32 = 12.0;
+const MIX_STRIP_MUTE_W: f32 = 38.0; // mute and solo ride equal cells
+const MIX_STRIP_FX_W: f32 = 18.0;
+const MIX_STRIP_ROUTE_W: f32 = 38.0;
+const MIX_STRIP_SC_W: f32 = 24.0;
+const MIX_STRIP_GUI_W: f32 = 26.0;
+const MIX_STRIP_LANE_W: f32 = 16.0;
+const MIX_STRIP_RESET_W: f32 = 15.0;
+const MIX_STRIP_POLY_W: f32 = 38.0;
+/// v218: reserved slot of the strip synth chip ("♪ <name>"): the button
+/// re-sizes with its label would reflow every neighbour (v32 law), so
+/// long device names clip inside this slot (v87 pre-paint probe +
+/// full-identity hover, unchanged).
+const MIX_STRIP_SYNTH_W: f32 = 56.0;
 /// v184: fixed flow rows ABOVE the mix-page faders (probe: EXACTLY 60.0
 /// pt at every viewport height — headers + rec/mute row + labels +
 /// spacing) and the v99 reserve BELOW them. The fader budget becomes
@@ -29774,10 +29816,10 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // a mixer concern and BOTH mixer surfaces share the ONE renderer).
     // A fixed row: the column's fader budget accounts for it via the
     // v197 MIX_COL_FH_RESERVE bump, so nothing below the faders clips.
-    route_row(ui, app, t);
+    route_row(ui, app, t, 18.0);
     // v204 (MIX-SC-2): sidechain row under Route — the SAME popup family
     // as the dock strips (one renderer, no drift); reserve bumped with it.
-    sc_row(ui, app, t);
+    sc_row(ui, app, t, 18.0);
     // Geometry for pins (index = track; the v63 SeGeom pattern).
     app.mix_geom.head.push(head.rect);
     app.mix_geom.fader.push(rv.rect);
@@ -30112,38 +30154,41 @@ fn route_popup(resp: &egui::Response, app: &mut App, t: usize) {
 /// the `Route` button plus the `R<n>` fan-out badge when the set is
 /// non-default (§ 10: visible at a glance; the badge hover lists the
 /// destinations in full).
-fn route_row(ui: &mut egui::Ui, app: &mut App, t: usize) {
-    ui.horizontal(|ui| {
-        let btn = ui.small_button("Route").on_hover_text(route_hover(app, t));
-        // Popup::menu manages the open state from the response and MUST
-        // be allocated every frame (the `… more` fold pattern) — gating
-        // it behind btn.clicked() would tear the Area down on the very
-        // next frame and no item would ever live long enough to click.
-        route_popup(&btn, app, t);
-        if let Some((_, badge)) = route_badge(app, t) {
-            ui.add(egui::Label::new(
-                RichText::new(badge)
-                    .monospace()
-                    .strong()
-                    .color(crate::kit::Kit::of(ui.visuals()).accent),
-            ))
-            .on_hover_text(route_hover(app, t));
-        }
-    });
+fn route_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
+    ui.horizontal(|ui| route_row_in(ui, app, t, h));
 }
 
-/// v197 (MIX-RT-2): the compact fold of `route_row` for strips that
-/// cannot afford a whole row — the badge doubles as the button (its label
-/// keeps the at-a-glance law even folded); opens the SAME popup.
-fn route_compact(ui: &mut egui::Ui, app: &mut App, t: usize) {
-    let label = route_badge(app, t)
-        .map(|(_, b)| b)
-        .unwrap_or_else(|| "R".to_string());
+/// v218 (MIX-DENSE): the body of `route_row` rendered DIRECTLY into the
+/// given ui — the strip's tail row flows Route+badge inline without a row
+/// of their own (one renderer for both mixer surfaces holds: the mix
+/// column still gets the row wrapper above).
+fn route_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     let btn = ui
-        .small_button(RichText::new(label).monospace())
+        .add_sized(
+            [MIX_STRIP_ROUTE_W, h],
+            egui::Button::new(RichText::new("Route").small()),
+        )
         .on_hover_text(route_hover(app, t));
-    route_popup(&btn, app, t); // every-frame allocation (see route_row)
+    // Popup::menu manages the open state from the response and MUST
+    // be allocated every frame (the `… more` fold pattern) — gating
+    // it behind btn.clicked() would tear the Area down on the very
+    // next frame and no item would ever live long enough to click.
+    route_popup(&btn, app, t);
+    if let Some((_, badge)) = route_badge(app, t) {
+        ui.add(egui::Label::new(
+            RichText::new(badge)
+                .monospace()
+                .strong()
+                .color(crate::kit::Kit::of(ui.visuals()).accent),
+        ))
+        .on_hover_text(route_hover(app, t));
+    }
 }
+
+// v218 (MIX-DENSE): `route_compact` RETIRED — the five-row law paints the
+// full Route control on EVERY strip including the 96pt floor, so the
+// height-driven compact tier (v197) has no reachable state left. The
+// at-a-glance badge law now holds UNCONDITIONALLY.
 
 // ---- v204 (MIX-SC-2): the SC popup family — the track-level sidechain ----
 // editor, relocated from the MIXER CHAIN window (an effects-window editor
@@ -30339,31 +30384,31 @@ fn sc_popup(resp: &egui::Response, app: &mut App, t: usize) {
 
 /// v204: the SC row of a mixer strip / mix-page column (full-height tier;
 /// the route_row counterpart).
-fn sc_row(ui: &mut egui::Ui, app: &mut App, t: usize) {
-    ui.horizontal(|ui| {
-        let btn = ui.small_button("SC").on_hover_text(sc_hover(app, t));
-        sc_popup(&btn, app, t); // every-frame allocation (see route_row)
-        if let Some(badge) = sc_badge(app, t) {
-            ui.add(egui::Label::new(
-                RichText::new(badge)
-                    .monospace()
-                    .strong()
-                    .color(crate::kit::Kit::of(ui.visuals()).accent),
-            ))
-            .on_hover_text(sc_hover(app, t));
-        }
-    });
+fn sc_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
+    ui.horizontal(|ui| sc_row_in(ui, app, t, h));
 }
 
-/// v204: the compact fold of `sc_row` — the badge doubles as the button
-/// (route_compact precedent), opening the SAME popup.
-fn sc_compact(ui: &mut egui::Ui, app: &mut App, t: usize) {
-    let label = sc_badge(app, t).unwrap_or_else(|| "SC".to_string());
+/// v218 (MIX-DENSE): the body of `sc_row` rendered DIRECTLY into the
+/// given ui (route_row_in precedent — the strip's tail row flows it
+/// inline; one renderer for both surfaces).
+fn sc_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     let btn = ui
-        .small_button(RichText::new(label).monospace())
+        .add_sized([MIX_STRIP_SC_W, h], egui::Button::new(RichText::new("SC").small()))
         .on_hover_text(sc_hover(app, t));
     sc_popup(&btn, app, t); // every-frame allocation (see route_row)
+    if let Some(badge) = sc_badge(app, t) {
+        ui.add(egui::Label::new(
+            RichText::new(badge)
+                .monospace()
+                .strong()
+                .color(crate::kit::Kit::of(ui.visuals()).accent),
+        ))
+        .on_hover_text(sc_hover(app, t));
+    }
 }
+
+// v218 (MIX-DENSE): `sc_compact` RETIRED — the SC row is unconditional
+// on every strip (route_compact precedent, same law).
 
 /// v204 (MIX-SC-2): contents of a per-instance (chain-slot) SC popup —
 /// what THIS effect listens to. Empty = the track's sidechain row (the
@@ -30450,30 +30495,54 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     }
     let nl = app.arr.tracks[t].lanes.len();
     let clips: usize = app.arr.tracks[t].lanes.iter().map(|l| l.clips.len()).sum();
+    // v218 (MIX-DENSE): the row law fills the strip with NO dead band:
+    // header / vol / gain / pan / tail, +1 conditional chain row when
+    // slots are loaded (see the const home). The old room/92/70 ladder
+    // and the "… more" fold are RETIRED — every control paints on
+    // EVERY strip, at the 96pt floor too (AC: none tooltip-only).
+    let sh_h = strip_rect.height();
+    let rows = 6.0;
+    let row_h = ((sh_h - (rows - 1.0) * MIX_STRIP_GAP_MIN) / rows)
+        .clamp(MIX_STRIP_ROW_MIN_H, MIX_STRIP_ROW_MAX_H);
+    let gap = ((sh_h - rows * row_h) / (rows - 1.0)).clamp(0.0, MIX_STRIP_GAP_MAX);
+    let used = rows * row_h + (rows - 1.0) * gap;
+    let pad = ((sh_h - used) * 0.5).max(0.0);
+    if pad > 0.5 {
+        ui.allocate_space(egui::vec2(0.0, pad));
+    }
+    ui.spacing_mut().item_spacing.y = gap;
+    // v218: egui floors sliders at spacing.interact_size.y (18pt) no
+    // matter what add_sized asks for — inside a 6-row strip the floor
+    // alone overflows the 96pt strip. Lower the floor to the row.
+    ui.spacing_mut().interact_size.y = row_h;
+
+    // --- R1: identity + record + monitoring ---
     ui.horizontal(|ui| {
-        // v59: when the track has a default clip color, a 7px chip leads
-        // the header (same square as the v58 lane-tag chip). Unset = no
-        // chip, no layout shift — the strip geometry pins never see it.
+        ui.spacing_mut().item_spacing.x = MIX_STRIP_COL_GAP;
+        // v59 -> v218: the default-clip-color chip is painted INSIDE the
+        // name frame's leading edge (mix-page v56 method) — no leading
+        // gutter pushes the row, and the chip never collides with text
+        // (add_sized centers the label; the chip rides empty padding).
         let chip = app
             .trk_color
             .get(t)
             .copied()
             .flatten()
             .and_then(|i| CLIP_PALETTE.get(i as usize).copied());
-        if let Some(sw) = chip {
-            let cr = egui::Rect::from_min_size(
-                ui.cursor().min + egui::vec2(0.0, 5.0),
-                egui::vec2(7.0, 7.0),
-            );
-            ui.painter().rect_filled(cr, 0.0, sw);
-            ui.allocate_space(egui::vec2(11.0, 16.0));
-        }
         let head = ui
-            .selectable_label(sel, txt)
+            .add_sized([MIX_STRIP_NAME_W, row_h], egui::Button::selectable(sel, txt))
             .on_hover_text(
                 "Click selects \u{b7} Ctrl+click adds/removes \u{b7} Shift+click a \
                  range \u{b7} right-click for the track menu (color)",
             );
+        if let Some(sw) = chip {
+            let hr = head.rect;
+            let cr = egui::Rect::from_min_size(
+                hr.min + egui::vec2(3.0, (hr.height() - 7.0) * 0.5),
+                egui::vec2(7.0, 7.0),
+            );
+            ui.painter().rect_filled(cr, 0.0, sw);
+        }
         if head.clicked() {
             let m = ui.input(|i| i.modifiers);
             app.select_track_click(t, m.command, m.shift);
@@ -30500,10 +30569,9 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             } else {
                 crate::kit::WARN
             }))
-            .small()
-            .min_size(egui::vec2(40.0, 0.0));
+            .small();
         if ui
-            .add(rec_btn)
+            .add_sized([MIX_STRIP_REC_W, row_h], rec_btn)
             .on_hover_text(
                 "Record: arms every ticked source (audio take, MIDI take, \
                  write automation) on this track at once; stop bounces the \
@@ -30518,52 +30586,78 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // across members). v171: the strip "G" checkbox is RETIRED — the
         // head menu carries join/leave for the whole selection, and the
         // v94 selection-join seam is the single entry point.
+        // v218 (MIX-DENSE): the source checkboxes are compact TOGGLE
+        // BUTTONS (14pt) — a checkbox box is wider than its glyph and
+        // reads weak gray on the dark strip; the selectable button
+        // carries the accent fill (state readable at a glance) and the
+        // hover texts are UNCHANGED. Mutability flows through a flag
+        // table because the loop owns the glyph/hover pairs.
         let mut src = app.rec_src[t];
-        let ac = ui
-            .checkbox(&mut src.audio, "a")
-            .on_hover_text(
+        let was_loop = src.loop_rec;
+        let mut sf = [src.audio, src.preview, src.loop_rec, src.midi, src.auto];
+        let mut src_chg = false;
+        for (k, &(g, hov)) in [
+            (
+                "a",
                 "AUDIO take: the take becomes an asset plus a clip at the \
                  playhead; recording over an occupied lane opens a child \
                  lane automatically",
-            );
-        let pc = ui
-            .checkbox(&mut src.preview, "p")
-            .on_hover_text(
+            ),
+            (
+                "p",
                 "PREVIEW take: bounces this track's PLAYBACK (its whole \
                  post-effects bus, exactly what it adds to the mix) to an \
                  audio asset — start the transport, play the MIDI through, \
                  press STOP: the take lands as 'preview-…' + a clip. \
                  Follows the transport; mutually exclusive with 'a'.",
-            );
-        let lc = ui
-            .checkbox(&mut src.loop_rec, "l")
-            .on_hover_text(
+            ),
+            (
+                "l",
                 "LOOP record: keep recording across every pass of the \
                  timeline loop — each pass commits as its own asset + clip \
                  stacked on child lanes, so passes ADD UP by playback. \
                  Stop (button or transport) ends the loop. Needs the LOOP \
                  button on; records the raw input like 'a'.",
-            );
-        let mc = ui
-            .checkbox(&mut src.midi, "m")
-            .on_hover_text(
+            ),
+            (
+                "m",
                 "MIDI take: captures every UNBOUND incoming MIDI message \
                  while the take runs; stop turns it into a MIDI asset + clip",
-            );
-        let xc = ui
-            .checkbox(&mut src.auto, "x")
-            .on_hover_text(
+            ),
+            (
+                "x",
                 "Write automation: every control MOVED during the take is \
                  captured; each control bounces to its own automation clip \
                  (track controls here; master controls go to the first \
                  armed track)",
-            );
-        if ac.changed() || pc.changed() || lc.changed() || mc.changed() || xc.changed() {
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if ui
+                .add_sized([MIX_STRIP_SRC_W, row_h], egui::Button::selectable(sf[k], g).small())
+                .on_hover_text(hov)
+                .clicked()
+            {
+                sf[k] = !sf[k];
+                src_chg = true;
+            }
+        }
+        if src_chg {
+            src.audio = sf[0];
+            src.preview = sf[1];
+            src.loop_rec = sf[2];
+            src.midi = sf[3];
+            src.auto = sf[4];
             app.rec_src[t] = src;
             // v52 R4: loop ("l") is the LINKED selector — while several
             // tracks are grouped, toggling it on one member sets it on all.
             let mut linked = 0usize;
-            if lc.changed() && app.rec_group.len() > 1 && app.rec_group.contains(&t) {
+            if src.loop_rec != was_loop
+                && app.rec_group.len() > 1
+                && app.rec_group.contains(&t)
+            {
                 linked = app.rec_group.len() - 1;
                 for &j in app.rec_group.iter() {
                     if j != t {
@@ -30608,10 +30702,9 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         }
         // v32: reserved slot — "on"↔"mute" must not move the strip.
         let mute_btn = egui::Button::new(if on { "on" } else { "mute" })
-            .small()
-            .min_size(egui::vec2(38.0, 0.0));
+            .small();
         let mute_resp = ui
-            .add(mute_btn)
+            .add_sized([MIX_STRIP_MUTE_W, row_h], mute_btn)
             .on_hover_text(
                 "While the transport runs, a muted track contributes nothing \
                  (its clips stay on the timeline). Right-click for automation.",
@@ -30641,10 +30734,9 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // soloed set"; mute still wins; keys/takes/stems never gated).
         let sol = app.backend.engine.track_solo(t);
         let solo_btn = egui::Button::selectable(sol, "solo")
-            .small()
-            .min_size(egui::vec2(38.0, 0.0));
+            .small();
         if ui
-            .add(solo_btn)
+            .add_sized([MIX_STRIP_MUTE_W, row_h], solo_btn)
             .on_hover_text(
                 "Solo: while ANY track is soloed, only soloed tracks reach \
                  the mix \u{b7} the mix plays their UNION (mute wins over \
@@ -30664,8 +30756,36 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 if sol { "unsoloed" } else { "soloed" }
             );
         }
+        // v218 (MIX-DENSE): the lane +/- and the clip/lane readout MOVED
+        // to the tail row — the header row at 296pt could not carry
+        // name+REC+sources+mute+solo+lane-ops (the old design overflowed
+        // into a 375/444 natural width precisely because of this).
+    });
+    // --- R2..R4: levels (single renderer with the mix columns) ---
+    level_row(ui, app, t, KIND_VOL, row_h);
+    level_row(ui, app, t, KIND_GAIN, row_h);
+    level_row(ui, app, t, KIND_PAN, row_h);
+    // --- R5: the chain row — FX window entry (ALWAYS present: it is the
+    // entry for the FIRST slot too) + one chip per loaded slot. Slots
+    // are a LIST: they flow while they fit and a "+N" chip (opens the
+    // chain window, hover names the hidden slots) replaces the tail, so
+    // the row can never hit the v30 silent-drop.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = MIX_STRIP_COL_GAP;
+        strip_fx_row(ui, app, t, row_h);
+    });
+    // --- R6: the tail row — synth entry + routing + SC + lane ops +
+    // readout. Worst-case width is the MIX_STRIP_CONTENT_W proof.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = MIX_STRIP_COL_GAP;
+        strip_synth_row(ui, app, t, row_h);
+        route_row_in(ui, app, t, row_h);
+        sc_row_in(ui, app, t, row_h);
         if ui
-            .small_button("+")
+            .add_sized(
+                [MIX_STRIP_LANE_W, row_h],
+                egui::Button::new(RichText::new("+").small()),
+            )
             .on_hover_text(
                 "Add a child lane \u{b7} stacked lanes play ADDITIVELY \
                  through the same instrument and effect chain",
@@ -30685,7 +30805,10 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             && ui
                 // v174 (TS-020): destructive (removes clips) → kit::DANGER
                 // text + its own explanation (v54 standard).
-                .small_button(RichText::new("-").color(crate::kit::DANGER))
+                .add_sized(
+                    [MIX_STRIP_LANE_W, row_h],
+                    egui::Button::new(RichText::new("-").color(crate::kit::DANGER).small()),
+                )
                 .on_hover_text(
                     "Remove the last child lane \u{2014} clips on it are \
                      removed with it (their assets stay in the rack)",
@@ -30704,82 +30827,13 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                  child lane, '-' removes the last one",
             );
     });
-    level_row(ui, app, t, KIND_VOL);
-    // v0.15 UI pass: a one-lane track is 96px tall — the old stack of six
-    // rows overflowed it and painted over the track below. Optional rows
-    // now ask for room first; the leftovers fold into a popup.
-    let room = ui.available_height();
-    if room >= 92.0 {
-        level_row(ui, app, t, KIND_GAIN);
-        level_row(ui, app, t, KIND_PAN);
-        strip_fx_row(ui, app, t);
-        strip_synth_row(ui, app, t);
-        // v197 (MIX-RT-2): routing row (§ 10). A strip that cannot afford
-        // a full row folds to the compact badge-button, which rides the
-        // synth row's tail — the badge keeps the at-a-glance law even
-        // folded, and the popup stays reachable at EVERY strip height.
-        if ui.available_height() >= 18.0 {
-            route_row(ui, app, t);
-        } else {
-            route_compact(ui, app, t);
-        }
-        // v204 (MIX-SC-2): the SC row rides directly under Route (§ 10) —
-        // same tiers: full row when there is room, compact badge-button
-        // when there is not (the (SC) at-a-glance law holds folded).
-        if ui.available_height() >= 18.0 {
-            sc_row(ui, app, t);
-        } else {
-            sc_compact(ui, app, t);
-        }
-    } else {
-        if room >= 70.0 {
-            level_row(ui, app, t, KIND_PAN);
-        }
-        if ui.available_height() >= 20.0 {
-            ui.horizontal(|ui| {
-                let more = ui.small_button("\u{2026} more").on_hover_text(
-                    "This strip is short \u{2014} click for gain, pan, FX and synth",
-                );
-                // v174 (TS-020): the popup hosts sliders + pickers — with
-                // the DEFAULT CloseOnClick the very first press inside
-                // dismisses it (the v47 TextEdit trap class), so a gain
-                // drag or FX click died half-done. Only clicks OUTSIDE
-                // close now.
-                egui::Popup::menu(&more)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| {
-                    level_row(ui, app, t, KIND_GAIN);
-                    level_row(ui, app, t, KIND_PAN);
-                    strip_fx_row(ui, app, t);
-                    strip_synth_row(ui, app, t);
-                    // v197 (MIX-RT-2): routing folds here too as an
-                    // inline section (nested popups cannot coexist) —
-                    // the items are the SAME shared renderer, so the
-                    // reachability floor holds at EVERY strip height.
-                    ui.separator();
-                    ui.label(RichText::new("Route").strong());
-                    route_items(ui, app, t);
-                    // v204 (MIX-SC-2): the SC editor folds here too —
-                    // same shared renderer, so the interaction language
-                    // and reachability floor hold at every strip height.
-                });
-                // v197 (MIX-RT-2): a mid-height strip (pan row shown)
-                // rides the compact badge-button right next to the fold —
-                // the at-a-glance law holds without stealing the row.
-                if room >= 70.0 {
-                    route_compact(ui, app, t);
-                    // v204: the SC badge-button joins the fold tail.
-                    sc_compact(ui, app, t);
-                }
-            });
-        }
-    }
 }
 
-/// FX-chain row of a mixer strip (also rendered inside the "more" menu).
-fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize) {
+/// FX-chain row of a mixer strip (v218: the conditional chain row; its
+/// slot chips carry the "+N" overflow cap — see `fx_buttons`).
+fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     if ui
-        .small_button("FX")
+        .add_sized([MIX_STRIP_FX_W, h], egui::Button::new(RichText::new("FX").small()))
         .on_hover_text(
             "This track's mixer chain: effects scripts and VST plugins in one ordered list",
         )
@@ -30787,14 +30841,18 @@ fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize) {
     {
         app.fx_window = Some(t);
     }
-    fx_buttons(ui, app, t);
+    fx_buttons(ui, app, t, h);
 }
 
-/// Synth-pick row of a mixer strip (also rendered inside the "more" menu).
+/// Synth entry of the mixer strip tail row (v218 MIX-DENSE).
 /// v17: the old ComboBox is gone — the ♪ chip opens the SYNTHS window
 /// (folder(s), kind-tagged list, border on the active synth), matching how
 /// the FX chip opens the chain window.
-fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize) {
+/// v218: the chip rides a RESERVED slot (`MIX_STRIP_SYNTH_W`) so the tail
+/// row's right-hand controls never jitter with device-name length; a name
+/// that overflows its slot is DETECTED PRE-PAINT (v87 rule) and fully
+/// named in the hover text.
+fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     // Per-track synthesizer for MIDI clips (default: bundled piano;
     // scanned VST instruments can be bound as "vst:<path>").
     let cur = app.track_synth[t].clone().unwrap_or_default();
@@ -30816,20 +30874,47 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize) {
     } else {
         cur.clone()
     };
-    // v174 (TS-020): a long device name must not vanish silently — the row
-    // is width-bound and egui truncates the label, so truncation is
-    // detected PRE-PAINT (v87 rule; kit::label_clipped is the single
-    // pre-paint home).
-    let label_txt = format!("\u{266a} {show}");
-    let avail = ui.available_width() - ui.spacing().button_padding.x * 2.0 - 2.0;
-    let cut = crate::kit::label_clipped(
-        ui,
-        &label_txt,
-        avail.max(12.0),
-        egui::TextStyle::Button,
-        Some(26.0),
+    // v174 (TS-020) -> v218: truncation is detected PRE-PAINT against the
+    // RESERVED SLOT (the single pre-paint home, kit::label_clipped).
+    let label_full = format!("\u{266a} {show}");
+    let avail = MIX_STRIP_SYNTH_W - ui.spacing().button_padding.x * 2.0 - 2.0;
+    // v218 (MIX-DENSE): the drawn label must FIT the reserved cell. The
+    // old code painted the FULL name and let egui wrap it inside a
+    // add_sized cell — at the 15pt floor a long name became a 29-row
+    // galley whose response rect dangled hundreds of points BELOW the
+    // strip (hover probes missed the control; the v174 base-hover pin
+    // caught it). Measure first, then single-line-truncate with an
+    // ellipsis; the hover always carries the full identity.
+    let mut label_txt = label_full.clone();
+    // Measure with the SAME style the chip paints (.small()) and the REAL
+    // cell height — a Button-style measurement over-reads height (17.5 vs
+    // 15) and truncated short names that fit perfectly at the 15pt floor.
+    let fits = |txt: &str, hmax: Option<f32>| -> bool {
+        !crate::kit::label_clipped(ui, txt, avail.max(12.0), egui::TextStyle::Small, hmax)
+    };
+    let cut = !fits(&label_txt, Some(h));
+    if cut {
+        let mut chars = label_full.chars().collect::<Vec<char>>();
+        loop {
+            let cand = {
+                let base: String = chars.iter().collect();
+                format!("{base}\u{2026}")
+            };
+            if fits(&cand, None) {
+                label_txt = cand;
+                break;
+            }
+            if chars.len() <= 1 {
+                label_txt = "\u{266a} \u{2026}".to_string();
+                break;
+            }
+            chars.pop();
+        }
+    }
+    let sr = ui.add_sized(
+        [MIX_STRIP_SYNTH_W, h],
+        egui::Button::new(RichText::new(label_txt).small()),
     );
-    let sr = ui.small_button(RichText::new(label_txt));
     let hover = if cut {
         format!("synth: {show} \u{2014} name cut by the strip edge \u{b7} click opens the synth picker")
     } else {
@@ -30854,7 +30939,9 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize) {
         } else {
             "Open this plugin's GUI (its parameters live inside it)"
         };
-        let gbtn = ui.small_button(label).on_hover_text(hover);
+        let gbtn = ui
+            .add_sized([MIX_STRIP_GUI_W, h], egui::Button::new(RichText::new(label).small()))
+            .on_hover_text(hover);
         if gbtn.clicked() {
             if is_vst {
                 app.toggle_synth_gui(t);
@@ -30888,10 +30975,9 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize) {
         } else {
             crate::kit::MODE_OFF
         }))
-        .small()
-        .min_size(egui::vec2(38.0, 0.0));
+        .small();
         if ui
-            .add(pbtn)
+            .add_sized([MIX_STRIP_POLY_W, h], pbtn)
             .on_hover_text(
                 "Synth mode: mono = every child lane feeds the track's ONE synth \
                  (default). poly = every child lane gets its OWN copy of this \
@@ -34192,7 +34278,7 @@ fn level_hover(kind: u8) -> &'static str {
     }
 }
 
-fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8) {
+fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
     let label = ["vol ", "gain", "pan "][kind as usize];
     let midi = match kind {
         KIND_VOL => app.trk_vol[i],
@@ -34203,13 +34289,15 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8) {
     let hover = level_hover(kind);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
+        // v218: slider height floor rides the row (see mixer_strip).
+        ui.spacing_mut().interact_size.y = h;
         // v0.15: the editable text box is GONE — right-click (slider OR
         // value) opens Set value / Create automation asset. Fixed-width
         // label + value columns keep every slider the same length, so the
         // three tracks of a strip line up (they never did with boxes whose
         // text made rows differ).
         ui.add_sized(
-            egui::vec2(30.0, 18.0),
+            egui::vec2(30.0, h),
             egui::Label::new(
                 RichText::new(if automated { "auto" } else { label })
                     .monospace()
@@ -34232,12 +34320,12 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8) {
         let before = v;
         let mut r = ui
             .add_sized(
-                egui::vec2(sw, 18.0),
+                egui::vec2(sw, h),
                 Slider::new(&mut v, 0..=127).show_value(false),
             )
             .on_hover_text(hover);
         let mut vr = ui.add_sized(
-            egui::vec2(52.0, 18.0),
+            egui::vec2(52.0, h),
             egui::Label::new(
                 RichText::new(if kind == KIND_PAN {
                     format!("{:>4}", pan_text(shown))
@@ -34343,7 +34431,10 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8) {
         }
         // Reset this strip straight to its "0" position.
         if ui
-            .small_button(RichText::new("0").monospace())
+            .add_sized(
+                [MIX_STRIP_RESET_W, h],
+                egui::Button::new(RichText::new("0").monospace()).small(),
+            )
             .on_hover_text(
                 [
                     "Reset volume to 0 dB",
@@ -34372,8 +34463,17 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8) {
 /// the exact "-inf"); pan maps -100..=100 -> 0..=127.
 /// One small chip per mixer-chain slot on the track header; clicking opens
 /// that slot's controls (script editor window; plugins open their own).
-fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize) {
+/// Chain-slot chips of the strip chain row. v218 (MIX-DENSE): the slots
+/// are a LIST, and lists may never hit the v30 silent-drop — each chip is
+/// measured against the room that is left; the first one that would not
+/// fit (together with everything after it) collapses into ONE "+N" chip
+/// whose hover names every hidden slot and whose click opens the chain
+/// window. Reachability never depends on strip width.
+fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize, h: f32) {
     let mut open_slot: Option<usize> = None;
+    let mut hidden: Vec<String> = Vec::new();
+    let small_font = ui.style().text_styles[&egui::TextStyle::Small].clone();
+    let chip_pad = ui.spacing().button_padding.x * 2.0 + 4.0;
     for (k, row) in app.fx_rows[i].clone().iter().enumerate() {
         let (label, ok) = match row {
             ChainRow::Script { stem, .. } => {
@@ -34406,17 +34506,52 @@ fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize) {
         } else {
             Color32::from_gray(140)
         };
+        // v218: measure-first list cap (see the doc above). The +26
+        // reserves room for the "+N" chip so it can never be the widget
+        // that overflows.
+        let chip_w = ui
+            .fonts_mut(|f| f.layout_no_wrap(label.clone(), small_font.clone(), Color32::WHITE))
+            .rect
+            .width()
+            + chip_pad;
+        if !hidden.is_empty() || ui.available_width() < chip_w + 26.0 {
+            hidden.push(label.clone());
+            continue;
+        }
         // v25: dead rows are visibly disabled (their click used to paint
         // nothing — the classic "button that does nothing").
+        // v218: exact cell (add_sized) — an unsized small chip would
+        // inflate the 15pt strip row by 3pt and push the tail row out
+        // of the 96pt floor. push_enabled keeps the v25 disabled look.
+        let chip_btn = egui::Button::new(RichText::new(label).small().color(color));
+        let chip_resp = if ok {
+            ui.add_sized([chip_w, h], chip_btn)
+        } else {
+            // Dead slot: keeps the v25 disabled look via add_enabled;
+            // a dead chain row is allowed its natural 18pt height.
+            ui.add_enabled(false, chip_btn)
+        };
+        if chip_resp.on_hover_text(hover).clicked() {
+            open_slot = Some(k);
+        }
+    }
+    if !hidden.is_empty() {
+        let n = hidden.len();
+        let names = hidden.join(", ");
         if ui
-            .add_enabled(
-                ok,
-                egui::Button::new(RichText::new(label).small().color(color)),
+            .add_sized(
+                [28.0, h],
+                egui::Button::new(
+                    RichText::new(format!("+{n}")).small().color(Color32::from_gray(140)),
+                ),
             )
-            .on_hover_text(hover)
+            .on_hover_text(format!(
+                "{n} more chain slot(s): {names} \u{b7} click opens the chain \
+                 window (every slot stays reachable there)"
+            ))
             .clicked()
         {
-            open_slot = Some(k);
+            app.fx_window = Some(i);
         }
     }
     if let Some(k) = open_slot {
@@ -41253,21 +41388,9 @@ mod tests {
         let ctx = egui::Context::default();
 
         frame(&mut app, &ctx, vec![]);
-        // v0.15: on the default short track the FX row folds into the
-        // "more" popup \u{2014} open it first, then take the chip.
-        let m = label_center(&mut app, &ctx, "\u{2026} more").expect("more button on the strip");
-        frame(&mut app, &ctx, vec![moved(m)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(m, egui::PointerButton::Primary, true)],
-        );
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(m, egui::PointerButton::Primary, false)],
-        );
-        let p = label_center(&mut app, &ctx, "FX").expect("FX chip in the more popup");
+        // v218 (MIX-DENSE): the chain row is unconditional on every strip
+        // — the FX chip is a direct real click, no fold popup in front.
+        let p = label_center(&mut app, &ctx, "FX").expect("FX chip on the strip");
         frame(&mut app, &ctx, vec![moved(p)]);
         frame(
             &mut app,
@@ -41484,19 +41607,8 @@ mod tests {
         let ctx = egui::Context::default();
 
         frame(&mut app, &ctx, vec![]);
-        let m = label_center(&mut app, &ctx, "\u{2026} more").expect("more button on the strip");
-        frame(&mut app, &ctx, vec![moved(m)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(m, egui::PointerButton::Primary, true)],
-        );
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(m, egui::PointerButton::Primary, false)],
-        );
-        let p = label_center(&mut app, &ctx, "FX").expect("FX chip in the more popup");
+        // v218 (MIX-DENSE): direct FX chip click (the fold popup is gone).
+        let p = label_center(&mut app, &ctx, "FX").expect("FX chip on the strip");
         frame(&mut app, &ctx, vec![moved(p)]);
         frame(
             &mut app,
@@ -41618,21 +41730,9 @@ mod tests {
         let ctx = egui::Context::default();
 
         frame(&mut app, &ctx, vec![]);
-        // v0.15: on the default short track the FX row folds into the
-        // "more" popup \u{2014} open it first, then take the chip.
-        let m = label_center(&mut app, &ctx, "\u{2026} more").expect("more button on the strip");
-        frame(&mut app, &ctx, vec![moved(m)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(m, egui::PointerButton::Primary, true)],
-        );
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(m, egui::PointerButton::Primary, false)],
-        );
-        let p = label_center(&mut app, &ctx, "FX").expect("FX chip in the more popup");
+        // v218 (MIX-DENSE): the chain row is unconditional on every strip
+        // — the FX chip is a direct real click, no fold popup in front.
+        let p = label_center(&mut app, &ctx, "FX").expect("FX chip on the strip");
         frame(&mut app, &ctx, vec![moved(p)]);
         frame(
             &mut app,
@@ -41764,15 +41864,12 @@ mod tests {
         Some((app, dir, home))
     }
 
-    /// v16 helper: open track 0's chain window through the real clicks
-    /// ("\u{2026} more" popup → "FX" chip).
+    /// v16 helper: open track 0's chain window through the real clicks.
+    /// v218 (MIX-DENSE): the "… more" popup hop is gone — the strip's
+    /// chain row carries the "FX" chip directly.
     fn v16_open_chain(app: &mut App, ctx: &egui::Context) {
         frame(app, ctx, vec![]);
-        let m = label_center(app, ctx, "\u{2026} more").expect("more button on the strip");
-        frame(app, ctx, vec![moved(m)]);
-        frame(app, ctx, vec![btn(m, egui::PointerButton::Primary, true)]);
-        frame(app, ctx, vec![btn(m, egui::PointerButton::Primary, false)]);
-        let p = label_center(app, ctx, "FX").expect("FX chip in the more popup");
+        let p = label_center(app, ctx, "FX").expect("FX chip on the strip");
         frame(app, ctx, vec![moved(p)]);
         frame(app, ctx, vec![btn(p, egui::PointerButton::Primary, true)]);
         frame(app, ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
@@ -44062,19 +44159,9 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         frame(&mut app, &ctx, vec![]);
-        let m = label_center(&mut app, &ctx, "\u{2026} more").expect("more button on the strip");
-        frame(&mut app, &ctx, vec![moved(m)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(m, egui::PointerButton::Primary, true)],
-        );
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(m, egui::PointerButton::Primary, false)],
-        );
-        let c = label_center(&mut app, &ctx, "\u{266a} piano").expect("synth chip in the popup");
+        // v218 (MIX-DENSE): the ♪ chip rides the strip tail row directly
+        // (the "… more" popup hop is gone).
+        let c = label_center(&mut app, &ctx, "\u{266a} piano").expect("synth chip on the strip");
         frame(&mut app, &ctx, vec![moved(c)]);
         frame(
             &mut app,
@@ -44205,6 +44292,12 @@ mod tests {
 
     /// Real window drag: grab a window's title bar and park it clear of
     /// the rack panel so rack rows and drop zone are both clickable.
+    /// v218 (MIX-DENSE) pin law: the needle must be the window's EXACT
+    /// title text — strip chips carry short labels ("\u{266a} sampler")
+    /// that collide with truncated needles, and dragging a chip parks
+    /// the window over the rack (its 1150pt body then steals every
+    /// press). Full titles ("\u{266a} sampler \u{b7} track 1") are
+    /// collision-free.
     fn park_window(app: &mut App, ctx: &egui::Context, title_needle: &str, to: egui::Vec2) {
         let title = galley_at(app, ctx, title_needle).expect("window title visible");
         let from = title.center();
@@ -45490,9 +45583,37 @@ mod tests {
         // Paint order in the mixer: master strip first, then track 1.
         let readout = format!("{:>5}", db_num(1.0));
         let hits = galleys_all(&mut app, &ctx, &readout);
-        let p = *hits
-            .get(1)
-            .unwrap_or_else(|| panic!("expected master + track-1 dB readouts, got {hits:?}"));
+        assert!(!hits.is_empty(), "dB readouts painted: {hits:?}");
+        // v218 (MIX-DENSE): vol AND gain readouts render "+0.0", and the
+        // strip shows all three rows at the floor — index-guessing the
+        // VOL hit is dead. Probe each hit: the one whose RMB menu binds
+        // track-1 volume is our control (menu open creates nothing).
+        let mut p = None;
+        for h in hits.iter() {
+            rmb(&mut app, &ctx, *h);
+            frame(&mut app, &ctx, vec![]);
+            let vol_menu = app
+                .value_menu
+                .as_ref()
+                .is_some_and(|(_, target, _, _)| target == crate::automation::TARGET_TRACK_VOL);
+            if vol_menu {
+                // The menu is STILL OPEN (clearing value_menu would close
+                // it and the probe could never reach the item).
+                click_label(&mut app, &ctx, "Create automation clip");
+                frame(&mut app, &ctx, vec![]);
+                let host1 = app.auto_edit.as_ref().is_some_and(|e| e.host == Some(1));
+                if host1 {
+                    p = Some(*h);
+                }
+            }
+            app.value_menu = None;
+            app.auto_edit = None;
+            frame(&mut app, &ctx, vec![]);
+            if p.is_some() {
+                break;
+            }
+        }
+        let p = p.expect("a track-1 VOL dB readout among the hits");
         let n0 = app.assets.len();
         rmb(&mut app, &ctx, p);
         frame(&mut app, &ctx, vec![]);
@@ -46173,10 +46294,37 @@ mod tests {
         app.add_fx_script(0, "spread");
         app.fx_window = Some(0);
         frame(&mut app, &ctx, vec![]);
-        let name = galley_at(&mut app, &ctx, "stereo spread").expect("chain row name painted");
-        let tag = galley_at(&mut app, &ctx, "[fx:st]").expect("stereo badge painted");
+        // v218 (MIX-DENSE): the strip tail row shows the chip label too
+        // (right dock, x > 600) — the chain WINDOW cascades left, so
+        // BOTH the name and the badge are taken from the window side
+        // (x < 600) to keep the comparison inside one window's row.
+        // The scripted instance instantiates async (probe-pump law):
+        // the badge appears a frame or two after the row name.
+        let mut tags = Vec::new();
+        for _ in 0..8 {
+            tags = galleys_all(&mut app, &ctx, "[fx:st]");
+            if !tags.is_empty() {
+                break;
+            }
+            frame(&mut app, &ctx, vec![]);
+        }
+        let name = *galleys_all(&mut app, &ctx, "stereo spread")
+            .iter()
+            .find(|p| p.x < 600.0)
+            .expect("chain row name painted (window side)");
+        assert!(!tags.is_empty(), "stereo badge painted");
+        let tag = *tags
+            .iter()
+            .filter(|p| p.x < 600.0)
+            .min_by(|a, b| {
+                (a.y - name.y)
+                    .abs()
+                    .partial_cmp(&(b.y - name.y).abs())
+                    .unwrap()
+            })
+            .expect("badge on the chain row");
         assert!(
-            (tag.center().y - name.center().y).abs() < 12.0,
+            (tag.y - name.y).abs() < 12.0,
             "badge shares the script's row ({tag:?} vs {name:?})"
         );
         // A mono script on the same track must NOT get the badge.
@@ -52606,9 +52754,12 @@ mod tests {
             let head = galley_centers(app, ctx, "Track 1", false)
                 .into_iter()
                 .find(|c| c.x > 1000.0)?;
+            // v218 (MIX-DENSE): lane ops moved from the header row to the
+            // strip tail (bottom of the strip, before any other strip's
+            // header) — same no-reflow law, new band.
             let plus = galley_centers(app, ctx, "+", true)
                 .into_iter()
-                .find(|c| c.x > 1000.0 && (c.y - head.y).abs() < 8.0)?;
+                .find(|c| c.x > 1000.0 && c.y > head.y + 8.0 && c.y < head.y + 200.0)?;
             Some(plus.x)
         };
         let at = |app: &mut App, ctx: &egui::Context, want: &str| -> Option<f32> {
@@ -66412,7 +66563,7 @@ mod tests {
         app.sample_rate = 44100;
         v90_set_map(&mut app, &[(k, 12, 127), (z, 19, 64), (s, 26, 100)]);
         v90_open(&mut app, &ctx);
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         // Settle (v82 law), then read the row '×' centers top-down.
         let mut xs = v135_xs(&mut app, &ctx);
         let ys = v135_xs(&mut app, &ctx);
@@ -66574,7 +66725,7 @@ mod tests {
         app.smap_probe.expect("key map painted");
         // The auto-sized key-map window cascades over the rack dock:
         // park it clear of the left panel before dragging rows (v50).
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let before = v90_live_map(&app);
         assert!(!before.is_empty(), "seeded map for the control");
         let row = galley_at(&mut app, &ctx, "zap").expect("zap rack row").center();
@@ -66610,7 +66761,7 @@ mod tests {
         app.sample_rate = 44100; // NULL engine: audition bookkeeping (v56 idiom)
         v90_set_map(&mut app, &[(k, 12, 127), (k, 19, 64)]);
         v90_open(&mut app, &ctx);
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let (_kx, _ky, lx, ly, _rw) = app.smap_probe.unwrap();
         let row = galley_at(&mut app, &ctx, "zap").expect("zap rack row").center();
         let to = egui::pos2(lx + 300.0, ly + 24.0 * 1.5); // lane row 1
@@ -66651,7 +66802,7 @@ mod tests {
         // Two velocity layers on C0 (12) + one on G0 (19).
         v90_set_map(&mut app, &[(k, 12, 127), (k, 12, 64), (s, 19, 127)]);
         v90_open(&mut app, &ctx);
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let (kx, ky, _lx, _ly, _rw) = app.smap_probe.unwrap();
         let row = galley_at(&mut app, &ctx, "zap").expect("zap rack row").center();
         let to = egui::pos2(smap_note_center(kx, 12), ky + 10.0);
@@ -66706,7 +66857,7 @@ mod tests {
         assert!(app.assets[m].is_midi(), "fixture is a MIDI asset");
         v90_set_map(&mut app, &[(k, 12, 127)]);
         v90_open(&mut app, &ctx);
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let before = app.sampler_maps[0].as_ref().unwrap().slots.clone();
         let live_before = v90_live_map(&app);
         let (_kx, _ky, lx, ly, _rw) = app.smap_probe.unwrap();
@@ -66774,7 +66925,7 @@ mod tests {
         app.push_sampler_map(0);
         app.synth_win = Some(0);
         frame(&mut app, &ctx, vec![]);
-        park_window(&mut app, &ctx, "\u{266a} sampler", egui::vec2(350.0, 180.0));
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
         let lbl = v56_texts(&mut app, &ctx)
             .into_iter()
             .find(|(s, _)| s.contains("no samples mapped"))
@@ -72406,7 +72557,7 @@ mod tests {
             // v197 (MIX-RT-2): the routing row/compact/popup family —
             // one renderer, every affordance hover-owned.
             "fn route_row(",
-            "fn route_compact(",
+            "fn route_row_in(",
             "fn route_popup(",
             "fn route_items(",
             "fn track_head_menu(",
@@ -72430,7 +72581,10 @@ mod tests {
                     || line.contains(".button(")
                     || line.contains(".checkbox(")
                     || line.contains("Button::selectable")
-                    || line.contains("selectable_label");
+                    || line.contains("selectable_label")
+                    // v218 (MIX-DENSE): strip cells became add_sized cells —
+                    // the button payload line is the affordance statement.
+                    || line.contains("egui::Button::new(");
                 if !is_aff {
                     continue;
                 }
@@ -72493,7 +72647,11 @@ mod tests {
                     "loop linked to",
                     "\"muted\" } else { \"unmuted\"",
                     "child lane added (",
-                    "CloseOnClickOutside",
+                    // v218 (MIX-DENSE): the "… more" fold popup (which owned
+                    // CloseOnClickOutside here) is retired — route/SC/lane
+                    // render inline; the tail lane hover carries the strip's
+                    // explanation contract now.
+                    "stacked lanes play ADDITIVELY",
                     "kit::DANGER",
                     "clips on this track",
                 ],
@@ -72577,7 +72735,7 @@ mod tests {
             // v197 (MIX-RT-2): the routing family paints its accent via
             // the kit — no local literals allowed here either.
             "fn route_row(",
-            "fn route_compact(",
+            "fn route_row_in(",
             "fn route_popup(",
             "fn route_items(",
             "fn master_out_body(",
@@ -72622,11 +72780,13 @@ mod tests {
         let lines: Vec<&str> = region.lines().collect();
         let mut minus = None;
         let mut plus = None;
+        // v218 (MIX-DENSE): the lane buttons are fixed-size cells now
+        // (add_sized), so the needles ride the RichText payloads.
         for (i, l) in lines.iter().enumerate() {
-            if l.contains(".small_button(\"+\")") {
+            if l.contains("RichText::new(\"+\").small())") {
                 plus = Some(i);
             }
-            if l.contains(".small_button(RichText::new(\"-\")") {
+            if l.contains("RichText::new(\"-\").color(crate::kit::DANGER).small()") {
                 minus = Some(i);
             }
         }
@@ -72718,8 +72878,13 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        let plus = galley_at(&mut app, &ctx, "+").expect("'+' paints on the strip");
-        click_pt(&mut app, &ctx, plus.center());
+        // v218 (MIX-DENSE): every strip tail carries a '+', so the probe
+        // takes the FIRST right-dock one (= track 1's strip, painted top-down).
+        let plus = galleys_all(&mut app, &ctx, "+")
+            .into_iter()
+            .find(|p| p.x > 1000.0)
+            .expect("'+' paints on the strip");
+        click_pt(&mut app, &ctx, plus);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -72763,19 +72928,15 @@ mod tests {
         );
     }
 
-    /// v174 runtime: the "… more" fold opens its popup, and an INSIDE
-    /// click keeps it open (CloseOnClickOutside) while an outside click
-    /// closes it — the TextEdit-survival contract (v47 rule) for the
-    /// rows folded into the popup.
+    /// (RETARGETED v218 MIX-DENSE): the "… more" fold is RETIRED — the
+    /// old pin's negative control INVERTS: the short default strip now
+    /// paints the gain row DIRECTLY (no popup hop), and no strip offers
+    /// a fold control at all. The CloseOnClickOutside popup survival the
+    /// old pin guarded is owned by the route/sc popup pins.
     #[test]
     fn v174_more_popup_stays_open() {
         let mut app = headless_app("v174more");
         let ctx = egui::Context::default();
-        // v204: the fold popup now carries the SC section too (taller
-        // Area) — the 0.36 Area open animation slides/premultiplies while
-        // `animation_time` runs, so an inside click sampled mid-animation
-        // can land outside the ANCHORED rect (the memory-law fix: freeze
-        // animations, exactly the color-pin precedent).
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         clear_canvas(&mut app);
         for _ in 0..3 {
@@ -72783,39 +72944,12 @@ mod tests {
         }
         let texts = painted_texts(&mut app, &ctx);
         assert!(
-            !texts.iter().any(|t| t.contains("gain")),
-            "a short strip FOLDS the gain row (negative control)"
+            !texts.iter().any(|t| t.contains("\u{2026} more")),
+            "the fold control is RETIRED — no strip paints it"
         );
-        let more = galley_at(&mut app, &ctx, "\u{2026} more").expect("fold control paints");
-        click_pt(&mut app, &ctx, more.center());
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let texts = painted_texts(&mut app, &ctx);
         assert!(
             texts.iter().any(|t| t.contains("gain")),
-            "the popup carries the folded gain row"
-        );
-        // Inside click (on the popup's own label) must NOT dismiss it.
-        let g = galley_at(&mut app, &ctx, "gain").expect("gain label in popup");
-        click_pt(&mut app, &ctx, g.center());
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let texts = painted_texts(&mut app, &ctx);
-        assert!(
-            texts.iter().any(|t| t.contains("gain")),
-            "CloseOnClickOutside: inside clicks keep the popup alive"
-        );
-        // Outside click closes.
-        click_pt(&mut app, &ctx, egui::pos2(700.0, 820.0));
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let texts = painted_texts(&mut app, &ctx);
-        assert!(
-            !texts.iter().any(|t| t.contains("gain")),
-            "outside click dismisses the popup"
+            "a 96pt strip paints the gain row directly (the old fold asserted its ABSENCE)"
         );
     }
 
@@ -72873,10 +73007,11 @@ mod tests {
         );
     }
 
-    /// v174 runtime (alignment floor): at the default strip height nothing
-    /// overflows — the overflow-capable rows are FOLDED ("… more" per
-    /// strip) and every right-edge readout still paints (a clipped galley
-    /// would vanish — skill lore). Strip heads stay strictly ordered.
+    /// v174 runtime (alignment floor), RETARGETED v218 MIX-DENSE: at the
+    /// default strip height there is NO fold tier — every strip paints
+    /// the full stack (the "FX" chain row is the tell) and every
+    /// right-edge readout still paints (a clipped galley would vanish —
+    /// skill lore). Strip heads stay strictly ordered.
     #[test]
     fn v174_strip_fold_and_clip_floor() {
         let mut app = headless_app("v174fold");
@@ -72889,16 +73024,18 @@ mod tests {
         let cnt = |needle: &str| texts.iter().filter(|t| t.contains(needle)).count();
         let strips = cnt("0c/1L");
         assert!(strips >= 3, "counters paint per strip");
-        // Every strip either FOLDS ("… more") or has room for the full
-        // stack (the FX chip is its tell) — none overflows into the next.
-        let folded = cnt("\u{2026} more");
+        // v218: every strip shows the full stack — the dock viewport may
+        // clip the LAST strip (the dock scrolls — legit), so at most one
+        // strip can be missing its tell.
         let full = cnt("FX");
-        // The dock viewport may clip the LAST strip's fold control (the
-        // dock scrolls — legit), so every strip but at most one must
-        // visibly fold or show the full stack.
         assert!(
-            folded + full >= strips - 1 && folded + full <= strips,
-            "strips fold or stack visibly: {folded}+{full} vs {strips}"
+            full >= strips - 1 && full <= strips + 1,
+            "every strip shows the full stack (FX chain row): {full} vs {strips}"
+        );
+        assert_eq!(
+            cnt("\u{2026} more"),
+            0,
+            "the fold control is retired — nothing folds anymore"
         );
         let mut ys: Vec<f32> = (1..=strips)
             .filter_map(|i| {
@@ -72924,24 +73061,43 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        let g = galley_at(&mut app, &ctx, "\u{266a} Z").expect("the device row paints");
-        let p = g.center();
+        // v218 (MIX-DENSE): the synth chip is a fixed cell; its galley keeps
+        // the FULL (wrapped) label and truncation rides the hover — so the
+        // probe locates the chip by prefix inside the right dock.
+        let p = {
+            let band = app.mix_strip_rects[0].1;
+            v56_texts(&mut app, &ctx)
+                .into_iter()
+                .find(|(tx, c)| tx.starts_with("\u{266a} Z") && band.contains(*c))
+                .map(|(_, c)| c)
+                .expect("the device row paints")
+        };
         let texts = hover_until_tip(&mut app, &ctx, p, &["name cut by the strip edge"]);
         assert!(
             texts.iter().any(|t| t.contains("name cut by the strip edge")
                 && t.contains("synth: ZZ")),
             "clipped device row must carry the full identity"
         );
-        // Negative polarity: a fitting row stays plain.
+        // Negative polarity: a fitting row stays plain. (v218: the demo
+        // track's real synth name is LONG, so plant a short one — a fitting
+        // name must paint whole with the base hover.)
         let mut app = headless_app("v174id2");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         app.trk_height[0] = 340.0;
+        app.track_synth[0] = Some("piano".to_string());
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        let g = galley_at(&mut app, &ctx, "\u{266a}").expect("synth row paints");
-        let texts = hover_until_tip(&mut app, &ctx, g.center(), &["synthesizer"]);
+        let p0 = {
+            let band = app.mix_strip_rects[0].1;
+            v56_texts(&mut app, &ctx)
+                .into_iter()
+                .find(|(tx, c)| tx == "\u{266a} piano" && band.contains(*c))
+                .map(|(_, c)| c)
+                .expect("the short device name paints whole")
+        };
+        let texts = hover_until_tip(&mut app, &ctx, p0, &["synthesizer"]);
         assert!(
             texts.iter().any(|t| t.contains("synthesizer")),
             "the row keeps its base hover"
@@ -75663,10 +75819,11 @@ mod tests {
         assert!(app.mix_col_x[1] > 5.0, "the per-strip offset survived the mode switch");
     }
 
-    /// v184 helper: narrow the RIGHT dock to 260 pt (a strip's natural
-    /// content is 375) and prove the scene really overflows.
+    /// v184 helper: narrow the RIGHT dock to 200 pt (below a strip's
+    /// v218 natural floor of 296 — its widest row measures 272) and prove
+    /// the scene really overflows.
     fn v184_dock_narrow(app: &mut App, ctx: &egui::Context) {
-        app.side_wins.mixer[2] = 260.0;
+        app.side_wins.mixer[2] = 200.0;
         for _ in 0..3 {
             frame(app, ctx, vec![]);
         }
@@ -75675,7 +75832,7 @@ mod tests {
             "the docked mixer painted its panel rect"
         );
         assert!(
-            app.mix_panel_rect.width() < 375.0,
+            app.mix_panel_rect.width() < 271.0,
             "the scene must overflow for the horizontal axis: {:.1}",
             app.mix_panel_rect.width()
         );
@@ -76536,13 +76693,12 @@ mod tests {
         }
     }
 
-    /// Count exact-match `needle` galleys inside the docked-mixer band
-    /// (x > 1000, y < 853 — the v94-proven strip territory).
-    fn v197_band(app: &mut App, ctx: &egui::Context, needle: &str, exact: bool) -> usize {
-        galley_centers(app, ctx, needle, exact)
+    /// v218 (MIX-DENSE): the Route galleys of the docked mixer strips.
+    fn v197_routes(app: &mut App, ctx: &egui::Context) -> Vec<egui::Pos2> {
+        galley_centers(app, ctx, "Route", true)
             .into_iter()
             .filter(|p| p.x > 1000.0 && p.y < 853.0)
-            .count()
+            .collect()
     }
 
     /// R1 + R2 + R6: the full loop through the REAL popup — toggle a bus
@@ -76768,10 +76924,10 @@ mod tests {
         assert!(n >= 3, "the popup items must call route_apply_toggle (def + 2 call sites): {n}");
     }
 
-    /// Layout contract: the dock strip shows the full `Route` row when it
-    /// can afford one, folds to the compact badge-button mid-height, and
-    /// the SHORT default strip keeps the popup reachable through the
-    /// "… more" fold — the § 10 popup exists at EVERY strip height.
+    /// Layout contract (RETARGETED v218 MIX-DENSE): the fold tiers are
+    /// GONE — the docked strip shows the full Route control at EVERY
+    /// height (152 / 126 / the 96pt defaults), and the 96pt floor strip's
+    /// control is the REAL one (never-empty refusal proves the seam).
     #[test]
     fn v197_strip_heights_fold_route() {
         let mut app = headless_app("v197fold");
@@ -76779,56 +76935,78 @@ mod tests {
         clear_canvas(&mut app);
         app.show_master = false;
         // Mixer docked (default): the v94-proven band x > 1000.
-        app.trk_height[0] = 152.0; // full routing row
-        app.trk_height[1] = 126.0; // partial rows: pan + more-fold + compact R
+        app.trk_height[0] = 152.0; // tall strip
+        app.trk_height[1] = 126.0; // mid strip
         let ctx = egui::Context::default();
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert_eq!(v197_band(&mut app, &ctx, "Route", true), 1, "only the 152px strip paints the full row");
-        assert_eq!(v197_band(&mut app, &ctx, "R", true), 1, "the 126px strip rides the compact R button");
-        // Short strips (default 96px): reachable via the "… more" fold.
-        let more = galley_at(&mut app, &ctx, "\u{2026} more").expect("short strip shows more");
-        click_pt(&mut app, &ctx, more.center());
+        // v218 (MIX-DENSE): the law is now PER-BAND — every painted strip
+        // band holds exactly one full Route (viewport count depends on the
+        // height mix, so count per band, not in the viewport).
+        let routes: Vec<egui::Pos2> = v197_routes(&mut app, &ctx);
+        let bands = app.mix_strip_rects.clone();
+        for (t, (_, band)) in bands.iter().enumerate() {
+            if band.min.y < 0.0 || band.max.y > 853.0 {
+                continue; // vertically clipped by the scroll fold
+            }
+            let n = routes.iter().filter(|p| band.contains(**p)).count();
+            assert_eq!(n, 1, "strip {t} ({band:?}) paints exactly one full Route (fold tiers retired)");
+        }
+        assert!(!bands.is_empty(), "the strip band table painted");
+        // The 96pt floor strip carries the REAL control: y-sorted =
+        // strip order, rs[2] = track 2 (a 96pt default strip).
+        let mut rs: Vec<egui::Pos2> = galley_centers(&mut app, &ctx, "Route", true)
+            .into_iter()
+            .filter(|p| p.x > 1000.0 && p.y < 853.0)
+            .collect();
+        rs.sort_by(|a, b| a.y.total_cmp(&b.y));
+        click_pt(&mut app, &ctx, rs[2]);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert_eq!(v197_band(&mut app, &ctx, "Route", true), 2, "the more-fold hosts the Route section");
-        // The fold's items are the SHARED renderer inline (nested
-        // popups cannot coexist): click the section's Master directly.
-        let m = galley_at_last(&mut app, &ctx, "Master").expect("folded section lists Master");
+        let m = galley_at_last(&mut app, &ctx, "Master").expect("floor strip opens the route popup");
         click_pt(&mut app, &ctx, m.center());
         assert_eq!(
             app.status,
-            "route 2: can't remove the last destination",
-            "the folded items are the REAL control (track 2 = the 126px strip)"
+            "route 3: can't remove the last destination",
+            "the 96pt floor strip is the REAL control"
         );
     }
 
-    /// R1 (§ 10): the compact fold button is a FULL control — clicking
-    /// it opens the same popup (the never-empty refusal echo proves the
-    /// wiring reaches the seam).
+    /// (RETARGETED v218): the mid-height strip carries the full Route
+    /// control — no compact tier exists anymore. Clicking it opens the
+    /// same popup; the never-empty refusal echo proves the wiring.
     #[test]
     fn v197_strip_compact_button() {
         let mut app = headless_app("v197compact");
         app.drain_events();
         clear_canvas(&mut app);
         app.show_master = false;
-        app.trk_height[1] = 126.0; // mid band: pan + more-fold + compact R
+        app.trk_height[1] = 126.0; // mid-height strip: Route paints anyway
         let ctx = egui::Context::default();
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let rs: Vec<egui::Pos2> = galley_centers(&mut app, &ctx, "R", true)
-            .into_iter()
-            .filter(|p| p.x > 1000.0 && p.y < 853.0)
-            .collect();
-        assert_eq!(rs.len(), 1, "exactly one compact R (the 126px strip): {rs:?}");
-        click_pt(&mut app, &ctx, rs[0]);
+        let mut rs = v197_routes(&mut app, &ctx);
+        rs.sort_by(|a, b| a.y.total_cmp(&b.y));
+        // v218 (MIX-DENSE): no compact tier — every strip band holds its
+        // own full Route; probe each band to prove the count.
+        let bands = app.mix_strip_rects.clone();
+        for (t, (_, band)) in bands.iter().enumerate() {
+            if band.min.y < 0.0 || band.max.y > 853.0 {
+                continue; // vertically clipped by the scroll fold
+            }
+            assert!(
+                rs.iter().any(|p| band.contains(*p)),
+                "strip {t} carries a full Route control: {rs:?}"
+            );
+        }
+        click_pt(&mut app, &ctx, rs[1]);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        let m = galley_at_last(&mut app, &ctx, "Master").expect("compact R opens the route popup");
+        let m = galley_at_last(&mut app, &ctx, "Master").expect("Route opens the route popup");
         click_pt(&mut app, &ctx, m.center());
         assert_eq!(app.status, "route 2: can't remove the last destination");
         assert!(app.trk_route_master[1], "refusal changed nothing");
@@ -80357,6 +80535,192 @@ mod tests {
                 .iter()
                 .any(|(id, _)| id == crate::automation::TARGET_TRACK_SOLO),
             "the BIND picker lists track solo"
+        );
+    }
+
+
+    // ============ v218 (MIX-DENSE, card t_53082dbc) ====================
+    // Mixer density pass: strip natural width 375 -> 296 (probe-proof),
+    // a 6-row fill law replaces the fold ladder (no "… more" tier), the
+    // chain-slot list caps with "+N", and EVERY control paints at the
+    // 96pt floor. The pins below own the AC: presence at the floor (no
+    // tooltip-only, none dropped), the width budget, the +N cap, and
+    // the source-toggle echo.
+
+    /// Helper: FLOAT the mixer at a body of `w` points. Below the 296
+    /// clamp floor the strips still lay out at 296 — that clamp IS the
+    /// natural-width proof (the v30 drop class = a missing galley).
+    fn v218_strip_view(tag: &str, w: f32) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.side_wins.dock[3] = [0, 1, 0]; // mixer floats (v47 idiom)
+        app.side_wins.mixer = [600.0, 120.0, w, 600.0];
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        (app, ctx)
+    }
+
+    /// Helper: painted text galleys inside the floating mixer's top band
+    /// (absolute rects via visual_bounding_rect — the probe method).
+    fn v218_strip_texts(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Rect)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let shapes = std::mem::take(&mut out.shapes);
+        out.textures_delta.clear();
+        let mut hits = Vec::new();
+        for cs in &shapes {
+            if let egui::Shape::Text(t) = &cs.shape {
+                let r = cs.shape.visual_bounding_rect();
+                if r.min.x > 560.0 && r.max.x < 980.0 && r.min.y > 120.0 && r.max.y < 760.0 {
+                    hits.push((t.galley.text().to_string(), r));
+                }
+            }
+        }
+        hits
+    }
+
+    /// AC: at the 296pt natural-width floor NO control is dropped —
+    /// every strip affordance lays out (a clipped/absent galley = the
+    /// v30 silent-drop class). The measured band span is printed for
+    /// the PR's before/after table.
+    #[test]
+    fn v218_strip_natural_width_296() {
+        let (mut app, ctx) = v218_strip_view("v218w", 340.0);
+        let need = [
+            "Track 1", "REC", "a", "p", "l", "m", "x", "on", "solo",
+            "vol ", "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
+        ];
+        let got = v218_strip_texts(&mut app, &ctx);
+        for needle in need {
+            assert!(
+                got.iter().any(|(t, _)| t.as_str() == needle),
+                "control {needle:?} missing at the 296pt clamp: {:?}",
+                got.iter().map(|(t, _)| t).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            got.iter().any(|(t, _)| t.starts_with('\u{266a}')),
+            "the synth chip paints"
+        );
+        let right = got.iter().map(|(_, r)| r.max.x).fold(0.0f32, f32::max);
+        let left = got.iter().map(|(_, r)| r.min.x).fold(1e9f32, f32::min);
+        eprintln!("PROBE v218 band: left={left:.1} right={right:.1} span={:.1}", right - left);
+        assert!(
+            right - left <= MIX_STRIP_CONTENT_W + 2.0,
+            "band span {:.1} exceeds the natural-width home",
+            right - left
+        );
+    }
+
+    /// AC: the fold tier is GONE and the deepest rows (chain + tail)
+    /// paint on the default 96pt strip directly — nothing is
+    /// popup-only anymore.
+    #[test]
+    fn v218_strip_floor_paints_full_stack() {
+        let mut app = headless_app("v218floor");
+        app.drain_events();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let texts = painted_texts(&mut app, &ctx);
+        for needle in ["Route", "SC", "FX", "gain", "\u{266a} piano"] {
+            assert!(
+                texts.iter().any(|t| t.contains(needle)),
+                "{needle} must paint on a 96pt strip (fold tiers retired)"
+            );
+        }
+        assert!(
+            !texts.iter().any(|t| t.contains("\u{2026} more")),
+            "the fold control is retired"
+        );
+    }
+
+    /// The chain-slot list can never reach the v30 silent-drop: loaded
+    /// slots flow until the row runs out, and ONE "+N" chip (real click
+    /// -> chain window) replaces the rest.
+    #[test]
+    fn v218_chain_plus_n_opens_window() {
+        let (mut app, ctx) = v218_strip_view("v218cap", 340.0);
+        for k in 0..12 {
+            app.fx_rows[0].push(ChainRow::Script {
+                stem: format!("slot{k}"),
+                params: Vec::new(),
+                bypass: false,
+                sc_srcs: 0,
+            });
+        }
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let got = v218_strip_texts(&mut app, &ctx);
+        let plus: Vec<egui::Rect> = got
+            .iter()
+            .filter(|(t, _)| {
+                t.len() >= 2
+                    && t.starts_with('+')
+                    && t[1..].bytes().all(|b| b.is_ascii_digit())
+            })
+            .map(|(_, r)| *r)
+            .collect();
+        assert!(
+            !plus.is_empty(),
+            "the chain list must cap with a +N chip: {:?}",
+            got.iter().map(|(t, _)| t).collect::<Vec<_>>()
+        );
+        let mut shown = 0usize;
+        for k in 0..12 {
+            let s = format!("slot{k}");
+            if got.iter().any(|(t, _)| t.as_str() == s) {
+                shown += 1;
+            }
+        }
+        // 12 slots NEVER fit one 296pt row — the cap must engage, and
+        // at least one chip must stay inline (the row is not all-fold).
+        assert!((1..12).contains(&shown), "some chips show, the rest cap: {shown}");
+        click_pt(&mut app, &ctx, plus[0].center());
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.fx_window, Some(0), "the +N chip opens the chain window");
+    }
+
+    /// The source toggles (checkbox -> compact toggle-button family in
+    /// v218) keep the v174 echo contract: the tick set change names
+    /// itself in the status line.
+    #[test]
+    fn v218_source_toggle_echoes() {
+        let (mut app, ctx) = v218_strip_view("v218src", 340.0);
+        let got = v218_strip_texts(&mut app, &ctx);
+        let a = got
+            .iter()
+            .find(|(t, _)| t.as_str() == "a")
+            .expect("'a' toggle paints")
+            .1
+            .center();
+        let before = app.rec_src[0].audio;
+        click_pt(&mut app, &ctx, a);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_ne!(app.rec_src[0].audio, before, "the toggle flips");
+        assert!(
+            app.status.contains("track 1: REC sources ->"),
+            "the toggle echoes: {:?}",
+            app.status
         );
     }
 }
