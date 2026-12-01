@@ -1627,7 +1627,7 @@ mod tests {
             st_to_bend(0.0),
             "v214: the end tick hands the channel back to center"
         );
-        let top = lane.iter().filter(|b| b.at < 480).next_back().unwrap();
+        let top = lane.iter().rfind(|b| b.at < 480).unwrap();
         assert_eq!(
             (top.at, top.val),
             (472, st_to_bend(11.6)),
@@ -2113,7 +2113,7 @@ mod tests {
         // the lane AT the note-end tick (480) after the extremes.
         assert_eq!(lane.first().unwrap().val, 0, "starts clamped at the wire floor");
         assert_eq!(
-            lane.iter().filter(|b| b.at < 480).next_back().unwrap().val,
+            lane.iter().rfind(|b| b.at < 480).unwrap().val,
             16383,
             "wire top reached at the last in-span sample"
         );
@@ -2161,7 +2161,7 @@ mod tests {
         p.note_bends.push(NoteBend::new(vec![(0.0, 0.0), (1.0, 600.0)]));
         let lane = p.bake_bends_for_export();
         // Curve ramp is still baked dense up to the note end…
-        let pre = lane.iter().filter(|b| b.at < 480).next_back().expect("ramp");
+        let pre = lane.iter().rfind(|b| b.at < 480).expect("ramp");
         assert!(pre.val > 8192, "ramp must climb toward +600 cents: {pre:?}");
         // …and the lane's FINAL entry is the center re-set AT the note-end
         // tick — before v214 it was the curve's end value (the leak).
