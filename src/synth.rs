@@ -3755,7 +3755,10 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // Full-span ramp 0 -> +2400 cents across 4800 samples (100 ms).
         let nb = crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, 2400.0)]);
         let mut ev: Vec<(u64, u8, u8, u8, u8)> = vec![(0, 3, 0, 60, 110)];
-        crate::audio::note_curve_events(&nb, 0, 0, 4800, 0, u64::MAX, |s, ch, lo, hi| {
+        // v214: the hand-back at sample 4800 is emitted (allow=true) but
+        // render_midi_events filters events at/past the buffer end, so the
+        // probe still logs exactly the 4800 in-span moving samples.
+        crate::audio::note_curve_events(&nb, 0, 0, 4800, 0, u64::MAX, true, |s, ch, lo, hi| {
             ev.push((s, crate::audio::KIND_CURVE, ch, lo, hi));
         });
         let mut audio = vec![0f32; 4800];
@@ -3781,6 +3784,148 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             assert!((st - ideal).abs() <= 1.1e-3, "call {i}: {st} vs {ideal}");
         }
         assert!(rows.last().unwrap().1 > 23.9, "bend reaches +23.99 st — UNCLAMPED");
+    }
+
+    // ---- v214 (card t_924382a8): bends are PER-NOTE — no leak past note end ----
+    //
+    // The v101 hold-last law says a curve HOLDS its end value while the
+    // note sounds (808 slides stay put). It never said the CHANNEL may keep
+    // that value once the note has ENDED: channel bend is latching currency
+    // on every consumer, so a following note WITHOUT a curve used to play
+    // at the previous note's end pitch. These pins render the exact user
+    // report — bent note A, then plain/bent note B — through the real
+    // carrier (pattern_curve_events → kind-7 → ABI bend) and A/B the
+    // cycle counts, same idiom as the v101 pins above.
+
+    /// Two consecutive quarter notes at 120 BPM over 1 s @48 k:
+    /// A = [0, 24000), B = [24000, 48000); `a_pts`/`b_pts` are optional
+    /// per-note curve control points (None = plain note, no carrier).
+    fn v214_pair_render(
+        reg: &crate::synth::Registry,
+        a_pts: Option<Vec<(f32, f32)>>,
+        b_pts: Option<Vec<(f32, f32)>>,
+    ) -> Vec<f32> {
+        let mut pat = crate::midipat::Pattern::new(120);
+        if let Some(p) = a_pts.as_ref() {
+            pat.note_bends.push(crate::midipat::NoteBend::new(p.clone()));
+        }
+        if let Some(p) = b_pts.as_ref() {
+            pat.note_bends.push(crate::midipat::NoteBend::new(p.clone()));
+        }
+        pat.notes.push(crate::midipat::Note {
+            ch: 0,
+            note: 48,
+            vel: 110,
+            press: 0,
+            start: 0,
+            len: 480,
+            bend: if a_pts.is_some() { Some(0) } else { None },
+        });
+        pat.notes.push(crate::midipat::Note {
+            ch: 0,
+            note: 48,
+            vel: 110,
+            press: 0,
+            start: 480,
+            len: 480,
+            bend: b_pts.map(|_| if a_pts.is_some() { 1 } else { 0 }),
+        });
+        pat.bake_bends();
+        assert!(pat.bends.is_empty(), "owned curves never re-enter the audible lane");
+        let inst = reg
+            .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+            .expect("sampler");
+        let mut ev: Vec<(u64, u8, u8, u8, u8)> = vec![
+            (0, 3, 0, 48, 110),
+            (24_000, 0, 0, 48, 0),
+            (24_000, 3, 0, 48, 110),
+            (47_000, 0, 0, 48, 0),
+        ];
+        ev.extend(crate::audio::pattern_curve_events(&pat, 48_000));
+        let mut out = vec![0f32; 48_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    #[test]
+    fn v214_bent_note_does_not_leak_into_plain_note() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        let sine: Arc<[f32]> = (0..96_000)
+            .map(|i| (i as f64 * std::f64::consts::TAU * 200.0 / 48_000.0).sin() as f32 * 0.5)
+            .collect();
+        set_host_assets(Arc::new(vec![sine]), 48_000);
+        let win = |x: &[f32], a: usize, b: usize| v100_cycles(&x[a..b]) as f64;
+        // Control: two plain notes — every window at base pitch.
+        let flat = v214_pair_render(&reg, None, None);
+        let fb = win(&flat, 42_000, 46_000);
+        assert!(fb >= 15.0, "plain B must carry cycles late: {fb}");
+        // User report: A ramps 0 -> +12 st and ENDS there; B is plain.
+        let ab = v214_pair_render(&reg, Some(vec![(0.0, 0.0), (1.0, 1200.0)]), None);
+        let fa = win(&flat, 19_200, 24_000);
+        let aa = win(&ab, 19_200, 24_000);
+        let bb = win(&ab, 42_000, 46_000);
+        eprintln!(
+            "v214 leak A/B: A-window {fa} -> {aa} ({:.3}x), B-window {fb} -> {bb} ({:.3}x)",
+            aa / fa, bb / fb
+        );
+        // Carrier sanity: A's own late window IS bent (~ramp avg >= 1.2x);
+        // if this fails the curve never played and B's flatness is vacuous.
+        assert!(aa / fa > 1.2, "A must still bend its own note: got {:.3}", aa / fa);
+        // THE fix: B stays at BASE pitch — the latched +12 st leak measured
+        // ~2x here before v214.
+        assert!(
+            (bb / fb - 1.0).abs() < 0.25,
+            "plain note B retained note A's bend: {:.3}x of flat",
+            bb / fb
+        );
+    }
+
+    #[test]
+    fn v214_two_bent_notes_each_hear_their_own_curve() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        let sine: Arc<[f32]> = (0..96_000)
+            .map(|i| (i as f64 * std::f64::consts::TAU * 200.0 / 48_000.0).sin() as f32 * 0.5)
+            .collect();
+        set_host_assets(Arc::new(vec![sine]), 48_000);
+        let win = |x: &[f32], a: usize, b: usize| v100_cycles(&x[a..b]) as f64;
+        let flat = v214_pair_render(&reg, None, None);
+        let fb = win(&flat, 42_000, 46_000);
+        let fb0 = win(&flat, 26_000, 29_000);
+        // A ramps 0 -> +12 st; B's OWN curve is a CONSTANT -12 st hold —
+        // it emits exactly one carrier event at its onset, so ANY bend
+        // state landing on the channel after that event (a misplaced or
+        // late re-center, a leaked latch with the wrong order) permanently
+        // stabs B off its own curve.
+        let pair = v214_pair_render(
+            &reg,
+            Some(vec![(0.0, 0.0), (1.0, 1200.0)]),
+            Some(vec![(0.0, -1200.0), (1.0, -1200.0)]),
+        );
+        // Early B window: A's release tail may still add base-pitch
+        // cycles, so the -12 st signature is proven by the LATE window;
+        // the leak (~2x flat) must not appear early either.
+        let b0 = win(&pair, 26_000, 29_000);
+        // Late B window: B holds -12 st = ~0.5x flat. A stomp (channel
+        // re-centered after B's single hold event) or a leak (~2x) both
+        // leave the (0.35, 0.85) band.
+        let b1 = win(&pair, 42_000, 46_000);
+        eprintln!(
+            "v214 pair B: early {fb0} -> {b0} ({:.3}x), late {fb} -> {b1} ({:.3}x)",
+            b0 / fb0, b1 / fb
+        );
+        assert!(b0 / fb0 < 1.1, "B's early window must not sit at A's +12 st leak: {:.3}x", b0 / fb0);
+        let r = b1 / fb;
+        assert!(
+            r > 0.35 && r < 0.85,
+            "B must hold ITS OWN -12 st (~0.5x flat): got {:.3}x — stomped or leaked",
+            r
+        );
     }
 
     // ===================== v183 acceptance pins (SAMP-NOTE-1) =====================
