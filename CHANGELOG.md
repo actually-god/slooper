@@ -152,6 +152,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Pitch bends no longer leak into the next note.** A note with a
+  drawn pitch-bend curve that ended off-center (a slide, an 808 glide)
+  left the channel bent, so the following note started — and stayed —
+  at the old pitch. Bends are per-note now: the channel hands back to
+  center the instant the bent note's life ends, while slides inside a
+  note keep their shape untouched. Overlapping notes that own their own
+  curves are unaffected, hand-drawn bends and the wheel keep their old
+  held behavior, and SMF exports gained the same re-center so a DAW
+  plays back what slooper plays.
+
 - **Every command can be bound to a key now.** The Settings ▸
   bindings menu had silently fallen behind the app: the editing
   commands — split, duplicate, merge, select-all, delete, copy, cut,
