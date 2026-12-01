@@ -14,7 +14,8 @@
 //! verbatim, never a re-derived equivalent (§ 6 default law).
 //!
 //! The u8 transport id (§ 3): bits 8..15 of the map-mode word
-//! (`Instance::map_bits`); 0..=4 built-ins, 255 = custom. With
+//! (`Instance::map_bits`); 0..=5 built-ins (5 = `Log`, added by v219
+//! CLIP-XF), 255 = custom. With
 //! SAMP-XF-3 (`load_xf` transport + the node tables below) the custom
 //! arm evaluates a user curve through THIS module's `eval_custom` — the
 //! same `automation::warp` law the automation manager uses, so host and
@@ -50,6 +51,12 @@ pub enum XfCurve {
     ExpIn,
     /// 4 — mirror of `ExpIn`.
     ExpOut,
+    /// v219 (CLIP-XF) id 5 — `(1 + t(e⁴−1))^{1/4}`-shaped log law
+    /// `ln(1 + t·(e⁴−1)) / ln(e⁴)`: fast start, eases into the HIGH side.
+    /// Denominator is the numerator's OWN expression at t = 1, so t = 1
+    /// divides a value by itself and lands on exactly 1.0 (`exp_in_den`
+    /// family, endpoint law).
+    Log,
     /// 255 — user node curve (eval lands with SAMP-XF-3; linear until then).
     Custom,
 }
@@ -64,6 +71,7 @@ impl XfCurve {
             2 => XfCurve::Cosine,
             3 => XfCurve::ExpIn,
             4 => XfCurve::ExpOut,
+            5 => XfCurve::Log,
             XF_CUSTOM_ID => XfCurve::Custom,
             _ => XfCurve::Linear,
         }
@@ -77,6 +85,7 @@ impl XfCurve {
             XfCurve::Cosine => 2,
             XfCurve::ExpIn => 3,
             XfCurve::ExpOut => 4,
+            XfCurve::Log => 5,
             XfCurve::Custom => XF_CUSTOM_ID,
         }
     }
@@ -89,6 +98,7 @@ impl XfCurve {
             XfCurve::Cosine => "cosine",
             XfCurve::ExpIn => "exp in",
             XfCurve::ExpOut => "exp out",
+            XfCurve::Log => "log",
             XfCurve::Custom => "custom",
         }
     }
@@ -114,6 +124,15 @@ fn exp_in_den() -> f32 {
 /// ExpIn shape (shared by ExpOut's mirror).
 fn exp_in(t: f32) -> f32 {
     (4.0f32 * t).exp() - 1.0
+}
+
+/// v219 (CLIP-XF): the Log arm's shape — `ln(1 + t·N)` with the SAME
+/// `N = e⁴ − 1` the ExpIn arm builds, so both families span the same
+/// [0,1] axis at the same steepness. The `weights` arm normalizes by
+/// `log_in(1.0)` — the numerator's own expression at t = 1 — which is
+/// what makes t = 1 endpoint-exact (X/X lands on exactly 1.0).
+fn log_in(t: f32) -> f32 {
+    (1.0 + t * (4.0f32.exp() - 1.0)).ln()
 }
 
 /// v193 (SAMP-XF-3): a named entry of the track's custom-curve library
@@ -309,6 +328,12 @@ pub fn weights(curve: XfCurve, nodes: &[XfNode], t: f32) -> (f32, f32) {
             let h = 1.0 - exp_in(1.0 - t) / exp_in_den();
             (1.0 - h, h)
         }
+        XfCurve::Log => {
+            // Denominator = `log_in`'s own expression at t = 1 → endpoint
+            // exactness by self-division (see the `exp_in_den` law above).
+            let h = log_in(t) / log_in(1.0);
+            (1.0 - h, h)
+        }
     }
 }
 
@@ -321,7 +346,8 @@ mod tests {
         // Transport ids are the § 3 table, round-trip, and unknown ids
         // degrade to linear (255 stays custom).
         let ids = [(XfCurve::Linear, 0u8), (XfCurve::Sine, 1), (XfCurve::Cosine, 2),
-            (XfCurve::ExpIn, 3), (XfCurve::ExpOut, 4), (XfCurve::Custom, 255)];
+            (XfCurve::ExpIn, 3), (XfCurve::ExpOut, 4), (XfCurve::Log, 5),
+            (XfCurve::Custom, 255)];
         for (c, id) in ids {
             assert_eq!(c.id(), id, "{c:?} id");
             assert_eq!(XfCurve::from_id(id), c, "id {id} round-trip");
@@ -329,7 +355,9 @@ mod tests {
         }
         assert_eq!(XfCurve::label(XfCurve::ExpIn), "exp in");
         assert_eq!(XfCurve::label(XfCurve::ExpOut), "exp out");
-        for bogus in [5u8, 42, 128, 254] {
+        // v219 mirror rule: id 5 became the `Log` arm — the bogus roster
+        // loses 5 and keeps testing genuine unknowns (degrade to linear).
+        for bogus in [6u8, 42, 128, 254] {
             assert_eq!(XfCurve::from_id(bogus), XfCurve::Linear, "id {bogus}");
         }
         // The persisted form is the u8 (serde of the enum itself is the
@@ -344,7 +372,8 @@ mod tests {
         // exact); t=1 gives w_hi exactly 1.0 everywhere, w_lo exactly
         // 0.0 for the constant-sum arms — and for `sine` w_lo is cos of
         // the f32-rounded pi/2 (~-4.4e-8), asserted below a hair.
-        for id in 0..=4u8 {
+        // v219 (CLIP-XF): roster extended to id 5 (`Log`).
+        for id in 0..=5u8 {
             let c = XfCurve::from_id(id);
             assert_eq!(weights(c, &[], 0.0), (1.0, 0.0), "{c:?} t=0");
             let (lo, hi) = weights(c, &[], 1.0);
@@ -362,7 +391,7 @@ mod tests {
         }
         // Constant-sum by law for every arm EXCEPT sine (§ 3): the pair
         // is literally (1 - h, h), so the complement is bitwise exact.
-        for id in [0u8, 2, 3, 4] {
+        for id in [0u8, 2, 3, 4, 5] {
             let c = XfCurve::from_id(id);
             for i in 0..=64 {
                 let t = i as f32 / 64.0;
@@ -378,7 +407,7 @@ mod tests {
         // never increases (sine's cos arm included — it is sin that is
         // flat near t=1, cos still falls). Equal consecutive values are
         // allowed: fine steps can land inside one f32 ulp.
-        for id in 0..=4u8 {
+        for id in 0..=5u8 {
             let c = XfCurve::from_id(id);
             let mut prev = weights(c, &[], 0.0);
             for i in 1..=256 {
@@ -453,6 +482,47 @@ mod tests {
         normalize(&mut norm);
         let (_, hi) = weights(XfCurve::Custom, &norm, 0.5);
         assert!(hi < 0.3 && hi > 0.2, "doc S-curve at t=0.5 must sit near 0.25, got {hi}");
+    }
+
+    #[test]
+    fn v219_log_arm_endpoints_monotone_mid() {
+        // v219 (CLIP-XF): the `Log` arm obeys every built-in law, and its
+        // shape is the fast-start mirror of ExpIn on the same N = e⁴ − 1
+        // steepness budget.
+        // Endpoint law BY CONSTRUCTION: h(0) = ln(1)/ln(1+N) = 0 exactly;
+        // h(1) = X/X = 1 exactly (numerator and denominator are the same
+        // expression, so no libm last-bit can move them apart).
+        assert_eq!(weights(XfCurve::Log, &[], 0.0), (1.0, 0.0));
+        let (lo, hi) = weights(XfCurve::Log, &[], 1.0);
+        assert_eq!(hi, 1.0, "log t=1 w_hi exact");
+        assert_eq!(lo, 0.0, "log t=1 w_lo exact");
+        // Constant-sum pair, bitwise, across a power-of-two sweep.
+        let mut prev = weights(XfCurve::Log, &[], 0.0).1;
+        for i in 0..=64 {
+            let t = i as f32 / 64.0;
+            let (lo, hi) = weights(XfCurve::Log, &[], t);
+            assert_eq!(lo, 1.0 - hi, "log constant-sum t={t}");
+            assert!(hi >= prev, "log w_hi monotone at t={t}");
+            prev = hi;
+        }
+        // Mid shape: ln(1 + N/2)/ln(1 + N) — hand reference in f64, 2e-6
+        // cross-OS libm tolerance (the v188_mid_values law). Fast-start:
+        // must sit well ABOVE linear's 0.5 (that is what makes it log).
+        let e4m1 = (4.0f64).exp() - 1.0;
+        let want = (1.0 + 0.5 * e4m1).ln() / (1.0 + e4m1).ln();
+        let (_, hi) = weights(XfCurve::Log, &[], 0.5);
+        assert!(((hi as f64) - want).abs() < 2e-6, "log .5 mid {hi} vs {want}");
+        assert!(hi > 0.7, "log must hug HIGH at mid: {hi}");
+        // Quarter: still climbing fast (vs ExpIn's hug-LOW < 0.033).
+        let want = (1.0 + 0.25 * e4m1).ln() / (1.0 + e4m1).ln();
+        let (_, hi) = weights(XfCurve::Log, &[], 0.25);
+        assert!(((hi as f64) - want).abs() < 2e-6, "log .25 mid {hi} vs {want}");
+        assert!(hi > 0.4, "log leads HIGH at t=0.25: {hi}");
+        // Transport/id/label/serde surface of the new arm (v188 family):
+        assert_eq!(XfCurve::Log.id(), 5);
+        assert_eq!(XfCurve::from_id(5), XfCurve::Log);
+        assert_eq!(XfCurve::label(XfCurve::Log), "log");
+        assert_eq!(serde_json::to_string(&XfCurve::Log).unwrap(), "\"log\"");
     }
 
     #[test]
