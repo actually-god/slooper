@@ -201,6 +201,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Port lists stay smooth under PipeWire churn.** Every browser tab
+  opening or closing a PipeWire port used to make slooper re-enumerate
+  its whole remote-port list on JACK's notification thread — and every
+  couple of seconds that first event also paid for three helper-process
+  lookups behind the scenes, the kind of work that can stall the very
+  thread that notices ports changing. Port changes now coalesce: the
+  notification only raises a flag, and the manager thread refreshes the
+  list once per beat with the latest state. The Settings port pickers
+  update just as accurately — and audio-device churn can no longer
+  tax the audio plumbing behind them.
 - **Drum pads and the sampler map mark only the real drop target.** The
   move-by-drag fix from before was unfinished business: while a drag was
   armed, EVERY drum-pad row in the kit editor lit up (and OS-file drags
