@@ -159,6 +159,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Recordings capture your inputs, never slooper's own mix.** If an
+  old setup had wired slooper's own output back into an input port, every
+  plain (audio) recording gained a phantom extra clip named
+  `...-slooper-out0-Track N` — a copy of the whole mix, and the port
+  couldn't even be unticked because the picker hides own ports. Own
+  outputs are never captured now: the connection is refused at apply
+  (with a named notice telling you what was ignored) and the take
+  shipper drops any such slot before it can become a clip. Capturing
+  slooper's sound is what the **preview** recording source is for — it
+  still works exactly as before, untouched.
+
 - **Pitch bends no longer leak into the next note.** A note with a
   drawn pitch-bend curve that ended off-center (a slide, an 808 glide)
   left the channel bent, so the following note started — and stayed —
