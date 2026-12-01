@@ -111,6 +111,23 @@ pub struct ProjTrack {
     /// built-in kind colors).
     #[serde(default)]
     pub color: Option<u8>,
+    /// v219 (CLIP-XF): curve applied to SAME-LANE clip overlaps on this
+    /// track — the `xfcurve` transport id (0 linear, 1 sine, 2 cosine,
+    /// 3 exp in, 4 exp out, 5 log, 255 = Custom named preset). serde
+    /// default = sine: pre-v219 files load with overlap crossfades ON
+    /// (equal power is the new normal — card t_9fa8e8ad AC1).
+    #[serde(default = "default_clip_xf")]
+    pub clip_xf: u8,
+    /// v219: the named crossfade preset when `clip_xf` = 255 (resolved
+    /// against the track's crossfade preset store at publish; a dangling
+    /// name degrades to linear — the SAMPLER-XFADE § 4 law).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clip_xf_name: String,
+}
+
+/// v219: the pre-v219-file default — equal power (sine), id 1.
+fn default_clip_xf() -> u8 {
+    crate::xfcurve::XfCurve::Sine.id()
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -357,6 +374,8 @@ mod tests {
                 solo: false, // v215 field (fixture default)
                 poly: false,
                 color: None,
+                clip_xf: 1,          // v219 field (fixture default: sine)
+                clip_xf_name: String::new(),
                 fx: vec![TrackFxSave {
                     stem: "template".into(),
                     params: vec![1.0],
@@ -628,6 +647,8 @@ mod tests {
                 poly: false,
                 h: 0.0,
                 color: Some(3),
+                clip_xf: 1, // v219 field (fixture default: sine)
+                clip_xf_name: String::new(),
             }],
             assets: vec![ProjAsset {
                 name: "kick".into(),
