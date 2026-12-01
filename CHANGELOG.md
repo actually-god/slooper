@@ -212,6 +212,27 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   DASHED frame on the single pad the drop will adopt (a genuinely
   window-wide landing, honestly shown). The frame == the landing by
   construction on every surface.
+- **EDO key labels stop re-decoding your notation font pack every frame.**
+  With a notation font pack bound to the live tuning, every painted key
+  row of the piano roll and the sampler-map strip re-ran the label lookup
+  and copied the ENTIRE pack along the way — the whole validated font
+  file (hundreds of KB) per row per frame, tens of MB/s of GUI-thread
+  churn at 60 fps. The names a tuning paints are static between tuning
+  and pack changes, so slooper now builds the row names once per change
+  and a repaint just reuses them: scrolling and repainting with a bound
+  pack (especially zoomed out, all 128 rows showing) got dramatically
+  lighter, and nothing about the names or the glyphs changed.
+
+- **Plugin editor windows stop stuttering after your first knob twist.**
+  Once you touched any parameter in a plugin's own window, slooper kept
+  re-serializing that plugin's ENTIRE state every half second for as long
+  as the window stayed open — harmless for small effects, but sampler-
+  class plugins carry megabytes of state, and every heavy save ran on
+  the one thread that pumps ALL plugin editors, so open/close actions
+  queued and editors lagged. State still persists while the window is
+  open — now once per change-burst (after a two-second pause), plus the
+  full save at close, exactly as before.
+
 - **Recordings capture your inputs, never slooper's own mix.** If an
   old setup had wired slooper's own output back into an input port, every
   plain (audio) recording gained a phantom extra clip named
