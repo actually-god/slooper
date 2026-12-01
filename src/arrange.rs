@@ -949,12 +949,12 @@ mod tests {
                         (rnd() % 14) as usize
                     };
                     for _ in 0..nclips {
-                        let mut cl = Clip::new((rnd() % 8) as u32, (rnd() % 6000) as u64);
+                        let mut cl = Clip::new((rnd() % 8) as u32, rnd() % 6000);
                         if rnd() % 4 == 0 {
-                            cl.cut = (rnd() % 7000) as u64; // may zero the span
+                            cl.cut = rnd() % 7000; // may zero the span
                         }
                         if rnd() % 5 == 0 {
-                            cl.play_len = Some((rnd() % 8000) as u64);
+                            cl.play_len = Some(rnd() % 8000);
                         }
                         arr.insert(t, lane, cl);
                     }
