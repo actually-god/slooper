@@ -14232,4 +14232,176 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         assert!(zero_at(24_000, 0), "ch0 re-centers despite the ch1 overlap");
         assert!(zero_at(36_000, 1), "ch1 re-centers at its own end");
     }
+
+    // ---- v219 (CLIP-XF, card t_9fa8e8ad): same-lane clip overlap xf ----
+
+    /// Two flat assets of DIFFERENT level (1.0 / 2.0) so the overlap sum
+    /// identifies which clip contributes what: a1 spans the first
+    /// 2000 samples, a2 placed at 1000 overlaps [1000, 2000).
+    fn v219_xf_project(
+        curve: u8,
+        nodes: Vec<crate::xfcurve::XfNode>,
+    ) -> Arc<Engine> {
+        v219_xf_project_at(curve, nodes, 0, 1000)
+    }
+
+    /// `lane2` places the second clip on a different lane (negative
+    /// control: placement puts it on a child track → additive, no crossfade).
+    fn v219_xf_project_at(
+        curve: u8,
+        nodes: Vec<crate::xfcurve::XfNode>,
+        lane2: usize,
+        pos2: u64,
+    ) -> Arc<Engine> {
+        let a1: Arc<[f32]> = Arc::from(vec![1.0f32; 2000]);
+        let a2: Arc<[f32]> = Arc::from(vec![2.0f32; 2000]);
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, crate::arrange::Clip::new(0, 0));
+        arr.insert(0, lane2, crate::arrange::Clip::new(1, pos2));
+        let e = Engine::new();
+        e.set_clip_xf(0, curve, nodes.into());
+        e.set_project(Arc::new(vec![a1, a2]), Arc::new(arr), 3000);
+        e
+    }
+
+    /// The contract at overlap sample `s` (0-based): OUT = 1·w_lo + 2·w_hi
+    /// with the ONE `weights` law at t = (s-1000)/1000.
+    fn v219_expect(curve: u8, nodes: &[crate::xfcurve::XfNode], s: usize) -> f32 {
+        let t = (s as f32 - 1000.0) / 1000.0;
+        let (lo, hi) = crate::xfcurve::weights(crate::xfcurve::XfCurve::from_id(curve), nodes, t);
+        lo + 2.0 * hi
+    }
+
+    #[test]
+    fn v219_overlap_crossfades_per_curve() {
+        // AC1/AC3: every built-in arm sums the overlap through weights().
+        for id in 0..=5u8 {
+            let e = v219_xf_project(id, vec![]);
+            let out = e.render_project().expect("clips exist");
+            for s in [1000usize, 1125, 1250, 1500, 1750, 1875, 1999] {
+                let want = v219_expect(id, &[], s);
+                assert!(
+                    (out[s] - want).abs() < 1e-5,
+                    "curve {id} @ {s}: got {} want {want}",
+                    out[s]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v219_sine_default_and_constant_power() {
+        // AC1: the Engine default (and the pre-v219-file project default)
+        // is equal power — and equal power keeps the SUM OF SQUARES of the
+        // pair constant across the ramp (the law behind "no dip/boost";
+        // the linear pair dips to half power at the midpoint).
+        let e = Engine::new();
+        assert_eq!(e.clip_xf_at(0).id, crate::xfcurve::XfCurve::Sine.id());
+        let (wlo0, whi0) =
+            crate::xfcurve::weights(crate::xfcurve::XfCurve::Sine, &[], 0.0);
+        let p0 = wlo0 * wlo0 + whi0 * whi0;
+        for i in 0..=100i32 {
+            let t = i as f32 / 100.0;
+            let (lo, hi) =
+                crate::xfcurve::weights(crate::xfcurve::XfCurve::Sine, &[], t);
+            assert!(
+                (lo * lo + hi * hi - p0).abs() < 1e-5,
+                "sine power not constant at t={t}"
+            );
+        }
+        let (lo, hi) = crate::xfcurve::weights(crate::xfcurve::XfCurve::Linear, &[], 0.5);
+        assert!((lo * lo + hi * hi - 0.5).abs() < 1e-6, "linear mid dips to half power");
+        // Rendered midpoint under the default = sine hand value (guards
+        // against the law itself breaking in lockstep with the pins).
+        let a1: Arc<[f32]> = Arc::from(vec![1.0f32; 2000]);
+        let a2: Arc<[f32]> = Arc::from(vec![2.0f32; 2000]);
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, crate::arrange::Clip::new(0, 0));
+        arr.insert(0, 0, crate::arrange::Clip::new(1, 1000));
+        let e = Engine::new();
+        e.set_project(Arc::new(vec![a1, a2]), Arc::new(arr), 3000);
+        let out = e.render_project().unwrap();
+        // Midpoint: 1·cos(π/4) + 2·sin(π/4) = 3/√2 (the equal-power sum
+        // of a 1.0 and a 2.0 source — power held, no null/dip).
+        let mid = 3.0 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((out[1500] - mid).abs() < 1e-4, "default sine mid {} vs {mid}", out[1500]);
+    }
+
+    #[test]
+    fn v219_overlap_boundaries_step_continuous() {
+        // AC1: no clicks — the ramp is continuous at BOTH overlap ends, so
+        // with flat sources the sample-to-sample jump stays under one
+        // sample's worth of ramp slope for every arm (a hard cut jumps
+        // 1.0: |Δ| ≤ (source step) · max per-sample weight delta ≈ 2e-3).
+        for id in 0..=5u8 {
+            let e = v219_xf_project(id, vec![]);
+            let out = e.render_project().unwrap();
+            for s in [1000usize, 2000] {
+                let jump = (out[s] - out[s - 1]).abs();
+                assert!(jump < 5e-3, "curve {id} boundary jump at {s}: {jump}");
+            }
+        }
+    }
+
+    #[test]
+    fn v219_no_overlap_renders_bit_identical() {
+        // AC3: with no same-lane pair, the mix path must be byte-identical
+        // whatever curve is armed (ramps are never created; zero cost).
+        let a1: Arc<[f32]> = Arc::from(vec![1.0f32; 2000]);
+        let a2: Arc<[f32]> = Arc::from(vec![2.0f32; 2000]);
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, crate::arrange::Clip::new(0, 0));
+        arr.insert(0, 0, crate::arrange::Clip::new(1, 2500)); // gap: no overlap at all
+        let e0 = Engine::new();
+        e0.set_project(Arc::new(vec![a1.clone(), a2.clone()]), Arc::new(arr.clone()), 4500);
+        let base = e0.render_project().unwrap();
+        for id in 0..=5u8 {
+            let e = Engine::new();
+            e.set_clip_xf(0, id, Arc::from(vec![crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 }, crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 2.0 }]));
+            e.set_project(Arc::new(vec![a1.clone(), a2.clone()]), Arc::new(arr.clone()), 4500);
+            let out = e.render_project().unwrap();
+            assert_eq!(base, out, "curve {id} changed a no-overlap render");
+        }
+    }
+
+    #[test]
+    fn v219_child_lane_and_other_tracks_stay_additive() {
+        // AC1 scope law: only the SAME lane crossfades. Same span on a
+        // second lane → additive stack (3.0 in the overlap), exactly as
+        // before v219 (placement tests unchanged).
+        let e = v219_xf_project_at(1, vec![], 1, 1000);
+        let out = e.render_project().unwrap();
+        assert!((out[1500] - 3.0).abs() < 1e-6, "child lane must stack additively, got {}", out[1500]);
+    }
+
+    #[test]
+    fn v219_custom_preset_and_dangling_degrade() {
+        // AC2 (engine half): id 255 sums through the RESOLVED node table;
+        // a straight 0→1 line equals the linear arm, and a dangling name
+        // (empty table) degrades to linear per SAMPLER-XFADE § 4.
+        use crate::xfcurve::XfNode;
+        let nodes =
+            vec![XfNode { t: 0.0, v: 0.0, c: 0.0 }, XfNode { t: 1.0, v: 1.0, c: 0.0 }];
+        let e = v219_xf_project(255, nodes.clone());
+        let out = e.render_project().unwrap();
+        for s in [1000usize, 1250, 1500, 1999] {
+            let want = v219_expect(0, &[], s); // linear equivalence
+            assert!((out[s] - want).abs() < 1e-5, "custom @ {s}: {} vs {want}", out[s]);
+        }
+        let e = v219_xf_project(255, vec![]); // dangling
+        let out = e.render_project().unwrap();
+        assert!((out[1500] - 1.5).abs() < 1e-5, "dangling custom must render linear");
+    }
+
+    #[test]
+    fn v219_render_track_matches_project_mix() {
+        // render_track (stem/FAN path) shares the same ramp law: a single
+        // track's stem equals the project mix sample-for-sample.
+        let e = v219_xf_project(2, vec![]);
+        let proj = e.render_project().unwrap();
+        let trk = e.render_track(0).expect("track clips");
+        assert_eq!(proj.len(), trk.len());
+        let diff = proj.iter().zip(trk.iter()).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(diff < 1e-9, "render_track diverged by {diff}");
+    }
 }
