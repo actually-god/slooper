@@ -8325,7 +8325,7 @@ mod tests {
             .as_any()
             .downcast_ref::<RtStageEntry>()
             .expect("RtStageEntry");
-        let hold2 = hold_rt2.control.lock().unwrap();
+        let _hold2 = hold_rt2.control.lock().unwrap();
         r.eventful();
         let n = r.pending().len();
         assert!(n > 0, "episode 2 run is queued");
