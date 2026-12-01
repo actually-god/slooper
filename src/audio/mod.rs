@@ -806,6 +806,45 @@ trait ManagerBackend {
     fn input_names(&self) -> Vec<Option<String>> {
         Vec::new()
     }
+    /// v216: True when an input port name addresses THIS session's own
+    /// output surface. A plain 'aud' recording captures external device
+    /// inputs only — capturing slooper's own mix is what the 'prev'
+    /// (preview) source is for, and that path is an engine-internal
+    /// track-bus tap, never a JACK self-wire. JackSession keys this to the
+    /// LIVE client name so another slooper instance ("slooper-1:out0")
+    /// stays a legitimate external input. Default false: backends with no
+    /// self-port surface (WASAPI endpoints, the parked session) honestly
+    /// have nothing that qualifies.
+    fn is_self_output(&self, _name: &str) -> bool {
+        false
+    }
+}
+
+/// v216: True when a full port name (`client:port` in any of JACK's
+/// separator flavors: `:` PipeWire/default, `.` `/` `-` jackd `-p`) names an
+/// OUTPUT port of `client` itself — i.e. slooper's own master surface
+/// (`out0..out{MAX_SLOTS-1}`, the pool `apply_layout` registers). The
+/// separator-boundary check keeps sibling clients and the renamed second
+/// instance honest: `slooper-1:out0` (another slooper) and `sloppertv:out0`
+/// (a name-sharing client) must NOT classify as self.
+pub(crate) fn is_self_output_port(client: &str, full: &str) -> bool {
+    let Some(rest) = full.strip_prefix(client) else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some(':') | Some('.') | Some('-') | Some('/') => {}
+        _ => return false,
+    }
+    let Some(port) = rest.get(1..) else {
+        return false;
+    };
+    let Some(idx) = port.strip_prefix("out") else {
+        return false;
+    };
+    !idx.is_empty()
+        && idx.bytes().all(|b| b.is_ascii_digit())
+        && idx.parse::<usize>().ok().is_some_and(|n| n < MAX_SLOTS)
 }
 
 /// Device-less [`ManagerBackend`] for the W12g PARKED state: the chosen
@@ -3165,6 +3204,19 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &SyncS
             } else {
                 None
             };
+            // v216: slooper's OWN output port never ships. A roster can
+            // still contain one (a patch persisted before the apply-seam
+            // block below), and this is the OS-neutral hard gate every
+            // backend's fan passes through: an 'aud' take captures
+            // external device inputs only; hearing/capturing slooper's
+            // mix is what the 'prev' source's engine-internal tap is for.
+            if let Some(dev) = device.as_deref().filter(|d| session.is_self_output(d)) {
+                let _ = tx.try_send(Evt::Notice(format!(
+                    "track {}: own output {dev} not recorded — use the 'prev' source for preview takes",
+                    i + 1
+                )));
+                continue;
+            }
             // v199: a connected-but-unused port hands over a full-length
             // buffer of exact zeros (the RT fills null in_bufs with 0.0 and
             // JACK idle ports read 0.0). It captured NOTHING: echo it by
@@ -8313,6 +8365,12 @@ mod tests {
         fn input_names(&self) -> Vec<Option<String>> {
             self.0.clone()
         }
+        // v216: mirror the JACK override — classify against a fixed
+        // "slooper" client name so the ship-path gate is testable
+        // headless (the live impl keys the same helper to the live name).
+        fn is_self_output(&self, name: &str) -> bool {
+            is_self_output_port("slooper", name)
+        }
     }
 
     /// v172 R1: a stopped fan take ships ONE `Evt::Take` per captured slot,
@@ -8365,6 +8423,182 @@ mod tests {
         assert_eq!(got[1].0.as_deref(), Some("system:capture_2"));
         assert!(got[0].1.iter().all(|&v| (v - 0.25).abs() < 1e-6));
         assert!(got[1].1.iter().all(|&v| (v + 0.5).abs() < 1e-6));
+    }
+
+    /// v216 (rec-out0 report): the shared self-output classifier. Positives:
+    /// slooper's own pool outputs in every JACK separator flavor, and the
+    /// renamed second instance's own ports against its own name. Negatives:
+    /// own INPUTS, a *different* slooper instance's outputs (legitimate
+    /// external input), name-sharing clients, out-of-pool indices, and
+    /// malformed/no-prefix names.
+    #[test]
+    fn v216_helper_classifies_self_out_ports() {
+        for (client, port) in [
+            ("slooper", "slooper:out0"),
+            ("slooper", "slooper:out15"),
+            ("slooper", "slooper.out0"),
+            ("slooper", "slooper/out3"),
+            ("slooper", "slooper-out7"),
+            ("slooper-1", "slooper-1:out0"),
+        ] {
+            assert!(
+                is_self_output_port(client, port),
+                "{port} must classify as {client}'s own output"
+            );
+        }
+        for (client, port) in [
+            ("slooper", "slooper:in0"),
+            ("slooper", "slooper-1:out0"),
+            ("slooper", "sloppertv:out0"),
+            ("slooper", "M Series Pro:capture_FL"),
+            ("slooper", "slooper:out16"),
+            ("slooper", "slooper:out"),
+            ("slooper", "slooper:"),
+            ("slooper", "slooper"),
+            ("slooper", "out0"),
+            ("slooper", "slooper:out0x"),
+        ] {
+            assert!(
+                !is_self_output_port(client, port),
+                "{port} must NOT classify as {client}'s own output"
+            );
+        }
+    }
+
+    /// v216 (rec-out0 report): an 'aud' fan run whose input roster contains
+    /// slooper's OWN output port ships NO take for that slot — even though
+    /// the slot captured real signal (the self-loop carries the master mix,
+    /// so the v199 silence floor never catches it). Every external device
+    /// still ships its own labeled take, unchanged.
+    #[test]
+    fn v216_ship_skips_self_output_slot() {
+        let e = Engine::new();
+        e.ensure_dev_bufs();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        e.start_rec(0);
+        e.fan_start[0].store(0, Ordering::Relaxed);
+        e.fan_live[0].store(true, Ordering::Relaxed);
+        e.fan_mask.store(0b111, Ordering::Relaxed);
+        for k in 0..64u32 {
+            e.dev_write(0, k, 0.25);
+            e.dev_write(1, k, 0.75); // the self slot WITH signal
+            e.dev_write(2, k, -0.5);
+        }
+        e.dev_len.store(64, Ordering::Relaxed);
+        e.rec_state[0].store(TR_IDLE, Ordering::Relaxed);
+        ship_take(
+            &e,
+            0,
+            &NamedSession(vec![
+                Some("Motif M2:capture-1".into()),
+                Some("slooper:out0".into()),
+                Some("system:capture_2".into()),
+            ]),
+            &tx,
+        );
+        let mut got: Vec<(String, Vec<f32>)> = Vec::new();
+        let mut echoed = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Evt::Take {
+                    track,
+                    data,
+                    preview,
+                    device,
+                    ..
+                } => {
+                    assert_eq!(track, 0);
+                    assert!(!preview, "skipped slot must not leak as a preview take");
+                    got.push((device.unwrap_or_default(), data.to_vec()));
+                }
+                Evt::Notice(ref m)
+                    if m.contains("own output") && m.contains("slooper:out0") =>
+                {
+                    echoed = true;
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(
+            got.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(),
+            vec!["Motif M2:capture-1", "system:capture_2"],
+            "the self-out slot ships nothing; externals ship as before"
+        );
+        assert!(got[0].1.iter().all(|&v| (v - 0.25).abs() < 1e-6));
+        assert!(got[1].1.iter().all(|&v| (v + 0.5).abs() < 1e-6));
+        assert!(echoed, "the skipped self-output is named in an echo, not silent");
+    }
+
+    /// v216: a fan run where the ONLY captured slot is slooper's own output
+    /// must end like any non-shipped run: zero takes, the discard echo, and
+    /// the ghost-kill event — no clip, no lingering live ghost.
+    #[test]
+    fn v216_self_only_run_discards_ghost() {
+        let e = Engine::new();
+        e.ensure_dev_bufs();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        e.start_rec(0);
+        e.fan_start[0].store(0, Ordering::Relaxed);
+        e.fan_live[0].store(true, Ordering::Relaxed);
+        e.fan_mask.store(0b10, Ordering::Relaxed);
+        for k in 0..32u32 {
+            e.dev_write(1, k, 0.5);
+        }
+        e.dev_len.store(32, Ordering::Relaxed);
+        e.rec_state[0].store(TR_IDLE, Ordering::Relaxed);
+        ship_take(
+            &e,
+            0,
+            &NamedSession(vec![None, Some("slooper:out0".into())]),
+            &tx,
+        );
+        let mut took = false;
+        let mut echo = false;
+        let mut discard = false;
+        let mut ghost = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Evt::Take { .. } => took = true,
+                Evt::Notice(ref m) if m.contains("own output") => echo = true,
+                Evt::Notice(ref m) if m.contains("empty take discarded") => discard = true,
+                Evt::TakeDiscarded { track: 0 } => ghost = true,
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert!(!took, "the self-output slot ships no clip");
+        assert!(echo && discard && ghost, "echo + discard + ghost-kill all fire");
+    }
+
+    /// v216 seam law: the self-output block must live at exactly ONE site
+    /// per layer — the JACK apply refusal, the live-name session override,
+    /// and the shared ship gate. Needles are assembled with `concat!` so
+    /// this test's own text can never satisfy its scan (source-pin
+    /// vacuity law); comment-prefixed lines never count (active-call law).
+    #[test]
+    fn v216_self_block_lives_at_both_seams() {
+        let jack = include_str!("jack.rs");
+        let me = include_str!("mod.rs");
+        let active = |src: &str, needle: &str| -> usize {
+            src.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| l.contains(needle))
+                .count()
+        };
+        assert_eq!(
+            active(jack, concat!("is_self_output_port", "(client.name(), &src)")),
+            1,
+            "apply_layout must refuse self-input wiring at exactly one active site"
+        );
+        assert_eq!(
+            active(jack, concat!("is_self_output_port", "(c.as_client().name(), name)")),
+            1,
+            "JackSession must override is_self_output against the LIVE client name"
+        );
+        assert_eq!(
+            active(me, concat!("session.is_self_output", "(d)")),
+            1,
+            "the shared ship gate must be the single OS-neutral block point"
+        );
     }
 
     /// v172 R7 RETARGETED by v199: with nothing ticked the run still
