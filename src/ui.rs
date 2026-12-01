@@ -1151,6 +1151,45 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
     if track_color_submenu(ui, app, t) {
         ui.close();
     }
+    // v215 (card t_0a148554): solo audition, reachable from every track
+    // header entry point (same command as the strip / mix-page buttons).
+    let sol = app.backend.engine.track_solo(t);
+    if ui
+        .button(if sol { "Unsolo" } else { "Solo" })
+        .on_hover_text(
+            "Toggle this track's solo \u{b7} while ANY track is soloed only \
+             the soloed tracks reach the mix (their union; mute wins over \
+             solo; sidechain keys, recordings and stem exports are never \
+             gated)",
+        )
+        .clicked()
+    {
+        // v215: direct atomic set (vol/gain/pan family — the
+            // engine is the source of truth; headless pins can
+            // observe it, the NULL backend never drains the queue).
+            app.backend.engine.set_track_solo(t, !sol);
+        app.status = format!(
+            "track {}: {}",
+            t + 1,
+            if sol { "unsoloed" } else { "soloed" }
+        );
+        ui.close();
+    }
+    if app.backend.engine.solo_active()
+        && ui
+            .button("Unsolo all")
+            .on_hover_text(
+                "clear every track's solo (the audition filter turns off; \
+                 mutes, levels and routing untouched)",
+            )
+            .clicked()
+    {
+        for k in 0..MAX_LOOPS {
+            app.backend.engine.set_track_solo(k, false);
+        }
+        app.status = "all solos cleared".to_string();
+        ui.close();
+    }
     // v94 (sc-1): the selection replaces one-by-one checkbox joins — every
     // selected track joins the RECORD GROUP here (ascending order, v52
     // loop-inherit contract via the shared `rec_group_join` seam).
@@ -9700,6 +9739,11 @@ impl App {
                 if self.apply_target_value(trk, &vb.target, if on { 1.0 } else { 0.0 }) {
                     self.note_auto(trk, &vb.target, if on { 1.0 } else { 0.0 });
                 }
+            } else if vb.target == crate::automation::TARGET_TRACK_SOLO {
+                // v215: toggle solo (≥0.5 = soloed — pass the INVERTED
+                // current state; no note_auto, solo is not automatable).
+                let on = self.backend.engine.track_solo(trk);
+                self.apply_target_value(trk, &vb.target, if on { 0.0 } else { 1.0 });
             } else {
                 let (mn, mx) = crate::automation::target_range(&vb.target);
                 let _ = mn;
@@ -10264,6 +10308,14 @@ impl App {
                 let want_on = v < 0.5;
                 if self.backend.engine.track_on(track) != want_on {
                     self.backend.cmd(Cmd::ToggleTrackOn { i: track });
+                }
+            }
+            TARGET_TRACK_SOLO => {
+                // v215: solo — ≥0.5 = soloed (no inversion, unlike the
+                // mute target whose convention is "0 = unmute").
+                let want = v >= 0.5;
+                if self.backend.engine.track_solo(track) != want {
+                    self.backend.engine.set_track_solo(track, want);
                 }
             }
             TARGET_MASTER_VOL => {
@@ -19899,6 +19951,7 @@ impl App {
                 gain: self.trk_gain[t],
                 pan: self.trk_pan[t],
                 on: self.backend.engine.track_on(t),
+                solo: self.backend.engine.track_solo(t),
                 poly: self.track_poly.get(t).copied().unwrap_or(false),
                 fx: self.fx_rows[t]
                     .iter()
@@ -20280,6 +20333,8 @@ impl App {
                 self.backend.engine.set_loop_gain(t, gain_amp(pt.gain));
                 self.backend.engine.set_loop_pan(t, pan01(pt.pan));
                 self.backend.cmd(Cmd::SetTrackOn { i: t, on: pt.on });
+                // v215: solo is mixer state too — load beside mute.
+                self.backend.engine.set_track_solo(t, pt.solo);
                 // v46: mono/poly synth mode (copies get (re)spawned once
                 // the patch section has bound the instrument — the rebind
                 // hook does; a stale-free no-op until then).
@@ -24049,6 +24104,13 @@ fn target_preview_frac(app: &App, track: usize, id: &str) -> f32 {
                 1.0
             }
         }
+        TARGET_TRACK_SOLO => {
+            if app.backend.engine.track_solo(track) {
+                1.0
+            } else {
+                0.0
+            }
+        }
         TARGET_MASTER_VOL => app.master_midi as f32 / 127.0,
         TARGET_MASTER_TEMPO => {
             let bpm: f32 = app.metro_bpm.trim().parse().unwrap_or(120.0);
@@ -24092,7 +24154,7 @@ fn value_unit_label(target: &str) -> &'static str {
         | TARGET_PSEUDO_GAIN => "dB",
         crate::automation::TARGET_TRACK_PAN => "-100..+100",
         crate::automation::TARGET_MASTER_TEMPO => "BPM",
-        crate::automation::TARGET_TRACK_MUTE => "0 / 1",
+        crate::automation::TARGET_TRACK_MUTE | crate::automation::TARGET_TRACK_SOLO => "0 / 1",
         _ => "%",
     }
 }
@@ -24110,7 +24172,7 @@ fn value_user_display(target: &str, v: f32) -> String {
         TARGET_TRACK_VOL | TARGET_MASTER_VOL | TARGET_PSEUDO_GAIN => db_num(v),
         TARGET_TRACK_PAN => format!("{}", (v * 200.0 - 100.0).round() as i32),
         TARGET_MASTER_TEMPO => format!("{v:.0}"),
-        TARGET_TRACK_MUTE => format!("{v:.0}"),
+        TARGET_TRACK_MUTE | TARGET_TRACK_SOLO => format!("{v:.0}"),
         _ => format!("{:.1}", v * 100.0),
     }
 }
@@ -24140,6 +24202,7 @@ fn value_user_parse(target: &str, s: &str) -> Option<f32> {
         }
         TARGET_MASTER_TEMPO => num(&t).map(|bpm| bpm.clamp(20.0, 300.0)),
         TARGET_TRACK_MUTE => num(&t).map(|m| m.clamp(0.0, 1.0)),
+        TARGET_TRACK_SOLO => num(&t).map(|m| m.clamp(0.0, 1.0)),
         _ => {
             let p = num(&t)?;
             Some((p / 100.0).clamp(0.0, 1.0))
@@ -26885,10 +26948,19 @@ fn describe_binding_target(vb: &crate::config::ValueBind) -> String {
 /// `auto_targets` list because master-volume curves are a different
 /// feature with exactly one home.
 fn binding_target_choices(app: &App, t: usize) -> Vec<(String, String)> {
-    auto_targets(app, t)
+    let mut out: Vec<(String, String)> = auto_targets(app, t)
         .into_iter()
         .filter(|(id, _)| id != crate::automation::TARGET_MASTER_VOL)
-        .collect()
+        .collect();
+    // v215 (card t_0a148554): SOLO is BINDABLE but deliberately NOT in
+    // `auto_targets` (no automation curve for solo — audition switch,
+    // see the constant's doc in automation.rs). The BIND picker offers
+    // it; the dispatch applies it directly.
+    out.push((
+        crate::automation::TARGET_TRACK_SOLO.to_string(),
+        "track solo (\u{2265}0.5 = soloed)".to_string(),
+    ));
+    out
 }
 
 fn auto_targets(app: &App, t: usize) -> Vec<(String, String)> {
@@ -28957,7 +29029,7 @@ const MIX_STRIP_CONTENT_W: f32 = 375.0;
 /// `(viewport - top - reserve)` — identical to today's
 /// `available_height() - reserve` while unscrolled, but scroll-stable:
 /// a per-column vertical shift must not resize faders mid-gesture.
-const MIX_COL_FH_TOP: f32 = 60.0;
+const MIX_COL_FH_TOP: f32 = 82.0; // v215: +22 for the SOLO row (v204 row-bump precedent)
 const MIX_COL_FH_RESERVE: f32 = 180.0; // v204: +22 for the SC row (v197 route-row precedent)
 /// v184: the shortest page that still shows one column's full content
 /// (top rows + the 56 pt minimum fader + reserve). A shorter page makes
@@ -29271,6 +29343,34 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             app.status = format!("track {}: {}", t + 1, if on { "muted" } else { "unmuted" });
         }
     });
+    // v215 (card t_0a148554): SOLO row — full-width button, pressed =
+    // soloed. Own row because the REC+mute row has no room for a third
+    // 56px slot in the 130px column (56+4+56 is the whole budget); the
+    // height rides MIX_COL_FH_TOP (v204 row-bump precedent).
+    let sol = app.backend.engine.track_solo(t);
+    let solo_resp = ui
+        .add_sized(
+            [MIX_COL_W - 4.0, 18.0],
+            egui::Button::selectable(sol, "solo").small(),
+        )
+        .on_hover_text(
+            "Solo: while ANY track is soloed, only soloed tracks reach the \
+             mix \u{b7} the mix plays their UNION (mute wins over solo; a \
+             solo never silences a sidechain key, a recording or a \
+             per-track stem export)",
+        );
+    if solo_resp.clicked() {
+        // v215: direct atomic set (vol/gain/pan family — the
+            // engine is the source of truth; headless pins can
+            // observe it, the NULL backend never drains the queue).
+            app.backend.engine.set_track_solo(t, !sol);
+        // v72 echo contract, mute-language (strip parity).
+        app.status = format!(
+            "track {}: {}",
+            t + 1,
+            if sol { "unsoloed" } else { "soloed" }
+        );
+    }
     // Fader labels above (auto-state marker parity with the strip).
     let (vshow, vauto) = level_shown(app, t, KIND_VOL);
     let (gshow, gauto) = level_shown(app, t, KIND_GAIN);
@@ -30408,6 +30508,34 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             app.backend.cmd(Cmd::ToggleTrackOn { i: t });
             // v174 (TS-020): name + value of the flip (v72 echo contract).
             app.status = format!("track {}: {}", t + 1, if on { "muted" } else { "unmuted" });
+        }
+        // v215 (card t_0a148554): SOLO — additive multi-solo audition,
+        // reserved slot beside mute ("solo = mute everything except the
+        // soloed set"; mute still wins; keys/takes/stems never gated).
+        let sol = app.backend.engine.track_solo(t);
+        let solo_btn = egui::Button::selectable(sol, "solo")
+            .small()
+            .min_size(egui::vec2(38.0, 0.0));
+        if ui
+            .add(solo_btn)
+            .on_hover_text(
+                "Solo: while ANY track is soloed, only soloed tracks reach \
+                 the mix \u{b7} the mix plays their UNION (mute wins over \
+                 solo; a solo never silences a sidechain key, a recording \
+                 or a per-track stem export)",
+            )
+            .clicked()
+        {
+            // v215: direct atomic set (vol/gain/pan family — the
+            // engine is the source of truth; headless pins can
+            // observe it, the NULL backend never drains the queue).
+            app.backend.engine.set_track_solo(t, !sol);
+            // v72 echo contract, mute-language.
+            app.status = format!(
+                "track {}: {}",
+                t + 1,
+                if sol { "unsoloed" } else { "soloed" }
+            );
         }
         if ui
             .small_button("+")
@@ -79677,4 +79805,117 @@ mod tests {
         );
     }
 
+    // ---- v215 (card t_0a148554): track SOLO UI --------------------------
+
+    /// AC5: the solo button paints on BOTH mixer surfaces (dock strip +
+    /// mix-page column) and each click flips the engine flag AND echoes
+    /// with the mute-family contract.
+    #[test]
+    fn v215_solo_buttons_paint() {
+        let mut app = headless_app("v215solo");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_mixer = true;
+        app.mix_tab = true;
+        app.status = String::new();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // Dock strips (right side).
+        let mut sols = galley_centers(&mut app, &ctx, "solo", true);
+        sols.retain(|p| p.x >= 1000.0);
+        assert!(sols.len() >= 3, "dock strips paint solo cells: {sols:?}");
+        sols.sort_by(|p, q| p.y.total_cmp(&q.y));
+        click_pt(&mut app, &ctx, sols[0]);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.status, "track 1: soloed", "dock strip solo echoes");
+        assert!(app.backend.engine.track_solo(0), "the flag flips too");
+        // Mix-page column entry (left side).
+        app.status = String::new();
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let mut cols = galley_centers(&mut app, &ctx, "solo", true);
+        cols.retain(|p| p.x < 1000.0);
+        assert!(!cols.is_empty(), "mix columns paint solo cells");
+        cols.sort_by(|p, q| p.x.total_cmp(&q.x));
+        click_pt(&mut app, &ctx, cols[0]);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.status, "track 1: unsoloed", "mix column echoes alike");
+        assert!(!app.backend.engine.track_solo(0), "flip-back lands");
+    }
+
+    /// AC4a: solo rides the project file (new `solo` field per track) and
+    /// reload restores it engine-side — beside mute, same lifecycle.
+    #[test]
+    fn v215_solo_persists_project_roundtrip() {
+        let mut app = headless_app("v215spersist");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        app.backend.engine.set_track_solo(2, true);
+        app.do_save("v215spersist");
+        let p = project::project_path(&app.projects_dir(), "v215spersist");
+        assert!(p.exists(), "save wrote the project file: {p:?}");
+        let txt = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            txt.contains("\"solo\": true"),
+            "the file carries the solo state"
+        );
+        app.backend.engine.set_track_solo(2, false);
+        app.do_load(&p);
+        assert!(
+            app.backend.engine.track_solo(2),
+            "reload restores the solo (engine-side)"
+        );
+        assert!(app.backend.engine.solo_active());
+    }
+
+    /// AC4b: `track.solo` is a first-class value-bind target: a SWITCH
+    /// binding toggles both ways, a KNOB drives it with the ≥0.5 law —
+    /// and the BIND picker lists it (the v32 project-bindings split).
+    #[test]
+    fn v215_solo_value_binding_toggles() {
+        let mut app = headless_app("v215sbind");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let sw = crate::config::ValueBind {
+            target: crate::automation::TARGET_TRACK_SOLO.to_string(),
+            track: 0,
+            bind: crate::midi::MidiBind { ty: 0, ch: 0, d1: 48 },
+            kind: 1,
+            lo: 0,
+            hi: 127,
+        };
+        app.value_binds.push(sw.clone());
+        app.apply_value_binds(&sw.bind, Some(100));
+        assert!(app.backend.engine.track_solo(0), "switch press solos");
+        app.apply_value_binds(&sw.bind, Some(100));
+        assert!(!app.backend.engine.track_solo(0), "press again unsolos");
+        let knob = crate::config::ValueBind {
+            target: crate::automation::TARGET_TRACK_SOLO.to_string(),
+            track: 1,
+            bind: crate::midi::MidiBind { ty: 1, ch: 3, d1: 7 },
+            kind: 0,
+            lo: 0,
+            hi: 127,
+        };
+        app.value_binds.push(knob.clone());
+        app.apply_value_binds(&knob.bind, Some(0));
+        assert!(!app.backend.engine.track_solo(1), "knob bottom = off");
+        app.apply_value_binds(&knob.bind, Some(200));
+        assert!(app.backend.engine.track_solo(1), "knob past 0.5 = on");
+        assert!(
+            binding_target_choices(&app, 0)
+                .iter()
+                .any(|(id, _)| id == crate::automation::TARGET_TRACK_SOLO),
+            "the BIND picker lists track solo"
+        );
+    }
 }
