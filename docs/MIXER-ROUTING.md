@@ -242,19 +242,21 @@ checks and never detects.**
   Cycle-disqualified entries are disabled + tooltip (§ 6.2). Removing the
   last entry is refused (§ 7).
   *v197 implementation notes (shipped reality, v197 pins v197_*):*
-  short strips fold the control into the `… more` popup as an INLINE
-  Route section — nested `Popup::menu` pairs cannot coexist in egui
-  0.36 (the child tears both down the frame it opens), but the section
-  hosts the SAME shared item renderer, so the interaction language and
-  the one-implementation rule hold at every strip height; mid-height
-  strips ride a compact `R<n>` badge-button (the badge doubles as the
-  control). Echo lines name destinations as `master` / `track N`
+  short strips used to fold the control into the `… more` popup as an
+  INLINE Route section and mid-height strips rode a compact `R<n>`
+  badge-button — the fold tiers were RETIRED by v218 (MIX-DENSE): every
+  strip height paints the full `Route` control directly (the row law
+  fits the 96pt floor), so the nested-`Popup::menu` constraint (child
+  pops tear both down in egui 0.36) no longer needs a workaround. The
+  shared item renderer keeps one interaction language everywhere.
+  Echo lines name destinations as `master` / `track N`
   (1-based, matching the popup labels) rather than `bus N`, since
   "bus" could read as bus-index — the raw-ids intent (no internal
   indices leaked) is preserved.
 * **Fan-out state visible at a glance (MIX-RT-2 AC):** the strip shows a
-  compact `R<n>` badge (ASCII, e.g. `R2`) whenever the destination set is
-  non-default, hover-text listing the destinations in full. No new lane
+  compact `R<n>` badge beside the full Route control (ASCII, e.g. `R2`)
+  whenever the destination set is non-default, hover-text listing the
+  destinations in full. No new lane
   furniture in the arrangement — routing is a mixer concern in v1.
 * **Echo:** every toggled destination writes one status-strip line naming
   the raw ids (`route 3 → master off`, `route 3 → bus 1 on`), ts-018
