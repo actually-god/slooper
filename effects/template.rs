@@ -107,6 +107,21 @@ struct Tremolo {
     sr: f64,
     /// LFO phase in radians, advanced by `process`.
     phase: f64,
+    // ---------------------------------------------------------------
+    // THE k_* COEFFICIENT GUARD (v230; precedents: effects/limiter.rs,
+    // space_echo.rs v226). Anything computed from KNOBS (or the sample
+    // rate) and NOT from the signal is a COEFFICIENT — computing it per
+    // sample wastes an exp/sin/division on every frame. Cache it and
+    // recompute ONLY while the knob value actually changes; the sentinel
+    // f32::NAN differs from every real param, so frame 1 always fires.
+    //   * knob-derived -> k_* guard (k_rate -> inc below)
+    //   * sample-rate-only -> compute ONCE in create() (see enhancer.rs)
+    //   * signal-derived (envelopes, live LFO trig values) -> stays
+    //     per-sample; never quantize modulation timing to "save" a call.
+    // ---------------------------------------------------------------
+    k_rate: f32,
+    /// Guarded phase step: TAU * rate / sr, recomputed only when rate moves.
+    inc: f64,
 }
 
 /// Index of each slider below — keep in sync with DESC.n_params.
@@ -120,8 +135,12 @@ const P_OUT: usize = 3; //  0..2   output trim after the effect
 // ---------------------------------------------------------------------------
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     // Box into the heap; the raw pointer is the effect's opaque state.
-    Box::into_raw(Box::new(Tremolo { sr: sample_rate.max(1.0), phase: 0.0 }))
-        as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Tremolo {
+        sr: sample_rate.max(1.0),
+        phase: 0.0,
+        k_rate: f32::NAN, // sentinel: the first frame always re-fires
+        inc: 0.0,
+    })) as *mut core::ffi::c_void
 }
 
 // ---------------------------------------------------------------------------
@@ -159,10 +178,14 @@ extern "C" fn process(
         return input * out;
     }
 
-    // Advance the LFO (one 32-bit sin per sample is fine for a looper;
-    // keep heavier math out of here or amortise it across samples).
-    let phase_step = core::f64::consts::TAU * rate as f64 / st.sr;
-    st.phase = (st.phase + phase_step) % core::f64::consts::TAU;
+    // Advance the LFO. v230 idiom: the PHASE STEP is a coefficient (k_*
+    // guard), the (cos) OF the live phase is a signal value — that one is
+    // fine to run per sample (one 32-bit cos for a looper tremolo).
+    if rate != st.k_rate {
+        st.k_rate = rate;
+        st.inc = core::f64::consts::TAU * rate as f64 / st.sr;
+    }
+    st.phase = (st.phase + st.inc) % core::f64::consts::TAU;
     let lfo = 1.0 - depth as f32 * (0.5 - 0.5 * (st.phase as f32).cos());
 
     // Dry/wet blend, then output trim.

@@ -67,6 +67,17 @@ struct St {
     sync_playing: bool,
     sync_in: i64,
     sync_ready: bool,
+    // v230 (OPT-R2, k_* guard idiom — effects/limiter.rs, f32::NAN
+    // sentinels per v226 space_echo): the two LFO phase-steps (a division
+    // each) and the slew one-pole (an exp) depend ONLY on knobs; they used
+    // to run EVERY sample. The pan-wheel trig below stays per-sample — it
+    // tracks the live wheel angle (an LFO value, not a coefficient).
+    k_prate: f64,
+    k_vrate: f64,
+    k_slew: f64,
+    inc1: f64,
+    inc2: f64,
+    slew_c: f32,
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
@@ -85,6 +96,12 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         sync_playing: false,
         sync_in: 0,
         sync_ready: false,
+        k_prate: f64::NAN,
+        k_vrate: f64::NAN,
+        k_slew: f64::NAN,
+        inc1: 0.0,
+        inc2: 0.0,
+        slew_c: 1.0,
     })) as *mut core::ffi::c_void
 }
 
@@ -210,11 +227,19 @@ extern "C" fn process_st(
         }
         (fract01(b * prate), fract01(b * vrate))
     } else {
-        s.th1 += prate / sr;
+        if prate != s.k_prate {
+            s.k_prate = prate;
+            s.inc1 = prate / sr;
+        }
+        if vrate != s.k_vrate {
+            s.k_vrate = vrate;
+            s.inc2 = vrate / sr;
+        }
+        s.th1 += s.inc1;
         if s.th1 >= 1.0 {
             s.th1 -= 1.0;
         }
-        s.th2 += vrate / sr;
+        s.th2 += s.inc2;
         if s.th2 >= 1.0 {
             s.th2 -= 1.0;
         }
@@ -230,8 +255,11 @@ extern "C" fn process_st(
     let w = shape(psh, th1); // -1..1
     let th = (w * pdep + cent).clamp(-1.0, 1.0);
     let a = (th * 0.5 + 0.5) * core::f64::consts::FRAC_PI_2; // 0..pi/2
-    let gl = a.cos() as f32;
-    let gr = a.sin() as f32;
+    // One sincos computes BOTH equal-power gains with the same argument
+    // reduction (sin_cos() returns exactly what separate sin()/cos() do).
+    let (gr, gl) = a.sin_cos();
+    let gl = gl as f32;
+    let gr = gr as f32;
 
     // v130: sample & hold re-latches exactly once per vol-LFO cycle.
     // Wrap detection covers both clocks (free accumulators and the
@@ -262,7 +290,11 @@ extern "C" fn process_st(
     let vol_r = 1.0 - vdep as f32 + vdep as f32 * v2r;
 
     // Slew gains (click-free squares) — one pole toward the targets.
-    let a = 1.0 - (-1.0 / (slew * sr)).exp() as f32;
+    if slew != s.k_slew {
+        s.k_slew = slew;
+        s.slew_c = 1.0 - (-1.0 / (slew * sr)).exp() as f32;
+    }
+    let a = s.slew_c;
     s.gl += (gl - s.gl) * a;
     s.gr += (gr - s.gr) * a;
 

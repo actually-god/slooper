@@ -59,6 +59,15 @@ struct St {
     dry_env: f64,
     // slewed delay time in samples (slider drags must not click)
     dt: f64,
+    // v230 (OPT-R2): the time-slew pole is SAMPLE-RATE ONLY (50 Hz corner,
+    // no knob) — it belongs in create(). The tone/HP poles follow knobs and
+    // ride the k_* guard (effects/limiter.rs idiom, f32::NAN sentinels per
+    // v226 space_echo); the old code ran three exp()s per sample.
+    slew_k: f64,
+    k_tone: f64,
+    c_lo: f64,
+    k_hpcut: f64,
+    c_hi: f64,
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
@@ -72,6 +81,11 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         hp_y: 0.0,
         dry_env: 0.0,
         dt: 0.32 * sr,
+        slew_k: 1.0 - (-core::f64::consts::TAU * 50.0 / sr).exp(),
+        k_tone: f64::NAN,
+        c_lo: 0.5,
+        k_hpcut: f64::NAN,
+        c_hi: 0.5,
     })) as *mut core::ffi::c_void
 }
 
@@ -176,17 +190,27 @@ extern "C" fn process_st(
     // Slew the delay time (~3 ms constant): raw slider steps move the
     // tap by whole samples per frame and click.
     let target = (time.max(5.0).min(2000.0) * 0.001 * s.sr).clamp(1.0, (MAXD - 4) as f64);
-    let k = 1.0 - (-core::f64::consts::TAU * 50.0 / s.sr).exp();
+    let k = s.slew_k;
     s.dt += (target - s.dt) * k;
 
     // Read delayed, shaped feedback FIRST (same-sample writes self-feed).
     let mut echo = read_head(&s.buf, s.widx, s.dt) as f64;
 
+    // k_* guards: the feedback tone/HP one-poles only move with their knobs.
+    if tone != s.k_tone {
+        s.k_tone = tone;
+        s.c_lo = (-(core::f64::consts::TAU * tone.min(0.45 * s.sr) / s.sr)).exp();
+    }
+    if hpcut != s.k_hpcut {
+        s.k_hpcut = hpcut;
+        s.c_hi = (-(core::f64::consts::TAU * hpcut / s.sr)).exp();
+    }
+
     // Feedback tone: LP then HP (one-poles, true-Hz via exp(-2πfc/sr)).
-    let cl = (-(core::f64::consts::TAU * tone.min(0.45 * s.sr) / s.sr)).exp();
+    let cl = s.c_lo;
     s.lp += (echo - s.lp) * (1.0 - cl);
     echo = s.lp;
-    let ch = (-(core::f64::consts::TAU * hpcut / s.sr)).exp();
+    let ch = s.c_hi;
     let hp = ch * s.hp_y + (echo - s.hp_x);
     s.hp_x = echo;
     s.hp_y = hp;

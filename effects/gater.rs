@@ -46,6 +46,16 @@ struct St {
     sync_in: i64,     // samples since the last push
     sync_ready: bool, // at least one push has arrived
     last_cyc: f64,    // whole-cycle counter for S&H resampling
+    // v230 (OPT-R2, k_* guard idiom — effects/limiter.rs, f32::NAN
+    // sentinels per v226 space_echo): the edge-smoothing attack/release
+    // one-poles depend ONLY on `smooth ms`, yet BOTH rails ran BOTH exp
+    // forms every sample (four exp()s/frame). The free-clock phase step
+    // (a division) is knob-only too.
+    k_smooth: f64,
+    c_a: f64,
+    c_r: f64,
+    k_rate: f64,
+    rate_inc: f64,
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
@@ -64,6 +74,11 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         sync_in: 0,
         sync_ready: false,
         last_cyc: f64::MIN,
+        k_smooth: f64::NAN,
+        c_a: 0.5,
+        c_r: 0.5,
+        k_rate: f64::NAN,
+        rate_inc: 0.0,
     })) as *mut core::ffi::c_void
 }
 
@@ -205,7 +220,11 @@ extern "C" fn process_st(
         }
         c
     } else {
-        s.phase += rate / s.sr;
+        if rate != s.k_rate {
+            s.k_rate = rate;
+            s.rate_inc = rate / s.sr;
+        }
+        s.phase += s.rate_inc;
         if s.phase >= 1.0 {
             s.phase -= s.phase.floor();
             // resample on every cycle for the random shape
@@ -216,25 +235,45 @@ extern "C" fn process_st(
     };
 
     // Raw shapes at the two rail phases (R is `spread x 0.5` cycles late).
-    let p = (cyc + phase) % 1.0;
+    // v230: the `% 1.0` wraps became branch-wrapped — for operands < 2.0
+    // (the free-clock leg always is) `x - 1.0` IS IEEE fmod(x, 1.0)
+    // (Sterbenz: the subtraction is exact), so the values are bit-identical;
+    // the host-sync leg (beats x rate, unbounded) keeps the original `%`.
+    let p = {
+        let t = cyc + phase;
+        if t >= 2.0 {
+            t % 1.0
+        } else if t >= 1.0 {
+            t - 1.0
+        } else {
+            t
+        }
+    };
     let raw = shape_at(shape, p, width, s.rnd);
-    let pr = (p + 0.5 * spread) % 1.0;
+    let pr = {
+        let t = p + 0.5 * spread;
+        if t >= 2.0 {
+            t % 1.0
+        } else if t >= 1.0 {
+            t - 1.0
+        } else {
+            t
+        }
+    };
     let raw_r = shape_at(shape, pr, width, s.rnd);
 
     // Edge smoothing: separate attack/release one-poles from `smooth` ms.
     // (A hard square gate clicks; this is the Gross-Beat "soft" feel.)
-    let tau = (smooth.max(0.1) * 0.001 * s.sr).max(1.0);
-    let c = if raw > s.gate {
-        (-(1.0 / (tau * 0.35))).exp()
-    } else {
-        (-(1.0 / tau)).exp()
-    };
+    // v230: k_* guard — both poles only move with the smooth knob.
+    if smooth != s.k_smooth {
+        s.k_smooth = smooth;
+        let tau = (smooth.max(0.1) * 0.001 * s.sr).max(1.0);
+        s.c_a = (-(1.0 / (tau * 0.35))).exp();
+        s.c_r = (-(1.0 / tau)).exp();
+    }
+    let c = if raw > s.gate { s.c_a } else { s.c_r };
     s.gate = c * s.gate + (1.0 - c) * raw;
-    let cr = if raw_r > s.gate_r {
-        (-(1.0 / (tau * 0.35))).exp()
-    } else {
-        (-(1.0 / tau)).exp()
-    };
+    let cr = if raw_r > s.gate_r { s.c_a } else { s.c_r };
     s.gate_r = cr * s.gate_r + (1.0 - cr) * raw_r;
     s.last_shape = shape;
 
