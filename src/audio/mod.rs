@@ -4026,7 +4026,8 @@ pub(crate) fn note_curve_events<F: FnMut(u64, u8, u8, u8)>(
 /// active-curve note the staging pass renders. A note's own entry never
 /// qualifies (r == its end is not < end), so callers pass the full list.
 fn curve_owner_at(owned: &[(u8, u64, u64)], ch: u8, r: u64) -> bool {
-    owned.iter().any(|&(c, s, e)| c == ch && s < r && r < e)
+    let _ = ch;
+    owned.iter().any(|&(_, s, e)| s < r && r < e)
 }
 
 /// v167: whole-pattern curve events in PATTERN time (clip at position 0,
