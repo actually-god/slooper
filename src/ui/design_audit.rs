@@ -575,6 +575,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("tune.rs", "pub const EDO_DEFAULT_N: u32 = 12;", 1), // non-UI file tune.rs: ABI/plumbing const
     ("tune.rs", "pub const EDO_MAX: u32 = 128;", 1), // non-UI file tune.rs: ABI/plumbing const
     ("tune.rs", "pub const EDO_MIN: u32 = 1;", 1), // non-UI file tune.rs: ABI/plumbing const
+    ("tune.rs", "const LABEL_MEMO_ROWS: usize = 128;", 1), // non-UI file tune.rs: plumbing const (v222 label-memo depth = keyboard size)
     ("claphost.rs", "pub const EVENT_SLOT: usize = 64;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("audio/rt_recovery.rs", "pub const FAULT_DEVICE: u32 = 2;", 1), // non-UI file audio/rt_recovery.rs: ABI/plumbing const
     ("audio/rt_recovery.rs", "pub const FAULT_NONE: u32 = 0;", 1), // non-UI file audio/rt_recovery.rs: ABI/plumbing const
