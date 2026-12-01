@@ -1190,6 +1190,76 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         app.status = "all solos cleared".to_string();
         ui.close();
     }
+    // v219 (CLIP-XF): the curve for SAME-LANE clip overlaps on this track.
+    // Built-ins are the ONE xfcurve arm table; the "custom" entries are the
+    // track's existing crossfade presets (the sampler-map window's store —
+    // this menu PICKS; drawing/saving lives there, so one store, one
+    // editor, no second curve model). The choice is per track: child lanes
+    // are auto-assigned by placement (ephemeral), so a per-lane pick would
+    // reshuffle under the user and has no widget home.
+    let (cur_id, cur_name) =
+        app.track_xf.get(t).cloned().unwrap_or((1, String::new()));
+    let xf_lib: Vec<String> = app
+        .sampler_maps
+        .get(t)
+        .and_then(|o| o.as_ref())
+        .map(|m| m.xf_curve_names().iter().map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    let mut xf_pick: Option<(u8, String, String)> = None; // (id, name, echo)
+    ui.menu_button("Clip crossfade", |ui| {
+        for (id, label) in [
+            (0u8, "linear (equal gain)"),
+            (1, "sine (equal power)"),
+            (2, "cosine (S-curve)"),
+            (3, "exp in"),
+            (4, "exp out"),
+            (5, "log"),
+        ] {
+            if ui
+                .selectable_label(cur_id == id && cur_name.is_empty(), label)
+                .on_hover_text(
+                    "crossfade clips that overlap on the SAME lane \
+                     (child tracks stack additively as before)",
+                )
+                .clicked()
+            {
+                xf_pick = Some((id, String::new(), label.to_string()));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if xf_lib.is_empty() {
+            ui.label(
+                RichText::new(
+                    "no custom presets \u{2014} draw and save one in the \
+                     sampler map window",
+                )
+                .weak()
+                .small(),
+            );
+        }
+        for nm in &xf_lib {
+            if ui
+                .selectable_label(cur_id == 255 && &cur_name == nm, nm.as_str())
+                .on_hover_text(
+                    "use this crossfade preset for clip overlaps \
+                     (edit curves in the sampler map window)",
+                )
+                .clicked()
+            {
+                xf_pick = Some((255, nm.clone(), format!("custom \u{b7} {nm}")));
+                ui.close();
+            }
+        }
+    });
+    if let Some((id, nm, echo)) = xf_pick {
+        if let Some(slot) = app.track_xf.get_mut(t) {
+            *slot = (id, nm);
+        }
+        app.publish_clip_xf(t);
+        app.status = format!("track {} clip crossfade: {}", t + 1, echo);
+        ui.close();
+    }
     // v94 (sc-1): the selection replaces one-by-one checkbox joins — every
     // selected track joins the RECORD GROUP here (ascending order, v52
     // loop-inherit contract via the shared `rec_group_join` seam).
@@ -2289,6 +2359,11 @@ pub struct App {
     /// sampler's legacy single-asset params; `Some` = the multi-sample
     /// piano-roll map (slots = (asset path, root note) + mode).
     sampler_maps: Vec<Option<crate::config::SamplerMapSave>>,
+    /// v219 (CLIP-XF): per-track (curve id, custom preset name) for
+    /// same-lane clip-overlap crossfading — project-level mixer state
+    /// (the `ProjTrack.clip_xf*` twins; a `custom` name resolves against
+    /// the track's crossfade preset store at publish).
+    track_xf: Vec<(u8, String)>,
     /// v56 R3: audition note released with a short audible tail (the
     /// watchdog in `sampler_map_inline` finishes the release once passed).
     smap_hold_until: Option<f64>,
@@ -3135,6 +3210,13 @@ impl App {
                 }
                 m
             },
+            // v219: project-level state — the engine's own default table
+            // (sine everywhere) is the boot truth until a project loads;
+            // the app mirror starts identical so a save before any load
+            // round-trips the same values.
+            track_xf: (0..MAX_LOOPS)
+                .map(|_| (crate::xfcurve::XfCurve::Sine.id(), String::new()))
+                .collect(),
 
             smap_probe: None,
             smap_black_probe: None,
@@ -9923,6 +10005,35 @@ impl App {
             self.save_config();
         }
         (healed, missing)
+    }
+
+    /// v51: publish track `t`'s sampler key map onto its live script
+    /// v219 (CLIP-XF): publish track `t`'s overlap-crossfade setting to
+    /// the engine. `custom` (255) resolves its name against the track's
+    /// ONE crossfade preset store (`SamplerMapSave.xf_curves` — the same
+    /// store the sampler-map picker manages, SAMPLER-XFADE § 4); a store
+    /// or name that is missing publishes an empty table, and `weights`
+    /// degrades to linear (never a panic, never silence — § 4). Built-ins
+    /// always publish an empty table.
+    fn publish_clip_xf(&mut self, t: usize) {
+        let (id, name) = self
+            .track_xf
+            .get(t)
+            .cloned()
+            .unwrap_or((crate::xfcurve::XfCurve::Sine.id(), String::new()));
+        let nodes: std::sync::Arc<[crate::xfcurve::XfNode]> =
+            if id == crate::xfcurve::XF_CUSTOM_ID {
+                let v: Vec<crate::xfcurve::XfNode> = self
+                    .sampler_maps
+                    .get(t)
+                    .and_then(|o| o.as_ref())
+                    .map(|m| m.xf_nodes_for(&name).to_vec())
+                    .unwrap_or_default();
+                v.into()
+            } else {
+                Vec::new().into()
+            };
+        self.backend.engine.set_clip_xf(t, id, nodes);
     }
 
     /// v51: publish track `t`'s sampler key map onto its live script
@@ -19952,6 +20063,10 @@ impl App {
                 pan: self.trk_pan[t],
                 on: self.backend.engine.track_on(t),
                 solo: self.backend.engine.track_solo(t),
+                // v219: the per-track clip-xf mirror rides the save
+                // (custom name travels; resolution happens at publish).
+                clip_xf: self.track_xf[t].0,
+                clip_xf_name: self.track_xf[t].1.clone(),
                 poly: self.track_poly.get(t).copied().unwrap_or(false),
                 fx: self.fx_rows[t]
                     .iter()
@@ -20335,6 +20450,11 @@ impl App {
                 self.backend.cmd(Cmd::SetTrackOn { i: t, on: pt.on });
                 // v215: solo is mixer state too — load beside mute.
                 self.backend.engine.set_track_solo(t, pt.solo);
+                // v219: clip-overlap crossfade is mixer state — the app
+                // mirror is set here; the engine publish runs AFTER the
+                // synth-setup section (below) so a `custom` name resolves
+                // against the freshly loaded preset store.
+                self.track_xf[t] = (pt.clip_xf, pt.clip_xf_name.clone());
                 // v46: mono/poly synth mode (copies get (re)spawned once
                 // the patch section has bound the instrument — the rebind
                 // hook does; a stale-free no-op until then).
@@ -20467,6 +20587,13 @@ impl App {
                 .get(t)
                 .copied()
                 .unwrap_or(crate::vsthost::DEFAULT_BEND_RANGE);
+        }
+        // v219 (CLIP-XF): publish every track's overlap-crossfade choice
+        // now that the sampler-map preset store has been loaded — a
+        // `custom` name resolves here, a dangling one publishes empty and
+        // degrades to linear (the § 4 law lives in `weights`).
+        for t in 0..MAX_LOOPS {
+            self.publish_clip_xf(t);
         }
         // v186 (MIX-RT-1, docs/MIXER-ROUTING.md § 8): destination sets are
         // mixer state — republished for ALL 128 rows on every load that
@@ -80068,6 +80195,127 @@ mod tests {
             "reload restores the solo (engine-side)"
         );
         assert!(app.backend.engine.solo_active());
+    }
+
+    /// v219 (CLIP-XF, card t_9fa8e8ad AC2/AC4): the track-head menu's
+    /// *Clip crossfade* submenu lists the six built-in arms (equal power
+    /// = the sine default marked selected); picking one mirrors it into
+    /// `App::track_xf`, publishes it to the engine, and echoes in the
+    /// status line. Menu clicked through the real mixer head (rmb).
+    #[test]
+    fn v219_clip_xf_head_menu_pick_publishes() {
+        let mut app = headless_app("v219menu");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        frame(&mut app, &ctx, vec![]);
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F9, egui::Modifiers::NONE),
+                egui::Event::Key {
+                    key: egui::Key::F9,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.backend.engine.clip_xf_at(1).id, 1, "sine default");
+        let h = app.mix_geom.head[1];
+        assert!(h.height() > 0.0, "column 2 visible");
+        rmb(&mut app, &ctx, h.center());
+        let par =
+            galley_at_last(&mut app, &ctx, "Clip crossfade").expect("submenu entry paints");
+        click_pt(&mut app, &ctx, par.center());
+        frame(&mut app, &ctx, vec![]);
+        // The default arm reads selected; a preset-less track shows the
+        // guidance line instead of custom rows.
+        assert!(
+            galley_at_last(&mut app, &ctx, "sine (equal power)").is_some(),
+            "built-in arms paint in the submenu"
+        );
+        assert!(
+            galley_at_last(&mut app, &ctx, "no custom presets").is_some(),
+            "empty store shows the sampler-map hint"
+        );
+        let eo = galley_at_last(&mut app, &ctx, "exp out").expect("exp out row");
+        click_pt(&mut app, &ctx, eo.center());
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.track_xf[1].0, 4, "app mirror set");
+        assert_eq!(app.backend.engine.clip_xf_at(1).id, 4, "published to engine");
+        assert_eq!(app.status, "track 2 clip crossfade: exp out", "echo parity");
+    }
+
+    /// v219 AC2 (GUI half): a named crossfade preset from the track's
+    /// sampler-map store lists in the submenu; picking it publishes
+    /// custom id 255 + the RESOLVED node table to the engine and persists
+    /// through a real save/load (`do_save` → `do_load`).
+    #[test]
+    fn v219_clip_xf_custom_preset_pick_and_roundtrip() {
+        let mut app = headless_app("v219cust");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.sampler_maps[1] = Some(crate::config::SamplerMapSave {
+            xf_curves: vec![crate::xfcurve::NamedXfCurve {
+                name: "soft hold".into(),
+                nodes: vec![
+                    crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 },
+                    crate::xfcurve::XfNode { t: 0.5, v: 0.25, c: 1.0 },
+                    crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+                ],
+            }],
+            ..Default::default()
+        });
+        frame(&mut app, &ctx, vec![]);
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F9, egui::Modifiers::NONE),
+                egui::Event::Key {
+                    key: egui::Key::F9,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        frame(&mut app, &ctx, vec![]);
+        let h = app.mix_geom.head[1];
+        rmb(&mut app, &ctx, h.center());
+        let par =
+            galley_at_last(&mut app, &ctx, "Clip crossfade").expect("submenu entry paints");
+        click_pt(&mut app, &ctx, par.center());
+        frame(&mut app, &ctx, vec![]);
+        let row = galley_at_last(&mut app, &ctx, "soft hold").expect("preset row lists");
+        click_pt(&mut app, &ctx, row.center());
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.track_xf[1], (255, "soft hold".to_string()));
+        let cfg = app.backend.engine.clip_xf_at(1);
+        assert_eq!(cfg.id, crate::xfcurve::XF_CUSTOM_ID, "custom published");
+        assert_eq!(cfg.nodes.len(), 3, "named preset resolved to its nodes");
+        assert_eq!(app.status, "track 2 clip crossfade: custom \u{b7} soft hold");
+        // Real file round-trip through the project save path.
+        app.do_save("v219cust");
+        let p = project::project_path(&app.projects_dir(), "v219cust");
+        assert!(p.exists(), "save wrote the project file: {p:?}");
+        app.track_xf[1] = (0, String::new());
+        app.publish_clip_xf(1);
+        app.do_load(&p);
+        assert_eq!(app.track_xf[1], (255, "soft hold".to_string()), "load restores pick");
+        let cfg = app.backend.engine.clip_xf_at(1);
+        assert_eq!(cfg.id, crate::xfcurve::XF_CUSTOM_ID);
+        assert_eq!(cfg.nodes.len(), 3, "publish resolves against loaded store");
     }
 
     /// AC4b: `track.solo` is a first-class value-bind target: a SWITCH
