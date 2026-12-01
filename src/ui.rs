@@ -14756,11 +14756,13 @@ impl App {
             let bx0 = x0.max(grid_x0);
             if nb.is_some() && x1 - bx0 > 1.0 {
                 // Per-column sweep (the sample-editor sweep-line idiom):
-                // one rect per 3 px column, placed at the curve's own
+                // one rect per 2 px column, placed at the curve's own
                 // center — a deformed bar that can never tear (egui path
                 // fill is convex-only) with 0.5 px overlap to kill AA
-                // seams. Same 3 px law as the centerline trail below.
-                let step = 3.0f32;
+                // seams. 2 px keeps slope stair-stepping sub-pixel-ish at
+                // default zoom; the centerline trail below shares the 3 px
+                // sampling law.
+                let step = 2.0f32;
                 let mut tx = bx0;
                 while tx < x1 {
                     let yc = y_of_c(n, bend_c((tx + step * 0.5).min(x1)));
@@ -81677,6 +81679,83 @@ mod tests {
             vec![moved(rel), btn(rel, egui::PointerButton::Primary, false), z(false)],
         );
         frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn v228_svg_dump() {
+        // Throwaway visual-dump utility (SLOOPER_SVG_OUT=/path): renders
+        // the shape stream of a bent + an unbent note at default zoom.
+        if std::env::var_os("SLOOPER_SVG_OUT").is_none() {
+            return;
+        }
+        let mut app = headless_app("v228svg");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        v228_one_curve_note(
+            &mut app,
+            vec![(0.0, 0.0), (0.3, 1200.0), (0.7, -900.0), (1.0, 0.0)],
+            480,
+        );
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 67,
+                vel: 100,
+                press: 0,
+                start: 60,
+                len: 360,
+                bend: None,
+            });
+        }
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        // viewBox: the note neighborhood.
+        let vb = egui::Rect::from_min_max(
+            egui::pos2(c.min.x + 40.0, c.max.y - 10.0 + 500.0 - 11.0 * 72.0),
+            egui::pos2(c.min.x + 58.0 + 200.0, c.max.y - 10.0 + 500.0 - 11.0 * 55.0),
+        );
+        let mut svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='{} {} {} {}' width='1320'>\n<rect x='{}' y='{}' width='{}' height='{}' fill='#202024'/>\n",
+            vb.min.x, vb.min.y, vb.width(), vb.height(),
+            vb.min.x, vb.min.y, vb.width(), vb.height(),
+        );
+        for cs in &shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Rect(rs) => {
+                    let (r, g, b, a) = rs.fill.to_tuple();
+                    let w = rs.rect.width().max(0.0);
+                    let h = rs.rect.height().max(0.0);
+                    if a > 0 && (w > 0.5 && h > 0.5) && w < 2000.0 && h < 2000.0 {
+                        svg += &format!(
+                            "<rect x='{}' y='{}' width='{w}' height='{h}' fill='rgba({r},{g},{b},{})'/>\n",
+                            rs.rect.min.x, rs.rect.min.y, a as f32 / 255.0
+                        );
+                    }
+                }
+                egui::epaint::Shape::LineSegment { points, stroke } => {
+                    let (r, g, b, a) = stroke.color.to_tuple();
+                    if a > 0 {
+                        svg += &format!(
+                            "<line x1='{}' y1='{}' x2='{}' y2='{}' stroke='rgba({r},{g},{b},{})' stroke-width='{}'/>\n",
+                            points[0].x, points[0].y, points[1].x, points[1].y,
+                            a as f32 / 255.0, stroke.width
+                        );
+                    }
+                }
+                egui::epaint::Shape::Circle(ci) => {
+                    let (r, g, b, a) = ci.fill.to_tuple();
+                    if a > 0 {
+                        svg += &format!(
+                            "<circle cx='{}' cy='{}' r='{}' fill='rgba({r},{g},{b},{})'/>\n",
+                            ci.center.x, ci.center.y, ci.radius, a as f32 / 255.0
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        svg += "</svg>\n";
+        std::fs::write(std::env::var("SLOOPER_SVG_OUT").unwrap(), svg).unwrap();
     }
 
     #[test]
