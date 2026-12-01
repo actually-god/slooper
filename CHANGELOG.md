@@ -148,6 +148,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Echo + Reverb now costs less than half as much.** The bundled
+  room's per-sample inner loop was restructured: the sixteen modulated
+  comb lines share one trigonometric evaluation per sample instead of
+  running their own, the fixed air-absorption and feed-cap poles are
+  computed once when the effect opens, the tone/damp coefficients are
+  recomputed only when those knobs actually move, and the delay-line
+  index wraps dropped their hardware divisions. Measured cost fell
+  from ~280 ns to ~122 ns per frame (**2.3×**, dlopen bench, pinned
+  core) with the audio replaying the recorded golden tail windows
+  **bit-identically** — modulation, tap timing and tail are exactly
+  the sound they were.
+
 - **The mixer got dense and readable.** A strip's natural width drops
   from 375pt to **296pt** and every control shows at the minimum lane
   height — no more “… more” fold: identity row (name with color chip,

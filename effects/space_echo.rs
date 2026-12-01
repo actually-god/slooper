@@ -87,7 +87,10 @@ impl Delay {
     #[inline]
     fn write(&mut self, x: f64) {
         self.buf[self.wp] = x;
-        self.wp = (self.wp + 1) % self.buf.len();
+        self.wp += 1;
+        if self.wp == self.buf.len() {
+            self.wp = 0;
+        }
     }
     /// Read `d` samples in the past (d >= 1.0), cubic-interpolated.
     #[inline]
@@ -97,10 +100,18 @@ impl Delay {
         let df = d.floor();
         let frac = d - df;
         let base = (self.wp as f64 - df) as i64;
+        let m = self.buf.len() as i64;
+        // v226: branch-wrap replaces `% m` (i64 division). Bounds: df ∈
+        // [1, m-2] (clamp above), wp ∈ [0, m-1] => k = base + {-1,0,1,2} ∈
+        // [-m+3, m]; after +m that is [3, 2m], and two conditional
+        // subtractions land in [0, m) — the exact set `%` produced.
         let idx = |k: i64| -> usize {
-            let mut i = k % self.buf.len() as i64;
-            if i < 0 {
-                i += self.buf.len() as i64;
+            let mut i = k + m;
+            if i >= m {
+                i -= m;
+            }
+            if i >= m {
+                i -= m;
             }
             i as usize
         };
@@ -140,10 +151,16 @@ struct Comb {
     /// high-pitched tick train after every transient. Air always eats
     /// treble faster than the room decays — model it separately.
     lp3: f64,
-    /// base delay in samples and modulation depth/phase offset
+    /// base delay in samples and modulation depth
     base: f64,
     depth: f64,
-    off: f64,
+    /// v226: the phase offset `off` enters the modulation as
+    /// `sin(vphase + off) = sv·cos(off) + cv·sin(off)` — the bank shares one
+    /// (sv, cv) pair per frame, so each comb only stores the two offset
+    /// TRIG CONSTANTS (computed once here, at create). Per-sample cost drops
+    /// from one `sin()` per comb (16/frame) to one FMA.
+    s_off: f64,
+    c_off: f64,
 }
 
 impl Comb {
@@ -157,19 +174,29 @@ impl Comb {
         // WHINE (user report, 2026-10). At this depth the modes smear into
         // bands and the row of resonators becomes a wash.
         let depth = (base * 0.006).clamp(2.0, 12.0);
-        Self { buf: vec![0.0; n], idx: 0, lp: 0.0, lp2: 0.0, lp3: 0.0, base, depth, off }
+        let (s_off, c_off) = off.sin_cos();
+        Self { buf: vec![0.0; n], idx: 0, lp: 0.0, lp2: 0.0, lp3: 0.0, base, depth, s_off, c_off }
     }
     #[inline]
-    fn process(&mut self, x: f64, fb: f64, damp_c: f64, air_c: f64, phase: f64, room: f64) -> f64 {
+    fn process(&mut self, x: f64, fb: f64, damp_c: f64, air_c: f64, sv: f64, cv: f64, room: f64) -> f64 {
         // `room` stretches the delay with the decay knob: bigger room =
         // longer combs = lower, denser modes; a fixed bank heard as a boxy
         // midrange "cathedral-prison" ring no matter how long the decay.
-        let d = self.base * room + self.depth * (phase + self.off).sin();
+        // v226: `sv * c_off + cv * s_off` IS `sin(vphase + off)` by the angle
+        // sum identity — same value to f64 rounding, no per-comb `sin()`.
+        let d = self.base * room + self.depth * (sv * self.c_off + cv * self.s_off);
         let n = self.buf.len();
         let di = d as usize;
         let fr = d - di as f64;
-        let i0 = (self.idx + n - 1 - (di % n)) % n;
-        let i1 = (i0 + n - 1) % n;
+        // v226: branch-wrapped modulo (same VALUE as the `% n` form — `di`
+        // is below `n` for every tuning, but keep the fallback for any).
+        // Four `idiv` per comb per sample (64/frame) were worth ~36 ns.
+        let dim = if di >= n { di % n } else { di };
+        let mut i0 = self.idx + n - 1 - dim;
+        if i0 >= n {
+            i0 -= n;
+        }
+        let i1 = if i0 == 0 { n - 1 } else { i0 - 1 };
         let out = self.buf[i0] + (self.buf[i1] - self.buf[i0]) * fr;
         self.lp = out * (1.0 - damp_c) + self.lp * damp_c;
         self.lp2 = self.lp * (1.0 - damp_c) + self.lp2 * damp_c;
@@ -186,7 +213,10 @@ impl Comb {
             self.lp3 = 0.0;
         }
         self.buf[self.idx] = x + self.lp3 * fb;
-        self.idx = (self.idx + 1) % n;
+        self.idx += 1;
+        if self.idx == n {
+            self.idx = 0;
+        }
         if !out.is_finite() {
             return 0.0;
         }
@@ -198,7 +228,10 @@ impl Comb {
 fn allpass(prev: &mut Allpass, x: f64, g: f64) -> f64 {
     let bufout = prev.buf[prev.idx];
     prev.buf[prev.idx] = x + g * bufout;
-    prev.idx = (prev.idx + 1) % prev.buf.len();
+    prev.idx += 1;
+    if prev.idx == prev.buf.len() {
+        prev.idx = 0;
+    }
     let out = bufout - g * prev.buf[prev.idx];
     if out.is_finite() {
         out
@@ -263,6 +296,19 @@ struct SpaceEcho {
     verb_blk: [DcBlock; 2],
     /// DC-blocker pole (see [`HP_FC`]); constant per instance.
     r_hp: f64,
+    /// v226: coefficients hoisted OUT of the per-sample loop (k_* guard
+    /// idiom from effects/limiter.rs). Fixed-FC poles (`air_c` = AIR_FC,
+    /// `cap_c` = FEED_CAP_FC) depend only on `sr`, so `create()` computes
+    /// them once. `tone_c`/`damp_c` follow knobs and recompute ONLY on the
+    /// frames where the param actually changes — bit-identical while the
+    /// knob is static. `k_tone`/`k_damp` hold the last param seen (NaN =
+    /// none yet, so the first frame always computes).
+    air_c: f64,
+    cap_c: f64,
+    tone_c: f64,
+    damp_c: f64,
+    k_tone: f32,
+    k_damp: f32,
     /// comb lengths at sr=44.1 kHz; scaled by sr (R bank × the mode spread)
     mix: f64,
     out: f64,
@@ -314,6 +360,13 @@ impl SpaceEcho {
             verb_lp: [0.0; 2],
             verb_blk: [DcBlock::ZERO; 2],
             r_hp: one_c(HP_FC, sr),
+            // v226: fixed-FC poles at create (was four per-sample exp()).
+            air_c: 1.0 - one_c(AIR_FC, sr),
+            cap_c: one_c(FEED_CAP_FC, sr),
+            tone_c: 0.0,
+            damp_c: 0.0,
+            k_tone: f32::NAN,
+            k_damp: f32::NAN,
             mix: 0.4,
             out: 1.0,
             gui_open: AtomicU32::new(0),
@@ -458,7 +511,16 @@ extern "C" fn process_st(
     st.mix += ((g(P_MIX) as f64).clamp(0.0, 1.0) - st.mix) * 0.01;
     st.out += ((g(P_OUT) as f64).clamp(0.0, 2.0) - st.out) * 0.01;
 
-    let tone_c = one_c(g(P_TONE) as f64, sr);
+    // v226 (k_* guard idiom, effects/limiter.rs): the one-pole coefficient
+    // is an exp() of the knob — recompute it only on frames where the knob
+    // actually moved. Same param bits => same coefficient bits, so a static
+    // room stays bit-identical to the pre-v226 per-frame recompute.
+    let tone_p = g(P_TONE);
+    if tone_p != st.k_tone {
+        st.k_tone = tone_p;
+        st.tone_c = one_c(tone_p as f64, sr);
+    }
+    let tone_c = st.tone_c;
     st.phase += core::f64::consts::TAU * rate / sr;
     if st.phase > core::f64::consts::TAU {
         st.phase -= core::f64::consts::TAU;
@@ -522,7 +584,9 @@ extern "C" fn process_st(
     // tone knob): real rooms are fed air-rolled sound, and even the dry
     // copy must not hand the bank the input's raw edge. Below the cap the
     // tone knob still voices the feed exactly as before.
-    let feed_c = tone_c.max(one_c(FEED_CAP_FC, sr));
+    // v226: the FEED_CAP pole has a CONSTANT fc — it lives in `st.cap_c`
+    // (create-time), so the per-frame cost is one max(), not one exp().
+    let feed_c = tone_c.max(st.cap_c);
     // v133: damp is the comb loop's LOWPASS CORNER in Hz — pass the
     // one-pole STATE coefficient straight through, exactly like `tone_c`
     // (bigger fc → smaller one_c → brighter tail). The pre-v133 wiring
@@ -530,8 +594,16 @@ extern "C" fn process_st(
     // transparent and 16 kHz killed everything, while the declared unit
     // (SLOOPER_UNIT_HZ), the GUI ("damp 2.8kHz") and the room presets
     // all promise higher = brighter.
-    let damp_c = one_c(g(P_DAMP) as f64, sr);
-    let air_c = 1.0 - one_c(AIR_FC, sr);
+    // v226: k_* guard (see tone above) for the param pole; the AIR pole has
+    // a CONSTANT fc and lives in `st.air_c` (create-time) — and the v133
+    // `1.0 - one_c(...)` form is preserved EXACTLY there, just hoisted.
+    let damp_p = g(P_DAMP);
+    if damp_p != st.k_damp {
+        st.k_damp = damp_p;
+        st.damp_c = one_c(damp_p as f64, sr);
+    }
+    let damp_c = st.damp_c;
+    let air_c = st.air_c;
     // Room stretch: decay 0.5 → 1.0× comb length, decay 0.95 → ~1.95×.
     // Long tails through SHORT combs are the boxy, metallic "cathedral
     // prison" ring — the modes have to actually descend for the room.
@@ -542,6 +614,12 @@ extern "C" fn process_st(
     if st.vphase > core::f64::consts::TAU {
         st.vphase -= core::f64::consts::TAU;
     }
+    // v226: the bank shares this ONE trig evaluation per frame; each comb
+    // turns it into `sin(vphase + off)` with its create-time offset
+    // constants (see [`Comb::s_off`]) — 16 per-sample sin() calls became
+    // one sin_cos() + 16 FMAs. NOTE the echo-LFO `st.phase.sin()` above is
+    // deliberately UNTOUCHED: tap timing stays bit-exact per sample.
+    let (sv, cv) = st.vphase.sin_cos();
     let mut bank = [0.0f64; 2];
     for s in 0..2 {
         let feed = st.verb_blk[s].run(tone[s] * 0.6 + xs[s] * 0.4, st.r_hp) * 0.45 * (1.0 - feed_c)
@@ -553,7 +631,7 @@ extern "C" fn process_st(
         st.verb_lp[s] = feed;
         let combs = if s == 0 { st.combs.iter_mut() } else { st.combs_r.iter_mut() };
         for c in combs {
-            bank[s] += c.process(feed, decay, damp_c, air_c, st.vphase, room);
+            bank[s] += c.process(feed, decay, damp_c, air_c, sv, cv, room);
         }
     }
     // Tail cross-mix (the width knob): w=1 → each side hears only its own
