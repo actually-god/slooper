@@ -3932,6 +3932,22 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
     let avail = pat.len_samples(sr);
     let span = cl.span(avail);
     let base = cl.pos.saturating_sub(cl.cut);
+    // v214: notes this pass actually renders (same trim law as below), so
+    // the per-note reset is suppressed only by OWNERS that exist here.
+    let mut owned: Vec<(u8, u64, u64)> = Vec::new();
+    for note in pat.notes.iter() {
+        let Some(i) = note.bend else { continue };
+        let Some(nb) = pat.note_bends.get(i as usize) else { continue };
+        if !nb.active() {
+            continue;
+        }
+        let s0 = pat.ticks_to_samples(note.start, sr);
+        if s0 < cl.cut || s0 - cl.cut >= span {
+            continue;
+        }
+        let len_s = pat.ticks_to_samples(note.len, sr).max(1);
+        owned.push((note.ch, base + s0, base + s0 + len_s));
+    }
     for note in pat.notes.iter() {
         let Some(i) = note.bend else { continue };
         let Some(nb) = pat.note_bends.get(i as usize) else { continue };
@@ -3944,7 +3960,8 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
         }
         let on = base + s0;
         let len_s = pat.ticks_to_samples(note.len, sr).max(1);
-        note_curve_events(nb, note.ch, on, len_s, w0, w1, &mut push);
+        let allow = !curve_owner_at(&owned, note.ch, on + len_s);
+        note_curve_events(nb, note.ch, on, len_s, w0, w1, allow, &mut push);
     }
 }
 
@@ -3953,10 +3970,22 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
 /// One event per sample the value MOVES on (≥0.001 st): constant segments
 /// emit exactly once (the instrument holds), fast ramps emit EVERY sample
 /// — that density IS the "as fast as they want" acceptance (no 8-tick
-/// bake staircase anymore); the note-end value HOLDS (v101 law: nothing
-/// returns to 0). Sample-accurate by construction: the consumer sees the
-/// PCHIP value at each event's exact sample. `push` gets
+/// bake staircase anymore); the note-end value HOLDS *within the note*
+/// (v101 law: an 808 slide stays put while it sounds).
+/// v214 (card t_924382a8) PER-NOTE law: channel bend LATCHES, so once the
+/// note's life ends the channel must not keep the value — when `allow_
+/// end_reset` and the window contains the note-end sample
+/// (`w0 <= r < w1`, r = on+len_s) and the curve's end value is not center,
+/// emit ONE 0.0 event at r. `allow_end_reset` is the ownership knob the
+/// callers compute: FALSE while another same-channel curve note strictly
+/// contains r — that note owns the channel there (a constant curve emits
+/// once, so a stomped value would be permanent). Notes STARTING at r do
+/// not suppress: the tuple sort puts this reset (kind-7 payload 0x0000,
+/// the lexicographic minimum) before any other kind-7 payload at r.
+/// Sample-accurate by construction: the consumer sees the PCHIP value at
+/// each event's exact sample. `push` gets
 /// (absolute sample, ch, lo-byte, hi-byte). RT-safe.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn note_curve_events<F: FnMut(u64, u8, u8, u8)>(
     nb: &crate::midipat::NoteBend,
     ch: u8,
@@ -3964,24 +3993,40 @@ pub(crate) fn note_curve_events<F: FnMut(u64, u8, u8, u8)>(
     len_s: u64,
     w0: u64,
     w1: u64,
+    allow_end_reset: bool,
     mut push: F,
 ) {
+    let r = on + len_s;
     let a = on.max(w0);
-    let b = (on + len_s).min(w1);
-    if a >= b {
-        return;
-    }
-    let mut prev = f32::NAN;
-    for s in a..b {
-        let t = ((s - on) as f32 / len_s as f32).clamp(0.0, 1.0);
-        let st = nb.cents_at(t) * 0.01;
-        if !prev.is_nan() && (st - prev).abs() < 1e-4 {
-            continue;
+    let b = r.min(w1);
+    if a < b {
+        let mut prev = f32::NAN;
+        for s in a..b {
+            let t = ((s - on) as f32 / len_s as f32).clamp(0.0, 1.0);
+            let st = nb.cents_at(t) * 0.01;
+            if !prev.is_nan() && (st - prev).abs() < 1e-4 {
+                continue;
+            }
+            let e = curve_ev(s, ch, st);
+            push(e.0, e.2, e.3, e.4);
+            prev = st;
         }
-        let e = curve_ev(s, ch, st);
-        push(e.0, e.2, e.3, e.4);
-        prev = st;
     }
+    // v214: hand the latch back. Exactly one zero event at the note-end
+    // sample iff the window covers r (RT block boundaries: the block whose
+    // window STARTS at r emits it — the loop above self-skips there).
+    if allow_end_reset && w0 <= r && r < w1 && nb.cents_at(1.0) != 0.0 {
+        let e = curve_ev(r, ch, 0.0);
+        push(e.0, e.2, e.3, e.4);
+    }
+}
+
+/// v214: does another active-curve note OWN sample `r` (strict containment,
+/// same channel)? `owned` = (ch, start_sample, end_sample) of every
+/// active-curve note the staging pass renders. A note's own entry never
+/// qualifies (r == its end is not < end), so callers pass the full list.
+fn curve_owner_at(owned: &[(u8, u64, u64)], ch: u8, r: u64) -> bool {
+    owned.iter().any(|&(c, s, e)| c == ch && s < r && r < e)
 }
 
 /// v167: whole-pattern curve events in PATTERN time (clip at position 0,
@@ -3991,6 +4036,18 @@ pub(crate) fn pattern_curve_events(
     sr: u32,
 ) -> Vec<(u64, u8, u8, u8, u8)> {
     let mut out = Vec::new();
+    // v214: ownership list for the per-note end reset (see materialize_curves).
+    let owned: Vec<(u8, u64, u64)> = pat
+        .notes
+        .iter()
+        .filter_map(|n| {
+            let i = n.bend?;
+            pat.note_bends.get(i as usize).filter(|nb| nb.active())?;
+            let on = pat.ticks_to_samples(n.start, sr);
+            let len_s = pat.ticks_to_samples(n.len.max(1), sr).max(1);
+            Some((n.ch, on, on + len_s))
+        })
+        .collect();
     for note in pat.notes.iter() {
         let Some(i) = note.bend else { continue };
         let Some(nb) = pat.note_bends.get(i as usize) else { continue };
@@ -3999,7 +4056,8 @@ pub(crate) fn pattern_curve_events(
         }
         let on = pat.ticks_to_samples(note.start, sr);
         let len_s = pat.ticks_to_samples(note.len.max(1), sr).max(1);
-        note_curve_events(nb, note.ch, on, len_s, 0, u64::MAX, |s, ch, lo, hi| {
+        let allow = !curve_owner_at(&owned, note.ch, on + len_s);
+        note_curve_events(nb, note.ch, on, len_s, 0, u64::MAX, allow, |s, ch, lo, hi| {
             out.push((s, KIND_CURVE, ch, lo, hi))
         });
     }
@@ -13295,39 +13353,167 @@ let desc = reg.desc("v80quarter").unwrap().clone();
     }
 
     /// "As fast as they want" is a MATERIALIZE law: one event per sample
-    /// the curve value moves on, constant segments exactly one — and the
-    /// per-block materialize (windowed calls) must stitch into the exact
-    /// single-window stream (no drops or duplicates at block edges).
+    /// the curve value moves on, constant segments exactly one (plus the
+    /// v214 per-note center hand-back at the note-end sample when the curve
+    /// ends off-center) — and the per-block materialize (windowed calls)
+    /// must stitch into the exact single-window stream (no drops or
+    /// duplicates at block edges).
     #[test]
     fn v167_curve_generator_emits_per_moving_sample() {
         let nb = crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, 2400.0)]);
         let mut got: Vec<(u64, f32)> = Vec::new();
-        note_curve_events(&nb, 0, 1000, 4800, 0, u64::MAX, |s, _c, lo, hi| {
+        note_curve_events(&nb, 0, 1000, 4800, 0, u64::MAX, true, |s, _c, lo, hi| {
             got.push((s, curve_st(lo, hi)));
         });
-        assert_eq!(got.len(), 4800, "a ramp must emit at EVERY sample");
+        // v214: the ramp's 4800 moving samples PLUS the hand-back at r.
+        assert_eq!(got.len(), 4801, "a ramp must emit at EVERY sample + reset");
         assert_eq!(got.first().unwrap().0, 1000, "stream starts at note-on");
-        assert_eq!(got.last().unwrap().0, 5799, "last event sits before note-end");
+        assert_eq!(got.last().unwrap().0, 5800, "v214: the LAST event is at note-end");
+        assert!(got.last().unwrap().1.abs() < 5e-4, "…and it is CENTER");
         // Hand-derived linear law (2-point PCHIP IS linear), compared at
         // the event's own sample: +-24 st is reached UNCLAMPED; decicent
         // carrier quantum puts the floor at 5e-4 st.
-        for (i, (s, st)) in got.iter().enumerate() {
+        for (i, (s, st)) in got[..4800].iter().enumerate() {
             assert_eq!(*s, 1000 + i as u64, "consecutive sample offsets");
             let ideal = 24.0 * (i as f32 / 4800.0);
             assert!((st - ideal).abs() <= 1.1e-3, "sample {i}: {st} vs {ideal}");
         }
-        // Constant curve: ONE event (the instrument holds it), not 4800.
+        // Constant curve: ONE hold event (the instrument holds it) + the
+        // v214 hand-back — not 4800, and not silent-after-end.
         let flat = crate::midipat::NoteBend::new(vec![(0.0, 500.0), (1.0, 500.0)]);
         let mut n = 0usize;
-        note_curve_events(&flat, 0, 0, 4800, 0, u64::MAX, |_, _, _, _| n += 1);
-        assert_eq!(n, 1, "a constant curve is one event");
+        note_curve_events(&flat, 0, 0, 4800, 0, u64::MAX, true, |_, _, _, _| n += 1);
+        assert_eq!(n, 2, "a constant curve is one hold + one hand-back");
+        // A curve that ALREADY ends at center needs no hand-back: the last
+        // in-span sample IS its final event (no redundant 0.0 at r).
+        let zero_end = crate::midipat::NoteBend::new(vec![(0.0, 1200.0), (1.0, 0.0)]);
+        let mut ze: Vec<(u64, f32)> = Vec::new();
+        note_curve_events(&zero_end, 0, 0, 4800, 0, u64::MAX, true, |s, _, lo, hi| {
+            ze.push((s, curve_st(lo, hi)));
+        });
+        assert_eq!(ze.last().unwrap().0, 4799, "no extra event at r for a zero end");
         // Split windows (the materialize_curves block loop) == one window.
         let mut two: Vec<(u64, f32)> = Vec::new();
         for (w0, w1) in [(0u64, 3000u64), (3000, u64::MAX)] {
-            note_curve_events(&nb, 0, 1000, 4800, w0, w1, |s, _c, lo, hi| {
+            note_curve_events(&nb, 0, 1000, 4800, w0, w1, true, |s, _c, lo, hi| {
                 two.push((s, curve_st(lo, hi)));
             });
         }
         assert_eq!(two, got, "block-split materialization must stitch exactly");
+        // v214: a block boundary EXACTLY at r — the boundary block (a==b)
+        // still delivers the hand-back, exactly once, as its first event.
+        let mut edge: Vec<(u64, f32)> = Vec::new();
+        for (w0, w1) in [(0u64, 5800u64), (5800, u64::MAX)] {
+            note_curve_events(&nb, 0, 1000, 4800, w0, w1, true, |s, _c, lo, hi| {
+                edge.push((s, curve_st(lo, hi)));
+            });
+        }
+        assert_eq!(edge, got, "note-end ON a block boundary must not drop the reset");
+    }
+
+    // ---- v214 (card t_924382a8): per-note re-center at the carrier ----
+    //
+    // Channel bend LATCHES; the carrier must therefore hand back the center
+    // when a curve note's life ends, or the next (possibly plain) note plays
+    // at the old pitch — the exact user report. Suppression: while a
+    // SAME-CHANNEL curve note strictly owns the end tick, that note owns
+    // the channel (its constant curve would be permanently stomped).
+
+    /// 120 BPM @48 k: one quarter note = 24000 samples.
+    fn v214_pat(pts: Vec<(f32, f32)>, ch: u8) -> crate::midipat::Pattern {
+        let mut p = crate::midipat::Pattern::new(120);
+        p.notes.push(crate::midipat::Note {
+            ch,
+            note: 60,
+            vel: 100,
+            press: 0,
+            start: 0,
+            len: 480,
+            bend: Some(0),
+        });
+        p.note_bends.push(crate::midipat::NoteBend::new(pts));
+        p
+    }
+
+    #[test]
+    fn v214_pattern_stream_recenters_at_note_end() {
+        let p = v214_pat(vec![(0.0, 0.0), (1.0, 1200.0)], 0);
+        let ev = pattern_curve_events(&p, 48_000);
+        let r = 24_000u64; // note end: 480 ticks @120 BPM @48 k
+        // THE law: the stream's LAST event is a center hand-back exactly
+        // at the note-end sample — before v214 the stream just stopped at
+        // +12 st and the channel latched it into the next note.
+        let at_r: Vec<&(u64, u8, u8, u8, u8)> =
+            ev.iter().filter(|e| e.0 == r).collect();
+        assert_eq!(at_r.len(), 1, "exactly one event at note end");
+        assert!(curve_st(at_r[0].3, at_r[0].4).abs() < 5e-4, "it is CENTER");
+        assert_eq!(ev.last().unwrap().0, r, "the reset TERMINATES the stream");
+    }
+
+    #[test]
+    fn v214_reset_suppressed_by_same_channel_overlap() {
+        // A [0, 24000) ends +12 st; B (SAME ch) [12000, 36000) owns a
+        // CONSTANT curve — it emits once, so A's reset inside its span
+        // would be a permanent stomp. B's own end is free → it recenters.
+        let mut p = crate::midipat::Pattern::new(120);
+        p.notes.push(crate::midipat::Note {
+            ch: 0,
+            note: 60,
+            vel: 100,
+            press: 0,
+            start: 0,
+            len: 480,
+            bend: Some(0),
+        });
+        p.notes.push(crate::midipat::Note {
+            ch: 0,
+            note: 64,
+            vel: 100,
+            press: 0,
+            start: 240,
+            len: 480,
+            bend: Some(1),
+        });
+        p.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, 1200.0)]));
+        p.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 300.0), (1.0, 300.0)]));
+        let ev = pattern_curve_events(&p, 48_000);
+        let zero_at = |s: u64| {
+            ev.iter().any(|e| e.0 == s && curve_st(e.3, e.4).abs() < 5e-4)
+        };
+        assert!(!zero_at(24_000), "A's reset stomps the curve note owning that tick");
+        assert!(zero_at(36_000), "B's own end must re-center the channel");
+    }
+
+    #[test]
+    fn v214_reset_not_suppressed_across_channels() {
+        // Bend is PER-CHANNEL currency: a curve note on ch 1 owning the
+        // tick must not silence the ch-0 hand-back (nor its own).
+        let mut p = crate::midipat::Pattern::new(120);
+        p.notes.push(crate::midipat::Note {
+            ch: 0,
+            note: 60,
+            vel: 100,
+            press: 0,
+            start: 0,
+            len: 480,
+            bend: Some(0),
+        });
+        p.notes.push(crate::midipat::Note {
+            ch: 1,
+            note: 64,
+            vel: 100,
+            press: 0,
+            start: 240,
+            len: 480,
+            bend: Some(1),
+        });
+        p.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, 1200.0)]));
+        p.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 300.0), (1.0, 300.0)]));
+        let ev = pattern_curve_events(&p, 48_000);
+        let zero_at = |s: u64, ch: u8| {
+            ev.iter().any(|e| e.0 == s && e.2 == ch && curve_st(e.3, e.4).abs() < 5e-4)
+        };
+        assert!(zero_at(24_000, 0), "ch0 re-centers despite the ch1 overlap");
+        assert!(zero_at(36_000, 1), "ch1 re-centers at its own end");
     }
 }
