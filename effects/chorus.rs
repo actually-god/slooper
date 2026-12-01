@@ -64,10 +64,38 @@ struct Chorus {
     pwet: f32,
     /// Slew-limited nominal delay in ms.
     dt: f64,
+    // v230 (OPT-R2): the time-slew pole is SAMPLE-RATE ONLY — create().
+    slew_c: f64,
+    // v230 k_* guards (effects/limiter.rs idiom, f64 NAN sentinels):
+    // LFO phase-step (a mul+div per frame) and the feedback tone pole
+    // (an exp per frame) ride knobs only.
+    k_rate: f64,
+    rate_inc: f64,
+    k_tone: f64,
+    tone_c: f64,
+    // v230 shared-clock trig: ONE sin_cos per bank angle per frame
+    // replaces up to 8 per-voice cos()s. `sp_c/sp_s` hold (sin, cos) of
+    // spread*PI (k_* guard); `step_tab[n-1][vi]` holds (sin, cos) of the
+    // even bank step vi*PI/n for every n=1..4 — pure constants, built in
+    // create(). Per-voice modulation is then the angle-sum identity
+    // cos(p+s) = cos p·cos s − sin p·sin s (v226 space_echo comb pattern;
+    // LSB-level reassociation, goldened by v230 pins).
+    k_spread: f64,
+    sp_c: f64,
+    sp_s: f64,
+    step_tab: [[(f64, f64); 4]; 4],
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 44100.0 } else { sample_rate };
+    // (sin, cos) of every possible bank step, indexed [voices-1][voice].
+    let mut step_tab = [[(0.0, 1.0); 4]; 4];
+    for n in 1..=4usize {
+        for vi in 0..n {
+            let step = if n > 1 { (vi as f64) * PI / (n as f64) } else { 0.0 };
+            step_tab[n - 1][vi] = step.sin_cos();
+        }
+    }
     Box::into_raw(Box::new(Chorus {
         sr,
         buf: [0.0; RING],
@@ -76,6 +104,15 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         lp: 0.0,
         pwet: 0.0,
         dt: 12.0,
+        slew_c: 1.0 - (-TAU * 35.0 / sr).exp(),
+        k_rate: f64::NAN,
+        rate_inc: 0.0,
+        k_tone: f64::NAN,
+        tone_c: 0.0,
+        k_spread: f64::NAN,
+        sp_c: 0.0,
+        sp_s: 1.0,
+        step_tab,
     })) as *mut core::ffi::c_void
 }
 
@@ -153,20 +190,41 @@ extern "C" fn process_st(
 
     // Slew the nominal delay (~5 ms) so base-slider drags glide. Depth
     // modulation moves the tap musically fast and is NOT slewed.
-    let ks = 1.0 - (-TAU * 35.0 / sr).exp();
+    let ks = st.slew_c;
     st.dt += (base - st.dt) * ks;
+
+    // v230 k_* guards: LFO phase-step and tone pole ride knobs only.
+    if rate != st.k_rate {
+        st.k_rate = rate;
+        st.rate_inc = TAU * rate / sr;
+    }
+    if tone != st.k_tone {
+        st.k_tone = tone;
+        st.tone_c = 1.0 - (-TAU * tone / sr).exp();
+    }
+    if spread != st.k_spread {
+        st.k_spread = spread;
+        let (sn, cs) = (spread * PI).sin_cos();
+        st.sp_s = sn;
+        st.sp_c = cs;
+    }
 
     // LFO tap banks: `voices` taps per side, evenly spread over a half
     // turn inside each bank; the R bank offset by spread * PI. Reads
     // happen BEFORE the write (the head write must not self-feed).
-    st.phase = (st.phase + TAU * rate / sr) % TAU;
+    // v230 shared clock: one sin_cos per bank angle, per-voice steps via
+    // the angle-sum identity on the create-time step table.
+    st.phase = (st.phase + st.rate_inc) % TAU;
+    let (sl, cl) = st.phase.sin_cos();
+    let slr = sl * st.sp_c + cl * st.sp_s;
+    let clr = cl * st.sp_c - sl * st.sp_s;
     let n = voices;
     let mut wetl = 0.0f64;
     let mut wetr = 0.0f64;
     for vi in 0..n {
-        let step = if n > 1 { (vi as f64) * PI / (n as f64) } else { 0.0 };
-        let lfo_l = 0.5 - 0.5 * (st.phase + step).cos();
-        let lfo_r = 0.5 - 0.5 * (st.phase + spread * PI + step).cos();
+        let (ss, sc) = st.step_tab[n - 1][vi];
+        let lfo_l = 0.5 - 0.5 * (cl * sc - sl * ss);
+        let lfo_r = 0.5 - 0.5 * (clr * sc - slr * ss);
         wetl += read_head(&st.buf, st.wptr, (st.dt + depth * lfo_l) * 0.001 * sr) as f64;
         wetr += read_head(&st.buf, st.wptr, (st.dt + depth * lfo_r) * 0.001 * sr) as f64;
     }
@@ -178,7 +236,7 @@ extern "C" fn process_st(
     // the tap delay as its period — the BBD chorus tail). The tier-1
     // code chased its own filter state and froze the loop at zero, so
     // the feedback slider did nothing at any value.
-    let k = 1.0 - (-TAU * tone / sr).exp();
+    let k = st.tone_c;
     st.lp += ((st.pwet as f64 - st.lp as f64) * k) as f32;
     let wr = (mid + st.lp as f64 * feed) as f32;
     st.buf[st.wptr & RING_MASK] = wr;

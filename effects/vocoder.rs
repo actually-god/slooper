@@ -98,6 +98,9 @@ struct St {
     // Per-side tilt lowpasses for the ST path (the v2 mono path keeps `lp`).
     lp_l: f64,
     lp_r: f64,
+    // v230 (OPT-R2): the 3 kHz brightness-tilt pole is SAMPLE-RATE ONLY —
+    // its exp() used to run every sample (twice over in the st path).
+    c_lp3k: f64,
 }
 
 #[inline]
@@ -162,6 +165,7 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         lp: 0.0,
         lp_l: 0.0,
         lp_r: 0.0,
+        c_lp3k: (-(core::f64::consts::TAU * 3000.0 / sr)).exp(),
     };
     rebuild(&mut st);
     Box::into_raw(Box::new(st)) as *mut core::ffi::c_void
@@ -246,7 +250,7 @@ extern "C" fn process_sc(
     }
 
     // Brightness tilt on the summed vocoded sound.
-    let cl = (-(core::f64::consts::TAU * 3000.0 / s.sr)).exp();
+    let cl = s.c_lp3k;
     s.lp += (sum - s.lp) * (1.0 - cl);
     let tilt = if bright >= 0.0 {
         sum + (sum - s.lp) * (bright / 6.0)
@@ -345,7 +349,7 @@ extern "C" fn process_st(
 
     // Brightness tilt on each rail (linear one-poles => the downmix of
     // the tilted rails equals the tilt of the downmix).
-    let clp = (-(core::f64::consts::TAU * 3000.0 / s.sr)).exp();
+    let clp = s.c_lp3k;
     s.lp_l += (sum_l - s.lp_l) * (1.0 - clp);
     s.lp_r += (sum_r - s.lp_r) * (1.0 - clp);
     let tilt_l = if bright >= 0.0 {

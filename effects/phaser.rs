@@ -35,16 +35,39 @@ struct St {
     x1: [[f64; NSTAGES]; 2],
     y1: [[f64; NSTAGES]; 2],
     fb_prev: [f64; 2],
+    // v230 (OPT-R2): the 1.9^k stage multipliers are CONSTANT — the
+    // cascade ran a (1.9f64).powi(k) call per stage per sample (up to 24
+    // per frame). Table built in create() with the SAME powi call, so the
+    // values are bit-identical on every build.
+    mults: [f64; NSTAGES],
+    // v230 k_* guards (effects/limiter.rs idiom, NAN sentinel): the LFO
+    // phase-step (a division per frame) rides rate; (sin, cos) of
+    // spread x TAU rides spread, feeding the angle-sum below.
+    k_rate: f64,
+    rate_inc: f64,
+    k_spread: f64,
+    sp_c: f64,
+    sp_s: f64,
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
+    let mut mults = [1.0; NSTAGES];
+    for k in 0..NSTAGES {
+        mults[k] = (1.9f64).powi(k as i32);
+    }
     Box::into_raw(Box::new(St {
         sr,
         phase: 0.0,
         x1: [[0.0; NSTAGES]; 2],
         y1: [[0.0; NSTAGES]; 2],
         fb_prev: [0.0; 2],
+        mults,
+        k_rate: f64::NAN,
+        rate_inc: 0.0,
+        k_spread: f64::NAN,
+        sp_c: 1.0,
+        sp_s: 0.0,
     })) as *mut core::ffi::c_void
 }
 
@@ -61,7 +84,8 @@ fn path(s: &mut St, side: usize, x: f64, lfo: f64, base: f64, fb: f64, stages: u
     let mut y = x + s.fb_prev[side] * fb;
     for k in 0..stages {
         // corner for this stage: base * 1.9^k * (1 + depth*lfo*2.5)
-        let mult = (1.9f64).powi(k as i32);
+        // (v230: the 1.9^k is the create-time table, same powi value)
+        let mult = s.mults[k];
         let fc = (base * mult * lfo).min(0.45 * s.sr);
         let t = (core::f64::consts::PI * fc / s.sr).tan();
         let a = (t - 1.0) / (t + 1.0);
@@ -119,16 +143,28 @@ extern "C" fn process_st(
     // One LFO clock; the R path reads it `spread` further along. Both
     // paths share `phase` so the sweep stays locked even across long
     // rate changes (two free-running clocks would drift apart).
-    s.phase += rate / s.sr;
+    // v230: guarded phase-step (division hoisted) + ONE shared sin_cos;
+    // the R-path sine arrives via angle sum (v226 pattern; LSB
+    // reassociation, goldened by v230 pins — the wrap-before-sin the old
+    // code did is periodic and absorbed by libm's own reduction).
+    if rate != s.k_rate {
+        s.k_rate = rate;
+        s.rate_inc = rate / s.sr;
+    }
+    s.phase += s.rate_inc;
     if s.phase > 1.0 {
         s.phase -= 1.0;
     }
-    let mut ph_r = s.phase + spread;
-    if ph_r > 1.0 {
-        ph_r -= 1.0;
+    if spread != s.k_spread {
+        s.k_spread = spread;
+        let (sn, cs) = (spread * core::f64::consts::TAU).sin_cos();
+        s.sp_s = sn;
+        s.sp_c = cs;
     }
-    let lfo_l = 1.0 + depth * (0.5 + 0.5 * (s.phase * core::f64::consts::TAU).sin()) * 2.5;
-    let lfo_r = 1.0 + depth * (0.5 + 0.5 * (ph_r * core::f64::consts::TAU).sin()) * 2.5;
+    let (sn_l, cs_l) = (s.phase * core::f64::consts::TAU).sin_cos();
+    let sn_r = sn_l * s.sp_c + cs_l * s.sp_s;
+    let lfo_l = 1.0 + depth * (0.5 + 0.5 * sn_l) * 2.5;
+    let lfo_r = 1.0 + depth * (0.5 + 0.5 * sn_r) * 2.5;
 
     let yl = path(s, 0, xl, lfo_l, base, fb, stages);
     let yr = path(s, 1, xr, lfo_r, base, fb, stages);

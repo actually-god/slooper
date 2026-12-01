@@ -38,6 +38,14 @@ struct St {
     wp: usize,
     lp: f64,  // side lowpass state
     th: f64,   // rotation phase (turns)
+    // v230 (OPT-R2, k_* guard idiom — effects/limiter.rs, f32::NAN
+    // sentinels per v226 space_echo): the side-LP pole and the rotation
+    // rate depend ONLY on knobs; the exp() and a division used to run
+    // every sample.
+    k_lp: f64,
+    c_lp: f64,
+    k_rot: f64,
+    rot_inc: f64,
     // GUI meter atomics (f32 bits): |L-R| side energy (0..1-ish).
     g_side: AtomicU32,
 }
@@ -50,6 +58,10 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         wp: 0,
         lp: 0.0,
         th: 0.0,
+        k_lp: f64::NAN,
+        c_lp: 0.0,
+        k_rot: f64::NAN,
+        rot_inc: 0.0,
         g_side: AtomicU32::new(0),
     })) as *mut core::ffi::c_void
 }
@@ -122,8 +134,12 @@ extern "C" fn process_st(
     s.dl[s.wp & D_MASK] = mid_f;
     s.wp = s.wp.wrapping_add(1);
 
-    // Side lowpass (true-Hz one-pole).
-    let a = 1.0 - (-core::f64::consts::TAU * lp_hz / sr).exp();
+    // Side lowpass (true-Hz one-pole). v230: k_* guard on the knob-only pole.
+    if lp_hz != s.k_lp {
+        s.k_lp = lp_hz;
+        s.c_lp = 1.0 - (-core::f64::consts::TAU * lp_hz / sr).exp();
+    }
+    let a = s.c_lp;
     s.lp += (dly as f64 - s.lp as f64) * a;
     if !s.lp.is_finite() {
         s.lp = 0.0;
@@ -135,7 +151,11 @@ extern "C" fn process_st(
 
     // Image rotation: shared angle turns the (mid,side) pair.
     let rot_a = if rot > 0.001 {
-        s.th += rot / sr;
+        if rot != s.k_rot {
+            s.k_rot = rot;
+            s.rot_inc = rot / sr;
+        }
+        s.th += s.rot_inc;
         if s.th >= 1.0 {
             s.th -= 1.0;
         }
