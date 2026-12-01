@@ -69,8 +69,10 @@ impl Ch {
         }
     }
     /// The tier-1 mono circuit, verbatim — the L path runs exactly this.
+    /// v230: `inc` is the guard-cached rotation step (TAU*|shift|/sr);
+    /// `shift` still decides the direction.
     #[inline]
-    fn run(&mut self, x_in: f64, shift: f64, fb: f64, mix: f64, out: f64, sr: f64) -> f64 {
+    fn run(&mut self, x_in: f64, shift: f64, inc: f64, fb: f64, mix: f64, out: f64) -> f64 {
         if !x_in.is_finite() {
             self.fb_out = 0.0;
             self.d_x = 0.0;
@@ -94,7 +96,7 @@ impl Ch {
         let q0 = 0.5 * (d - hb);
 
         // Complex rotation at the shift frequency.
-        self.theta += core::f64::consts::TAU * shift.abs() / sr;
+        self.theta += inc;
         if self.theta > core::f64::consts::TAU {
             self.theta -= core::f64::consts::TAU;
         }
@@ -115,6 +117,15 @@ struct St {
     sr: f64,
     l: Ch,
     r: Ch,
+    // v230 (OPT-R2, k_* guard idiom — effects/limiter.rs): the carrier
+    // rotation STEP depends only on the shift knob (per side — the R side
+    // rides shift*(1+spread)); it used to cost a mul+div per side per
+    // sample. The rotation sin_cos ITSELF stays per-sample: the carrier
+    // advances every sample (an SSB rotation, not a coefficient).
+    k_sh_l: f64,
+    k_sh_r: f64,
+    inc_l: f64,
+    inc_r: f64,
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
@@ -123,6 +134,10 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         sr,
         l: Ch::new(),
         r: Ch::new(),
+        k_sh_l: f64::NAN,
+        k_sh_r: f64::NAN,
+        inc_l: 0.0,
+        inc_r: 0.0,
     })) as *mut core::ffi::c_void
 }
 
@@ -174,8 +189,18 @@ extern "C" fn process_st(
     let spread = unsafe { *params.add(P_SPREAD) }.clamp(0.0, 2.0) as f64;
     let shift_r = shift * (1.0 + spread);
 
-    let yl = s.l.run(l as f64, shift, fb, mix, out, s.sr);
-    let yr = s.r.run(r as f64, shift_r, fb, mix, out, s.sr);
+    // v230: k_* guards on the two per-side rotation steps.
+    if shift != s.k_sh_l {
+        s.k_sh_l = shift;
+        s.inc_l = core::f64::consts::TAU * shift.abs() / s.sr;
+    }
+    if shift_r != s.k_sh_r {
+        s.k_sh_r = shift_r;
+        s.inc_r = core::f64::consts::TAU * shift_r.abs() / s.sr;
+    }
+
+    let yl = s.l.run(l as f64, shift, s.inc_l, fb, mix, out);
+    let yr = s.r.run(r as f64, shift_r, s.inc_r, fb, mix, out);
     unsafe { *out_r = yr as f32 };
     yl as f32
 }

@@ -44,6 +44,18 @@ struct St {
     phase: f64,
     /// Slew-limited nominal delay in ms (tier-4: zipper-click guard).
     bt: f64,
+    // v230 (OPT-R2): the base-time slew pole is SAMPLE-RATE ONLY — create().
+    slew_c: f64,
+    // v230 k_* guards (effects/limiter.rs idiom, NAN sentinel): the LFO
+    // phase-step (a division per frame) rides the rate knob.
+    k_rate: f64,
+    rate_inc: f64,
+    // v230 shared-clock trig (v226 space_echo comb pattern): ONE sin_cos
+    // per bank angle per frame replaces up to 8 per-voice sin()s; the
+    // voices-guarded table holds (sin, cos) of the even spread
+    // vi/voices turns x TAU. Angle sum: sin(a+b) = sin a cos b + cos a sin b.
+    k_voices: f32,
+    voice_tab: [(f64, f64); 4],
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
@@ -54,6 +66,11 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         widx: 0,
         phase: 0.0,
         bt: 1.8,
+        slew_c: 1.0 - (-core::f64::consts::TAU * 35.0 / sr).exp(),
+        k_rate: f64::NAN,
+        rate_inc: 0.0,
+        k_voices: f32::NAN,
+        voice_tab: [(0.0, 1.0); 4],
     })) as *mut core::ffi::c_void
 }
 
@@ -108,7 +125,8 @@ extern "C" fn process_st(
     let depth = unsafe { *params.add(P_DEPTH) } as f64;
     let base = unsafe { *params.add(P_BASE) } as f64;
     let fb = unsafe { *params.add(P_FB) } as f64;
-    let voices = (unsafe { *params.add(P_VOICES) } as i32).clamp(1, 4) as usize;
+    let voices_p = unsafe { *params.add(P_VOICES) };
+    let voices = (voices_p as i32).clamp(1, 4) as usize;
     let mix = unsafe { *params.add(P_MIX) } as f64;
     let out = unsafe { *params.add(P_OUT) } as f64;
     let spread = (unsafe { *params.add(P_SPREAD) } as f64).clamp(0.0, 1.0);
@@ -125,7 +143,7 @@ extern "C" fn process_st(
 
     // Slew the nominal delay (~5 ms) so base-slider drags glide instead
     // of stepping every tap by whole samples.
-    let ks = 1.0 - (-core::f64::consts::TAU * 35.0 / s.sr).exp();
+    let ks = s.slew_c;
     s.bt += (base.max(0.2) - s.bt) * ks;
     let bt = s.bt.max(0.15);
 
@@ -138,23 +156,39 @@ extern "C" fn process_st(
     s.buf[wr] = (xm + read_lin(&s.buf, s.widx, bt * 0.001 * s.sr) as f64 * fb) as f32;
     s.widx = s.widx.wrapping_add(1);
 
-    s.phase += rate / s.sr;
+    if rate != s.k_rate {
+        s.k_rate = rate;
+        s.rate_inc = rate / s.sr;
+    }
+    s.phase += s.rate_inc;
     if s.phase > 1.0 {
         s.phase -= (s.phase as i64) as f64;
     }
 
     // Sum modulated voices with even phase spreading; the R bank is
     // offset by `spread` (one clock, two read heads — never drift).
+    // v230 shared clock: ONE sin_cos per bank base angle; each voice's
+    // even spread rides the voices-guarded (sin, cos) table via the
+    // angle-sum identity (v226 space_echo pattern; LSB reassociation,
+    // goldened by v230 pins).
+    if voices_p != s.k_voices {
+        s.k_voices = voices_p;
+        for vi in 0..voices {
+            s.voice_tab[vi] = (vi as f64 / voices as f64 * core::f64::consts::TAU).sin_cos();
+        }
+    }
     let swing_ms = depth * 8.0;
     let mut wet = [0.0f64; 2];
     for (side, wett) in wet.iter_mut().enumerate() {
         let off = if side == 1 { spread } else { 0.0 };
+        let mut ph0 = s.phase + off;
+        if ph0 > 1.0 {
+            ph0 -= 1.0;
+        }
+        let (s0, c0) = (ph0 * core::f64::consts::TAU).sin_cos();
         for vi in 0..voices {
-            let mut ph = s.phase + off + vi as f64 / voices as f64;
-            if ph > 1.0 {
-                ph -= 1.0;
-            }
-            let modu = 0.5 + 0.5 * (ph * core::f64::consts::TAU).sin();
+            let (vs, vc) = s.voice_tab[vi];
+            let modu = 0.5 + 0.5 * (s0 * vc + c0 * vs);
             let dms = bt + modu * swing_ms;
             *wett += read_lin(&s.buf, s.widx, dms.max(0.15) * 0.001 * s.sr) as f64;
         }
