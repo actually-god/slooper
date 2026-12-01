@@ -1223,6 +1223,12 @@ pub struct Engine {
     assets_gen: AtomicU64,
     arr: std::sync::Mutex<Arc<Arrangement>>,
     arr_gen: AtomicU64,
+    /// v229 (OPT-R2): pre-built clip-xf PAIR table (`Engine::set_project`
+    /// derives it off the RT thread; the RT only Arc-clones on a gen
+    /// bump). The v219 in-callback rebuild was O(clips²)+allocs at clip
+    /// drag rate — see `Proc`'s refresh guard for the consistency law.
+    xf_table: std::sync::Mutex<Arc<[crate::arrange::XfPair]>>,
+    xf_table_gen: AtomicU64,
     // ---- v219 (CLIP-XF): per-track clip-overlap crossfade --------------
     /// Per-track curve table (parallel to tracks) + gen; the RT swaps the
     /// Arc on a gen bump (the v46 refresh discipline). Setters are
@@ -1436,6 +1442,8 @@ impl Engine {
             assets_gen: AtomicU64::new(0),
             arr: std::sync::Mutex::new(Arc::new(Arrangement::new())),
             arr_gen: AtomicU64::new(0),
+            xf_table: std::sync::Mutex::new(Arc::new([])),
+            xf_table_gen: AtomicU64::new(0),
             clip_xf: std::sync::Mutex::new(Arc::new(
                 (0..MAX_LOOPS).map(|_| ClipXfCfg::default()).collect(),
             )),
@@ -2252,10 +2260,25 @@ impl Engine {
     /// Replace the engine's project snapshot (any thread; RT refreshes when
     /// either generation moves).
     pub fn set_project(&self, assets: Arc<AssetTable>, arr: Arc<Arrangement>, len: u64) {
+        // v229 (OPT-R2): the clip-xf pair table is derived HERE (manager
+        // thread — this runs from `manager_loop`, never in the RT
+        // callback): the O(clips²) sweep + Vecs stay off the RT thread
+        // even when clip drags push a project every frame. Publish
+        // ORDER assets → arr → table (gen bumps last-of-each): the RT
+        // refresh guard only swaps the table while its arr/assets
+        // snapshots match the engine's CURRENT gens, so a mid-publish
+        // reader never pairs a new table with stale snapshots.
+        let table: Arc<[crate::arrange::XfPair]> = Arc::from(arr.xf_pair_table(
+            &|id: u32| -> u64 {
+                assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0)
+            },
+        ));
         *self.assets.lock().unwrap() = assets;
         self.assets_gen.fetch_add(1, Ordering::Relaxed);
         *self.arr.lock().unwrap() = arr;
         self.arr_gen.fetch_add(1, Ordering::Relaxed);
+        *self.xf_table.lock().unwrap() = table;
+        self.xf_table_gen.fetch_add(1, Ordering::Relaxed);
         self.proj_len.store(len.max(1), Ordering::Relaxed);
         let pl = self.proj_len.load(Ordering::Relaxed);
         // A project can shrink under the playhead — keep it in bounds.
@@ -2446,6 +2469,15 @@ impl Engine {
 
     pub fn arr_gen(&self) -> u64 {
         self.arr_gen.load(Ordering::Relaxed)
+    }
+
+    /// v229: live clip-xf pair table (RT snapshot shape; pins read it too).
+    pub fn xf_table(&self) -> Arc<[crate::arrange::XfPair]> {
+        self.xf_table.lock().unwrap().clone()
+    }
+
+    pub fn xf_table_gen(&self) -> u64 {
+        self.xf_table_gen.load(Ordering::Relaxed)
     }
 
     // ---- metronome --------------------------------------------------------------
@@ -5505,6 +5537,25 @@ impl Proc {
 /// offset, not the u64 voice-queue offset of `MidiEv`).
 type AudRow = (usize, u8, u8, u8, u8);
 
+/// v229 (OPT-R2): swap-guard law for the pre-built xf pair table — an
+/// RT-inline predicate extracted twin-testable (`Proc` cannot be built
+/// in unit tests): adopt table gen `tg` only when it is NEW to us AND
+/// our arr/assets snapshots are exactly the engine's current ones.
+/// Blocks where the snapshots lag a publish skip the swap (retry next
+/// block), so the v219 law — the pair table always equals
+/// f(arr snapshot, assets snapshot) — holds for EVERY processed block.
+#[inline]
+fn xf_table_swap_ok(
+    tg: u64,
+    tg_cache: u64,
+    arr_gen: u64,
+    arr_cache: u64,
+    assets_gen: u64,
+    assets_cache: u64,
+) -> bool {
+    tg != tg_cache && arr_gen == arr_cache && assets_gen == assets_cache
+}
+
 /// Realtime process handler. No allocation, no locks, no I/O: the slot pool
 /// is fixed at startup and its raw port pointers are cached here; per-cycle
 /// work is a handful of atomic loads plus one pass over the arrangement's
@@ -5603,14 +5654,15 @@ struct Proc {
     /// block so the sample loop can call `&mut self` effect code freely).
     clip_buf: Vec<ClipEntry>,
     /// v219 (CLIP-XF): same-lane overlap pairs `(track, serial_a,
-    /// serial_b, s, e)` rebuilt from arr+assets on a gen bump (dirty flag;
-    /// user edit-rate amortization, persistent Vec ⇒ allocation-free once
-    /// warm). Serial keying = the `track_xf_serial_pairs` walk order,
-    /// which `collect_clips` mirrors, so entries resolve their ramps with
-    /// no side channel. Empty (the common case) ⇒ the sample loop never
-    /// touches the crossfade path at all.
-    xf_pairs: Vec<(u8, u32, u32, u64, u64)>,
-    xf_dirty: bool,
+    /// serial_b, s, e)`. v229 (OPT-R2): the table arrives PRE-BUILT from
+    /// `Engine::set_project` (manager thread) as an Arc — the RT refresh
+    /// is a gen check + Arc clone, never the O(clips²) sweep the v219
+    /// in-callback rebuild ran at clip drag rate. Serial keying = the
+    /// `track_xf_serial_pairs` walk order, which `collect_clips` mirrors,
+    /// so entries resolve their ramps with no side channel. Empty (the
+    /// common case) ⇒ the sample loop never touches the crossfade path.
+    xf_table: Arc<[crate::arrange::XfPair]>,
+    xf_table_gen: u64,
     /// v219: per-track curve snapshot (gen swap, v46 discipline). RT only
     /// reads it after the swap; weights() is allocation-free.
     xf_cfg: Arc<Vec<ClipXfCfg>>,
@@ -5892,8 +5944,8 @@ fn new_proc(
         preview_curs: Vec::new(),
         preview_live: false,
         clip_buf: Vec::new(),
-        xf_pairs: Vec::new(),
-        xf_dirty: true,
+        xf_table: engine.xf_table(),
+        xf_table_gen: engine.xf_table_gen(),
         xf_cfg: engine.clip_xf_cfg(),
         xf_cfg_gen: engine.clip_xf_gen(),
         synths_cache: engine.synths(),
@@ -6293,26 +6345,6 @@ impl Proc {
         }
     }
 
-    /// v219 (CLIP-XF): rebuild the same-lane overlap pair table. Called
-    /// from `process_block` when `xf_dirty` (arr/assets gen bump = user
-    /// edit rate). RT-safe: clears the persistent Vec (no re-alloc after
-    /// warm) and only pushes tuples; `track_xf_serial_pairs` itself
-    /// allocates into a local — amortized per gen bump, mirroring how
-    /// `curve_regions` derives on the MIDI gen swap.
-    fn rebuild_xf_pairs(&mut self) {
-        self.xf_pairs.clear();
-        let arr = self.arr.clone();
-        let assets = self.assets.clone();
-        let alen = |id: u32| -> u64 {
-            assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0)
-        };
-        for t in 0..MAX_LOOPS {
-            for (a, b, s, e) in arr.track_xf_serial_pairs(t, &alen) {
-                self.xf_pairs.push((t as u8, a, b, s, e));
-            }
-        }
-    }
-
     fn collect_clips(
         &self,
         p0: u64,
@@ -6377,7 +6409,7 @@ impl Proc {
                         let mut xf_span = [0.0f32; MAX_XF_R];
                         let mut xf_hi = [false; MAX_XF_R];
                         let mut xf_n = 0u8;
-                        for &(pt, a, b, s0, e0) in self.xf_pairs.iter() {
+                        for &(pt, a, b, s0, e0) in self.xf_table.iter() {
                             if pt as usize == t
                                 && (a == my_serial || b == my_serial)
                                 && (xf_n as usize) < MAX_XF_R
@@ -6585,7 +6617,6 @@ impl Proc {
             if let Ok(a) = self.engine.arr.try_lock() {
                 self.arr = a.clone();
                 self.arr_cache_gen = ag;
-                self.xf_dirty = true; // v219: pair geometry changed
             }
         }
         let asg = self.engine.assets_gen();
@@ -6593,7 +6624,27 @@ impl Proc {
             if let Ok(a) = self.engine.assets.try_lock() {
                 self.assets = a.clone();
                 self.assets_cache_gen = asg;
-                self.xf_dirty = true; // v219: clip spans ride asset lengths
+            }
+        }
+        // v229 (OPT-R2): the clip-xf pair table Arc-swap. `set_project`
+        // (manager thread) built it and bumped its gen LAST (assets →
+        // arr → table), so whenever the gen moved, the engine already
+        // carries the matching snapshots; the guard twin
+        // `xf_table_swap_ok` additionally defers the swap until OUR
+        // snapshots have caught up. RT cost: a few atomic loads plus an
+        // Arc clone on edit frames — no scan, no allocation.
+        let tg = self.engine.xf_table_gen();
+        if xf_table_swap_ok(
+            tg,
+            self.xf_table_gen,
+            self.engine.arr_gen(),
+            self.arr_cache_gen,
+            self.engine.assets_gen(),
+            self.assets_cache_gen,
+        ) {
+            if let Ok(tab) = self.engine.xf_table.try_lock() {
+                self.xf_table = tab.clone();
+                self.xf_table_gen = tg;
             }
         }
         // v219 (CLIP-XF): per-track curve table (try_lock + gen swap — the
@@ -6949,12 +7000,7 @@ impl Proc {
         // Build this block's clip windows over [p0, p0 + block_n). The list
         // lives in a local (taken out of self) so the sample loop below can
         // call `&mut self` effect code while iterating it.
-        // v219: same-lane overlap pair table refreshed first (dirty on an
-        // arr/assets gen bump = user edit rate; allocation-free once warm).
-        if self.xf_dirty {
-            self.rebuild_xf_pairs();
-            self.xf_dirty = false;
-        }
+        // v229: the pair table was Arc-swapped in the snapshot section.
         let mut entries = std::mem::take(&mut self.clip_buf);
         entries.clear();
         if clip_sound || env_held {
@@ -14644,5 +14690,124 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             1,
             "collect_clips still attaches the serial-tagged ramps (RT path)"
         );
+    }
+
+    // ---- v229 (OPT-R2, card t_f4b3428d): xf pair table off the RT ------
+
+    #[test]
+    fn v229_set_project_publishes_pair_table() {
+        // AC2: the table is BUILT in the SetProject path (manager
+        // thread) and published with a gen — content twins the pinned
+        // scan through the real publish, follows edits, and the
+        // v219-fixture literal pins the exact table.
+        let e = v219_xf_project_at(0, vec![], 0, 1000); // overlap [1000,2000)
+        assert_eq!(e.xf_table_gen(), 1, "one set_project = one table gen");
+        assert_eq!(
+            &e.xf_table()[..],
+            &[(0u8, 0u32, 1u32, 1000u64, 2000u64)][..],
+            "v219 overlap fixture = exactly one track-0 pair row"
+        );
+        let arr = e.arrangement();
+        let assets = e.assets();
+        let alen = |id: u32| -> u64 {
+            assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0)
+        };
+        let want: Vec<crate::arrange::XfPair> = (0..MAX_LOOPS)
+            .flat_map(|t| {
+                arr.track_xf_serial_pairs(t, &alen)
+                    .into_iter()
+                    .map(move |(a, b, s, ee)| (t as u8, a, b, s, ee))
+            })
+            .collect();
+        assert_eq!(&e.xf_table()[..], &want[..], "published table == pinned scan");
+        // Cross-lane placement (additive lane law) → no pairs at all.
+        let e2 = v219_xf_project_at(0, vec![], 1, 1000);
+        assert!(e2.xf_table().is_empty(), "cross-lane overlap must not pair");
+        // A second set_project re-publishes: gen bumps AND the content
+        // follows the edit (gap placement ⇒ empty table).
+        let a1: Arc<[f32]> = Arc::from(vec![1.0f32; 2000]);
+        let a2: Arc<[f32]> = Arc::from(vec![2.0f32; 2000]);
+        let mut arr2 = Arrangement::new();
+        arr2.insert(0, 0, crate::arrange::Clip::new(0, 0));
+        arr2.insert(0, 0, crate::arrange::Clip::new(1, 2500)); // gap
+        e.set_project(Arc::new(vec![a1, a2]), Arc::new(arr2), 4500);
+        assert_eq!(e.xf_table_gen(), 2, "second publish bumps the gen");
+        assert!(e.xf_table().is_empty(), "table follows the edit");
+    }
+
+    #[test]
+    fn v229_swap_guard_law() {
+        // AC3 twin of the RT-inline predicate: a new table is adopted
+        // ONLY while both project snapshots equal the engine's current
+        // gens (never pair a new table with stale arr/assets), and the
+        // same gen is never re-adopted (idle frames: zero Arc traffic).
+        assert!(xf_table_swap_ok(2, 1, 5, 5, 9, 9), "new table + fresh snapshots: swap");
+        assert!(!xf_table_swap_ok(2, 1, 4, 5, 9, 9), "arr snapshot lags: defer");
+        assert!(!xf_table_swap_ok(2, 1, 5, 5, 8, 9), "assets snapshot lags: defer");
+        assert!(!xf_table_swap_ok(2, 2, 5, 5, 9, 9), "same gen: never re-clone");
+        assert!(xf_table_swap_ok(0, 1, 5, 5, 9, 9), "mismatch after wrap: swaps again");
+    }
+
+    #[test]
+    fn v229_rt_path_never_rebuilds_pairs() {
+        // AC1/AC4 wiring laws (production-region scan via the local
+        // code() cut, comment lines stripped, needles concat-split so
+        // this test's own text can never satisfy them).
+        let src = include_str!("mod.rs");
+        let prod = code(src);
+        let active = |needle: &str| {
+            prod.lines()
+                .filter(|l| l.contains(needle) && !l.trim_start().starts_with("//"))
+                .count()
+        };
+        for gone in [
+            concat!("rebuild_xf", "_pairs"),
+            concat!("xf_", "dirty"),
+            concat!("track_xf_serial", "_pairs"),
+        ] {
+            assert_eq!(
+                active(gone),
+                0,
+                "the audio module still references `{gone}` — the O(clips²) scan is back on the RT path"
+            );
+        }
+        assert_eq!(
+            active(concat!("if xf_table_swap", "_ok(")),
+            1,
+            "exactly one guarded table swap"
+        );
+        assert_eq!(
+            active(concat!("self.xf_table = tab.c", "lone();")),
+            1,
+            "exactly one RT Arc-swap site"
+        );
+        assert_eq!(
+            active(concat!("in self.xf_tab", "le.iter()")),
+            1,
+            "collect_clips consumes the swapped table"
+        );
+        assert_eq!(
+            active(concat!("arr.xf_pair_ta", "ble(")),
+            1,
+            "the sweep builder is called exactly once — in set_project"
+        );
+        // PLACEMENT law: the table Arc-swap precedes clip-window build.
+        let body = super::w4_tests::extract_fn(&src, "pub fn process_block(");
+        let swap = body
+            .find(concat!("if xf_table_swap", "_ok("))
+            .expect("pair-table swap guard missing from process_block");
+        let collect = body
+            .find(concat!("self.collect_clip", "s("))
+            .expect("collect_clips call missing from process_block");
+        assert!(swap < collect, "the table swap must precede clip-window building");
+        // set_project PUBLISH ORDER law (the guard's premise): the table
+        // gen bumps LAST — assets → arr → table — so any reader that
+        // sees the new table gen finds current snapshot gens.
+        let sp0 = src.find("pub fn set_project(").unwrap();
+        let sp = &src[sp0..sp0 + src[sp0..].find("set_midi_assets").unwrap()];
+        let ta = sp.find(concat!("assets_gen.fetch_a", "dd(1")).unwrap();
+        let tr = sp.find(concat!("arr_gen.fetch_a", "dd(1")).unwrap();
+        let tt = sp.find(concat!("xf_table_gen.fetch_a", "dd(1")).unwrap();
+        assert!(ta < tt && tr < tt, "table gen must bump AFTER both snapshot gens");
     }
 }
