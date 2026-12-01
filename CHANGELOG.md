@@ -201,6 +201,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Big libraries stay light at idle.** With the orchestral packs loaded,
+  the asset rack used to compare every project asset against every file in
+  every rack folder on EVERY repaint — hundreds of thousands of path
+  comparisons ten times a second, most of it at idle. The rack now keeps a
+  cached set of its file paths that updates exactly when the rack changes
+  (scan, drop, remove, live refresh), so the pinned-assets section does one
+  cheap lookup per asset per frame. Idle CPU and repaint latency in the
+  rack improve with library size — the larger the library, the more you
+  feel it.
 - **Port lists stay smooth under PipeWire churn.** Every browser tab
   opening or closing a PipeWire port used to make slooper re-enumerate
   its whole remote-port list on JACK's notification thread — and every

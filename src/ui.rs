@@ -81413,6 +81413,16 @@ mod tests {
         );
         assert_eq!(prod.matches(concat!("rack_files_ge", "n: 1")).count(), 1);
         assert_eq!(prod.matches(concat!("rack_path_ge", "n: 0")).count(), 1);
+        // PLACEMENT law: the rebuild (with its test counter) must sit
+        // BEFORE the filter consumes the set — an after-filter rebuild
+        // paints one stale frame per rack change (and drops the counter).
+        let bump = prod
+            .find("RACK_SET_BUILDS.fetch_add")
+            .expect("the rebuild must be counter-guarded (placement law)");
+        let filt = prod
+            .find(concat!("rack_path_set.conta", "ins("))
+            .expect("filter lookup present");
+        assert!(bump < filt, "set rebuild must precede the pinned-assets filter");
     }
 
     /// AC6 completeness audit (operating rule 4): the rescan has ONE home;
