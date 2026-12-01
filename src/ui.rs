@@ -2148,6 +2148,16 @@ pub struct App {
     rack_poll_at: f64,
     rack_fps: Vec<(String, u64)>,
     rack_had_focus: bool,
+    /// v225 (card t_edc29247): rack-content generation — bumped at EVERY
+    /// table/content change (all rescans go through `App::rack_rescan`,
+    /// folder push/remove/clear through `App::rack_mark_changed`).
+    rack_files_gen: u64,
+    /// v225: the `rack_files_gen` value baked into `rack_path_set`.
+    rack_path_gen: u64,
+    /// v225: cached union of all rack file paths — rack_body's pinned-assets
+    /// filter tests it in O(1) per asset instead of scanning the whole rack
+    /// table every frame (the v200 section's O(assets × Σ files) hot spot).
+    rack_path_set: std::collections::HashSet<std::path::PathBuf>,
     /// v29: rename dialog: (asset file path, draft stem, focus-once).
     rack_rename: Option<(String, String, bool)>,
     /// v50 R1: per-asset "Edit sample" settings (sample-window style),
@@ -3125,6 +3135,12 @@ impl App {
             rack_poll_at: 0.0,
             rack_fps: Vec::new(),
             rack_had_focus: true,
+            // v225: the boot scan happened on the LOCAL rack Vec before this
+            // struct existed, so start mismatched — the first painted frame
+            // builds the path set from the loaded folders.
+            rack_files_gen: 1,
+            rack_path_gen: 0,
+            rack_path_set: std::collections::HashSet::new(),
             rack_rename: None,
             sample_edits: Default::default(),
             se_source: Default::default(),
@@ -8261,8 +8277,8 @@ impl App {
                 inside(d)
             })
         });
-        for f in self.rack.iter_mut() {
-            f.rescan();
+        for fi in 0..self.rack.len() {
+            self.rack_rescan(fi);
         }
         self.save_config();
         self.push_project();
@@ -8364,8 +8380,8 @@ impl App {
         let dest = dir.join(format!("{stem}.wav"));
         match crate::audio_io::export(&dest, sr, &out, crate::audio_io::ExportFormat::Wav) {
             Ok(()) => {
-                for f in self.rack.iter_mut() {
-                    f.rescan();
+                for fi in 0..self.rack.len() {
+                    self.rack_rescan(fi);
                 }
                 self.status = format!("sample edit -> {}", dest.display());
             }
@@ -9059,8 +9075,8 @@ impl App {
             let new_k = np.to_string_lossy().into_owned();
             self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
         }
-        for f in self.rack.iter_mut() {
-            f.rescan();
+        for fi in 0..self.rack.len() {
+            self.rack_rescan(fi);
         }
         self.status = format!("renamed to \u{201c}{new_stem}\u{201d}");
         self.push_project();
@@ -9114,9 +9130,7 @@ impl App {
         }
         match std::fs::create_dir_all(&p) {
             Ok(()) => {
-                if let Some(f) = self.rack.get_mut(fi) {
-                    f.rescan();
-                }
+                self.rack_rescan(fi);
                 self.status = format!("created {}", p.display());
             }
             Err(e) => self.status = format!("new folder: {e}"),
@@ -9143,9 +9157,7 @@ impl App {
         }
         match std::fs::remove_dir(&p) {
             Ok(()) => {
-                if let Some(f) = self.rack.get_mut(fi) {
-                    f.rescan();
-                }
+                self.rack_rescan(fi);
                 for o in &mut self.rack_dir_order {
                     if o.folder == root {
                         o.dirs.retain(|d| d != dir);
@@ -9195,8 +9207,8 @@ impl App {
             let new_k = np.to_string_lossy().into_owned();
             self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
         }
-        for f in self.rack.iter_mut() {
-            f.rescan();
+        for fi in 0..self.rack.len() {
+            self.rack_rescan(fi);
         }
         self.status = format!(
             "moved \u{201c}{}\u{201d}",
@@ -9222,14 +9234,33 @@ impl App {
                 return;
             }
         }
-        for f in self.rack.iter_mut() {
-            f.rescan();
+        for fi in 0..self.rack.len() {
+            self.rack_rescan(fi);
         }
         self.status = format!(
             "deleted \u{201c}{}\u{201d}",
             p.file_stem().unwrap_or_default().to_string_lossy()
         );
         self.push_project();
+    }
+
+    /// v225 (card t_edc29247): the ONE rescan home for rack folders. Every
+    /// production `RackFolder::rescan()` rides through here, so the pinned
+    /// assets path set in `rack_body` is never left stale by a rescan that
+    /// forgot to bump (the law pin `v225_rack_rescan_one_home` audits that
+    /// zero direct call sites remain). The bump itself is a cheap counter —
+    /// the set rebuilds AT MOST once per painted frame, on first use.
+    fn rack_rescan(&mut self, fi: usize) {
+        if let Some(f) = self.rack.get_mut(fi) {
+            f.rescan();
+        }
+        self.rack_files_gen = self.rack_files_gen.wrapping_add(1);
+    }
+
+    /// v225: bump for rack TABLE edits (folder push/remove/clear/path swap)
+    /// — changes that skip `rack_rescan` but still move the path set.
+    fn rack_mark_changed(&mut self) {
+        self.rack_files_gen = self.rack_files_gen.wrapping_add(1);
     }
 
     /// v211 (card t_e2a4aebd): the rack's LIVE refresh. Called at the top of
@@ -9294,7 +9325,7 @@ impl App {
             // sweep over an already-current folder stays silent.
             let old: Vec<std::path::PathBuf> =
                 self.rack[fi].files.iter().map(|f| f.path.clone()).collect();
-            self.rack[fi].rescan();
+            self.rack_rescan(fi);
             added += self.rack[fi]
                 .files
                 .iter()
@@ -9766,9 +9797,7 @@ impl App {
                 len as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
-        if let Some(f) = self.rack.first_mut() {
-            f.rescan();
-        }
+        self.rack_rescan(0);
         self.push_project();
         self.save_config();
         self.status = format!(
@@ -12734,9 +12763,7 @@ impl App {
                 auto.len_samples as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
-        if let Some(f) = self.rack.first_mut() {
-            f.rescan();
-        }
+        self.rack_rescan(0);
         self.push_project();
         self.status = format!(
             "automation \u{201c}{name}\u{201d} \u{2192} track {} lane {} \u{b7} {} on the clip edits it",
@@ -13013,9 +13040,7 @@ impl App {
         let pos = snap_start(start, self.snap_unit());
         let lane = self.arr.place_auto(t, Clip::new(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
         // Re-scan so the rack shows the new file instantly.
-        if let Some(f) = self.rack.first_mut() {
-            f.rescan();
-        }
+        self.rack_rescan(0);
         self.push_project();
         self.save_config();
         self.status = format!(
@@ -16276,9 +16301,7 @@ impl App {
             len,
             &arr_alen(&self.assets, self.sample_rate),
         );
-        if let Some(f) = self.rack.first_mut() {
-            f.rescan();
-        }
+        self.rack_rescan(0);
         self.push_project();
         self.status = format!(
             "piano roll: saved \u{201c}{name}\u{201d} \u{2192} track {}, lane {}",
@@ -19772,9 +19795,7 @@ impl App {
             self.assets
                 .push(Asset::midi(id, name.clone(), path, Arc::new(merged), false));
             self.sel_asset = Some(id as usize);
-            if let Some(f) = self.rack.first_mut() {
-                f.rescan();
-            }
+            self.rack_rescan(0);
             self.push_project();
             self.status =
                 format!("merged MIDI \u{2192} \u{201c}{name}\u{201d} (both originals kept)");
@@ -19821,9 +19842,7 @@ impl App {
             self.assets
                 .push(Asset::audio(id, name.clone(), path, mixed, dirty));
             self.sel_asset = Some(id as usize);
-            if let Some(f) = self.rack.first_mut() {
-                f.rescan();
-            }
+            self.rack_rescan(0);
             self.push_project();
             self.status =
                 format!("merged audio \u{2192} \u{201c}{name}\u{201d} (both originals kept)");
@@ -22247,10 +22266,11 @@ impl App {
         });
         for path in fresh {
             if path.is_dir() {
-                let mut f = RackFolder::new(path.to_string_lossy().into_owned());
-                f.rescan();
-                let n = f.files.len();
+                let f = RackFolder::new(path.to_string_lossy().into_owned());
+                let fi = self.rack.len();
                 self.rack.push(f);
+                self.rack_rescan(fi);
+                let n = self.rack[fi].files.len();
                 self.save_config();
                 self.status = format!(
                     "rack: added folder {} ({n} file(s))",
@@ -27524,6 +27544,13 @@ fn rack_kind_badge(ui: &mut egui::Ui, row: egui::Rect, kind: u8) {
     );
 }
 
+/// v225 (test-only): counts pinned-assets path-set REBUILDS so a pin can
+/// prove the set is built on rack change, never per frame (mirrors v211's
+/// FINGERPRINT_WALKS throttle hook; the law pin keeps it cfg(test)).
+#[cfg(test)]
+pub(crate) static RACK_SET_BUILDS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// The asset rack: folders (primary first = recordings land there), one
 /// draggable row per audio file, project-only assets below, and the
 /// selected-asset toolbar (quantize / trim / remove).
@@ -27545,12 +27572,13 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
             }
             if let Some(p) = dlg.pick_folder() {
                 app.note_dir("rack", &p);
-                let mut f = RackFolder::new(p.to_string_lossy().into_owned());
-                f.rescan();
+                let f = RackFolder::new(p.to_string_lossy().into_owned());
                 // v76: the new folder appears in the tree — the status
                 // line names which one (goal 1: no silent actions).
                 app.status = format!("rack folder added \u{b7} {}", p.display());
+                let fi = app.rack.len();
                 app.rack.push(f);
+                app.rack_rescan(fi);
                 app.save_config();
             }
         }
@@ -27631,15 +27659,30 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
     // law: fence both extents) so a big project can never push folders away.
     ui.add_space(3.0);
     ui.separator();
+    // v225 (card t_edc29247): the exclusion test below used to scan the
+    // ENTIRE rack table for every asset, every frame — with the shipped
+    // orchestral packs that is hundreds of thousands of PathBuf comparisons
+    // per paint, at 10 Hz idle. The rack path union is now CACHED; it
+    // rebuilds only when rack_files_gen moves (rack_rescan /
+    // rack_mark_changed are the only bumpers — see the one-home law pin).
+    if app.rack_path_gen != app.rack_files_gen {
+        app.rack_path_set.clear();
+        for f in app.rack.iter() {
+            for r in f.files.iter() {
+                app.rack_path_set.insert(r.path.clone());
+            }
+        }
+        app.rack_path_gen = app.rack_files_gen;
+        #[cfg(test)]
+        RACK_SET_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // a DIRTY asset is always project-pinned even when its path lives in a
+    // rack file (the pre-v225 `&& !a.dirty` term, same semantics).
     let extra: Vec<(usize, String, bool, u8)> = app
         .assets
         .iter()
         .enumerate()
-        .filter(|(_, a)| {
-            !app.rack
-                .iter()
-                .any(|f| f.files.iter().any(|r| r.path == a.path && !a.dirty))
-        })
+        .filter(|(_, a)| a.dirty || !app.rack_path_set.contains(&a.path))
         .map(|(k, a)| {
             (
                 k,
@@ -28267,8 +28310,8 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                     if let Some(fi) = rescan {
-                        if let Some(f) = app.rack.get_mut(fi) {
-                            f.rescan();
+                        app.rack_rescan(fi);
+                        if let Some(f) = app.rack.get(fi) {
                             // v76 R2a: the rescan says what it found.
                             app.status = format!(
                                 "scanned \u{201c}{}\u{201d} \u{b7} {} file(s)",
@@ -28285,7 +28328,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         if let Some(p) = dlg.pick_folder() {
                             app.note_dir("rack-browse", &p);
                             app.rack[fi].path = p.to_string_lossy().into_owned();
-                            app.rack[fi].rescan();
+                            app.rack_rescan(fi);
                             // v76 R2c: which folder the slot now points at.
                             app.status = format!("rack folder now \u{b7} {}", p.display());
                             app.save_config();
@@ -28306,6 +28349,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         } else {
                             app.rack.clear();
                         }
+                        app.rack_mark_changed();
                         // v76 R2d: which folder left the rack.
                         app.status = format!("rack folder removed \u{b7} {gone}");
                         app.save_config();
@@ -49691,7 +49735,7 @@ mod tests {
         v28_wav(&samples, "kit-b/snare.wav");
         v28_wav(&samples, "kit-b/hat.wav");
         v28_wav(&samples, "kit-b/kick.wav");
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         assert!(
             !v25_hits(&mut app, &ctx, "kit-a (1)").is_empty(),
@@ -49719,7 +49763,7 @@ mod tests {
         let samples = std::env::temp_dir().join("sp-uity-v28col/samples");
         v28_wav(&samples, "kit-b/snare.wav");
         v28_wav(&samples, "kit-b/hat.wav");
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let h = galley_centers(&mut app, &ctx, "kit-b (2)", false)[0];
@@ -49744,7 +49788,7 @@ mod tests {
         // A rescan (files on disk unchanged) must not silently re-expand.
         app.rack_collapsed
             .insert(format!("{}\u{1}kit-b", app.rack[0].path));
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         assert!(
             galley_centers(&mut app, &ctx, "snare", true).is_empty(),
             "rescan keeps it collapsed"
@@ -49758,7 +49802,7 @@ mod tests {
         let mut app = headless_app("v28clk");
         let samples = std::env::temp_dir().join("sp-uity-v28clk/samples");
         v28_wav(&samples, "kit-b/snare.wav");
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let p = galley_centers(&mut app, &ctx, "snare", true)[0];
@@ -49786,7 +49830,7 @@ mod tests {
         let samples = std::env::temp_dir().join("sp-uity-v28dup/samples");
         v28_wav(&samples, "kit-a/kick.wav");
         v28_wav(&samples, "kit-b/kick.wav");
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let rows = galley_centers(&mut app, &ctx, "kick", true);
@@ -49860,7 +49904,7 @@ mod tests {
         v28_wav(&samples, "kit-a/snare.wav");
         v28_wav(&samples, "kit-b/hat.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let p = galley_centers(&mut app, &ctx, "collapse all", true)[0];
@@ -49900,7 +49944,7 @@ mod tests {
         let pat = crate::midipat::Pattern::new(120);
         pat.save_mid(&samples.join("kit-a/loop.mid")).unwrap();
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         // Default: separated BY TYPE — the section labels exist.
@@ -49950,7 +49994,7 @@ mod tests {
         v28_wav(&samples, "kit-a/snare.wav");
         v28_wav(&samples, "kit-b/hat.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         // Alphabetical default: kit-a is the recordings target.
@@ -49985,7 +50029,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&samples);
         v28_wav(&samples, "hat.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let _ = app.ensure_asset(&samples.join("hat.wav")); // load into the table
@@ -50016,7 +50060,7 @@ mod tests {
         v28_wav(&samples, "hat.wav");
         v28_wav(&samples, "kit-b/filler.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         app.ensure_asset(&samples.join("hat.wav"));
@@ -50047,7 +50091,7 @@ mod tests {
         v28_wav(&samples, "kick.wav");
         v28_wav(&samples, "later.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let k = app.ensure_asset(&samples.join("kick.wav")).unwrap();
@@ -51534,7 +51578,7 @@ mod tests {
         v28_wav(&samples, "hat.wav");
         v28_wav(&samples, "kit-b/filler.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         app.ensure_asset(&samples.join("hat.wav"));
@@ -51783,7 +51827,7 @@ mod tests {
             std::fs::create_dir_all(q.parent().unwrap()).unwrap();
             std::fs::write(&q, b"RIFFx").unwrap();
         }
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         app.rack_group_by_dir = true;
         frame(&mut app, &ctx, vec![]);
         // ONE parent header for kringel counting every file in the tree
@@ -55513,7 +55557,7 @@ mod tests {
         v28_wav(&samples, "kit-a/revme.wav");
         let wav = samples.join("kit-a").join("revme.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let _ = app.ensure_asset(&wav);
@@ -55583,7 +55627,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&samples);
         v28_wav(&samples, "kit-a/kick.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let _ = app.ensure_asset(&samples.join("kit-a/kick.wav"));
@@ -55638,7 +55682,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&samples);
         v28_wav(&samples, "kit-a/kick.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let _ = app.ensure_asset(&samples.join("kit-a/kick.wav"));
@@ -55680,7 +55724,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sandbox);
         std::fs::create_dir_all(&root).unwrap();
         app.rack[0].path = root.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         app.rack_sub_add(0, "kicks: hard");
         assert!(
             root.join("kicks- hard").is_dir(),
@@ -56346,7 +56390,7 @@ mod tests {
         v28_wav(&samples, "kit-a/filler.wav");
         v28_wav(&samples, "kit-b/deep.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let kb = galley_centers(&mut app, &ctx, "kit-b", false)[0];
@@ -56398,7 +56442,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&samples);
         v28_wav(&samples, "kit-a/dry/one.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let h = galley_centers(&mut app, &ctx, "kit-a/dry", false)[0];
@@ -56434,7 +56478,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&samples);
         v28_wav(&samples, "kit-b/hat.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         app.ensure_asset(samples.join("kit-b/hat.wav").as_path());
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
@@ -56471,7 +56515,7 @@ mod tests {
         v28_wav(&samples, "kit-a/filler.wav");
         v28_wav(&samples, "kit-b/deep.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         // No explicit target: the first folder in display order takes them.
@@ -60316,7 +60360,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&samples);
         v28_wav(&samples, "kit-a/v63.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         frame(app, ctx, vec![]);
         // W14 rule: the key path is built chained-join (scan form), never
         // slash-pushed.
@@ -63721,7 +63765,7 @@ mod tests {
         let q = std::path::Path::new(&root).join("solo");
         std::fs::create_dir_all(&q).unwrap();
         std::fs::write(q.join("s.wav"), b"RIFFx").unwrap();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         frame(&mut app, &ctx, vec![]);
         let h = galley_centers(&mut app, &ctx, "- solo (", false);
         assert_eq!(h.len(), 1, "solo header paints once");
@@ -63752,7 +63796,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            a.rack[0].rescan();
+            a.rack_rescan(0);
             frame(&mut a, &c, vec![]);
             let hb = galley_centers(&mut a, &c, "- bbb (", false);
             assert_eq!(hb.len(), 1);
@@ -63882,7 +63926,7 @@ mod tests {
             std::fs::create_dir_all(q.parent().unwrap()).unwrap();
             std::fs::write(&q, b"RIFFx").unwrap();
         }
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         app.rack_group_by_dir = true;
         frame(&mut app, &ctx, vec![]);
         let p = galley_centers(&mut app, &ctx, "- kringel (2)", false);
@@ -63917,7 +63961,7 @@ mod tests {
         let long = "MIXERCHAINTESTSUPERLONGNAME-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ-9999";
         std::fs::write(std::path::Path::new(&root).join(format!("{long}.wav")), b"RIFFx")
             .unwrap();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         frame(&mut app, &ctx, vec![]);
         assert!(
             painted_text_rect(&ctx, &mut app, long).is_none(),
@@ -66341,7 +66385,7 @@ mod tests {
         let samples = std::env::temp_dir().join(format!("sp-uity-{tag}/samples"));
         v28_wav(&samples, "zap.wav");
         v28_wav(&samples, "snare.wav");
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         app.set_track_synth_stem(0, "sampler");
         frame(&mut app, &ctx, vec![]);
         for _ in 0..1200 {
@@ -66863,7 +66907,7 @@ mod tests {
             len: 240,
         bend: None,});
         pat.save_mid(&samples.join("roll.mid")).unwrap();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let m = app.ensure_asset(&samples.join("roll.mid")).expect("midi imports");
         assert!(app.assets[m].is_midi(), "fixture is a MIDI asset");
         v90_set_map(&mut app, &[(k, 12, 127)]);
@@ -69869,7 +69913,7 @@ mod tests {
         // W14 scan-form: chained single-component joins.
         let wav = samples.join("kit-a").join("revme.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let _ = app.ensure_asset(&wav);
@@ -69933,7 +69977,7 @@ mod tests {
         // this round trip is the exact user-data-loss case.
         let mut app2 = headless_app("v122rn2");
         app2.rack[0].path = samples.display().to_string();
-        app2.rack[0].rescan();
+        app2.rack_rescan(0);
         let _ = app2.ensure_asset(&wav2);
         app2.restore_sample_edits(&pr.sample_edits);
         assert_eq!(
@@ -69955,7 +69999,7 @@ mod tests {
         v28_wav(&samples, "kit-a/revme.wav");
         let wav = samples.join("kit-a").join("revme.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let _ = app.ensure_asset(&wav);
@@ -69994,7 +70038,7 @@ mod tests {
         );
         let mut app2 = headless_app("v122mv2");
         app2.rack[0].path = samples.display().to_string();
-        app2.rack[0].rescan();
+        app2.rack_rescan(0);
         let _ = app2.ensure_asset(&wav2);
         app2.restore_sample_edits(&pr.sample_edits);
         assert_eq!(
@@ -70019,7 +70063,7 @@ mod tests {
         v28_wav(&samples, "kit-a/deep/hat.wav");
         v28_wav(&samples, "kit-b/keep.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         // Keys only — no asset load needed; the maps are the contract.
         let ka = samples
             .join("kit-a")
@@ -70099,7 +70143,7 @@ mod tests {
         v28_wav(&samples, "hat.wav");
         let wav = samples.join("hat.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let _ = app.ensure_asset(&wav);
@@ -70429,7 +70473,7 @@ mod tests {
         v28_wav(&samples, "hat.wav");
         let wav = samples.join("hat.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let _ = app.ensure_asset(&wav);
@@ -70463,7 +70507,7 @@ mod tests {
         v28_wav(&samples, "untouched.wav");
         let mut app2 = headless_app("v126del2");
         app2.rack[0].path = samples.display().to_string();
-        app2.rack[0].rescan();
+        app2.rack_rescan(0);
         let _ = app2.ensure_asset(&wav);
         let other = samples.join("untouched.wav");
         let _ = app2.ensure_asset(&other);
@@ -71136,7 +71180,7 @@ mod tests {
         v28_wav(&samples, "kit-b/filler.wav");
         v28_wav(&outside, "kick.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let k = app.ensure_asset(&outside.join("kick.wav")).unwrap();
@@ -74587,7 +74631,7 @@ mod tests {
         v28_wav(&samples, "rev.wav");
         let wav = samples.join("rev.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let _ = app.ensure_asset(&wav);
@@ -77080,7 +77124,7 @@ mod tests {
         v28_wav(&samples, "lp.wav");
         let wav = samples.join("lp.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let _ = app.ensure_asset(&wav);
@@ -77493,7 +77537,7 @@ mod tests {
         v28_wav(&lib, "ring.wav");
         v28_wav(&base, "solo.wav");
         app.rack[0].path = lib.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         let k = app.ensure_asset(&base.join("solo.wav")).unwrap();
@@ -77679,7 +77723,7 @@ mod tests {
         assert!(outside.exists(), "rescan never unlinks project-asset files");
         assert_eq!(app.assets.len(), 1, "the asset table is untouched by rescan");
         // Direct rescan (the automatic path every folder re-add takes).
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         assert!(
             lib.join("pad.wav").exists() && outside.exists(),
             "direct rescan keeps every file"
@@ -77700,7 +77744,7 @@ mod tests {
         let (mut app, ctx, outside) = v200_rig("v200scanerr");
         let pad = std::env::temp_dir().join("sp-uity-v200scanerr/v200lib/pad.wav");
         app.rack[0].path = pad.display().to_string(); // a FILE, not a dir -> read_dir fails
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         assert!(app.rack[0].err.is_some(), "the scan error surfaces");
         assert!(app.rack[0].files.is_empty(), "the listing empties");
         frame(&mut app, &ctx, vec![]);
@@ -77891,7 +77935,7 @@ mod tests {
         let lib = base.join("v202lib");
         v28_wav(&lib, "pad.wav");
         app.rack[0].path = lib.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         let k = app.ensure_asset(&lib.join("pad.wav")).unwrap();
         let key = app.assets[k].path.to_string_lossy().into_owned();
         let pristine: Vec<f32> = app.assets[k].data.to_vec();
@@ -78480,7 +78524,7 @@ mod tests {
             v28_wav(&samples, r);
         }
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         app.sample_rate = 48_000;
         app.auto_quantize = false;
         app.proj_name = "Set".into();
@@ -79593,7 +79637,7 @@ mod tests {
         v28_wav(&samples, "kit-a/pad.wav");
         v28_wav(&samples, "kit-b/hat.wav");
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         app.ensure_asset(samples.join("kit-b/hat.wav").as_path());
         samples
     }
@@ -80179,7 +80223,7 @@ mod tests {
             v28_wav(&samples, r);
         }
         app.rack[0].path = samples.display().to_string();
-        app.rack[0].rescan();
+        app.rack_rescan(0);
         (app, samples)
     }
 
