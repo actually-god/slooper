@@ -385,6 +385,43 @@ pub(crate) fn dnd_here_hint(painter: &Painter, rect: Rect) {
     }
 }
 
+/// v220 (card t_b15d5f14): the OS-file drop arm — a file-manager drag
+/// hovering the window (winit feeds `raw.hovered_files`). True while any
+/// such file hovers; drop sites arm their OS affordance on this instead
+/// of the inner-app `DragAndDrop::has_payload_of_type` gate, so the two
+/// payload arms keep distinct paint (solid frame = inner-app move,
+/// dashed = incoming file; v54 token law: no new color for this —
+/// red is error-only, and the dash carries the arm).
+pub(crate) fn dnd_os_armed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| !i.raw.hovered_files.is_empty())
+}
+
+/// Dash length of the OS-file destination frame (v220).
+pub(crate) const DND_OS_DASH: f32 = 5.0;
+
+/// v220: OS-file variant of [`dnd_destination`] — the SAME destination
+/// geometry and ACCENT weight, dashed, so an incoming file-manager drag
+/// reads as "an external file lands here" rather than an inner-app move.
+/// Like the solid variant, callers gate on the SAME rect their OS landing
+/// hit-test uses (pointer hover position against the row rect), so paint
+/// == landing by construction. The [`dnd_here_hint`] stays rack-only by
+/// design: the v220 surfaces (kit pad rows, sampler-map lanes/keys) all
+/// carry controls or geometry at the right edge the hint would cover.
+pub(crate) fn dnd_destination_os(painter: &Painter, rect: Rect) {
+    let stroke = Stroke::new(DND_DEST_STROKE, ACCENT);
+    let r = rect.shrink(DND_DEST_STROKE / 2.0);
+    let pts = [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+        r.left_top(),
+    ];
+    for sh in Shape::dashed_line(&pts, stroke, DND_OS_DASH, DND_OS_DASH * 0.7) {
+        painter.add(sh);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
