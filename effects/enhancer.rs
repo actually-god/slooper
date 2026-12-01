@@ -25,6 +25,13 @@ struct St {
     // smoothed band drives (zipf parameter changes)
     amt: f64,
     air: f64,
+    // v230 (OPT-R2): the split poles sit at FIXED frequencies — they only
+    // depend on the sample rate, which is constant for the instance, so
+    // all three exp()s move to create(). (sr-only coefficients belong in
+    // create(); knob-only ones would ride the k_* guard, effects/limiter.rs.)
+    c1: f64,
+    c2: f64,
+    ca: f64,
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
@@ -37,6 +44,9 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         air_lp: 0.0,
         amt: 0.0,
         air: 0.0,
+        c1: (-(core::f64::consts::TAU * 250.0 / sr)).exp(),
+        c2: (-(core::f64::consts::TAU * 4000.0 / sr)).exp(),
+        ca: (-(core::f64::consts::TAU * 6000.0 / sr)).exp(),
     })) as *mut core::ffi::c_void
 }
 
@@ -75,8 +85,8 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     let amt = s.amt;
 
     // ---- band split ------------------------------------------------------
-    let c1 = (-(core::f64::consts::TAU * 250.0 / s.sr)).exp();
-    let c2 = (-(core::f64::consts::TAU * 4000.0 / s.sr)).exp();
+    let c1 = s.c1;
+    let c2 = s.c2;
     let lo = lp_state(&mut s.lo, x, c1);
     let rest = x - lo;
     let mid = lp_state(&mut s.mid, rest, c2);
@@ -104,7 +114,7 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
 
     // ---- parallel air exciter --------------------------------------------
     if s.air > 0.001 {
-        let ca = (-(core::f64::consts::TAU * 6000.0 / s.sr)).exp();
+        let ca = s.ca;
         let lp = lp_state(&mut s.air_lp, y, ca);
         let d = y - lp;
         y += d.tanh() * s.air * 1.8;
