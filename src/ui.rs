@@ -81218,4 +81218,236 @@ mod tests {
             app.status
         );
     }
+
+    // ---- v225 (card t_edc29247): rack_body pinned-assets scan linearized ----
+    // The v200 section's per-frame `rack.iter().any(files.iter().any(path==))`
+    // filter (O(assets × Σ rack_files) PathBuf compares per paint at 10 Hz
+    // idle) is now a HashSet lookup against a generation-cached rack path
+    // set. All rack rescans ride ONE seam (App::rack_rescan bumps the gen);
+    // table edits ride rack_mark_changed. Pins: semantics matrix, no
+    // per-frame rebuild (RACK_SET_BUILDS hook), scan-button + drop + remove
+    // seams, and the one-home/linearity completeness audits.
+
+    fn v225_rig(tag: &str) -> (App, egui::Context, std::path::PathBuf, std::path::PathBuf) {
+        let mut app = headless_app(tag);
+        let base = std::env::temp_dir().join(format!("sp-uity-{tag}"));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("v225lib");
+        v28_wav(&lib, "pad.wav");
+        v28_wav(&base, "solo.wav");
+        app.rack[0].path = lib.display().to_string();
+        app.rack_rescan(0);
+        let ctx = egui::Context::default();
+        (app, ctx, base, lib)
+    }
+
+    /// AC1 semantics matrix (identical to the pre-v225 formula): a non-dirty
+    /// asset whose path IS a rack file is not project-pinned; the SAME asset
+    /// dirty IS; an outside-path asset is; the count header tracks all three.
+    #[test]
+    fn v225_pinned_semantics_matrix() {
+        let (mut app, ctx, base, lib) = v225_rig("v225matrix");
+        let kp = app.ensure_asset(&lib.join("pad.wav")).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets \u{b7} empty", true).len(),
+            1,
+            "a rack-resident non-dirty asset must NOT be project-pinned"
+        );
+        let _ks = app.ensure_asset(&base.join("solo.wav")).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "an asset outside the rack is pinned"
+        );
+        app.assets[kp].dirty = true;
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (2)", true).len(),
+            1,
+            "DIRTY wins over rack membership (the `&& !a.dirty` term)"
+        );
+        app.assets[kp].dirty = false;
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "clearing dirty re-excludes the rack-resident asset"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC2 no per-frame rebuild: after the first painted frame builds the
+    /// set, 300 idle frames (~4.7 s of the 1/64 s test clock) must leave the
+    /// rebuild counter flat (mirrors the v211 throttle-pin shape).
+    #[test]
+    fn v225_path_set_built_once_while_idle() {
+        let (mut app, ctx, base, _lib) = v225_rig("v225idle");
+        frame(&mut app, &ctx, vec![]);
+        RACK_SET_BUILDS.store(0, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..300 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let builds = RACK_SET_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            builds <= 2,
+            "300 idle frames must not rebuild the rack path set per frame: {builds} builds"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC4 (scan seam): a file planted inside a rack folder stays pinned
+    /// until the real UI re-scan (the folder row's scan button); the scan's
+    /// gen bump rebuilds the set and the asset un-pins, with the echo.
+    #[test]
+    fn v225_scan_button_rebuilds_set() {
+        let (mut app, ctx, base, lib) = v225_rig("v225scan");
+        frame(&mut app, &ctx, vec![]); // seed the fingerprints
+        v28_wav(&lib, "extra.wav"); // planted AFTER the rack scan
+        let _ke = app.ensure_asset(&lib.join("extra.wav")).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "a disk file not yet scanned into the rack keeps its asset pinned"
+        );
+        let b0 = RACK_SET_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        let sc = galley_centers(&mut app, &ctx, "scan", true)[0];
+        click_pt(&mut app, &ctx, sc);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets \u{b7} empty", true).is_empty(),
+            "the scan moves the file into the rack set \u{2014} asset un-pins"
+        );
+        let builds = RACK_SET_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(builds > b0, "the scan's bump must rebuild the path set");
+        assert!(app.status.contains("scanned"), "the rescan echoes: {:?}", app.status);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC4 (drop seam): OS-dropping a folder that contains an asset's path
+    /// un-pins the asset the SAME paint the folder joins the rack (the
+    /// push-site would otherwise leave the set stale — this pin turns red
+    /// if the drop path forgets to bump).
+    #[test]
+    fn v225_dropped_folder_unpins() {
+        let (mut app, _ctx) = (headless_app("v225drop"), egui::Context::default());
+        let ctx = _ctx;
+        let base = std::env::temp_dir().join("sp-uity-v225drop");
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("v225dropdir");
+        v28_wav(&lib, "ding.wav");
+        let _k = app.ensure_asset(&lib.join("ding.wav")).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "before the drop the asset is project-pinned"
+        );
+        frame_files(&mut app, &ctx, vec![], vec![lib.clone()]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rack.len(), 2, "the OS drop joined the folder to the rack");
+        assert!(app.status.contains("added folder"), "drop echoes: {:?}", app.status);
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets \u{b7} empty", true).is_empty(),
+            "the pushed folder's path un-pins the asset at once"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC5 (remove seam): removing the rack folder with the header's x
+    /// re-pins the asset next frame (table-edit bump without any rescan).
+    #[test]
+    fn v225_remove_folder_repins() {
+        let (mut app, ctx, base, lib) = v225_rig("v225rm");
+        let _k = app.ensure_asset(&lib.join("pad.wav")).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, "project assets \u{b7} empty", true).is_empty(),
+            "rig: pad is rack-resident (un-pinned)"
+        );
+        // Two folder rows each paint an x; click the one on the v225lib row.
+        let title = galley_centers(&mut app, &ctx, "v225lib", false)[0];
+        let xs = galley_centers(&mut app, &ctx, "x", true);
+        let x = xs
+            .iter()
+            .min_by(|a, b| {
+                (a.y - title.y)
+                    .abs()
+                    .partial_cmp(&(b.y - title.y).abs())
+                    .unwrap()
+            })
+            .copied()
+            .expect("folder header paints an x");
+        assert!((x.y - title.y).abs() < 10.0, "the x rides the folder title row");
+        click_pt(&mut app, &ctx, x);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.status.contains("rack folder removed"), "removal echoes: {:?}", app.status);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "removing the rack folder re-pins the asset (table-edit bump)"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC6 linearity (source law, concat-split needles): the quadratic
+    /// per-asset rack scan is GONE from production; the set lookup is the
+    /// only filter; the cached set starts mismatched (boot load rescans a
+    /// LOCAL Vec before the struct exists, so the first paint must build).
+    #[test]
+    fn v225_rack_scan_is_linear_source() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let retired = concat!("r.path == a.", "path");
+        assert_eq!(
+            prod.matches(retired).count(),
+            0,
+            "the O(assets x rack-files) path scan must stay retired"
+        );
+        assert_eq!(
+            prod.matches(concat!("rack_path_set.conta", "ins(")).count(),
+            1,
+            "the exclusion test has ONE home (the set lookup)"
+        );
+        assert_eq!(prod.matches(concat!("rack_files_ge", "n: 1")).count(), 1);
+        assert_eq!(prod.matches(concat!("rack_path_ge", "n: 0")).count(), 1);
+    }
+
+    /// AC6 completeness audit (operating rule 4): the rescan has ONE home;
+    /// every production rack rescan and table edit rides the gen bumpers;
+    /// mcp_mixer carries zero direct rescans; the counter stays test-only.
+    #[test]
+    fn v225_rack_rescan_one_home() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let def = concat!("fn rack_resca", "n(");
+        assert_eq!(prod.matches(def).count(), 1, "one rescan home");
+        assert_eq!(prod.matches(concat!("self.rack_resca", "n(")).count(), 15);
+        assert_eq!(prod.matches(concat!("app.rack_resca", "n(")).count(), 3);
+        assert_eq!(
+            prod.matches(concat!("rack_mark_change", "d(")).count(),
+            2,
+            "one definition + the remove/clear edit site"
+        );
+        assert_eq!(
+            prod.matches(concat!("f.re", "scan()")).count(),
+            2,
+            "only the boot load (pre-App LOCAL Vec) and the helper body may call RackFolder::rescan"
+        );
+        assert_eq!(
+            prod.matches(concat!("self.rack.iter_mu", "t()")).count(),
+            0,
+            "no rescan loops bypass the home (boot load iterates a LOCAL Vec)"
+        );
+        assert_eq!(prod.matches(concat!("RACK_SET_BUILDS", "")).count(), 2, "declaration + cfg(test) increment");
+        let mcp = include_str!("ui/mcp_mixer.rs");
+        assert_eq!(
+            mcp.matches(concat!(".re", "scan()")).count(),
+            0,
+            "mcp_mixer rescans only through app.rack_rescan"
+        );
+        assert_eq!(mcp.matches(concat!("app.rack_resca", "n(")).count(), 2);
+    }
 }
