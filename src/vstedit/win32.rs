@@ -1593,8 +1593,12 @@ struct Editor3 {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
-    /// v20: set when the user demonstrably edited through this shadow.
-    changed: bool,
+    /// v20/v221: harvest gate — sticky "the user demonstrably edited
+    /// through this shadow" verdict (plugin-UI edit, restartComponent,
+    /// model-sync diff, host injection) gating the teardown harvest,
+    /// PLUS the edge-triggered, quiescence-gated periodic save_state
+    /// (v221; see the X twin + [`super::HarvestGate`]).
+    harvest: super::HarvestGate,
     /// Cell-order writability mirror of `ids`.
     writable: Vec<bool>,
     /// v24: last observed shadow-model value per cell (model-sync).
@@ -1842,7 +1846,7 @@ unsafe fn make_editor3(
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
-        changed: false,
+        harvest: super::HarvestGate::new(),
         writable,
         shadow_last: Vec::new(),
         edited: std::collections::HashSet::new(),
@@ -1873,7 +1877,7 @@ impl Editor3 {
                         if !edits.is_empty() {
                             self.edited.extend(edits.iter().map(|(id, _)| *id));
                             route_param_edits3(edits, &self.ids, &self.params);
-                            self.changed = true;
+                            self.harvest.mark_edit();
                         }
                     }
                     // The VST3 view creates a real child window; same
@@ -1943,7 +1947,7 @@ impl Editor3 {
                         if !edits.is_empty() {
                             self.edited.extend(edits.iter().map(|(id, _)| *id));
                             route_param_edits3(edits, &self.ids, &self.params);
-                            self.changed = true;
+                            self.harvest.mark_edit();
                         }
                     }
                     // v24 model-sync (see the X twin for the full why):
@@ -1974,7 +1978,7 @@ impl Editor3 {
                                 }
                             }
                             if touched {
-                                self.changed = true;
+                                self.harvest.mark_edit();
                             }
                         }
                     }
@@ -2006,18 +2010,24 @@ impl Editor3 {
                     if self.house.elapsed() >= HOUSEKEEPING {
                         self.house = Instant::now();
                         // v22: real-time persistence — chunk-only while
-                        // open (the full why is on the X twin).
-                        if self.changed {
+                        // open (the full why is on the X twin). v221:
+                        // edge-triggered + quiescence-gated (HarvestGate)
+                        // — one save per change-quiet-period, NOT every
+                        // beat (the sticky gate serialized MB-sized
+                        // states forever after one touch; the X twin
+                        // carries the full comment).
+                        if self.harvest.due() {
                             if let Ok(bytes) = plugin.save_state() {
                                 if let Ok(mut cell) = self.shared.state.lock() {
                                     *cell = Some(bytes);
                                 }
+                                self.harvest.commit();
                             }
                         }
                         // v20: restartComponent announcements mark changes
                         // without performEdit broadcasts.
                         if !plugin.take_restart_flags().is_empty() {
-                            self.changed = true;
+                            self.harvest.mark_edit();
                         }
                         let kids = count_children(self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
@@ -2125,8 +2135,11 @@ impl Editor3 {
     }
 
     /// v20/v22: harvest the shadow's chunk (see [`Self::harvest3`]).
+    /// v221: the STICKY gate half (`is_changed`) — periodic saves commit
+    /// only the pending half (X twin: the flush + param snapshot here is
+    /// the only path that lands host-set values in the chunk, v20).
     fn harvest(&mut self) {
-        if !self.changed {
+        if !self.harvest.is_changed() {
             return;
         }
         if let Some(p) = self.plugin.as_mut() {
@@ -2151,7 +2164,7 @@ impl Editor3 {
             None => false,
         };
         if ok {
-            self.changed = true;
+            self.harvest.mark_edit();
             self.edited.insert(id);
             if let Some(slot) = self.shadow_last.get_mut(cell) {
                 *slot = v;

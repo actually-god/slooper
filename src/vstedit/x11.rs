@@ -1395,10 +1395,14 @@ struct Editor3 {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
-    /// v20: set when the user has demonstrably edited through this shadow
-    /// (a performEdit reached us, or the plugin raised a restartComponent
-    /// request) — only then is its state chunk worth harvesting at close.
-    changed: bool,
+    /// v20/v221: harvest gate — sticky "the user demonstrably edited
+    /// through this shadow" verdict (performEdit reached us, the plugin
+    /// raised restartComponent, a model-sync diff, host injection) gating
+    /// the teardown harvest, PLUS the edge-triggered, quiescence-gated
+    /// periodic save_state (v221: this was a bare sticky bool, so the
+    /// first touch serialized the FULL state every 500 ms forever).
+    /// See [`super::HarvestGate`].
+    harvest: super::HarvestGate,
     /// Cell-order writability mirror of `ids` (from `descs`): only
     /// writable parameters take part in the v24 model-sync and its
     /// edited set — read-only readouts (meters, GR) must never be
@@ -1689,7 +1693,7 @@ unsafe fn make_editor3(
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
-        changed: false,
+        harvest: super::HarvestGate::new(),
         writable,
         shadow_last: Vec::new(),
         edited: std::collections::HashSet::new(),
@@ -1726,7 +1730,7 @@ impl Editor3 {
                         if !edits.is_empty() {
                             self.edited.extend(edits.iter().map(|(id, _)| *id));
                             route_param_edits3(edits, &self.ids, &self.params);
-                            self.changed = true;
+                            self.harvest.mark_edit();
                         }
                     }
                     // Steinberg's X11 view creates a real child window;
@@ -1812,7 +1816,7 @@ impl Editor3 {
                         if !edits.is_empty() {
                             self.edited.extend(edits.iter().map(|(id, _)| *id));
                             route_param_edits3(edits, &self.ids, &self.params);
-                            self.changed = true;
+                            self.harvest.mark_edit();
                         }
                     }
                     // v24 model-sync: vendor UIs that mutate their own
@@ -1850,7 +1854,7 @@ impl Editor3 {
                                 }
                             }
                             if touched {
-                                self.changed = true;
+                                self.harvest.mark_edit();
                             }
                         }
                     }
@@ -1889,10 +1893,20 @@ impl Editor3 {
                     if self.house.elapsed() >= HOUSEKEEPING {
                         self.house = Instant::now();
                         // v22: real-time persistence — a plugin that has
-                        // been touched hands its chunk to the host every
+                        // been touched hands its chunk to the host on a
                         // housekeeping beat, not only at teardown, so
                         // closing/killing/crashing can no longer lose the
                         // settings the user just made.
+                        //
+                        // v221: the beat is edge-triggered + quiescence-
+                        // gated (HarvestGate), NOT every beat: one save
+                        // per change-quiet-period. The sticky pre-v221
+                        // gate serialized the FULL state (MBs for
+                        // sampler-class plugins, fresh Vec per beat) on
+                        // the shared vst2-gui pump every 500 ms after a
+                        // single touch — starving every editor. Crash
+                        // loss is now <= QUIESCE + one beat; normal close
+                        // is covered by the teardown harvest either way.
                         //
                         // CHUNK-ONLY here (no silent-block flush): the
                         // shadow has NO processing layout — a JUCE synth
@@ -1901,18 +1915,19 @@ impl Editor3 {
                         // for host-set params, which (a) the teardown
                         // flush still covers in full and (b) the cell
                         // mirror persists separately anyway.
-                        if self.changed {
+                        if self.harvest.due() {
                             if let Ok(bytes) = plugin.save_state() {
                                 if let Ok(mut cell) = self.shared.state.lock() {
                                     *cell = Some(bytes);
                                 }
+                                self.harvest.commit();
                             }
                         }
                         // v20: a plugin that changes patch data WITHOUT
                         // broadcasting performEdits (preset reload) still
                         // announces itself through restartComponent.
                         if !plugin.take_restart_flags().is_empty() {
-                            self.changed = true;
+                            self.harvest.mark_edit();
                         }
                         let kids = count_children_local(self.d, self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
@@ -1985,10 +2000,11 @@ impl Editor3 {
     /// silent-block flush first (v20 PROBE FACT, kept verbatim in the body),
     /// then `save_state`. Free function on loose fields so both callers can
     /// run it while `self.plugin` is already re-borrowed inside the pump.
-    /// Safe to call any number of times: teardown calls it once at close,
-    /// and the Live phase calls it on a timer while the window is open (v22
-    /// real-time persistence), so a crash or WM kill can never lose the
-    /// visible patch more than a couple of seconds.
+    /// Safe to call any number of times: teardown calls it once at close.
+    /// While the window is open the Live phase keeps the chunk fresh with
+    /// periodic chunk-only saves (v22; v221: after a quiescent period,
+    /// see [`super::HarvestGate`]), so a crash or WM kill can never lose
+    /// the visible patch more than a couple of seconds.
     fn harvest3(
         p: &mut vst3_host::Plugin,
         sr: u32,
@@ -2062,9 +2078,12 @@ impl Editor3 {
         }
     }
 
-    /// v20/v22: harvest the shadow's chunk (see [`harvest3`]).
+    /// v20/v22: harvest the shadow's chunk (see [`harvest3`]). v221: the
+    /// STICKY gate half (`is_changed`) — the periodic saves commit the
+    /// pending half, never this one: the flush + param snapshot below are
+    /// the only path that lands host-set values in the chunk (v20).
     fn harvest(&mut self) {
-        if !self.changed {
+        if !self.harvest.is_changed() {
             return;
         }
         if let Some(p) = self.plugin.as_mut() {
@@ -2092,7 +2111,7 @@ impl Editor3 {
             None => false,
         };
         if ok {
-            self.changed = true;
+            self.harvest.mark_edit();
             self.edited.insert(id);
             if let Some(slot) = self.shadow_last.get_mut(cell) {
                 *slot = v;
