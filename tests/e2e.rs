@@ -5506,3 +5506,86 @@ fn e2e_v186_rt_fanout_live_mix() {
         b.engine.set_track_route(t, 0, true);
     }
 }
+
+// ---- v250 (card t_593e975d): the note-off a retiring audition voice
+// stages in its final block must NEVER leak into the NEXT audition.
+// The block that stages the final note-off also drains the pool
+// (held→0 + voice retired), which gated the render pass off BEFORE the
+// staged row was delivered; a stop_audition() landing before the next
+// block then zeroed `aud_mask` WITHOUT clearing the rows (the v46
+// stuck-note sweep), and the orphan note-off re-released the NEXT
+// voice ~6 ms after its note-on — every live-RT audition after the
+// first played digital silence (the v100/v106 pins' silent second
+// round). Needs the live server: host-only, like every audition pin.
+#[test]
+fn v250_audition_note_off_never_leaks_into_next_voice() {
+    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
+        return; // no audio server: skip
+    };
+    let cap = e2e_capture(&b, "audleak250", 3);
+    let ring = cap.ring.clone();
+    let widx = cap.widx.clone();
+    let active = cap.active;
+
+    let sine: Arc<[f32]> = (0..(2 * sr as usize))
+        .map(|i| (i as f64 * std::f64::consts::TAU * 200.0 / sr as f64).sin() as f32 * 0.5)
+        .collect();
+    slooper::synth::set_host_assets(Arc::new(vec![sine]), sr);
+    let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
+    let fresh_sampler = || {
+        let inst = reg
+            .create_instance("sampler", sr as f64, &[0.0, 48.0, 1.0])
+            .expect("bundled sampler instance");
+        b.engine
+            .set_track_synth(0, Some(Arc::new(slooper::audio::SynthHandle::Script(inst))));
+    };
+
+    // Round A: a full on/off cycle. The retire block flips
+    // audition_active() in the SAME staging pass that queued the
+    // note-off, so stop the instant it flips — the undelivered row is
+    // exactly what the empty-snap sweep then inherits.
+    fresh_sampler();
+    let ev: Vec<(u64, u8, u8, u8, u8)> =
+        vec![(0u64, 3u8, 0u8, 48u8, 110u8), ((sr / 2) as u64, 0, 0, 48, 0)];
+    b.engine.play_audition(0, ev.into(), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while b.engine.audition_active() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!b.engine.audition_active(), "round A must retire");
+    b.engine.stop_audition();
+    // Cross a full RT block boundary so a leaked row cannot self-heal.
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Round B: a HELD note on a fresh instance — the stream carries no
+    // note-off of its own. A leaked release lands at row offset ≤ one
+    // block (~20 ms): the voice decays to digital silence well inside
+    // the late window below, while a correctly held tone is still at
+    // full amplitude.
+    fresh_sampler();
+    let held: Vec<(u64, u8, u8, u8, u8)> = vec![(0u64, 3u8, 0u8, 48u8, 110u8)];
+    b.engine.play_audition(0, held.into(), None);
+    wait_until(
+        || ring_peak(&ring, &widx, 4800)
+            .map(|p| p > 0.01)
+            .unwrap_or(false),
+        Duration::from_secs(5),
+        "held note audible",
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    let win = read_ring(&ring, &widx, sr as usize / 20, Duration::from_millis(500))
+        .expect("late hold window");
+    let peak = win.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    b.engine.stop_audition();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while b.engine.audition_active() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(active);
+    b.cmd(Cmd::StopAll);
+    assert!(
+        peak > 0.05,
+        "round A's note-off leaked into round B: the held voice died late in the note \
+         (round-B note-off: NONE; late-window peak {peak})"
+    );
+}
