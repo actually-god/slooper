@@ -7409,7 +7409,9 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             ("enhancer.rs", 0),
             ("delay.rs", 2),
             ("autopan.rs", 3),
-            ("vocoder.rs", 6),
+            // v236: +2 for the vocoder peakiness guard (k_peak, once per
+            // process path) that resyncs the windowed band-gain ramp.
+            ("vocoder.rs", 8),
             ("spread.rs", 2),
             ("shifter.rs", 2),
             ("gater.rs", 2),
