@@ -158,6 +158,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Big imports got lighter.** Loading an audio file that needs
+  resampling no longer copies the whole decoded buffer to feed the
+  resampler's API — the decoded audio is MOVED straight in, so a long
+  WAV/FLAC import peaks at roughly half the memory it used to. The
+  identity path (file already at the engine rate) got the same free
+  pass. Sound is bit-identical; only the footprint shrank.
 - **The vocoder got a ~2.5× cheaper voice.** Its peakiness shaping used
   to run the full `env^peak` math — two transcendental calls per band —
   for every band on every sample: 36 expensive calls per sample at the
