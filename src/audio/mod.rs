@@ -12368,6 +12368,24 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             "the frozen read must sit ABOVE the per-sample loop — inside it \
              re-reads the row every sample, the exact cost this pass retires"
         );
+        // fx.rs twin: the frozen variant must be a THIN forward — a param
+        // read sneaked into the wrapper is the retired per-sample cost
+        // wearing the hoist's clothes (the mod.rs body law cannot see it).
+        let fx = include_str!("../fx.rs").replace("\r\n", "\n");
+        let fs0 = fx
+            .find("pub unsafe fn process_private_st_sc_frozen(")
+            .expect("frozen variant present");
+        let fbody = &fx[fs0..fs0 + fx[fs0..].find("\n    }").expect("variant body end")];
+        assert_eq!(
+            fbody.matches("read_params").count(),
+            0,
+            "the frozen variant must not re-read sliders per call"
+        );
+        assert_eq!(
+            fbody.matches("call_sample_st(").count(),
+            1,
+            "the frozen variant must be a thin forward to the FFI dispatch"
+        );
     }
 
     /// API law: a held row is FROZEN (mid-pass rides must not leak into
@@ -12489,6 +12507,37 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// v239 timing bench (manual, prints ns/sample): the render pass over
+    /// 4 M samples through ONE scripted slot. Lets a future lane re-measure
+    /// the hoist's per-sample cost against a legacy build:
+    ///   cargo test v239_bench -- --ignored --nocapture
+    #[test]
+    #[ignore = "slow-tier: benchmark timing (manual, prints ns/sample)"]
+    fn v239_bench_render_ns_per_sample() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v239bench", "v239p", V239_P_SRC);
+        let desc = reg.desc("v239p").unwrap().clone();
+        let e = Engine::new();
+        let sr = 48000u32;
+        let n = 4_000_000usize;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.013).sin()).collect();
+        let inst = reg.create_instance("v239p", sr as f64, &[0.5]).unwrap();
+        let chain = TrackFx {
+            slots: Arc::new(vec![FxSlot::scripted(inst, desc)]),
+        };
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let mut buf = inp.clone();
+            let t = std::time::Instant::now();
+            run_chain_over(&chain, sr, &mut buf, &offline_sync(&e, sr, 0), &[], &[]);
+            best = best.min(t.elapsed().as_nanos() as f64 / n as f64);
+        }
+        eprintln!("v239 bench: {best:.2} ns/sample through one scripted slot");
+        assert!(inp.iter().any(|v| *v != 0.0), "bench material is silent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// WINDOWS-PORT W4 contract pins: the RT core (`Proc::process_block`) must
