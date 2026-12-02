@@ -149,10 +149,13 @@ pub(crate) fn row_clipped(resp: &Response, ui: &Ui) -> bool {
 }
 
 /// Pre-paint test for a row that will lay its label out inside
-/// `avail_w` (and an optional fixed height `max_h`): is `text` truncated —
-/// a laid-out row wider than the space (no break point), or taller than
-/// the fixed row (wrapped rows vanish below the clip)? Text that fits, or
-/// wraps into fully-visible space, is NOT truncated: no tooltip grows for
+/// `avail_w` (and an optional fixed height `max_h`): is `text` truncated?
+/// With `max_h` the row WRAPS: clipped means taller than the fixed row
+/// (wrapped rows vanish below the clip; or a single glyph can't fit the
+/// width). Without `max_h` the caller truncates to ONE line (the
+/// combo-button class, v252): clipped means the label's natural
+/// one-line width exceeds `avail_w`. Text that fits, or wraps into
+/// fully-visible space, is NOT truncated: no tooltip grows for
 /// it (TS-013 negative polarity).
 ///
 /// v244 (opt-sweep #6): callers are per-row per-frame list paints, and
@@ -219,18 +222,43 @@ pub(crate) fn label_clipped(ui: &Ui, text: &str, avail_w: f32, style: TextStyle,
     verdict
 }
 
-/// The ONE layout fallback behind the memo: unchanged v87 semantics —
-/// full `layout_job` probe, String alloc included. Every miss pays it
-/// exactly once; steady-state frames never reach it.
+/// The ONE layout fallback behind the memo. v252 (TS-013 GAP) splits the
+/// two clip axes by what the calling widget ACTUALLY does with overflow:
+/// - `max_h = Some` (fixed-height row, e.g. the ♪ picker's 24 px buttons):
+///   unchanged v87 probe — wrap-enabled full `layout_job`, String alloc
+///   included; the live arm is the height (wrapped tail hides below the
+///   row), the width arm still catches the single-glyph-exceeds-slot class.
+/// - `max_h = None` (single-line combo-button text slot): the OLD probe
+///   was structurally dead — the SIMPLE wrapped job carries
+///   `overflow_character: Some('\u{2026}')` and egui 0.36's line breaker
+///   SPLITS over-long words into fitting rows, so no row ever exceeds
+///   `avail_w` by more than a lone glyph (measured v252: a 60-char token
+///   @ 8 px became 57 single-char rows). Combo buttons lay their selected
+///   text with `TextWrapping::truncate_at_width(w)` — one line, '…' — so
+///   the verdict measures THAT axis: lay the label out single-line with no
+///   width bound and compare its natural width to the slot.
 fn label_clipped_measure(ui: &Ui, text: &str, avail_w: f32, fid: &FontId, max_h: Option<f32>) -> bool {
     let col = ui.visuals().widgets.noninteractive.fg_stroke.color;
-    let (over_w, h) = ui.ctx().fonts_mut(|fb| {
-        let j = egui::epaint::text::LayoutJob::simple(text.to_string(), fid.clone(), col, avail_w);
-        let g = fb.layout_job(j);
-        let over = g.rows.iter().any(|pr| pr.row.size.x > avail_w + 0.5);
-        (over, g.size().y)
-    });
-    over_w || max_h.is_some_and(|hmax| h > hmax + 1.0)
+    ui.ctx().fonts_mut(|fb| match max_h {
+        None => {
+            // Clipped iff a truncate_at_width(avail_w) layout would drop
+            // the ellipsis: natural one-line width past the slot.
+            let mut j = egui::epaint::text::LayoutJob::simple(
+                text.to_string(),
+                fid.clone(),
+                col,
+                f32::INFINITY,
+            );
+            j.wrap.max_rows = 1;
+            fb.layout_job(j).size().x > avail_w + 0.5
+        }
+        Some(hmax) => {
+            let j =
+                egui::epaint::text::LayoutJob::simple(text.to_string(), fid.clone(), col, avail_w);
+            let g = fb.layout_job(j);
+            g.rows.iter().any(|pr| pr.row.size.x > avail_w + 0.5) || g.size().y > hmax + 1.0
+        }
+    })
 }
 
 const LABEL_CLIP_SLOTS: usize = 256;
@@ -864,31 +892,35 @@ mod tests {
             )),
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw, |ctx| {
+        let mut fout = ctx.run_ui(raw, |ctx| {
             egui::Area::new(egui::Id::new(area.to_string())).show(ctx, |ui| {
                 for (t, w, st, h) in calls {
                     out.push(label_clipped(ui, t, *w, st.clone(), *h));
                 }
             });
         });
+        // Latent-drop law (v252): the first pass on a fresh Context always
+        // carries the font-atlas delta; a bare drop debug-asserts in
+        // solo/filtered runs (measured: set=1 on frame 1, 0 after).
+        fout.textures_delta.clear();
         out
     }
 
-    /// Probe NOTE on semantics (measured via galley diag, egui 0.36):
-    /// `LayoutJob::simple` BREAKS over-long words into fitting rows, so the
-    /// width arm of the verdict only fires when a SINGLE GLYPH exceeds
-    /// `avail_w + 0.5` (or a row lands past it by >0.5 rounding). The
-    /// list-surfaces' clipping class in practice is the `max_h` arm (the
-    /// fixed-height row hiding its wrapped tail). Pins encode THIS truth —
-    /// the verdict function itself is byte-identical to pre-memo.
+    /// Probe NOTE on semantics (v252 REVISED — see label_clipped_measure):
+    /// the `max_h = Some` arm of the verdict is the height of a WRAPPED
+    /// layout (the fixed-height list surfaces' live class); the
+    /// `max_h = None` arm is the single-line combo/truncate axis — a
+    /// label whose natural one-line width passes `avail_w` is clipped
+    /// there EVEN when it would have wrapped neatly under the old
+    /// (dead) width probe. Pins encode THIS truth.
     #[test]
     fn v244_memo_width_polarity() {
         let ctx = egui::Context::default();
         let tok = "TS244NOCENTERBREAK-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ-9999".to_string();
         let calls = vec![
-            (tok.clone(), 500.0, TextStyle::Small, None), // fits: no tooltip
-            (tok.clone(), 2.0, TextStyle::Small, None),   // a glyph can't fit -> width-clipped
-            (tok.clone(), 500.0, TextStyle::Small, None), // fits AGAIN — a
+            (tok.clone(), 700.0, TextStyle::Small, None), // fits ONE line: no tooltip
+            (tok.clone(), 2.0, TextStyle::Small, None),   // past the slot -> clipped
+            (tok.clone(), 700.0, TextStyle::Small, None), // fits AGAIN — a
             // same-slot collision must not leak the clipped verdict
         ];
         assert_eq!(v244_probe(&ctx, "v244w1", &calls), vec![false, true, false], "frame 1");
@@ -916,21 +948,24 @@ mod tests {
 
     #[test]
     fn v244_memo_maxheight_polarity() {
-        // Wrap-visible rows (each word fits 60 px): no width clip — the
-        // fixed-height ♪-picker class is decided by max_h (in the key).
+        // Wrap-visible rows (each word fits 60 px) at Some(max_h): no clip
+        // unless the wrapped stack passes the fixed height — the ♪-picker
+        // class. v252 NOTE: the SAME label at max_h=None now reads as
+        // clipped on the single-line combo axis (its one-line width is
+        // well past 60 px) — the None/Some arms intentionally DISAGREE.
         let ctx = egui::Context::default();
         let w = "alpha bravo charlie".to_string();
-        let none = (w.clone(), 60.0, TextStyle::Body, None);
+        let combo = (w.clone(), 60.0, TextStyle::Body, None);
         let tight = (w.clone(), 60.0, TextStyle::Body, Some(24.0));
         let roomy = (w.clone(), 60.0, TextStyle::Body, Some(100.0));
         assert_eq!(
-            v244_probe(&ctx, "v244h1", &[none.clone(), tight.clone(), roomy.clone()]),
-            vec![false, true, false],
-            "wrap-visible=false, 24px-capped=true, roomy=false"
+            v244_probe(&ctx, "v244h1", &[combo.clone(), tight.clone(), roomy.clone()]),
+            vec![true, true, false],
+            "combo-axis 1-line-past-slot=true, 24px-capped=true, roomy=false"
         );
         assert_eq!(
-            v244_probe(&ctx, "v244h2", &[tight.clone(), roomy.clone(), none.clone()]),
-            vec![true, false, false],
+            v244_probe(&ctx, "v244h2", &[tight.clone(), roomy.clone(), combo.clone()]),
+            vec![true, false, true],
             "cross-frame order must not matter"
         );
     }
@@ -951,6 +986,35 @@ mod tests {
                 "frame {i}: fully-visible row stays plain"
             );
         }
+    }
+
+    /// v252 (TS-013 GAP, kit pad combo): the POSITIVE polarity the dead
+    /// width arm never had — a pad stem wider than the combo's text slot
+    /// reports clipped on the single-line axis (what a
+    /// `truncate_at_width` combo layout ellipsizes), stays clipped across
+    /// frames (memo hit path), while a short stem and a wrap-fits-at-
+    /// max_h label stay false. The 84.0/400.0 pair mirrors the production
+    /// slot math (110 px cell − 2×button padding − arrow chrome).
+    #[test]
+    fn v252_combo_axis_singleline_polarity() {
+        let ctx = egui::Context::default();
+        let long = "TS252LONGPADSTEM-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string();
+        let calls = vec![
+            (long.clone(), 84.0, TextStyle::Button, None), // one line past slot -> clipped
+            ("kick".to_string(), 84.0, TextStyle::Button, None), // fits -> plain
+            (long.clone(), 84.0, TextStyle::Button, Some(400.0)), // max_h arm: wraps, fits tall row
+            (long.clone(), 1000.0, TextStyle::Button, None), // roomy slot: fits one line
+        ];
+        assert_eq!(
+            v244_probe(&ctx, "v252ca1", &calls),
+            vec![true, false, false, false],
+            "frame 1 (miss + insert)"
+        );
+        assert_eq!(
+            v244_probe(&ctx, "v252ca2", &calls),
+            vec![true, false, false, false],
+            "frame 2 (memo hits agree cross-frame)"
+        );
     }
 
     #[test]
@@ -986,7 +1050,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ctx| {
+            let mut fout2 = ctx.run_ui(raw, |ctx| {
                 egui::Area::new(egui::Id::new("v244edo")).show(ctx, |ui| {
                     ui.style_mut().text_styles.insert(TextStyle::Small, fid.clone());
                     out.push(label_clipped(
@@ -999,6 +1063,11 @@ mod tests {
                     out.push(label_clipped(ui, "kick", 500.0, TextStyle::Small, None));
                 });
             });
+            // Latent-drop law (v252): every FullOutput from a fresh-context
+            // probe carries the font-atlas delta on its FIRST pass — a bare
+            // drop debug-asserts when the test runs before any other shaper
+            // in the process (solo/filtered runs). Consume it, always.
+            fout2.textures_delta.clear();
             out
         };
         assert_eq!(probe(&ctx), vec![true, false], "alias-family verdicts correct");
@@ -1027,7 +1096,7 @@ mod tests {
         assert_eq!(prod.matches(concat!("get_temp", "_raw(")).count(), 1, "single allocation-free lookup");
         assert_eq!(prod.matches("get_temp_mut_or_insert_with").count(), 1, "single insert site");
         assert_eq!(prod.matches(concat!("FontFamily::Name(", "_)")).count(), 1, "the reloadable-atlas guard appears once");
-        assert_eq!(prod.matches("LayoutJob::simple").count(), 1, "the glyph-layout fallback is single-homed in kit");
+        assert_eq!(prod.matches("LayoutJob::simple").count(), 2, "the glyph-layout fallback stays single-homed in kit; v252 gave its two clip axes one constructor each (None: one-line width, Some: wrapped height) INSIDE label_clipped_measure");
         // Order law: the guard precedes the lookup (a reorder would let
         // Name families consult the cache again).
         let guard = prod.find(concat!("FontFamily::Name(", "_)")).unwrap();
@@ -1066,7 +1135,7 @@ mod tests {
         let n_frames = 100usize;
         for f in 0..=n_frames {
             let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let _ = ctx.run_ui(raw, |ctx| {
+            let mut fout3 = ctx.run_ui(raw, |ctx| {
                 egui::Area::new(egui::Id::new("v244bench")).show(ctx, |ui| {
                     let t0 = Instant::now();
                     for t in &rows {
@@ -1078,6 +1147,7 @@ mod tests {
                     }
                 });
             });
+            fout3.textures_delta.clear(); // latent-drop law (v252)
         }
         let total: u128 = *acc.borrow();
         let calls = (n_frames * rows.len() * 2) as u128;

@@ -362,6 +362,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **A long drum-pad sound name fits its combo again — and tells you what
+  it says.** A pad whose sample name is wider than the 110-px pick combo
+  painted the WHOLE stem in one enormous button: the row's trailing
+  controls (import, gain, mute) were shoved out of the window, and the
+  `sound "…" · click to change it` hover meant to recover the full name
+  never fired, because the clip probe was measuring a wrapped-layout
+  axis the combo never uses. The combo now truncates at its slot with
+  an ellipsis, the row stays intact, and a clipped pick hovers its FULL
+  sound name (the audition echo still shows it verbatim; a short name
+  keeps the plain hover).
 - **Auditions no longer go silent on the second click.** When a previewed
   note's note-off arrived in the very audio block where the note retired
   (the ordinary case), the engine skipped delivering that block and —
