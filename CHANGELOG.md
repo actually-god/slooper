@@ -271,6 +271,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Plugin windows for bridged (yabridge) VST2s stopped throttling
+  themselves.** Every half-second housekeeping beat pulled the plugin's
+  whole parameter set back into the host's slider mirror — one dispatch
+  per parameter, and each dispatch through a bridge is a socket
+  round-trip: a thousand-parameter bridged plugin paid ~1000 serial
+  round-trips per beat on the one pump thread that services every open
+  editor. The beat now pulls a bounded window and rotates through the
+  set, so per-beat cost is capped while the mirror still converges —
+  plugins within the cap (practically all of them) behave exactly as
+  before, and closing an editor still reads back every parameter, so
+  nothing a plugin's own GUI set is ever lost (Linux and Windows).
 - **Custom crossfade curves stopped paying their safety check per
   sample.** A custom curve used to re-verify every node of its table on
   every single weight lookup — once per SAMPLE inside each overlap

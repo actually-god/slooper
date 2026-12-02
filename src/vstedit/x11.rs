@@ -910,6 +910,10 @@ struct Editor {
     /// it unless the pump reads the instance back (see `sync_cells`).
     cells: Arc<crate::vsthost::VstParams>,
     ncell: usize,
+    /// v238: rotating cursor for the budgeted housekeeping pull (see
+    /// [`super::PullBudget`]). Stays parked at 0 for any plugin with
+    /// <= BUDGET params — only huge param dumps ever move it.
+    pull: super::PullBudget,
     d: *mut Display,
     win: XWindow,
     title: String,
@@ -991,6 +995,7 @@ unsafe fn make_editor(
         fixed: None,
         cells,
         ncell,
+        pull: super::PullBudget::new(),
         d,
         win,
         title: title.to_string(),
@@ -1180,12 +1185,20 @@ impl Editor {
                         // v22: pull the plugin's live parameter values into
                         // the cell mirror (inlined: a method call would
                         // fight the arm's `ref mut last_size` borrow).
-                        for k in 0..self.ncell {
+                        // v238: the pull is BUDGETED — one capped window
+                        // per beat behind a rotating cursor. Each
+                        // `get_param` is a socket RPC on a yabridge-bridged
+                        // VST2; the old full-range loop was ~1000 serial
+                        // round-trips per beat on a pathological param dump
+                        // (sweep finding #4). Plugins with <= BUDGET params
+                        // still pull the full set every beat, and teardown
+                        // `sync_cells` stays full, so persistence is exact.
+                        self.pull.beat(self.ncell, |k| {
                             let v = self.handle.get_param(k as i32);
                             if v.is_finite() {
                                 self.cells.set(k, v);
                             }
-                        }
+                        });
                         let kids = count_children_local(self.d, self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
                         // Dead-editor watchdog: nothing viewable for
