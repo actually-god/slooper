@@ -561,6 +561,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // lane geometry home (filed to ts-021 follow-up)
     ("ui.rs", "const VEL_LANE_H: f32 = 30.0;", 1), // lane geometry home (filed to ts-022 follow-up)
     ("ui.rs", "const VEL_PAD: f32 = 2.0;", 1), // lane geometry home (filed to ts-022 follow-up)
+    ("ui.rs", "const WAVE_CACHE_MAX: usize = 8;", 1), // v245: cache cap (bytes bound ≤256 KB), not layout geometry
     ("ui.rs", "const WIN_BTN_STRIP: f32 = 64.0;", 1), // geometry single-home declaration
     ("ui.rs", "const WIN_DOCK_BTN_W: f32 = 22.0;", 1), // geometry single-home declaration
     ("ui.rs", "const WIN_HEAD_H: f32 = 27.0;", 1), // geometry single-home declaration
