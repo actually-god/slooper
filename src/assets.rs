@@ -278,6 +278,26 @@ fn fp_into(dir: &Path, depth: usize, h: &mut u64) -> Result<(), ()> {
     Ok(())
 }
 
+/// v29: the display-order algorithm over a file slice (v237: split out of
+/// `RackFolder::dirs_in_order` so the rack tree-cache builder shares ONE
+/// home). Pref-listed dirs first in `pref` order (duplicates ignored), then
+/// every remaining present dir alphabetically; root (dir "") never included.
+pub fn dirs_in_order_list(files: &[RackFile], pref: &[String]) -> Vec<String> {
+    let mut present: std::collections::BTreeSet<&str> = files
+        .iter()
+        .map(|f| f.dir.as_str())
+        .filter(|d| !d.is_empty())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for p in pref {
+        if present.remove(p.as_str()) {
+            out.push(p.clone());
+        }
+    }
+    out.extend(present.into_iter().map(|d| d.to_string()));
+    out
+}
+
 /// A rack folder entry: the path plus its last scan result.
 pub struct RackFolder {
     pub path: String,
@@ -298,21 +318,10 @@ impl RackFolder {
     /// v29: sub-folders that exist in this scan, in DISPLAY order: the ones
     /// in `pref` first (in `pref` order, ignoring vanished dirs), then any
     /// new one alphabetically. Does NOT include the root (dir "").
+    /// v237: body moved to `dirs_in_order_list` (one home; the v237 tree
+    /// cache builder computes it from a file slice, not a scanned folder).
     pub fn dirs_in_order(&self, pref: &[String]) -> Vec<String> {
-        let mut present: std::collections::BTreeSet<&str> = self
-            .files
-            .iter()
-            .map(|f| f.dir.as_str())
-            .filter(|d| !d.is_empty())
-            .collect();
-        let mut out: Vec<String> = Vec::new();
-        for p in pref {
-            if present.remove(p.as_str()) {
-                out.push(p.clone());
-            }
-        }
-        out.extend(present.into_iter().map(|d| d.to_string()));
-        out
+        dirs_in_order_list(&self.files, pref)
     }
 
     /// Re-scan this folder in place.
