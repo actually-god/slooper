@@ -81691,6 +81691,24 @@ mod tests {
             1,
             "strip_def stays ONLY as the cross-thickness fallback"
         );
+        // The ghost must apply the per-member realized clamp chain, not a
+        // bare scaled want (the pre-v243 loop and any future half-mirror).
+        assert_eq!(
+            prod.matches(concat!("sized.min(max_along)", ".min(avail)")).count(),
+            1,
+            "the ghost must mirror the fresh-panel realized clamp once"
+        );
+        // The band inset must be orientation-gated: side bands span the
+        // full bar-to-bottom band (side_frames reserves edges 0,1,2,3).
+        assert_eq!(
+            prod.matches(concat!("} else if horiz ", "{")).count(),
+            1,
+            "side bands must NOT subtract the bottom/top strips (registration-order gate)"
+        );
+        assert!(
+            prod.contains(concat!("// Only a bottom/top BAND is ", "inset")),
+            "the orientation gate must sit at the bottom/top inset branch"
+        );
     }
 
     #[test]
