@@ -18992,17 +18992,32 @@ impl App {
                         // v129: separator-safe stem label (was a slash-only
                         // rsplit — full path on Windows scans, card t_b47cb577).
                         let label = sample_stem_label(&cur_path);
-                        // v178 (TS-023): the 110-px combo silently elides a
-                        // long stem — a clipped pick hovers the FULL sound
-                        // name (v87 law; label_clipped measures the same
-                        // elision the combo applies, ~84 px after the
-                        // button-arrow reserve). The hover rides the
-                        // statement chain so the v173 combo-owner rule
-                        // sees it.
+                        // v178 (TS-023): a long stem in the 110-px combo
+                        // must hover the FULL sound name (v87 law). v252
+                        // (TS-013 GAP): egui 0.36's ComboBox defaults to
+                        // EXTEND — a long stem EXPANDED the button (a
+                        // 491-px galley pushed this row's trailing
+                        // controls out of the clip) and the wrap-enabled
+                        // label probe could never see it. The combo now
+                        // gets an HONEST 110-px cell + `.truncate()` (one
+                        // line + '…'), and the probe measures the VERY
+                        // slot the combo truncates against: cell minus
+                        // the button margin and the arrow chrome (the
+                        // combo's own wrap_width terms, measured in diag:
+                        // 110 − 2×4 − 4 − 14 = 84.0 px at default
+                        // spacing). The hover rides the statement chain
+                        // so the v173 combo-owner rule sees it.
+                        let sp = &ui.style().spacing;
+                        let combo_w = 110.0;
+                        let slot_w = (combo_w
+                            - 2.0 * sp.button_padding.x
+                            - sp.icon_spacing
+                            - sp.icon_width)
+                            .max(24.0);
                         let lbl_clipped = crate::kit::label_clipped(
                             ui,
                             &label,
-                            84.0,
+                            slot_w,
                             egui::TextStyle::Button,
                             None,
                         );
@@ -19014,47 +19029,55 @@ impl App {
                             "change this pad's sound (click for the sample list)"
                                 .to_string()
                         };
-                        egui::ComboBox::from_id_salt(format!("kit_asset_{t}_{p}"))
-                            .selected_text(label.clone())
-                            .width(110.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(cur_path.is_empty(), "(silent)")
-                                    .on_hover_text("unassign the sample (pad stays silent)")
-                                    .clicked()
-                                {
-                                    kit[p].asset_path.clear();
-                                    kit[p].asset = None;
-                                    kit_changed = true;
-                                    // v178 (TS-023): "silent" is only one
-                                    // combo label — name the pad it hit.
-                                    self.status = format!(
-                                        "drum kit: pad {} \u{b7} silent (sample unassigned)",
-                                        p + 1
-                                    );
-                                }
-                                for (path, nm) in &audio_rows {
-                                    if ui
-                                        .selectable_label(&cur_path == path, nm.as_str())
-                                        .on_hover_text("assign this sample to the pad")
-                                        .clicked()
-                                    {
-                                        kit[p].asset_path = path.clone();
-                                        kit[p].asset = None;
-                                        kit_changed = true;
-                                        // v178 (TS-023): the combo picks up
-                                        // the new label, but a pick on row
-                                        // 12 read from row 2 shows nothing —
-                                        // the echo names pad and sample.
-                                        self.status = format!(
-                                            "drum kit: pad {} \u{b7} sample \u{201c}{nm}\u{201d}",
-                                            p + 1
-                                        );
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text(kit_hover);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(combo_w, 0.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                egui::ComboBox::from_id_salt(format!("kit_asset_{t}_{p}"))
+                                    .selected_text(label.clone())
+                                    .width(combo_w)
+                                    .truncate()
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(cur_path.is_empty(), "(silent)")
+                                            .on_hover_text("unassign the sample (pad stays silent)")
+                                            .clicked()
+                                        {
+                                            kit[p].asset_path.clear();
+                                            kit[p].asset = None;
+                                            kit_changed = true;
+                                            // v178 (TS-023): "silent" is only one
+                                            // combo label — name the pad it hit.
+                                            self.status = format!(
+                                                "drum kit: pad {} \u{b7} silent (sample unassigned)",
+                                                p + 1
+                                            );
+                                        }
+                                        for (path, nm) in &audio_rows {
+                                            if ui
+                                                .selectable_label(&cur_path == path, nm.as_str())
+                                                .on_hover_text("assign this sample to the pad")
+                                                .clicked()
+                                            {
+                                                kit[p].asset_path = path.clone();
+                                                kit[p].asset = None;
+                                                kit_changed = true;
+                                                // v178 (TS-023): the combo picks up
+                                                // the new label, but a pick on row
+                                                // 12 read from row 2 shows nothing —
+                                                // the echo names pad and sample.
+                                                self.status = format!(
+                                                    "drum kit: pad {} \u{b7} sample \u{201c}{nm}\u{201d}",
+                                                    p + 1
+                                                );
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(kit_hover);
+                            },
+                        );
+
                         // v69 (S1): import a sound straight from disk —
                         // no file-manager round-trip for a drop. The
                         // dialog is native (unreachable headless), so
@@ -84239,6 +84262,148 @@ mod tests {
             v251_active_calls(vh_prod, "crate::wake::ping();"),
             2,
             "open_async_pid + scan_async workers ping in vsthost.rs"
+        );
+    }
+
+    // ---- v252 (TS-013 GAP): kit pad combo clip detection --------------
+    //
+    // Empirical grounding (diag, egui 0.36): a default ComboBox EXTENDS —
+    // a 68-char stem painted a 491.1-px single-row galley (no ellipsis),
+    // pushing the pad row's trailing controls out of the clip; the old
+    // wrap-enabled label probe could never report width-clipped, so the
+    // v178 `sound "\u{201c}…\u{201d}` tooltip was dead code. The fix pairs
+    // an honest 110-px cell + `.truncate()` with a single-line probe over
+    // the combo's own slot (84 px at default spacing); both halves are
+    // pinned here — remove either and this pin goes red.
+
+    /// v252 helper: the drum-kit pad row with `stem.wav` assigned to pad
+    /// 0, framed and painted. Returns (app, ctx, stem).
+    fn v252_pad_with_stem(tag: &str, stem: &str) -> (App, egui::Context, String) {
+        let (mut app, ctx) = v65_synth_win(tag);
+        let samples = std::env::temp_dir().join(format!("sp-uity-{tag}/samples"));
+        std::fs::create_dir_all(&samples).unwrap();
+        let path = samples.join(format!("{stem}.wav"));
+        std::fs::copy(samples.join("kick.wav"), &path).expect("fixture copy");
+        let k = app.ensure_asset(&path).expect("fixture imports");
+        app.kit_mut(0)[0].asset_path = app.assets[k].path.to_string_lossy().into_owned();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        (app, ctx, stem.into())
+    }
+
+    /// v252 reader: (text, rect) of every painted galley containing
+    /// `needle` — 853-px viewport (frame coords), house FullOutput
+    /// consumption (shapes scan before tessellate, deltas cleared).
+    fn v252_galleys(app: &mut App, ctx: &egui::Context, needle: &str) -> Vec<(String, egui::Rect)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let found: Vec<(String, egui::Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let s = t.galley.text();
+                    s.contains(needle)
+                        .then(|| (s.to_string(), egui::Rect::from_min_size(t.pos, t.galley.size())))
+                }
+                _ => None,
+            })
+            .collect();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        found
+    }
+
+    /// v252 R1 (POSITIVE polarity — the one no pin ever had): a stem wider
+    /// than the combo's 84-px text slot TRUNCATES with '\u{2026}' inside the
+    /// slot AND its hover carries the full sound identity.
+    #[test]
+    fn v252_kit_combo_clipped_stem_hovers_sound_name() {
+        let stem = "TS252KICKBOOMVERYLONGSTEM-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let (mut app, ctx, stem) = v252_pad_with_stem("v252tip", stem);
+        // (a) THE combo galley is truncated into the 84-px slot (the old
+        // EXTEND behavior painted the full stem in a 491-px galley).
+        // NOTE: Galley::text() is the FULL job text even when the row is
+        // ellipsized (the '\u{2026}' replaces a glyph, not the string) — the
+        // truncation is observable in the galley RECT: <= 84.5 px wide, one
+        // BUTTON-style row (~15 px; the audition echo's Small row is 10).
+        // The v178 echo is the counter-entry: the same text at full natural
+        // width (> 300 px).
+        let galleys = v252_galleys(&mut app, &ctx, "TS252KICKBOOM");
+        let combo = galleys
+            .iter()
+            .find(|(_, r)| r.width() <= 84.0 + 0.5 && (14.0..=16.0).contains(&r.height()))
+            .unwrap_or_else(|| panic!("combo label must paint truncated into the 84-px slot; galleys: {galleys:?}"));
+        assert!(
+            galleys.iter().any(|(t, r)| t.contains(&stem) && r.width() > 300.0),
+            "the audition echo must still carry the FULL stem (v178): {galleys:?}"
+        );
+        // (b) the row's trailing control survived the fixed cell: the
+        // import button is painted (with EXTEND it was pushed away).
+        let texts = v129_texts(&mut app, &ctx);
+        assert!(
+            texts.iter().any(|t| t == "wav"),
+            "pad-row import button vanished behind the combo: {texts:?}"
+        );
+        // (c) hover -> identity tooltip. The combo label galley is the
+        // LAST window paint; hover its center (it now fits, no clip edge).
+        let texts = hover_until_tip(&mut app, &ctx, combo.1.center(), &["click to change it"]);
+        let tip = texts
+            .iter()
+            .find(|t| t.contains("click to change it"))
+            .expect("a clipped combo hovers its identity copy");
+        assert!(
+            tip.contains("sound \u{201c}") && tip.contains(&stem) && tip.contains("\u{201d}"),
+            "the tooltip must carry the FULL sound name: {tip:?}"
+        );
+        assert!(
+            !tip.contains("change this pad's sound (click"),
+            "the clipped hover REPLACES the plain copy, not stacks: {tip:?}"
+        );
+    }
+
+    /// v252 R2 (TS-013 NEGATIVE polarity, kept): a stem that fits the
+    /// slot grows NO identity tooltip — the plain action hover stays.
+    #[test]
+    fn v252_kit_combo_short_stem_stays_plain() {
+        let (mut app, ctx, _stem) = v252_pad_with_stem("v252fit", "rim");
+        // Exact-text pick: `rim` is a needle-suffix of "Trim" — never
+        // hover a contains-match here.
+        // Exact text pick, AND the BUTTON-style row (~15 px tall): "rim"
+        // also paints in the ASSET RACK row at Small (10 px) — that one is
+        // a different widget in a different window; hovering its center
+        // grew no combo tooltip (measured v252 diag).
+        let texts = v252_galleys(&mut app, &ctx, "rim");
+        let combo = texts
+            .iter()
+            .find(|(t, r)| t == "rim" && (14.0..=16.0).contains(&r.height()))
+            .expect("short combo label paints whole (exact, button row)");
+        assert!(
+            combo.1.width() < 84.0,
+            "the short label must sit well inside the slot, got {:.1}px",
+            combo.1.width()
+        );
+        let texts = hover_until_tip(&mut app, &ctx, combo.1.center(), &["click for the sample list"]);
+        let tip = texts
+            .iter()
+            .find(|t| t.contains("click for the sample list"))
+            .unwrap_or_else(|| panic!("the plain action hover stays on a visible label; texts: {texts:?}"));
+        assert!(
+            tip.contains("change this pad's sound"),
+            "the plain copy is the WHOLE hover: {tip:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("click to change it")),
+            "a fully-visible combo label grows NO identity tooltip: {texts:?}"
         );
     }
 }
