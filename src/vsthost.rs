@@ -3062,6 +3062,9 @@ pub fn open_async_pid(
             patch.as_ref(),
         );
         let _ = tx.send(r.map(|l| l.entry));
+        // v251-wake-ping: the finished load must wake poll_vst_opens
+        // (v251: the UI heartbeat is a 1 s safety net, not a 10 Hz pump).
+        crate::wake::ping();
     });
     rx
 }
@@ -3073,6 +3076,9 @@ pub fn scan_async(dirs: Vec<PathBuf>) -> std::sync::mpsc::Receiver<Vec<VstEntry>
     let (tx, rx) = std::sync::mpsc::channel();
     post(move || {
         let _ = tx.send(scan(&dirs));
+        // v251-wake-ping: folder-scan results wake the chain-window
+        // poller instead of waiting for the backstop heartbeat.
+        crate::wake::ping();
     });
     rx
 }

@@ -158,6 +158,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The window finally sleeps.** An idle slooper used to redraw its whole
+  interface ten times a second, forever — the quiet tax that made every
+  other cost burn CPU and battery even while nothing moved. Backend
+  events (transport, takes, port changes, plugin scans, exports, MCP
+  calls, audition voices) now wake the frame loop the moment they land,
+  and the heartbeat drops to a 1 s safety net behind them; while
+  playing, recording or auditioning the smooth ~50 fps path is exactly
+  as before. Expect a cooler, quieter machine with a window that stays
+  just as responsive.
+
 - **The master meter only does the heavy math while you watch it.**
   Behind the scenes every frame ran the full loudness pipeline — LUFS
   K-weighting over the whole master-output drain plus the spectrum's
