@@ -841,8 +841,21 @@ impl MasterMeter {
         self.spectrum.smooth_log(&self.disp_pk, &mut self.line_pk);
     }
 
-    /// Feed a drained interleaved stereo chunk (any length).
+    /// Feed a drained interleaved stereo chunk (any length): the FULL
+    /// pump — peak/clip ballistics + LUFS accumulation + spectrum window
+    /// push. v249 (card t_0ebc1af5): split out from [`feed_peak`] so the
+    /// UI pump can run the cheap half while no surface reads LUFS or the
+    /// spectrum (see `App::meter_live`).
     pub fn feed(&mut self, data: &[f32]) {
+        self.feed_peak(data);
+        self.lufs.push_stereo(data);
+        self.spectrum.push(data);
+    }
+
+    /// v249: the cheap always-on half of [`feed`](Self::feed) — per-channel
+    /// peaks, clip latch and frames telemetry only: no LUFS K-weighting,
+    /// no spectrum copy.
+    pub fn feed_peak(&mut self, data: &[f32]) {
         let (mut lp, mut rp) = (0.0f32, 0.0f32);
         let mut clip = false;
         for pair in data.as_chunks::<2>().0 {
@@ -864,8 +877,6 @@ impl MasterMeter {
         self.r_peak = self.r_peak.max(rp);
         self.clip |= clip;
         self.frames_fed += (data.len() / 2) as u64;
-        self.lufs.push_stereo(data);
-        self.spectrum.push(data);
     }
 
     /// Per UI frame: decay the instantaneous peaks and the holds.
@@ -1886,5 +1897,46 @@ mod tests {
         m.push_stereo(&buf);
         let i = m.integrated().expect("post-reset integrated");
         assert!((i + 20.0).abs() < 0.05, "post-reset I {i}");
+    }
+
+    /// v249 (card t_0ebc1af5): `feed_peak` is the always-on cheap half —
+    /// it must scan peaks/clip and bump telemetry but touch neither the
+    /// LUFS history nor the spectrum window; only the full `feed` may
+    /// lift the projection.
+    #[test]
+    fn v249_feed_peak_scans_without_lufs_or_spectrum() {
+        let mut m = MasterMeter::new(48_000);
+        // A 1 kHz tone over MORE than the FFT window (16384 samples):
+        // `Spectrum::refresh` no-ops until the circular window is FULL,
+        // so a short burst would floor BOTH twins at -240 (and a DC block
+        // lands below the display grid's first octave band — both dead
+        // contrasts, found while writing this pin).
+        const FRAMES: usize = 20_000;
+        let mut buf: Vec<f32> = Vec::with_capacity(2 * FRAMES);
+        for i in 0..FRAMES {
+            let s = 0.5f32 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
+            buf.push(s);
+            buf.push(s);
+        }
+        m.feed_peak(&buf);
+        assert!(m.l_peak > 0.4, "peak scanned");
+        assert_eq!(m.frames_fed, FRAMES as u64, "telemetry grows");
+        assert!(m.lufs.integrated().is_none(), "no LUFS accumulation");
+        assert!(
+            m.disp_db.is_empty() && m.line_db.is_empty(),
+            "feed_peak must not project"
+        );
+        // The spectrum window stays untouched: a full-feed twin with the
+        // same samples projects strictly hotter.
+        let mut m2 = MasterMeter::new(48_000);
+        m2.feed(&buf);
+        m2.refresh_display(0.0);
+        m.refresh_display(0.0);
+        let quiet = m.disp_db.iter().fold(f32::MIN, |a, &b| a.max(b));
+        let loud = m2.disp_db.iter().fold(f32::MIN, |a, &b| a.max(b));
+        assert!(
+            loud > quiet + 1.0,
+            "full feed must lift the spectrum projection (loud {loud} vs quiet {quiet})"
+        );
     }
 }
