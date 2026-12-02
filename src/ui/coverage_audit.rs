@@ -934,6 +934,8 @@ const EXEMPTIONS: &[Ex] = &[
     // v181 (TS-025 R2): the old track_body arm into the retired
     // proj_confirm twin is GONE (gate migrated onto the standard seam);
     // the new seam fn echoes every verdict itself (v181 pins).
+    // v245: WaveCache accessor — cache invalidation plumbing, not a command.
+    Ex { kind: "fn", site: "ui.rs\tremove_asset\tremove_asset", n: 1, why: "skip:internal-flag — waveform LRU cache invalidation (v245); the asset edit that calls it echoes in its own status line" },
     Ex { kind: "fn", site: "ui.rs\trequest_proj_load\trequest_proj_load", n: 1, why: "skip:dialog-prompt — opens the standard v170 seam whose verdicts all echo" },
     Ex { kind: "fn", site: "ui.rs\trequest_rack_delete\trequest_rack_delete", n: 1, why: "skip:dialog-prompt — opens the standard v170 seam whose verdicts all echo (v200 card t_f8d94d5c)" },
     Ex { kind: "blk", site: "ui.rs\track_body\tapp.rack_collapsed.clear();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },

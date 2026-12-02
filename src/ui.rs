@@ -761,11 +761,93 @@ pub(crate) fn sub_idx(steps: u32) -> usize {
     SUBDIVISIONS.iter().position(|s| s.0 == steps).unwrap_or(0)
 }
 
-/// Min/max columns for one asset's waveform thumbnail (cached per asset
-/// index + column count; `peak` normalizes quiet takes to full height).
-struct AssetWave {
-    cols: usize,
+/// v245: one (asset, cols) waveform-thumbnail variant (min/max columns;
+/// data is peak-normalized so quiet takes render full height). The column
+/// count is part of the key — a full clip and a trimmed clip of the same
+/// asset want different widths and must NOT evict each other.
+struct WaveEntry {
+    asset: u32,
+    cols: u32,
     data: Vec<[f32; 2]>,
+    used: u64,
+}
+
+/// Max (asset, cols) variants kept; each is ≤4096 columns (≤32 KB), so
+/// the whole cache is bounded at ≤256 KB.
+const WAVE_CACHE_MAX: usize = 8;
+
+/// v245: bounded LRU of waveform thumbnails keyed by (asset, cols).
+/// `get` hands out a BORROW — the old single-entry-per-asset cache cloned
+/// the whole column table (up to 32 KB) per clip per frame on every HIT,
+/// and the full-vs-trimmed pair of one asset evicted each other every
+/// frame, re-paying the O(asset_len) `wave_cols` scan twice per frame.
+#[derive(Default)]
+struct WaveCache {
+    entries: Vec<WaveEntry>,
+    clock: u64,
+}
+
+impl WaveCache {
+    /// Borrow the columns for (asset, cols) if cached; bumps recency.
+    fn get(&mut self, asset: u32, cols: usize) -> Option<&Vec<[f32; 2]>> {
+        self.clock += 1;
+        let used = self.clock;
+        let cols = cols as u32;
+        let hit = self
+            .entries
+            .iter_mut()
+            .find(|e| e.asset == asset && e.cols == cols)?;
+        hit.used = used;
+        Some(&hit.data)
+    }
+    /// Insert (or replace) a variant, evicting the least-recently-used
+    /// entry when the cache is full.
+    fn put(&mut self, asset: u32, cols: usize, data: Vec<[f32; 2]>) {
+        self.clock += 1;
+        let used = self.clock;
+        let cols = cols as u32;
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.asset == asset && e.cols == cols)
+        {
+            e.data = data;
+            e.used = used;
+            return;
+        }
+        if self.entries.len() >= WAVE_CACHE_MAX {
+            let stalest = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.entries.remove(stalest);
+        }
+        self.entries.push(WaveEntry { asset, cols, data, used });
+    }
+    /// Asset ids ARE table indices: a data edit or removal drops every
+    /// column-count variant of that asset.
+    fn remove_asset(&mut self, asset: u32) {
+        self.entries.retain(|e| e.asset != asset);
+    }
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    #[cfg(test)]
+    fn contains(&self, asset: u32, cols: usize) -> bool {
+        let cols = cols as u32;
+        self.entries.iter().any(|e| e.asset == asset && e.cols == cols)
+    }
+    #[cfg(test)]
+    fn variants_of(&self, asset: u32) -> usize {
+        self.entries.iter().filter(|e| e.asset == asset).count()
+    }
 }
 
 /// v63: which sample-editor canvas affordance a pointer drag owns. The
@@ -2039,8 +2121,9 @@ pub struct App {
     // --- project content (GUI master copies; engine holds Arc snapshots) ---
     arr: Arrangement,
     assets: Vec<Asset>,
-    /// Waveform thumbnails by asset index (cleared on structural edits).
-    wave: HashMap<u32, AssetWave>,
+    /// v245: waveform thumbnails keyed by (asset, cols) in a bounded LRU
+    /// (cleared on structural edits; a data edit drops that asset's variants).
+    wave: WaveCache,
     /// Timeline zoom.
     px_per_sec: f32,
     drag_clip: Option<ClipDrag>,
@@ -3145,7 +3228,7 @@ impl App {
             },
             arr: Arrangement::new(),
             assets: Vec::new(),
-            wave: HashMap::new(),
+            wave: WaveCache::default(),
             px_per_sec: ZOOM_DEFAULT,
             drag_clip: None,
             scrub_drag: false,
@@ -20332,7 +20415,7 @@ impl App {
                 a.data = Arc::from(v);
                 a.dirty = true;
                 let nm = a.name.clone();
-                self.wave.remove(&(k as u32));
+                self.wave.remove_asset(k as u32);
                 self.status = if mode == 0 {
                     format!("asset “{nm}”: quantized to the grid")
                 } else {
@@ -34897,33 +34980,30 @@ fn draw_asset_clip(
 }
 
 /// Cached min/max columns for one asset at the requested width.
-fn asset_wave(app: &mut App, asset: u32, cols: usize) -> Option<Vec<[f32; 2]>> {
+/// v245: hands out a BORROW from the bounded (asset, cols) LRU — the old
+/// code cloned up to 4096 columns (32 KB) per clip per frame on every
+/// hit, and a full clip vs a trimmed clip of one asset (different
+/// `cols_req`, 34937-34940) evicted each other every frame.
+fn asset_wave(app: &mut App, asset: u32, cols: usize) -> Option<&Vec<[f32; 2]>> {
     let cols = cols.clamp(1, 4096);
-    if let Some(c) = app.wave.get(&asset) {
-        if c.cols == cols {
-            return Some(c.data.clone());
+    // Probe WITHOUT holding the borrow (elided lifetimes would extend the
+    // early-return borrow over the miss path), then borrow once at the end.
+    if app.wave.get(asset, cols).is_none() {
+        let a = app.assets.get(asset as usize)?;
+        let data = wave_cols(&a.data, cols);
+        let mut peak = 1e-4f32;
+        let stride = (a.data.len() / 4096).max(1);
+        for &v in a.data.iter().step_by(stride) {
+            peak = peak.max(v.abs());
         }
+        // Normalize the columns by the peak so drawing only scales by height.
+        let mut norm = Vec::with_capacity(data.len());
+        for [lo, hi] in data {
+            norm.push([lo / peak, hi / peak]);
+        }
+        app.wave.put(asset, cols, norm);
     }
-    let a = app.assets.get(asset as usize)?;
-    let data = wave_cols(&a.data, cols);
-    let mut peak = 1e-4f32;
-    let stride = (a.data.len() / 4096).max(1);
-    for &v in a.data.iter().step_by(stride) {
-        peak = peak.max(v.abs());
-    }
-    // Normalize the columns by the peak so drawing only scales by height.
-    let mut norm = Vec::with_capacity(data.len());
-    for [lo, hi] in data {
-        norm.push([lo / peak, hi / peak]);
-    }
-    app.wave.insert(
-        asset,
-        AssetWave {
-            cols,
-            data: norm.clone(),
-        },
-    );
-    Some(norm)
+    app.wave.get(asset, cols)
 }
 
 const KIND_VOL: u8 = 0;
@@ -83324,5 +83404,152 @@ mod tests {
             prod.contains("#[cfg(test)]\npub(crate) static LANE_BODIES"),
             "the hook must stay cfg(test)-gated"
         );
+    }
+
+    // ---- v245: asset_wave borrow + (asset, cols) bounded LRU ----
+
+    /// Pointer of the column table one asset_wave call hands out.
+    fn v245_wave_ptr(app: &mut App, asset: u32, cols: usize) -> usize {
+        asset_wave(app, asset, cols)
+            .expect("asset has a waveform")
+            .as_ptr() as usize
+    }
+
+    fn v245_kick_asset(app: &mut App) -> u32 {
+        let kick = app.rack[0].files[0].path.clone();
+        app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32
+    }
+
+    /// R1: the cache hands out a STABLE backing buffer per (asset, cols)
+    /// variant. (The no-copy-on-hit property itself is pinned by
+    /// v245_wave_cache_variants_coexist_no_thrash: a clone-per-lookup
+    /// regression makes distinct variants share one scratch buffer — that
+    /// pin went RED under that sabotage; bare pointer equality can NOT
+    /// detect clone-per-call, glibc recycles the freed block.)
+    #[test]
+    fn v245_wave_cache_hit_hands_out_borrow() {
+        let mut app = headless_app("v245borrow");
+        let a = v245_kick_asset(&mut app);
+        let p1 = v245_wave_ptr(&mut app, a, 800);
+        let p2 = v245_wave_ptr(&mut app, a, 800);
+        assert_eq!(
+            p1, p2,
+            "cache hit hands out the SAME buffer — no 32 KB clone per clip per frame"
+        );
+        // The borrow is the real normalized column table, not a stub.
+        let d = asset_wave(&mut app, a, 800).unwrap();
+        assert_eq!(d.len(), 800);
+        assert!(d.iter().any(|[lo, hi]| hi > lo), "columns carry structure");
+    }
+
+    /// R2: two visible widths of ONE asset (full clip vs trimmed clip →
+    /// different cols_req) coexist; fetching the second never evicts or
+    /// recomputes the first. R4 parity: remove_asset clears all variants.
+    #[test]
+    fn v245_wave_cache_variants_coexist_no_thrash() {
+        let mut app = headless_app("v245thrash");
+        let a = v245_kick_asset(&mut app);
+        let pa1 = v245_wave_ptr(&mut app, a, 800);
+        let pb = v245_wave_ptr(&mut app, a, 1200);
+        let pa2 = v245_wave_ptr(&mut app, a, 800);
+        assert_ne!(pa1, pb, "distinct widths are distinct variants");
+        assert_eq!(
+            pa1, pa2,
+            "the trimmed-width variant must not evict/recompute the full-width one"
+        );
+        assert!(app.wave.contains(a, 800) && app.wave.contains(a, 1200));
+        assert_eq!(app.wave.variants_of(a), 2);
+        // Asset ids ARE table indices: a data edit drops EVERY variant.
+        app.wave.remove_asset(a);
+        assert_eq!(app.wave.len(), 0, "remove_asset drops all column variants");
+        // …and the asset rebuilds on the next request (buffer identity is
+        // NOT asserted — the allocator legitimately recycles freed tables).
+        let d3 = asset_wave(&mut app, a, 800).expect("rebuilt after edit");
+        assert_eq!(d3.len(), 800);
+    }
+
+    /// R3: the cache is bounded and evicts the LEAST-recently-USED variant.
+    #[test]
+    fn v245_wave_cache_bounded_lru_evicts_stalest() {
+        let mut app = headless_app("v245lru");
+        let a = v245_kick_asset(&mut app);
+        for i in 0..WAVE_CACHE_MAX {
+            v245_wave_ptr(&mut app, a, 100 + i * 100);
+        }
+        assert_eq!(app.wave.len(), WAVE_CACHE_MAX, "cache is bounded");
+        v245_wave_ptr(&mut app, a, 100); // touch the OLDEST variant
+        v245_wave_ptr(&mut app, a, 900);
+        v245_wave_ptr(&mut app, a, 1000);
+        assert_eq!(app.wave.len(), WAVE_CACHE_MAX, "cap holds under pressure");
+        assert!(app.wave.contains(a, 100), "recently touched variant survives");
+        assert!(
+            !app.wave.contains(a, 200),
+            "the untouched stalest variant was the eviction victim"
+        );
+        app.wave.clear();
+        assert_eq!(app.wave.len(), 0, "clear empties every variant");
+    }
+
+    /// R2 end-to-end: a REAL grid paint of TWO clips of the SAME asset
+    /// (the pair whose cols_req is structurally identical — see the
+    /// 34934-34940 design note) shares ONE cached table, and BOTH clips
+    /// still paint full waveforms from it. The old cache cloned a fresh
+    /// 32 KB copy per clip per frame to achieve the same pixels; the
+    /// thrash case (cols differing ±1 px between clip geometries) is
+    /// pinned at the API level in v245_wave_cache_variants_coexist_no_thrash.
+    #[test]
+    fn v245_grid_shared_table_serves_every_clip() {
+        let mut app = headless_app("v245grid");
+        let a = v245_kick_asset(&mut app);
+        let alen = app.asset_len(a).max(64);
+        let mk = |pos: u64| Clip {
+            asset: a,
+            pos,
+            cut: 0,
+            pre_pad: 0,
+            play_len: Some(alen),
+            gain: 1.0,
+            fade_in: 0,
+            fade_out: 0,
+            color: None,
+        };
+        app.arr.insert(0, 0, mk(0));
+        app.arr.insert(0, 0, mk(alen));
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let mut cols: Vec<u32> = app
+            .wave
+            .entries
+            .iter()
+            .filter(|e| e.asset == a)
+            .map(|e| e.cols)
+            .collect();
+        cols.sort();
+        eprintln!("DIAG v245 variants={cols:?}");
+        assert_eq!(
+            app.wave.variants_of(a),
+            1,
+            "equal-width clips of one asset share a SINGLE cache entry (cols_req is width-consistent by design)"
+        );
+        // Both clip rects must paint waveform columns out of the shared
+        // (borrowed) table.
+        let base = COL_CLIP.linear_multiply(0.45);
+        let (r, g, b, _a) = base.to_tuple();
+        let rects = painted_rects(&mut app, &ctx, (r, g, b));
+        assert!(rects.len() >= 2, "both clips paint: {rects:?}");
+        let wave = |c: egui::Color32| {
+            let (r, g, b, _) = c.to_tuple();
+            r > 195 && r < 225 && g > 210 && g < 240 && b > 235
+        };
+        let lines = painted_lines(&mut app, &ctx);
+        for (k, rect) in rects.iter().take(2).enumerate() {
+            let n = lines
+                .iter()
+                .filter(|(pts, c)| {
+                    wave(*c) && pts.first().is_some_and(|p| p.x > rect.min.x + 1.0 && p.x < rect.max.x - 1.0)
+                })
+                .count();
+            assert!(n > 8, "clip {k} at {rect:?} paints waveform columns from the shared table (got {n})");
+        }
     }
 }
