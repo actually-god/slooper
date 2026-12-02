@@ -243,6 +243,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Custom crossfade curves stopped paying their safety check per
+  sample.** A custom curve used to re-verify every node of its table on
+  every single weight lookup — once per SAMPLE inside each overlap
+  window. The check now happens once, where a curve is handed to the
+  engine, and a broken table degrades to a linear fade exactly as before
+  (never a panic, never silence, and nothing audible changes at all) —
+  the blend math now runs as lean for your own curves as for the
+  built-ins.
 - **Drag a thousand clips, hear nothing falter.** The live crossfade
   planner that maps which overlapping clips blend with which used to
   recompute its whole map inside the audio callback every time an edit
