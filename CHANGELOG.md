@@ -158,6 +158,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Selection highlighting stopped scanning the whole selection per
+  primitive per frame.** Whether a grid clip — or a piano-roll note and
+  its velocity bar — wears the selection treatment used to linearly
+  search the ENTIRE selection for every painted primitive: a busy project
+  with a few hundred selected clips paid hundreds of thousands of
+  comparisons every frame just to draw. Membership now consults a small
+  set rebuilt once per frame, so the cost tracks the selection size and
+  never the product of primitives × selection. Clicking, Ctrl+clicking
+  and marquee-selecting behave exactly as before.
 - **The CI Linux job stopped building a binary nothing used.** Every
   push/PR spent several fat-LTO minutes on a shipping-profile release
   build whose output no step consumed — the test tiers build their own
