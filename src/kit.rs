@@ -154,16 +154,114 @@ pub(crate) fn row_clipped(resp: &Response, ui: &Ui) -> bool {
 /// the fixed row (wrapped rows vanish below the clip)? Text that fits, or
 /// wraps into fully-visible space, is NOT truncated: no tooltip grows for
 /// it (TS-013 negative polarity).
+///
+/// v244 (opt-sweep #6): callers are per-row per-frame list paints, and
+/// egui's OWN galley cache is flushed by every `begin_pass` (only
+/// used-this-frame entries survive), so a naive probe re-shapes the label
+/// EVERY frame. The verdict — a pure function of (text, resolved FontId,
+/// avail_w, max_h, pixels_per_point) — therefore gets a cross-frame memo
+/// in egui's per-Context store: steady frames pay a hash + field compare,
+/// zero allocations. Bounded direct-mapped slots: key collisions and
+/// resize sweeps simply evict (overwrite), never grow memory. Verdict
+/// semantics are byte-identical to the pre-memo path (misses run the
+/// unchanged `label_clipped_measure`).
 pub(crate) fn label_clipped(ui: &Ui, text: &str, avail_w: f32, style: TextStyle, max_h: Option<f32>) -> bool {
     let fid = style.resolve(ui.style());
+    // Correctness guard for the memo: an edo pack family can be RELOADED
+    // at runtime (apply_edo_fonts: same FontId, different font bytes →
+    // different metrics), so only the compile-time-CONSTANT enum families
+    // (what every production call site resolves to — nothing writes
+    // `style.text_styles`) may ever serve a cached verdict. A Name family
+    // always re-measures.
+    if matches!(fid.family, egui::FontFamily::Name(_)) {
+        return label_clipped_measure(ui, text, avail_w, &fid, max_h);
+    }
+    let w_bits = avail_w.to_bits();
+    // u32::MAX = the None sentinel; a real max_h would have to be the
+    // f32 pattern 0xFFFFFFFF (-NaN), which is not a row height.
+    let h_bits = max_h.map_or(u32::MAX, f32::to_bits);
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let slot = (clip_key_hash(text, &fid, w_bits, h_bits, ppp_bits) % LABEL_CLIP_SLOTS as u64) as usize;
+    let raw = egui::util::id_type_map::RawKey::new::<LabelClipMemo>(egui::Id::new(LABEL_CLIP_MEMO));
+    // Hit path: zero allocations — borrow the memo, compare every key
+    // field EXACTLY (the hash only picks the slot; a collision misses).
+    let hit = ui.ctx().data(|d| {
+        d.get_temp_raw(raw)
+            .and_then(|b| b.downcast_ref::<LabelClipMemo>())
+            .and_then(|m| m.slots.get(slot)?.as_ref())
+            .filter(|e| {
+                e.text == text
+                    && e.font == fid
+                    && e.w_bits == w_bits
+                    && e.h_bits == h_bits
+                    && e.ppp_bits == ppp_bits
+            })
+            .map(|e| e.clipped)
+    });
+    if let Some(clipped) = hit {
+        return clipped;
+    }
+    let verdict = label_clipped_measure(ui, text, avail_w, &fid, max_h);
+    ui.ctx().data_mut(|d| {
+        let m = d.get_temp_mut_or_insert_with::<LabelClipMemo>(egui::Id::new(LABEL_CLIP_MEMO), LabelClipMemo::default);
+        if m.slots.is_empty() {
+            m.slots.resize_with(LABEL_CLIP_SLOTS, || None);
+        }
+        m.slots[slot] = Some(LabelClipEntry {
+            text: text.to_string(),
+            font: fid.clone(),
+            w_bits,
+            h_bits,
+            ppp_bits,
+            clipped: verdict,
+        });
+    });
+    verdict
+}
+
+/// The ONE layout fallback behind the memo: unchanged v87 semantics —
+/// full `layout_job` probe, String alloc included. Every miss pays it
+/// exactly once; steady-state frames never reach it.
+fn label_clipped_measure(ui: &Ui, text: &str, avail_w: f32, fid: &FontId, max_h: Option<f32>) -> bool {
     let col = ui.visuals().widgets.noninteractive.fg_stroke.color;
     let (over_w, h) = ui.ctx().fonts_mut(|fb| {
-        let j = egui::epaint::text::LayoutJob::simple(text.to_string(), fid, col, avail_w);
+        let j = egui::epaint::text::LayoutJob::simple(text.to_string(), fid.clone(), col, avail_w);
         let g = fb.layout_job(j);
         let over = g.rows.iter().any(|pr| pr.row.size.x > avail_w + 0.5);
         (over, g.size().y)
     });
     over_w || max_h.is_some_and(|hmax| h > hmax + 1.0)
+}
+
+const LABEL_CLIP_SLOTS: usize = 256;
+const LABEL_CLIP_MEMO: &str = "slooper/kit/label_clipped/memo/v244";
+
+#[derive(Clone)]
+struct LabelClipEntry {
+    text: String,
+    font: FontId,
+    w_bits: u32,
+    h_bits: u32,
+    ppp_bits: u32,
+    clipped: bool,
+}
+
+#[derive(Clone, Default)]
+struct LabelClipMemo {
+    slots: Vec<Option<LabelClipEntry>>,
+}
+
+/// Slot picker only — the entry's fields are compared exactly before a
+/// cached verdict is trusted, so hasher collisions CANNOT leak verdicts.
+fn clip_key_hash(text: &str, font: &FontId, w_bits: u32, h_bits: u32, ppp_bits: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    font.hash(&mut h);
+    w_bits.hash(&mut h);
+    h_bits.hash(&mut h);
+    ppp_bits.hash(&mut h);
+    h.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -743,6 +841,249 @@ mod tests {
         assert!(
             !t2.iter().any(|t| t.contains("Save current & load")),
             "None(alt_label) must paint no hatch"
+        );
+    }
+
+    // ==== v244 (opt-sweep #6): the cross-frame label-clipped memo ====
+    //
+    // The verdict is a pure function of (text, resolved FontId, avail_w,
+    // max_h, pixels_per_point); the memo must never serve a stale one.
+    // Every pin probes the SAME calls in-frame and across frames — frame 1
+    // exercises miss+insert, frame 2+ exercises the hit path.
+
+    type V244Call = (String, f32, TextStyle, Option<f32>);
+
+    /// One real frame of `label_clipped` calls in order — mirrors the
+    /// production per-row list paints (per call: text, avail_w, style, max_h).
+    fn v244_probe(ctx: &egui::Context, area: &str, calls: &[V244Call]) -> Vec<bool> {
+        let mut out = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw, |ctx| {
+            egui::Area::new(egui::Id::new(area.to_string())).show(ctx, |ui| {
+                for (t, w, st, h) in calls {
+                    out.push(label_clipped(ui, t, *w, st.clone(), *h));
+                }
+            });
+        });
+        out
+    }
+
+    /// Probe NOTE on semantics (measured via galley diag, egui 0.36):
+    /// `LayoutJob::simple` BREAKS over-long words into fitting rows, so the
+    /// width arm of the verdict only fires when a SINGLE GLYPH exceeds
+    /// `avail_w + 0.5` (or a row lands past it by >0.5 rounding). The
+    /// list-surfaces' clipping class in practice is the `max_h` arm (the
+    /// fixed-height row hiding its wrapped tail). Pins encode THIS truth —
+    /// the verdict function itself is byte-identical to pre-memo.
+    #[test]
+    fn v244_memo_width_polarity() {
+        let ctx = egui::Context::default();
+        let tok = "TS244NOCENTERBREAK-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ-9999".to_string();
+        let calls = vec![
+            (tok.clone(), 500.0, TextStyle::Small, None), // fits: no tooltip
+            (tok.clone(), 2.0, TextStyle::Small, None),   // a glyph can't fit -> width-clipped
+            (tok.clone(), 500.0, TextStyle::Small, None), // fits AGAIN — a
+            // same-slot collision must not leak the clipped verdict
+        ];
+        assert_eq!(v244_probe(&ctx, "v244w1", &calls), vec![false, true, false], "frame 1");
+        assert_eq!(v244_probe(&ctx, "v244w2", &calls), vec![false, true, false], "frame 2 (memo hits)");
+        let one = vec![(tok.clone(), 2.0, TextStyle::Small, None)];
+        for _ in 0..3 {
+            assert_eq!(v244_probe(&ctx, "v244w3", &one), vec![true], "cross-frame repeat stays clipped");
+        }
+    }
+
+    #[test]
+    fn v244_memo_font_polarity() {
+        // The resolved FontId MUST be part of the memo key. Same text, same
+        // width, same max_h: at Small the line fits one row (h <= 25); at
+        // Heading the SAME string wraps to two rows (~42 pt tall) and the
+        // fixed 25 pt row hides the tail — the two styles MUST disagree.
+        let ctx = egui::Context::default();
+        let t = "0123456789ABCDEFGHIJ".to_string();
+        let small = (t.clone(), 200.0, TextStyle::Small, Some(25.0));
+        let head = (t.clone(), 200.0, TextStyle::Heading, Some(25.0));
+        assert_eq!(v244_probe(&ctx, "v244f1", &[small.clone(), head.clone()]), vec![false, true], "polarity");
+        assert_eq!(v244_probe(&ctx, "v244f2", &[small.clone(), head.clone()]), vec![false, true], "memo agrees cross-frame");
+        assert_eq!(v244_probe(&ctx, "v244f3", &[head.clone(), small.clone()]), vec![true, false], "order must not matter");
+    }
+
+    #[test]
+    fn v244_memo_maxheight_polarity() {
+        // Wrap-visible rows (each word fits 60 px): no width clip — the
+        // fixed-height ♪-picker class is decided by max_h (in the key).
+        let ctx = egui::Context::default();
+        let w = "alpha bravo charlie".to_string();
+        let none = (w.clone(), 60.0, TextStyle::Body, None);
+        let tight = (w.clone(), 60.0, TextStyle::Body, Some(24.0));
+        let roomy = (w.clone(), 60.0, TextStyle::Body, Some(100.0));
+        assert_eq!(
+            v244_probe(&ctx, "v244h1", &[none.clone(), tight.clone(), roomy.clone()]),
+            vec![false, true, false],
+            "wrap-visible=false, 24px-capped=true, roomy=false"
+        );
+        assert_eq!(
+            v244_probe(&ctx, "v244h2", &[tight.clone(), roomy.clone(), none.clone()]),
+            vec![true, false, false],
+            "cross-frame order must not matter"
+        );
+    }
+
+    #[test]
+    fn v244_memo_negative_short_rows_stay_false() {
+        // TS-013 negative polarity THROUGH the memo: a fully-visible row
+        // never grows a tooltip, no matter how many frames repeat it.
+        let ctx = egui::Context::default();
+        let calls = vec![
+            ("kick".to_string(), 84.0, TextStyle::Button, None),
+            ("kick".to_string(), 84.0, TextStyle::Button, Some(24.0)),
+        ];
+        for i in 0..4 {
+            assert_eq!(
+                v244_probe(&ctx, "v244neg", &calls),
+                vec![false, false],
+                "frame {i}: fully-visible row stays plain"
+            );
+        }
+    }
+
+    #[test]
+    fn v244_name_family_bypasses_memo() {
+        // edo pack families are reloadable at runtime (same FontId, new
+        // bytes), so under a FontFamily::Name the memo must never serve a
+        // verdict. Behavior half: correct verdicts under an alias family,
+        // across frames, AND across a live reload that swaps the family's
+        // font data. The structural half (guard PRECEDES the lookup) lives
+        // in v244_clip_memo_source_law.
+        let ctx = egui::Context::default();
+        // Fonts exist only after the first run — warm one default frame
+        // first (which doubles as the pre-alias baseline probe).
+        let base = v244_probe(
+            &ctx,
+            "v244edobase",
+            &[("kick".to_string(), 500.0, TextStyle::Small, None)],
+        );
+        assert_eq!(base, vec![false], "baseline before the alias family");
+        let mut fd = ctx.fonts(|f| f.definitions().clone());
+        let mut keys: Vec<String> = fd.font_data.keys().cloned().collect();
+        keys.sort(); // stable choice across runs
+        assert!(keys.len() >= 2, "default definitions carry multiple font_data keys");
+        fd.families.insert(egui::FontFamily::Name("v244-edo".into()), vec![keys[0].clone()]);
+        ctx.set_fonts(fd);
+        let fid = egui::FontId::new(16.0, egui::FontFamily::Name("v244-edo".into()));
+        let probe = |ctx: &egui::Context| {
+            let mut out = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ctx| {
+                egui::Area::new(egui::Id::new("v244edo")).show(ctx, |ui| {
+                    ui.style_mut().text_styles.insert(TextStyle::Small, fid.clone());
+                    out.push(label_clipped(
+                        ui,
+                        "v244-edo-token-that-cannot-break-here",
+                        2.0,
+                        TextStyle::Small,
+                        None,
+                    ));
+                    out.push(label_clipped(ui, "kick", 500.0, TextStyle::Small, None));
+                });
+            });
+            out
+        };
+        assert_eq!(probe(&ctx), vec![true, false], "alias-family verdicts correct");
+        assert_eq!(probe(&ctx), vec![true, false], "stable across frames (re-measured, never cached)");
+        // Live edo-style reload: SAME family name, different font bytes.
+        let mut fd2 = ctx.fonts(|f| f.definitions().clone());
+        fd2.families.insert(egui::FontFamily::Name("v244-edo".into()), vec![keys[1].clone()]);
+        ctx.set_fonts(fd2);
+        assert_eq!(probe(&ctx), vec![true, false], "correct after a same-name reload");
+    }
+
+    /// Source law: the memo has ONE home in kit.rs, the layout fallback
+    /// survives exactly once, the Name-family guard PRECEDES every memo
+    /// lookup, and no surface may call the fallback directly (that would
+    /// re-grow per-frame layout outside the memo). Needles are concat!-
+    /// split: this very file is the scanned source.
+    #[test]
+    fn v244_clip_memo_source_law() {
+        let srcs = include_str!("kit.rs");
+        let prod = match srcs.find("\nmod tests") {
+            Some(i) => &srcs[..i],
+            None => panic!("mod tests anchor vanished — scan would eat its own literals"),
+        };
+        assert_eq!(prod.matches(concat!("fn label_clipped", "_measure(")).count(), 1, "one layout fallback definition");
+        assert_eq!(prod.matches(concat!("label_clipped", "_measure(ui, text")).count(), 2, "bypass + miss are its ONLY callers");
+        assert_eq!(prod.matches(concat!("get_temp", "_raw(")).count(), 1, "single allocation-free lookup");
+        assert_eq!(prod.matches("get_temp_mut_or_insert_with").count(), 1, "single insert site");
+        assert_eq!(prod.matches(concat!("FontFamily::Name(", "_)")).count(), 1, "the reloadable-atlas guard appears once");
+        assert_eq!(prod.matches("LayoutJob::simple").count(), 1, "the glyph-layout fallback is single-homed in kit");
+        // Order law: the guard precedes the lookup (a reorder would let
+        // Name families consult the cache again).
+        let guard = prod.find(concat!("FontFamily::Name(", "_)")).unwrap();
+        let lookup = prod.find(concat!("get_temp", "_raw(")).unwrap();
+        assert!(guard < lookup, "Name-family guard must precede the memo lookup");
+        // ui.rs call sites keep using the memoized home, never the fallback.
+        let uis = include_str!("ui.rs");
+        let uiprod = &uis[..uis.find("\nmod tests").expect("ui.rs tests anchor")];
+        assert_eq!(uiprod.matches(concat!("label_clipped", "_measure")).count(), 0, "the fallback is kit-private");
+        assert_eq!(uiprod.matches("kit::label_clipped(").count(), 3, "three pre-paint call sites (v87 roster) unchanged");
+    }
+
+    /// v244 (kept bench, v239 precedent): measures `label_clipped` at REAL
+    /// frame boundaries — the production per-row loop across frames (2 probe
+    /// classes per row, mirroring the kit combo + the ♪ picker row). egui's
+    /// own galley cache is frame-flushed by `begin_pass`, so an unmemoized
+    /// probe pays the full layout EVERY frame; the memo turns steady-state
+    /// frames into hash+compare. Old vs new numbers live in the v244 ledger
+    /// entry. Run: cargo test --profile citest kit::tests::v244_label_clip_bench_per_row_frame -- --ignored --exact --nocapture
+    #[test]
+    #[ignore = "slow-tier: benchmark timing (manual; v244 ledger entry)"]
+    fn v244_label_clip_bench_per_row_frame() {
+        use std::time::Instant;
+        let rows: Vec<String> = (0..30)
+            .map(|i| {
+                if i % 4 == 0 {
+                    format!("a-fairly-long-kit-pad-sample-stem-for-benching-{i}")
+                } else {
+                    format!("stem-{i}")
+                }
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0));
+        let acc = std::cell::RefCell::new(0u128);
+        let n_frames = 100usize;
+        for f in 0..=n_frames {
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run_ui(raw, |ctx| {
+                egui::Area::new(egui::Id::new("v244bench")).show(ctx, |ui| {
+                    let t0 = Instant::now();
+                    for t in &rows {
+                        std::hint::black_box(label_clipped(ui, t, 84.0, TextStyle::Button, None));
+                        std::hint::black_box(label_clipped(ui, t, 260.0, TextStyle::Body, Some(24.0)));
+                    }
+                    if f > 0 {
+                        *acc.borrow_mut() += t0.elapsed().as_nanos();
+                    }
+                });
+            });
+        }
+        let total: u128 = *acc.borrow();
+        let calls = (n_frames * rows.len() * 2) as u128;
+        eprintln!(
+            "v244 BENCH {} ns/row-frame ({} frames x {} rows x 2 probes, total {} us)",
+            total / calls, n_frames, rows.len(), total / 1000
         );
     }
 }
