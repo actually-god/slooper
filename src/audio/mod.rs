@@ -12469,7 +12469,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             &mut a,
             &offline_sync(&e, sr, 0),
             &[],
-            &[sc_row.clone()],
+            std::slice::from_ref(&sc_row),
         );
         assert_eq!(
             a,
@@ -12500,7 +12500,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             &mut c,
             &offline_sync(&e, sr, 0),
             &[],
-            &[sc_row.clone()],
+            std::slice::from_ref(&sc_row),
         );
         assert_ne!(a, c, "a param change must change the render");
         assert_ne!(a, inp, "the scripted slot must move the signal");
