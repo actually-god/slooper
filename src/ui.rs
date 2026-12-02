@@ -2056,6 +2056,12 @@ pub struct App {
     /// Vertical scroll offset of the track stack, shared with the mixer
     /// panel so each mixer strip stays aligned with its track.
     vscroll: f32,
+    /// v240: the grid ScrollArea's egui Id, published each pass (like
+    /// `grid_vis`) so pins can drive the REAL scroll state seam — the
+    /// headless harness cannot deliver a wheel event through egui's
+    /// `rect_contains_pointer` gate, but the pins must still scroll the
+    /// actual area, not fake it.
+    grid_scroll_id: Option<egui::Id>,
     /// v34 R6: the mixer's OWN scroll offset, used while it is bottom-
     /// docked or floating (the grid's `vscroll` no longer drives it).
     mixer_scroll: f32,
@@ -3146,6 +3152,7 @@ impl App {
             hscroll: 0.0,
             grid_view_w: 900.0,
             vscroll: 0.0,
+            grid_scroll_id: None,
             trk_height: (0..MAX_LOOPS)
                 .map(|i| cfg.trk_h.get(i).copied().unwrap_or(0.0))
                 .collect(),
@@ -32163,17 +32170,21 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         }
         let avail = ui.available_width().max(200.0);
         app.hscroll = app.hscroll.clamp(0.0, (w - avail).max(0.0));
+        // v240 (OPT-R2 sweep #4): the visible window for vertical lane
+        // culling MUST be measured before the ScrollArea allocates the
+        // whole remainder (an after-measure reads `avail_height = inf`
+        // and lands the bottom off-screen — nothing is ever culled).
+        // The column is width-stable across the ruler row, so its
+        // x-bounds here and at the ScrollArea agree; the bottom is the
+        // same available-bottom the ScrollArea will get.
+        let grid_area = ui.available_rect_before_wrap();
         // Pinned ruler: always visible above the track scroll (it used to
         // scroll away with the content), same width + x origin as the lanes.
         app.grid_view_w = avail;
         ruler_row(ui, app, avail, px, sr);
         let grid_top = ui.cursor().min;
         app.grid_anchor = grid_top.y;
-        // v240 (OPT-R2 sweep #4): the OUTER available rect is the visible
-        // window used to cull lanes vertically. It is one scrollbar side
-        // wider than the ScrollArea's inner clip — culled late, never
-        // early, which is the safe direction for a paint skip.
-        let grid_area = ui.available_rect_before_wrap();
+        let grid_area = egui::Rect::from_min_max(grid_top, grid_area.max);
         app.grid_vis = grid_area;
         let out = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -32213,6 +32224,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             });
         // The mixer panel mirrors this offset so strips stay aligned.
         app.vscroll = out.state.offset.y;
+        app.grid_scroll_id = Some(out.id);
         // v161 (user report 2026-11-25): the rubber band spans tracks.
         // The origin strip (the pointer's owner) reported the live
         // pointer; now that every lane rect of this pass is known, the
@@ -82850,32 +82862,290 @@ mod tests {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
         assert_eq!(
-            prod.matches(concat!("all_", "dirs")).count(),
+            prod.matches("all_dirs").count(),
             0,
             "the per-frame dirs snapshot must stay retired"
         );
         assert_eq!(
-            prod.matches(concat!("rack_dir_tree", "(&")).count(),
+            prod.matches("rack_dir_tree(&").count(),
             2,
             "ONE event home (collapse-all) + the cache builder may rebuild a tree"
         );
-        assert_eq!(prod.matches(concat!("rack_tree_model", "(")).count(), 2, "definition + one call site");
+        assert_eq!(prod.matches("rack_tree_model(").count(), 2, "definition + one call site");
         assert_eq!(
             prod.matches("self.rack_dirorder_gen = self.rack_dirorder_gen.wrapping_add(1);").count(),
             3,
             "invalidation law: setter + config-reload arm + the sub-del pref edit"
         );
-        assert_eq!(prod.matches(concat!("app.rack_tree_cac", "he = tree_cache;")).count(), 1);
+        assert_eq!(prod.matches("app.rack_tree_cache = tree_cache;").count(), 1);
         let stale = prod
-            .find(concat!("let stale = tree_cac", "he.get(fi)"))
+            .find("let stale = tree_cache.get(fi)")
             .expect("validate-or-rebuild block");
         let render = prod
-            .find(concat!("for g in cache.groups.iter(", ")"))
+            .find("for g in cache.groups.iter()")
             .expect("the render pass consumes the cached model");
         let back = prod
-            .find(concat!("app.rack_tree_cac", "he = tree_cache;"))
+            .find("app.rack_tree_cache = tree_cache;")
             .expect("write-back present");
         assert!(stale < render, "the model must be validated/rebuilt BEFORE it is painted (placement law)");
         assert!(render < back, "the cache must be handed back AFTER the folder loop consumes it");
+    }
+
+    /// v240 helper: 12-track rig (every track: TRACK_MIN_H 96 +
+    /// TRACK_SEP_HIT 7 = 103 px of the shared pitch). The track stack
+    /// measures ~1236 px — far taller than the 853 px viewport, so the
+    /// bottom lanes start fully off-screen. Returns after two settle
+    /// frames with the body hook cleared.
+    fn v240_rig(app: &mut App, ctx: &egui::Context) {
+        app.n_tracks = 12;
+        frame(app, ctx, vec![]);
+        frame(app, ctx, vec![]);
+        LANE_BODIES.lock().unwrap().clear();
+    }
+
+    /// v240 helper: scroll the grid's ScrollArea to the BOTTOM through
+    /// egui's own state seam (`scroll_area::State.offset` under the
+    /// published id — the very field egui's wheel handler writes). The
+    /// headless harness cannot land a wheel event on the area:
+    /// `rect_contains_pointer` demands an `interact_pos` the harness
+    /// only ever reports as a plain hover (measured v240: the smoothed
+    /// delta arrives and decays unconsumed), so a wheel-event pin would
+    /// pin egui internals rather than slooper. Driving the real state
+    /// still exercises the real clamp + the real `vscroll` mirror.
+    fn v240_scroll_bottom(app: &mut App, ctx: &egui::Context) {
+        let id = app
+            .grid_scroll_id
+            .expect("the grid pass publishes its ScrollArea id");
+        let bottom = app
+            .lane_rects
+            .iter()
+            .map(|(_, r)| r.max.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let off = (bottom - app.grid_vis.max.y + 1.0).max(1.0);
+        ctx.data_mut(|d| {
+            let st = d.get_temp_mut_or_default::<egui::scroll_area::State>(id);
+            st.offset.y = off;
+        });
+        for _ in 0..3 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// v240: the lanes whose rect intersects `grid_vis`, in paint order —
+    /// exactly the set the cull gate must let run.
+    fn v240_visible(app: &App) -> Vec<(usize, usize)> {
+        let vis = app.grid_vis;
+        app.lane_rects
+            .iter()
+            .filter(|(_, r)| !(r.max.y <= vis.min.y || r.min.y >= vis.max.y))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// v240 (OPT-R2 sweep #4): lanes scrolled fully out of the grid
+    /// viewport run NO lane_row body — no clips Vec, no asset-name
+    /// Strings, no paint — while every visible lane still does. The body
+    /// set must equal the lane_rects ∩ grid_vis set EXACTLY: a count
+    /// could stay right while the wrong lanes were culled.
+    #[test]
+    fn v240_offscreen_lane_bodies_skipped() {
+        let mut app = headless_app("v240cull");
+        let ctx = egui::Context::default();
+        v240_rig(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        let bodies = LANE_BODIES.lock().unwrap().clone();
+        let vis = app.grid_vis;
+        assert!(!vis.is_negative(), "the grid pass publishes its visible window");
+        // Rig sanity (vacuity guard): the stack must really overflow.
+        let bottom = app
+            .lane_rects
+            .iter()
+            .map(|(_, r)| r.max.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            bottom > vis.max.y + 96.0,
+            "the 12-track stack must overflow the viewport: bottom {bottom}, vis bottom {}",
+            vis.max.y
+        );
+        let expected = v240_visible(&app);
+        assert!(!expected.is_empty(), "some lanes are always visible");
+        assert!(
+            expected.len() < app.lane_rects.len(),
+            "the cull must actually fire: {} of {} lanes visible",
+            expected.len(),
+            app.lane_rects.len()
+        );
+        assert_eq!(bodies, expected, "body set == lanes intersecting grid_vis");
+    }
+
+    /// v240: culling must never starve the v161 marquee hit-test table —
+    /// lane_row pushes lane_rects BEFORE the cull gate, so every pass
+    /// reports ALL lanes at any scroll. Scrolling to the bottom flips
+    /// the live body set to the opposite end of the stack.
+    #[test]
+    fn v240_culled_lanes_still_publish_rects() {
+        let mut app = headless_app("v240pub");
+        let ctx = egui::Context::default();
+        v240_rig(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.lane_rects.len(), 12, "every lane publishes its rect while idle");
+        v240_scroll_bottom(&mut app, &ctx);
+        assert!(
+            app.vscroll > 300.0,
+            "the wheel must really scroll the grid: vscroll {}",
+            app.vscroll
+        );
+        LANE_BODIES.lock().unwrap().clear();
+        frame(&mut app, &ctx, vec![]);
+        let bodies = LANE_BODIES.lock().unwrap().clone();
+        assert_eq!(
+            app.lane_rects.len(),
+            12,
+            "culled lanes STILL publish their rects — the v161 marquee hit-tests them"
+        );
+        let r11 = app.lane_rects[11].1;
+        assert!(
+            r11.max.y > app.grid_vis.max.y - 200.0 && r11.max.y <= app.grid_vis.max.y + 1.0,
+            "the wheel pinned the bottom: last lane {}",
+            r11.max.y
+        );
+        assert!(
+            !bodies.contains(&(0usize, 0usize)),
+            "the scrolled-off top lane must NOT rebuild its clips: {bodies:?}"
+        );
+        assert!(
+            bodies.contains(&(11usize, 0usize)),
+            "the bottom lane is now the visible one: {bodies:?}"
+        );
+        assert_eq!(bodies, v240_visible(&app), "the body set tracks the window, not paint-order accident");
+    }
+
+    /// v240: the gesture gate. A press/scrub armed on a visible lane
+    /// keeps EVERY lane's body alive for the whole gesture — including
+    /// scrolled-off ones — because egui keeps feeding the captured widget
+    /// wherever the pointer goes, and a lane's handler must exist when
+    /// the event arrives. Culling resumes after button-up (the v18
+    /// watchdog clears the gesture fields there).
+    #[test]
+    fn v240_gesture_blocks_culling() {
+        let mut app = headless_app("v240ges");
+        let ctx = egui::Context::default();
+        v240_rig(&mut app, &ctx);
+        v240_scroll_bottom(&mut app, &ctx);
+        LANE_BODIES.lock().unwrap().clear();
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !LANE_BODIES.lock().unwrap().contains(&(0usize, 0usize)),
+            "precondition: the top lane is culled while idle"
+        );
+        // Press INSIDE the bottom lane, whose full visibility the bottom
+        // scroll pins — v161's recipe presses inside a known lane band,
+        // never a guessed screen center.
+        let r11 = app.lane_rects[11].1;
+        let pt = egui::pos2(app.grid_vis.min.x + 40.0, r11.center().y);
+        let press = egui::Event::PointerButton {
+            pos: pt,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, &ctx, vec![moved(pt), press]);
+        assert!(
+            app.scrub_drag || app.marquee_pending.is_some() || app.marquee.is_some(),
+            "an empty-grid press must arm the scrub/marquee gesture"
+        );
+        LANE_BODIES.lock().unwrap().clear();
+        frame(&mut app, &ctx, vec![]); // button still held
+        let held = LANE_BODIES.lock().unwrap().clone();
+        assert_eq!(held.len(), 12, "a live gesture culls NOTHING mid-drag (got {held:?})");
+        let release = egui::Event::PointerButton {
+            pos: pt,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, &ctx, vec![moved(pt), release]);
+        frame(&mut app, &ctx, vec![]);
+        LANE_BODIES.lock().unwrap().clear();
+        frame(&mut app, &ctx, vec![]);
+        let after = LANE_BODIES.lock().unwrap().clone();
+        assert!(
+            !after.contains(&(0usize, 0usize)),
+            "culling must resume after release (got {after:?})"
+        );
+        assert_eq!(after, v240_visible(&app));
+    }
+
+    /// v240 source law: the culling is wired where it must be. Inside
+    /// lane_row: lane_rects.push runs BEFORE the cull gate and the gate
+    /// returns BEFORE the clips Vec. The grid pass's gesture-gate
+    /// conjunction names all ten live-state fields, publishes grid_vis
+    /// before the track loop, and the track_block call site is the
+    /// 8-arg form (the old 6-arg form must not survive). The LANE_BODIES
+    /// hook stays cfg(test)-gated with exactly one prod reference.
+    #[test]
+    fn v240_cull_gate_source_law() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let lane = v86_fn_region(prod, "fn lane_row(");
+        let push = lane
+            .find("app.lane_rects.push(((t, k), rect));")
+            .expect("the v161 rect push");
+        let gate = lane
+            .find(concat!(
+                "if cull_ok && (rect.max.y <= vis.min.",
+                "y || rect.min.y >= vis.max.y) {"
+            ))
+            .expect("the v240 cull gate");
+        let clips = lane
+            .find("let clips: Vec<(Clip, String)> = app.arr")
+            .expect("the clips Vec build");
+        assert!(push < gate, "the rect must reach the marquee table BEFORE a cull can skip the body");
+        assert!(gate < clips, "the cull must return BEFORE the (Clip, String) Vec is built");
+        assert_eq!(
+            lane.matches("app.lane_rects.push(((t, k)").count(),
+            1,
+            "one rect publisher per lane row"
+        );
+        // The gesture gate keeps every live-state field.
+        let cgs = prod
+            .find("let cull_ok = app.drag_clip.is_none()")
+            .expect("gesture gate conjunction");
+        let cge = prod[cgs..].find(';').expect("conjunction terminator") + cgs;
+        let cg = &prod[cgs..cge];
+        for field in [
+            "clip_resize.is_none()",
+            "marquee.is_none()",
+            "marquee_pending.is_none()",
+            "auto_node.is_none()",
+            "sep_drag.is_none()",
+            "grid_menu_anchor.is_none()",
+            "!app.scrub_drag",
+            "os_drops.is_empty()",
+            "DragAndDrop::payload::<usize>",
+        ] {
+            assert!(cg.contains(field), "gesture gate lost a live-state field: {field}");
+        }
+        let publish = prod
+            .find("app.grid_vis = grid_area;")
+            .expect("the per-pass publish of the visible window");
+        let call = prod
+            .find("track_block(ui, app, t, avail, px, sr, grid_area, cull_ok);")
+            .expect("the cull-aware call site");
+        assert!(publish < call, "the visible window is published before the lane loop consumes it");
+        assert_eq!(
+            prod.matches("track_block(ui, app, t, avail, px, sr);").count(),
+            0,
+            "the old 6-arg call form must not survive"
+        );
+        assert_eq!(
+            prod.matches("LANE_BODIES.lock().unwrap().push((t, k));").count(),
+            1,
+            "exactly one body-record site in prod"
+        );
+        assert!(
+            prod.contains("#[cfg(test)]\npub(crate) static LANE_BODIES"),
+            "the hook must stay cfg(test)-gated"
+        );
     }
 }
