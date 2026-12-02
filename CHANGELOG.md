@@ -158,6 +158,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Big projects scroll lighter.** Timeline lanes that are fully
+  scrolled out of view no longer rebuild their clip lists and per-clip
+  labels every frame — the grid now paints only the lanes you can
+  actually see (a lane with a drag in flight is never skipped), while
+  marquee selection and track alignment keep their exact hit-testing.
+  On a 32-track project this removes thousands of per-frame copies and
+  hundreds of string allocations, every frame, forever.
 - **Offline exports got leaner.** Every scripted effect slot in the render
   chain re-read all 32 slider values for EVERY sample it processed, on top
   of the effect's own work — but a render pass runs on a private copy of
