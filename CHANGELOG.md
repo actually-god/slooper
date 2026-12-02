@@ -169,6 +169,19 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   trade-off (same reset class as a sample-rate change): integrated
   loudness and the spectrum trace start fresh when you reopen the
   panel.
+- **Cold first launches compile the bundled scripts in parallel.** A
+  fresh effects/synth folder used to build its ~34 rustc cdylibs one at
+  a time — a serial rescan loop, plus a process-global lock on the
+  synth side — so a brand-new install (or the first test boot of a CI
+  run) paid the full sum before the first scripted effect appeared.
+  Missing artifacts are now built by a bounded worker pool sized to the
+  machine (≤ 8; measurements show no further gain past that), while
+  same-artifact builds stay fully serialized on their staging file —
+  and the effects compiler, which previously had **no** same-stamp
+  guard at all, now shares the same per-artifact lock. First cold boot
+  lands in roughly a fifth of the old wall time (measured 2.55 s →
+  0.48 s on 16 cores), Windows MSVC links most of all. Warm starts are
+  untouched: the content-stamped caches still skip rustc entirely.
 - **Selection highlighting stopped scanning the whole selection per
   primitive per frame.** Whether a grid clip — or a piano-roll note and
   its velocity bar — wears the selection treatment used to linearly

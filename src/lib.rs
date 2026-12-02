@@ -44,6 +44,7 @@ pub mod project;
 pub mod quantize;
 pub mod sample_edit;
 pub mod samples808;
+pub mod scriptbuild;
 pub mod synth;
 /// v164: arbitrary N-EDO tuning (single primitive + live atomics).
 pub mod tune;
