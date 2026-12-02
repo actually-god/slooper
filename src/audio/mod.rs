@@ -32,7 +32,7 @@
 //! take back to the GUI (as an asset + clip placement) when stopped.
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
 // OS backends (WINDOWS-PORT W5): WASAPI compiles only on Windows. W12f:
@@ -677,13 +677,41 @@ pub enum Evt {
     Error(String),
 }
 
+/// v251 (card t_4b9031f2): the event sender with a wake. Wraps the bounded
+/// channel the backend threads hand events through, and pings
+/// [`crate::wake`] on every SUCCESSFUL hand-off, so the UI drains promptly
+/// on a 1 s safety-net heartbeat instead of a permanent 10 Hz one
+/// (`ui::App::logic`). A `try_send` onto a full queue is exactly the case
+/// where the UI is behind — no event lands, so no wake is added (the drop
+/// still counts on `midi_drops`). All send sites keep their plain
+/// `tx.send(evt)` / `tx.try_send(evt)` shape.
+#[derive(Clone)]
+pub struct EvtTx(std::sync::mpsc::SyncSender<Evt>);
+
+impl EvtTx {
+    pub fn send(&self, evt: Evt) -> Result<(), std::sync::mpsc::SendError<Evt>> {
+        let r = self.0.send(evt);
+        if r.is_ok() {
+            crate::wake::ping();
+        }
+        r
+    }
+    pub fn try_send(&self, evt: Evt) -> Result<(), std::sync::mpsc::TrySendError<Evt>> {
+        let r = self.0.try_send(evt);
+        if r.is_ok() {
+            crate::wake::ping();
+        }
+        r
+    }
+}
+
 /// Spawn point of the manager thread — picks the live OS backend
 /// (WINDOWS-PORT W5). Everything past this call is backend-side.
 #[cfg(not(windows))]
 #[allow(clippy::too_many_arguments)] // backend wiring context, passed whole (W5 seam)
 fn run_backend(
     cmd_rx: Receiver<Cmd>,
-    evt_tx: SyncSender<Evt>,
+    evt_tx: EvtTx,
     gain: Arc<AtomicU32>,
     peak: Arc<AtomicU32>,
     meter: Arc<crate::meter::MeterRing>,
@@ -731,7 +759,7 @@ pub fn resolve_backend(env: Option<&str>, cfg_val: &str, jack_found: bool) -> Ba
 #[allow(clippy::too_many_arguments)] // twin of the unix spawn point above
 fn run_backend(
     cmd_rx: Receiver<Cmd>,
-    evt_tx: SyncSender<Evt>,
+    evt_tx: EvtTx,
     gain: Arc<AtomicU32>,
     peak: Arc<AtomicU32>,
     meter: Arc<crate::meter::MeterRing>,
@@ -819,16 +847,16 @@ fn run_backend(
 /// surface. Implementations: `jack::JackSession`, `wasapi::WasapiSession`.
 trait ManagerBackend {
     /// Re-publish the selectable port/device list (`Cmd::Refresh`).
-    fn refresh(&mut self, tx: &SyncSender<Evt>);
+    fn refresh(&mut self, tx: &EvtTx);
     /// Map the GUI-selected patch onto slots / devices (`Cmd::Apply`).
-    fn apply(&mut self, ins: &[String], outs: &[(String, u8)], tx: &SyncSender<Evt>);
+    fn apply(&mut self, ins: &[String], outs: &[(String, u8)], tx: &EvtTx);
     /// Periodic tick (~250 ms idle): hot-plug scans etc.
-    fn idle(&mut self, tx: &SyncSender<Evt>);
+    fn idle(&mut self, tx: &EvtTx);
     /// Tear the live device down after the loop exits (Quit/Disconnect).
     fn teardown(&mut self);
     /// W9: open exactly these WinMM MIDI devices. The JACK backend never
     /// overrides this — auto-connected JACK MIDI is the Linux contract.
-    fn set_midi_inputs(&mut self, _sel: &[String], _tx: &SyncSender<Evt>) {}
+    fn set_midi_inputs(&mut self, _sel: &[String], _tx: &EvtTx) {}
     /// v172: the port name currently mapped onto each input slot
     /// (slot-major, `None` = slot unused). The manager labels the
     /// per-device take fan-out with these; the parked session honestly
@@ -885,9 +913,9 @@ pub(crate) fn is_self_output_port(client: &str, full: &str) -> bool {
 #[allow(dead_code)] // W12g: entered on Windows, exercised by pins on both OSes
 struct NullSession;
 impl ManagerBackend for NullSession {
-    fn refresh(&mut self, _tx: &SyncSender<Evt>) {}
-    fn apply(&mut self, _ins: &[String], _outs: &[OutSel], _tx: &SyncSender<Evt>) {}
-    fn idle(&mut self, _tx: &SyncSender<Evt>) {}
+    fn refresh(&mut self, _tx: &EvtTx) {}
+    fn apply(&mut self, _ins: &[String], _outs: &[OutSel], _tx: &EvtTx) {}
+    fn idle(&mut self, _tx: &EvtTx) {}
     fn teardown(&mut self) {}
 }
 
@@ -914,6 +942,10 @@ pub struct Backend {
     /// to headless pins (under SLOOPER_NULL_AUDIO the manager thread is
     /// gone, so `engine.assets()` can never show the command landing).
     pub set_project_pushes: Arc<AtomicU64>,
+    /// v251: a live clone of the backend's event sender (its events go
+    /// nowhere new — same channel) so tests/CI can hand off a probe event
+    /// through the real ping seam.
+    pub evt_wake: EvtTx,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -922,7 +954,12 @@ impl Backend {
     pub fn start() -> Backend {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         // Bounded: the realtime thread uses try_send and drops events if the GUI lags.
-        let (evt_tx, evt_rx) = mpsc::sync_channel::<Evt>(256);
+        let (evt_raw, evt_rx) = mpsc::sync_channel::<Evt>(256);
+        // v251: every successful hand-off on this sender wakes the frame
+        // loop (see `EvtTx`), which is what lets the idle repaint heartbeat
+        // slow to a 1 s safety net.
+        let evt_tx = EvtTx(evt_raw.clone());
+        let evt_wake = EvtTx(evt_raw);
         let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let peak = Arc::new(AtomicU32::new(0));
         let meter = Arc::new(crate::meter::MeterRing::new());
@@ -965,6 +1002,7 @@ impl Backend {
             midi_drops,
             engine,
             set_project_pushes,
+            evt_wake,
             thread: Some(thread),
         }
     }
@@ -3362,7 +3400,7 @@ fn take_captured(data: &[f32]) -> bool {
 /// commits) ships the single per-track buffer, likewise dropped when it
 /// is silent. The caller must have stopped the RT writes for this track
 /// and slept past a block (quiesce) before the buffer reads.
-fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &SyncSender<Evt>) {
+fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &EvtTx) {
     if engine.rec_state_of(i) == TR_REC {
         engine.rec_state[i].store(TR_IDLE, Ordering::Relaxed);
         // Let the RT thread quiesce first (a block already in flight may
@@ -3477,7 +3515,7 @@ fn toggle_record(
     engine: &Engine,
     i: usize,
     session: &dyn ManagerBackend,
-    tx: &SyncSender<Evt>,
+    tx: &EvtTx,
 ) {
     if engine.rec_state_of(i) == TR_REC {
         ship_take(engine, i, session, tx);
@@ -3498,7 +3536,7 @@ fn toggle_record(
 /// Quiesce follows `copy_take`'s discipline: snapshot the cursor, sleep past
 /// a block, re-read, then copy below the (older) committed watermark — the
 /// RT cursor only ever advances, so those frames cannot be mid-write.
-fn pump_live_takes(engine: &Engine, tx: &SyncSender<Evt>, sent: &mut [(u64, u64); MAX_LOOPS]) {
+fn pump_live_takes(engine: &Engine, tx: &EvtTx, sent: &mut [(u64, u64); MAX_LOOPS]) {
     for (t, st) in sent.iter_mut().enumerate() {
         if engine.rec_state_of(t) != TR_REC {
             *st = (0, 0);
@@ -3562,7 +3600,7 @@ fn pump_live_takes(engine: &Engine, tx: &SyncSender<Evt>, sent: &mut [(u64, u64)
 /// and, on Windows only, acts on the verdict.
 fn manager_loop(
     cmd_rx: &Receiver<Cmd>,
-    evt_tx: &SyncSender<Evt>,
+    evt_tx: &EvtTx,
     engine: &Arc<Engine>,
     sample_rate: u32,
     session: &mut dyn ManagerBackend,
@@ -5601,7 +5639,7 @@ struct Proc {
     mask_in: Arc<AtomicU64>,
     mask_out_l: Arc<AtomicU64>,
     mask_out_r: Arc<AtomicU64>,
-    tx: SyncSender<Evt>,
+    tx: EvtTx,
     midi_drops: Arc<AtomicU64>,
     gain: Arc<AtomicU32>,
     peak: Arc<AtomicU32>,
@@ -5919,7 +5957,7 @@ struct Proc {
 /// live device rate (already pushed into the engine via set_sample_rate).
 #[allow(clippy::too_many_arguments)] // Proc construction context
 fn new_proc(
-    evt_tx: SyncSender<Evt>,
+    evt_tx: EvtTx,
     gain: Arc<AtomicU32>,
     peak: Arc<AtomicU32>,
     meter: Arc<crate::meter::MeterRing>,
@@ -8651,6 +8689,7 @@ mod tests {
         let e = Engine::new();
         e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 100_000);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         let mut sent = [(0u64, 0u64); MAX_LOOPS];
 
         e.seek_to(4000);
@@ -8718,6 +8757,7 @@ mod tests {
         let e = Engine::new();
         e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 100_000);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         let mut sent = [(0u64, 0u64); MAX_LOOPS];
         e.seek_to(1000);
         e.start_rec(1);
@@ -8758,6 +8798,7 @@ mod tests {
     fn v169_empty_stop_discards() {
         let e = Engine::new();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         toggle_record(&e, 2, &NullSession, &tx);
         assert_eq!(e.rec_state_of(2), TR_REC, "first press arms");
         toggle_record(&e, 2, &NullSession, &tx);
@@ -8779,9 +8820,9 @@ mod tests {
     /// per-device take labels the manager ships with); otherwise a park.
     struct NamedSession(Vec<Option<String>>);
     impl ManagerBackend for NamedSession {
-        fn refresh(&mut self, _tx: &SyncSender<Evt>) {}
-        fn apply(&mut self, _ins: &[String], _outs: &[(String, u8)], _tx: &SyncSender<Evt>) {}
-        fn idle(&mut self, _tx: &SyncSender<Evt>) {}
+        fn refresh(&mut self, _tx: &EvtTx) {}
+        fn apply(&mut self, _ins: &[String], _outs: &[(String, u8)], _tx: &EvtTx) {}
+        fn idle(&mut self, _tx: &EvtTx) {}
         fn teardown(&mut self) {}
         fn input_names(&self) -> Vec<Option<String>> {
             self.0.clone()
@@ -8802,6 +8843,7 @@ mod tests {
         let e = Engine::new();
         e.ensure_dev_bufs();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         e.start_rec(0);
         e.fan_start[0].store(0, Ordering::Relaxed);
         e.fan_live[0].store(true, Ordering::Relaxed);
@@ -8896,6 +8938,7 @@ mod tests {
         let e = Engine::new();
         e.ensure_dev_bufs();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         e.start_rec(0);
         e.fan_start[0].store(0, Ordering::Relaxed);
         e.fan_live[0].store(true, Ordering::Relaxed);
@@ -8958,6 +9001,7 @@ mod tests {
         let e = Engine::new();
         e.ensure_dev_bufs();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         e.start_rec(0);
         e.fan_start[0].store(0, Ordering::Relaxed);
         e.fan_live[0].store(true, Ordering::Relaxed);
@@ -9032,6 +9076,7 @@ mod tests {
         let e = Engine::new();
         e.ensure_dev_bufs();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         e.start_rec(0);
         e.fan_start[0].store(0, Ordering::Relaxed);
         e.fan_live[0].store(true, Ordering::Relaxed);
@@ -9065,6 +9110,7 @@ mod tests {
         let e = Engine::new();
         e.ensure_dev_bufs();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         e.start_rec(0);
         e.fan_start[0].store(0, Ordering::Relaxed);
         e.fan_live[0].store(true, Ordering::Relaxed);
@@ -9119,6 +9165,7 @@ mod tests {
         let e = Engine::new();
         e.ensure_dev_bufs();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         e.start_rec(5);
         e.fan_start[5].store(0, Ordering::Relaxed);
         e.fan_live[5].store(true, Ordering::Relaxed);
@@ -9148,6 +9195,7 @@ mod tests {
     fn v199_legacy_silent_take_discarded() {
         let e = Engine::new();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         e.start_rec(1); // fan_live stays false: the legacy per-track path
         for _ in 0..1024 {
             assert!(!e.rec_sample(1, 0.0)); // non-empty, but digital zero
@@ -9191,6 +9239,7 @@ mod tests {
     fn v172_user_stop_ships_once_not_twice() {
         let e = Engine::new();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         toggle_record(&e, 2, &NullSession, &tx); // arm
         assert_eq!(e.rec_state_of(2), TR_REC);
         for _ in 0..128u32 {
@@ -9220,6 +9269,7 @@ mod tests {
         let e = Engine::new();
         e.ensure_dev_bufs();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(32);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         e.start_rec(3);
         e.rec_at[3].store(500, Ordering::Relaxed);
         e.fan_start[3].store(0, Ordering::Relaxed);
@@ -9259,6 +9309,7 @@ mod tests {
         let e = Engine::new();
         e.ensure_dev_bufs();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(64);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         e.start_rec(2);
         e.rec_at[2].store(1000, Ordering::Relaxed);
         e.fan_start[2].store(0, Ordering::Relaxed);
@@ -9302,6 +9353,7 @@ mod tests {
         let e = Engine::new();
         e.ensure_dev_bufs();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Evt>(16);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         e.start_rec(7);
         e.rec_at[7].store(500, Ordering::Relaxed);
         e.fan_start[7].store(64, Ordering::Relaxed); // 64 frames latency skip
@@ -10975,8 +11027,8 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     /// mono-fold path v_m = (v_l + v_r)/sqrt2: a centre-panned click
     /// keeps unity exactly like the v48/v95 mirror asserts absorb.
     fn v117_proc(e: &Arc<Engine>) -> Proc {
-        let (tx, _rx): (std::sync::mpsc::SyncSender<Evt>, _) =
-            std::sync::mpsc::sync_channel(64);
+        let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
+        let tx = EvtTx(h);
         new_proc(
             tx,
             Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
@@ -12794,7 +12846,7 @@ mod w5_tests {
 
     // --- W9: the Windows MIDI seam (docs/WINDOWS-PORT.md) ------------------
     use super::{Evt, ManagerBackend};
-    use std::sync::mpsc::SyncSender;
+    use crate::audio::EvtTx;
 
     #[test]
     fn w9_manager_routes_midi_cmd_to_the_session_hook() {
@@ -12807,7 +12859,7 @@ mod w5_tests {
         // The trait default is an empty no-op...
         assert!(
             src.contains(
-                "fn set_midi_inputs(&mut self, _sel: &[String], _tx: &SyncSender<Evt>) {}"
+                "fn set_midi_inputs(&mut self, _sel: &[String], _tx: &EvtTx) {}"
             ),
             "the ManagerBackend default hook changed shape"
         );
@@ -12833,9 +12885,9 @@ mod w5_tests {
     /// only fails to COMPILE if the default ever disappears.
     struct DefaultOnly;
     impl ManagerBackend for DefaultOnly {
-        fn refresh(&mut self, _tx: &SyncSender<Evt>) {}
-        fn apply(&mut self, _ins: &[String], _outs: &[(String, u8)], _tx: &SyncSender<Evt>) {}
-        fn idle(&mut self, _tx: &SyncSender<Evt>) {}
+        fn refresh(&mut self, _tx: &EvtTx) {}
+        fn apply(&mut self, _ins: &[String], _outs: &[(String, u8)], _tx: &EvtTx) {}
+        fn idle(&mut self, _tx: &EvtTx) {}
         fn teardown(&mut self) {}
     }
 
@@ -12843,6 +12895,7 @@ mod w5_tests {
     fn w9_midi_hook_default_compiles_without_override() {
         let mut s = DefaultOnly;
         let (tx, _rx) = std::sync::mpsc::sync_channel::<Evt>(1);
+        let tx = EvtTx(tx); // v251: ping-on-send sender
         s.set_midi_inputs(&["anything".into()], &tx); // no-op on every OS
     }
 
@@ -12861,7 +12914,7 @@ mod w5_tests {
         assert!(wasapi.contains("midi_q: MidiInQueue::new(),"));
         // Windows overrides the hook; teardown closes devices before COM.
         assert!(wasapi
-            .contains("fn set_midi_inputs(&mut self, sel: &[String], tx: &SyncSender<Evt>) {"));
+            .contains("fn set_midi_inputs(&mut self, sel: &[String], tx: &EvtTx) {"));
         let td = wasapi
             .find("fn teardown(&mut self) {")
             .expect("teardown missing");
@@ -13025,7 +13078,7 @@ mod w12a_tests {
     fn w12a_idle_asks_the_recovery_table() {
         let src = wasapi();
         let start = src
-            .find("fn idle(&mut self, tx: &SyncSender<Evt>) {")
+            .find("fn idle(&mut self, tx: &EvtTx) {")
             .expect("idle lost its recovery-aware signature");
         let end = start
             + src[start..]
@@ -13145,7 +13198,7 @@ mod v118_tests {
         // w12a_idle_asks_the_recovery_table.
         let src = code();
         let start = src
-            .find("fn idle(&mut self, tx: &SyncSender<Evt>) {")
+            .find("fn idle(&mut self, tx: &EvtTx) {")
             .expect("idle lost its recovery-aware body");
         let end = start
             + src[start..]
@@ -13206,7 +13259,7 @@ mod v118_tests {
     fn v224_idle_drains_dirty_flag_with_full_list() {
         let src = code();
         let start = src
-            .find("fn idle(&mut self, tx: &SyncSender<Evt>) {")
+            .find("fn idle(&mut self, tx: &EvtTx) {")
             .expect("idle lost its recovery-aware body");
         let end = start + src[start..].find("fn teardown").expect("idle region end");
         let body = &src[start..end];
@@ -13296,7 +13349,7 @@ mod v118_tests {
         // The death announcement is an Evt::Error carrying that phrase,
         // sent from mourn (the transition fn) — not from a per-tick arm.
         let m = src
-            .find("fn mourn(&mut self, now: u64, tx: &SyncSender<Evt>)")
+            .find("fn mourn(&mut self, now: u64, tx: &EvtTx)")
             .expect("mourn missing");
         let win = squish(&src, m, 1200);
         assert!(
@@ -13371,7 +13424,7 @@ mod v118_tests {
             "teardown must not call the expect() accessor before the take"
         );
         let r = src
-            .find("fn refresh(&mut self, tx: &SyncSender<Evt>) {")
+            .find("fn refresh(&mut self, tx: &EvtTx) {")
             .expect("refresh missing");
         let r_end = r + src[r..].find("fn apply(").expect("refresh region end");
         let rbody = &src[r..r_end];
@@ -13405,7 +13458,7 @@ mod v118_tests {
         // path classifies the stage (absent vs refusing) for the budget.
         let src = code();
         let r = src
-            .find("fn rebuild(&mut self, now: u64, tx: &SyncSender<Evt>)")
+            .find("fn rebuild(&mut self, now: u64, tx: &EvtTx)")
             .expect("rebuild missing");
         let r_end = r
             + src[r..]
@@ -13683,6 +13736,7 @@ mod w12g_tests {
     fn w12g_parked_loop_is_alive_quiet_and_switches_out() {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::sync_channel::<Evt>(8);
+        let evt_tx = EvtTx(evt_tx); // v251: ping-on-send sender
         let engine = Arc::new(Engine::new());
         // Let the 250 ms idle tick fire at least once before switching:
         // proves the park services the queue instead of spinning or dying.
@@ -13705,6 +13759,7 @@ mod w12g_tests {
     fn w12g_park_ignores_device_cmds_and_quit_leaves() {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::sync_channel::<Evt>(8);
+        let evt_tx = EvtTx(evt_tx); // v251: ping-on-send sender
         let engine = Arc::new(Engine::new());
         cmd_tx.send(Cmd::Refresh).unwrap();
         cmd_tx
@@ -13725,6 +13780,7 @@ mod w12g_tests {
     fn w12g_switch_verdict_lands_immediately() {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, _evt_rx) = mpsc::sync_channel::<Evt>(8);
+        let evt_tx = EvtTx(evt_tx); // v251: ping-on-send sender
         let engine = Arc::new(Engine::new());
         cmd_tx
             .send(Cmd::SwitchBackend(BackendKind::Wasapi))

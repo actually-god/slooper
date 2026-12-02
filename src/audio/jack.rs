@@ -8,7 +8,7 @@
 //! `super::ManagerBackend`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use ::jack::jack_sys as j;
@@ -33,7 +33,7 @@ const MIDI_PORT_SHORT: &str = "midi_in";
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     cmd_rx: &Receiver<Cmd>,
-    evt_tx: &SyncSender<Evt>,
+    evt_tx: &EvtTx,
     gain: Arc<AtomicU32>,
     peak: Arc<AtomicU32>,
     meter: Arc<crate::meter::MeterRing>,
@@ -186,7 +186,7 @@ enum BringUpErr {
 /// boot path (the unique-call-site pins v118/w5 enforce it). Registration
 /// order and failure wording match the pre-v118 `run` byte-for-byte.
 fn bring_up(
-    evt_tx: &SyncSender<Evt>,
+    evt_tx: &EvtTx,
     ctx: &RecoverCtx,
 ) -> Result<AsyncClient<Notif, JackProc>, BringUpErr> {
     let RecoverCtx {
@@ -294,7 +294,7 @@ fn bring_up(
 /// Tell the GUI the client is live: status log, `Evt::Ready` (name + rate —
 /// the GUI re-derives its grid from it) and the current port list. Shared
 /// by first boot and every rebuild, so both report identically.
-fn announce_live(client: &Client, tx: &SyncSender<Evt>) {
+fn announce_live(client: &Client, tx: &EvtTx) {
     let client_name = client.name().to_string();
     let sample_rate = client.sample_rate();
     eprintln!(
@@ -338,7 +338,7 @@ fn apply_layout(
     mask_in: &AtomicU64,
     mask_out_l: &AtomicU64,
     mask_out_r: &AtomicU64,
-    tx: &SyncSender<Evt>,
+    tx: &EvtTx,
 ) {
     if ins.len() > MAX_SLOTS || outs.len() > MAX_SLOTS {
         let _ = tx.try_send(Evt::Error(format!(
@@ -483,7 +483,7 @@ fn apply_layout(
 /// disabled device (see [`crate::ports`]), and push them to the GUI.
 /// Manager-thread only (v224): may allocate the full list and — on the
 /// hidden-clients cache expiry — run the pactl/pw-cli lookups.
-fn send_ports(client: &Client, tx: &SyncSender<Evt>) {
+fn send_ports(client: &Client, tx: &EvtTx) {
     let (ins, outs) = enumerate_visible_ports(client);
     let _ = tx.send(Evt::Ports { ins, outs });
 }
@@ -495,7 +495,7 @@ fn send_ports(client: &Client, tx: &SyncSender<Evt>) {
 /// drop links whose source vanished, and report the live set to the GUI.
 /// Runs on the manager thread only (connects may block). Returns true if the
 /// connected set changed.
-fn rescan_midi_sources(client: &Client, tx: &SyncSender<Evt>, known: &mut Vec<String>) -> bool {
+fn rescan_midi_sources(client: &Client, tx: &EvtTx, known: &mut Vec<String>) -> bool {
     let mine = client.name().to_string();
     let prefix = format!("{mine}:");
     let dst = format!("{prefix}midi_in");
@@ -657,7 +657,7 @@ impl JackSession {
     /// handler memory can die, let any already-dispatched callback drain
     /// (same UAF rule as `teardown`), and close the dead client. The fresh
     /// `JackLoss` re-arms the full budget: a new death is a new story.
-    fn mourn(&mut self, now: u64, tx: &SyncSender<Evt>) {
+    fn mourn(&mut self, now: u64, tx: &EvtTx) {
         if let Some(client) = self.client.take() {
             unsafe { clear_all_callbacks(client.as_client().raw()) };
             let msg = "JACK server lost — reconnecting…";
@@ -678,7 +678,7 @@ impl JackSession {
     /// the desired patch through the REAL apply seam; failure is classified
     /// by stage so the budget only burns when the server is actually there
     /// and refusing (card t_0bba9aaa R3/R4).
-    fn rebuild(&mut self, now: u64, tx: &SyncSender<Evt>) {
+    fn rebuild(&mut self, now: u64, tx: &EvtTx) {
         let Some(ctx) = self.recover.as_ref() else {
             return;
         };
@@ -736,7 +736,7 @@ impl ManagerBackend for JackSession {
             .as_ref()
             .is_some_and(|c| is_self_output_port(c.as_client().name(), name))
     }
-    fn refresh(&mut self, tx: &SyncSender<Evt>) {
+    fn refresh(&mut self, tx: &EvtTx) {
         // Dead-safe (v118): while the server is gone there is nothing to
         // enumerate; the live list returns with `announce_live` after a
         // successful rebuild.
@@ -744,7 +744,7 @@ impl ManagerBackend for JackSession {
             send_ports(c.as_client(), tx);
         }
     }
-    fn apply(&mut self, ins: &[String], outs: &[(String, u8)], tx: &SyncSender<Evt>) {
+    fn apply(&mut self, ins: &[String], outs: &[(String, u8)], tx: &EvtTx) {
         // v118: remember the blueprint a server-loss rebuild replays — in
         // EVERY case, live or dead (single site, so a dead session's fresh
         // selection is never lost).
@@ -794,7 +794,7 @@ impl ManagerBackend for JackSession {
             }
         }
     }
-    fn idle(&mut self, tx: &SyncSender<Evt>) {
+    fn idle(&mut self, tx: &EvtTx) {
         // v118: every tick first checks the RT liveness pair — the
         // shutdown-callback flag (fast path, ~1 tick after the server dies)
         // and the process-block counter (backstop for a hard-killed server
@@ -873,7 +873,7 @@ impl ManagerBackend for JackSession {
 /// here enumerates or spawns processes (v224) — this runs on JACK's
 /// client-notification thread.
 struct Notif {
-    tx: SyncSender<Evt>,
+    tx: EvtTx,
     xruns: Arc<AtomicU64>,
     server_dead: Arc<AtomicBool>,
     // v224: registration storms land here — flag only; the manager's idle

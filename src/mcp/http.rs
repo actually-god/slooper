@@ -238,9 +238,9 @@ pub(crate) fn serve_conn(
         }
         Submit::Ok => {}
     }
-    // Wake the frame loop (production-proven from foreign threads; the
-    // idle request_repaint_after(100 ms) heartbeat bounds worst-case
-    // latency even if a wake were ever missed).
+    // Wake the frame loop (production-proven from foreign threads). v251:
+    // the heartbeat is now a 1 s safety net (`ui::App::logic`) — this ping
+    // IS the wake, and `crate::wake` carries every other worker's ping.
     ctx.request_repaint();
     match await_result(&rrx, wait) {
         Awaited::Timeout => {
