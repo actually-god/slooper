@@ -4966,11 +4966,12 @@ mod tests {
         // NOTHING else. Both directions must move the audio: on HEAD both
         // peaks sat equal (measured 1.0341 vs 1.0453 on the old assertion).
         let ids: Vec<u32> = entry.descs().iter().map(|d| d.id).collect();
+        let id_cells = crate::vstedit::id_cell_index(&ids);
         let pid = entry.descs()[pre].id;
-        crate::vstedit::route_param_edits3(vec![(pid, 0.0)], &ids, &entry.params);
+        crate::vstedit::route_param_edits3(vec![(pid, 0.0)], &id_cells, &entry.params);
         assert_eq!(entry.params.get(pre), 0.0, "drain wrote the cell");
         let p_lo = measure(entry, 24);
-        crate::vstedit::route_param_edits3(vec![(pid, 1.0)], &ids, &entry.params);
+        crate::vstedit::route_param_edits3(vec![(pid, 1.0)], &id_cells, &entry.params);
         let p_hi = measure(entry, 24);
         assert!(
             p_hi > p_lo * 1.5,
