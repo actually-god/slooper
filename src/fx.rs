@@ -7596,7 +7596,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
                 let (l, r, m) = mat(i, step);
-                let m = (m * scale) as f32;
+                let m = m * scale;
                 let (y, _) = unsafe { inst.call_sample_st(l, r, &p, m) };
                 out.push(y);
             }
