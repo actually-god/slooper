@@ -505,6 +505,40 @@ mod tests {
         assert!(wf.contains(r#"draft: ${{ github.event_name == 'workflow_dispatch' }}"#));
     }
 
+    /// v246 (OPT-R2 sweep #4, t_c80efae0): the Linux CI job must carry NO
+    /// shipping-profile (`--release`) build — it ran fat-LTO minutes per
+    /// push/PR while NOTHING downstream consumed target/release/ (the slow
+    /// tier builds its own `--profile citest --bins` and hands the v107
+    /// probe pin target/citest/slooper). Proof-of-build duty for the
+    /// shipping profile lives in release.yml (per tag, floor-asserted on
+    /// the real artifact) and the windows-native winrel proof.
+    #[test]
+    fn v246_ci_linux_job_profile_law() {
+        let wf = w11_repo_file(".github/workflows/ci.yml");
+        // Slice the linux JOB only (header comments excluded — prose may
+        // discuss the retired build without tripping the negative needle).
+        let start = wf.find("  linux:\n").expect("linux job anchor");
+        let end = wf.find("  windows-cross:").expect("windows-cross job anchor");
+        assert!(start < end, "linux job must precede windows-cross");
+        let linux = &wf[start..end];
+        assert!(
+            !linux.contains("--release"),
+            "Linux CI job must not run a fat-LTO --release build: no \
+             downstream step consumes target/release/ (v246)"
+        );
+        // The exe staging the old step was often mistaken for must stay
+        // citest-based (v107 CARGO_BIN_EXE seam for the MCP bridge pin).
+        assert!(linux.contains("cargo build --profile citest --bins --locked"));
+        assert!(linux.contains("target/citest/slooper"));
+        // Positive home: the per-tag shipping-profile proof survives.
+        let rl = w11_repo_file(".github/workflows/release.yml");
+        assert!(
+            rl.contains("cargo build --release --locked"),
+            "release.yml must keep the shipping-profile build (assets \
+             ride it — see w11_release_workflow_ships_both_assets)"
+        );
+    }
+
     // ---- GPL-2 sample-blob compliance (t_2d1da517): the embedded piano
     // blob derives from the GPL-2 TimGM6mb soundfont, so EVERY release
     // medium must carry the notice + full license text on-media — the

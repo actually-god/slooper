@@ -1,9 +1,16 @@
 # W10 (docs/WINDOWS-PORT.md): CI matrix = the compile-guard for the Windows
 # port + Linux regression gate.
 #
-#   linux           Linux truth: shipping release build, full headless lib
-#                   suite (SLOOPER_NULL_AUDIO — e2e.rs needs a live JACK
-#                   server and is NOT run here), clippy-zero.
+#   linux           Linux truth: full headless lib suite (SLOOPER_NULL_AUDIO
+#                   — e2e.rs needs a live JACK server and is NOT run here)
+#                   and clippy-zero, all on citest/debug. v246: this job used
+#                   to build the shipping profile with NOTHING downstream
+#                   consuming target/release/ (the slow tier rebuilds citest
+#                   bins; the v107 probe pin is handed the citest exe). The
+#                   release-profile build proof lives in release.yml (per tag,
+#                   with the portability-floor assert ON the built artifact)
+#                   and the windows-native job (winrel). Pin:
+#                   v246_ci_linux_job_profile_law.
 #   windows-cross   The gnullvm cross-check that gated every W-task locally
 #                   (llvm-mingw UCRT 20261104, same build as the dev host).
 #                   Catches Linux-side regressions that break Windows.
@@ -47,8 +54,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libjack-jackd2-dev libx11-dev libxcursor-dev \
             libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
-      - name: Build (shipping profile)
-        run: cargo build --release --locked
       # RESOLVED 2026-11-13 (session 28): the "script-FX heap corruption"
       # (glibc "corrupted size vs. prev_size") was a FIELD-DROP-ORDER UAF —
       # FxEditor dropped its Arc<Instance> BEFORE the custom-GUI guard
