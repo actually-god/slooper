@@ -352,6 +352,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Auditions no longer go silent on the second click.** When a previewed
+  note's note-off arrived in the very audio block where the note retired
+  (the ordinary case), the engine skipped delivering that block and —
+  if the preview stopped before the next block, as a click does — it
+  also forgot its own pending event queue without clearing it. The next
+  audition inherited that ghost note-off and released its fresh voice
+  ~6 ms after starting: the second (and every later) piano-roll or clip
+  audition played digital silence until the app was restarted. Queued
+  audition events are now always delivered, and a stop always clears
+  what it forgets.
 - **The dock drop-preview now shows the slot you actually get.** While
   dragging a window over a dock edge the app paints a ghost outline of
   the slot it will take — but that preview still used the old equal-share

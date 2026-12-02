@@ -4905,6 +4905,13 @@ impl Proc {
             || self.aud_pv_held > 0
             || self.aud_pv_sus
             || !self.aud_pblock.is_empty()
+            // v250: a voice retiring THIS block staged its final events
+            // (typically the note-off) into the rows, then drained the
+            // pool — every other signal above already reads FALSE. A
+            // mask bit means rows were staged this very block: gating
+            // the pass then would silently swallow the events the
+            // staging loop just queued (the v100/v106 ghost-note-off).
+            || self.aud_mask != 0
             || self.aud_purge != 0;
         // The PV row only means "audio this block" for blocks that
         // actually reach a render pass.
@@ -7099,6 +7106,16 @@ impl Proc {
                         self.aud_purge |= 1u128 << t;
                     }
                     self.aud_held[t] = 0;
+                    // v250: a gated retire block can leave a staged-but-
+                    // never-delivered row behind (see aud_any below); the
+                    // rows are owned by `aud_mask`, so zeroing the mask
+                    // WITHOUT clearing the rows makes the orphan
+                    // untracked — the next audition then appends behind
+                    // it and re-releases its fresh voice (the v100/v106
+                    // silent-second-round bug). Clear every row the mask
+                    // forgets here.
+                    self.aud_block[t].clear();
+                    self.aud_iblock[t].clear();
                     if self.aud_iheld[t] > 0 || self.aud_isus[t] {
                         if let Some(h) = &self.aud_iinst[t] {
                             h.all_off();
