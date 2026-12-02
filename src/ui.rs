@@ -2092,6 +2092,12 @@ pub struct App {
     /// frame by the central panel; the mixer aligns its strips to it (one
     /// frame late at most) so strip ↔ track can never drift apart.
     grid_anchor: f32,
+    /// v240: the vertical visible window of the track scroll, measured each
+    /// frame BEFORE the ScrollArea (outer available rect — one side of the
+    /// scrollbar wider than the inner clip is the safe direction). Lanes
+    /// fully outside it skip their body work (Vec/String builds + paint);
+    /// published so pins can audit the cull set against it.
+    grid_vis: egui::Rect,
     /// Selected clips: `(track, lane, clip index)` triplets, kept sorted
     /// and unique. Click selects one, Ctrl+click toggles, Shift+click
     /// extends within a lane; dragging one member drags the whole group.
@@ -3145,6 +3151,7 @@ impl App {
                 .collect(),
             sep_drag: None,
             grid_anchor: 0.0,
+            grid_vis: egui::Rect::NOTHING,
             mixer_scroll: 0.0,
             mix_scroll_x: 0.0,
             mix_strip_off: [0.0; MAX_LOOPS],
@@ -32162,6 +32169,12 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         ruler_row(ui, app, avail, px, sr);
         let grid_top = ui.cursor().min;
         app.grid_anchor = grid_top.y;
+        // v240 (OPT-R2 sweep #4): the OUTER available rect is the visible
+        // window used to cull lanes vertically. It is one scrollbar side
+        // wider than the ScrollArea's inner clip — culled late, never
+        // early, which is the safe direction for a paint skip.
+        let grid_area = ui.available_rect_before_wrap();
+        app.grid_vis = grid_area;
         let out = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -32177,8 +32190,24 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                 // hit-test against a moved/scrolled grid).
                 app.lane_rects.clear();
                 app.marquee_now = None;
+                // v240: gesture gate for vertical lane culling — while ANY
+                // press/drag/menu/drop is live, nothing is culled, so a
+                // gesture that armed on a visible lane always finds its
+                // handlers alive even when the lane scrolls past an edge
+                // mid-drag (egui keeps the captured widget's events coming
+                // wherever the pointer goes).
+                let cull_ok = app.drag_clip.is_none()
+                    && app.clip_resize.is_none()
+                    && app.marquee.is_none()
+                    && app.marquee_pending.is_none()
+                    && app.auto_node.is_none()
+                    && app.sep_drag.is_none()
+                    && app.grid_menu_anchor.is_none()
+                    && !app.scrub_drag
+                    && app.os_drops.is_empty()
+                    && egui::DragAndDrop::payload::<usize>(ui.ctx()).is_none();
                 for t in 0..app.n_tracks {
-                    track_block(ui, app, t, avail, px, sr);
+                    track_block(ui, app, t, avail, px, sr, grid_area, cull_ok);
                 }
                 ui.spacing_mut().item_spacing.y = sp;
             });
@@ -32719,12 +32748,21 @@ fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
 /// One track's grid block: every lane strip, edge to edge with zero spacing,
 /// closed by a thin separation bar. All controls live in the mixer panel —
 /// this block's height is exactly [`App::track_h`], which the mixer shares.
-fn track_block(ui: &mut egui::Ui, app: &mut App, t: usize, w: f32, px: f64, sr: f64) {
+fn track_block(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    t: usize,
+    w: f32,
+    px: f64,
+    sr: f64,
+    vis: egui::Rect,
+    cull_ok: bool,
+) {
     let th = app.track_h(t);
     let nl = app.arr.tracks[t].lanes.len().max(1);
     let lane_h = th / nl as f32;
     for k in 0..nl {
-        lane_row(ui, app, t, k, w, px, sr, lane_h);
+        lane_row(ui, app, t, k, w, px, sr, lane_h, vis, cull_ok);
     }
     // The separation bar doubles as the resize handle: dragging it changes
     // ONLY the track above (children inside share the new height equally).
@@ -32765,6 +32803,15 @@ fn track_block(ui: &mut egui::Ui, app: &mut App, t: usize, w: f32, px: f64, sr: 
     }
 }
 
+/// v240: cfg(test) hook recording `(track, lane)` for every lane_row BODY
+/// that runs during a pass. Membership — not a counter — is what lets the
+/// pins prove the culled set is EXACTLY the lanes outside `App::grid_vis`
+/// (a count could stay right while the wrong lanes were culled). Tests
+/// clear it before each asserted paint pass.
+#[cfg(test)]
+pub(crate) static LANE_BODIES: std::sync::Mutex<Vec<(usize, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// One lane strip: grid + clips + interactions, clipped to its own rect and
 /// sharing the pinned ruler's x window (pan offset included). Pressing empty
 /// grid scrubs the playhead; clips drag with snap; rack drags arrive through
@@ -32780,11 +32827,27 @@ fn lane_row(
     px: f64,
     sr: f64,
     h: f32,
+    vis: egui::Rect,
+    cull_ok: bool,
 ) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click_and_drag());
     // v161: publish this strip's rect for the grid-end multitrack
     // marquee hit-test (the table is cleared at the top of each pass).
     app.lane_rects.push(((t, k), rect));
+    // v240 (OPT-R2 sweep #4): vertical lane culling. A lane fully outside
+    // `vis` builds its (Clip, String) Vec, samples curves and paints —
+    // all clipped away by egui and invisible. Allocation and the push
+    // above are UNTOUCHED, so layout, the mixer's shared pitch and the
+    // v161 marquee hit-table are frame-for-frame what they were; only the
+    // body is skipped. `cull_ok` (gesture gate, computed once per pass at
+    // the grid top) keeps every live gesture's handlers running while it
+    // is up. The rect comparison is conservative: a lane is culled only
+    // when zero pixels of it can land inside `vis`.
+    if cull_ok && (rect.max.y <= vis.min.y || rect.min.y >= vis.max.y) {
+        return;
+    }
+    #[cfg(test)]
+    LANE_BODIES.lock().unwrap().push((t, k));
     let x0 = rect.min.x - app.hscroll;
     let snapu = app.snap_unit();
     let clips: Vec<(Clip, String)> = app.arr.tracks[t].lanes[k]
