@@ -158,6 +158,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Vendor plugin windows stopped stalling on preset dumps.** A VST3
+  editor draining a whole-parameter-model burst — what a plugin's own
+  UI fires on preset load or its init broadcast — looked every reported
+  parameter id up the id list once per edit: quadratic at 8192 params,
+  on the one pump thread every open editor shares, so one plugin's dump
+  froze them all. Each editor now builds its id→cell index once and
+  routes a dump in one pass (Linux and Windows).
 - **The master loudness meter stopped growing.** It used to store every
   100 ms loudness window of the entire session (~300 KB/hour, even
   through total silence) and, four times a second, rebuild
