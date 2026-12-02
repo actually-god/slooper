@@ -158,6 +158,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Waveform thumbnails stopped copying and recomputing themselves every
+  frame.** Every waveform clip on the grid needs its asset's min/max column
+  table — and used to fetch a fresh copy of the whole table (up to 32 KB)
+  per frame per clip, while a single-entry-per-asset cache meant two clips
+  of the SAME sample wanting column counts even one pixel apart evicted
+  each other, re-scanning the entire asset twice a frame. The tables now
+  live in one bounded shared cache keyed by sample AND width (eight
+  variants deep): clips render straight out of it, and trimmed, extended
+  or stacked copies of the same sample never re-pay the scan.
 - **Long list rows stopped re-measuring themselves every frame.** The
   "is this row clipped?" probe that decides whether a truncated row hovers
   its full identity re-ran a text layout pass (plus two allocations) for
