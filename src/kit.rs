@@ -864,7 +864,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        ctx.run_ui(raw, |ctx| {
+        let _ = ctx.run_ui(raw, |ctx| {
             egui::Area::new(egui::Id::new(area.to_string())).show(ctx, |ui| {
                 for (t, w, st, h) in calls {
                     out.push(label_clipped(ui, t, *w, st.clone(), *h));
@@ -986,7 +986,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            ctx.run_ui(raw, |ctx| {
+            let _ = ctx.run_ui(raw, |ctx| {
                 egui::Area::new(egui::Id::new("v244edo")).show(ctx, |ui| {
                     ui.style_mut().text_styles.insert(TextStyle::Small, fid.clone());
                     out.push(label_clipped(
@@ -1066,7 +1066,7 @@ mod tests {
         let n_frames = 100usize;
         for f in 0..=n_frames {
             let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            ctx.run_ui(raw, |ctx| {
+            let _ = ctx.run_ui(raw, |ctx| {
                 egui::Area::new(egui::Id::new("v244bench")).show(ctx, |ui| {
                     let t0 = Instant::now();
                     for t in &rows {
