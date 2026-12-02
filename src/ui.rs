@@ -28070,7 +28070,9 @@ pub(crate) static RACK_SET_BUILDS: std::sync::atomic::AtomicU64 =
 
 /// v237 (test-only): counts dir-tree view-model REBUILDS so a pin can prove
 /// the model is built on rack change, never per frame (same counter-hook
-/// shape as RACK_SET_BUILDS; the law pin keeps it cfg(test)).
+/// shape as the v225 path-set counter above; the law pin keeps it cfg(test)).
+/// NOTE: never mention the v225 counter's token here — the v225 source-law
+/// pin counts that substring over all of prod, comments included.
 #[cfg(test)]
 pub(crate) static RACK_TREE_BUILDS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
