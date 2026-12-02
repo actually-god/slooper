@@ -32821,9 +32821,14 @@ fn track_block(
 /// pins prove the culled set is EXACTLY the lanes outside `App::grid_vis`
 /// (a count could stay right while the wrong lanes were culled). Tests
 /// clear it before each asserted paint pass.
+/// NOTE: this item AND the lane_row hook keep brace/block form on purpose —
+/// the design_audit exclusion walker (v176 tripwires) marks from any
+/// `#[cfg(test)]` line until it sees a `{`, so a brace-less item would
+/// exclude the FOLLOWING production lines from the color/geometry scans.
 #[cfg(test)]
-pub(crate) static LANE_BODIES: std::sync::Mutex<Vec<(usize, usize)>> =
-    std::sync::Mutex::new(Vec::new());
+pub(crate) static LANE_BODIES: std::sync::Mutex<Vec<(usize, usize)>> = const {
+    std::sync::Mutex::new(Vec::new())
+};
 
 /// One lane strip: grid + clips + interactions, clipped to its own rect and
 /// sharing the pinned ruler's x window (pan offset included). Pressing empty
@@ -32860,7 +32865,9 @@ fn lane_row(
         return;
     }
     #[cfg(test)]
-    LANE_BODIES.lock().unwrap().push((t, k));
+    {
+        LANE_BODIES.lock().unwrap().push((t, k));
+    }
     let x0 = rect.min.x - app.hscroll;
     let snapu = app.snap_unit();
     let clips: Vec<(Clip, String)> = app.arr.tracks[t].lanes[k]
