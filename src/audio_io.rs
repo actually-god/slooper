@@ -128,13 +128,17 @@ pub fn decode_to_mono(path: &Path, target_rate: u32) -> Result<Vec<f32>, String>
     if mono.is_empty() {
         return Err("no audio samples decoded".into());
     }
-    resample_to(&mono, src_rate, target_rate)
+    // `mono` is dead after this call — hand it over so both paths move it.
+    resample_to(mono, src_rate, target_rate)
 }
 
 /// Resample `src` (at `src_rate`) to `dst_rate`; identity when already equal.
-fn resample_to(src: &[f32], src_rate: u32, dst_rate: u32) -> Result<Vec<f32>, String> {
+/// Takes the decoded buffer by value and MOVES it on both paths — the sole
+/// caller's buffer is dead after the call, so a long import never pays a
+/// second full copy (opt-sweep-20261130-core #3).
+fn resample_to(src: Vec<f32>, src_rate: u32, dst_rate: u32) -> Result<Vec<f32>, String> {
     if src_rate == dst_rate || src.is_empty() {
-        return Ok(src.to_vec());
+        return Ok(src);
     }
     let mut resampler = Fft::<f32>::new(
         src_rate as usize,
@@ -144,11 +148,12 @@ fn resample_to(src: &[f32], src_rate: u32, dst_rate: u32) -> Result<Vec<f32>, St
         FixedSync::Input,
     )
     .map_err(|e| format!("resample setup: {e:?}"))?;
-    let input_data = vec![src.to_vec()];
-    let input = SequentialSliceOfVecs::new(&input_data, 1, src.len())
+    let n_in = src.len();
+    let input_data = vec![src];
+    let input = SequentialSliceOfVecs::new(&input_data, 1, n_in)
         .map_err(|e| format!("resample input: {e:?}"))?;
     let output = resampler
-        .process_all(&input, src.len(), None)
+        .process_all(&input, n_in, None)
         .map_err(|e| format!("resample: {e:?}"))?;
     let mut out = Vec::with_capacity(output.frames());
     for f in 0..output.frames() {
@@ -316,5 +321,103 @@ mod tests {
     fn export_rejects_empty_audio() {
         let path = tmp_stem("empty");
         assert!(export(&path, 48_000, &[], ExportFormat::Wav).is_err());
+    }
+
+    // ---- v235: resample_to takes the decoded buffer by value (opt-sweep-20261130 #3) ----
+
+    #[test]
+    fn v235_resample_body_moves_never_clones() {
+        // Source law: the resample path must MOVE the caller's buffer — no
+        // second full copy on either path. The body is sliced between the
+        // value-taking signature and the next documented item, and every
+        // needle is concat-split, so this test's own text can never stand
+        // in for the fix (self-file include_str trap).
+        let text = include_str!("audio_io.rs");
+        let start = concat!("fn resample_to(", "src: Vec<f32>");
+        let end = concat!("/// ", "Export mono f32 samples");
+        let i = text.find(start).expect("resample_to must take src by value");
+        let j = text[i..].find(end).expect("body end marker") + i;
+        let body = &text[i..j];
+        // Absence (whole body, comments included): never clone the input.
+        assert!(
+            !body.contains(concat!("src.", "to_vec()")),
+            "slice-clone crept back into resample_to"
+        );
+        assert!(
+            !body.contains(concat!("src.", "clone()")),
+            "vec-clone crept back into resample_to"
+        );
+        // Presence on an ACTIVE line only — a commented-out move must not pass.
+        let mv = concat!("vec![", "src]");
+        let active = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains(mv))
+            .count();
+        assert_eq!(active, 1, "the input must be moved exactly once");
+        // The sole caller hands `mono` over by value.
+        assert_eq!(
+            text.matches(concat!("resample_to(&", "mono")).count(),
+            0,
+            "caller must not pass a borrow"
+        );
+        assert_eq!(
+            text.matches(concat!("resample_to(", "mono,")).count(),
+            1,
+            "caller must pass mono by value"
+        );
+    }
+
+    #[test]
+    fn v235_resample_identity_path_moves_input() {
+        // Equal rates (and empty input) return the caller's buffer ITSELF:
+        // this path used to pay a to_vec() copy even on a straight import.
+        let a: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+        let a_ptr = a.as_ptr();
+        let out = resample_to(a, 44_100, 44_100).expect("identity path");
+        assert_eq!(out.as_slice(), &[1.0f32, 2.0, 3.0, 4.0]);
+        assert_eq!(out.as_ptr(), a_ptr, "identity path must move, not copy");
+        assert!(resample_to(Vec::new(), 48_000, 44_100)
+            .expect("empty short-circuits")
+            .is_empty());
+    }
+
+    #[test]
+    fn v235_resample_moves_buffer_output_unchanged() {
+        // FFT path: a 1 kHz sine handed over by value still resamples to the
+        // expected length with its energy intact (the move must not truncate).
+        let n = 44_100usize;
+        let src: Vec<f32> = (0..n)
+            .map(|i| (i as f32 * (2.0 * std::f32::consts::PI * 1_000.0 / 44_100.0)).sin())
+            .collect();
+        let out = resample_to(src, 44_100, 22_050).expect("fft resample");
+        let expect = n / 2;
+        let dev = (out.len() as i64 - expect as i64).abs();
+        assert!(dev <= (expect as i64) / 10, "len {} vs ~{}", out.len(), expect);
+        let core = &out[expect / 8..out.len() - expect / 8];
+        assert!(core.iter().all(|x| x.is_finite()));
+        let rms = (core.iter().map(|x| x * x).sum::<f32>() / core.len() as f32).sqrt();
+        assert!(
+            (rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.05,
+            "rms {rms}"
+        );
+    }
+
+    #[test]
+    fn v235_decode_resamples_moved_caller() {
+        // End-to-end through decode_to_mono: a 0.5 s WAV written at 22050
+        // decodes back at the 44100 engine rate via the moved-argument call.
+        let sr_src = 22_050u32;
+        let n = sr_src as usize / 2;
+        let sig: Vec<f32> = (0..n)
+            .map(|i| {
+                0.5 * (i as f32 * (2.0 * std::f32::consts::PI * 440.0 / sr_src as f32)).sin()
+            })
+            .collect();
+        let file = tmp_stem("v235-xr").with_extension("wav");
+        write_wav(&file, sr_src, &sig).expect("write pcm16 wav");
+        let got = decode_to_mono(&file, 44_100).expect("cross-rate decode");
+        assert!((got.len() as i64 - 22_050).abs() <= 200, "len {}", got.len());
+        let _ = std::fs::remove_file(&file);
     }
 }

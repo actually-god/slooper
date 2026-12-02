@@ -158,6 +158,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Big imports got lighter.** Loading an audio file that needs
+  resampling no longer copies the whole decoded buffer to feed the
+  resampler's API — the decoded audio is MOVED straight in, so a long
+  WAV/FLAC import peaks at roughly half the memory it used to. The
+  identity path (file already at the engine rate) got the same free
+  pass. Sound is bit-identical; only the footprint shrank.
 - **The velocity lane under the piano roll got a readability pass.**
   Bars now fade with their own value — a soft 20 reads clearly dimmer
   than a hot 120 at a glance — and every bar wears a bright hairline
