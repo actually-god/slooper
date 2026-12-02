@@ -1379,6 +1379,13 @@ struct Editor3 {
     /// VST3 parameter ids in `VstParams`-cell order: cell index =
     /// position, value = id (`performEdit` reports ids).
     ids: Vec<u32>,
+    /// v233 (OPT-R2 sweep #3): `id → cell` index of `ids`, built once
+    /// here — `ids` never changes after construction. Vendor UIs dump
+    /// their whole parameter model through `performEdit` (preset load,
+    /// init broadcasts), and the old per-edit `position()` scan made
+    /// such a batch O(N²) (N ≤ VST_MAX_PARAMS) on the shared pump
+    /// thread, stalling every open editor.
+    id_cells: std::collections::HashMap<u32, usize>,
     params: Arc<crate::vsthost::VstParams>,
     /// Load-time sample rate for the teardown state flush (see
     /// `teardown`): host-applied values only enter a plugin's
@@ -1529,17 +1536,31 @@ pub fn mutate_shadow_model(xid: u64, cell: usize, v: f32) {
     })
 }
 
+/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
+/// consults. Build ONCE per editor — `ids` never changes. Duplicate ids
+/// keep `Vec::position` semantics (FIRST occurrence wins) so a buggy
+/// plugin's repeated id never re-targets a later cell.
+pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
+    let mut m = std::collections::HashMap::with_capacity(ids.len());
+    for (cell, &id) in ids.iter().enumerate() {
+        m.entry(id).or_insert(cell);
+    }
+    m
+}
+
 /// The host half of VST3 editor→sound sync: an edit reported as
 /// (parameter id, normalized value) lands in the `VstParams` CELL with
 /// that id; unknown ids are dropped. Ids and cells are separate spaces —
 /// the plugin speaks ids, automation and sliders speak cell indices.
+/// `id_cells` is the [`id_cell_index`] of the editor's `ids`: whole-model
+/// edit dumps (the vendor-UI norm) route in O(batch), not O(batch×N).
 pub(crate) fn route_param_edits3(
     changes: Vec<(u32, f64)>,
-    ids: &[u32],
+    id_cells: &std::collections::HashMap<u32, usize>,
     params: &crate::vsthost::VstParams,
 ) {
     for (id, value) in changes {
-        if let Some(cell) = ids.iter().position(|x| *x == id) {
+        if let Some(&cell) = id_cells.get(&id) {
             params.set(cell, value as f32);
         }
     }
@@ -1676,10 +1697,12 @@ unsafe fn make_editor3(
         eprintln!("[vstedit3] {title}: view attached to {win:#x} ({w0}x{h0})");
     }
     EDITORS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    let id_cells = id_cell_index(&ids);
     Some(Editor3 {
         plugin: Some(plugin),
         fixed: None,
         ids,
+        id_cells,
         params,
         sr: sample_rate,
         d,
@@ -1729,7 +1752,7 @@ impl Editor3 {
                         let edits = plugin.get_parameter_changes();
                         if !edits.is_empty() {
                             self.edited.extend(edits.iter().map(|(id, _)| *id));
-                            route_param_edits3(edits, &self.ids, &self.params);
+                            route_param_edits3(edits, &self.id_cells, &self.params);
                             self.harvest.mark_edit();
                         }
                     }
@@ -1815,7 +1838,7 @@ impl Editor3 {
                         let edits = plugin.get_parameter_changes();
                         if !edits.is_empty() {
                             self.edited.extend(edits.iter().map(|(id, _)| *id));
-                            route_param_edits3(edits, &self.ids, &self.params);
+                            route_param_edits3(edits, &self.id_cells, &self.params);
                             self.harvest.mark_edit();
                         }
                     }
@@ -2901,8 +2924,9 @@ mod tests {
         ];
         let params = VstParams::new(&descs);
         let ids: Vec<u32> = descs.iter().map(|d| d.id).collect();
+        let id_cells = id_cell_index(&ids);
         let g0 = params.generation();
-        route_param_edits3(vec![(9, 0.42), (777, 0.5)], &ids, &params);
+        route_param_edits3(vec![(9, 0.42), (777, 0.5)], &id_cells, &params);
         assert_eq!(
             params.get(1).to_bits(),
             (0.42f32).to_bits(),
@@ -2915,12 +2939,77 @@ mod tests {
         );
         // Unknown ids alone: no cell moves, no generation churn.
         let g1 = params.generation();
-        route_param_edits3(vec![(12345, 0.9)], &ids, &params);
+        route_param_edits3(vec![(12345, 0.9)], &id_cells, &params);
         assert_eq!(
             params.generation(),
             g1,
             "unknown id must not churn the cells"
         );
+    }
+
+    /// v233 (OPT-R2 sweep #3): a WHOLE-MODEL dump through the editor
+    /// drain — the shape vendor UIs make on preset load / init broadcast
+    /// (module docs say exactly this) — must route every edit to its
+    /// exact cell and still drop the unknown id. The lookup is the
+    /// once-per-editor `id_cell_index`; the old per-edit
+    /// `ids.iter().position()` scan made this batch 8192×8192 cell
+    /// comparisons on the shared pump thread. Asserted behaviourally
+    /// (a flipped or half-built index breaks the per-cell asserts) —
+    /// timing pins flake under suite load, so none here.
+    #[test]
+    fn v233_route_edits3_full_dump_batch() {
+        use crate::vsthost::{VstParamDesc, VstParams};
+        let n = crate::vsthost::VST_MAX_PARAMS; // 8192: the param cap
+        let descs: Vec<VstParamDesc> = (0..n as u32)
+            .map(|i| VstParamDesc {
+                id: 1000 + i, // VST3 ids are arbitrary u32s, not cell indices
+                name: format!("p{i}"),
+                default: 0.0,
+                writable: true,
+                program_change: false,
+                ..Default::default()
+            })
+            .collect();
+        let params = VstParams::new(&descs);
+        let ids: Vec<u32> = descs.iter().map(|d| d.id).collect();
+        let id_cells = id_cell_index(&ids);
+        let g0 = params.generation();
+        let dump: Vec<(u32, f64)> = (0..n as u32)
+            .map(|cell| (1000 + cell, cell as f64 / n as f64))
+            .chain(std::iter::once((999_999, 0.75)))
+            .collect();
+        route_param_edits3(dump, &id_cells, &params);
+        for cell in 0..n {
+            assert_eq!(
+                params.get(cell).to_bits(),
+                ((cell as f64 / n as f64) as f32).to_bits(),
+                "dump edit for cell {cell} lost or misplaced"
+            );
+        }
+        assert!(params.generation() > g0, "dump must bump generation");
+    }
+
+    /// v233: the index must keep `Vec::position` semantics on duplicate
+    /// ids — FIRST occurrence wins. VST3 ids are unique per spec, but a
+    /// buggy plugin reporting a repeated id must never be re-targeted
+    /// into a later duplicate's cell.
+    #[test]
+    fn v233_route_edits3_dup_id_first_cell() {
+        use crate::vsthost::{VstParamDesc, VstParams};
+        let mk = |id: u32| VstParamDesc {
+            id,
+            name: "x".into(),
+            default: 0.0,
+            writable: true,
+            program_change: false,
+            ..Default::default()
+        };
+        let descs = [mk(7), mk(7), mk(9)];
+        let params = VstParams::new(&descs);
+        let ids: Vec<u32> = descs.iter().map(|d| d.id).collect();
+        route_param_edits3(vec![(7, 0.25)], &id_cell_index(&ids), &params);
+        assert_eq!(params.get(0).to_bits(), 0.25f32.to_bits(), "first cell wins");
+        assert_eq!(params.get(1).to_bits(), 0.0f32.to_bits(), "dup cell untouched");
     }
 
     /// Shared live gate for the VST3 editor pins.
