@@ -158,6 +158,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The master meter only does the heavy math while you watch it.**
+  Behind the scenes every frame ran the full loudness pipeline — LUFS
+  K-weighting over the whole master-output drain plus the spectrum's
+  FFT, 1024-point projection and smoothing — even when the MASTER OUT
+  panel was closed and nobody could see the numbers. That work now runs
+  only while the panel is on screen. The cheap half stays always-on:
+  the peak-holds keep moving and the clip LED still catches any
+  full-scale moment that happens with the panel closed. Accepted
+  trade-off (same reset class as a sample-rate change): integrated
+  loudness and the spectrum trace start fresh when you reopen the
+  panel.
 - **Selection highlighting stopped scanning the whole selection per
   primitive per frame.** Whether a grid clip — or a piano-roll note and
   its velocity bar — wears the selection treatment used to linearly
