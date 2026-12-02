@@ -25445,7 +25445,15 @@ fn dock_slot_rect(app: &App, idx: usize, edge: i16, pt: egui::Pos2, vp: egui::Re
 
     // Band limits: the top bar and the OTHER edges' live strips claim
     // band corners (the carried window's own old strip is excluded — it is
-    // about to vacate).
+    // about to vacate). v243: the inset order MUST match `side_frames`,
+    // which reserves edges 0,1,2,3 — LEFT/RIGHT wrappers claim their
+    // thickness FIRST and then span the full bar-to-bottom band (the
+    // bottom/top strips squeeze in BETWEEN them afterwards), while a
+    // bottom/top band is inset by BOTH side strips only. The old model
+    // also subtracted the bottom/top strips from a side band — that
+    // shortened the side prediction by the whole bottom-stack height
+    // (578 vs the real 805) and made the ghost disagree with the landing
+    // even after the v98 fair-share was mirrored.
     let mut top = vp.min.y + TOPBAR_H;
     let mut bot = vp.max.y;
     let mut left = vp.min.x;
@@ -25466,10 +25474,14 @@ fn dock_slot_rect(app: &App, idx: usize, edge: i16, pt: egui::Pos2, vp: egui::Re
             left += mem.map(|i| app.dock_rects[i][2]).fold(0.0f32, f32::max);
         } else if e == 1 {
             right -= mem.map(|i| app.dock_rects[i][2]).fold(0.0f32, f32::max);
-        } else if e == 3 {
-            top += mem.map(|i| app.dock_rects[i][3]).fold(0.0f32, f32::max);
-        } else {
-            bot -= mem.map(|i| app.dock_rects[i][3]).fold(0.0f32, f32::max);
+        } else if horiz {
+            // Only a bottom/top BAND is inset by the opposite horizontal
+            // edge — a side band runs the full height under this order.
+            if e == 3 {
+                top += mem.map(|i| app.dock_rects[i][3]).fold(0.0f32, f32::max);
+            } else {
+                bot -= mem.map(|i| app.dock_rects[i][3]).fold(0.0f32, f32::max);
+            }
         }
     }
     // Shared strip cross size (thickness): the wrapper takes the members'
@@ -25501,32 +25513,52 @@ fn dock_slot_rect(app: &App, idx: usize, edge: i16, pt: egui::Pos2, vp: egui::Re
     } else {
         thick_raw.min((right - left) * 0.6).max(24.0)
     };
-    // Along-band sizes: EXACTLY draw_docked_edge's fair-share loop — every
-    // non-final member asks for its recorded size capped at its share of
-    // what remains, the final member fills the rest.
+    // Along-band sizes: MIRRORS draw_docked_edge's v98 proportional
+    // fair-share ONE-for-ONE (v243): same wants source (recorded along,
+    // never-recorded members want the UNIFORM split — the old strip_def
+    // float footprint is not a share), same budget/scale, same per-member
+    // clamp. The pre-v243 equal-share cascade here disagreed with the
+    // landing on oversubscribed edges (~180px center off on the default
+    // right stack) — the ghost must show the slot you actually GET.
+    // v243_fairshare_mirror_source_law trips if the two drift apart again.
     let strip_len = (band_b - band_a).max(0.0);
+    let len = ids.len();
+    let wants: Vec<f32> = ids
+        .iter()
+        .map(|&i| {
+            let wr = win_rect(app, i);
+            let rec = if horiz { wr[2] } else { wr[3] };
+            if same_orient(i) && rec > 8.0 {
+                rec
+            } else {
+                strip_len / len as f32
+            }
+        })
+        .collect();
+    let sum: f32 = wants.iter().sum();
+    let budget = (strip_len - MIN_SHARE).max(len as f32 * 48.0);
+    let scale = if sum > budget && sum > 0.0 {
+        budget / sum
+    } else {
+        1.0
+    };
     let mut cur = band_a;
     let mut alloc = 0.0f32;
     let mut slot = (band_a, 0.0f32);
     for (k, &i) in ids.iter().enumerate() {
-        let sz = if k + 1 == ids.len() {
-            (strip_len - alloc).max(48.0)
+        let avail = (strip_len - alloc).max(0.0);
+        let sz = if k + 1 == len {
+            // The last member fills the rest (paint side: exact_size of the
+            // leftover, truncated to available).
+            avail
         } else {
-            let rec = {
-                let wr = win_rect(app, i);
-                if horiz {
-                    wr[2]
-                } else {
-                    wr[3]
-                }
-            };
-            let want = if same_orient(i) && rec > 8.0 {
-                rec
-            } else {
-                strip_def(i, edge)
-            };
-            let cap = ((strip_len - alloc) / (ids.len() - k) as f32).max(48.0);
-            want.min(cap).max(48.0)
+            let sized = (wants[k] * scale).max(48.0);
+            // The realized share of a fresh resizable panel (no cached
+            // PanelState — the dockw Id is salted by len, which changes on
+            // this very drop): clamp(sized, [min_size 20, max_along]) then
+            // truncate to available. sized >= 48 > 20, so min() carries it.
+            let max_along = (avail - MIN_SHARE * (len - 1 - k) as f32).max(48.0);
+            sized.min(max_along).min(avail)
         };
         if i == idx {
             slot = (cur, sz);
@@ -26768,6 +26800,13 @@ fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     remember_dock_size(ui, app, idx, ir.response.rect, false);
 }
 
+/// v182 (TS-026): ONE declaration (ts-028 audit: this was declared twice,
+/// byte-identical, inside the same painter's two edge branches).
+/// v243: hoisted from inside `draw_docked_edge` to module scope so the
+/// ghost predictor (`dock_slot_rect`) shares the SAME constant — the
+/// mirror is only exact if both sides read one value.
+const MIN_SHARE: f32 = 56.0;
+
 /// One docked edge. Several windows on the SAME edge must tile ALONG the
 /// edge (bottom: side by side; left/right: stacked vertically) — separate
 /// same-edge side panels would each claim their own thickness and together
@@ -26775,9 +26814,6 @@ fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize) {
 /// thickness) whose interior is split by nested opposite-orientation
 /// panels, each resizable along the edge and each owning one window.
 fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) {
-    // v182 (TS-026): ONE declaration (ts-028 audit: this was declared twice,
-    // byte-identical, inside the same painter's two edge branches).
-    const MIN_SHARE: f32 = 56.0;
     if ids.len() == 1 {
         draw_docked(ui, app, ids[0]);
         return;
@@ -81540,11 +81576,144 @@ mod tests {
         assert_eq!(dock_order(&app, 3), 0, "the mixer keeps the outer slot");
         assert!(app.dock_rects[0][2] > 8.0, "rack painted in its new slot");
         // The landed slot shares the ghost's X-band (the edge strip). Its
-        // ALONG extent differs from the preview: `dock_slot_rect` predates
-        // v98's proportional fair-share (its loop comment claims an
-        // equality the paint side moved away from) — a PRE-EXISTING
-        // looseness, flagged as a follow-up; the drop rank itself is
-        // asserted exactly above.
+        // ALONG extent matched the preview only since v243 — the ghost
+        // loop predates v98's proportional fair-share and disagreed by
+        // ~180px here; the ghost==landing invariant is pinned by name in
+        // v243_ghost_slot_equals_landing (same drag).
+    }
+
+    /// v243 (DOCK-GHOST-FAIRSHARE): the ghost slot IS the slot you get.
+    /// Same drag as v213_release_edge_reorders, onto the OVERSUBSCRIBED
+    /// default right stack (MIXER + MASTER OUT recorded taller than the
+    /// strip can hold). The ghost loop used to run the pre-v98 equal-share
+    /// cascade: it predicted 236.7..429.3 while the landing was
+    /// 398.2..626.7 — a preview 180px off. Now `dock_slot_rect` mirrors
+    /// the paint-side proportional fair-share exactly, so ghost and
+    /// landing agree on along-center (tol 10px) and extent (tol 24px:
+    /// dock_rects is the panel's INNER rect — a symmetric ~8px frame
+    /// margin per end keeps the center exact and shrinks the extent).
+    #[test]
+    fn v243_ghost_slot_equals_landing() {
+        let mut app = headless_app("v243ghostr");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            is_docked(&app, 0) && dock_edge(&app, 0) == 0,
+            "RACK starts docked left"
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let stack = (0..win_count(&app))
+            .filter(|i| {
+                *i != 0 && is_docked(&app, *i) && dock_edge(&app, *i) == 1
+                    && app.dock_rects[*i][2] > 8.0
+            })
+            .count();
+        assert!(stack >= 2, "default right stack = MIXER + MASTER OUT, got {stack}");
+        let h = app.dock_rects[0];
+        let from = egui::pos2(h[0] + 30.0, h[1] + 12.0);
+        frame(&mut app, &ctx, vec![moved(from)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
+        );
+        let dst = egui::pos2(1380.0, 300.0); // right snap band
+        frame(&mut app, &ctx, vec![moved(egui::pos2(700.0, 300.0))]);
+        frame(&mut app, &ctx, vec![moved(dst)]);
+        let (thick, _thin, _t) = v213_carry_probe(&mut app, &ctx, dst, "ASSET RACK");
+        assert_eq!(thick.len(), 1, "exactly one predicted slot: {thick:?}");
+        let g = thick[0];
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(dst, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            is_docked(&app, 0) && dock_edge(&app, 0) == 1 && dock_order(&app, 0) == 1,
+            "landed back in the right stack at rank 1"
+        );
+        let d = {
+            let r = app.dock_rects[0];
+            egui::Rect::from_min_max(
+                egui::pos2(r[0], r[1]),
+                egui::pos2(r[0] + r[2], r[1] + r[3]),
+            )
+        };
+        assert!(d.height() > 48.0, "landed slot painted: {d:?}");
+        let gc = (g.min.y + g.max.y) * 0.5;
+        let dc = (d.min.y + d.max.y) * 0.5;
+        // DIAG (kept): a failure must name both rects, not just the delta.
+        assert!(
+            (gc - dc).abs() < 10.0,
+            "ghost center {gc:.1} vs landed center {dc:.1}; ghost {g:?} landed {d:?}"
+        );
+        assert!(
+            (g.height() - d.height()).abs() < 24.0,
+            "ghost extent {} vs landed extent {} (frame margin tol); ghost {g:?} landed {d:?}",
+            g.height(),
+            d.height(),
+        );
+    }
+
+    /// v243 mirror law: the ghost's fair-share is only trustworthy while
+    /// it is the SAME code as the painter's. Five needles: the
+    /// proportional-scale formula must appear EXACTLY 3x in prod (the two
+    /// draw_docked_edge branches + the dock_slot_rect mirror); the ghost
+    /// keeps the uniform `strip_len / len` wants fallback exactly once (no
+    /// `strip_def` float footprint may leak back into the wants source);
+    /// `strip_def` stays only as the cross-thickness fallback; the
+    /// fresh-panel realized clamp chain appears exactly once; and the
+    /// band-inset orientation gate is present (side bands must NOT
+    /// subtract the bottom/top strips — `side_frames` reserves edges
+    /// 0,1,2,3, so side wrappers span the full bar-to-bottom band).
+    #[test]
+    fn v243_fairshare_mirror_source_law() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").unwrap_or(srcs.len())];
+        // Two-part concat: this pin's own literals can never match the
+        // needles even if a future edit ever scans them (whole-file or a
+        // moved `mod tests` anchor).
+        let scale_needle = concat!("let scale = if sum > budget && sum > ", "0.0 {");
+        assert_eq!(
+            prod.matches(scale_needle).count(),
+            3,
+            "fair-share scale must live in EXACTLY 3 homes: 2 draw_docked_edge \
+             branches + the dock_slot_rect mirror (ghost/paint drift)"
+        );
+        let ghost_fallback = concat!("strip_len / ", "len as f32");
+        assert_eq!(
+            prod.matches(ghost_fallback).count(),
+            1,
+            "the ghost wants-fallback must be the UNIFORM split, once"
+        );
+        assert_eq!(
+            prod.matches(concat!("strip_def(*i, ", "edge)")).count(),
+            1,
+            "strip_def stays ONLY as the cross-thickness fallback"
+        );
+        // The ghost must apply the per-member realized clamp chain, not a
+        // bare scaled want (the pre-v243 loop and any future half-mirror).
+        assert_eq!(
+            prod.matches(concat!("sized.min(max_along)", ".min(avail)")).count(),
+            1,
+            "the ghost must mirror the fresh-panel realized clamp once"
+        );
+        // The band inset must be orientation-gated: side bands span the
+        // full bar-to-bottom band (side_frames reserves edges 0,1,2,3).
+        assert_eq!(
+            prod.matches(concat!("} else if horiz ", "{")).count(),
+            1,
+            "side bands must NOT subtract the bottom/top strips (registration-order gate)"
+        );
+        assert!(
+            prod.contains(concat!("// Only a bottom/top BAND is ", "inset")),
+            "the orientation gate must sit at the bottom/top inset branch"
+        );
     }
 
     #[test]
