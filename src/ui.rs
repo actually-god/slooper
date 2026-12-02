@@ -2765,6 +2765,11 @@ fn xf_shape_preview(
     curve: u8,
     nodes: &[crate::xfcurve::XfNode],
 ) -> egui::Response {
+    // v234 (OPT-R2): mirror the engine's publish gate (§ 4) per paint:
+    // a non-finite custom table previews as the documented linear stub,
+    // so the shape shown always equals what the engine will play. One
+    // scan per paint — never per segment (the sweep's hot-path law).
+    let nodes = if crate::xfcurve::table_ok(nodes) { nodes } else { &[] };
     let resp = ui.allocate_response(egui::vec2(96.0, 26.0), egui::Sense::hover());
     let rect = resp.rect;
     let cv = crate::xfcurve::XfCurve::from_id(curve);
@@ -81576,6 +81581,28 @@ mod tests {
         let cfg = app.backend.engine.clip_xf_at(1);
         assert_eq!(cfg.id, crate::xfcurve::XF_CUSTOM_ID);
         assert_eq!(cfg.nodes.len(), 3, "publish resolves against loaded store");
+    }
+
+    /// v234 (OPT-R2) wiring (source-scan): the mini shape-preview gates
+    /// its node table ONCE per paint (mirroring the engine publish gate,
+    /// so the § 4 degrade law reaches the preview surface), and the UI
+    /// publishes the clip-xf table ONLY through the gated engine setter.
+    /// Needles concat-split (self-satisfaction law).
+    #[test]
+    fn v234_preview_gate_wiring() {
+        let src = include_str!("ui.rs");
+        let s = src.find(concat!("fn xf_shape_", "preview(")).expect("preview fn");
+        let body = &src[s..s + 1400];
+        assert_eq!(
+            body.matches(concat!("table_", "ok(nodes)")).count(),
+            1,
+            "xf_shape_preview must gate its node table once per paint"
+        );
+        assert_eq!(
+            src.matches(concat!(".set_clip_", "xf(")).count(),
+            1,
+            "the UI publishes clip-xf only through the gated engine setter"
+        );
     }
 
     /// AC4b: `track.solo` is a first-class value-bind target: a SWITCH
