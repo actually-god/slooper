@@ -383,6 +383,165 @@ pub(crate) fn rpn0_burst(ch: u8, range: u8) -> [[u8; 3]; 6] {
     ]
 }
 
+// --------------------------------------------- v242 single homes (OPT-R2) ---
+
+/// v242 (card t_48ccb303): the pending→deliver partition shared by
+/// `RtStageEntry::deliver_midi` and `claphost::fill_events` — a hand-copied
+/// cross-file twin before, so every law change had to land in both copies
+/// (the CLAP twin even paid a `.clone()` per kept message that the Copy
+/// `QueuedMidi` made unnecessary from the start).
+///
+/// Everything due before `end` moves into `deliver` (fed order, then a
+/// STABLE sort by position — the engine feeds offs before ons at the same
+/// sample and equal positions must keep that order); the rest compacts
+/// inside `pending`, fed order preserved. One pass, in place, no
+/// allocation: `deliver` is cleared, never destroyed, so its capacity
+/// persists across blocks (the v141 no-churn law).
+pub(crate) fn partition_due(
+    pending: &mut Vec<QueuedMidi>,
+    deliver: &mut Vec<QueuedMidi>,
+    end: i64,
+) {
+    deliver.clear();
+    let mut keep = 0usize;
+    for k in 0..pending.len() {
+        let q = pending[k];
+        if q.pos < end {
+            deliver.push(q);
+        } else {
+            pending[keep] = q;
+            keep += 1;
+        }
+    }
+    pending.truncate(keep);
+    deliver.sort_by_key(|q| q.pos);
+}
+
+/// v242 (card t_48ccb303): the single home of the v103+v167 pitch-bend
+/// currency law. Before this it existed in FOUR byte-equivalent copies —
+/// curve arm + roll arm each in `RtStageEntry::queue` and
+/// `claphost::queue_msg`, plus a block-head adopt-and-announce twin in each
+/// host's process loop — and v167's direct-currency patch had to touch
+/// every copy in lockstep (its comment blocks are the proof).
+///
+/// The law (engine bends are roll-space, ±12 st full scale — the midipat
+/// rule; plugins receive them rescaled to the track's RPN0-announced
+/// range):
+///
+/// * Roll arm: a bend (status 0xE0, data2 bit-7 clear) is [`bend_rescale`]d
+///   to the track range, and a channel whose RPN0 has not been announced
+///   since the last range change carries the [`rpn0_burst`] first.
+/// * Curve arm (v167 pbc-1): data2 bit-7 marks a DRAWN-CURVE bend in
+///   `curve_wire` currency (offset-binary, 0.004 st steps), not a wheel
+///   value. Roll law physically walls at ±12 st, so the curve first
+///   AUTO-WIDENS the announced range to ceil(|st|) capped 24 — clearing
+///   this channel's announce mask so the burst re-fires BEFORE the bend
+///   (the block-head adopt re-arms every other channel) — and the
+///   plugin-currency 14-bit value is pushed VERBATIM: no rescale, no ±12
+///   clamp. Legacy roll writers always mask data2 to 7 bits, so bit-7
+///   cannot collide with a wheel/lane bend.
+/// * Block-head adopt: a control-thread range change is adopted once per
+///   block and announced eagerly on ch0 (the "on init" burst of the first
+///   block after load, the "on change" burst of later diffs); the announce
+///   mask resets so other channels' reactive re-announce arms.
+pub(crate) struct BendMirror {
+    /// Entry-shared pitch-bend range: the control thread writes it via
+    /// `StageEntry::set_bend_range`; the RT thread reads it per block.
+    pub(crate) range: Arc<AtomicU8>,
+    /// Range the RT thread has adopted; u8::MAX until the first block
+    /// (forces the eager init announcement).
+    pub(crate) seen: u8,
+    /// Channels whose RPN0 was announced since the last range change —
+    /// a bend on a clear channel carries its own burst first.
+    pub(crate) announced: u16,
+}
+
+impl BendMirror {
+    pub(crate) fn new(range: Arc<AtomicU8>) -> Self {
+        BendMirror {
+            range,
+            seen: u8::MAX,
+            announced: 0,
+        }
+    }
+
+    /// Queue-side law: pass ONE channel-voice message through the currency
+    /// translation, pushing every resulting 3-byte message — an optional
+    /// [`rpn0_burst`] first, then the translated bend (or the untouched
+    /// message itself) — through `push`.
+    ///
+    /// Push contract (preserves each host's established overflow behavior):
+    /// return `false` only if the burst must STOP at the first rejected
+    /// message (the VST twin's old counted-then-`break` loop); a host that
+    /// counts overflows and keeps counting (CLAP) always returns `true`.
+    /// Either way the final bend message itself is still attempted once.
+    pub(crate) fn apply(&mut self, msg: [u8; 3], mut push: impl FnMut([u8; 3]) -> bool) {
+        if msg[0] & 0xF0 != 0xE0 {
+            push(msg);
+            return;
+        }
+        let raw = ((msg[2] as u16) << 7) | (msg[1] as u16);
+        if msg[2] & 0x80 != 0 {
+            // v167 curve arm (see the law on the struct).
+            let st = crate::audio::curve_wire_st(msg);
+            let need = st.abs().ceil().clamp(1.0, 24.0) as u8;
+            let cur = self.range.load(Ordering::Relaxed);
+            let r = cur.max(need);
+            if r > cur {
+                self.range.store(r, Ordering::Relaxed);
+            }
+            let bit = 1u16 << (msg[0] & 0x0F);
+            if r > cur || self.seen == u8::MAX || self.announced & bit == 0 {
+                self.announced &= !bit; // stale currency — re-arm
+                for b in rpn0_burst(msg[0] & 0x0F, r) {
+                    if !push(b) {
+                        break;
+                    }
+                }
+                self.announced |= bit;
+            }
+            let v = (8192.0 + (st * 8191.0 / r as f32).round()).clamp(1.0, 16383.0) as u16;
+            push([msg[0], (v & 0x7F) as u8, ((v >> 7) & 0x7F) as u8]);
+            return;
+        }
+        // v103 roll arm.
+        let r = self.range.load(Ordering::Relaxed);
+        let bit = 1u16 << (msg[0] & 0x0F);
+        if self.seen == u8::MAX || self.announced & bit == 0 {
+            for b in rpn0_burst(msg[0] & 0x0F, r) {
+                if !push(b) {
+                    break;
+                }
+            }
+            self.announced |= bit;
+        }
+        let v = bend_rescale(raw, r);
+        push([msg[0], (v & 0x7F) as u8, ((v >> 7) & 0x7F) as u8]);
+    }
+
+    /// Block-head adopt-and-announce (see the law on the struct): when the
+    /// shared range differs from `seen`, push the ch0 [`rpn0_burst`] and
+    /// re-arm the mask. `push` follows [`Self::apply`]'s contract — the VST
+    /// twin's old loop stopped WITHOUT counting (returns false on overflow),
+    /// the CLAP twin counted every message (always returns true).
+    pub(crate) fn adopt(&mut self, mut push: impl FnMut([u8; 3]) -> bool) {
+        let br = self.range.load(Ordering::Relaxed);
+        if br == self.seen {
+            return;
+        }
+        if self.seen != u8::MAX {
+            self.announced = 0;
+        }
+        for m in rpn0_burst(0, br) {
+            if !push(m) {
+                break;
+            }
+        }
+        self.announced |= 1; // ch0 just got it
+        self.seen = br;
+    }
+}
+
 impl StageEntry for RtStageEntry {
     fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
@@ -2370,10 +2529,13 @@ enum Backend {
 /// One queued channel-voice message with its position on the input sample
 /// stream (the plugin receives it `pos - block_start` samples into the
 /// internal block it lands in). v33: sample-exact event delivery.
+/// v242 (card t_48ccb303): the SINGLE shared type — `claphost` imports it;
+/// its `QueuedMsg` twin (Clone-only, partition paid `.clone()` per kept
+/// message on the RT path) is gone.
 #[derive(Clone, Copy)]
-struct QueuedMidi {
-    m: [u8; 3],
-    pos: i64,
+pub(crate) struct QueuedMidi {
+    pub(crate) m: [u8; 3],
+    pub(crate) pos: i64,
 }
 
 /// Soft cap of the pending-MIDI queue. Sized far above the worst case the
@@ -2448,14 +2610,10 @@ struct RtState {
     /// them). Grows once to the largest block, never shrinks — same
     /// amortized, no-steady-state-alloc doctrine as `ev_pool`.
     ev_batch: Vec<*mut vst2::api::Event>,
-    /// v103: entry-shared pitch-bend range (UI writes via set_bend_range).
-    bend_range: Arc<AtomicU8>,
-    /// Range the RT thread has adopted; u8::MAX until the first block
-    /// (forces the eager init announcement).
-    bend_seen: u8,
-    /// Channels whose RPN0 was announced since the last range change —
-    /// a bend on a clear channel carries its own burst first (queue hook).
-    bend_announced: u16,
+    /// v103+v242 (card t_48ccb303): the bend-currency law state — the single
+    /// home [`BendMirror`] (control writes the shared range via
+    /// set_bend_range; the RT adopts per block — see BendMirror::seen).
+    bend: BendMirror,
     errors: u32,
 }
 
@@ -2518,7 +2676,7 @@ pub struct RtStageEntry {
     dead: AtomicBool,
     /// v103 (card t_62c5a14e): per-track pitch-bend range shared with the
     /// RT state (control thread writes via set_bend_range; the RT adopts
-    /// it per block — see RtState::bend_seen).
+    /// it per block — see BendMirror::seen).
     bend_range: Arc<AtomicU8>,
 }
 
@@ -3254,9 +3412,7 @@ fn assemble(
         midi_drops: midi_drops.clone(),
         ev_pool: Vec::new(),
         ev_batch: Vec::new(),
-        bend_range: bend_range.clone(),
-        bend_seen: u8::MAX,
-        bend_announced: 0,
+        bend: BendMirror::new(bend_range.clone()),
         errors: 0,
     };
     RtStageEntry {
@@ -3979,73 +4135,26 @@ impl RtStageEntry {
     fn queue(s: &mut RtState, msg: [u8; 3], pos: i64) {
         // v103: ONE choke point for every feed (feed_midi, process_with_midi
         // — pattern render, live port, audition copies, offline export), so
-        // the bend-currency translation cannot drift per call site. Engine
-        // bends are roll-space (±12 st full scale, midipat law); the plugin
-        // channel receives them rescaled to the track's bend range, and
-        // RPN0 announces that range BEFORE the first bend of every channel
-        // (and eagerly for ch0 at init / range change, see process_inner).
-        if msg[0] & 0xF0 == 0xE0 {
-            let raw = ((msg[2] as u16) << 7) | (msg[1] as u16);
-            // v167 (pbc-1, card t_879a77ef): DIRECT-CURRENCY bend — d2
-            // bit-7 set means the 14-bit payload is a DRAWN-CURVE bend in
-            // `curve_wire` currency (offset-binary, 0.004 st steps), NOT a
-            // roll-space wheel value. Roll law physically walls at ±12 st
-            // (see bend_rescale), so the curve first AUTO-WIDENS the
-            // announced RPN0 range to ceil(|st|) capped 24 (clearing this
-            // channel's announce mask so RPN0 re-fires BEFORE the bend;
-            // the block-head adopt then re-arms every other channel), and
-            // the plugin-currency 14-bit value is pushed VERBATIM — no
-            // rescale, no ±12 clamp. Legacy roll writers always mask d2
-            // to 7 bits, so bit-7 cannot collide with a wheel/lane bend.
-            if msg[2] & 0x80 != 0 {
-                let st = crate::audio::curve_wire_st(msg);
-                let need = st.abs().ceil().clamp(1.0, 24.0) as u8;
-                let cur = s.bend_range.load(Ordering::Relaxed);
-                let r = cur.max(need);
-                if r > cur {
-                    s.bend_range.store(r, Ordering::Relaxed);
-                }
-                let bit = 1u16 << (msg[0] & 0x0F);
-                if r > cur || s.bend_seen == u8::MAX || s.bend_announced & bit == 0 {
-                    s.bend_announced &= !bit; // stale currency — re-arm
-                    for b in rpn0_burst(msg[0] & 0x0F, r) {
-                        if s.pending_midi.len() >= MIDI_QUEUE_CAP {
-                            s.midi_drops.fetch_add(1, Ordering::Relaxed);
-                            break;
-                        }
-                        s.pending_midi.push(QueuedMidi { m: b, pos });
-                    }
-                    s.bend_announced |= bit;
-                }
-                let v = (8192.0 + (st * 8191.0 / r as f32).round()).clamp(1.0, 16383.0) as u16;
-                return Self::push_q(s, [msg[0], (v & 0x7F) as u8, ((v >> 7) & 0x7F) as u8], pos);
+        // the bend-currency translation cannot drift per call site. v242
+        // (card t_48ccb303): the law ITSELF has one home too — BendMirror::
+        // apply (see the law docs on the struct), shared with
+        // claphost::queue_msg; the false-return below keeps this twin's
+        // historic counted-then-stop burst behavior exactly.
+        let RtState {
+            bend,
+            pending_midi,
+            midi_drops,
+            ..
+        } = s;
+        bend.apply(msg, |m| {
+            if pending_midi.len() >= MIDI_QUEUE_CAP {
+                midi_drops.fetch_add(1, Ordering::Relaxed);
+                false
+            } else {
+                pending_midi.push(QueuedMidi { m, pos });
+                true
             }
-            let r = s.bend_range.load(Ordering::Relaxed);
-            let bit = 1u16 << (msg[0] & 0x0F);
-            if s.bend_seen == u8::MAX || s.bend_announced & bit == 0 {
-                for b in rpn0_burst(msg[0] & 0x0F, r) {
-                    if s.pending_midi.len() >= MIDI_QUEUE_CAP {
-                        s.midi_drops.fetch_add(1, Ordering::Relaxed);
-                        break;
-                    }
-                    s.pending_midi.push(QueuedMidi { m: b, pos });
-                }
-                s.bend_announced |= bit;
-            }
-            let v = bend_rescale(raw, r);
-            let m = [msg[0], (v & 0x7F) as u8, ((v >> 7) & 0x7F) as u8];
-            return Self::push_q(s, m, pos);
-        }
-        Self::push_q(s, msg, pos)
-    }
-
-    fn push_q(s: &mut RtState, m: [u8; 3], pos: i64) {
-        if s.pending_midi.len() < MIDI_QUEUE_CAP {
-            s.pending_midi.push(QueuedMidi { m, pos });
-        } else {
-            s.midi_drops
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        });
     }
 
     /// Note on (channel 0-15). Audio thread only.
@@ -4177,20 +4286,25 @@ impl RtStageEntry {
             // eagerly on ch0 at the block head (first block after load =
             // the "on init" burst; later diffs = the "on change" burst).
             // Other channels re-announce reactively on their next bend
-            // (queue hook — the mask reset here is what arms that).
-            let br = s.bend_range.load(Ordering::Relaxed);
-            if br != s.bend_seen {
-                if s.bend_seen != u8::MAX {
-                    s.bend_announced = 0;
-                }
-                for m in rpn0_burst(0, br) {
-                    if s.pending_midi.len() >= MIDI_QUEUE_CAP {
-                        break;
+            // (queue hook — the mask reset here is what arms that). v242
+            // (card t_48ccb303): the law is the single home BendMirror::
+            // adopt; the false-return keeps this twin's historic stop-with-
+            // out-counting overflow behavior.
+            let bpos = s.abs_processed;
+            {
+                let RtState {
+                    bend,
+                    pending_midi,
+                    ..
+                } = s;
+                bend.adopt(|m| {
+                    if pending_midi.len() >= MIDI_QUEUE_CAP {
+                        false
+                    } else {
+                        pending_midi.push(QueuedMidi { m, pos: bpos });
+                        true
                     }
-                    s.pending_midi.push(QueuedMidi { m, pos: s.abs_processed });
-                }
-                s.bend_announced |= 1; // ch0 just got it
-                s.bend_seen = br;
+                });
             }
             // v33: deliver this block's due events FIRST — with their true
             // offset inside this block (see `deliver_midi`) — then render.
@@ -4265,26 +4379,15 @@ impl RtStageEntry {
         }
         let start = s.abs_processed;
         let end = start + VST_BLOCK as i64;
-        // Partition in one pass: due events go to `deliver`, later ones
-        // stay queued in fed order (no alloc, no realloc on the RT thread).
-        s.deliver.clear();
-        let mut keep = 0usize;
-        for k in 0..s.pending_midi.len() {
-            let q = s.pending_midi[k];
-            if q.pos < end {
-                s.deliver.push(q);
-            } else {
-                s.pending_midi[keep] = q;
-                keep += 1;
-            }
-        }
-        s.pending_midi.truncate(keep);
+        // v242 (card t_48ccb303): the one-pass partition (due → `deliver`,
+        // fed order; rest stays queued, fed order) plus the stable position
+        // sort live in the SINGLE home `partition_due`, shared with
+        // claphost::fill_events — no alloc, no realloc on the RT thread
+        // (the field is cleared, never destroyed: v141 no-churn law).
+        partition_due(&mut s.pending_midi, &mut s.deliver, end);
         if s.deliver.is_empty() {
             return;
         }
-        // Stable sort on position: the engine feeds offs before ons at the
-        // same sample, and equal positions must keep that order.
-        s.deliver.sort_by_key(|q| q.pos);
         // Destructure so the delivery loops below may touch `deliver`,
         // `ev_pool`, `ev_batch` and `backend` as disjoint fields at once.
         let RtState {
@@ -8377,5 +8480,369 @@ mod tests {
         }
         r.block(); // 5th attempt: exhaustion lands here (pin C proves the count)
         assert!(r.rt().midi_drops() > 0, "budget is finite in every episode");
+    }
+
+    // ---- v242 (card t_48ccb303): single-home tripwire laws --------------------
+    //
+    // Source laws for the two OPT-R2 dup classes (bend-currency law FOUR arms,
+    // and the pending→deliver partition twin): each must have exactly ONE
+    // implementation in this module, and BOTH hosts must route through it.
+    // Needles are assembled at RUN time (format!) so this module's own bytes
+    // never contain a matchable needle (vacuity guard, same-file scan), and
+    // every scan runs over comment-stripped CODE (the law's doc comments
+    // legitimately NAME the APIs).
+
+    /// PROD code only (everything before this module's header), comments
+    /// stripped. The header strings can only match at column 0 — comment
+    /// prose is indented or `//`-prefixed, so it cannot collide.
+    fn v242_prod_vst(src: &str) -> String {
+        let at = src
+            .find("\nmod tests {")
+            .expect("vsthost tests mod header");
+        src[..at]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn v242_prod_clap(src: &str) -> String {
+        let at = src
+            .find("\npub(crate) mod tests {")
+            .expect("claphost tests mod header");
+        src[..at]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn v242_bend_law_single_home() {
+        let vst = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
+        let clap = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/claphost.rs"));
+        let vcode = v242_prod_vst(vst);
+        let ccode = v242_prod_clap(clap);
+        let cw = format!("curve_{}_st", "wire");
+        let brs = format!("bend_{}", "rescale");
+        let rpn = format!("rpn0_{}", "burst");
+        // POSITIVE: the law primitives live in the shared home bodies.
+        let apply = v227_fn_body(&vcode, "fn apply(");
+        for needle in [&cw, &brs, &rpn] {
+            assert!(
+                apply.contains(needle),
+                "v242: BendMirror::apply must hold {needle} — the queue-side currency \
+                 law (v103 roll arm + v167 curve arm) has exactly ONE home"
+            );
+        }
+        let adopt = v227_fn_body(&vcode, "fn adopt(");
+        assert!(
+            adopt.contains(&rpn),
+            "v242: BendMirror::adopt must hold the block-head announce burst — the \
+             adopt-and-announce loop was a per-host twin for 40 versions"
+        );
+        // POSITIVE: both hosts call the home (queue seam + process loop).
+        assert_eq!(vcode.matches("bend.apply(").count(), 1, "v242: vsthost::queue must delegate exactly once");
+        assert_eq!(vcode.matches("bend.adopt(").count(), 1, "v242: vsthost process loop must adopt exactly once per block via the home");
+        assert_eq!(ccode.matches("bend.apply(").count(), 1, "v242: claphost::queue_msg must delegate exactly once");
+        assert_eq!(ccode.matches("bend.adopt(").count(), 1, "v242: claphost process loop must adopt via the home");
+        // NEGATIVE: no law primitive may return to a per-host seam.
+        for (file, body) in [
+            ("vsthost::queue", v227_fn_body(&vcode, "fn queue(")),
+            ("vsthost::deliver_midi", v227_fn_body(&vcode, "fn deliver_midi")),
+            ("claphost::queue_msg", v227_fn_body(&ccode, "fn queue_msg")),
+            ("claphost::fill_events", v227_fn_body(&ccode, "fn fill_events")),
+        ] {
+            for needle in [&cw, &brs, &rpn] {
+                assert!(
+                    !body.contains(needle),
+                    "v242: {file} must not contain {needle} — a re-inlined law copy \
+                     here is exactly the drift class (v167 patched FOUR copies) this \
+                     single home exists to end"
+                );
+            }
+        }
+        // NEGATIVE: the mirror STATE must never re-per-host either (was three
+        // copied fields in each RtState).
+        for (file, code) in [("vsthost", &vcode), ("claphost", &ccode)] {
+            for field in ["bend_seen", "bend_announced"] {
+                assert_eq!(
+                    code.matches(field).count(),
+                    0,
+                    "v242: {file} prod code must not reference {field} — the mirror \
+                     state lives only inside BendMirror"
+                );
+            }
+        }
+        // POSITIVE: both RtStates embed the mirror; one struct definition.
+        assert!(vcode.contains("bend: BendMirror"), "v242: vsthost RtState must embed the mirror");
+        assert!(ccode.contains("bend: BendMirror"), "v242: claphost RtState must embed the mirror");
+        assert_eq!(
+            vcode.matches("pub(crate) struct BendMirror").count(),
+            1,
+            "v242: exactly one BendMirror definition"
+        );
+        // NEGATIVE: claphost prod code must hold ZERO law primitives — it
+        // rides the import (precedent: it already imported the primitives).
+        for needle in [&cw, &brs, &rpn] {
+            assert_eq!(
+                ccode.matches(needle.as_str()).count(),
+                0,
+                "v242: claphost prod must not call {needle} directly anymore — \
+                 BendMirror is the single home"
+            );
+        }
+    }
+
+    #[test]
+    fn v242_partition_single_home() {
+        let vst = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
+        let clap = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/claphost.rs"));
+        let vcode = v242_prod_vst(vst);
+        let ccode = v242_prod_clap(clap);
+        let pd = format!("partition_{}", "due");
+        // POSITIVE: each caller calls the home exactly once, on its own
+        // persistent fields (v141 churn law stays with the fields).
+        let dm = v227_fn_body(&vcode, "fn deliver_midi");
+        let fe = v227_fn_body(&ccode, "fn fill_events");
+        assert_eq!(
+            dm.matches(&format!("{}(&mut s.pending_midi", pd)).count(),
+            1,
+            "v242: deliver_midi must partition via the single home"
+        );
+        assert_eq!(
+            fe.matches(&format!("{}(&mut s.pending", pd)).count(),
+            1,
+            "v242: fill_events must partition via the single home"
+        );
+        // NEGATIVE: no inline compaction survives in any caller.
+        let keep = format!("keep {} 1", "+=");
+        for (f, body) in [("deliver_midi", &dm), ("fill_events", &fe)] {
+            assert!(
+                !body.contains(&keep),
+                "v242: {f} must not carry an inline keep-compaction loop — \
+                 partition_due is the single home"
+            );
+        }
+        // POSITIVE: the helper holds the whole law: clear, compaction,
+        // truncate, stable sort.
+        let help = v227_fn_body(&vcode, &format!("fn {}(", pd));
+        assert!(help.contains(&format!("deliver.{}()", "clear")), "v242: the home must clear (not destroy) deliver — capacity persists");
+        assert!(help.contains(&keep), "v242: the home must own the one-pass compaction");
+        assert!(help.contains(&format!("pending.{}(keep)", "truncate")), "v242: the home must truncate the compaction tail");
+        assert!(help.contains(&format!("deliver.sort_{}_key", "by")), "v242: the home must keep the STABLE position sort");
+        // NEGATIVE: the RT partition must never pay clones again (the CLAP
+        // twin's regression class — QueuedMidi is Copy).
+        assert!(
+            !help.contains(&format!("{}.clone()", "pending")) && !help.contains(".clone()"),
+            "v242: partition_due must COPY the Copy fields — an RT-path clone is \
+             the exact regression the twin paid"
+        );
+        // POSITIVE: one queued-message type for both hosts.
+        assert_eq!(
+            vcode.matches("pub(crate) struct QueuedMidi").count(),
+            1,
+            "v242: exactly one queued-message struct"
+        );
+        assert!(
+            !ccode.contains(&format!("struct Queued{}", "Msg")),
+            "v242: the claphost twin struct must stay gone"
+        );
+        assert!(
+            ccode.contains("QueuedMidi"),
+            "v242: claphost must import the shared QueuedMidi"
+        );
+    }
+
+    // ------------------------------------------------ v242 behavior pins ---
+
+    #[test]
+    fn v242_bend_mirror_roll_announce_once() {
+        let mut bm = BendMirror::new(Arc::new(AtomicU8::new(2)));
+        let mut got: Vec<[u8; 3]> = Vec::new();
+        // Pre-first-block (seen == u8::MAX): EVERY bend re-announces — the
+        // old condition gated on `seen == MAX ||` as well as the mask.
+        bm.apply([0xE0, 0x40, 0x41], |q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(got.len(), 7, "RPN0 burst (6) + the bend");
+        assert_eq!(&got[..6], &rpn0_burst(0, 2)[..]);
+        // Block head adopt: seen = 2, ch0 armed.
+        got.clear();
+        bm.adopt(|q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(&got[..], &rpn0_burst(0, 2)[..]);
+        assert_eq!(bm.seen, 2);
+        // ch0 bend after adopt: mask armed → bend only, roll-rescaled.
+        got.clear();
+        bm.apply([0xE0, 0x40, 0x41], |q| {
+            got.push(q);
+            true
+        });
+        let raw: u16 = (0x41 << 7) | 0x40;
+        let v = bend_rescale(raw, 2);
+        assert_eq!(&got[..], &[[0xE0u8, (v & 0x7F) as u8, ((v >> 7) & 0x7F) as u8]][..]);
+        // ch1 first bend: new channel → its own burst precedes.
+        got.clear();
+        bm.apply([0xE1, 0x40, 0x41], |q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(got.len(), 7);
+        assert_eq!(&got[..6], &rpn0_burst(1, 2)[..]);
+        // Non-bend messages travel untouched.
+        got.clear();
+        bm.apply([0x90, 60, 100], |q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(&got[..], &[[0x90u8, 60, 100]][..]);
+    }
+
+    #[test]
+    fn v242_bend_mirror_curve_widens_no_rescale() {
+        let range = Arc::new(AtomicU8::new(2));
+        let mut bm = BendMirror::new(range.clone());
+        let mut got: Vec<[u8; 3]> = Vec::new();
+        // Adopt first, so seen == 2 and the ch0 mask are ARMED — only the
+        // v167 widen trigger may then fire another announcement.
+        bm.adopt(|q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(bm.announced, 1);
+        got.clear();
+        // Drawn +5.5 st: raw-8192 = 5.5/0.004 = 1375 → raw 9567 → d1 95,
+        // d2 74 | bit-7 = 202.
+        bm.apply([0xE0, 95, 202], |q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(range.load(Ordering::Relaxed), 6, "curve auto-widens to ceil(|st|)");
+        assert_eq!(got.len(), 7, "widen re-arms the channel: the burst must precede the bend");
+        assert_eq!(&got[..6], &rpn0_burst(0, 6)[..]);
+        // Plugin currency pushed VERBATIM: v = 8192 + round(5.5*8191/6) = 15700
+        // (a roll rescale would wall at ±12 st and land elsewhere).
+        assert_eq!(got[6], [0xE0, 84, 122]);
+        // Shallower curve (+1.5 st, raw 8567 → d1 119, d2 66|0x80=194):
+        // NO widen (bump-only), mask armed → NO burst, value in R=6 currency.
+        got.clear();
+        bm.apply([0xE0, 119, 194], |q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(range.load(Ordering::Relaxed), 6, "bump-only: never shrinks");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0], [0xE0, 0, 80], "8192 + round(1.5*8191/6) = 10240");
+        // Cap at 24: raw 16383 = +32.764 st → need = min(ceil, 24).
+        got.clear();
+        bm.apply([0xE0, 127, 255], |q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(range.load(Ordering::Relaxed), 24, "widen caps at 24");
+        assert_eq!(bm.announced & 1, 1, "the re-widen cleared and re-armed the channel mask");
+        assert_eq!(got[0], [0xB0, 101, 0], "and re-fired the burst first");
+    }
+
+    #[test]
+    fn v242_bend_mirror_adopt_resets_mask() {
+        let range = Arc::new(AtomicU8::new(2));
+        let mut bm = BendMirror::new(range.clone());
+        let mut got: Vec<[u8; 3]> = Vec::new();
+        bm.adopt(|q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(&got[..], &rpn0_burst(0, 2)[..]);
+        assert_eq!(bm.seen, 2);
+        assert_eq!(bm.announced, 0b1);
+        // ch3's bend arms its mask bit (burst precedes).
+        got.clear();
+        bm.apply([0xE3, 0x40, 0x41], |q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(got.len(), 7);
+        assert_eq!(bm.announced, 0b1001);
+        // Control changes the range → next adopt re-announces ch0 and
+        // re-arms every other channel (that reset is what arms the queue hook).
+        range.store(5, Ordering::Relaxed);
+        got.clear();
+        bm.adopt(|q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(&got[..], &rpn0_burst(0, 5)[..]);
+        assert_eq!(bm.announced, 0b1, "every other channel re-arms after a range change");
+        assert_eq!(bm.seen, 5);
+        // Same range → NO-OP (no burst storm per block).
+        got.clear();
+        bm.adopt(|q| {
+            got.push(q);
+            true
+        });
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn v242_bend_mirror_push_stop() {
+        // VST-host style burst stop: refuse everything after 3 accepted pushes.
+        let mut bm = BendMirror::new(Arc::new(AtomicU8::new(2)));
+        let mut n = 0u32;
+        bm.apply([0xE0, 0x40, 0x41], |_| {
+            n += 1;
+            n < 4
+        });
+        assert_eq!(
+            n, 5,
+            "the burst must stop at the first refusal, but the final bend \
+             attempt must STILL fire once (old push_q behavior for the bend itself)"
+        );
+        assert_ne!(
+            bm.announced & 1,
+            0,
+            "a truncated burst must still arm the mask (old lockstep behavior)"
+        );
+        // CLAP-host style count-everything: always true → all 7 attempted.
+        let mut bm2 = BendMirror::new(Arc::new(AtomicU8::new(2)));
+        let mut n2 = 0u32;
+        bm2.apply([0xE0, 0x40, 0x41], |_| {
+            n2 += 1;
+            true
+        });
+        assert_eq!(n2, 7);
+    }
+
+    #[test]
+    fn v242_partition_due_order() {
+        let q = |tag: u8, pos: i64| QueuedMidi { m: [tag, 1, 2], pos };
+        let mut pending = vec![q(1, 5), q(2, 3), q(3, 3), q(4, 1), q(5, 7)];
+        let mut deliver = vec![q(9, 9)]; // must be CLEARED, not appended to
+        partition_due(&mut pending, &mut deliver, 4);
+        // Due (pos < 4): tags 4(1), 2(3), 3(3) — STABLE: tag 2 before tag 3
+        // (engine feeds offs before ons at the same sample).
+        assert_eq!(
+            deliver.iter().map(|x| x.m[0]).collect::<Vec<_>>(),
+            vec![4, 2, 3],
+            "stable position sort must preserve fed order at equal positions"
+        );
+        assert_eq!(
+            pending.iter().map(|x| (x.m[0], x.pos)).collect::<Vec<_>>(),
+            vec![(1, 5), (5, 7)],
+            "kept messages compact in fed order"
+        );
+        // v141 no-churn: capacity persists across blocks (cleared, not destroyed).
+        let cap = deliver.capacity();
+        partition_due(&mut pending, &mut deliver, 4);
+        assert!(deliver.is_empty());
+        assert_eq!(deliver.capacity(), cap, "deliver is cleared, never destroyed");
+        // Nothing due → pending untouched.
+        partition_due(&mut pending, &mut deliver, 1);
+        assert_eq!(pending.len(), 2);
+        assert!(deliver.is_empty());
     }
 }
