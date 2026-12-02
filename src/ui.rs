@@ -2557,6 +2557,16 @@ pub struct App {
     meter_calc_at: std::time::Instant,
     meter_i: Option<f64>,
     meter_lra: Option<f64>,
+    /// v249 (card t_0ebc1af5): true while the surface that READS the
+    /// master meter's LUFS/spectrum output painted — `master_out_body` is
+    /// its only consumer and sets this during paint; `ui_root` resets the
+    /// flag every paint pass. The `logic` pump skips the expensive work
+    /// (LUFS K-weighting + `Spectrum::refresh` FFT/projection/smoothing +
+    /// the integrated snapshot) when false, but ALWAYS keeps the cheap
+    /// peak/clip ballistics live. Accepted cold-start contract: integrated
+    /// LUFS and the spectrum trace restart on reopen — the same reset
+    /// v131 already performs on a sample-rate change.
+    meter_live: bool,
     auto_edit: Option<Box<AutoEdit>>,
     /// v0.15: bindings picked as automation-manager record sources
     /// (action slot + bind). While the manager is open these are MUTED in
@@ -3402,6 +3412,7 @@ impl App {
             meter_calc_at: std::time::Instant::now(),
             meter_i: None,
             meter_lra: None,
+            meter_live: false,
             auto_edit: None,
             auto_mgr_rec: Vec::new(),
             auto_pick_open: false,
@@ -11424,6 +11435,10 @@ impl App {
     /// neither; a very narrow body keeps only momentary + integrated.
     /// Every readout is the LIVE master output.
     fn master_out_body(&mut self, ui: &mut egui::Ui) {
+        // v249 (card t_0ebc1af5): this body is the ONE consumer of the
+        // master meter's LUFS + spectrum output — painting it is the
+        // signal that arms the `logic` pump's expensive pass.
+        self.meter_live = true;
         let wide = ui.available_width() >= 470.0;
         // Below this width the LUFS column keeps only the two numbers the
         // user actually watches (momentary + integrated).
@@ -22563,17 +22578,34 @@ impl eframe::App for App {
         if self.sample_rate > 0 {
             self.ensure_meter_state();
             if let Some(ms) = self.meter_state.as_mut() {
+                // v249 (card t_0ebc1af5): the expensive pump (LUFS
+                // K-weighting over the whole drain + `Spectrum::refresh`
+                // FFT/1024-pt projection/2× smoothing + the integrated
+                // snapshot) runs only while a consumer painted —
+                // `master_out_body` is the only one. The peak scan and
+                // tick ballistics stay ALWAYS on: the clip latch and
+                // peak-holds must read correctly after the window spent
+                // minutes closed. Accepted contract: integrated LUFS and
+                // the spectrum trace cold-start on reopen (same class as
+                // v131's rate-replace reset).
+                let live = self.meter_live;
                 let n = self.backend.meter.drain(&mut self.meter_drain, 4_800);
                 if n > 0 {
-                    ms.feed(&self.meter_drain);
+                    if live {
+                        ms.feed(&self.meter_drain);
+                    } else {
+                        ms.feed_peak(&self.meter_drain);
+                    }
                 }
-                ms.refresh_display(2.5); // v163: bins + display projection, once
+                if live {
+                    ms.refresh_display(2.5); // v163: bins + display projection, once
+                    if self.meter_calc_at.elapsed().as_millis() >= 250 {
+                        self.meter_calc_at = std::time::Instant::now();
+                        self.meter_i = ms.lufs.integrated();
+                        self.meter_lra = ms.lufs.lra();
+                    }
+                }
                 ms.tick();
-                if self.meter_calc_at.elapsed().as_millis() >= 250 {
-                    self.meter_calc_at = std::time::Instant::now();
-                    self.meter_i = ms.lufs.integrated();
-                    self.meter_lra = ms.lufs.lra();
-                }
             }
         }
 
@@ -22617,6 +22649,10 @@ impl App {
     /// headless tests can drive the real widget tree (panels, DnD, mixer)
     /// through `egui::Context::run` without an eframe frame.
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
+        // v249 (card t_0ebc1af5): paint-pass reset of the meter-pump
+        // visibility flag — surfaces that need the expensive pump
+        // re-arm it as they paint (master_out_body).
+        self.meter_live = false;
         // v172 (edo-3): install pending notation font packs BEFORE anything
         // in this frame can lay out text — a pack family FontId may only be
         // referenced once egui knows the family (edo-3 ordering law; both
@@ -53301,6 +53337,11 @@ mod tests {
         clear_canvas(&mut app);
         app.sample_rate = 48_000;
         let mut f = eframe::Frame::_new_kittest();
+        // v249 (card t_0ebc1af5) contract change: the expensive pump runs
+        // only while the MASTER OUT body paints (the sole LUFS/spectrum
+        // consumer), so the pin must PAINT one frame before the pump loop
+        // — `frame()` drives ui_root, and MASTER OUT is open by default.
+        frame(&mut app, &ctx, vec![]);
         // Two 1-second blocks of -20 dBFS 1 kHz stereo, drained between
         // (the ring holds 1.36 s; integrated needs ~1.6 s total).
         let mut blk = Vec::with_capacity(2 * 48_000);
@@ -72192,6 +72233,163 @@ mod tests {
         assert_eq!(
             nold, 0,
             "bare is-none creation guard must not return, saw {nold}"
+        );
+    }
+
+    /// v249 (card t_0ebc1af5) NEG: with no consumer surface EVER painted,
+    /// the pump must accumulate NOTHING for LUFS/spectrum — the cheap
+    /// peak half of `feed` runs, but the integrated stays None and the
+    /// display projection stays empty even after the exact drive that
+    /// activates the pump (see `v249_meter_pump_activated_by_master_out_paint`
+    /// — same ring writes, same pump loops, minus the one painted frame).
+    /// Pre-v249 the identical drive produced integrated ≈ -20 + a filled
+    /// 1024-pt projection every frame.
+    #[test]
+    fn v249_meter_pump_gates_expensive_work_when_closed() {
+        use eframe::App as _;
+        let mut app = headless_app("v249gate-off");
+        let ctx = egui::Context::default();
+        let mut f = eframe::Frame::_new_kittest();
+        let mut blk = Vec::with_capacity(2 * 48_000);
+        for i in 0..48_000 {
+            let s = 0.1f32 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
+            blk.push(s);
+            blk.push(s);
+        }
+        for _ in 0..2 {
+            assert!(app.backend.meter.write(&blk) > 0);
+            for _ in 0..12 {
+                app.logic(&ctx, &mut f);
+            }
+        }
+        let ms = app
+            .meter_state
+            .as_ref()
+            .expect("pump builds the meter at sr > 0");
+        assert!(ms.frames_fed > 0, "the cheap peak scan always runs");
+        assert!(
+            ms.lufs.integrated().is_none(),
+            "LUFS must not accumulate while no surface painted"
+        );
+        assert!(
+            ms.disp_db.is_empty() && ms.line_db.is_empty(),
+            "the spectrum projection must not run while no surface painted"
+        );
+        assert!(app.meter_i.is_none(), "the integrated snapshot must not compute");
+    }
+
+    /// v249 POS: ONE painted frame carrying `master_out_body` (open by
+    /// default) arms the pump — the identical drive as the NEG pin now
+    /// integrates the -20 dBFS tone and fills the DISPLAY_POINTS
+    /// projection. Also the activation half of the reopen contract:
+    /// `ui_root` resets the flag each paint pass, painting re-arms it.
+    #[test]
+    fn v249_meter_pump_activated_by_master_out_paint() {
+        use eframe::App as _;
+        let mut app = headless_app("v249gate-on");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let mut f = eframe::Frame::_new_kittest();
+        frame(&mut app, &ctx, vec![]); // paints MASTER OUT → meter_live
+        let mut blk = Vec::with_capacity(2 * 48_000);
+        for i in 0..48_000 {
+            let s = 0.1f32 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
+            blk.push(s);
+            blk.push(s);
+        }
+        for _ in 0..2 {
+            assert!(app.backend.meter.write(&blk) > 0);
+            for _ in 0..12 {
+                app.logic(&ctx, &mut f);
+            }
+        }
+        let ms = app.meter_state.as_ref().expect("meter built");
+        let i = ms
+            .lufs
+            .integrated()
+            .expect("painted surface drives the full LUFS pump");
+        assert!(
+            (i - (-20.0)).abs() < 0.5,
+            "integrated reads {i} for -20 dBFS"
+        );
+        assert_eq!(
+            ms.disp_db.len(),
+            crate::meter::DISPLAY_POINTS,
+            "the painted pump fills the display projection"
+        );
+        assert_eq!(ms.line_db.len(), crate::meter::DISPLAY_POINTS);
+    }
+
+    /// v249: the always-on half's user-facing payoff — full-scale
+    /// material that arrives while MASTER OUT is CLOSED still latches the
+    /// clip LED (cheap `feed_peak` + always-on `tick`), the latch
+    /// survives reopen, and the v123 clear seam still clears it.
+    #[test]
+    fn v249_clip_latches_while_surface_closed() {
+        use eframe::App as _;
+        let mut app = headless_app("v249gate-clip");
+        let ctx = egui::Context::default();
+        let mut f = eframe::Frame::_new_kittest();
+        assert!(app.backend.meter.write(&[1.0f32, -1.0f32]) > 0);
+        app.logic(&ctx, &mut f);
+        assert!(
+            app.meter_state
+                .as_ref()
+                .expect("pump builds the meter")
+                .clip,
+            "clip latches with MASTER OUT closed"
+        );
+        // Reopen: the user must still SEE the clip that happened away.
+        frame(&mut app, &ctx, vec![]);
+        app.logic(&ctx, &mut f);
+        app.logic(&ctx, &mut f);
+        assert!(
+            app.meter_state.as_ref().unwrap().clip,
+            "the latch survives the first live frames"
+        );
+        assert!(app.clear_clip_led(), "the v123 clear seam still clears it");
+    }
+
+    /// v249 wiring lock (source scan, concat needles per the v131
+    /// precedent): exactly one visibility setter (in `master_out_body`),
+    /// exactly one paint-pass reset (in `ui_root`), the pump keeps its
+    /// always-on `feed_peak` fallback, and the v163 single-projection +
+    /// v131 single-seam contracts survive the gate.
+    #[test]
+    fn v249_meter_gate_wiring_source_pin() {
+        let src = include_str!("ui.rs");
+        let cut = src
+            .find("\nmod tests")
+            .expect("column-0 mod tests boundary present");
+        let prod = &src[..cut];
+        let set = concat!("self.", "meter_live = true;");
+        assert_eq!(
+            prod.matches(set).count(),
+            1,
+            "exactly one visibility setter (master_out_body)"
+        );
+        let clr = concat!("self.", "meter_live = false;");
+        assert_eq!(
+            prod.matches(clr).count(),
+            1,
+            "exactly one paint-pass reset (ui_root)"
+        );
+        let cheap = concat!("ms.", "feed_peak(");
+        assert_eq!(
+            prod.matches(cheap).count(),
+            1,
+            "the pump must keep the always-on peak scan"
+        );
+        assert_eq!(
+            prod.matches("ms.refresh_display(2.5);").count(),
+            1,
+            "v163: the pump drives the one projection call (now gated)"
+        );
+        let call = concat!("self.", "ensure_meter_state();");
+        assert_eq!(
+            prod.matches(call).count(),
+            1,
+            "v131: the construction seam stays single"
         );
     }
 
