@@ -917,39 +917,53 @@ impl Registry {
             }
         }
         files.sort();
+        // v248 (OPT-R2 #7): plan the stamped artifacts first, compile every
+        // MISSING one on the bounded scriptbuild pool, then load sequentially.
+        // Content-stamping (W14) makes the compile jobs independent; the one
+        // shared resource (an artifact's `.tmp` sidecar) is guarded per
+        // artifact inside compile_synth, so the pool needs no global lock.
+        let mut planned: Vec<(String, PathBuf, PathBuf)> = Vec::new(); // (stem, src, artifact)
         for src in files {
             let stem = src
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let reject = |e: String| SynthEntry {
-                stem: stem.clone(),
-                desc: None,
-                fns: None,
-                error: Some(e),
-                _lib: None,
-            };
-            // W14 (WINDOWS-PORT): the artifact is CONTENT-stamped, so an
-            // unchanged script always reuses the existing file (no rustc,
-            // no rename at all) and an edited script builds to a FRESH
-            // name that can never collide with the old mapped dll.
-            let lib = match stamped_artifact(&build, &stem, &src) {
-                Ok(p) => p,
-                Err(e) => {
-                    out.push(reject(e));
-                    continue;
-                }
-            };
-            let entry = if !lib.is_file() {
-                match compile_synth(&src, &lib) {
+            match stamped_artifact(&build, &stem, &src) {
+                Ok(lib) => planned.push((stem, src, lib)),
+                Err(e) => out.push(rejected_synth(&stem, e)),
+            }
+        }
+        let mut jobs: Vec<usize> = Vec::new();
+        for (i, (_, _, lib)) in planned.iter().enumerate() {
+            if !lib.is_file() {
+                jobs.push(i);
+            }
+        }
+        let built = crate::scriptbuild::run_bounded(&jobs, |&i| {
+            let (_, src, lib) = &planned[i];
+            compile_synth(src, lib)
+        });
+        let mut done: HashMap<usize, Result<(), String>> = jobs.into_iter().zip(built).collect();
+        for (i, (stem, src, lib)) in planned.into_iter().enumerate() {
+            let entry = match done.remove(&i) {
+                Some(r) => match r {
                     Ok(()) => {
                         prune_stale(&build, &stem, &lib);
                         unsafe { load_one(&stem, &lib) }
                     }
-                    Err(e) => reject(e),
-                }
-            } else {
-                unsafe { load_one(&stem, &lib) }
+                    Err(e) => rejected_synth(&stem, e),
+                },
+                // Artifact was current at plan time — reuse it, or (it
+                // vanished mid-scan, e.g. an external cache prune) compile
+                // it solo on this thread.
+                None if lib.is_file() => unsafe { load_one(&stem, &lib) },
+                None => match compile_synth(&src, &lib) {
+                    Ok(()) => {
+                        prune_stale(&build, &stem, &lib);
+                        unsafe { load_one(&stem, &lib) }
+                    }
+                    Err(e) => rejected_synth(&stem, e),
+                },
             };
             if entry.fns.is_some() {
                 ok.insert(stem, entry);
@@ -963,6 +977,16 @@ impl Registry {
         out.sort_by_key(|e| e.stem.clone());
         out.splice(0..0, valid);
         self.items = out;
+    }
+}
+
+fn rejected_synth(stem: &str, error: String) -> SynthEntry {
+    SynthEntry {
+        stem: stem.to_string(),
+        desc: None,
+        fns: None,
+        error: Some(error),
+        _lib: None,
     }
 }
 
@@ -1008,16 +1032,15 @@ fn prune_stale(build: &Path, stem: &str, keep: &Path) {
     }
 }
 
-/// Serializes rustc invocations: test threads (and a future rescan during
-/// playback) must not write the same staging file (`.tmp` sidecar)
-/// concurrently.
-fn compile_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
+/// Compile one script synth. v248 (OPT-R2 #7): builders of the SAME
+/// artifact are serialized by a per-artifact lock keyed on the `.tmp`
+/// staging sidecar — the actual shared resource the old process-global
+/// compile_lock existed for. Distinct artifacts no longer wait on each
+/// other, which is what lets [`Registry::rescan`] compile a cold folder
+/// on the bounded `scriptbuild` pool.
 fn compile_synth(src: &Path, out: &Path) -> Result<(), String> {
-    let _serial = compile_lock();
+    let mu = crate::scriptbuild::compile_mutex_for(out);
+    let _serial = mu.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = out.parent() {
         std::fs::create_dir_all(p).map_err(|e| format!("could not create build dir: {e}"))?;
     }
@@ -1929,6 +1952,76 @@ mod tests {
                 "{start}: exists-fallback gone (W14 concurrent-build)"
             );
         }
+    }
+
+    // ===================== v248 acceptance pins (scriptbuild pool) =====================
+
+    #[test]
+    fn v248_synth_rescan_pool_mixed_builds_and_rejects() {
+        // One rescan of a FOLDER-WITH-MISSING-ARTIFACTS exercises the pool
+        // end-to-end: every healthy script builds + loads, the broken one
+        // lands as a per-file rejection (identical entry semantics to the
+        // old serial loop).
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let dir = std::env::temp_dir().join("sp-synth-v248pool");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tri = BUNDLED
+            .iter()
+            .find(|(n, _)| *n == "tri_osc.rs")
+            .map(|(_, s)| *s)
+            .expect("tri_osc bundled");
+        for name in ["v248a", "v248b", "v248c"] {
+            std::fs::write(dir.join(format!("{name}.rs")), tri).unwrap();
+        }
+        std::fs::write(dir.join("v248broken.rs"), "fn broken( {").unwrap();
+        let reg = Registry::open(dir.clone());
+        for name in ["v248a", "v248b", "v248c"] {
+            assert!(
+                reg.create_instance(name, 48_000.0, &[]).is_some(),
+                "{name} must build on the pool and load: errors {:?}",
+                reg.errors()
+            );
+        }
+        let errs = reg.errors();
+        assert!(
+            errs.iter()
+                .any(|(stem, why)| stem == "v248broken" && why.contains("compile failed")),
+            "the broken script must land as a rejection: {errs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v248_synth_global_compile_lock_retired() {
+        // The process-global compile_lock serialized EVERY rustc build;
+        // v248 replaced it with per-artifact locks (scriptbuild). Guards
+        // the retirement (a resurrected global lock would silently
+        // re-serialize the pool) AND the per-artifact wiring. Needles are
+        // concat-split + comment-stripped so this test never self-matches
+        // (W12e/v114 vacuity traps).
+        let src = include_str!("synth.rs");
+        let code: String = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let gone = ["fn compile_", "lock("].concat();
+        assert!(!code.contains(&gone), "the global compile_lock is back");
+        let i = code
+            .find("fn compile_synth")
+            .expect("compile_synth anchor gone");
+        let j = code[i..]
+            .find("unsafe fn load_one")
+            .expect("load_one anchor gone");
+        let body = &code[i..i + j];
+        let mk = ["compile_mutex", "_for("].concat();
+        assert!(
+            body.contains(&mk),
+            "compile_synth must actively take the per-artifact build lock"
+        );
     }
 
     // ===================== v51 acceptance pins (engine side) =====================
