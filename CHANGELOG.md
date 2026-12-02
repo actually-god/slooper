@@ -294,6 +294,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The dock drop-preview now shows the slot you actually get.** While
+  dragging a window over a dock edge the app paints a ghost outline of
+  the slot it will take — but that preview still used the old equal-share
+  splitting rule, while the real dock has scaled every member's saved
+  size proportionally since the boot-compromise fix. On a crowded edge
+  (e.g. the default right stack, MIXER + MASTER OUT) the ghost could
+  sit ~180 px away from where the window really landed. The preview now
+  runs the exact same math as the dock — same proportions, same
+  minimum-share floors, same strip extents (side strips run the full
+  height under the top bar; the bottom stack squeezes between them) —
+  so the outline you release inside is the slot you get.
 - **Plugin windows for bridged (yabridge) VST2s stopped throttling
   themselves.** Every half-second housekeeping beat pulled the plugin's
   whole parameter set back into the host's slider mirror — one dispatch
