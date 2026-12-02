@@ -209,6 +209,20 @@ pub fn normalize(nodes: &mut Vec<XfNode>) {
     }
 }
 
+/// v234 (OPT-R2): the PUBLISH-TIME finiteness law — a node table is safe
+/// for per-sample evaluation (`eval_custom`) once EVERY field is finite.
+/// The scan lives HERE, once per publish / per preview paint, NOT inside
+/// `eval_custom` (which runs once per SAMPLE inside RT overlap windows):
+/// the two publish seams — `Engine::set_clip_xf` (gate: an invalid table
+/// publishes EMPTY, the § 4 degrade signal) and `synth::Instance::
+/// set_map_nodes` (normalize, which sanitizes) — are THE enforcement
+/// points, and `ui::xf_shape_preview` gates per paint so the preview
+/// agrees with the engine law (§ 5 agreement-by-construction). Vacuously
+/// true on an EMPTY table: empty is the degradation signal, not junk.
+pub fn table_ok(nodes: &[XfNode]) -> bool {
+    nodes.iter().all(|n| n.t.is_finite() && n.v.is_finite() && n.c.is_finite())
+}
+
 /// Evaluate a custom node curve at blend position `t` — the HIGH-side
 /// weight. The table MUST be `normalize`d (sorted, ≥2, endpoints exact;
 /// the publish path in `synth::Instance::set_map_nodes` guarantees it).
@@ -219,15 +233,14 @@ pub fn normalize(nodes: &mut Vec<XfNode>) {
 /// through both engines (pin `v193_custom_eval_matches_automation`
 /// asserts bit-equality on an exact-representable sample grid).
 /// Returns `None` (degrade to linear, § 4) for degenerate tables: fewer
-/// than 2 nodes or any non-finite field. Allocation-free, RT-safe.
+/// than 2 nodes. v234 (OPT-R2): finiteness is NO LONGER re-scanned here —
+/// `eval_custom` runs once per SAMPLE inside RT overlap windows
+/// (`clip_xf_gain` / `pair_xf_gain`); the publish seams validate ONCE via
+/// `table_ok` (`Engine::set_clip_xf` gate + the sampler seam's normalize),
+/// so a non-finite table can never reach the RT or the offline renders.
+/// Allocation-free, RT-safe: O(log n), zero per-node validation.
 pub fn eval_custom(nodes: &[XfNode], t: f32) -> Option<f32> {
     if nodes.len() < 2 {
-        return None;
-    }
-    if nodes
-        .iter()
-        .any(|n| !n.t.is_finite() || !n.v.is_finite() || !n.c.is_finite())
-    {
         return None;
     }
     let t = t.clamp(0.0, 1.0);
@@ -302,7 +315,8 @@ pub fn delete_curve(curves: &mut Vec<NamedXfCurve>, name: &str) -> bool {
 /// `t` / `1 − t` verbatim so the default reproduces the pre-series engine
 /// bit-for-bit (§ 6). `Custom` (v193, SAMP-XF-3) evaluates the node table
 /// through `eval_custom` (constant-sum pair, § 3 table); a degenerate
-/// table (empty / <2 nodes / non-finite) degrades to `Linear` exactly —
+/// table (empty / <2 nodes — v234: a non-finite table is already emptied
+/// by the `table_ok` publish gate) degrades to `Linear` exactly —
 /// the § 4 law that a dangling selection never panics and never silences.
 pub fn weights(curve: XfCurve, nodes: &[XfNode], t: f32) -> (f32, f32) {
     let t = t.clamp(0.0, 1.0);
@@ -635,20 +649,74 @@ mod tests {
 
     #[test]
     fn v193_custom_degrades_never_nan() {
-        // § 4 never-panic never-NaN law: garbage tables (bypassing
-        // normalize — a hand-fed slice) still yield finite weights.
+        // § 4 never-panic never-NaN law. v234 (OPT-R2) RETARGET: the
+        // per-call finiteness scan moved OUT of `eval_custom` (it ran per
+        // sample inside RT overlap windows); the law now lives at the
+        // PUBLISH seams — `Engine::set_clip_xf` empties a non-finite
+        // table (pins in the audio tests) and normalize — the sampler
+        // seam — sanitizes it. What stays pinned HERE: (1) a hand-fed
+        // garbage slice never PANICS (the binary search is NaN-tolerant),
+        // and (2) every table that went through `normalize` — i.e.
+        // everything a publish seam can forward to a per-sample consumer
+        // — yields finite weights, all day long.
         let junk = [
             XfNode { t: 0.0, v: f32::NAN, c: 0.0 },
             XfNode { t: 1.0, v: 1.0, c: 0.0 },
         ];
+        let _ = weights(XfCurve::Custom, &junk, 0.0); // never panics
         let mut t = 0.0f32;
         while t <= 1.0 {
-            let (lo, hi) = weights(XfCurve::Custom, &junk, t);
+            let mut fixed = junk.to_vec();
+            normalize(&mut fixed);
+            let (lo, hi) = weights(XfCurve::Custom, &fixed, t);
             assert!(lo.is_finite() && hi.is_finite() && lo >= 0.0 && hi <= 1.0);
             t += 0.25;
         }
         // Degenerate table with a zero-width segment still answers.
         assert_eq!(eval_custom(&[XfNode { t: 0.5, v: 0.5, c: 0.0 }, XfNode { t: 0.5, v: 0.2, c: 0.0 }], 0.5), Some(0.2));
+    }
+
+    /// v234 (OPT-R2): the publish-time validation predicate's law.
+    #[test]
+    fn v234_table_ok_law() {
+        use XfNode as N;
+        assert!(table_ok(&[]), "empty is the § 4 degrade signal, not invalid data");
+        assert!(table_ok(&[N { t: 0.0, v: 0.0, c: 0.0 }, N { t: 1.0, v: 1.0, c: 0.0 }]));
+        assert!(!table_ok(&[N { t: f32::NAN, v: 0.0, c: 0.0 }]));
+        assert!(!table_ok(&[N { t: 0.0, v: f32::INFINITY, c: 0.0 }]));
+        assert!(!table_ok(&[N { t: 0.0, v: 0.0, c: f32::NEG_INFINITY }]));
+        // Publish-seam law: normalize output ALWAYS passes the gate.
+        let mut junk = vec![N { t: f32::NAN, v: f32::INFINITY, c: f32::NAN }];
+        normalize(&mut junk);
+        assert!(!junk.is_empty() && table_ok(&junk));
+    }
+
+    /// v234 (OPT-R2): `eval_custom` must never re-validate node
+    /// finiteness — the RT twins call it per sample inside overlap
+    /// windows. The § 4 empty/<2-node degradation guard STAYS. Active
+    /// scan of the function body between split markers; every needle is
+    /// concat-split so this test's own text can never satisfy it.
+    #[test]
+    fn v234_eval_custom_never_scans_nodes() {
+        let src = include_str!("xfcurve.rs");
+        let start = src
+            .find(concat!("pub fn eval_", "custom("))
+            .expect("eval_custom present");
+        let body = &src[start
+            ..start
+                + src[start..]
+                    .find(concat!("/// § 5 library", " API"))
+                    .expect("end marker")];
+        assert_eq!(
+            body.matches(concat!("is_", "finite")).count(),
+            0,
+            "eval_custom must not scan finiteness (publish-time law, v234)"
+        );
+        assert_eq!(
+            body.matches(concat!("nodes.len() < ", "2")).count(),
+            1,
+            "the § 4 empty/<2-node degradation guard must stay"
+        );
     }
 
     #[test]

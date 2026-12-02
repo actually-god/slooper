@@ -2303,6 +2303,15 @@ impl Engine {
     /// table for built-ins or a dangling preset name — `weights` then
     /// degrades to linear per the § 4 law). GUI-thread rate only.
     pub fn set_clip_xf(&self, t: usize, id: u8, nodes: Arc<[crate::xfcurve::XfNode]>) {
+        // v234 (OPT-R2): finiteness is validated ONCE here — THE only
+        // writer of the table both mix twins read (RT Proc snapshot +
+        // offline renders) — instead of per sample inside `eval_custom`.
+        // A non-finite table publishes EMPTY, the existing § 4
+        // degradation signal, so the audible law (Custom + garbage →
+        // linear) is bit-for-bit what the old per-call scan produced.
+        // Valid tables (incl. the empty built-in arm) pass untouched.
+        let nodes: Arc<[crate::xfcurve::XfNode]> =
+            if crate::xfcurve::table_ok(&nodes) { nodes } else { Arc::new([]) };
         let mut v: Vec<ClipXfCfg> = (**self.clip_xf.lock().unwrap()).clone();
         if let Some(slot) = v.get_mut(t) {
             *slot = ClipXfCfg { id, nodes };
@@ -14809,5 +14818,145 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         let tr = sp.find(concat!("arr_gen.fetch_a", "dd(1")).unwrap();
         let tt = sp.find(concat!("xf_table_gen.fetch_a", "dd(1")).unwrap();
         assert!(ta < tt && tr < tt, "table gen must bump AFTER both snapshot gens");
+    }
+
+    /// v234 (OPT-R2): the finiteness gate at THE publish seam. A
+    /// non-finite table publishes as the empty § 4 signal (curve id
+    /// preserved); valid and empty tables pass through byte-identical
+    /// (the gate must never silently normalize or rewrite).
+    #[test]
+    fn v234_publish_gate_empties_nonfinite_table() {
+        let e = Engine::new();
+        let junk = vec![
+            crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 },
+            crate::xfcurve::XfNode { t: 0.5, v: f32::NAN, c: 0.0 },
+            crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+        ];
+        e.set_clip_xf(0, crate::xfcurve::XF_CUSTOM_ID, junk.into());
+        let cfg = e.clip_xf_at(0);
+        assert_eq!(cfg.id, crate::xfcurve::XF_CUSTOM_ID, "selection stays Custom");
+        assert!(cfg.nodes.is_empty(), "non-finite table publishes as the empty degrade signal");
+        let good = vec![
+            crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 },
+            crate::xfcurve::XfNode { t: 0.37, v: 0.62, c: -0.25 },
+            crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+        ];
+        e.set_clip_xf(0, crate::xfcurve::XF_CUSTOM_ID, good.clone().into());
+        assert_eq!(&*e.clip_xf_at(0).nodes, &good[..], "valid table passes through UNtouched");
+        e.set_clip_xf(1, 3, Vec::new().into());
+        assert!(e.clip_xf_at(1).nodes.is_empty(), "the empty built-in arm stays empty");
+    }
+
+    /// v234 (OPT-R2): the § 4 audible law THROUGH the gate — a Custom
+    /// curve whose published table was non-finite renders BIT-IDENTICAL
+    /// to Linear and to Custom+empty (exactly what the retired per-sample
+    /// scan produced: every weight fell back to the linear pair).
+    #[test]
+    fn v234_published_nan_table_renders_linear() {
+        let junk = vec![
+            crate::xfcurve::XfNode { t: 0.0, v: f32::NAN, c: 0.0 },
+            crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+        ];
+        let bad = v219_xf_project(crate::xfcurve::XF_CUSTOM_ID, junk)
+            .render_project()
+            .expect("clips exist");
+        let lin = v219_xf_project(0, vec![]).render_project().expect("clips exist");
+        let empty = v219_xf_project(crate::xfcurve::XF_CUSTOM_ID, vec![])
+            .render_project()
+            .expect("clips exist");
+        assert_eq!(bad, lin, "degraded Custom must be bit-identical to Linear");
+        assert_eq!(bad, empty, "…and to Custom + an empty table");
+    }
+
+    /// v234 (OPT-R2): both mix twins over the GATED published table.
+    /// Valid custom table: RT twin == offline twin == direct `weights`
+    /// sample-for-sample. Junk table: the gate emptied it, so both twins
+    /// answer the linear ramp everywhere in the window — never NaN.
+    #[test]
+    fn v234_twin_law_over_gated_table() {
+        let e = Engine::new();
+        let good = vec![
+            crate::xfcurve::XfNode { t: 0.0, v: 0.0, c: 0.0 },
+            crate::xfcurve::XfNode { t: 0.5, v: 0.9, c: 0.4 },
+            crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+        ];
+        e.set_clip_xf(0, crate::xfcurve::XF_CUSTOM_ID, good.clone().into());
+        let cfg = e.clip_xf_at(0);
+        assert_eq!(&*cfg.nodes, &good[..], "gate forwards the valid table");
+        let ent = ClipEntry {
+            track: 0,
+            ptr: std::ptr::null(),
+            i0: 0,
+            i1: 0,
+            gain: 1.0,
+            pos: 0,
+            fi_end: 0,
+            fi_step: 0.0,
+            fo_start: u64::MAX,
+            fo_end: 0,
+            fo_step: 0.0,
+            xf_s: [100, 0, 0, 0],
+            xf_e: [200, 0, 0, 0],
+            xf_span: [100.0, 0.0, 0.0, 0.0],
+            xf_hi: [true, false, false, false],
+            xf_n: 1,
+        };
+        let pairs = vec![(9usize, 7usize, 100u64, 200u64)];
+        for s in [100u64, 133, 160, 199] {
+            let t = (s - 100) as f32 / 100.0;
+            let (_, hi) = crate::xfcurve::weights(crate::xfcurve::XfCurve::Custom, &good, t);
+            let rt = clip_xf_gain(&cfg, &ent, s);
+            let off = pair_xf_gain(&pairs, 7, crate::xfcurve::XfCurve::Custom, &cfg.nodes, s);
+            assert!((rt - hi).abs() < 1e-9, "RT twin @ {s}: {rt} vs {hi}");
+            assert!((off - hi).abs() < 1e-9, "offline twin @ {s}: {off} vs {hi}");
+        }
+        // Junk published → gate empties it → both twins answer linear.
+        e.set_clip_xf(
+            0,
+            crate::xfcurve::XF_CUSTOM_ID,
+            vec![
+                crate::xfcurve::XfNode { t: 0.0, v: f32::NAN, c: 0.0 },
+                crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
+            ]
+            .into(),
+        );
+        let cfg = e.clip_xf_at(0);
+        assert!(cfg.nodes.is_empty());
+        for s in [100u64, 133, 160, 199] {
+            let t = (s - 100) as f32 / 100.0;
+            let (_, hi) = crate::xfcurve::weights(crate::xfcurve::XfCurve::Linear, &[], t);
+            assert_eq!(clip_xf_gain(&cfg, &ent, s), hi, "RT twin linear @ {s}");
+            assert_eq!(
+                pair_xf_gain(&pairs, 7, crate::xfcurve::XfCurve::Custom, &cfg.nodes, s),
+                hi,
+                "offline Custom+empty linear @ {s}"
+            );
+        }
+    }
+
+    /// v234 (OPT-R2) wiring pins (source-scan): the ONLY production write
+    /// of a ClipXfCfg table is the `*slot` store INSIDE `set_clip_xf`,
+    /// and that setter's body actually calls the publish gate. Needles
+    /// concat-split (self-satisfaction law); comment lines skipped.
+    #[test]
+    fn v234_gate_wiring_pinned() {
+        let src = include_str!("mod.rs");
+        let start = src.find(concat!("pub fn set_", "clip_xf(")).expect("setter present");
+        let body = &src[start..start + src[start..].find("\n    }").expect("body end")];
+        assert_eq!(
+            body.matches(concat!("table_", "ok(&nodes)")).count(),
+            1,
+            "set_clip_xf must validate once via the publish gate"
+        );
+        let active = |needle: &str| {
+            src.lines()
+                .filter(|l| l.contains(needle) && !l.trim_start().starts_with("//"))
+                .count()
+        };
+        assert_eq!(
+            active(concat!("*slot = ClipXfCfg", " { id, nodes }")),
+            1,
+            "single table write, inside the gated setter"
+        );
     }
 }
