@@ -1582,6 +1582,10 @@ struct Editor3 {
     fixed: Option<(i32, i32)>,
     /// VST3 parameter ids in `VstParams`-cell order.
     ids: Vec<u32>,
+    /// v233 (OPT-R2 sweep #3): `id → cell` index of `ids`, built once
+    /// — `ids` never changes; whole-model performEdit dumps route in
+    /// O(batch) instead of O(batch×N) (X twin carries the full why).
+    id_cells: std::collections::HashMap<u32, usize>,
     params: Arc<crate::vsthost::VstParams>,
     /// Load-time sample rate for the teardown state flush.
     sr: u32,
@@ -1706,15 +1710,27 @@ pub fn mutate_shadow_model(hwnd: u64, cell: usize, v: f32) {
     })
 }
 
+/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
+/// consults. Build ONCE per editor; duplicate ids keep `Vec::position`
+/// semantics (FIRST occurrence wins). Identical to the X twin.
+pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
+    let mut m = std::collections::HashMap::with_capacity(ids.len());
+    for (cell, &id) in ids.iter().enumerate() {
+        m.entry(id).or_insert(cell);
+    }
+    m
+}
+
 /// The host half of VST3 editor→sound sync (identical to the X twin —
-/// this is plugin logic, not window logic).
+/// this is plugin logic, not window logic). `id_cells` is the
+/// [`id_cell_index`] of the editor's `ids`.
 pub(crate) fn route_param_edits3(
     changes: Vec<(u32, f64)>,
-    ids: &[u32],
+    id_cells: &std::collections::HashMap<u32, usize>,
     params: &crate::vsthost::VstParams,
 ) {
     for (id, value) in changes {
-        if let Some(cell) = ids.iter().position(|x| *x == id) {
+        if let Some(&cell) = id_cells.get(&id) {
             params.set(cell, value as f32);
         }
     }
@@ -1832,10 +1848,12 @@ unsafe fn make_editor3(
         );
     }
     EDITORS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    let id_cells = id_cell_index(&ids);
     Some(Editor3 {
         plugin: Some(plugin),
         fixed: None,
         ids,
+        id_cells,
         params,
         sr: sample_rate,
         win,
@@ -1876,7 +1894,7 @@ impl Editor3 {
                         let edits = plugin.get_parameter_changes();
                         if !edits.is_empty() {
                             self.edited.extend(edits.iter().map(|(id, _)| *id));
-                            route_param_edits3(edits, &self.ids, &self.params);
+                            route_param_edits3(edits, &self.id_cells, &self.params);
                             self.harvest.mark_edit();
                         }
                     }
@@ -1946,7 +1964,7 @@ impl Editor3 {
                         let edits = plugin.get_parameter_changes();
                         if !edits.is_empty() {
                             self.edited.extend(edits.iter().map(|(id, _)| *id));
-                            route_param_edits3(edits, &self.ids, &self.params);
+                            route_param_edits3(edits, &self.id_cells, &self.params);
                             self.harvest.mark_edit();
                         }
                     }
