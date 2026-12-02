@@ -2191,6 +2191,12 @@ pub struct App {
     /// and unique. Click selects one, Ctrl+click toggles, Shift+click
     /// extends within a lane; dragging one member drags the whole group.
     sel_clips: Vec<(usize, usize, usize)>,
+    /// v247 (sweep finding #7): per-frame membership mirror of `sel_clips` for the
+    /// per-clip paint checks. Rebuilt (clear + extend) once per grid pass in
+    /// `central_panels` (the ScrollArea closure, before the track loop), read by
+    /// `lane_row`. The Vec stays the ONLY source of truth — never write this set
+    /// outside those two sites.
+    sel_clips_set: HashSet<(usize, usize, usize)>,
     /// Last single-selected clip — the anchor for Shift+click extension.
     sel_anchor: Option<(usize, usize, usize)>,
     /// Track owning the last primary press inside the grid — clipboard
@@ -3251,6 +3257,7 @@ impl App {
             mix_strip_rects: Vec::new(),
             mix_panel_rect: egui::Rect::NOTHING,
             sel_clips: Vec::new(),
+            sel_clips_set: HashSet::new(),
             sel_anchor: None,
             last_click_track: None,
             clipboard: None,
@@ -14876,6 +14883,12 @@ impl App {
                 .clamp(-crate::midipat::NB_MAX_CENTS, crate::midipat::NB_MAX_CENTS)
         };
         let hover = ui.input(|i| i.pointer.hover_pos());
+        // v247 (sweep finding #7): ONE membership set per paint pass serves both
+        // note loops (bodies here + velocity bars below) — the linear per-note
+        // `Vec::contains` made note painting O(notes x selection). Every sel_notes
+        // WRITE in roll_inner happens after both loops (gesture handlers), so the
+        // set equals the Vec throughout the paint (the Vec stays the source of truth).
+        let sel_note_set: HashSet<usize> = roll.sel_notes.iter().copied().collect();
         for (idx, note) in roll.pat.notes.iter().enumerate() {
             let n = note.note as i32;
             if n < lo as i32 - 1 || n > hi as i32 + 1 {
@@ -14889,7 +14902,7 @@ impl App {
                 continue;
             }
             let y = y_of(n);
-            let is_sel = roll.sel_notes.contains(&idx);
+            let is_sel = sel_note_set.contains(&idx);
             let dragging = matches!(roll.gesture, RollGesture::Move { idx: d, .. } if d == idx);
             let col = if dragging {
                 crate::kit::ACCENT
@@ -15191,7 +15204,7 @@ impl App {
                     continue;
                 }
                 let top = vel_bar_top(note.vel as f32);
-                let sel = roll.sel_notes.contains(&idx);
+                let sel = sel_note_set.contains(&idx);
                 let base = if sel { COL_ROLL_SEL } else { COL_VEL_BAR };
                 let x0c = x0.max(grid_x0);
                 let x1c = x1.max(x0 + 1.0);
@@ -32336,6 +32349,14 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                     && !app.scrub_drag
                     && app.os_drops.is_empty()
                     && egui::DragAndDrop::payload::<usize>(ui.ctx()).is_none();
+                // v247 (sweep finding #7): rebuild the per-frame membership set ONCE
+                // here (before the track loop) so `lane_row` tests every visible clip
+                // in O(1) instead of a linear `sel_clips` scan per clip. Rebuilt every
+                // pass, so membership is byte-equal to the Vec at draw time — selection
+                // changes only ever come from events, which guarantee a repaint, and the
+                // per-event handlers keep reading the Vec (the source of truth).
+                app.sel_clips_set.clear();
+                app.sel_clips_set.extend(app.sel_clips.iter().copied());
                 for t in 0..app.n_tracks {
                     track_block(ui, app, t, avail, px, sr, grid_area, cull_ok);
                 }
@@ -33102,7 +33123,7 @@ fn lane_row(
         if cx1 < rect.min.x || cx0 > rect.max.x {
             continue;
         }
-        let sel = app.sel_clips.contains(&(t, k, ci));
+        let sel = app.sel_clips_set.contains(&(t, k, ci));
         let cres = egui::Rect::from_min_max(
             egui::pos2(cx0, rect.min.y + 1.0),
             egui::pos2(cx1, rect.max.y - 1.0),
@@ -83551,5 +83572,228 @@ mod tests {
                 .count();
             assert!(n > 8, "clip {k} at {rect:?} paints waveform columns from the shared table (got {n})");
         }
+    }
+
+    // ==================== v247 pins (per-frame selection membership sets) ====================
+
+    /// v247 R1/R4 grid law: per-clip paint membership goes through the
+    /// `sel_clips_set` mirror — rebuilt exactly once per grid pass, before the
+    /// track loop. The only surviving linear contains is the per-event `is_sel`
+    /// helper (press/menu callers, never the per-clip loop).
+    #[test]
+    fn v247_grid_membership_set_source_law() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        // No per-clip linear membership scan survives in prod at all.
+        assert_eq!(
+            prod.matches(concat!("app.sel_clips.", "contains(")).count(),
+            0,
+            "the grid paint site must consult the set, never the Vec"
+        );
+        let lane = v86_fn_region(prod, "fn lane_row(");
+        assert_eq!(
+            lane.matches(concat!("app.sel_clips_set.", "contains(")).count(),
+            1,
+            "lane_row consults the set exactly once per clip"
+        );
+        // The mirror rebuild happens once per grid pass, before the track loop.
+        let grid = v86_fn_region(prod, "fn central_panels(");
+        let clear = concat!("app.sel_clips_set.", "clear();");
+        let extend = concat!("app.sel_clips_set.extend(app.sel_clips.iter()", ".copied());");
+        assert_eq!(grid.matches(clear).count(), 1, "exactly one rebuild");
+        assert_eq!(grid.matches(extend).count(), 1, "rebuild = clear + extend");
+        let loop_at = grid
+            .find("for t in 0..app.n_tracks {")
+            .expect("track loop in the grid pass");
+        assert!(grid.find(clear).unwrap() < loop_at, "build must precede the track loop");
+        assert!(grid.find(extend).unwrap() < loop_at, "build must precede the track loop");
+        // The single surviving linear contains sits in the per-event helper.
+        assert_eq!(prod.matches("self.sel_clips.contains(").count(), 1);
+        assert!(
+            v86_fn_region(prod, "fn is_sel(").contains("self.sel_clips.contains(&id)"),
+            "the surviving contains must live inside is_sel"
+        );
+    }
+
+    /// v247 R2/R4 roll law: ONE `sel_note_set` per roll pass feeds BOTH per-note
+    /// loops (bodies + velocity bars); all remaining linear reads are per-event
+    /// handlers (wheel/press/marquee/menu) that keep the Vec verbatim.
+    #[test]
+    fn v247_roll_membership_set_source_law() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let build = concat!(
+            "let sel_note_set: HashSet<usize> = roll.sel_notes",
+            ".iter().copied().collect();"
+        );
+        assert_eq!(roll.matches(build).count(), 1, "one build site per roll pass");
+        assert_eq!(
+            roll.matches(concat!("sel_note_set.contains(", "&idx)")).count(),
+            2,
+            "both note loops (bodies + velocity) read the set"
+        );
+        let bpos = roll.find(build).expect("build site");
+        let first_loop = roll
+            .find("for (idx, note) in roll.pat.notes.iter().enumerate() {")
+            .expect("body note loop");
+        assert!(bpos < first_loop, "the set must be built before the note loops");
+        // 13 per-frame+per-event contains sites existed; the 2 paint sites became
+        // set reads — the 11 PER-EVENT linear sites must survive verbatim.
+        assert_eq!(
+            prod.matches(concat!("roll.sel_notes.", "contains(")).count(),
+            11,
+            "the per-event linear sites survive as-is (13 minus the 2 paint loops)"
+        );
+    }
+
+    /// v247 R3 (grid): selection outlines the grid shows are painted through the
+    /// per-frame set — real clicks drive it (click, ctrl+click, blank click).
+    #[test]
+    fn v247_grid_multi_select_outlines_via_set() {
+        let mut app = headless_app("v247selgrid");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        app.arr.insert(0, 0, Clip::new(a, 144_000));
+        frame(&mut app, &ctx, vec![]);
+        let body = {
+            let c = COL_CLIP.linear_multiply(0.45);
+            let (r, g, b, _) = c.to_tuple();
+            (r, g, b)
+        };
+        let mut rects = painted_rects(&mut app, &ctx, body);
+        rects.retain(|r| r.width() > 40.0);
+        rects.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        assert!(rects.len() >= 2, "two adjacent clips painted: {rects:?}");
+        let outlines = |app: &mut App, ctx: &egui::Context| -> usize {
+            let (sr, sg, sb, _) = COL_CLIP_SEL.to_tuple();
+            // Park the pointer away from the grid (hover must not fake an edge).
+            v168_probe(app, ctx, vec![moved(egui::pos2(5.0, 5.0))])
+                .iter()
+                .filter(|cs| {
+                    if let egui::epaint::Shape::Rect(r) = &cs.shape {
+                        let (r0, g0, b0, _) = r.stroke.color.to_tuple();
+                        return r.rect.area() > 500.0
+                            && r0.abs_diff(sr) <= 3
+                            && g0.abs_diff(sg) <= 3
+                            && b0.abs_diff(sb) <= 3;
+                    }
+                    false
+                })
+                .count()
+        };
+        assert_eq!(outlines(&mut app, &ctx), 0, "nothing selected -> nothing outlined");
+        click_pt(&mut app, &ctx, rects[0].center());
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sel_clips.len(), 1, "plain click selects the first clip");
+        assert_eq!(outlines(&mut app, &ctx), 1, "the selected clip outlines via the set");
+        click_mod(&mut app, &ctx, rects[1].center(), egui::Modifiers::COMMAND);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sel_clips.len(), 2, "ctrl+click toggled the second clip in");
+        assert_eq!(outlines(&mut app, &ctx), 2, "both outlines come from the set");
+        // Blank click right of both clips, inside the same lane row.
+        click_pt(
+            &mut app,
+            &ctx,
+            egui::pos2((rects[1].max.x + 60.0).min(1380.0), rects[0].center().y),
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.sel_clips.is_empty(), "blank click clears: {:?}", app.sel_clips);
+        assert_eq!(outlines(&mut app, &ctx), 0, "deselect -> no outlines survive");
+    }
+
+    /// v247 R3 (roll): note-body AND velocity-bar membership paint through the
+    /// set, driven by clicks. The velocity edge (COL_VEL_EDGE_SEL) is produced by
+    /// the SECOND loop — it proves that loop reads the same set.
+    #[test]
+    fn v247_roll_sel_paints_body_and_vel_via_set() {
+        let mut app = headless_app("v247selroll");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            for (note, start, vel) in [(60u8, 0u32, 100u8), (64u8, 960u32, 64u8)] {
+                r.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note,
+                    vel,
+                    press: 0,
+                    start,
+                    len: 480,
+                    bend: None,
+                });
+            }
+        }
+        frame(&mut app, &ctx, vec![]);
+        let grid_x0 = c.min.x + 58.0;
+        let row = move |n: i32| c.max.y - 10.0 + 500.0 - 11.0 * (n as f32 + 0.5);
+        let counts = |app: &mut App, ctx: &egui::Context| -> (usize, usize) {
+            // (selected note-body rects, selected velocity-edge strokes)
+            let (br, bg, bb, _) = COL_NOTE_SEL.to_tuple();
+            let (er, eg, eb, _) = COL_VEL_EDGE_SEL.to_tuple();
+            let shapes = v168_probe(app, ctx, vec![moved(egui::pos2(5.0, 5.0))]);
+            let bodies = shapes
+                .iter()
+                .filter(|cs| {
+                    matches!(&cs.shape, egui::epaint::Shape::Rect(r)
+                        if {
+                            let (a0, b0, c0, al) = r.fill.to_tuple();
+                            al == 255 && a0 == br && b0 == bg && c0 == bb
+                                && r.rect.width() > 4.0
+                        })
+                })
+                .count();
+            let edges = shapes
+                .iter()
+                .filter(|cs| {
+                    matches!(&cs.shape, egui::epaint::Shape::LineSegment(l)
+                        if {
+                            let (a0, b0, c0, _) = l.stroke.color.to_tuple();
+                            a0 == er && b0 == eg && c0 == eb
+                        })
+                })
+                .count();
+            (bodies, edges)
+        };
+        assert_eq!(counts(&mut app, &ctx), (0, 0), "cold roll: nothing selected");
+        click_pt(&mut app, &ctx, egui::pos2(grid_x0 + 80.0, row(60)));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().sel_notes,
+            vec![0],
+            "click selected the first note"
+        );
+        let (bodies, edges) = counts(&mut app, &ctx);
+        assert!(bodies >= 1, "selected note body wears COL_NOTE_SEL via the set");
+        assert!(edges >= 1, "its velocity edge proves the SECOND loop read the set");
+        click_mod(
+            &mut app,
+            &ctx,
+            egui::pos2(grid_x0 + 400.0, row(64)),
+            egui::Modifiers::COMMAND,
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().sel_notes,
+            vec![0, 1],
+            "ctrl+click toggled the second note in"
+        );
+        let (bodies2, edges2) = counts(&mut app, &ctx);
+        assert!(
+            bodies2 >= 2 && edges2 >= 2,
+            "both notes carry body + vel-edge treatments: {bodies2}/{edges2}"
+        );
+        // Blank click on an empty row clears (zero-hit marquee commit).
+        click_pt(&mut app, &ctx, egui::pos2(grid_x0 + 80.0, row(60) - 100.0));
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.piano_roll.as_ref().unwrap().sel_notes.is_empty(),
+            "blank marquee clears the selection"
+        );
+        assert_eq!(counts(&mut app, &ctx), (0, 0), "cleared -> bodies + edges revert");
     }
 }
