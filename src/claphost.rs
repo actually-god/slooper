@@ -44,8 +44,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use crate::vsthost::{
-    vst_loader_lock, FxRing, PresetLoadEvent, PresetLocation, StageEntry, VstKind, VstParamDesc,
-    VstParams, MIDI_QUEUE_CAP, PRESET_KIND_FILE, PRESET_KIND_PLUGIN, VST_BLOCK,
+    partition_due, vst_loader_lock, BendMirror, FxRing, PresetLoadEvent, PresetLocation,
+    QueuedMidi, StageEntry, VstKind, VstParamDesc, VstParams, MIDI_QUEUE_CAP, PRESET_KIND_FILE,
+    PRESET_KIND_PLUGIN, VST_BLOCK,
 };
 
 // ================================================================ FFI ====
@@ -1278,12 +1279,6 @@ unsafe extern "C-unwind" fn cb_out_try_push(
 
 // ============================================================ RT state ====
 
-#[derive(Clone)]
-struct QueuedMsg {
-    m: [u8; 3],
-    pos: i64,
-}
-
 struct RtState {
     /// Mono input ring + dry-pass echo + output ring (same pipeline as the
     /// VST2 stage entry: whole-block FIFO moves, echo carries dry until the
@@ -1309,8 +1304,11 @@ struct RtState {
     outbuf_data: OutBuf,
     out_list: ffi::ClapOutputEvents,
     /// Pending MIDI (raw 3-byte messages + absolute fed-sample position).
-    pending: Vec<QueuedMsg>,
-    deliver: Vec<QueuedMsg>,
+    /// v242 (card t_48ccb303): the SHARED `vsthost::QueuedMidi` (the local
+    /// Clone-only `QueuedMsg` twin — whose partition paid a `.clone()` per
+    /// kept message on the RT path — is gone).
+    pending: Vec<QueuedMidi>,
+    deliver: Vec<QueuedMidi>,
     abs_fed: i64,
     abs_processed: i64,
     /// Param mirror: last delivered normalized values + param generation.
@@ -1328,12 +1326,12 @@ struct RtState {
     /// `RtStageEntry::dead` contract.
     dead: AtomicBool,
     note_id: i32,
-    /// v103 (card t_62c5a14e): bend-range trio — see vsthost::RtState;
-    /// same currency rule (queue() rescales roll-space 0xE0, RPN0 rides
-    /// the raw-MIDI arm of fill_events as plain CC events).
-    bend_range: std::sync::Arc<AtomicU8>,
-    bend_seen: u8,
-    bend_announced: u16,
+    /// v103 (card t_62c5a14e): the bend-currency law state — the SINGLE
+    /// home `vsthost::BendMirror` (v242, card t_48ccb303; was a three-field
+    /// copy of the VST twin). Same law: apply rescales roll-space 0xE0 and
+    /// re-wires drawn-curve bends; RPN0 rides the raw-MIDI arm of
+    /// fill_events as plain CC events.
+    bend: BendMirror,
 }
 
 const RING_CAP: usize = 64 * 1024;
@@ -1432,55 +1430,22 @@ impl ClapStageEntry {
     }
 
     fn queue_msg(&self, s: &mut RtState, m: [u8; 3], pos: i64) {
-        // v103: same currency seam as vsthost::RtStageEntry::queue —
-        // roll-space bends rescale to the track range, RPN0 announces
-        // per channel before the first bend since the last change.
-        if m[0] & 0xF0 == 0xE0 {
-            let raw = ((m[2] as u16) << 7) | (m[1] as u16);
-            // v167 (pbc-1): DIRECT-CURRENCY curve bend (byte-2 bit-7,
-            // `curve_wire` currency) — same law as vsthost::queue:
-            // auto-widen the RPN0 range, push plugin-currency bytes
-            // verbatim (roll rescale walls at ±12 st and must NEVER
-            // touch the curve).
-            if m[2] & 0x80 != 0 {
-                let st = crate::audio::curve_wire_st(m);
-                let need = st.abs().ceil().clamp(1.0, 24.0) as u8;
-                let cur = s.bend_range.load(Ordering::Relaxed);
-                let r = cur.max(need);
-                if r > cur {
-                    s.bend_range.store(r, Ordering::Relaxed);
-                }
-                let bit = 1u16 << (m[0] & 0x0F);
-                if r > cur || s.bend_seen == u8::MAX || s.bend_announced & bit == 0 {
-                    s.bend_announced &= !bit;
-                    for b in crate::vsthost::rpn0_burst(m[0] & 0x0F, r) {
-                        self.push_q(s, b, pos);
-                    }
-                    s.bend_announced |= bit;
-                }
-                let v = (8192.0 + (st * 8191.0 / r as f32).round()).clamp(1.0, 16383.0) as u16;
-                return self.push_q(s, [m[0], (v & 0x7F) as u8, ((v >> 7) & 0x7F) as u8], pos);
+        // v103: same currency seam as vsthost::RtStageEntry::queue — as of
+        // v242 (card t_48ccb303) literally ONE home: both delegate to
+        // BendMirror::apply. This twin's push closure keeps the historic
+        // CLAP overflow behavior: count and KEEP COUNTING (never stop the
+        // burst, unlike the VST twin's counted-then-stop).
+        let RtState {
+            bend, pending, ..
+        } = s;
+        bend.apply(m, |q| {
+            if pending.len() >= MIDI_QUEUE_CAP {
+                self.midi_drops.fetch_add(1, Ordering::Relaxed);
+            } else {
+                pending.push(QueuedMidi { m: q, pos });
             }
-            let r = s.bend_range.load(Ordering::Relaxed);
-            let bit = 1u16 << (m[0] & 0x0F);
-            if s.bend_seen == u8::MAX || s.bend_announced & bit == 0 {
-                for b in crate::vsthost::rpn0_burst(m[0] & 0x0F, r) {
-                    self.push_q(s, b, pos);
-                }
-                s.bend_announced |= bit;
-            }
-            let v = crate::vsthost::bend_rescale(raw, r);
-            return self.push_q(s, [m[0], (v & 0x7F) as u8, ((v >> 7) & 0x7F) as u8], pos);
-        }
-        self.push_q(s, m, pos)
-    }
-
-    fn push_q(&self, s: &mut RtState, m: [u8; 3], pos: i64) {
-        if s.pending.len() < MIDI_QUEUE_CAP {
-            s.pending.push(QueuedMsg { m, pos });
-        } else {
-            self.midi_drops.fetch_add(1, Ordering::Relaxed);
-        }
+            true
+        });
     }
 
     fn all_off_queue(&self, s: &mut RtState) {
@@ -1517,26 +1482,16 @@ impl ClapStageEntry {
             }
         }
 
-        // 2. Due MIDI: one-pass partition, stable order, then stable sort.
+        // 2. Due MIDI: v242 (card t_48ccb303): the one-pass partition and
+        //    the stable position sort live in the SINGLE home
+        //    `vsthost::partition_due`, shared with deliver_midi (was a
+        //    hand-copied twin whose keep-compaction paid a `.clone()` per
+        //    kept message).
         let end = start + VST_BLOCK as i64;
-        s.deliver.clear();
-        let mut keep = 0usize;
-        for k in 0..s.pending.len() {
-            let q = &s.pending[k];
-            if q.pos < end {
-                let pos = q.pos;
-                let m = q.m;
-                s.deliver.push(QueuedMsg { m, pos });
-            } else {
-                s.pending[keep] = s.pending[k].clone();
-                keep += 1;
-            }
-        }
-        s.pending.truncate(keep);
+        partition_due(&mut s.pending, &mut s.deliver, end);
         if s.deliver.is_empty() {
             return;
         }
-        s.deliver.sort_by_key(|q| q.pos);
         // v141 (card t_342d8563): stage from the PERSISTENT field. The old
         // code did `let deliver = std::mem::take(&mut s.deliver)` to release
         // the `&mut s` borrow before the push_* calls — but the take left the
@@ -2092,17 +2047,23 @@ impl StageEntry for ClapStageEntry {
                 s.stage_ol.fill(0.0);
                 s.stage_or.fill(0.0);
                 // v103: adopt range change, announce eagerly on ch0 (see the
-                // vsthost process_inner twin for the full contract).
-                let br = s.bend_range.load(Ordering::Relaxed);
-                if br != s.bend_seen {
-                    if s.bend_seen != u8::MAX {
-                        s.bend_announced = 0;
-                    }
-                    for m in crate::vsthost::rpn0_burst(0, br) {
-                        self.push_q(s, m, s.abs_processed);
-                    }
-                    s.bend_announced |= 1;
-                    s.bend_seen = br;
+                // vsthost process_inner twin for the full contract). v242
+                // (card t_48ccb303): the law is the single home
+                // BendMirror::adopt; this twin's closure keeps the historic
+                // count-every-message behavior (always returns true).
+                let bpos = s.abs_processed;
+                {
+                    let RtState {
+                        bend, pending, ..
+                    } = s;
+                    bend.adopt(|m| {
+                        if pending.len() >= MIDI_QUEUE_CAP {
+                            self.midi_drops.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            pending.push(QueuedMidi { m, pos: bpos });
+                        }
+                        true
+                    });
                 }
                 // SAFETY: audio thread only; `s` is the single live RtState.
                 unsafe { self.process_block(s) };
@@ -2511,9 +2472,7 @@ fn open_inner(
         err_streak: 0,
         dead: AtomicBool::new(false),
         note_id: 0,
-        bend_range: bend_range.clone(),
-        bend_seen: u8::MAX,
-        bend_announced: 0,
+        bend: BendMirror::new(bend_range.clone()),
     };
     // Wire the self-referential pointers now (RtState lives in an
     // UnsafeCell and is NEVER moved afterwards).
@@ -3690,11 +3649,26 @@ pub(crate) mod tests {
              (a rewrite that stages through a temp collection reddens this)"
         );
         let vbody = v141_fn_body(vst, "fn deliver_midi");
-        let sort = format!("s.{}.sort_by_key", "deliver");
+        // v242 (card t_48ccb303) RETARGET: the VST twin moved its partition
+        // + stable sort into the shared home `partition_due` — the churn law
+        // now reads: deliver_midi must call the home ON ITS OWN PERSISTENT
+        // FIELDS, and the home must hold the stable sort. If the pattern
+        // changes again, re-derive this pin, don't delete it.
+        let part = format!(
+            "partition_due(&mut s.{}_midi, &mut s.{}",
+            "pending", "deliver"
+        );
         assert!(
-            vbody.contains(&sort),
-            "R5: vsthost deliver_midi must keep sorting its persistent field \
-             (if the VST2 twin's pattern changed, re-derive this pin, don't delete it)"
+            vbody.contains(&part),
+            "R5 (re-derived v242): vsthost deliver_midi must keep partitioning \
+             and stably sorting its persistent fields via the single shared home"
+        );
+        let help = v141_fn_body(vst, "fn partition_due(");
+        let sort = format!("{}.sort_by_key", "deliver");
+        assert!(
+            help.contains(&sort),
+            "R5 (re-derived v242): the shared partition_due must hold the STABLE \
+             position sort (equal positions keep the engine's fed order)"
         );
     }
 

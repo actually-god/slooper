@@ -158,6 +158,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The pitch-bend law lives in one place now.** How bends reach a
+  plugin — roll bends rescaled to the track's announced range, drawn
+  curves re-wiring it wider — plus the per-block MIDI due-split existed
+  as four hand-copied twins across the VST and CLAP hosts, so every
+  change had to land in all copies at once (and once silently didn't:
+  CLAP's copy kept paying an extra per-message copy on the audio
+  thread). The hosts now share a single implementation; no audible
+  behavior changed.
 - **Big projects scroll lighter.** Timeline lanes that are fully
   scrolled out of view no longer rebuild their clip lists and per-clip
   labels every frame — the grid now paints only the lanes you can
