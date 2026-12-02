@@ -158,6 +158,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The CI Linux job stopped building a binary nothing used.** Every
+  push/PR spent several fat-LTO minutes on a shipping-profile release
+  build whose output no step consumed — the test tiers build their own
+  citest binaries, and the release-profile proof lives in the release
+  pipeline (built per tag, with the portability-floor assert running on
+  the actual shipped artifact). The step is retired; a pin now keeps the
+  law so it cannot quietly return to the PR loop.
 - **Waveform thumbnails stopped copying and recomputing themselves every
   frame.** Every waveform clip on the grid needs its asset's min/max column
   table — and used to fetch a fresh copy of the whole table (up to 32 KB)
