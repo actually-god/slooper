@@ -1273,6 +1273,9 @@ struct Editor {
     /// v22: live readback plumbing (see the X twin's `sync_cells` note).
     cells: Arc<crate::vsthost::VstParams>,
     ncell: usize,
+    /// v238: rotating cursor for the budgeted housekeeping pull
+    /// (see [`super::PullBudget`]); parked at 0 for normal plugins.
+    pull: super::PullBudget,
     win: HWND,
     title: String,
     phase: Phase,
@@ -1327,6 +1330,7 @@ unsafe fn make_editor(
         fixed: None,
         cells,
         ncell,
+        pull: super::PullBudget::new(),
         win,
         title: title.to_string(),
         phase: Phase::Verify { it: 0 },
@@ -1460,13 +1464,20 @@ impl Editor {
                     if self.house.elapsed() >= HOUSEKEEPING {
                         self.house = Instant::now();
                         // v22: pull the plugin's live parameter values
-                        // into the cell mirror.
-                        for k in 0..self.ncell {
+                        // into the cell mirror. v238: BUDGETED — one
+                        // capped window per beat behind a rotating cursor
+                        // (see the X twin's note); each `get_param` is a
+                        // socket RPC on a bridged plugin and the old
+                        // full-range loop was ~1000 serial round-trips
+                        // per beat on pathological param dumps. Teardown
+                        // readback below stays full, so persistence is
+                        // exact.
+                        self.pull.beat(self.ncell, |k| {
                             let v = self.handle.get_param(k as i32);
                             if v.is_finite() {
                                 self.cells.set(k, v);
                             }
-                        }
+                        });
                         let kids = count_children(self.win);
                         self.shared.children.store(kids, Ordering::SeqCst);
                         // Dead-editor watchdog.
