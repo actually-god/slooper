@@ -158,6 +158,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The CI Linux job stopped building a binary nothing used.** Every
+  push/PR spent several fat-LTO minutes on a shipping-profile release
+  build whose output no step consumed — the test tiers build their own
+  citest binaries, and the release-profile proof lives in the release
+  pipeline (built per tag, with the portability-floor assert running on
+  the actual shipped artifact). The step is retired; a pin now keeps the
+  law so it cannot quietly return to the PR loop.
 - **Long list rows stopped re-measuring themselves every frame.** The
   "is this row clipped?" probe that decides whether a truncated row hovers
   its full identity re-ran a text layout pass (plus two allocations) for
