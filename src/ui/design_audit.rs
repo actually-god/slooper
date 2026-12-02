@@ -374,6 +374,19 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_NOTE_SEL: Color32 = Color32::from_rgb(120, 185, 255);", 1), // roll/bind data-palette single home (v177 ts-022)
     ("ui.rs", "const COL_NOTE_CURVE: Color32 = Color32::from_rgb(90, 220, 170);", 1), // roll/bind data-palette single home (v177 ts-022)
     ("ui.rs", "const COL_VEL_BAR: Color32 = Color32::from_rgb(90, 160, 230);", 1), // roll/bind data-palette single home (v177 ts-022)
+    ("ui.rs", "const COL_VEL_LANE: Color32 = Color32::from_rgb(12, 14, 21);", 1), // v232 velocity-lane palette home (card t_7f07b51a; values pinned by v232_vel_lane_furniture_paints)
+    ("ui.rs", "const COL_VEL_SEAM: Color32 = Color32::from_gray(55);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
+    ("ui.rs", "const COL_VEL_TICK_STEP: Color32 = Color32::from_gray(25);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
+    ("ui.rs", "const COL_VEL_TICK_BEAT: Color32 = Color32::from_gray(36);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
+    ("ui.rs", "const COL_VEL_TICK_BAR: Color32 = Color32::from_gray(52);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
+    ("ui.rs", "const COL_VEL_REF_LINE: Color32 = Color32::from_rgba_premultiplied(28, 34, 42, 90);", 1), // v232 velocity-lane palette home (card t_7f07b51a; ppp/mf/fff lines y-pinned by v232_vel_lane_furniture_paints)
+    ("ui.rs", "const COL_VEL_REF_TXT: Color32 = Color32::from_rgba_premultiplied(94, 104, 119, 160);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
+    ("ui.rs", "const COL_VEL_LABEL: Color32 = Color32::from_gray(110);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
+    ("ui.rs", "const COL_VEL_EDGE: Color32 = Color32::from_rgb(165, 210, 255);", 1), // v232 velocity-lane palette home (card t_7f07b51a; law-pixel cap pinned by v232_vel_bars_alpha_and_top_edge_scale_with_velocity)
+    ("ui.rs", "const COL_VEL_EDGE_SEL: Color32 = Color32::from_rgb(255, 236, 140);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
+    ("ui.rs", "const COL_VEL_BASELINE: Color32 = Color32::from_gray(85);", 1), // v232 velocity-lane palette home (card t_7f07b51a; rail y-pinned by v232_vel_lane_furniture_paints)
+    ("ui.rs", "const COL_VEL_GUIDE: Color32 = Color32::from_rgba_premultiplied(101, 92, 52, 110);", 1), // v232 velocity-lane palette home (card t_7f07b51a; hover guide pinned by v232_vel_hover_readout_and_guide)
+    ("ui.rs", "const COL_VEL_HOVER_TXT: Color32 = Color32::from_rgb(230, 230, 170);", 1), // v232 velocity-lane palette home (card t_7f07b51a; echoes the v38 readout hue)
     ("ui.rs", "const COL_GLIDE_MID: Color32 = Color32::from_rgb(240, 150, 80);", 1), // roll/bind data-palette single home (v177 ts-022)
     ("ui.rs", "const COL_BIND_TRACK: Color32 = Color32::from_rgb(24, 26, 32);", 1), // bind-bar single renderer (v177 ts-022; pinned by v177_binds_bar_single_renderer)
     ("ui.rs", "const COL_BIND_FILL: Color32 = Color32::from_rgb(96, 104, 132);", 1), // bind-bar single renderer (v177 ts-022)
@@ -412,7 +425,8 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "painter.rect_filled(hbar, 0.0, Color32::from_black_alpha(90));", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
     ("ui.rs", "painter.rect_filled(rect, 2.0, Color32::from_rgb(22, 22, 26));", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
     ("ui.rs", "painter.rect_filled(vbar, 0.0, Color32::from_black_alpha(90));", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "painter.rect_filled(vel_lane, 0.0, Color32::from_gray(18));", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
+    // v232 (t_7f07b51a): removed ("ui.rs", "painter.rect_filled(vel_lane, 0.0, Color32::from_gray(18));", 1)
+    // — the pre-v232 inline lane fill migrated to the COL_VEL_LANE palette home above.
 ];
 
 const GEOM_BASE: &[(&str, &str, usize)] = &[

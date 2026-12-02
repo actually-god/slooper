@@ -966,6 +966,35 @@ const COL_NOTE_CURVE: Color32 = Color32::from_rgb(90, 220, 170);
 const COL_ROLL_SEL: Color32 = COL_RESIZE_CAP;
 /// Velocity-lane bar at rest (the selected one wears COL_ROLL_SEL).
 const COL_VEL_BAR: Color32 = Color32::from_rgb(90, 160, 230);
+// v232 (t_7f07b51a): velocity-lane readability palette home — the strip
+// gained a field, rails, reference lines and hover echo; every tint is
+// declared HERE (v176 design language: no inline literals in the
+// painter), values pinned by the v232_vel_* pins.
+/// Lane field: darker + cooler than the canvas (22,22,26) so the strip
+/// reads as its own space.
+const COL_VEL_LANE: Color32 = Color32::from_rgb(12, 14, 21);
+/// Hairline between the note grid and the lane.
+const COL_VEL_SEAM: Color32 = Color32::from_gray(55);
+/// Step/beat/bar ticks inside the lane — the grid's hierarchy dimmed.
+const COL_VEL_TICK_STEP: Color32 = Color32::from_gray(25);
+const COL_VEL_TICK_BEAT: Color32 = Color32::from_gray(36);
+const COL_VEL_TICK_BAR: Color32 = Color32::from_gray(52);
+/// ppp/mf/fff reference lines (cool, low alpha: guides, never noise).
+const COL_VEL_REF_LINE: Color32 = Color32::from_rgba_premultiplied(28, 34, 42, 90);
+const COL_VEL_REF_TXT: Color32 = Color32::from_rgba_premultiplied(94, 104, 119, 160);
+/// "velocity · drag a bar · wheel…" lane label (the legacy-glide strip's
+/// gray label language).
+const COL_VEL_LABEL: Color32 = Color32::from_gray(110);
+/// Bright cap on each bar's top edge — the v127 law pixel, made visible;
+/// hotter on selected bars.
+const COL_VEL_EDGE: Color32 = Color32::from_rgb(165, 210, 255);
+const COL_VEL_EDGE_SEL: Color32 = Color32::from_rgb(255, 236, 140);
+/// The v=0 floor the bars stand on.
+const COL_VEL_BASELINE: Color32 = Color32::from_gray(85);
+/// Hover echo: top-guide across the lane + value text (the v38 readout
+/// text hue).
+const COL_VEL_GUIDE: Color32 = Color32::from_rgba_premultiplied(101, 92, 52, 110);
+const COL_VEL_HOVER_TXT: Color32 = Color32::from_rgb(230, 230, 170);
 /// The legacy-glide curve-shape midpoint dot — orange = "bend the shape",
 /// distinct from the endpoint dots' COL_NOTE_CURVE.
 const COL_GLIDE_MID: Color32 = Color32::from_rgb(240, 150, 80);
@@ -14960,14 +14989,14 @@ impl App {
             // fill rect, vel_bar_top/vel_at_y and every hit rect keep
             // the same math (the v127 pins stay green untouched, and the
             // v=127 fill stays the EXACT opaque token its probe reads).
-            painter.rect_filled(vel_lane, 0.0, Color32::from_rgb(12, 14, 21));
+            painter.rect_filled(vel_lane, 0.0, COL_VEL_LANE);
             // Seam between the note grid and the lane.
             painter.line_segment(
                 [
                     egui::pos2(vel_lane.min.x, vel_lane.min.y),
                     egui::pos2(vel_lane.max.x, vel_lane.min.y),
                 ],
-                egui::Stroke::new(1.0, Color32::from_gray(55)),
+                egui::Stroke::new(1.0, COL_VEL_SEAM),
             );
             // Rhythm structure inside the lane: the grid's line hierarchy
             // dimmed one step (bars read 16ths without competing).
@@ -14987,11 +15016,11 @@ impl App {
                             egui::Stroke::new(
                                 1.0,
                                 if is_bar {
-                                    Color32::from_gray(52)
+                                    COL_VEL_TICK_BAR
                                 } else if is_beat {
-                                    Color32::from_gray(36)
+                                    COL_VEL_TICK_BEAT
                                 } else {
-                                    Color32::from_gray(25)
+                                    COL_VEL_TICK_STEP
                                 },
                             ),
                         );
@@ -15008,14 +15037,14 @@ impl App {
                         egui::pos2(vel_lane.min.x, y),
                         egui::pos2(vel_lane.max.x, y),
                     ],
-                    egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(78, 96, 120, 90)),
+                    egui::Stroke::new(1.0, COL_VEL_REF_LINE),
                 );
                 painter.text(
                     egui::pos2(vel_lane.max.x - 3.0, y + 1.0),
                     egui::Align2::RIGHT_TOP,
                     tag,
                     egui::FontId::proportional(8.0),
-                    Color32::from_rgba_unmultiplied(150, 165, 190, 160),
+                    COL_VEL_REF_TXT,
                 );
             }
             // Lane name (the legacy-glide strip's label language).
@@ -15024,7 +15053,7 @@ impl App {
                 egui::Align2::LEFT_TOP,
                 "velocity \u{b7} drag a bar \u{b7} wheel over note or bar",
                 egui::FontId::proportional(8.0),
-                Color32::from_gray(110),
+                COL_VEL_LABEL,
             );
             for (idx, note) in roll.pat.notes.iter().enumerate() {
                 let x0 = x_of(t_of(note.start));
@@ -15052,9 +15081,9 @@ impl App {
                     egui::Stroke::new(
                         1.5,
                         if sel {
-                            Color32::from_rgb(255, 236, 140)
+                            COL_VEL_EDGE_SEL
                         } else {
-                            Color32::from_rgb(165, 210, 255)
+                            COL_VEL_EDGE
                         },
                     ),
                 );
@@ -15066,7 +15095,7 @@ impl App {
                     egui::pos2(vel_lane.min.x, base_y),
                     egui::pos2(vel_lane.max.x, base_y),
                 ],
-                egui::Stroke::new(1.0, Color32::from_gray(85)),
+                egui::Stroke::new(1.0, COL_VEL_BASELINE),
             );
             if lane_open {
                 painter.rect_filled(bend_lane, 0.0, Color32::from_gray(16));
@@ -15366,17 +15395,14 @@ impl App {
                             egui::pos2(vel_lane.min.x, gy),
                             egui::pos2(vel_lane.max.x, gy),
                         ],
-                        egui::Stroke::new(
-                            1.0,
-                            Color32::from_rgba_unmultiplied(235, 214, 120, 110),
-                        ),
+                        egui::Stroke::new(1.0, COL_VEL_GUIDE),
                     );
                     painter.text(
                         hp + egui::vec2(12.0, -16.0),
                         egui::Align2::LEFT_TOP,
                         format!("vel {} \u{b7} drag to set", n.vel),
                         egui::FontId::proportional(9.0),
-                        Color32::from_rgb(230, 230, 170),
+                        COL_VEL_HOVER_TXT,
                     );
                 }
             }
@@ -58545,7 +58571,6 @@ mod tests {
         let mut app = headless_app("v232velalpha");
         let ctx = egui::Context::default();
         let c = v52_roll_rig(&mut app, &ctx);
-        let grid_x0 = c.min.x + 58.0;
         let bot = c.max.y - 10.0;
         let vels: [u8; 4] = [20, 70, 120, 127];
         {
@@ -58578,9 +58603,9 @@ mod tests {
                     // v=70 → to_tuple (86,154,221,245)), so gate on the
                     // alpha band + the de-multiply identity.
                     if (90..=255).contains(&a0)
-                        && (r0 as u32 * 255 / a0 as u32).abs_diff(90) <= 4
-                        && (g0 as u32 * 255 / a0 as u32).abs_diff(160) <= 4
-                        && (b0 as u32 * 255 / a0 as u32).abs_diff(230) <= 4
+                        && (r0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.r() as u32) <= 4
+                        && (g0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.g() as u32) <= 4
+                        && (b0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.b() as u32) <= 4
                         && (r.rect.max.y - (bot - 2.0)).abs() < 0.6
                         && r.rect.height() > 0.5
                         && r.rect.width() > 1.0
@@ -58588,14 +58613,12 @@ mod tests {
                         fills.push((r.rect.min.x, r.rect.min.y, a0));
                     }
                 }
-                egui::epaint::Shape::LineSegment { points, stroke } => {
+                egui::epaint::Shape::LineSegment { points, stroke }
                     if stroke.width == 1.5
-                        && stroke.color
-                            == Color32::from_rgb(165, 210, 255)
-                        && (points[0].y - points[1].y).abs() < 0.01
-                    {
-                        edges.push((points[0].x, points[0].y));
-                    }
+                        && stroke.color == COL_VEL_EDGE
+                        && (points[0].y - points[1].y).abs() < 0.01 =>
+                {
+                    edges.push((points[0].x, points[0].y));
                 }
                 _ => {}
             }
@@ -58645,7 +58668,7 @@ mod tests {
             .find_map(|cs| match &cs.shape {
                 egui::epaint::Shape::Rect(r) => {
                     let (r0, g0, b0, a0) = r.fill.to_tuple();
-                    if r0 == 12 && g0 == 14 && b0 == 21 && a0 == 255 {
+                    if r0 == COL_VEL_LANE.r() && g0 == COL_VEL_LANE.g() && b0 == COL_VEL_LANE.b() && a0 == 255 {
                         Some(r.rect)
                     } else {
                         None
@@ -58680,18 +58703,23 @@ mod tests {
                 .collect()
         };
         assert!(
-            hline(Color32::from_gray(55))
+            hline(COL_VEL_SEAM)
                 .iter()
                 .any(|y| (y - lane_top).abs() < 0.6),
             "lane seam painted at the top edge"
         );
         assert!(
-            hline(Color32::from_gray(85))
+            hline(COL_VEL_BASELINE)
                 .iter()
                 .any(|y| (y - (bot - 2.0)).abs() < 0.6),
             "baseline rail painted on the v=0 floor"
         );
-        let refs = hline(Color32::from_rgba_unmultiplied(78, 96, 120, 90));
+        // The premultiplied const homes MUST equal the straight-alpha
+        // intent (egui's mul_u8 rounding) — guards the v176 const fix.
+        assert_eq!(COL_VEL_REF_LINE, Color32::from_rgba_unmultiplied(78, 96, 120, 90));
+        assert_eq!(COL_VEL_REF_TXT, Color32::from_rgba_unmultiplied(150, 165, 190, 160));
+        assert_eq!(COL_VEL_GUIDE, Color32::from_rgba_unmultiplied(235, 214, 120, 110));
+        let refs = hline(COL_VEL_REF_LINE);
         for rv in [21.0f32, 85.0, 121.0] {
             let y = bot - 2.0 - rv / 127.0 * 26.0;
             assert!(
@@ -58717,12 +58745,12 @@ mod tests {
             .filter(|cs| {
                 matches!(&cs.shape,
                     egui::epaint::Shape::LineSegment { points, stroke } if {
-                        let (r0, g0, b0, a0) = stroke.color.to_tuple();
-                        r0 == g0
-                            && g0 == b0
-                            && matches!(r0, 25 | 36 | 52)
-                            && a0 == 255
-                            && (points[0].x - points[1].x).abs() < 0.01
+                        matches!(
+                            stroke.color,
+                            c if c == COL_VEL_TICK_STEP
+                                || c == COL_VEL_TICK_BEAT
+                                || c == COL_VEL_TICK_BAR
+                        ) && (points[0].x - points[1].x).abs() < 0.01
                             && points[0].y > lane_top
                             && points[0].y < bot
                     })
@@ -58770,14 +58798,14 @@ mod tests {
         let shapes = v168_probe(&mut app, &ctx, vec![]);
         let rd = readouts(&shapes);
         assert!(
-            rd.iter().any(|s| s == &format!("vel 70 \u{b7} drag to set")),
+            rd.iter().any(|s| s.as_str() == "vel 70 \u{b7} drag to set"),
             "hover over the bar reads out its value (got {rd:?})"
         );
         let gy = bot - 2.0 - 70.0f32 / 127.0 * 26.0;
         assert!(
             shapes.iter().any(|cs| matches!(&cs.shape,
                 egui::epaint::Shape::LineSegment { points, stroke } if
-                stroke.color == egui::Color32::from_rgba_unmultiplied(235, 214, 120, 110)
+                stroke.color == COL_VEL_GUIDE
                     && (points[0].y - gy).abs() < 0.6
                     && (points[0].y - points[1].y).abs() < 0.01)),
             "hover guide marks the bar top at the law y={gy}"
@@ -58792,7 +58820,7 @@ mod tests {
         assert!(readouts(&shapes).is_empty(), "empty lane paints no readout");
         assert!(!shapes.iter().any(|cs| matches!(&cs.shape,
             egui::epaint::Shape::LineSegment { stroke, .. }
-                if stroke.color == egui::Color32::from_rgba_unmultiplied(235, 214, 120, 110))),
+                if stroke.color == COL_VEL_GUIDE)),
             "empty lane paints no hover guide");
     }
 
