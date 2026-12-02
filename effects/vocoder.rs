@@ -17,6 +17,12 @@
 // historical mono circuit for ANY spread (pinned). spread 0 folds the
 // rails bit-exactly. The key keeps flowing as the `sc` argument of
 // process_st (tier-3b flag semantics).
+//
+// v236 (OPT-R2 sweep #4): the per-band env^peak ln/exp pair is now
+// recomputed once per 16-sample gain window with a linear ramp between
+// targets (identical phase in both process paths — the fold laws are
+// untouched); peak~1 stays sample-exact, and a peakiness-knob guard
+// resyncs the ramp instantly.
 include!("effect_api.rs");
 
 const NBANDS: usize = 18;
@@ -83,7 +89,21 @@ struct Band {
     c: Biquad,
     cr: Biquad,
     env: f64,
+    // v236 (OPT-R2): windowed band gain — w is the ramped env^peak value,
+    // w_inc the per-sample ramp step (target recomputed once per GWIN).
+    w: f64,
+    w_inc: f64,
 }
+
+// v236 (OPT-R2): the `env^peak` ln/exp pair used to run 18x2 PER SAMPLE
+// (sweep finding #4: 36 transcendentals per sample at default peakiness).
+// Band envelopes are kHz-rate, so the gain target is recomputed once per
+// GWIN samples and linearly ramped between targets (0.33 ms at 48 kHz —
+// far under the fastest 0.5 ms attack). The peak~1 bypass stays
+// sample-exact, and BOTH process paths share the identical window phase,
+// so the tier-5b mono-fold laws (spread-0 bit-exact, (L+R)/2 == mono SC
+// path) hold unchanged.
+const GWIN: usize = 16;
 
 struct St {
     sr: f64,
@@ -94,6 +114,10 @@ struct St {
     c_rel: f64,
     k_att: f32,
     k_rel: f32,
+    // v236: peakiness guard + shared window phase for the band-gain ramp.
+    k_peak: f64,
+    peak1: bool,
+    wp: usize,
     lp: f64,
     // Per-side tilt lowpasses for the ST path (the v2 mono path keeps `lp`).
     lp_l: f64,
@@ -131,7 +155,8 @@ fn rebuild(s: &mut St) {
     let q = (1.0 / (ratio - 1.0)).clamp(1.0, 12.0);
     if s.bands.len() != NBANDS {
         s.bands = vec![
-            Band { m: Biquad::BYPASS, c: Biquad::BYPASS, cr: Biquad::BYPASS, env: 0.0 };
+            Band { m: Biquad::BYPASS, c: Biquad::BYPASS, cr: Biquad::BYPASS, env: 0.0,
+                   w: 0.0, w_inc: 0.0 };
             NBANDS
         ];
     }
@@ -162,6 +187,9 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         c_rel: (-(1.0 / (60.0 * 0.001 * sr))).exp(),
         k_att: 5.0,
         k_rel: 60.0,
+        k_peak: 1.3, // PARAMS default peakiness; a host starting elsewhere trips the guard
+        peak1: false,
+        wp: 0,
         lp: 0.0,
         lp_l: 0.0,
         lp_r: 0.0,
@@ -206,6 +234,8 @@ extern "C" fn process_sc(
     if !car.is_finite() {
         for b in s.bands.iter_mut() {
             b.env = 0.0;
+            b.w = 0.0;
+            b.w_inc = 0.0;
         }
         return 0.0;
     }
@@ -220,6 +250,11 @@ extern "C" fn process_sc(
     if rel != s.k_rel {
         s.k_rel = rel;
         s.c_rel = (-(1.0 / ((rel.max(1.0) as f64) * 0.001 * s.sr))).exp();
+    }
+    if peak != s.k_peak {
+        s.k_peak = peak;
+        s.peak1 = (peak - 1.0).abs() < 0.02;
+        s.wp = 0; // resync the windowed band-gain ramp to the new curve
     }
     if flo != s.k_flo || fhi != s.k_fhi {
         s.k_flo = flo;
@@ -238,15 +273,25 @@ extern "C" fn process_sc(
             b.env += (ma - b.env) * (1.0 - s.c_rel);
         }
         let c = b.c.run(car);
-        // band weight: env^peakiness (peak<1 smears, >1 tightens)
-        let w = if b.env <= 1e-9 {
-            0.0
-        } else if (peak - 1.0).abs() < 0.02 {
-            b.env
+        // band weight: env^peakiness (peak<1 smears, >1 tightens).
+        // v236 (OPT-R2): the ln/exp pair runs once per GWIN window below;
+        // between targets the gain is linearly ramped (see GWIN comment).
+        // The peak~1 bypass stays sample-exact.
+        let w = if s.peak1 {
+            if b.env <= 1e-9 { 0.0 } else { b.env }
         } else {
-            (peak * b.env.ln()).exp()
+            if s.wp == 0 {
+                let t = if b.env <= 1e-9 { 0.0 } else { (peak * b.env.ln()).exp() };
+                b.w_inc = (t - b.w) * (1.0 / GWIN as f64);
+            }
+            b.w += b.w_inc;
+            b.w
         };
         sum += c * w;
+    }
+    s.wp += 1;
+    if s.wp >= GWIN {
+        s.wp = 0;
     }
 
     // Brightness tilt on the summed vocoded sound.
@@ -304,6 +349,8 @@ extern "C" fn process_st(
         // v1 semantics on the primary rail: a dead carrier zeroes envs.
         for b in s.bands.iter_mut() {
             b.env = 0.0;
+            b.w = 0.0;
+            b.w_inc = 0.0;
         }
         unsafe { *out_r = 0.0 };
         return 0.0;
@@ -316,6 +363,11 @@ extern "C" fn process_st(
     if rel != s.k_rel {
         s.k_rel = rel;
         s.c_rel = (-(1.0 / ((rel.max(1.0) as f64) * 0.001 * s.sr))).exp();
+    }
+    if peak != s.k_peak {
+        s.k_peak = peak;
+        s.peak1 = (peak - 1.0).abs() < 0.02;
+        s.wp = 0; // resync the windowed band-gain ramp to the new curve
     }
     if flo != s.k_flo || fhi != s.k_fhi {
         s.k_flo = flo;
@@ -335,16 +387,25 @@ extern "C" fn process_st(
         } else {
             b.env += (ma - b.env) * (1.0 - s.c_rel);
         }
-        let w = if b.env <= 1e-9 {
-            0.0
-        } else if (peak - 1.0).abs() < 0.02 {
-            b.env
+        let w = if s.peak1 {
+            if b.env <= 1e-9 { 0.0 } else { b.env }
         } else {
-            (peak * b.env.ln()).exp()
+            if s.wp == 0 {
+                let t = if b.env <= 1e-9 { 0.0 } else { (peak * b.env.ln()).exp() };
+                b.w_inc = (t - b.w) * (1.0 / GWIN as f64);
+            }
+            b.w += b.w_inc;
+            b.w
         };
         let sgn = if i % 2 == 0 { 1.0 } else { -1.0 };
         sum_l += b.c.run(car_l) * w * (1.0 + spread * sgn);
         sum_r += b.cr.run(car_r) * w * (1.0 - spread * sgn);
+    }
+    // Window phase advances identically to process_sc (fold law: both
+    // paths must present the SAME ramped-gain sequence).
+    s.wp += 1;
+    if s.wp >= GWIN {
+        s.wp = 0;
     }
 
     // Brightness tilt on each rail (linear one-poles => the downmix of

@@ -164,6 +164,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   WAV/FLAC import peaks at roughly half the memory it used to. The
   identity path (file already at the engine rate) got the same free
   pass. Sound is bit-identical; only the footprint shrank.
+- **The vocoder got a ~2.5× cheaper voice.** Its peakiness shaping used
+  to run the full `env^peak` math — two transcendental calls per band —
+  for every band on every sample: 36 expensive calls per sample at the
+  default setting. Band envelopes move slowly (that's the whole point of
+  an envelope), so each band's gain now recomputes its target once per
+  16-sample window and glides linearly between targets — the sound is
+  unchanged to within a tenth of a dB (pinned), the peak~1
+  straight-through path stays bit-exact, and the stereo/mono fold laws
+  still hold sample-for-sample. Per-sample cost drops from ~150 ns to
+  ~58 ns (stereo path 188 → 80): plan roughly 2.5× more vocoder tracks
+  per session.
 - **The velocity lane under the piano roll got a readability pass.**
   Bars now fade with their own value — a soft 20 reads clearly dimmer
   than a hot 120 at a glance — and every bar wears a bright hairline
