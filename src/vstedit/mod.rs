@@ -151,6 +151,58 @@ impl Default for HarvestGate {
     }
 }
 
+// ------------------------------------------------ v238 parameter pull budget
+
+/// v238: parameter-readback scheduler shared by both editor twins
+/// (`x11.rs`, `win32.rs`). The 500 ms housekeeping beat used to pull
+/// ALL `ncell` parameters one-by-one through `effGetParam` — every
+/// dispatch a full socket RPC on a yabridge-bridged VST2, so a
+/// 1000-param bridged plugin ran ~1000 serial round-trips per beat on
+/// the one vst2-gui pump thread that services every editor (MED
+/// finding #4, opt-sweep-20261130-host). The beat now pulls ONE
+/// budgeted window per beat behind a rotating cursor: per-beat cost
+/// is capped at [`BUDGET`](Self::BUDGET) dispatches and the mirror
+/// still converges within `ceil(ncell / BUDGET)` beats. Plugins with
+/// at most BUDGET params — effectively every plugin — pull the FULL
+/// set every beat exactly as before, so no slider-mirror freshness
+/// regresses; the teardown sync stays full, so persistence stays
+/// exact regardless of where the cursor sits.
+#[derive(Clone, Copy)]
+pub(crate) struct PullBudget {
+    next: usize,
+}
+
+impl PullBudget {
+    /// Max `effGetParam` dispatches per housekeeping beat. 64 keeps a
+    /// worst-case beat to a few ms of RPC even on a pathological
+    /// vendor param dump (v233's O(N²) finding proves those exist at
+    /// 1000+), converging a 1000-param plugin in 16 beats (~8 s) —
+    /// and normal-size plugins fit entirely, unchanged.
+    pub(crate) const BUDGET: usize = 64;
+
+    pub(crate) fn new() -> Self {
+        Self { next: 0 }
+    }
+
+    /// Run one beat's pull: invokes `pull(k)` for at most
+    /// [`BUDGET`](Self::BUDGET) parameter indices — all of
+    /// `0..ncell` when they fit — starting at the rotating cursor,
+    /// wrapping around `ncell`, then advances the cursor. Returns the
+    /// number of indices pulled; `ncell == 0` is a no-op.
+    pub(crate) fn beat(&mut self, ncell: usize, mut pull: impl FnMut(usize)) -> usize {
+        if ncell == 0 {
+            return 0;
+        }
+        let n = Self::BUDGET.min(ncell);
+        let start = self.next % ncell;
+        for i in 0..n {
+            pull((start + i) % ncell);
+        }
+        self.next = (start + n) % ncell;
+        n
+    }
+}
+
 // ------------------------------------------------------------------ seam
 //
 // Source-consistency pins for the twin split (slooper-dev standing order:
@@ -988,5 +1040,161 @@ mod harvest_gate_tests {
     #[test]
     fn v221_win32_twin_harvest_wiring() {
         twin_wiring("win32");
+    }
+}
+
+// ---------------------------------------------------------------- v238 pins
+//
+// Pull-budget scheduler law + twin wiring. The beat storm it fixes
+// (sweep finding #4) never crashed — it silently taxed the shared
+// vst2-gui pump every 500 ms — so these pins lock the SCHEDULING
+// contract and the wiring, not a symptom.
+
+#[cfg(test)]
+mod pull_budget_tests {
+    use super::PullBudget;
+
+    /// At or below the budget, EVERY beat pulls the FULL set starting
+    /// at 0 — byte-for-byte the old v22/v23 behavior, which is what
+    /// keeps the param-freshness pins meaningful on normal plugins.
+    #[test]
+    fn v238_budget_small_plugin_full_every_beat() {
+        for n in [1usize, 7, 40, PullBudget::BUDGET, 63] {
+            let mut b = PullBudget::new();
+            for beat in 0..5 {
+                let mut seen = vec![];
+                let c = b.beat(n, |k| seen.push(k));
+                assert_eq!(c, n, "ncell {n} beat {beat}: full count");
+                seen.sort();
+                let want: Vec<usize> = (0..n).collect();
+                assert_eq!(seen, want, "ncell {n} beat {beat}: full set, cursor parked");
+            }
+        }
+    }
+
+    /// Above the budget the per-beat cost is HARD-CAPPED and windows
+    /// step forward: two beats of a 1000-param plugin are exactly
+    /// 0..64 then 64..128 — never the full dump again.
+    #[test]
+    fn v238_budget_caps_big_plugin_window_per_beat() {
+        let mut b = PullBudget::new();
+        let mut w1 = vec![];
+        assert_eq!(b.beat(1000, |k| w1.push(k)), PullBudget::BUDGET);
+        assert_eq!(w1, (0..PullBudget::BUDGET).collect::<Vec<_>>());
+        let mut w2 = vec![];
+        assert_eq!(b.beat(1000, |k| w2.push(k)), PullBudget::BUDGET);
+        assert_eq!(
+            w2,
+            (PullBudget::BUDGET..2 * PullBudget::BUDGET).collect::<Vec<_>>()
+        );
+        // Never exceeds the cap, however many beats run.
+        for _ in 0..50 {
+            let mut c = 0;
+            let got = b.beat(1000, |_| c += 1);
+            assert!(got <= PullBudget::BUDGET && c == got);
+        }
+    }
+
+    /// A full sweep of a 1000-param plugin costs
+    /// ceil(1000/64) = 16 beats with NO index missed (the tail window
+    /// wraps), and nothing is pulled more than twice per sweep.
+    #[test]
+    fn v238_budget_converges_within_wrapped_sweep() {
+        const N: usize = 1000;
+        let mut seen = vec![0u32; N];
+        let mut b = PullBudget::new();
+        let beats = N.div_ceil(PullBudget::BUDGET);
+        for _ in 0..beats {
+            b.beat(N, |k| seen[k] += 1);
+        }
+        assert!(
+            seen.iter().all(|&c| c >= 1),
+            "one sweep must cover every param: gaps at {:?}",
+            seen.iter().position(|&c| c == 0)
+        );
+        assert!(
+            *seen.iter().max().unwrap() <= 2,
+            "a sweep must not storm the same params twice-plus"
+        );
+    }
+
+    /// Window boundaries stitch: with ncell one past the budget the
+    /// second beat WRAPS and the two-beat union is exact — no gap,
+    /// and the cursor hands off where the sweep left off.
+    #[test]
+    fn v238_budget_wraparound_window_stitches() {
+        let n = PullBudget::BUDGET + 1;
+        let mut b = PullBudget::new();
+        let mut seen = vec![0u32; n];
+        b.beat(n, |k| seen[k] += 1);
+        b.beat(n, |k| seen[k] += 1);
+        assert!(
+            seen.iter().all(|&c| c >= 1),
+            "two wrapped beats must cover {n} params"
+        );
+    }
+
+    /// ncell == 0 (param-less plugin): no dispatch at all, and the
+    /// cursor survives for a later real beat.
+    #[test]
+    fn v238_budget_zero_ncell_noop() {
+        let mut b = PullBudget::new();
+        assert_eq!(b.beat(0, |_| panic!("must not dispatch on ncell 0")), 0);
+        let mut seen = vec![];
+        b.beat(4, |k| seen.push(k));
+        assert_eq!(seen, vec![0, 1, 2, 3]);
+    }
+
+    // ---- twin wiring scans (source, native-runnable, both OSes) ----
+
+    /// Local copy of the seam helper (strip comments, cut the test
+    /// tail) so doc prose and needle literals never self-satisfy.
+    fn code_lines(path: &str) -> String {
+        let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let body = src.split("\n#[cfg(test)]").next().unwrap_or("");
+        body.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn twin_pull_wiring(os: &str) {
+        let path = format!("{}/src/vstedit/{}.rs", env!("CARGO_MANIFEST_DIR"), os);
+        let code = code_lines(&path);
+        // Exactly one beat site, and it is the budgeted one.
+        assert_eq!(
+            code.matches(concat!("self.pull", ".beat(self.ncell,")).count(),
+            1,
+            "{os}: the housekeeping param pull must run through PullBudget (single beat site)"
+        );
+        assert_eq!(
+            code.matches(concat!("pull: super::", "PullBudget::new(),")).count(),
+            1,
+            "{os}: Editor must own a PullBudget cursor"
+        );
+        // The ONLY naked full pull left is the teardown/persistence
+        // sync — a re-added full-range beat loop is the storm.
+        assert_eq!(
+            code.matches("for k in 0..self.ncell").count(),
+            1,
+            "{os}: exactly one full-range pull may survive — teardown persistence"
+        );
+    }
+
+    #[test]
+    fn v238_x11_twin_pull_budget_wiring() {
+        twin_pull_wiring("x11");
+        let path = format!("{}/src/vstedit/x11.rs", env!("CARGO_MANIFEST_DIR"));
+        let code = code_lines(&path);
+        assert_eq!(
+            code.matches(concat!("self.", "sync_cells();")).count(),
+            1,
+            "x11: teardown final readback must survive the budget rework"
+        );
+    }
+
+    #[test]
+    fn v238_win32_twin_pull_budget_wiring() {
+        twin_pull_wiring("win32");
     }
 }
