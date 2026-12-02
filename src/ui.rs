@@ -53339,9 +53339,13 @@ mod tests {
         let mut f = eframe::Frame::_new_kittest();
         // v249 (card t_0ebc1af5) contract change: the expensive pump runs
         // only while the MASTER OUT body paints (the sole LUFS/spectrum
-        // consumer), so the pin must PAINT one frame before the pump loop
-        // — `frame()` drives ui_root, and MASTER OUT is open by default.
-        frame(&mut app, &ctx, vec![]);
+        // consumer), so the pin must PAINT before the pump loop —
+        // `frame()` drives ui_root, and MASTER OUT is open by default.
+        // Three frames: the DOCKED body only paints once the dock layout
+        // from the first passes lands (same warm-up v39master relies on).
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
         // Two 1-second blocks of -20 dBFS 1 kHz stereo, drained between
         // (the ring holds 1.36 s; integrated needs ~1.6 s total).
         let mut blk = Vec::with_capacity(2 * 48_000);
@@ -72278,11 +72282,12 @@ mod tests {
         assert!(app.meter_i.is_none(), "the integrated snapshot must not compute");
     }
 
-    /// v249 POS: ONE painted frame carrying `master_out_body` (open by
-    /// default) arms the pump — the identical drive as the NEG pin now
-    /// integrates the -20 dBFS tone and fills the DISPLAY_POINTS
-    /// projection. Also the activation half of the reopen contract:
-    /// `ui_root` resets the flag each paint pass, painting re-arms it.
+    /// v249 POS: painted frames carrying `master_out_body` (open by
+    /// default; the DOCKED body needs the usual 3-pass layout warm-up)
+    /// arm the pump — the identical drive as the NEG pin now integrates
+    /// the -20 dBFS tone and fills the DISPLAY_POINTS projection. Also
+    /// the activation half of the reopen contract: `ui_root` resets the
+    /// flag each paint pass, painting re-arms it.
     #[test]
     fn v249_meter_pump_activated_by_master_out_paint() {
         use eframe::App as _;
@@ -72290,7 +72295,9 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         let mut f = eframe::Frame::_new_kittest();
-        frame(&mut app, &ctx, vec![]); // paints MASTER OUT → meter_live
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]); // paints MASTER OUT → meter_live
+        }
         let mut blk = Vec::with_capacity(2 * 48_000);
         for i in 0..48_000 {
             let s = 0.1f32 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
@@ -72340,7 +72347,9 @@ mod tests {
             "clip latches with MASTER OUT closed"
         );
         // Reopen: the user must still SEE the clip that happened away.
-        frame(&mut app, &ctx, vec![]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
         app.logic(&ctx, &mut f);
         app.logic(&ctx, &mut f);
         assert!(
