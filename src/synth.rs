@@ -1977,6 +1977,14 @@ mod tests {
             std::fs::write(dir.join(format!("{name}.rs")), tri).unwrap();
         }
         std::fs::write(dir.join("v248broken.rs"), "fn broken( {").unwrap();
+        // Drop any cached artifacts of THESE stems (shared cache_dir): the
+        // pin must exercise the compile path, not a warm-cache fallback —
+        // a warm cache silently masked a pairing sabotage in the battery.
+        for name in ["v248a", "v248b", "v248c", "v248broken"] {
+            if let Ok(p) = stamped_artifact(&cache_dir(), name, &dir.join(format!("{name}.rs"))) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
         let reg = Registry::open(dir.clone());
         for name in ["v248a", "v248b", "v248c"] {
             assert!(
