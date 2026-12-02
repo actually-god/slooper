@@ -83695,12 +83695,15 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.sel_clips.len(), 2, "ctrl+click toggled the second clip in");
         assert_eq!(outlines(&mut app, &ctx), 2, "both outlines come from the set");
-        // Blank click right of both clips, inside the same lane row.
-        click_pt(
-            &mut app,
-            &ctx,
-            egui::pos2((rects[1].max.x + 60.0).min(1380.0), rects[0].center().y),
-        );
+        // Blank click in an EMPTY lane of another track (viewport-clipped clip
+        // rects make "right of the clips" unsafe) — the grid clears on PRESS.
+        let blank = app
+            .lane_rects
+            .iter()
+            .find(|((t2, _), r)| *t2 != 0 && r.height() > 8.0)
+            .map(|(_, r)| r.center())
+            .expect("an empty lane of another track");
+        click_pt(&mut app, &ctx, blank);
         frame(&mut app, &ctx, vec![]);
         assert!(app.sel_clips.is_empty(), "blank click clears: {:?}", app.sel_clips);
         assert_eq!(outlines(&mut app, &ctx), 0, "deselect -> no outlines survive");
@@ -83750,9 +83753,9 @@ mod tests {
             let edges = shapes
                 .iter()
                 .filter(|cs| {
-                    matches!(&cs.shape, egui::epaint::Shape::LineSegment(l)
+                    matches!(&cs.shape, egui::epaint::Shape::LineSegment { stroke, .. }
                         if {
-                            let (a0, b0, c0, _) = l.stroke.color.to_tuple();
+                            let (a0, b0, c0, _) = stroke.color.to_tuple();
                             a0 == er && b0 == eg && c0 == eb
                         })
                 })
@@ -83787,12 +83790,31 @@ mod tests {
             bodies2 >= 2 && edges2 >= 2,
             "both notes carry body + vel-edge treatments: {bodies2}/{edges2}"
         );
-        // Blank click on an empty row clears (zero-hit marquee commit).
-        click_pt(&mut app, &ctx, egui::pos2(grid_x0 + 80.0, row(60) - 100.0));
+        // Deselect via the per-note Ctrl-toggle: the roll deliberately has NO
+        // empty-grid marquee (an empty drag DRAWS a note — Move{fresh}), so the
+        // UI path to empty selection is toggling members off one by one.
+        click_mod(
+            &mut app,
+            &ctx,
+            egui::pos2(grid_x0 + 80.0, row(60)),
+            egui::Modifiers::COMMAND,
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().sel_notes,
+            vec![1],
+            "ctrl+click on a selected note toggles it OFF"
+        );
+        click_mod(
+            &mut app,
+            &ctx,
+            egui::pos2(grid_x0 + 400.0, row(64)),
+            egui::Modifiers::COMMAND,
+        );
         frame(&mut app, &ctx, vec![]);
         assert!(
             app.piano_roll.as_ref().unwrap().sel_notes.is_empty(),
-            "blank marquee clears the selection"
+            "second toggle empties the selection"
         );
         assert_eq!(counts(&mut app, &ctx), (0, 0), "cleared -> bodies + edges revert");
     }
