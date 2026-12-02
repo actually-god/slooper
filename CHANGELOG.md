@@ -158,6 +158,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Offline exports got leaner.** Every scripted effect slot in the render
+  chain re-read all 32 slider values for EVERY sample it processed, on top
+  of the effect's own work — but a render pass runs on a private copy of
+  the chain, so its sliders are frozen for the whole pass. The row is now
+  read ONCE per slot per pass and every sample gets the same values.
+  Exports are bit-identical (the export-identity pins guarantee it); the
+  render pass's host-side cost measured 5.57 → 2.90 ns/sample per scripted
+  slot on the bench rig.
 - **Big imports got lighter.** Loading an audio file that needs
   resampling no longer copies the whole decoded buffer to feed the
   resampler's API — the decoded audio is MOVED straight in, so a long
