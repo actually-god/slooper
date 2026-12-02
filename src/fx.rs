@@ -1509,7 +1509,9 @@ impl Registry {
 
     /// Compile stale scripts, (re)load and validate everything. Compile
     /// errors are per-file: a broken script never hides the healthy ones.
-    /// Runs on the GUI thread — rustc takes a moment per *changed* file.
+    /// Runs on the GUI thread; the rustc phase of a COLD folder runs on the
+    /// bounded `scriptbuild` pool (v248, OPT-R2 #7) while loading stays
+    /// sequential here. A warm folder pays no rustc at all (stamp reuse).
     pub fn rescan(&mut self) {
         self.items.clear();
         seed_api(&self.dir);
@@ -1539,13 +1541,77 @@ impl Registry {
             }
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
+        if files.is_empty() {
+            return;
+        }
+        // v248: rustc availability is ONE cached probe per rescan instead
+        // of a per-file re-decision — same message, same entry order.
+        if !rustc_available() {
+            let e = format!(
+                "rustc not found — {} to compile effects",
+                rustc_install_hint()
+            );
+            for (stem, _) in files {
+                self.items.push(rejected_effect(stem, e.clone()));
+            }
+            return;
+        }
+        // Plan every artifact, then compile the MISSING ones on the bounded
+        // pool. Stamped artifacts make the jobs independent; each artifact's
+        // `.tmp` sidecar is guarded per-artifact inside compile_effect, so
+        // no global serialization is needed (and loads stay on this thread).
+        let mut planned: Vec<(String, PathBuf, Result<PathBuf, String>)> = Vec::new();
         for (stem, path) in files {
-            let item = self.compile_and_load(&stem, &path);
+            let so = self.stamped_artifact(&stem, &path);
+            planned.push((stem, path, so));
+        }
+        let mut jobs: Vec<usize> = Vec::new();
+        for (i, (_, _, so)) in planned.iter().enumerate() {
+            if let Ok(so) = so {
+                if !so.is_file() {
+                    jobs.push(i);
+                }
+            }
+        }
+        let built = crate::scriptbuild::run_bounded(&jobs, |&i| {
+            // Jobs are only queued for artifacts that hashed successfully.
+            let (_, src, so) = &planned[i];
+            match so {
+                Ok(so) => compile_effect(src, so),
+                Err(e) => Err(e.clone()),
+            }
+        });
+        let mut done: std::collections::HashMap<usize, Result<(), String>> =
+            jobs.into_iter().zip(built).collect();
+        for (i, (stem, src, so)) in planned.into_iter().enumerate() {
+            let item = match so {
+                Err(e) => rejected_effect(stem, e),
+                Ok(so) => match done.remove(&i) {
+                    Some(r) => match r {
+                        Ok(()) => {
+                            self.prune_stale(&stem, &so);
+                            self.load_effect(&stem, &so)
+                        }
+                        Err(e) => rejected_effect(stem, e),
+                    },
+                    // Artifact was current at plan time — reuse it, or (it
+                    // vanished mid-scan) compile it solo on this thread.
+                    None if so.is_file() => self.load_effect(&stem, &so),
+                    None => match compile_effect(&src, &so) {
+                        Ok(()) => {
+                            self.prune_stale(&stem, &so);
+                            self.load_effect(&stem, &so)
+                        }
+                        Err(e) => rejected_effect(stem, e),
+                    },
+                },
+            };
             self.items.push(item);
         }
     }
 
-    fn compile_and_load(&self, stem: &str, src: &Path) -> EffectEntry {
+    /// Map/validate an already-built artifact into a registry entry.
+    fn load_effect(&self, stem: &str, so: &Path) -> EffectEntry {
         let mk = |error: String| EffectEntry {
             stem: stem.to_string(),
             desc: None,
@@ -1554,23 +1620,7 @@ impl Registry {
             error: Some(error),
             _lib: None,
         };
-        if !rustc_available() {
-            return mk(format!(
-                "rustc not found — {} to compile effects",
-                rustc_install_hint()
-            ));
-        }
-        let so = match self.stamped_artifact(stem, src) {
-            Ok(so) => so,
-            Err(e) => return mk(e),
-        };
-        if !so.is_file() {
-            if let Err(e) = compile_effect(src, &so) {
-                return mk(e);
-            }
-            self.prune_stale(stem, &so);
-        }
-        let lib = match unsafe { libloading::Library::new(&so) } {
+        let lib = match unsafe { libloading::Library::new(so) } {
             Ok(l) => Arc::new(LibHandle(std::mem::ManuallyDrop::new(l))),
             Err(e) => return mk(format!("could not load {}: {e}", so.display())),
         };
@@ -1654,9 +1704,15 @@ impl Registry {
     }
 }
 
-/// rustc invocation shared by the loader and its tests. Output paths are
-/// unique so parallel compiles never collide.
+/// rustc invocation shared by the loader and its tests. v248 (OPT-R2 #7):
+/// builders of the SAME artifact are serialized by a per-artifact lock on
+/// the `.tmp` staging sidecar (there was NO guard before — the "output
+/// paths are unique" claim only holds across DIFFERENT stamps; two threads
+/// racing the same stamp share one sidecar). Distinct artifacts compile
+/// concurrently on the rescan pool.
 fn compile_effect(src: &Path, out: &Path) -> Result<(), String> {
+    let mu = crate::scriptbuild::compile_mutex_for(out);
+    let _serial = mu.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("could not create build dir: {e}"))?;
     }
@@ -1706,6 +1762,19 @@ fn compile_effect(src: &Path, out: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(())
+}
+
+/// A script that failed to hash/build/load: entry shape shared by every
+/// rejection leg of [`Registry::rescan`].
+fn rejected_effect(stem: String, error: String) -> EffectEntry {
+    EffectEntry {
+        stem,
+        desc: None,
+        fns: None,
+        gui: None,
+        error: Some(error),
+        _lib: None,
+    }
 }
 
 /// rustc crate names are `[a-z0-9_]`, cannot be empty or a keyword prefix
@@ -7912,5 +7981,89 @@ mod v114_probe_tests {
             );
         }
     }
+}
 
+#[cfg(test)]
+mod v248_pool_tests {
+    use super::*;
+
+    #[test]
+    fn v248_fx_rescan_pool_seeds_mixed_folder() {
+        // Behavior pin for the fx half of the pool: one rescan of a folder
+        // whose artifacts ALL miss builds every healthy script (pool path)
+        // and still rejects only the broken one, per-file, with its error
+        // — the same entry semantics the old serial loop produced.
+        if !rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let dir = std::env::temp_dir().join("fx-v248-pool");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["v248one", "v248two", "v248three"] {
+            std::fs::write(dir.join(format!("{name}.rs")), TEMPLATE_SRC).unwrap();
+        }
+        std::fs::write(dir.join("v248broken.rs"), "fn broken( {").unwrap();
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        for name in ["v248one", "v248two", "v248three"] {
+            assert!(
+                reg.desc(name).is_some(),
+                "{name} must build on the pool and validate; entries: {:?}",
+                reg.items()
+                    .iter()
+                    .map(|e| (e.stem.clone(), e.error.clone()))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let bad = reg
+            .items()
+            .iter()
+            .find(|e| e.stem == "v248broken")
+            .expect("the broken script must still get an entry");
+        assert!(
+            bad.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("compile failed"),
+            "broken script must carry the compile error: {:?}",
+            bad.error
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v248_compile_effect_lock_wired() {
+        // compile_effect must actively hold the per-artifact build lock —
+        // it had NO guard before v248, and the pool makes same-stamp
+        // races real (shared `.tmp` sidecar). Body-sliced to the next
+        // top-level fn so this test's own literals can never self-match
+        // (W12e/v114 vacuity traps); concat-split marker.
+        let full = std::fs::read_to_string(std::path::Path::new(env!(
+            "CARGO_MANIFEST_DIR"
+        ))
+        .join("src/fx.rs"))
+        .unwrap();
+        let start = full
+            .find("fn compile_effect(")
+            .expect("compile_effect gone");
+        let rest = &full[start..];
+        let end = ["\nfn ", "\nunsafe fn ", "\npub fn ", "\npub(crate) fn "]
+            .iter()
+            .filter_map(|p| rest[1..].find(p).map(|i| i + 1))
+            .min()
+            .expect("no fn after compile_effect");
+        let body = &rest[..end];
+        let marker = ["compile_mutex", "_for("].concat();
+        let n = body
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                l.contains(&marker) && !t.starts_with("//") && !t.starts_with("///")
+            })
+            .count();
+        assert_eq!(
+            n, 1,
+            "compile_effect must take the per-artifact lock exactly once; found {n}"
+        );
+    }
 }
