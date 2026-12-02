@@ -206,10 +206,10 @@ recv_timeout(5s) → None → -32002
   Agents make tens of calls/second at most; a few handlers per frame costs
   nothing.
 - **Wake**: the pusher calls `ctx.request_repaint()` — production-proven
-  from foreign threads (fxgui bridge widget, async plugin scans) and the
-  idle `request_repaint_after(100ms)` heartbeat already bounds worst-case
-  latency to 100 ms even if a wake is missed (spike: ≤1 "frame" latency
-  with a 3 ms loop).
+  from foreign threads (fxgui bridge widget, async plugin scans). Since
+  v251 the heartbeat is only a 1 s safety net (`ui::App::logic` +
+  `src/wake.rs`), so this ping is the actual wake path, not an
+  optimization (spike: ≤1 "frame" latency with a 3 ms loop).
 - **Timeout**: worker blocks on the per-command oneshot ≤5 s → `-32002
   ui-timeout` (a frozen window produces clean protocol errors, never hung
   HTTP clients). A late result is dropped and logged.

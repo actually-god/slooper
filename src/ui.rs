@@ -2774,6 +2774,9 @@ pub struct App {
     last_midi: Option<MidiLine>,
     midi_log: VecDeque<MidiLine>,
     peak_disp: f32,
+    /// v251: the repaint delay this frame requested (20 = active,
+    /// 1000 = idle safety net). Observation seam for the heartbeat pins.
+    paint_tick_ms: u64,
 }
 
 
@@ -3523,6 +3526,7 @@ impl App {
             last_midi: None,
             midi_log: VecDeque::with_capacity(300),
             peak_disp: 0.0,
+            paint_tick_ms: 0,
         }
     }
 
@@ -4919,7 +4923,12 @@ impl App {
                 let kind = entry.kind();
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(crate::vsthost::probe_editor(&pth, kind));
+                    let verdict = crate::vsthost::probe_editor(&pth, kind);
+                    let _ = tx.send(verdict);
+                    // v251-wake-ping: verdict landing must wake
+                    // poll_editor_probes promptly (1 s backstop only
+                    // bounds the worst case).
+                    crate::wake::ping();
                 });
                 self.editor_probes
                     .push((target, std::path::PathBuf::from(&path), rx, entry.clone()));
@@ -9454,8 +9463,8 @@ impl App {
     /// under the user's gesture.
     fn rack_live_tick(&mut self, ctx: &egui::Context) {
         // Bounded delay for external changes (card t_e2a4aebd: "otherwise
-        // frequent"). The idle repaint heartbeat (100 ms) bounds the jitter
-        // on top of this.
+        // frequent"). The v251 idle wake-backstop (1 s; see `logic`)
+        // bounds the jitter on top of this — dominated by this 2 s poll.
         const RACK_POLL_SECS: f64 = 2.0;
         if self.rack_rename.is_some() {
             return; // never reflow rows mid-rename
@@ -21708,6 +21717,9 @@ impl App {
                     Err(e) => format!("export: {e}"),
                 };
                 let _ = done.send(msg);
+                // v251-wake-ping: the export completion must wake the
+                // poller (drain_events), not wait for the 1 s backstop.
+                crate::wake::ping();
             });
         let _ = worker;
         self.show_export = false;
@@ -21827,6 +21839,9 @@ impl App {
                     Err(e) => format!("export: {e}"),
                 };
                 let _ = done.send(msg);
+                // v251-wake-ping: the export completion must wake the
+                // poller (drain_events), not wait for the 1 s backstop.
+                crate::wake::ping();
             });
         let _ = worker;
         self.show_export = false;
@@ -22409,23 +22424,29 @@ impl eframe::App for App {
             self.embed_hwnd = crate::vstedit::main_thread_hwnd();
         }
         ctx.set_zoom_factor(self.gui_scale);
-        // Keep the update loop ticking so backend events (MIDI, port
-        // changes, transport) are drained promptly; while the transport
-        // runs, a take rolls, or a preview auditions, tick at ~50 fps so
-        // the playhead is smooth.
+        // v251 (card t_4b9031f2): this heartbeat is a SAFETY NET, not the
+        // pump. Background hand-offs wake the loop themselves: every
+        // backend event through `audio::EvtTx`, every MCP command via the
+        // v107 queue ping, and the probe / async-open / scan / export
+        // workers via `crate::wake::ping()` after their completion sends
+        // (this frame registers the ping seam). Only the ~50 fps ACTIVE
+        // path stays fast: transport running, a take rolling, a preview
+        // or audition sounding. A truly idle UI redraws at worst once a
+        // second — the sweep multiplier that turned every per-frame cost
+        // into constant background CPU.
+        crate::wake::install(ctx);
         let active = self.backend.engine.transport_on()
             || self.backend.engine.preview_active()
+            || self.backend.engine.audition_active()
             || (0..MAX_LOOPS).any(|t| self.backend.engine.rec_state_of(t) == TR_REC);
-        ctx.request_repaint_after(std::time::Duration::from_millis(if active {
-            20
-        } else {
-            100
-        }));
+        self.paint_tick_ms = if active { 20 } else { 1000 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(self.paint_tick_ms));
 
         // v107: MCP server — hot start/stop pair + drain of the command
         // queue onto the UI thread (docs/MCP-DESIGN.md D3). Worker threads
-        // never touch App; every tool call executes right here. The idle
-        // repaint heartbeat above already bounds worst-case wake latency.
+        // never touch App; every tool call executes right here. The queue
+        // push already pings (`mcp::http`), and the safety-net heartbeat
+        // above bounds the worst case for any source that forgot one.
         self.mcp_frame(ctx);
 
         // v37 R5: publish "a recorder is armed" to the RT thread every

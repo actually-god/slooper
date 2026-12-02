@@ -58,6 +58,7 @@ pub mod synth_api;
 pub mod ui;
 pub mod vstedit;
 pub mod vsthost;
+pub mod wake;
 
 pub use midi::{MidiAction, MidiBind, MidiMsg};
 
