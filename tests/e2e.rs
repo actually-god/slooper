@@ -761,6 +761,20 @@ fn wait_until(pred: impl Fn() -> bool, timeout: Duration, what: &str) {
     panic!("timed out waiting for {what}");
 }
 
+/// v241 (OPT-R2 sweep #5): real-time settle seam — wait until at least `n`
+/// FRESH frames have entered a capture ring. Replaces fixed pre-arm sleeps:
+/// it never waits longer than the exposure it replaces, and it proves the
+/// ring is genuinely live (post-activation) instead of trusting initial
+/// zeros — the property the pre-arm sleeps actually wanted.
+fn wait_frames(widx: &AtomicU64, n: u64, what: &str) {
+    let start = widx.load(Ordering::Relaxed);
+    wait_until(
+        || widx.load(Ordering::Relaxed) >= start + n,
+        Duration::from_secs(5),
+        what,
+    );
+}
+
 #[test]
 fn e2e_transport_and_clips() {
     let Some((_g, b, _client_name, sr)) = e2e_backend() else {
@@ -788,14 +802,13 @@ fn e2e_transport_and_clips() {
     b.cmd(Cmd::SetLoop(true));
 
     // The transport is the only thing that makes clip sound: silent before.
-    std::thread::sleep(Duration::from_millis(150));
     wait_until(
         || {
             ring_mean(&ring, &widx, 480)
                 .map(|m| m.abs() < 0.02)
                 .unwrap_or(false)
         },
-        Duration::from_secs(2),
+        Duration::from_secs(3),
         "silence before the transport starts",
     );
 
@@ -903,7 +916,11 @@ fn e2e_transport_and_clips() {
     b.cmd(Cmd::Seek {
         pos: total - sr as u64 / 8,
     });
-    std::thread::sleep(Duration::from_millis(50));
+    wait_until(
+        || b.engine.pos() >= total - sr as u64 / 8,
+        Duration::from_secs(1),
+        "seek landed at the loop-end approach",
+    );
     let p0 = b.engine.pos();
     std::thread::sleep(Duration::from_millis(250));
     assert!(
@@ -1172,14 +1189,13 @@ fn e2e_midi_clip_plays_live() {
     b.cmd(Cmd::SetLoop(true));
 
     // Silent while the transport is stopped.
-    std::thread::sleep(Duration::from_millis(150));
     wait_until(
         || {
             ring_peak(&ring, &widx, 960)
                 .map(|p| p < 0.002)
                 .unwrap_or(false)
         },
-        Duration::from_secs(3),
+        Duration::from_secs(4),
         "silence before the transport starts",
     );
 
@@ -1228,7 +1244,6 @@ fn e2e_midi_clip_plays_live() {
         |e| matches!(e, Evt::Transport { on: false }),
         Duration::from_secs(2),
     );
-    std::thread::sleep(Duration::from_millis(700)); // let the tail ring out
     wait_until(
         || {
             ring_peak(&ring, &widx, 2400)
@@ -1251,8 +1266,9 @@ fn e2e_metronome() {
     let ring = cap.ring.clone();
     let widx = cap.widx.clone();
     let active = cap.active;
-    // Let the sink settle on silence before arming the click.
-    std::thread::sleep(Duration::from_millis(150));
+    // v241: the ring must be LIVE (>=20 ms captured) before the
+    // start mark is sampled — real frames, not initial zeros.
+    wait_frames(&widx, sr as u64 / 50, "capture live before metro arming");
 
     let read_range = |a: u64, c: u64| -> Vec<f32> {
         let n = ring.len() as u64;
@@ -1431,7 +1447,11 @@ fn e2e_export_writes_file() {
     // nonzero seek, clipped + looped clips — placement must still be exact.
     b.cmd(Cmd::Seek { pos: 6_321 });
     b.cmd(Cmd::PlayAll);
-    std::thread::sleep(Duration::from_millis(80));
+    wait_until(
+        || b.engine.transport_on() && b.engine.pos() > 6_321,
+        Duration::from_secs(2),
+        "transport rolling before the rolling export",
+    );
     b.cmd(Cmd::ExportTrack {
         i: 0,
         path: dir.join("rolling"),
@@ -1793,7 +1813,6 @@ fn e2e_midi_note_sustains_across_blocks() {
     });
     b.cmd(Cmd::SetLoop(false));
 
-    std::thread::sleep(Duration::from_millis(150));
     b.cmd(Cmd::PlayAll);
     wait_until(
         || {
@@ -1836,7 +1855,6 @@ fn e2e_midi_note_sustains_across_blocks() {
     );
 
     b.cmd(Cmd::StopAll);
-    std::thread::sleep(Duration::from_millis(500));
     wait_until(
         || {
             ring_peak(&ring, &widx, 2400)
@@ -1902,7 +1920,6 @@ fn e2e_midi_vsti_sustains_live() {
     });
     b.cmd(Cmd::SetLoop(false));
 
-    std::thread::sleep(Duration::from_millis(150));
     b.cmd(Cmd::PlayAll);
     wait_until(
         || {
@@ -1932,7 +1949,6 @@ fn e2e_midi_vsti_sustains_live() {
     );
 
     b.cmd(Cmd::StopAll);
-    std::thread::sleep(Duration::from_millis(600));
     wait_until(
         || {
             ring_peak(&ring, &widx, 2400)
@@ -1964,11 +1980,16 @@ fn e2e_preview_renders_and_plays() {
     // off @1.5 s) through the exact UI preview path.
     let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
     let inst = reg.create_instance("piano", sr as f64, &[]).expect("piano");
+    let sg = b.engine.synths_gen();
     b.cmd(Cmd::SetTrackSynth {
         i: 0,
         synth: Some(Arc::new(slooper::audio::SynthHandle::Script(inst))),
     });
-    std::thread::sleep(Duration::from_millis(200));
+    wait_until(
+        || b.engine.synths_gen() > sg,
+        Duration::from_secs(2),
+        "SetTrackSynth applied (manager tick)",
+    );
 
     let n = (sr as usize) * 3;
     let mut ev = vec![
@@ -1995,7 +2016,6 @@ fn e2e_preview_renders_and_plays() {
 
     // Play it: audible at the sink with the transport STOPPED, then silent
     // once the buffer ran out (auto-stop).
-    std::thread::sleep(Duration::from_millis(150));
     b.cmd(Cmd::PreviewPlay {
         id: 7,
         samples: Arc::from(buf),
@@ -2030,13 +2050,18 @@ fn e2e_preview_renders_and_plays() {
     if vst_path.exists() {
         let load = slooper::vsthost::open(&vst_path, slooper::vsthost::VstKind::V3, sr, None)
             .expect("vitalium must load");
+        let sg = b.engine.synths_gen();
         b.cmd(Cmd::SetTrackSynth {
             i: 0,
             synth: Some(Arc::new(slooper::audio::SynthHandle::Vst(
                 load.entry.clone(),
             ))),
         });
-        std::thread::sleep(Duration::from_millis(200));
+        wait_until(
+            || b.engine.synths_gen() > sg,
+            Duration::from_secs(2),
+            "VSTi SetTrackSynth applied (manager tick)",
+        );
         let mut ev = vec![
             (0u64, 3u8, 0u8, 60u8, 110u8),
             ((sr as u64) * 3 / 2, 0, 0, 60, 0),
@@ -2086,7 +2111,6 @@ fn e2e_midi_seek_silences_held_note() {
     });
     b.cmd(Cmd::SetLoop(false));
 
-    std::thread::sleep(Duration::from_millis(150));
     b.cmd(Cmd::PlayAll);
     wait_until(
         || {
@@ -2275,19 +2299,27 @@ fn e2e_vst2_effect_not_silent() {
     // Now the same clip behind the VST2 effect.
     let load = slooper::vsthost::open(&dll, slooper::vsthost::VstKind::V2, sr, None)
         .expect("open wolf-shaper");
+    let fg = b.engine.fx_gen();
     b.cmd(Cmd::SetTrackEffects {
         i: 0,
         chain: slooper::audio::TrackFx {
             slots: std::sync::Arc::new(vec![slooper::audio::FxSlot::vst(load.entry.clone())]),
         },
     });
-    std::thread::sleep(Duration::from_millis(200));
+    wait_until(
+        || b.engine.fx_gen() > fg,
+        Duration::from_secs(2),
+        "VST2 chain applied (manager tick)",
+    );
     b.cmd(Cmd::Seek { pos: 0 });
     b.cmd(Cmd::PlayAll);
     let mut peak = 0.0f32;
     for _ in 0..80 {
         std::thread::sleep(Duration::from_millis(30));
         peak = peak.max(ring_peak(&ring, &widx, 4800).unwrap_or(0.0));
+        if peak > 0.05 {
+            break; // v241: the positive assert only needs the crossing
+        }
     }
     b.cmd(Cmd::StopAll);
     assert!(
@@ -2351,7 +2383,6 @@ fn e2e_v13_sampler_patch_swap_live() {
         len: (sr as u64) * 4,
     });
     b.cmd(Cmd::SetLoop(false));
-    std::thread::sleep(Duration::from_millis(150));
     b.cmd(Cmd::PlayAll);
     wait_until(
         || {
@@ -2372,7 +2403,11 @@ fn e2e_v13_sampler_patch_swap_live() {
         arr: Arc::new(arr),
         len: (sr as u64) * 4,
     });
-    std::thread::sleep(Duration::from_millis(250)); // manager applies SetProject
+    wait_until(
+        || b.engine.assets().len() == 2,
+        Duration::from_secs(2),
+        "manager applied SetProject (two assets)",
+    );
     inst.set_param(0, 1.0); // the drop
 
     std::thread::sleep(Duration::from_millis(400));
@@ -2548,7 +2583,6 @@ fn e2e_live_midi_input_plays_synths() {
     b.cmd(Cmd::SetDefaultSynth(Some(Arc::new(
         slooper::audio::SynthHandle::Script(inst),
     ))));
-    std::thread::sleep(Duration::from_millis(200));
     assert!(
         ring_peak(&ring, &widx, 4800)
             .map(|p| p < 0.002)
@@ -2595,11 +2629,12 @@ fn e2e_live_midi_input_plays_synths() {
         exact: vec![slooper::audio::bind_key(0, 0, 60)],
         axes: vec![],
     });
-    std::thread::sleep(Duration::from_millis(150));
+    // Engine-direct setter: lands at the next RT block — wait for graph
+    // frames to pass, not wall time.
+    wait_frames(&widx, sr as u64 / 10, "midi bound live (RT frames)");
     stage.store(1, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(400));
     stage.store(2, Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(150));
     assert!(
         ring_peak(&ring, &widx, sr as usize / 4)
             .map(|p| p < 0.002)
@@ -2621,7 +2656,6 @@ fn e2e_live_midi_input_plays_synths() {
     );
     stage.store(2, Ordering::SeqCst);
     b.engine.set_midi_live(true);
-    std::thread::sleep(Duration::from_millis(120));
     stage.store(1, Ordering::SeqCst);
     wait_until(
         || {
@@ -2932,7 +2966,6 @@ fn e2e_roll_audition_note_sounds_with_transport_stopped() {
         .set_track_synth(0, Some(Arc::new(slooper::audio::SynthHandle::Script(inst))));
     // Track play flag OFF: an audition ignores it by design (A1).
     b.cmd(Cmd::SetTrackOn { i: 0, on: false });
-    std::thread::sleep(Duration::from_millis(150));
     assert!(!b.engine.transport_on(), "transport stays stopped");
 
     let ev: Arc<[MidiEv]> = vec![
@@ -2996,7 +3029,6 @@ fn e2e_roll_audition_stop_silences_held_note() {
         .expect("bundled piano must compile and load");
     b.engine
         .set_track_synth(0, Some(Arc::new(slooper::audio::SynthHandle::Script(inst))));
-    std::thread::sleep(Duration::from_millis(150));
 
     // A 3-second note; STOP it ~0.6 s in, while it is held.
     let ev: Arc<[MidiEv]> =
@@ -3063,7 +3095,6 @@ fn v46_e2e_copy_audition_release_silences() {
         sr,
     )
     .expect("headless copy spawn");
-    std::thread::sleep(Duration::from_millis(150));
 
     // A HELD note (no note-off ever) through the copy.
     let ev: Arc<[MidiEv]> = vec![(0u64, 3u8, 0u8, 57u8, 110u8)].into();
@@ -3120,7 +3151,6 @@ fn v46_e2e_default_route_hold_and_release() {
     let pv = reg
         .create_instance("piano", sr as f64, &[])
         .expect("bundled piano must compile and load");
-    std::thread::sleep(Duration::from_millis(150));
 
     let ev: Arc<[MidiEv]> = vec![(0u64, 3u8, 0u8, 57u8, 110u8)].into();
     b.engine.play_audition(
@@ -3222,7 +3252,6 @@ fn v46_e2e_poly_track_renders_per_lane_copies() {
         "mono baseline audible",
     );
     b.cmd(Cmd::StopAll);
-    std::thread::sleep(Duration::from_millis(700));
     wait_until(
         || {
             ring_peak(&ring, &widx, 2400)
@@ -3328,11 +3357,16 @@ fn e2e_tier2_new_bundled_plugins_live() {
         let inst = sreg
             .create_instance(name, sr as f64, &[])
             .unwrap_or_else(|| panic!("{name}: bundled synth must compile and load"));
+        let sg = b.engine.synths_gen();
         b.cmd(Cmd::SetTrackSynth {
             i: 0,
             synth: Some(Arc::new(slooper::audio::SynthHandle::Script(inst))),
         });
-        std::thread::sleep(Duration::from_millis(120));
+        wait_until(
+            || b.engine.synths_gen() > sg,
+            Duration::from_secs(2),
+            "SetTrackSynth applied (manager tick)",
+        );
         let mut ev = vec![
             (0u64, 3u8, 0u8, 57u8, 110u8),
             ((sr as u64) * 3 / 2, 0, 0, 57, 0),
@@ -3393,6 +3427,9 @@ fn e2e_tier2_new_bundled_plugins_live() {
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(30));
         peak = peak.max(ring_peak(&ring, &widx, 4800).unwrap_or(0.0));
+        if peak > 0.02 {
+            break; // v241: the positive assert only needs the crossing
+        }
     }
     b.cmd(Cmd::StopAll);
     assert!(
@@ -3498,13 +3535,18 @@ fn e2e_tier3_stereo_spread_live() {
     });
     b.cmd(Cmd::SetLoop(true));
     b.engine.set_loop_pan(0, 0.5); // dead centre: any L/R split is the effect's
+    let fg = b.engine.fx_gen();
     b.cmd(Cmd::SetTrackEffects {
         i: 0,
         chain: TrackFx {
             slots: Arc::new(vec![FxSlot::scripted(inst, desc)]),
         },
     });
-    std::thread::sleep(Duration::from_millis(150));
+    wait_until(
+        || b.engine.fx_gen() > fg,
+        Duration::from_secs(2),
+        "spread chain applied (manager tick)",
+    );
 
     let rms = |ring: &Arc<Vec<AtomicU32>>| -> f32 {
         let x = read_ring(
@@ -3614,13 +3656,18 @@ fn e2e_tier4_stereo_echo_chorus_live() {
     });
     b.cmd(Cmd::SetLoop(true));
     b.engine.set_loop_pan(0, 0.5); // dead centre: any L/R split is the effect's
+    let fg = b.engine.fx_gen();
     b.cmd(Cmd::SetTrackEffects {
         i: 0,
         chain: TrackFx {
             slots: Arc::new(vec![FxSlot::scripted(i_echo, de)]),
         },
     });
-    std::thread::sleep(Duration::from_millis(150));
+    wait_until(
+        || b.engine.fx_gen() > fg,
+        Duration::from_secs(2),
+        "echo chain applied (manager tick)",
+    );
 
     let rms = |ring: &Arc<Vec<AtomicU32>>| -> f32 {
         let x = read_ring(
@@ -3730,13 +3777,18 @@ fn e2e_tier5_stereo_reverb_live() {
     });
     b.cmd(Cmd::SetLoop(true));
     b.engine.set_loop_pan(0, 0.5); // dead centre: any L/R split is the effect's
+    let fg = b.engine.fx_gen();
     b.cmd(Cmd::SetTrackEffects {
         i: 0,
         chain: TrackFx {
             slots: Arc::new(vec![FxSlot::scripted(inst, d)]),
         },
     });
-    std::thread::sleep(Duration::from_millis(150));
+    wait_until(
+        || b.engine.fx_gen() > fg,
+        Duration::from_secs(2),
+        "reverb chain applied (manager tick)",
+    );
 
     let rms = |ring: &Arc<Vec<AtomicU32>>| -> f32 {
         let x = read_ring(
@@ -3874,13 +3926,18 @@ fn e2e_tier5b_stereo_mods_live() {
         b.engine.set_loop_vol(1, if keying { 1.0 } else { 0.0 });
         b.engine.set_loop_pan(1, 0.5);
         b.engine.set_sc_send(0, if keying { 1 << 1 } else { 0 });
+        let fg = b.engine.fx_gen();
         b.cmd(Cmd::SetTrackEffects {
             i: 0,
             chain: TrackFx {
                 slots: Arc::new(vec![FxSlot::scripted(inst, d)]),
             },
         });
-        std::thread::sleep(Duration::from_millis(120));
+        wait_until(
+            || b.engine.fx_gen() > fg,
+            Duration::from_secs(2),
+            "mod chain applied (manager tick)",
+        );
 
         b.cmd(Cmd::PlayAll);
         wait_until(
@@ -4154,7 +4211,6 @@ fn e2e_scrub_while_stopped_is_silent() {
         std::thread::sleep(Duration::from_millis(20));
     }
     // Give the ring a clean window AFTER the last seek.
-    std::thread::sleep(Duration::from_millis(150));
     let parked = b.engine.pos();
     assert!(parked > 0, "a seek while stopped did not move the playhead");
     assert!(
@@ -4215,7 +4271,6 @@ fn e2e_automation_follows_seek_while_stopped() {
         arr: Arc::new(arr),
         len: sr as u64 * 8,
     });
-    std::thread::sleep(Duration::from_millis(120));
     assert!(!b.engine.transport_on());
 
     let vol0 = || b.engine.loop_vol(0);
@@ -4324,9 +4379,9 @@ fn v80_rt_bypass_passthrough() {
         "dry clip audible at full level",
     );
     b.cmd(Cmd::StopAll);
-    std::thread::sleep(Duration::from_millis(150));
 
     // Pass 1: live compressor — the mix is audibly DUCKED.
+    let fg = b.engine.fx_gen();
     b.cmd(Cmd::SetTrackEffects {
         i: 0,
         chain: slooper::audio::TrackFx {
@@ -4336,7 +4391,11 @@ fn v80_rt_bypass_passthrough() {
             )]),
         },
     });
-    std::thread::sleep(Duration::from_millis(250));
+    wait_until(
+        || b.engine.fx_gen() > fg,
+        Duration::from_secs(2),
+        "compressor chain applied (manager tick)",
+    );
     let ducked = run_peak(&b);
     assert!(
         ducked > 0.05 && ducked < 0.40,
@@ -4344,6 +4403,7 @@ fn v80_rt_bypass_passthrough() {
     );
 
     // Pass 2: IDENTICAL chain, slot muted — pass-through at full level.
+    let fg = b.engine.fx_gen();
     b.cmd(Cmd::SetTrackEffects {
         i: 0,
         chain: slooper::audio::TrackFx {
@@ -4354,7 +4414,11 @@ fn v80_rt_bypass_passthrough() {
             .with_bypass(true)]),
         },
     });
-    std::thread::sleep(Duration::from_millis(250));
+    wait_until(
+        || b.engine.fx_gen() > fg,
+        Duration::from_secs(2),
+        "bypassed chain applied (manager tick)",
+    );
     let through = run_peak(&b);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
