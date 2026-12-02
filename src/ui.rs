@@ -81661,11 +81661,16 @@ mod tests {
     }
 
     /// v243 mirror law: the ghost's fair-share is only trustworthy while
-    /// it is the SAME code as the painter's. The proportional-scale
-    /// formula must appear EXACTLY 3x in prod — the two draw_docked_edge
-    /// branches + the dock_slot_rect mirror — and the ghost must keep the
-    /// uniform `strip_len / len` wants fallback (no `strip_def` float
-    /// footprint may leak back into the wants source).
+    /// it is the SAME code as the painter's. Five needles: the
+    /// proportional-scale formula must appear EXACTLY 3x in prod (the two
+    /// draw_docked_edge branches + the dock_slot_rect mirror); the ghost
+    /// keeps the uniform `strip_len / len` wants fallback exactly once (no
+    /// `strip_def` float footprint may leak back into the wants source);
+    /// `strip_def` stays only as the cross-thickness fallback; the
+    /// fresh-panel realized clamp chain appears exactly once; and the
+    /// band-inset orientation gate is present (side bands must NOT
+    /// subtract the bottom/top strips — `side_frames` reserves edges
+    /// 0,1,2,3, so side wrappers span the full bar-to-bottom band).
     #[test]
     fn v243_fairshare_mirror_source_law() {
         let srcs = include_str!("ui.rs");
