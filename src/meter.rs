@@ -19,8 +19,10 @@
 //!   the absolute gate (−70 LUFS) AND the relative gate (10 LU below the
 //!   absolutely-gated mean). Silence therefore never drags I down.
 //! - LRA (EBU Tech 3342): P95 − P10 of the short-term series sampled
-//!   every 100 ms, after dropping values below −70 LUFS.
+//!   every 100 ms, after dropping values below −70 LUFS. v231 keeps this
+//!   series over the last [`LRA_HISTORY_HOURS`] hours (exact within cap).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// Offset of the K-weighted loudness scale (BS.1770-4 eq. 1).
@@ -106,12 +108,34 @@ fn power_at_lufs(lkfs: f64) -> f64 {
     10.0f64.powf((lkfs - LUFS_OFFSET) / 10.0)
 }
 
+/// v231 (card t_8a204a76): capacity of the 100 ms window ring. Only the
+/// tail still feeds anything — the newest 30 windows for short-term and
+/// the ST series, the newest 4 for integrated's gating block — so the
+/// powers live in a fixed ring and session memory stops growing. Older
+/// powers survive only inside the accumulators below.
+const WINDOW_RING: usize = 64;
+
+/// v231: how many hours of gated short-term samples the LRA series
+/// covers (100 ms hop ⇒ 3600 samples/hour). Beyond [`LRA_MAX_SAMPLES`]
+/// the oldest ST samples fall out FIFO — the live-meter reading of
+/// program LRA as "range over the last N hours"; sessions shorter than
+/// the cap measure the whole session exactly.
+const LRA_HISTORY_HOURS: usize = 6;
+/// v231: LRA series capacity in 100 ms short-term samples.
+const LRA_MAX_SAMPLES: usize = LRA_HISTORY_HOURS * 3600 * 10;
+
 /// Streaming BS.1770-4 loudness meter fed with interleaved stereo audio.
 ///
 /// Feed it every master-output sample (GUI thread); query momentary /
-/// short-term / integrated / LRA at paint time. Window powers are kept
-/// for the whole session (8 B per 100 ms — an hour is ~300 KB), so I and
-/// LRA always recompute exactly over the non-gated set.
+/// short-term / integrated / LRA at paint time. v231 storage model:
+/// window powers sit in a fixed [`WINDOW_RING`] ring, and the
+/// session-long history the two expensive queries need is maintained
+/// incrementally when each window finishes — [`LufsMeter::blocks_sorted`]
+/// for integrated (exact EBU R128 over the session since the last
+/// reset) and [`LufsMeter::st_sorted`] for LRA (exact up to the
+/// [`LRA_HISTORY_HOURS`] cap). Both queries then run allocation-free;
+/// pre-v231 every 250 ms call rebuilt a session-length Vec (and `lra`
+/// additionally sorted one) while `windows` grew ~80 B/s unbounded.
 pub struct LufsMeter {
     s1: [Biquad; 2],
     s2: [Biquad; 2],
@@ -119,8 +143,32 @@ pub struct LufsMeter {
     spd: usize,
     sum: f64,
     cnt: usize,
-    /// Summed (L+R) mean-square power per finished 100 ms window.
-    windows: Vec<f64>,
+    /// Summed (L+R) mean-square power for the newest [`WINDOW_RING`]
+    /// 100 ms windows; `wpos` is the next write slot, `filled` counts
+    /// valid slots (min(session windows, cap)).
+    ring: [f64; WINDOW_RING],
+    wpos: usize,
+    filled: usize,
+    /// The −70 LUFS absolute gate in mean-square power (also the LRA
+    /// floor — both specs use the same figure).
+    abs_gate: f64,
+    /// Powers of the 400 ms gating blocks that passed the absolute
+    /// gate, kept ASCENDING so integrated()'s relative-gate boundary is
+    /// a binary search. Silence grows nothing (8 B per audible hop).
+    blocks_sorted: Vec<f64>,
+    /// Running sum/count over blocks_sorted; additions happen in
+    /// chronological order, so abs_sum/abs_n is bit-identical to the
+    /// old per-call fold over the chronological list.
+    abs_sum: f64,
+    abs_n: usize,
+    /// Gated EBU Tech 3342 short-term series, kept SORTED so lra()'s
+    /// percentiles are O(1) index reads (no per-call sort), plus a
+    /// chronological FIFO twin used to evict past `lra_cap`.
+    st_sorted: Vec<f64>,
+    st_fifo: VecDeque<f64>,
+    /// LRA series capacity (constant LRA_MAX_SAMPLES in production;
+    /// shrunk only by the with_lra_cap test seam).
+    lra_cap: usize,
 }
 
 impl LufsMeter {
@@ -132,7 +180,16 @@ impl LufsMeter {
             spd: ((sr as f64 * 0.1).round() as usize).max(1),
             sum: 0.0,
             cnt: 0,
-            windows: Vec::new(),
+            ring: [0.0; WINDOW_RING],
+            wpos: 0,
+            filled: 0,
+            abs_gate: power_at_lufs(-70.0),
+            blocks_sorted: Vec::new(),
+            abs_sum: 0.0,
+            abs_n: 0,
+            st_sorted: Vec::new(),
+            st_fifo: VecDeque::new(),
+            lra_cap: LRA_MAX_SAMPLES,
         }
     }
 
@@ -148,19 +205,75 @@ impl LufsMeter {
             self.sum += (zl * zl + zr * zr) as f64;
             self.cnt += 1;
             if self.cnt == self.spd {
-                self.windows.push(self.sum / self.spd as f64);
+                self.finish_window(self.sum / self.spd as f64);
                 self.sum = 0.0;
                 self.cnt = 0;
             }
         }
     }
 
+    /// Fold one finished 100 ms window into every accumulator. This is
+    /// where each derived quantity is computed EXACTLY once (pre-v231
+    /// both the gating blocks and the ST series were rebuilt over the
+    /// whole session on every query call).
+    fn finish_window(&mut self, w: f64) {
+        self.ring[self.wpos] = w;
+        self.wpos = (self.wpos + 1) % WINDOW_RING;
+        self.filled = (self.filled + 1).min(WINDOW_RING);
+        // EBU R128 gating block ending at this window (400 ms wide,
+        // 100 ms hop): only absolute-gate passers are stored, ascending,
+        // so integrated()'s relative gate stays a binary search.
+        if self.filled >= 4 {
+            let b = self.ring_tail_sum(4) * 0.25;
+            if b > self.abs_gate {
+                let at = self.blocks_sorted.partition_point(|p| *p < b);
+                self.blocks_sorted.insert(at, b);
+                self.abs_sum += b;
+                self.abs_n += 1;
+            }
+        }
+        // EBU Tech 3342 short-term sample: mean of the newest 30
+        // windows as a FRESH fold (an incremental add/subtract run
+        // drifts over hours of floating bookkeeping). Sorted insert +
+        // FIFO twin: percentiles become O(1), eviction O(log n).
+        if self.filled >= 30 {
+            let st = self.ring_tail_sum(30) / 30.0;
+            if st > self.abs_gate {
+                let at = self.st_sorted.partition_point(|p| *p < st);
+                self.st_sorted.insert(at, st);
+                self.st_fifo.push_back(st);
+                if self.st_fifo.len() > self.lra_cap {
+                    let old = self.st_fifo.pop_front().unwrap();
+                    // The FIFO value was bit-identical when inserted, so
+                    // the search always hits; among equal values any
+                    // index is interchangeable for percentiles/sums.
+                    if let Ok(i) = self.st_sorted.binary_search_by(|p| p.total_cmp(&old)) {
+                        self.st_sorted.remove(i);
+                    } else {
+                        debug_assert!(false, "st_fifo/st_sorted desync");
+                        self.st_sorted.pop();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sum of the newest `n` window powers, oldest→newest — the same
+    /// fold order as the old Vec slice, so pinned values stay stable.
+    fn ring_tail_sum(&self, n: usize) -> f64 {
+        let start = self.wpos + WINDOW_RING - n;
+        let mut s = 0.0;
+        for k in 0..n {
+            s += self.ring[(start + k) % WINDOW_RING];
+        }
+        s
+    }
+
     fn windows_mean(&self, n: usize) -> Option<f64> {
-        if self.windows.len() < n || n == 0 {
+        if self.filled < n || n == 0 {
             return None;
         }
-        let tail = &self.windows[self.windows.len() - n..];
-        Some(tail.iter().sum::<f64>() / n as f64)
+        Some(self.ring_tail_sum(n) / n as f64)
     }
 
     /// Momentary loudness (400 ms window).
@@ -173,64 +286,50 @@ impl LufsMeter {
         self.windows_mean(30).map(loudness_lufs)
     }
 
-    /// Number of finished 100 ms windows (for tests/telemetry).
+    /// Number of finished 100 ms windows held (for tests/telemetry).
+    /// Since v231 this saturates at [`WINDOW_RING`] — the ring is all
+    /// the raw window history kept; the session-long I/LRA state lives
+    /// in the accumulators.
     pub fn windows_done(&self) -> usize {
-        self.windows.len()
+        self.filled
     }
 
     /// Integrated loudness: mean over 400 ms gating blocks (100 ms hop)
     /// passing the −70 LUFS absolute gate and the −10 LU relative gate.
+    /// v231: the block powers arrive absolute-gated and sorted from
+    /// [`Self::finish_window`]; the query is O(1) absolute mean + a
+    /// binary search for the relative boundary + one allocation-free
+    /// scan of the passing suffix. EBU R128 program semantics (whole
+    /// session since the last reset) unchanged.
     pub fn integrated(&self) -> Option<f64> {
-        if self.windows.len() < 4 {
+        if self.blocks_sorted.is_empty() {
             return None;
         }
-        let abs_gate = power_at_lufs(-70.0);
-        // 400 ms gating blocks, 100 ms hop.
-        let blocks: Vec<f64> = self
-            .windows
-            .windows(4)
-            .map(|w| 0.25 * w.iter().sum::<f64>())
-            .filter(|p| *p > abs_gate)
-            .collect();
-        if blocks.is_empty() {
-            return None;
-        }
-        let abs_mean = blocks.iter().sum::<f64>() / blocks.len() as f64;
+        let abs_mean = self.abs_sum / self.abs_n as f64;
         let rel_gate = power_at_lufs(loudness_lufs(abs_mean) - 10.0);
-        let (mut sum, mut n) = (0.0f64, 0usize);
-        for p in blocks {
-            if p > rel_gate {
-                sum += p;
-                n += 1;
-            }
-        }
-        if n == 0 {
+        // Ascending list: the relative-passing set is the suffix that
+        // sits strictly above rel_gate (same strictness as the old
+        // `p > rel_gate` filter).
+        let k = self.blocks_sorted.partition_point(|p| *p <= rel_gate);
+        let rel_n = self.blocks_sorted.len() - k;
+        if rel_n == 0 {
             return None;
         }
-        Some(loudness_lufs(sum / n as f64))
+        let rel_sum: f64 = self.blocks_sorted[k..].iter().sum();
+        Some(loudness_lufs(rel_sum / rel_n as f64))
     }
 
     /// Loudness range (EBU Tech 3342): P95 − P10 of the gated short-term
-    /// series. Returns None until at least 31 windows exist (1 s of ST
-    /// history at 100 ms sampling).
+    /// series over the last `lra_cap` samples (whole session below the
+    /// [`LRA_HISTORY_HOURS`] cap). Returns None until at least 31
+    /// windows exist (1 s of ST history at 100 ms sampling). v231: the
+    /// series is kept sorted incrementally, so this is two O(1)
+    /// percentile reads — no per-call Vec, no per-call sort.
     pub fn lra(&self) -> Option<f64> {
-        if self.windows.len() < 31 {
+        if self.filled < 31 || self.st_sorted.len() < 2 {
             return None;
         }
-        let floor = power_at_lufs(-70.0);
-        let mut sts: Vec<f64> = Vec::with_capacity(self.windows.len() - 29);
-        // ST at window i = mean of windows i-29..=i (30 windows = 3 s).
-        let mut run: f64 = self.windows[..30].iter().sum();
-        sts.push(run / 30.0);
-        for i in 30..self.windows.len() {
-            run += self.windows[i] - self.windows[i - 30];
-            sts.push(run / 30.0);
-        }
-        sts.retain(|p| *p > floor);
-        if sts.len() < 2 {
-            return None;
-        }
-        sts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let sts = &self.st_sorted;
         let pct = |q: f64| -> f64 {
             let f = q * (sts.len() - 1) as f64;
             let i = f as usize;
@@ -246,10 +345,28 @@ impl LufsMeter {
 
     /// Zero the integrated/LRA history (Youlean-style I reset). The
     /// K-weighting state keeps running so the next window is seamless.
+    /// v231 must also clear the accumulators — they, not the window
+    /// ring, carry the session-long history now.
     pub fn reset_integrated(&mut self) {
-        self.windows.clear();
+        self.ring = [0.0; WINDOW_RING];
+        self.wpos = 0;
+        self.filled = 0;
         self.sum = 0.0;
         self.cnt = 0;
+        self.blocks_sorted.clear();
+        self.abs_sum = 0.0;
+        self.abs_n = 0;
+        self.st_sorted.clear();
+        self.st_fifo.clear();
+    }
+
+    /// v231 test seam: shrink the LRA FIFO cap so eviction is exercised
+    /// by a cheap pin (a full-cap pin would need 216 k windows ≈ hours
+    /// of audio to pump). Production never calls this.
+    #[cfg(test)]
+    pub(crate) fn with_lra_cap(mut self, cap: usize) -> Self {
+        self.lra_cap = cap.max(2);
+        self
     }
 }
 
@@ -1448,5 +1565,326 @@ mod tests {
         // And it is measurably NOT the smoothed vector (POINTS keeps the
         // raw spiky look by contract).
         assert_ne!(raw_db, mm.line_db);
+    }
+
+    // ---- v231 (card t_8a204a76): bounded history + incremental I/LRA --
+    //
+    // The rewrite swaps the session-long `windows` Vec (and per-call
+    // filter/collect/sort) for a fixed window ring + incrementally
+    // maintained sorted accumulators. The pins below pin EQUIVALENCE
+    // against the old algorithm, re-embedded verbatim as RefMeter —
+    // if the incremental path ever drifts from EBU R128 semantics,
+    // these go red with the exact numbers.
+
+    /// The pre-v231 LufsMeter algorithm (whole-session Vec of window
+    /// powers, filter+collect gating, per-call ST rebuild + sort),
+    /// kept as the equivalence oracle. DO NOT "modernize" it.
+    struct RefMeter {
+        s1: [Biquad; 2],
+        s2: [Biquad; 2],
+        spd: usize,
+        sum: f64,
+        cnt: usize,
+        windows: Vec<f64>,
+    }
+    impl RefMeter {
+        fn new(sr: u32) -> Self {
+            let sr = sr.max(1) as f32;
+            Self {
+                s1: [k_stage1(sr), k_stage1(sr)],
+                s2: [k_stage2(sr), k_stage2(sr)],
+                spd: ((sr as f64 * 0.1).round() as usize).max(1),
+                sum: 0.0,
+                cnt: 0,
+                windows: Vec::new(),
+            }
+        }
+        fn push_stereo(&mut self, data: &[f32]) {
+            for pair in data.as_chunks::<2>().0 {
+                let (l, r) = (pair[0], pair[1]);
+                let l = if l.is_finite() { l } else { 0.0 };
+                let r = if r.is_finite() { r } else { 0.0 };
+                let zl = self.s2[0].run(self.s1[0].run(l));
+                let zr = self.s2[1].run(self.s1[1].run(r));
+                self.sum += (zl * zl + zr * zr) as f64;
+                self.cnt += 1;
+                if self.cnt == self.spd {
+                    self.windows.push(self.sum / self.spd as f64);
+                    self.sum = 0.0;
+                    self.cnt = 0;
+                }
+            }
+        }
+        fn mean(&self, n: usize) -> Option<f64> {
+            if self.windows.len() < n || n == 0 {
+                return None;
+            }
+            let tail = &self.windows[self.windows.len() - n..];
+            Some(tail.iter().sum::<f64>() / n as f64)
+        }
+        fn momentary(&self) -> Option<f64> {
+            self.mean(4).map(loudness_lufs)
+        }
+        fn short_term(&self) -> Option<f64> {
+            self.mean(30).map(loudness_lufs)
+        }
+        fn integrated(&self) -> Option<f64> {
+            if self.windows.len() < 4 {
+                return None;
+            }
+            let abs_gate = power_at_lufs(-70.0);
+            let blocks: Vec<f64> = self
+                .windows
+                .windows(4)
+                .map(|w| 0.25 * w.iter().sum::<f64>())
+                .filter(|p| *p > abs_gate)
+                .collect();
+            if blocks.is_empty() {
+                return None;
+            }
+            let abs_mean = blocks.iter().sum::<f64>() / blocks.len() as f64;
+            let rel_gate = power_at_lufs(loudness_lufs(abs_mean) - 10.0);
+            let (mut sum, mut n) = (0.0f64, 0usize);
+            for p in blocks {
+                if p > rel_gate {
+                    sum += p;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return None;
+            }
+            Some(loudness_lufs(sum / n as f64))
+        }
+        fn lra(&self) -> Option<f64> {
+            if self.windows.len() < 31 {
+                return None;
+            }
+            let floor = power_at_lufs(-70.0);
+            let mut sts: Vec<f64> = Vec::with_capacity(self.windows.len() - 29);
+            let mut run: f64 = self.windows[..30].iter().sum();
+            sts.push(run / 30.0);
+            for i in 30..self.windows.len() {
+                run += self.windows[i] - self.windows[i - 30];
+                sts.push(run / 30.0);
+            }
+            sts.retain(|p| *p > floor);
+            if sts.len() < 2 {
+                return None;
+            }
+            sts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let pct = |q: f64| -> f64 {
+                let f = q * (sts.len() - 1) as f64;
+                let i = f as usize;
+                if i + 1 < sts.len() {
+                    sts[i] + (f - i as f64) * (sts[i + 1] - sts[i])
+                } else {
+                    sts[i]
+                }
+            };
+            let (p10, p95) = (pct(0.10), pct(0.95));
+            Some((loudness_lufs(p95) - loudness_lufs(p10)).max(0.0))
+        }
+        /// The gated ST series the old lra() builds (incremental run).
+        fn st_series(&self) -> Vec<f64> {
+            if self.windows.len() < 31 {
+                return Vec::new();
+            }
+            let floor = power_at_lufs(-70.0);
+            let mut sts: Vec<f64> = Vec::with_capacity(self.windows.len() - 29);
+            let mut run: f64 = self.windows[..30].iter().sum();
+            sts.push(run / 30.0);
+            for i in 30..self.windows.len() {
+                run += self.windows[i] - self.windows[i - 30];
+                sts.push(run / 30.0);
+            }
+            sts.retain(|p| *p > floor);
+            sts
+        }
+    }
+
+    /// Percentile helper matching the spec's linear-interpolated form.
+    fn v231_pct(sorted: &[f64], q: f64) -> f64 {
+        let f = q * (sorted.len() - 1) as f64;
+        let i = f as usize;
+        if i + 1 < sorted.len() {
+            sorted[i] + (f - i as f64) * (sorted[i + 1] - sorted[i])
+        } else {
+            sorted[i]
+        }
+    }
+
+    #[test]
+    fn v231_mixed_material_matches_r128_reference() {
+        // R7 pin 1: 60 s of deterministic material — loud, quiet (above
+        // the absolute gate but BELOW the relative gate, straddling both
+        // boundaries), silence (gated away), fast alternation and LCG
+        // noise — fed to the meter and the old-algorithm oracle segment
+        // by segment; every query must agree at every checkpoint.
+        let sr = 48_000u32;
+        let seg: Vec<Vec<f32>> = {
+            let mut v: Vec<Vec<f32>> = Vec::new();
+            let mut buf = Vec::new();
+            write_sine(&mut buf, sr, 1000.0, 0.1, 8 * 48_000); // −20
+            v.push(buf.clone());
+            write_sine(&mut buf, sr, 1000.0, 0.006_3, 6 * 48_000); // −44 (abs-pass, rel-fail)
+            v.push(buf.clone());
+            v.push(vec![0.0f32; 4 * 48_000 * 2]); // silence
+            write_sine(&mut buf, sr, 1000.0, 0.126, 10 * 48_000); // −18
+            v.push(buf.clone());
+            v.push(vec![0.0f32; 5 * 48_000 * 2]); // silence
+            // 12 s alternating 500 ms −20 / −38: drives LRA percentiles
+            // into the interpolated middle.
+            let mut alt = Vec::with_capacity(12 * 48_000 * 2);
+            for blk in 0..24 {
+                let amp = if blk % 2 == 0 { 0.1 } else { 0.0126 };
+                write_sine(&mut buf, sr, 1000.0, amp, 24_000);
+                alt.append(&mut buf.clone());
+            }
+            v.push(alt);
+            // 12 s deterministic noise (v185 LCG convention).
+            let mut noise = Vec::with_capacity(12 * 48_000 * 2);
+            let mut seed = 0xC0FFEEu32;
+            for _ in 0..12 * 48_000 {
+                let n = v185_lcg(&mut seed) * 0.3;
+                noise.push(n);
+                noise.push(n);
+            }
+            v.push(noise);
+            v
+        };
+        let mut m = LufsMeter::new(sr);
+        let mut r = RefMeter::new(sr);
+        let mut seen_lra = false;
+        for (k, part) in seg.iter().enumerate() {
+            r.push_stereo(part);
+            m.push_stereo(part);
+            // Momentary/short-term: identical chronological folds of
+            // identical window values — expect bit-level agreement.
+            for (a, b, what) in [
+                (m.momentary(), r.momentary(), "momentary"),
+                (m.short_term(), r.short_term(), "short-term"),
+            ] {
+                assert_eq!(a.is_some(), b.is_some(), "{what} presence, seg {k}");
+                if let (Some(x), Some(y)) = (a, b) {
+                    // x == y short-circuits equal ±inf (pure-silence
+                    // segments read -inf on both sides; a subtraction
+                    // would be NaN).
+                    assert!(x == y || (x - y).abs() < 1e-9, "{what} {x} vs {y}, seg {k}");
+                }
+            }
+            let (i_new, i_ref) = (m.integrated(), r.integrated());
+            assert_eq!(i_new.is_some(), i_ref.is_some(), "integrated presence, seg {k}");
+            if let (Some(x), Some(y)) = (i_new, i_ref) {
+                assert!(x == y || (x - y).abs() < 1e-6, "integrated {x} vs {y}, seg {k}");
+            }
+            let (l_new, l_ref) = (m.lra(), r.lra());
+            assert_eq!(l_new.is_some(), l_ref.is_some(), "lra presence, seg {k}");
+            if let (Some(x), Some(y)) = (l_new, l_ref) {
+                assert!(x == y || (x - y).abs() < 1e-6, "lra {x} vs {y}, seg {k}");
+                seen_lra = true;
+            }
+        }
+        // The material must actually exercise LRA (non-vacuous pin).
+        assert!(seen_lra, "no segment produced an LRA reading");
+        let lra = m.lra().expect("final lra");
+        assert!(lra > 1.0, "varied material should show multi-LU range, got {lra}");
+    }
+
+    #[test]
+    fn v231_silence_grows_no_accumulators() {
+        // R7 pin 2: a long silent run — the OLD windows Vec grew 80 B/s
+        // through pure silence; every v231 accumulator must stay EMPTY
+        // and the ring must sit at its cap (fixed memory).
+        let mut m = LufsMeter::new(48_000);
+        let silence = vec![0.0f32; 48_000 * 2];
+        for _ in 0..60 {
+            m.push_stereo(&silence);
+        }
+        assert_eq!(m.windows_done(), WINDOW_RING, "ring saturates, never grows");
+        assert!(m.blocks_sorted.is_empty() && m.abs_n == 0 && m.abs_sum == 0.0);
+        assert!(m.st_sorted.is_empty() && m.st_fifo.is_empty());
+        assert!(m.integrated().is_none());
+        assert!(m.lra().is_none());
+    }
+
+    #[test]
+    fn v231_lra_eviction_keeps_exact_capped_tail() {
+        // R7 pin 3: with a test-shrunk LRA cap (500), a 1500-window
+        // two-tone feed must (a) hold exactly the LAST cap gated ST
+        // samples — LRA == reference percentiles of the reference
+        // series' tail — (b) keep integrated over the WHOLE session
+        // (blocks are never windowed) and (c) saturate the window ring.
+        const CAP: usize = 500;
+        let sr = 48_000u32;
+        let mut m = LufsMeter::new(sr).with_lra_cap(CAP);
+        let mut r = RefMeter::new(sr);
+        let mut loud = Vec::new();
+        write_sine(&mut loud, sr, 1000.0, 0.1, 4_800); // −20 dBFS
+        let mut quiet = Vec::new();
+        write_sine(&mut quiet, sr, 1000.0, 0.004, 4_800); // ≈ −48 dBFS
+        // NON-STATIONARY by design (an early S5-class miss: steady
+        // duty-cycled material has identical head/tail LRA, so a frozen
+        // first-cap eviction window slips through): windows 0..750 all
+        // loud (head LRA ≈ 0), then 60-window loud/quiet runs — longer
+        // than the 30-window ST span, so tail ST samples actually reach
+        // both plateaus (tail LRA ≈ 25 LU). Only a CORRECT sliding
+        // window produces that; a wrong-end eviction returns ≈0.
+        for i in 0..1500 {
+            let is_loud = i < 750 || (i / 60) % 2 == 0;
+            let blk = if is_loud { &loud } else { &quiet };
+            m.push_stereo(blk);
+            r.push_stereo(blk);
+        }
+        assert_eq!(m.windows_done(), WINDOW_RING, "ring bounded");
+        assert_eq!(m.st_sorted.len(), CAP, "ST series capped");
+        assert_eq!(m.st_fifo.len(), CAP);
+        assert!(
+            m.blocks_sorted.len() > CAP,
+            "integrated blocks are whole-session (program semantics), got {}",
+            m.blocks_sorted.len()
+        );
+        // Reference: old gated ST series, keep the last CAP, percentiles.
+        let ref_sts = r.st_series();
+        assert!(ref_sts.len() > CAP);
+        let mut tail: Vec<f64> = ref_sts[ref_sts.len() - CAP..].to_vec();
+        tail.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let want = (loudness_lufs(v231_pct(&tail, 0.95)) - loudness_lufs(v231_pct(&tail, 0.10))).max(0.0);
+        assert!(want > 5.0, "tail material must swing multi-LU or this pin is vacuous: {want}");
+        let got = m.lra().expect("capped lra");
+        assert!((got - want).abs() < 1e-5, "evicted-window LRA {got} vs {want}");
+        // Integrated still sees ALL 1500 windows (the old oracle does):
+        let i_new = m.integrated().expect("capped integrated");
+        let i_ref = r.integrated().expect("reference integrated");
+        assert!((i_new - i_ref).abs() < 1e-6, "I after eviction {i_new} vs {i_ref}");
+    }
+
+    #[test]
+    fn v231_reset_clears_every_accumulator() {
+        // R7 pin 4: the ring no longer holds the session, so a reset
+        // that only zeroed the old Vec would leak history through the
+        // accumulators. Field-level assert, then re-accumulate clean.
+        let sr = 48_000;
+        let mut m = LufsMeter::new(sr);
+        let mut buf = Vec::new();
+        write_sine(&mut buf, sr, 1000.0, 0.1, 5 * 48_000); // 50 windows
+        m.push_stereo(&buf);
+        assert_eq!(m.windows_done(), 50);
+        assert!(!m.blocks_sorted.is_empty(), "pre-reset blocks");
+        assert_eq!(m.st_sorted.len(), 21, "pre-reset ST series (windows 30..50)");
+        assert!(m.abs_n > 0 && m.abs_sum > 0.0);
+        m.reset_integrated();
+        assert!(m.blocks_sorted.is_empty(), "reset leaked gating blocks");
+        assert!(m.st_sorted.is_empty() && m.st_fifo.is_empty(), "reset leaked ST series");
+        assert_eq!(m.abs_n, 0);
+        assert_eq!(m.abs_sum, 0.0);
+        assert_eq!(m.windows_done(), 0);
+        assert!(m.momentary().is_none() && m.short_term().is_none());
+        assert!(m.integrated().is_none() && m.lra().is_none());
+        // Post-reset re-accumulation is uncontaminated by old history.
+        write_sine(&mut buf, sr, 1000.0, 0.1, 3 * 48_000);
+        m.push_stereo(&buf);
+        let i = m.integrated().expect("post-reset integrated");
+        assert!((i + 20.0).abs() < 0.05, "post-reset I {i}");
     }
 }
