@@ -7409,7 +7409,9 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             ("enhancer.rs", 0),
             ("delay.rs", 2),
             ("autopan.rs", 3),
-            ("vocoder.rs", 6),
+            // v236: +2 for the vocoder peakiness guard (k_peak, once per
+            // process path) that resyncs the windowed band-gain ramp.
+            ("vocoder.rs", 8),
             ("spread.rs", 2),
             ("shifter.rs", 2),
             ("gater.rs", 2),
@@ -7456,6 +7458,292 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         );
     }
 
+
+    // ---- v236 (OPT-R2 vocoder): windowed env^peak band gains ----------
+    // effects/vocoder.rs ran 18 bands x (ln,exp) = 36 transcendentals PER
+    // SAMPLE at default peakiness (sweep finding #4). The gain target is
+    // now recomputed once per 16-sample window and linearly ramped; both
+    // process paths advance the same window phase, so the tier-5b fold
+    // laws are untouched. Bench (dlopen rig, taskset -c 2, interleaved):
+    //   process_sc 149 -> 58 ns/f, process_st 188 -> 80 ns/f (2.4x).
+    // dBFS goldens below recorded from the PRE-v236 HEAD .so on the same
+    // rig; the windowed build replays them within 0.1 dB.
+
+    fn v236_vocoder_src() -> &'static str {
+        EXAMPLES
+            .iter()
+            .find(|(n, _)| *n == "vocoder.rs")
+            .map(|(_, s)| *s)
+            .expect("vocoder.rs ships in EXAMPLES")
+    }
+
+    fn v236_vocoder_defp(reg: &Registry) -> [f32; MAX_PARAMS] {
+        let mut dp = [0.0f32; MAX_PARAMS];
+        for (k, pd) in reg.desc("vocoder").unwrap().params.iter().enumerate() {
+            dp[k] = pd.default;
+        }
+        dp
+    }
+
+    /// LCG noise matching the probe rig's golden material (xorshift32).
+    fn v236_xnoise(s: &mut u64) -> f64 {
+        *s ^= (*s << 13) & 0xFFFF_FFFF;
+        *s ^= *s >> 17;
+        *s ^= (*s << 5) & 0xFFFF_FFFF;
+        *s as f64 / 2147483647.0 - 1.0
+    }
+
+    fn v236_rms_db(v: &[f32]) -> f64 {
+        let e = v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>() / v.len() as f64;
+        20.0 * e.sqrt().max(1e-12).log10()
+    }
+
+    /// The powf law demands the STRUCTURE: exactly two powf-pair sites
+    /// (one per process path) and both must sit INSIDE the window-guard
+    /// block (adjacency checked — a hoisted target reddens this, which is
+    /// exactly the per-sample regression the change exists to prevent).
+    #[test]
+    fn v236_vocoder_window_gain_source_law() {
+        let src = v236_vocoder_src();
+        assert_eq!(
+            src.matches("const GWIN: usize = 16;").count(),
+            1,
+            "GWIN declared exactly once"
+        );
+        // The ramp accumulate: exactly two sites (both paths), and the
+        // powf pair exactly two sites too.
+        assert_eq!(
+            src.lines().filter(|l| l.trim() == "b.w += b.w_inc;").count(),
+            2,
+            "band-gain ramp accumulate single-homed per process path"
+        );
+        // Window-guard adjacency: `if s.wp == 0 {` immediately followed by
+        // the target let + ramp-increment assignment. Count occurrences of
+        // the whole 3-line block.
+        let block = "if s.wp == 0 {\n                let t = if b.env <= 1e-9 { 0.0 } else { (peak * b.env.ln()).exp() };\n                b.w_inc = (t - b.w) * (1.0 / GWIN as f64);\n            }";
+        assert_eq!(
+            src.matches(block).count(),
+            2,
+            "the env^peak powf pair must sit inside the s.wp window guard in BOTH paths (hoisted or per-sample forms are forbidden)"
+        );
+        assert_eq!(
+            src.matches("(peak * b.env.ln()).exp()").count(),
+            2,
+            "exactly one powf pair per path — no third site"
+        );
+        // Window phase must wrap identically in both paths.
+        assert_eq!(
+            src.lines().filter(|l| l.trim() == "if s.wp >= GWIN {").count(),
+            2,
+            "window phase wraps in exactly both process paths"
+        );
+        // …and must actually ADVANCE in both — a stalled phase silently
+        // turns the windowed pair back into a per-sample one.
+        assert_eq!(
+            src.lines().filter(|l| l.trim() == "s.wp += 1;").count(),
+            2,
+            "window phase advances in exactly both process paths"
+        );
+        // peak~1 bypass stays sample-exact.
+        assert_eq!(
+            src.lines().filter(|l| l.trim() == "let w = if s.peak1 {").count(),
+            2,
+            "bypass branch active in both paths"
+        );
+        assert_eq!(
+            src.matches("s.k_peak = peak;").count(),
+            2,
+            "peakiness guard single-homed per path"
+        );
+        // The peakiness guard must carry the ramp RESYNC (wp reset) in
+        // both paths — a knob move that left a stale window schedule
+        // would keep the old curve's ramp running.
+        let pblk = "if peak != s.k_peak {\n        s.k_peak = peak;\n        s.peak1 = (peak - 1.0).abs() < 0.02;\n        s.wp = 0; // resync the windowed band-gain ramp to the new curve\n    }";
+        assert_eq!(
+            src.matches(pblk).count(),
+            2,
+            "peak guard must own the wp resync in BOTH paths"
+        );
+    }
+
+    /// The audio LAW survives windowing: RMS(modulator×a) == RMS(base)+
+    /// 20·log10(a^peakiness). Two legs at peakiness 2.0 (static halves,
+    /// mid-run step) and one at peakiness 1.0. The step leg is the frozen-
+    /// gain detector: a stuck window gain would keep the ratio at 0 dB
+    /// instead of 2^2=12.04 dB. Expected values banked by the probe rig on
+    /// the PRE-v236 build (12.041/6.021 dB) — tolerance 0.15 dB.
+    #[test]
+    fn v236_vocoder_alpha_pow_peak_law() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v236alpha");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let sr = 48000usize;
+        let n = 3 * sr;
+        let mat = |i: usize, step: bool| -> (f32, f32, f32) {
+            let t = i as f64 / sr as f64;
+            let env = if step && i >= sr + sr / 2 { 0.6 } else { 0.3 };
+            let modu = env * (2.0 * std::f64::consts::PI * 150.0 * t).sin();
+            let car = 0.2 * (2.0 * std::f64::consts::PI * 880.0 * t).sin();
+            (car as f32, car as f32, modu as f32)
+        };
+        let run = |scale: f32, step: bool, peakiness: f32| -> Vec<f32> {
+            let mut p = v236_vocoder_defp(&reg);
+            p[2] = peakiness;
+            let inst = reg.create_instance("vocoder", sr as f64, &p).unwrap();
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let (l, r, m) = mat(i, step);
+                let m = m * scale;
+                let (y, _) = unsafe { inst.call_sample_st(l, r, &p, m) };
+                out.push(y);
+            }
+            drop(inst);
+            out
+        };
+        // Static halves at peakiness 2.0: window 2-3 s.
+        let a = v236_rms_db(&run(1.0, false, 2.0)[2 * sr..]);
+        let b = v236_rms_db(&run(0.5, false, 2.0)[2 * sr..]);
+        assert!(
+            (a - b - 12.04).abs() < 0.15,
+            "static halves: want 12.04 dB got {:.3}",
+            a - b
+        );
+        // Step halves the modulator mid-run at 1.5 s (window AFTER step).
+        let c = v236_rms_db(&run(1.0, true, 2.0)[2 * sr..]);
+        let d = v236_rms_db(&run(0.5, true, 2.0)[2 * sr..]);
+        assert!(
+            (c - d - 12.04).abs() < 0.15,
+            "step halves: want 12.04 dB got {:.3} (frozen window gain => ~0)",
+            c - d
+        );
+        // peakiness 1.0 bypass: 20·log10(0.5) = 6.02 dB.
+        let e = v236_rms_db(&run(1.0, false, 1.0)[2 * sr..]);
+        let f = v236_rms_db(&run(0.5, false, 1.0)[2 * sr..]);
+        assert!(
+            (e - f - 6.02).abs() < 0.15,
+            "bypass: want 6.02 dB got {:.3}",
+            e - f
+        );
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fold laws under the windowed gain: identical inputs at spread 0
+    /// must fold BIT-exactly, and the stereo downmix must equal the mono
+    /// SC path within peak·1e-4 — the SC and ST paths advance the same
+    /// window phase, so the ramped gains agree sample-for-sample.
+    #[test]
+    fn v236_vocoder_fold_laws_hold_windowed() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v236fold");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let dp = v236_vocoder_defp(&reg);
+        let mut noise = Vec::with_capacity(14000);
+        let mut s = 0x2468ACE1u64;
+        for _ in 0..14000 {
+            noise.push(v236_xnoise(&mut s) as f32);
+        }
+        // spread 0 bit fold
+        let mut p0 = dp;
+        p0[8] = 0.0;
+        let inst = reg.create_instance("vocoder", 48000.0, &p0).unwrap();
+        let mut bad = 0usize;
+        for &x in &noise {
+            let (l, r) = unsafe { inst.call_sample_st(x, x, &p0, x) };
+            if l.to_bits() != r.to_bits() {
+                bad += 1;
+            }
+        }
+        drop(inst);
+        assert_eq!(bad, 0, "spread 0 fold drifted ({bad} differing frames)");
+        // (L+R)/2 vs SC path under the SAME envelope stream
+        let st = reg.create_instance("vocoder", 48000.0, &dp).unwrap();
+        let sc = reg.create_instance("vocoder", 48000.0, &dp).unwrap();
+        let mut worst = 0.0f64;
+        let mut peak = 0.0f64;
+        for &x in &noise {
+            let (l, r) = unsafe { st.call_sample_st(x, x, &dp, x) };
+            let m = unsafe { sc.call_sample_sc(x, &dp, x) };
+            let dm = ((l as f64 + r as f64) * 0.5 - m as f64).abs();
+            worst = worst.max(dm);
+            peak = peak.max(m as f64);
+        }
+        drop(st);
+        drop(sc);
+        assert!(peak > 0.02, "downmix pin ran silent (peak {peak:.3})");
+        assert!(
+            worst < peak * 1e-4,
+            "downmix drift {worst:.2e} vs peak·1e-4 ({:.2e})",
+            peak * 1e-4
+        );
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Absolute-window RMS dBFS goldens (dsp-audio-probe law) over a
+    /// 6 s gated-noise/vibrato render at peakiness 2.0, recorded from the
+    /// PRE-v236 HEAD .so on the ctypes probe rig (probe_head.json).
+    /// Windowed build replays within 0.1 dB — tolerance 0.2 dB. Negative
+    /// control: zero carrier must yield EXACT 0.0 output forever.
+    #[test]
+    fn v236_vocoder_window_gain_golden_windows() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v236gold");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let sr = 48000usize;
+        let n = 6 * sr;
+        let mut p = v236_vocoder_defp(&reg);
+        p[2] = 2.0; // peakiness
+        let inst = reg.create_instance("vocoder", sr as f64, &p).unwrap();
+        let mut s = 246353423u64;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            // EXACT probe material: gated xorshift noise carrier, the same
+            // gated stream AM'd (0.35 + 0.3 sin 2.7 Hz) as modulator.
+            let gate = if ((i / (sr * 4 / 10)) % 3) != 2 { 1.0 } else { 0.12 };
+            let t = i as f64 / sr as f64;
+            let am = 0.35 + 0.3 * (2.0 * std::f64::consts::PI * 2.7 * t).sin();
+            let x = (v236_xnoise(&mut s) * gate) as f32;
+            let sc = (x as f64 * am) as f32;
+            let (y, _) = unsafe { inst.call_sample_st(x, x, &p, sc) };
+            out.push(y);
+        }
+        drop(inst);
+        // goldens: ten 500 ms windows from t=1 s, recorded from the
+        // PRE-v236 HEAD .so on the ctypes probe rig (probe_head.json):
+        // the windowed build replayed them within 0.098 dB.
+        let gold = [
+            -49.138, -43.921, -64.599, -45.947, -46.243, -46.125, -46.154, -46.348, -46.199,
+            -58.775,
+        ];
+        for (k, g) in gold.iter().enumerate() {
+            let db = v236_rms_db(&out[(k + 2) * sr / 2..(k + 3) * sr / 2]);
+            assert!(
+                (db - g).abs() < 0.2,
+                "golden window {k} at {db:+.3} dBFS vs golden {g:+.3} (delta {:.3})",
+                (db - g).abs()
+            );
+        }
+        // Negative control: silent carrier must output exact 0.0 (envs
+        // and window gains stay at their zero state forever).
+        let inst = reg.create_instance("vocoder", sr as f64, &p).unwrap();
+        for _ in 0..20000 {
+            let (y, _) = unsafe { inst.call_sample_st(0.0, 0.0, &p, 0.0) };
+            assert_eq!(y, 0.0, "silent input leaked a nonzero sample");
+        }
+        drop(inst);
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
