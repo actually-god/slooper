@@ -115,7 +115,7 @@ struct St {
     k_att: f32,
     k_rel: f32,
     // v236: peakiness guard + shared window phase for the band-gain ramp.
-    k_peak: f32,
+    k_peak: f64,
     peak1: bool,
     wp: usize,
     lp: f64,
