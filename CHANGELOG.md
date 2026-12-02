@@ -158,6 +158,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Long list rows stopped re-measuring themselves every frame.** The
+  "is this row clipped?" probe that decides whether a truncated row hovers
+  its full identity re-ran a text layout pass (plus two allocations) for
+  every row of the drum-pad list, the mixer synth strip and the ♪ picker
+  on EVERY frame; the answer now rides a small cross-frame memo keyed by
+  the row text, its font and its slot size (measured steady-state cost per
+  probe 108 -> 81 ns, zero allocations, and rows scrolled out and back keep
+  their verdicts). Tooltips appear exactly when clipped — same as before,
+  now without the per-frame churn.
 - **The pitch-bend law lives in one place now.** How bends reach a
   plugin — roll bends rescaled to the track's announced range, drawn
   curves re-wiring it wider — plus the per-block MIDI due-split existed
