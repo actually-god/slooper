@@ -3986,10 +3986,23 @@ fn run_chain_over(
                     } else {
                         sc
                     };
+                    // v239 OPT-R2 (sweep finding #5): a fresh private
+                    // copy's sliders are FROZEN for the whole pass —
+                    // single owner, no rides mid-render — so the 32-param
+                    // read happens ONCE per slot here, not once per
+                    // sample. Same values feed every call: bit-identical
+                    // pass, ~10-20 ns/sample cheaper per scripted slot.
+                    let frozen = f.frozen_params();
                     for (i, x) in buf.iter_mut().enumerate() {
-                        *x = f
-                            .process_private_st_sc(*x, *x, *sc_k.get(i).unwrap_or(&0.0))
-                            .0;
+                        *x = unsafe {
+                            f.process_private_st_sc_frozen(
+                                *x,
+                                *x,
+                                *sc_k.get(i).unwrap_or(&0.0),
+                                &frozen,
+                            )
+                        }
+                        .0;
                     }
                 }
             }
@@ -12270,6 +12283,210 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         v117_run_blocks(&mut p2, 128, 64);
         assert!(e2.transport_on(), "an armed recorder exempts the end-park");
         assert!(e2.pos() > 100, "playhead runs past the old content end: {}", e2.pos());
+    }
+
+    // ---- v239 (OPT-R2 sweep finding #5): offline render reads the ----
+    // slider row ONCE per slot per pass, not once per sample. The chain
+    // pass feeds every sample the same frozen row (private copies have a
+    // single owner and no rides mid-pass), so the pass must stay
+    // BIT-identical to the retired per-sample read shape.
+
+    /// v239 test effect: param-gain + sidechain duck + a one-tap memory
+    /// (params AND sc AND state all live in the measured path).
+    const V239_P_SRC: &str = r#"include!("effect_api.rs");
+
+extern "C" fn create(_sr: f64) -> *mut core::ffi::c_void {
+    Box::into_raw(Box::new(0.0f32)) as *mut core::ffi::c_void
+}
+extern "C" fn destroy(_s: *mut core::ffi::c_void) {
+    if !_s.is_null() { drop(unsafe { Box::from_raw(_s as *mut f32) }); }
+}
+extern "C" fn process(_s: *mut core::ffi::c_void, input: f32, p: *const f32) -> f32 {
+    input * (unsafe { *p })
+}
+extern "C" fn process_sc(s: *mut core::ffi::c_void, input: f32, p: *const f32, sc: f32) -> f32 {
+    let st = unsafe { &mut *(s as *mut f32) };
+    let y = input * (unsafe { *p }) * (1.0 - 0.5 * sc.abs().min(1.0)) + *st * 0.25;
+    *st = y;
+    y
+}
+
+static PARAMS: [EffectParamV1; 1] = [
+    EffectParamV1 { label: c"gain".as_ptr(), min: 0.0, max: 2.0, default: 0.5 },
+];
+pub static DESC: EffectInfoV1 = EffectInfoV1 {
+    abi: SLOOPER_EFFECT_ABI, name: c"V239 Duck".as_ptr(), author: core::ptr::null(),
+    description: core::ptr::null(), n_params: 1, params: PARAMS.as_ptr(),
+    create, destroy, process,
+};
+pub static DESC2: EffectInfoV2 = EffectInfoV2 {
+    abi: SLOOPER_EFFECT_ABI_V2, name: c"V239 Duck".as_ptr(), author: core::ptr::null(),
+    description: core::ptr::null(), n_params: 1, params: PARAMS.as_ptr(),
+    create, destroy, process, process_sc,
+};
+#[no_mangle]
+pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
+#[no_mangle]
+pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
+"#;
+
+    /// Source law: inside the render chain pass the retired per-sample
+    /// helper and any raw `read_params` call are GONE, and the hoisted
+    /// frozen-row read sits ABOVE the per-sample loop (one read per slot
+    /// per pass). Needles concat-split (self-satisfaction law); body
+    /// scoped between the two stable fn anchors, so the pin's own
+    /// contract-mirror calls in this module never enter the slice.
+    #[test]
+    fn v239_chain_read_hoisted_source_law() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let s0 = src.find("fn run_chain_over(").expect("render chain pass present");
+        let s1 = src[s0..]
+            .find("fn render_midi_any(")
+            .expect("next-fn anchor present");
+        let body = &src[s0..s0 + s1];
+        assert_eq!(
+            body.matches(concat!("process_private_", "st_sc(")).count(),
+            0,
+            "the per-sample private helper must not run inside the render pass"
+        );
+        assert_eq!(
+            body.matches("read_params").count(),
+            0,
+            "no raw param read may reappear inside the render pass"
+        );
+        let hoist = concat!("frozen_", "params(");
+        assert_eq!(
+            body.matches(hoist).count(),
+            1,
+            "exactly one frozen-row read per pass (per slot, above the loop)"
+        );
+        let loop_at = body
+            .find("for (i, x) in buf.iter_mut()")
+            .expect("sample loop present");
+        assert!(
+            body.find(hoist).unwrap() < loop_at,
+            "the frozen read must sit ABOVE the per-sample loop — inside it \
+             re-reads the row every sample, the exact cost this pass retires"
+        );
+    }
+
+    /// API law: a held row is FROZEN (mid-pass rides must not leak into
+    /// it), the next read sees the ride, and the frozen variant answers
+    /// bit-identically to the legacy helper for the same live values.
+    #[test]
+    fn v239_frozen_params_snapshot_law() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v239snap", "v239p", V239_P_SRC);
+        let inst = reg.create_instance("v239p", 48000.0, &[0.5]).unwrap();
+        let row = inst.frozen_params();
+        assert_eq!(row[0], 0.5, "row carries the seeded slider");
+        inst.set_param(0, 1.25);
+        assert_eq!(
+            row[0],
+            0.5,
+            "a held row is FROZEN — a slider ride must not leak into a running pass"
+        );
+        assert_eq!(inst.frozen_params()[0], 1.25, "the next pass's read sees the ride");
+        // API parity: frozen variant == legacy helper on identical
+        // values AND identical state — the script keeps a memory, so the
+        // two legs must run on fresh sibling instances.
+        let fa = reg.create_instance("v239p", 48000.0, &[0.5]).unwrap();
+        let fb = reg.create_instance("v239p", 48000.0, &[0.5]).unwrap();
+        let r = fa.frozen_params();
+        assert_eq!(
+            unsafe { fa.process_private_st_sc_frozen(0.4, 0.4, 0.3, &r) },
+            fb.process_private_st_sc(0.4, 0.4, 0.3),
+            "the frozen row must feed the script exactly like the per-sample read"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The regression pin: the chain pass (frozen row, per pass) is
+    /// BIT-identical to the retired per-sample read shape on real
+    /// material — both v189 feed legs (slot-exclusive row, track row) —
+    /// plus a param-contrast leg proving the pins are not vacuous.
+    #[test]
+    fn v239_chain_frozen_row_bit_identical() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v239bi", "v239p", V239_P_SRC);
+        let desc = reg.desc("v239p").unwrap().clone();
+        let e = Engine::new();
+        let sr = 48000u32;
+        let n = 2048usize;
+        let inp: Vec<f32> = (0..n)
+            .map(|i| {
+                ((i as f32) * 0.01).sin() * 0.8 + if i % 512 == 0 { 0.2 } else { 0.0 }
+            })
+            .collect();
+        let sc_row: Vec<f32> = (0..n)
+            .map(|i| if (300..900).contains(&i) { 0.6 } else { 0.0 })
+            .collect();
+        let chain = |gain: f32, mask: u128| {
+            let inst = reg.create_instance("v239p", sr as f64, &[gain]).unwrap();
+            TrackFx {
+                slots: Arc::new(vec![FxSlot::scripted(inst, desc.clone()).with_sc_srcs(mask)]),
+            }
+        };
+        // Legacy contract mirror: fresh private copy, read + call per
+        // sample (the pre-v239 shape), fed the same sidechain values.
+        let legacy = |gain: f32, feed: &[f32]| -> Vec<f32> {
+            let inst = reg.create_instance("v239p", sr as f64, &[gain]).unwrap();
+            let mut y = vec![0.0f32; n];
+            for (i, &x) in inp.iter().enumerate() {
+                let mut p = [0.0f32; crate::fx::MAX_PARAMS];
+                inst.read_params(&mut p);
+                y[i] = unsafe { inst.call_sample_st(x, x, &p, feed[i]) }.0;
+            }
+            y
+        };
+        // Leg A: slot-exclusive row (v189 law: slot_sc[0] only).
+        let mut a = inp.clone();
+        run_chain_over(
+            &chain(0.5, 1),
+            sr,
+            &mut a,
+            &offline_sync(&e, sr, 0),
+            &[],
+            &[sc_row.clone()],
+        );
+        assert_eq!(
+            a,
+            legacy(0.5, &sc_row),
+            "frozen-row pass must be BIT-identical to per-sample reads (slot row)"
+        );
+        // Leg B: track-level row (empty slot rows → the track `sc`).
+        let mut b = inp.clone();
+        run_chain_over(
+            &chain(0.5, 0),
+            sr,
+            &mut b,
+            &offline_sync(&e, sr, 0),
+            &sc_row,
+            &[],
+        );
+        assert_eq!(
+            b,
+            legacy(0.5, &sc_row),
+            "frozen-row pass must be BIT-identical to per-sample reads (track row)"
+        );
+        // Contrast: the slider actually flows into the pass (no vacuous
+        // silence) and the effect actually moved the signal.
+        let mut c = inp.clone();
+        run_chain_over(
+            &chain(1.0, 1),
+            sr,
+            &mut c,
+            &offline_sync(&e, sr, 0),
+            &[],
+            &[sc_row.clone()],
+        );
+        assert_ne!(a, c, "a param change must change the render");
+        assert_ne!(a, inp, "the scripted slot must move the signal");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
