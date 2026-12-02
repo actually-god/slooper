@@ -1305,6 +1305,36 @@ impl Instance {
         unsafe { self.call_sample_st(l, r, &p, sc) }
     }
 
+    /// v239 OPT-R2 (sweep finding #5): this pass's slider row, read ONCE
+    /// for a whole offline render. A fresh private copy has a single owner
+    /// and no slider rides mid-pass, so the render loop freezes the row
+    /// once per slot and feeds every sample the same values — the retired
+    /// per-sample read cost 32 relaxed atomic loads per sample on top of
+    /// the effect itself.
+    pub fn frozen_params(&self) -> [f32; MAX_PARAMS] {
+        let mut p = [0.0f32; MAX_PARAMS];
+        self.read_params(&mut p);
+        p
+    }
+
+    /// `process_private_st_sc` driven by the pass's frozen row (see
+    /// [`Self::frozen_params`]) — the offline chain hot loop. The legacy
+    /// helper stays for one-shot private calls (tests, MCP probes).
+    ///
+    /// # Safety
+    /// Same contract as [`Self::call_sample_st`]: this thread owns the
+    /// instance state and `params` holds this pass's frozen slider values.
+    #[inline]
+    pub unsafe fn process_private_st_sc_frozen(
+        &self,
+        l: f32,
+        r: f32,
+        sc: f32,
+        params: &[f32; MAX_PARAMS],
+    ) -> (f32, f32) {
+        self.call_sample_st(l, r, params, sc)
+    }
+
     /// v230 OPT-R2 fleet sweep: a RAW per-frame pass for the golden pins
     /// (bypasses the host bypass-gate — the pins exercise the DSP path
     /// itself with caller-supplied params). `sc` is the sidechain sample
