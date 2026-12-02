@@ -39,7 +39,7 @@
 //!   Linux keeps 100% JACK MIDI — none of this compiles there.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use midir::{MidiInput, MidiInputConnection};
@@ -589,7 +589,7 @@ fn rt_fault(e: windows::core::Error) -> RtFault {
 /// manager stopped + joined it.
 struct RtCfg {
     proc: Proc,
-    tx: SyncSender<Evt>,
+    tx: EvtTx,
     stop: SendIf<HANDLE>,
     render: SendIf<IAudioClient>,
     render_svc: SendIf<IAudioRenderClient>,
@@ -749,7 +749,7 @@ impl RtCfg {
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     cmd_rx: &Receiver<Cmd>,
-    evt_tx: &SyncSender<Evt>,
+    evt_tx: &EvtTx,
     gain: Arc<AtomicU32>,
     peak: Arc<AtomicU32>,
     meter: Arc<crate::meter::MeterRing>,
@@ -842,7 +842,7 @@ struct WasapiSession {
     peak: Arc<AtomicU32>,
     meter: Arc<crate::meter::MeterRing>,
     midi_drops: Arc<AtomicU64>,
-    evt_tx: SyncSender<Evt>,
+    evt_tx: EvtTx,
     rt: Option<std::thread::JoinHandle<()>>,
     rt_stop: Option<SendIf<HANDLE>>,
     /// Endpoint-set fingerprint; republish ports only on change so idle
@@ -911,7 +911,7 @@ impl WasapiSession {
 
     /// Open exactly `sel` (closing everything slooper had). The picker's
     /// own label list rides back so it can stay truthful after Apply.
-    fn apply_midi(&mut self, sel: &[String], tx: &SyncSender<Evt>) {
+    fn apply_midi(&mut self, sel: &[String], tx: &EvtTx) {
         self.midi_conns.clear();
         let (conns, labels, errs, opened) = open_midi_devices(sel, &self.midi_q, &self.midi_drops);
         self.midi_conns = conns;
@@ -1038,12 +1038,12 @@ impl ManagerBackend for WasapiSession {
     fn input_names(&self) -> Vec<Option<String>> {
         self.cur_in_names.clone()
     }
-    fn refresh(&mut self, _tx: &SyncSender<Evt>) {
+    fn refresh(&mut self, _tx: &EvtTx) {
         self.publish_ports();
         self.publish_midi();
     }
 
-    fn apply(&mut self, ins: &[String], outs: &[(String, u8)], tx: &SyncSender<Evt>) {
+    fn apply(&mut self, ins: &[String], outs: &[(String, u8)], tx: &EvtTx) {
         self.stop_rt();
         let Some(en) = self.en.as_ref().cloned() else {
             let _ = tx.try_send(Evt::Error("WASAPI backend already closed".into()));
@@ -1265,7 +1265,7 @@ impl ManagerBackend for WasapiSession {
         });
     }
 
-    fn idle(&mut self, tx: &SyncSender<Evt>) {
+    fn idle(&mut self, tx: &EvtTx) {
         // hot-plug: republish on endpoint-set change; reap an RT thread that
         // died on its own (device lost) and let `rt_recovery` decide whether
         // the stream comes back by itself (W12a).
@@ -1317,7 +1317,7 @@ impl ManagerBackend for WasapiSession {
         }
     }
 
-    fn set_midi_inputs(&mut self, sel: &[String], tx: &SyncSender<Evt>) {
+    fn set_midi_inputs(&mut self, sel: &[String], tx: &EvtTx) {
         self.apply_midi(sel, tx);
     }
 
