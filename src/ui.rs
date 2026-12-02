@@ -84329,7 +84329,7 @@ mod tests {
     #[test]
     fn v252_kit_combo_clipped_stem_hovers_sound_name() {
         let stem = "TS252KICKBOOMVERYLONGSTEM-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        let (mut app, ctx, stem) = v252_pad_with_stem("v252tip", &stem);
+        let (mut app, ctx, stem) = v252_pad_with_stem("v252tip", stem);
         // (a) THE combo galley is truncated into the 84-px slot (the old
         // EXTEND behavior painted the full stem in a 491-px galley).
         // NOTE: Galley::text() is the FULL job text even when the row is
