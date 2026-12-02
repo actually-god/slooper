@@ -158,6 +158,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The velocity lane under the piano roll got a readability pass.**
+  Bars now fade with their own value — a soft 20 reads clearly dimmer
+  than a hot 120 at a glance — and every bar wears a bright hairline
+  cap exactly ON its velocity pixel, so the value you drag is the
+  value you see; selected bars cap in amber. The lane sits on a darker
+  cool field with its own step/beat/bar grid ticks, a solid baseline
+  and faint ppp / mf / fff reference lines for dynamic targeting, and
+  hovering a bar shows a guide line plus its exact number
+  ("vel 84 · drag to set"). All 13 new lane tints live as named
+  palette tokens, and the drag mapping law (pointer-y ↔ bar-top ↔
+  velocity) is byte-for-byte untouched — its v127 pins pass unchanged.
 - **Vendor plugin windows stopped stalling on preset dumps.** A VST3
   editor draining a whole-parameter-model burst — what a plugin's own
   UI fires on preset load or its init broadcast — looked every reported

@@ -966,6 +966,35 @@ const COL_NOTE_CURVE: Color32 = Color32::from_rgb(90, 220, 170);
 const COL_ROLL_SEL: Color32 = COL_RESIZE_CAP;
 /// Velocity-lane bar at rest (the selected one wears COL_ROLL_SEL).
 const COL_VEL_BAR: Color32 = Color32::from_rgb(90, 160, 230);
+// v232 (t_7f07b51a): velocity-lane readability palette home — the strip
+// gained a field, rails, reference lines and hover echo; every tint is
+// declared HERE (v176 design language: no inline literals in the
+// painter), values pinned by the v232_vel_* pins.
+/// Lane field: darker + cooler than the canvas (22,22,26) so the strip
+/// reads as its own space.
+const COL_VEL_LANE: Color32 = Color32::from_rgb(12, 14, 21);
+/// Hairline between the note grid and the lane.
+const COL_VEL_SEAM: Color32 = Color32::from_gray(55);
+/// Step/beat/bar ticks inside the lane — the grid's hierarchy dimmed.
+const COL_VEL_TICK_STEP: Color32 = Color32::from_gray(25);
+const COL_VEL_TICK_BEAT: Color32 = Color32::from_gray(36);
+const COL_VEL_TICK_BAR: Color32 = Color32::from_gray(52);
+/// ppp/mf/fff reference lines (cool, low alpha: guides, never noise).
+const COL_VEL_REF_LINE: Color32 = Color32::from_rgba_premultiplied(28, 34, 42, 90);
+const COL_VEL_REF_TXT: Color32 = Color32::from_rgba_premultiplied(94, 104, 119, 160);
+/// "velocity · drag a bar · wheel…" lane label (the legacy-glide strip's
+/// gray label language).
+const COL_VEL_LABEL: Color32 = Color32::from_gray(110);
+/// Bright cap on each bar's top edge — the v127 law pixel, made visible;
+/// hotter on selected bars.
+const COL_VEL_EDGE: Color32 = Color32::from_rgb(165, 210, 255);
+const COL_VEL_EDGE_SEL: Color32 = Color32::from_rgb(255, 236, 140);
+/// The v=0 floor the bars stand on.
+const COL_VEL_BASELINE: Color32 = Color32::from_gray(85);
+/// Hover echo: top-guide across the lane + value text (the v38 readout
+/// text hue).
+const COL_VEL_GUIDE: Color32 = Color32::from_rgba_premultiplied(101, 92, 52, 110);
+const COL_VEL_HOVER_TXT: Color32 = Color32::from_rgb(230, 230, 170);
 /// The legacy-glide curve-shape midpoint dot — orange = "bend the shape",
 /// distinct from the endpoint dots' COL_NOTE_CURVE.
 const COL_GLIDE_MID: Color32 = Color32::from_rgb(240, 150, 80);
@@ -14942,11 +14971,90 @@ impl App {
                 .round()
                 .max(1.0) as u8
         };
+        // v=0 floor the bars stand on (== the fill rect's bottom:
+        // the law's anchor, now visible).
+        let base_y = vel_lane.max.y - VEL_PAD;
         {
-            painter.rect_filled(vel_lane, 0.0, Color32::from_gray(18));
-            if lane_open {
-                painter.rect_filled(bend_lane, 0.0, Color32::from_gray(16));
+        // v232 (t_7f07b51a): velocity-lane readability pass. The old
+            // flat gray(18) field sat one shade off the canvas tone and
+            // every bar was one flat opaque blue — height ALONE carried
+            // the value and the lane read as noise. Now: a DARKER COOL
+            // FIELD separated from the note grid, step/beat ticks, ppp /
+            // mf / fff reference lines with edge labels, a baseline rail
+            // the bars stand on — and per bar THREE channels: height (the
+            // UNCHANGED v127 law), velocity-graded ALPHA (a whisper is
+            // nearly the lane, fortissimo is solid), and a bright
+            // top-edge line sitting EXACTLY on vel_bar_top(v) — the
+            // geometry law made visible. Geometry byte-identical: the
+            // fill rect, vel_bar_top/vel_at_y and every hit rect keep
+            // the same math (the v127 pins stay green untouched, and the
+            // v=127 fill stays the EXACT opaque token its probe reads).
+            painter.rect_filled(vel_lane, 0.0, COL_VEL_LANE);
+            // Seam between the note grid and the lane.
+            painter.line_segment(
+                [
+                    egui::pos2(vel_lane.min.x, vel_lane.min.y),
+                    egui::pos2(vel_lane.max.x, vel_lane.min.y),
+                ],
+                egui::Stroke::new(1.0, COL_VEL_SEAM),
+            );
+            // Rhythm structure inside the lane: the grid's line hierarchy
+            // dimmed one step (bars read 16ths without competing).
+            {
+                let mut tt = (roll.scroll_sec / step_sec).floor() * step_sec;
+                while tt < roll.scroll_sec + visible + step_sec {
+                    let x = x_of(tt);
+                    if x > grid_x0 && x < vel_lane.max.x {
+                        let beats = tt / sec_per_beat;
+                        let is_beat = (beats - beats.round()).abs() < 0.01;
+                        let is_bar = is_beat && ((beats.round() as i64) % 4 == 0);
+                        painter.line_segment(
+                            [
+                                egui::pos2(x, vel_lane.min.y + 1.0),
+                                egui::pos2(x, vel_lane.max.y - 1.0),
+                            ],
+                            egui::Stroke::new(
+                                1.0,
+                                if is_bar {
+                                    COL_VEL_TICK_BAR
+                                } else if is_beat {
+                                    COL_VEL_TICK_BEAT
+                                } else {
+                                    COL_VEL_TICK_STEP
+                                },
+                            ),
+                        );
+                    }
+                    tt += step_sec;
+                }
             }
+            // Dynamic reference lines (GM velocity landmarks) + labels:
+            // the lane now shows WHERE 20 or 110 is, not just how far.
+            for (rv, tag) in [(21.0f32, "ppp"), (85.0, "mf"), (121.0, "fff")] {
+                let y = vel_bar_top(rv);
+                painter.line_segment(
+                    [
+                        egui::pos2(vel_lane.min.x, y),
+                        egui::pos2(vel_lane.max.x, y),
+                    ],
+                    egui::Stroke::new(1.0, COL_VEL_REF_LINE),
+                );
+                painter.text(
+                    egui::pos2(vel_lane.max.x - 3.0, y + 1.0),
+                    egui::Align2::RIGHT_TOP,
+                    tag,
+                    egui::FontId::proportional(8.0),
+                    COL_VEL_REF_TXT,
+                );
+            }
+            // Lane name (the legacy-glide strip's label language).
+            painter.text(
+                egui::pos2(vel_lane.min.x + 3.0, vel_lane.min.y + 3.0),
+                egui::Align2::LEFT_TOP,
+                "velocity \u{b7} drag a bar \u{b7} wheel over note or bar",
+                egui::FontId::proportional(8.0),
+                COL_VEL_LABEL,
+            );
             for (idx, note) in roll.pat.notes.iter().enumerate() {
                 let x0 = x_of(t_of(note.start));
                 let x1 = x_of(t_of(note.start + note.len.max(1)));
@@ -14955,18 +15063,42 @@ impl App {
                 }
                 let top = vel_bar_top(note.vel as f32);
                 let sel = roll.sel_notes.contains(&idx);
+                let base = if sel { COL_ROLL_SEL } else { COL_VEL_BAR };
+                let x0c = x0.max(grid_x0);
+                let x1c = x1.max(x0 + 1.0);
+                // Graded fill; v=127 lands EXACTLY on the opaque token.
+                let a = (70.0 + (note.vel as f32 / 127.0) * 185.0).round() as u8;
                 painter.rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(x0.max(grid_x0), top),
-                        egui::pos2(x1.max(x0 + 1.0), vel_lane.max.y - VEL_PAD),
-                    ),
+                    egui::Rect::from_min_max(egui::pos2(x0c, top), egui::pos2(x1c, base_y)),
                     1.0,
-                    if sel {
-                        COL_ROLL_SEL
-                    } else {
-                        COL_VEL_BAR
-                    },
+                    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a),
                 );
+                // Bright top-edge = the law's exact pixel, hotter when
+                // the bar (and its note) is selected.
+                let ey = (top + 0.5).max(vel_lane.min.y + 0.75);
+                painter.line_segment(
+                    [egui::pos2(x0c, ey), egui::pos2(x1c, ey)],
+                    egui::Stroke::new(
+                        1.5,
+                        if sel {
+                            COL_VEL_EDGE_SEL
+                        } else {
+                            COL_VEL_EDGE
+                        },
+                    ),
+                );
+            }
+            // Baseline rail — bars stand on a visible floor; drawn LAST
+            // so it reads as the lane, never as part of a bar.
+            painter.line_segment(
+                [
+                    egui::pos2(vel_lane.min.x, base_y),
+                    egui::pos2(vel_lane.max.x, base_y),
+                ],
+                egui::Stroke::new(1.0, COL_VEL_BASELINE),
+            );
+            if lane_open {
+                painter.rect_filled(bend_lane, 0.0, Color32::from_gray(16));
             }
             if lane_open {
                 painter.line_segment(
@@ -15246,6 +15378,31 @@ impl App {
                         ),
                         egui::FontId::proportional(9.0),
                         Color32::from_rgb(230, 230, 170),
+                    );
+                }
+            }
+        }
+        // v232 (t_7f07b51a): velocity-lane hover echo — over a bar, name
+        // its value and mark its top, so the number is readable BEFORE
+        // the drag and live during it (the wheel-trim doctrine: the lane
+        // has no slider, it must say the value).
+        if let Some(hp) = hover.filter(|p| in_vel(*p)) {
+            if let Some(i) = vel_hit_at(&roll.pat.notes, hp) {
+                if let Some(n) = roll.pat.notes.get(i) {
+                    let gy = vel_bar_top(n.vel as f32);
+                    painter.line_segment(
+                        [
+                            egui::pos2(vel_lane.min.x, gy),
+                            egui::pos2(vel_lane.max.x, gy),
+                        ],
+                        egui::Stroke::new(1.0, COL_VEL_GUIDE),
+                    );
+                    painter.text(
+                        hp + egui::vec2(12.0, -16.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("vel {} \u{b7} drag to set", n.vel),
+                        egui::FontId::proportional(9.0),
+                        COL_VEL_HOVER_TXT,
                     );
                 }
             }
@@ -58400,6 +58557,271 @@ mod tests {
             let v = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
             assert_eq!(v, want, "round-trip press at painted top of a {want} bar");
         }
+    }
+
+    #[test]
+    fn v232_vel_bars_alpha_and_top_edge_scale_with_velocity() {
+        // v232 (t_7f07b51a): each velocity bar now carries THREE
+        // channels — the UNCHANGED v127 height law (painted top asserted
+        // against the law per bar), a fill alpha that strictly rises with
+        // velocity (a whisper nearly dissolves into the lane, fortissimo
+        // is solid), and a bright top-edge line on the law's exact
+        // pixel. The 127 bar stays the EXACT opaque palette token so the
+        // v127 coupling probe (rgb ±3, a==255) still finds it unchanged.
+        let mut app = headless_app("v232velalpha");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let bot = c.max.y - 10.0;
+        let vels: [u8; 4] = [20, 70, 120, 127];
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            for (k, v) in vels.iter().enumerate() {
+                r.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note: 60,
+                    vel: *v,
+                    press: 0,
+                    start: (k as u32) * 480,
+                    len: 400,
+                    bend: None,
+                });
+            }
+        }
+        // Park the pointer (no hover echo) on the PREVIOUS frame, then
+        // probe shapes — hover_pos reflects the last frame's hit test.
+        frame(&mut app, &ctx, vec![moved(egui::pos2(20.0, 18.0))]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let mut fills: Vec<(f32, f32, u8)> = Vec::new(); // x, top, alpha
+        let mut edges: Vec<(f32, f32)> = Vec::new(); // x, edge-y
+        for cs in &shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    let (r0, g0, b0, a0) = r.fill.to_tuple();
+                    // Bar fills are the ONE shape with a>=90 in the
+                    // blue family; egui 0.36 stores a<255 colors
+                    // PREMULTIPLIED by from_rgba_unmultiplied (measured:
+                    // v=70 → to_tuple (86,154,221,245)), so gate on the
+                    // alpha band + the de-multiply identity.
+                    if (90..=255).contains(&a0)
+                        && (r0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.r() as u32) <= 4
+                        && (g0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.g() as u32) <= 4
+                        && (b0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.b() as u32) <= 4
+                        && (r.rect.max.y - (bot - 2.0)).abs() < 0.6
+                        && r.rect.height() > 0.5
+                        && r.rect.width() > 1.0
+                    {
+                        fills.push((r.rect.min.x, r.rect.min.y, a0));
+                    }
+                }
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.width == 1.5
+                        && stroke.color == COL_VEL_EDGE
+                        && (points[0].y - points[1].y).abs() < 0.01 =>
+                {
+                    edges.push((points[0].x, points[0].y));
+                }
+                _ => {}
+            }
+        }
+        fills.sort_by(|a, b| a.0.total_cmp(&b.0));
+        edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(fills.len(), 4, "four graded bar fills painted");
+        assert_eq!(edges.len(), 4, "four bar top-edge lines painted");
+        for (k, v) in vels.iter().enumerate() {
+            // AC2: painted bar top == the v127 law, per bar.
+            let want_top = bot - 2.0 - *v as f32 / 127.0 * 26.0;
+            assert!(
+                (fills[k].1 - want_top).abs() <= 0.75,
+                "bar v={v}: painted top {} vs law {want_top}",
+                fills[k].1
+            );
+            assert!(
+                (edges[k].1 - (want_top + 0.5)).abs() <= 0.75,
+                "bar v={v}: top edge {} vs law pixel {}",
+                edges[k].1,
+                want_top + 0.5
+            );
+        }
+        let alphas: Vec<u8> = fills.iter().map(|f| f.2).collect();
+        assert!(
+            alphas[0] < alphas[1] && alphas[1] < alphas[2] && alphas[2] < alphas[3],
+            "alpha must strictly rise with velocity: {alphas:?}"
+        );
+        assert_eq!(alphas[3], 255, "the v=127 bar stays fully opaque");
+    }
+
+    #[test]
+    fn v232_vel_lane_furniture_paints() {
+        // v232: the lane paints its own readable structure — a dark cool
+        // field distinct from the canvas, a seam, a baseline rail on the
+        // v=0 floor, ppp/mf/fff reference lines at the EXACT law-mapped
+        // y (with edge labels), and snap-step/beat ticks inside.
+        let mut app = headless_app("v232velkit");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let bot = c.max.y - 10.0;
+        let lane_top = bot - 30.0;
+        frame(&mut app, &ctx, vec![moved(egui::pos2(20.0, 18.0))]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let field = shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    let (r0, g0, b0, a0) = r.fill.to_tuple();
+                    if r0 == COL_VEL_LANE.r() && g0 == COL_VEL_LANE.g() && b0 == COL_VEL_LANE.b() && a0 == 255 {
+                        Some(r.rect)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+            .expect("dark lane field painted");
+        assert!(
+            (field.min.y - lane_top).abs() < 1.0 && (field.max.y - bot).abs() < 1.0,
+            "lane field == [bot-30, bot], got {field:?}"
+        );
+        // egui 0.36's from_rgba_unmultiplied stores PREMULTIPLIED, so
+        // match Color32 values (same construction both sides) rather
+        // than to_tuple literals — the exact law that made the hover
+        // guide probe pass on first run.
+        let hline = |col: Color32| -> Vec<f32> {
+            shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::LineSegment { points, stroke } => {
+                        if stroke.color == col
+                            && (points[0].y - points[1].y).abs() < 0.01
+                        {
+                            Some(points[0].y)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(
+            hline(COL_VEL_SEAM)
+                .iter()
+                .any(|y| (y - lane_top).abs() < 0.6),
+            "lane seam painted at the top edge"
+        );
+        assert!(
+            hline(COL_VEL_BASELINE)
+                .iter()
+                .any(|y| (y - (bot - 2.0)).abs() < 0.6),
+            "baseline rail painted on the v=0 floor"
+        );
+        // The premultiplied const homes MUST equal the straight-alpha
+        // intent (egui's mul_u8 rounding) — guards the v176 const fix.
+        assert_eq!(COL_VEL_REF_LINE, Color32::from_rgba_unmultiplied(78, 96, 120, 90));
+        assert_eq!(COL_VEL_REF_TXT, Color32::from_rgba_unmultiplied(150, 165, 190, 160));
+        assert_eq!(COL_VEL_GUIDE, Color32::from_rgba_unmultiplied(235, 214, 120, 110));
+        let refs = hline(COL_VEL_REF_LINE);
+        for rv in [21.0f32, 85.0, 121.0] {
+            let y = bot - 2.0 - rv / 127.0 * 26.0;
+            assert!(
+                refs.iter().any(|ry| (ry - y).abs() < 0.6),
+                "reference line for v={rv} at y={y} painted (got {refs:?})"
+            );
+        }
+        let texts: Vec<String> = shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        for tag in ["ppp", "mf", "fff", "velocity"] {
+            assert!(
+                texts.iter().any(|s| s.contains(tag)),
+                "lane label {tag:?} painted"
+            );
+        }
+        let ticks = shapes
+            .iter()
+            .filter(|cs| {
+                matches!(&cs.shape,
+                    egui::epaint::Shape::LineSegment { points, stroke } if {
+                        matches!(
+                            stroke.color,
+                            c if c == COL_VEL_TICK_STEP
+                                || c == COL_VEL_TICK_BEAT
+                                || c == COL_VEL_TICK_BAR
+                        ) && (points[0].x - points[1].x).abs() < 0.01
+                            && points[0].y > lane_top
+                            && points[0].y < bot
+                    })
+            })
+            .count();
+        assert!(ticks >= 4, "step/beat ticks inside the lane ({ticks})");
+    }
+
+    #[test]
+    fn v232_vel_hover_readout_and_guide() {
+        // v232 AC1: hovering a bar IN the lane shows its exact value
+        // (text echo) and marks the bar's top with a guide line; empty
+        // lane shows neither.
+        let mut app = headless_app("v232velhover");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 70,
+                press: 0,
+                start: 0,
+                len: 480,
+                bend: None,
+            });
+        }
+        let readouts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .filter(|s| s.contains("drag to set"))
+                .collect()
+        };
+        // Hover INSIDE the lane, over the bar (arm hover on frame N,
+        // probe on frame N+1 — hover_pos reflects the previous hit test).
+        let hp = egui::pos2(grid_x0 + 60.0, bot - 15.0);
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let rd = readouts(&shapes);
+        assert!(
+            rd.iter().any(|s| s.as_str() == "vel 70 \u{b7} drag to set"),
+            "hover over the bar reads out its value (got {rd:?})"
+        );
+        let gy = bot - 2.0 - 70.0f32 / 127.0 * 26.0;
+        assert!(
+            shapes.iter().any(|cs| matches!(&cs.shape,
+                egui::epaint::Shape::LineSegment { points, stroke } if
+                stroke.color == COL_VEL_GUIDE
+                    && (points[0].y - gy).abs() < 0.6
+                    && (points[0].y - points[1].y).abs() < 0.01)),
+            "hover guide marks the bar top at the law y={gy}"
+        );
+        // Empty lane (right of the bar): no readout, no guide.
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(egui::pos2(grid_x0 + 700.0, bot - 15.0))],
+        );
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        assert!(readouts(&shapes).is_empty(), "empty lane paints no readout");
+        assert!(!shapes.iter().any(|cs| matches!(&cs.shape,
+            egui::epaint::Shape::LineSegment { stroke, .. }
+                if stroke.color == COL_VEL_GUIDE)),
+            "empty lane paints no hover guide");
     }
 
     #[test]
