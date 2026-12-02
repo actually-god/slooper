@@ -1906,10 +1906,21 @@ mod tests {
     #[test]
     fn v249_feed_peak_scans_without_lufs_or_spectrum() {
         let mut m = MasterMeter::new(48_000);
-        let buf = vec![0.5f32; 2 * 480];
+        // A 1 kHz tone over MORE than the FFT window (16384 samples):
+        // `Spectrum::refresh` no-ops until the circular window is FULL,
+        // so a short burst would floor BOTH twins at -240 (and a DC block
+        // lands below the display grid's first octave band — both dead
+        // contrasts, found while writing this pin).
+        const FRAMES: usize = 20_000;
+        let mut buf: Vec<f32> = Vec::with_capacity(2 * FRAMES);
+        for i in 0..FRAMES {
+            let s = 0.5f32 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
+            buf.push(s);
+            buf.push(s);
+        }
         m.feed_peak(&buf);
         assert!(m.l_peak > 0.4, "peak scanned");
-        assert_eq!(m.frames_fed, 480, "telemetry grows");
+        assert_eq!(m.frames_fed, FRAMES as u64, "telemetry grows");
         assert!(m.lufs.integrated().is_none(), "no LUFS accumulation");
         assert!(
             m.disp_db.is_empty() && m.line_db.is_empty(),
