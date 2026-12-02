@@ -2187,6 +2187,16 @@ pub struct App {
     /// filter tests it in O(1) per asset instead of scanning the whole rack
     /// table every frame (the v200 section's O(assets × Σ files) hot spot).
     rack_path_set: std::collections::HashSet<std::path::PathBuf>,
+    /// v237 (card t_10ef8e14): `rack_dir_order` change counter — bumped at
+    /// EVERY mutation of the user order prefs (set_rack_dir_order + the
+    /// config-reload arm). Together with `rack_files_gen` it keys the
+    /// dir-tree view-model cache below.
+    rack_dirorder_gen: u64,
+    /// v237: per-folder cached dir-tree view model (dirs display order +
+    /// tree + per-group file index lists). Replaces the per-frame
+    /// O(dirs² + dirs × files) rebuild in the rack render pass;
+    /// `rack_body` takes it out for the folder loop (rows hold `&mut App`).
+    rack_tree_cache: Vec<RackDirCache>,
     /// v29: rename dialog: (asset file path, draft stem, focus-once).
     rack_rename: Option<(String, String, bool)>,
     /// v50 R1: per-asset "Edit sample" settings (sample-window style),
@@ -3175,6 +3185,10 @@ impl App {
             rack_files_gen: 1,
             rack_path_gen: 0,
             rack_path_set: std::collections::HashSet::new(),
+            // v237: same init-mismatch law — the empty cache rebuilds the
+            // first painted rack frame (gen 1 matches nothing baked).
+            rack_dirorder_gen: 1,
+            rack_tree_cache: Vec::new(),
             rack_rename: None,
             sample_edits: Default::default(),
             se_source: Default::default(),
@@ -7986,7 +8000,12 @@ impl App {
             "rack_collapsed" => {
                 self.rack_collapsed = cfg.rack_collapsed.iter().cloned().collect();
             }
-            "rack_dir_order" => self.rack_dir_order = cfg.rack_dir_order.clone(),
+            "rack_dir_order" => {
+                self.rack_dir_order = cfg.rack_dir_order.clone();
+                // v237: reloaded order prefs invalidate the tree cache's
+                // baked order (the direct-assign path skips the setter).
+                self.rack_dirorder_gen = self.rack_dirorder_gen.wrapping_add(1);
+            }
             "record_target" => self.record_target = cfg.record_target.clone(),
             "rack_group_by_dir" => self.rack_group_by_dir = cfg.rack_group_by_dir,
             // One table, three persisted columns — any of them rebuilds all
@@ -8328,6 +8347,10 @@ impl App {
                 dirs,
             });
         }
+        // v237: the dir-tree view-model cache keys on the order prefs —
+        // every mutation rides through THIS setter (source-audited by
+        // v237_tree_scan_retired_source).
+        self.rack_dirorder_gen = self.rack_dirorder_gen.wrapping_add(1);
     }
 
     /// v29: rename an asset file (rack rows and project rows share this).
@@ -9197,6 +9220,10 @@ impl App {
                         o.dirs.retain(|d| d != dir);
                     }
                 }
+                // v237: this in-place pref edit is an order mutation too —
+                // bump alongside the rescan (tree-cache invalidation law:
+                // EVERY rack_dir_order change moves the order gen).
+                self.rack_dirorder_gen = self.rack_dirorder_gen.wrapping_add(1);
                 self.rack_collapsed.remove(&format!("{root}\u{1}{dir}"));
                 self.status = format!("deleted folder {}", p.display());
                 self.save_config();
@@ -27600,6 +27627,158 @@ fn rack_dir_tree(dirs: &[String]) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// v237 (card t_10ef8e14): the ONE kind mapping for rack rows (was the
+/// per-frame `kind_of` closure inside the render loop).
+fn rack_kind_of(r: &RackFile) -> u8 {
+    if r.is_midi {
+        1
+    } else if r.is_auto {
+        2
+    } else {
+        0
+    }
+}
+
+/// v237 (card t_10ef8e14): ONE rack folder's cached dir-tree view model.
+/// Before v237 the render pass rebuilt all of this EVERY painted frame:
+/// `rack_dir_tree(dirs)` (String clone per dir, O(dirs²) find/contains +
+/// sort) plus per-group `files.iter().any(…)`/`filter(…).count()` scans
+/// (O(dirs × files) `starts_with` per frame). The model rebuilds only when
+/// the folder path, `App::rack_files_gen`, or `App::rack_dirorder_gen`
+/// move; `rack_body` validates-or-rebuilds per folder BEFORE the tree
+/// renderer consumes it (placement law, v237_tree_scan_retired_source).
+struct RackDirCache {
+    /// The folder path this model was built for — guards cached slots when
+    /// the rack table shifts (a removal is also a gen bump, but identity
+    /// checking makes a stale slot impossible by construction).
+    path: String,
+    files_gen: u64,
+    order_gen: u64,
+    /// Sub-folder keys in DISPLAY order (the `dirs_in_order` result the
+    /// pre-v237 frame rebuilt per folder, per frame).
+    dirs: Vec<String>,
+    groups: Vec<RackDirGroup>,
+}
+
+impl RackDirCache {
+    /// Placeholder slot so the cache Vec stays index-parallel to the rack
+    /// table; always replaced the same frame it is pushed (a placeholder is
+    /// never painted).
+    fn empty() -> Self {
+        RackDirCache {
+            path: String::new(),
+            files_gen: 0,
+            order_gen: 0,
+            dirs: Vec::new(),
+            groups: Vec::new(),
+        }
+    }
+}
+
+/// One top-level display group (the `rack_dir_tree` node) plus the file
+/// index lists the per-frame scans used to recompute on every paint.
+struct RackDirGroup {
+    top: String,
+    /// Sub-folder keys under this parent, sorted (identical to the tree).
+    kids: Vec<String>,
+    /// Unfiltered subtree file count — the parent header's `(n)` was
+    /// `files.iter().filter(in_top).count()` (NOT kind-filtered; same here).
+    total: usize,
+    /// Header-skip flags matching the old `files.iter().any(in_top &&
+    /// filter)`: slot 0 = every kind, 1..=3 = kind 0..=2 (audio/midi/auto).
+    any: [bool; 4],
+    /// `(file index, kind)` rows for `dir == top`, in file scan order —
+    /// the exact order the old `files.iter().filter(…)` produced.
+    direct: Vec<(u32, u8)>,
+    /// One entry per key in `kids`, same order.
+    kid: Vec<RackKidView>,
+}
+
+/// One child group: the old per-kid `mine` collection + `kc` count.
+struct RackKidView {
+    dir: String,
+    /// Unfiltered subtree count (`dir == kd || dir.starts_with(kd + "/")`).
+    total: usize,
+    /// `(file index, kind)` rows for `dir == kd`, in file scan order.
+    rows: Vec<(u32, u8)>,
+}
+
+/// Build one folder's view model. O(files × depth) once per change instead
+/// of O(dirs × files) starts_with scans per frame. Root files (dir "") are
+/// not part of the tree — unchanged behavior.
+fn rack_tree_model(
+    path: &str,
+    files: &[RackFile],
+    pref: &[String],
+    files_gen: u64,
+    order_gen: u64,
+) -> RackDirCache {
+    use std::collections::HashMap;
+    let dirs = crate::assets::dirs_in_order_list(files, pref);
+    let mut groups: Vec<RackDirGroup> = rack_dir_tree(&dirs)
+        .into_iter()
+        .map(|(top, kids)| RackDirGroup {
+            top,
+            kids,
+            total: 0,
+            any: [false; 4],
+            direct: Vec::new(),
+            kid: Vec::new(),
+        })
+        .collect();
+    let mut top_at: HashMap<String, usize> = HashMap::new();
+    let mut kid_at: HashMap<String, (usize, usize)> = HashMap::new();
+    for (gi, g) in groups.iter().enumerate() {
+        top_at.insert(g.top.clone(), gi);
+        for (ki, kd) in g.kids.iter().enumerate() {
+            kid_at.insert(kd.clone(), (gi, ki));
+        }
+    }
+    let mut anc: Vec<usize> = Vec::new();
+    for (ix, f) in files.iter().enumerate() {
+        // Every present dir key lives in `dirs` (dirs_in_order law), so a
+        // file's first segment always finds its group — except dir "" (the
+        // root files render ungrouped, exactly like before).
+        let top = f.dir.split('/').next().unwrap_or("");
+        let Some(&gi) = top_at.get(top) else {
+            continue;
+        };
+        let kind = rack_kind_of(f);
+        let g = &mut groups[gi];
+        g.total += 1;
+        g.any[0] = true;
+        g.any[1 + kind as usize] = true;
+        if !f.dir.contains('/') {
+            g.direct.push((ix as u32, kind));
+            continue;
+        }
+        if let Some(&(_, ki)) = kid_at.get(f.dir.as_str()) {
+            g.kid[ki].total += 1;
+            g.kid[ki].rows.push((ix as u32, kind));
+        }
+        // Child header counts (the old `kc`): this file also lands in every
+        // ancestor key present as a child (dir starts_with kd + "/").
+        anc.clear();
+        let mut head = f.dir.as_str();
+        while let Some(p) = head.rfind('/') {
+            head = &head[..p];
+            if let Some(&(_, ki)) = kid_at.get(head) {
+                anc.push(ki);
+            }
+        }
+        for ki in anc.iter() {
+            g.kid[*ki].total += 1;
+        }
+    }
+    RackDirCache {
+        path: path.to_string(),
+        files_gen,
+        order_gen,
+        dirs,
+        groups,
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // the row already threads folder/file/geo/kind
 fn rack_file_row(
     ui: &mut egui::Ui,
@@ -27878,6 +28057,13 @@ fn rack_kind_badge(ui: &mut egui::Ui, row: egui::Rect, kind: u8) {
 pub(crate) static RACK_SET_BUILDS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// v237 (test-only): counts dir-tree view-model REBUILDS so a pin can prove
+/// the model is built on rack change, never per frame (same counter-hook
+/// shape as RACK_SET_BUILDS; the law pin keeps it cfg(test)).
+#[cfg(test)]
+pub(crate) static RACK_TREE_BUILDS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// The asset rack: folders (primary first = recordings land there), one
 /// draggable row per audio file, project-only assets below, and the
 /// selected-asset toolbar (quantize / trim / remove).
@@ -28079,21 +28265,15 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     let mut newsub = None;
                     // v29: sub-folder reorder requests, applied after paint.
                     let mut fold: Option<(String, String, i32)> = None;
-                    // All sub-folder group keys (display order per folder) —
-                    // drives collapse-all/expand-all and the dir renderer.
-                    let all_dirs: Vec<(String, Vec<String>)> = app
-                        .rack
-                        .iter()
-                        .map(|f| {
-                            let pref = app
-                                .rack_dir_order
-                                .iter()
-                                .find(|o| o.folder == f.path)
-                                .map(|o| o.dirs.clone())
-                                .unwrap_or_default();
-                            (f.path.clone(), f.dirs_in_order(&pref))
-                        })
-                        .collect();
+                    // v237 (card t_10ef8e14): the per-frame `all_dirs`
+                    // snapshot (dirs_in_order + String clones per folder,
+                    // per paint) is retired — the folder-tree view model is
+                    // CACHED per folder and rebuilt only when (path,
+                    // rack_files_gen, rack_dirorder_gen) moves. Taken out
+                    // here for the folder loop because rows hold `&mut App`;
+                    // written back after the loop (mirrors the v225 gen-diff
+                    // block above, which needs no take-out).
+                    let mut tree_cache = std::mem::take(&mut app.rack_tree_cache);
                     for (fi, (path, files, err)) in snap.into_iter().enumerate() {
                         ui.add_space(3.0);
                         ui.separator();
@@ -28263,22 +28443,47 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                             );
                         }
                         // v29: sub-folders in DISPLAY order (user order
-                        // first, new ones alphabetically). For the PRIMARY
-                        // folder the FIRST entry is the recordings target
-                        // (see `record_dir`) and wears a '*' marker.
-                        let dirs: Vec<String> = all_dirs
-                            .get(fi)
-                            .map(|(_, d)| d.clone())
-                            .unwrap_or_default();
-                        let kind_of = |r: &RackFile| -> u8 {
-                            if r.is_midi {
-                                1
-                            } else if r.is_auto {
-                                2
-                            } else {
-                                0
+                        // first, new ones alphabetically) — v237: served
+                        // from the CACHED view model, rebuilt only when
+                        // (path, rack_files_gen, rack_dirorder_gen) move.
+                        // In the PRIMARY folder the FIRST entry is the
+                        // recordings target (see `record_dir`) and keeps
+                        // the '*' marker.
+                        let stale = tree_cache.get(fi).is_none_or(|c| {
+                            c.path != path
+                                || c.files_gen != app.rack_files_gen
+                                || c.order_gen != app.rack_dirorder_gen
+                        });
+                        if stale {
+                            let pref: Vec<String> = app
+                                .rack_dir_order
+                                .iter()
+                                .find(|o| o.folder == path)
+                                .map(|o| o.dirs.clone())
+                                .unwrap_or_default();
+                            let model = rack_tree_model(
+                                &path,
+                                &files,
+                                &pref,
+                                app.rack_files_gen,
+                                app.rack_dirorder_gen,
+                            );
+                            while tree_cache.len() < fi {
+                                tree_cache.push(RackDirCache::empty());
                             }
-                        };
+                            if tree_cache.len() == fi {
+                                tree_cache.push(model);
+                            } else {
+                                tree_cache[fi] = model;
+                            }
+                            #[cfg(test)]
+                            RACK_TREE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        // Placement law: the model above is validated/
+                        // rebuilt BEFORE anything below consumes it.
+                        let cache = &tree_cache[fi];
+                        let dirs: &[String] = &cache.dirs;
+                        let kind_of = rack_kind_of;
                         // v30 R2: sub-folders NEST two levels deep —
                         // "kringle/dry" renders as a child group under a
                         // single "kringle" parent header instead of a flat
@@ -28289,12 +28494,15 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         // the '*' marker — v50 R5: the marker now simply
                         // marks whichever folder `record_dir()` resolves to
                         // (explicit target included).
-                        // Shared tree renderer for both grouping modes;
-                        // `filter` picks which files of a group get rows
-                        // (folder view: every kind; type view: one kind).
+                        // Shared tree renderer for both grouping modes.
+                        // v237: `slot` picks which files of a group get rows
+                        // — 0 = every kind (folder view), 1..=3 = kind
+                        // 0..=2 (type view) — exactly the cached `any[]`
+                        // slots; replaces the pre-v237 filter closure that
+                        // made every group re-scan `files` per frame.
                         let mut render_tree = |ui: &mut egui::Ui,
                                                app: &mut App,
-                                               filter: &dyn Fn(&RackFile) -> bool| {
+                                               slot: u8| {
                             let mut header = |ui: &mut egui::Ui,
                                               app: &mut App,
                                               key_tail: String,
@@ -28519,66 +28727,66 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 ));
                                 open
                             };
-                            for (top, kids) in rack_dir_tree(&dirs) {
-                                let prefix = format!("{top}/");
-                                let in_top =
-                                    |r: &RackFile| r.dir == top || r.dir.starts_with(&prefix);
-                                if !files.iter().any(|r| in_top(r) && filter(r)) {
+                            for g in cache.groups.iter() {
+                                // v237: every number and index list below
+                                // is baked in rack_tree_model — this pass
+                                // renders, it no longer searches `files`.
+                                if !g.any[slot as usize] {
                                     continue;
                                 }
-                                let total = files.iter().filter(|r| in_top(r)).count();
                                 let open = header(
                                     ui,
                                     app,
-                                    if kids.is_empty() {
-                                        top.clone()
+                                    if g.kids.is_empty() {
+                                        g.top.clone()
                                     } else {
-                                        format!("#{top}")
+                                        format!("#{}", g.top)
                                     },
-                                    top.clone(),
-                                    total,
-                                    is_rec(&top),
+                                    g.top.clone(),
+                                    g.total,
+                                    is_rec(&g.top),
                                     false,
-                                    top.clone(),
+                                    g.top.clone(),
                                 );
                                 if !open {
                                     continue;
                                 }
-                                for r in files.iter().filter(|r| r.dir == top && filter(r)) {
+                                for (ix, k) in g.direct.iter() {
+                                    if slot != 0 && *k != slot - 1 {
+                                        continue;
+                                    }
+                                    let r = &files[*ix as usize];
                                     rack_file_row(
                                         ui,
                                         app,
                                         fi,
                                         &r.name,
                                         &r.path,
-                                        kind_of(r),
+                                        *k,
                                         12.0,
                                         &path,
-                                        &dirs,
+                                        dirs,
                                     );
                                 }
-                                for kd in kids {
-                                    let mine: Vec<&RackFile> = files
+                                for kid in g.kid.iter() {
+                                    let mine: Vec<&RackFile> = kid
+                                        .rows
                                         .iter()
-                                        .filter(|r| r.dir == kd && filter(r))
+                                        .filter(|(_, k)| slot == 0 || *k == slot - 1)
+                                        .map(|(ix, _)| &files[*ix as usize])
                                         .collect();
                                     if mine.is_empty() {
                                         continue;
                                     }
-                                    let kprefix = format!("{kd}/");
-                                    let kc = files
-                                        .iter()
-                                        .filter(|r| r.dir == kd || r.dir.starts_with(&kprefix))
-                                        .count();
                                     let kopen = header(
                                         ui,
                                         app,
-                                        kd.clone(),
-                                        kd.clone(),
-                                        kc,
-                                        is_rec(&kd),
+                                        kid.dir.clone(),
+                                        kid.dir.clone(),
+                                        kid.total,
+                                        is_rec(&kid.dir),
                                         true,
-                                        kd.clone(),
+                                        kid.dir.clone(),
                                     );
                                     if !kopen {
                                         continue;
@@ -28590,10 +28798,10 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                             fi,
                                             &r.name,
                                             &r.path,
-                                            kind_of(r),
+                                            rack_kind_of(r),
                                             24.0,
                                             &path,
-                                            &dirs,
+                                            dirs,
                                         );
                                     }
                                 }
@@ -28602,10 +28810,10 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         if app.rack_group_by_dir {
                             // BY SUB-FOLDER: the nested tree, ALL kinds
                             // together. Root files come last, ungrouped.
-                            render_tree(ui, app, &|_| true);
+                            render_tree(ui, app, 0);
                             for r in files.iter().filter(|r| r.dir.is_empty()) {
                                 rack_file_row(
-                                    ui, app, fi, &r.name, &r.path, kind_of(r), 0.0, &path, &dirs,
+                                    ui, app, fi, &r.name, &r.path, kind_of(r), 0.0, &path, dirs,
                                 );
                             }
                         } else {
@@ -28630,12 +28838,16 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 let roots: Vec<&RackFile> =
                                     entries.iter().cloned().filter(|r| r.dir.is_empty()).collect();
                                 for r in roots {
-                                    rack_file_row(ui, app, fi, &r.name, &r.path, kind, 0.0, &path, &dirs);
+                                    rack_file_row(ui, app, fi, &r.name, &r.path, kind, 0.0, &path, dirs);
                                 }
-                                render_tree(ui, app, &|r| kind_of(r) == kind);
+                                render_tree(ui, app, kind + 1);
                             }
                         }
                     }
+                    // v237: hand the view-model cache back. The post-loop
+                    // actions (rescan / folder edits / reorder) bump the
+                    // gens, so whatever they changed rebuilds next paint.
+                    app.rack_tree_cache = tree_cache;
                     if let Some(fi) = rescan {
                         app.rack_rescan(fi);
                         if let Some(f) = app.rack.get(fi) {
@@ -28755,18 +28967,11 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         }
                         if moved {
                             let label = dir.clone();
-                            if let Some(row) = app
-                                    .rack_dir_order
-                                    .iter_mut()
-                                    .find(|o| o.folder == folder)
-                                {
-                                    row.dirs = all;
-                                } else {
-                                    app.rack_dir_order.push(crate::config::RackDirOrder {
-                                        folder,
-                                        dirs: all,
-                                    });
-                                }
+                            // v237: one mutation home — set_rack_dir_order
+                            // writes the pref AND bumps `rack_dirorder_gen`
+                            // (the tree-cache key); the old hand-rolled
+                            // find/push pair could bypass the bump.
+                            app.set_rack_dir_order(&folder, all);
                             app.save_config();
                             // v76 R2e: the reorder confirms itself.
                             app.status = format!(
@@ -82375,5 +82580,221 @@ mod tests {
             })
             .count();
         assert!(segs >= 30, "curved bar keeps its teal centerline ({segs} segs)");
+    }
+
+    // ================= v237 (card t_10ef8e14) =================
+    // OPT-R2 sweep finding #3: the rack dir-tree view model (tree + per-
+    // group file index lists) is CACHED, not rebuilt every painted frame.
+    // ACs: model == direct-scan oracle (all 4 kind slots), no per-frame
+    // rebuild (RACK_TREE_BUILDS hook), invalidation on both gen bumpers
+    // (files + order prefs), retired per-frame scans (source pin).
+
+    fn v237_rig(tag: &str) -> (App, egui::Context, std::path::PathBuf) {
+        let mut app = headless_app(tag);
+        let base = std::env::temp_dir().join(format!("sp-uity-{tag}"));
+        let _ = std::fs::remove_dir_all(&base);
+        // Nested forest: three levels under "kit", a leaf top "vox", all
+        // three kinds spread across dirs, and a root file (dir "") that
+        // must stay OUT of the tree.
+        v28_wav(&base, "top.wav");
+        v28_wav(&base, "kit/kick.wav");
+        v28_wav(&base, "kit/dry/kickd.wav");
+        v28_wav(&base, "kit/dry/deep/boom.wav");
+        v28_wav(&base, "vox/ah.wav");
+        std::fs::write(base.join("kit/song.mid"), b"MThd\x00\x00\x00\x06\x00\x01\x00\x00\x00\x60").unwrap();
+        std::fs::write(base.join("kit/curve.slauto"), b"x").unwrap();
+        app.rack[0].path = base.display().to_string();
+        app.rack_rescan(0);
+        let ctx = egui::Context::default();
+        (app, ctx, base)
+    }
+
+    /// AC1: the cached model equals the pre-v237 per-frame scans EXACTLY —
+    /// dirs order, tree, per-group totals (UNFILTERED like the old
+    /// `total`/`kc`), per-slot skip flags, and direct/kid row lists in
+    /// file scan order, for all four view slots (all/audio/midi/auto).
+    #[test]
+    fn v237_tree_model_matches_direct_scan() {
+        let (app, _ctx, base) = v237_rig("v237oracle");
+        let folder = &app.rack[0];
+        let files = &folder.files;
+        let pref: Vec<String> = app
+            .rack_dir_order
+            .iter()
+            .find(|o| o.folder == folder.path)
+            .map(|o| o.dirs.clone())
+            .unwrap_or_default();
+        let m = rack_tree_model(&folder.path, files, &pref, 1, 1);
+        let dirs0 = folder.dirs_in_order(&pref);
+        assert_eq!(m.dirs, dirs0, "dirs display order must ride dirs_in_order");
+        let tree0 = rack_dir_tree(&dirs0);
+        assert_eq!(m.groups.len(), tree0.len());
+        for (g, (top, kids)) in m.groups.iter().zip(&tree0) {
+            let (top, kids) = (top.as_str(), kids);
+            assert_eq!(g.top, top);
+            assert_eq!(g.kids, kids);
+            let prefix = format!("{top}/");
+            let in_top = |r: &RackFile| r.dir == top || r.dir.starts_with(&prefix);
+            assert_eq!(
+                g.total,
+                files.iter().filter(|r| in_top(r)).count(),
+                "parent header count (unfiltered) group {top}"
+            );
+            for slot in 0..4usize {
+                let filt = |r: &RackFile| slot == 0 || rack_kind_of(r) as usize == slot - 1;
+                assert_eq!(
+                    g.any[slot],
+                    files.iter().any(|r| in_top(r) && filt(r)),
+                    "skip flag group {top} slot {slot}"
+                );
+                let want: Vec<(u32, u8)> = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.dir == top && filt(r))
+                    .map(|(ix, r)| (ix as u32, rack_kind_of(r)))
+                    .collect();
+                let got: Vec<(u32, u8)> = g
+                    .direct
+                    .iter()
+                    .filter(|(_, k)| slot == 0 || *k as usize == slot - 1)
+                    .copied()
+                    .collect();
+                assert_eq!(got, want, "direct rows group {top} slot {slot}");
+            }
+            assert_eq!(g.kid.len(), kids.len());
+            for (kd, kid) in kids.iter().zip(g.kid.iter()) {
+                assert_eq!(kid.dir, *kd);
+                let kprefix = format!("{kd}/");
+                assert_eq!(
+                    kid.total,
+                    files
+                        .iter()
+                        .filter(|r| r.dir == *kd || r.dir.starts_with(&kprefix))
+                        .count(),
+                    "kid subtree count (unfiltered) {kd}"
+                );
+                for slot in 0..4usize {
+                    let want: Vec<(u32, u8)> = files
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| {
+                            r.dir == *kd && (slot == 0 || rack_kind_of(r) as usize == slot - 1)
+                        })
+                        .map(|(ix, r)| (ix as u32, rack_kind_of(r)))
+                        .collect();
+                    let got: Vec<(u32, u8)> = kid
+                        .rows
+                        .iter()
+                        .filter(|(_, k)| slot == 0 || *k as usize == slot - 1)
+                        .copied()
+                        .collect();
+                    assert_eq!(got, want, "kid rows {kd} slot {slot}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC2: 300 idle frames must not rebuild the model per frame (mirrors
+    /// the v225 throttle shape); a rack change rebuilds it exactly once,
+    /// and the next idle window is flat again.
+    #[test]
+    fn v237_tree_built_once_while_idle() {
+        let (mut app, ctx, base) = v237_rig("v237idle");
+        frame(&mut app, &ctx, vec![]);
+        RACK_TREE_BUILDS.store(0, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..300 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let b0 = RACK_TREE_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(b0 <= 2, "300 idle frames must not rebuild the tree model per frame: {b0}");
+        app.rack_mark_changed();
+        frame(&mut app, &ctx, vec![]);
+        let b1 = RACK_TREE_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(b1 > b0, "a rack-content bump must rebuild the model: {b0} -> {b1}");
+        for _ in 0..100 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let b2 = RACK_TREE_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(b2, b1, "post-rebuild idle must be flat again: {b1} -> {b2}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC3: the dir-order pref is cache-invalidating end to end — the
+    /// mutation setter bumps `rack_dirorder_gen`, the next paint rebuilds,
+    /// and the painted header order follows the pref (BY-DIR mode).
+    #[test]
+    fn v237_dirorder_rebuilds_tree() {
+        let (mut app, ctx, base) = v237_rig("v237ord");
+        frame(&mut app, &ctx, vec![]);
+        RACK_TREE_BUILDS.store(0, std::sync::atomic::Ordering::Relaxed);
+        frame(&mut app, &ctx, vec![]);
+        let b0 = RACK_TREE_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(b0 <= 1, "idle re-paints must not rebuild: {b0}");
+        let fpath = app.rack[0].path.clone();
+        let all = app.rack[0].dirs_in_order(&[]);
+        assert_eq!(
+            all.first().map(|s| s.as_str()),
+            Some("kit"),
+            "fresh alphabetical order: kit before vox"
+        );
+        let rev: Vec<String> = all.iter().rev().cloned().collect();
+        let g0 = app.rack_dirorder_gen;
+        app.set_rack_dir_order(&fpath, rev.clone());
+        assert!(app.rack_dirorder_gen != g0, "the mutation setter bumps the order gen");
+        frame(&mut app, &ctx, vec![]);
+        let b1 = RACK_TREE_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(b1 > b0, "the order bump rebuilds the model: {b0} -> {b1}");
+        app.rack_group_by_dir = true;
+        frame(&mut app, &ctx, vec![]);
+        let yv = galley_centers(&mut app, &ctx, "vox", true)
+            .first()
+            .map(|p| p.y)
+            .expect("vox header paints");
+        let yk = galley_centers(&mut app, &ctx, "#kit", true)
+            .first()
+            .map(|p| p.y)
+            .expect("kit parent header paints");
+        assert!(
+            yv < yk,
+            "painted group order follows the reversed dir-order pref: vox {yv} must precede kit {yk}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC4 source law: the per-frame rebuild machinery stays retired and
+    /// the cache plumbing keeps its placement (v225 concat-split idiom).
+    #[test]
+    fn v237_tree_scan_retired_source() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        assert_eq!(
+            prod.matches(concat!("all_", "dirs")).count(),
+            0,
+            "the per-frame dirs snapshot must stay retired"
+        );
+        assert_eq!(
+            prod.matches(concat!("rack_dir_tree", "(&")).count(),
+            2,
+            "ONE event home (collapse-all) + the cache builder may rebuild a tree"
+        );
+        assert_eq!(prod.matches(concat!("rack_tree_model", "(")).count(), 2, "definition + one call site");
+        assert_eq!(
+            prod.matches("self.rack_dirorder_gen = self.rack_dirorder_gen.wrapping_add(1);").count(),
+            3,
+            "invalidation law: setter + config-reload arm + the sub-del pref edit"
+        );
+        assert_eq!(prod.matches(concat!("app.rack_tree_cac", "he = tree_cache;")).count(), 1);
+        let stale = prod
+            .find(concat!("let stale = tree_cac", "he.get(fi)"))
+            .expect("validate-or-rebuild block");
+        let render = prod
+            .find(concat!("for g in cache.groups.iter(", ")"))
+            .expect("the render pass consumes the cached model");
+        let back = prod
+            .find(concat!("app.rack_tree_cac", "he = tree_cache;"))
+            .expect("write-back present");
+        assert!(stale < render, "the model must be validated/rebuilt BEFORE it is painted (placement law)");
+        assert!(render < back, "the cache must be handed back AFTER the folder loop consumes it");
     }
 }
