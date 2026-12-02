@@ -83420,8 +83420,12 @@ mod tests {
         app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32
     }
 
-    /// R1: a cache HIT hands out a borrow — the same backing buffer every
-    /// frame — never a 4096-column (32 KB) copy per clip.
+    /// R1: the cache hands out a STABLE backing buffer per (asset, cols)
+    /// variant. (The no-copy-on-hit property itself is pinned by
+    /// v245_wave_cache_variants_coexist_no_thrash: a clone-per-lookup
+    /// regression makes distinct variants share one scratch buffer — that
+    /// pin went RED under that sabotage; bare pointer equality can NOT
+    /// detect clone-per-call, glibc recycles the freed block.)
     #[test]
     fn v245_wave_cache_hit_hands_out_borrow() {
         let mut app = headless_app("v245borrow");
