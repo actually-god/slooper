@@ -630,6 +630,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("meter.rs", "const WINDOW_RING: usize = 64;", 1), // v231 (card t_8a204a76): LufsMeter 100 ms window-ring capacity — memory-plumbing const (zero geometry), single home read only by the ring math (boundedness pinned by v231_silence_grows_no_accumulators; card comment on t_2076e182)
     ("meter.rs", "const LRA_HISTORY_HOURS: usize = 6;", 1), // v231 (card t_8a204a76): EBU 3342 LRA sliding-history span — timing const (zero geometry), single home feeding LRA_MAX_SAMPLES (eviction pinned by v231_lra_eviction_keeps_exact_capped_tail; card comment on t_2076e182)
     ("vstedit/mod.rs", "pub(crate) const BUDGET: usize = 64;", 1), // v238 (card t_4015f382): housekeeping param-pull dispatch cap per beat — timing/plumbing const (zero geometry), single home read only by PullBudget::beat (cap law pinned by v238_budget_caps_big_plugin_window_per_beat; card comment on t_2076e182)
+    ("scriptbuild.rs", "pub const COMPILE_POOL_CAP: usize = 8;", 1), // v248 (card t_f50a4572): rustc compile-pool worker cap — build-plumbing const (zero geometry), single home read only by pool_cap (contention battery P8 0.48s vs P16 0.41s justifies 8; pinned by v248_run_bounded_caps_concurrency)
 ];
 
 
