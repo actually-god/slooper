@@ -112,6 +112,39 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn v248_rescans_wired_to_pool() {
+        // Rot detector: BOTH registries' rescan must actively dispatch the
+        // compile jobs through scriptbuild::run_bounded. The behavior pins
+        // cannot catch a silently re-serialized rescan (the per-file solo
+        // compile fallback preserves behavior while killing the pool), so
+        // this pins the wiring itself. Comment-stripped + concat-split
+        // needles; the span ends at each rescan's first following fn.
+        let marker = ["scriptbuild::run_", "bounded("].concat();
+        for (path, end_anchor) in [("src/synth.rs", "fn rejected_synth"), ("src/fx.rs", "fn load_effect")] {
+            let src = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path),
+            )
+            .unwrap();
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let i = code
+                .find("pub fn rescan")
+                .unwrap_or_else(|| panic!("{path}: rescan anchor gone"));
+            let rel = code[i..]
+                .find(end_anchor)
+                .unwrap_or_else(|| panic!("{path}: end anchor {end_anchor} gone"));
+            let body = &code[i..i + rel];
+            assert!(
+                body.contains(&marker),
+                "{path}: rescan no longer dispatches compiles through the pool"
+            );
+        }
+    }
+
+    #[test]
     fn v248_run_bounded_aligns_and_runs_once() {
         // Jobs deliberately FINISH out of submission order (the first few
         // sleep) — results must still come back positionally aligned, and
