@@ -32760,6 +32760,7 @@ fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
 /// One track's grid block: every lane strip, edge to edge with zero spacing,
 /// closed by a thin separation bar. All controls live in the mixer panel —
 /// this block's height is exactly [`App::track_h`], which the mixer shares.
+#[allow(clippy::too_many_arguments)] // +cull_ok (v240): gesture gate computed once per frame by the caller
 fn track_block(
     ui: &mut egui::Ui,
     app: &mut App,
