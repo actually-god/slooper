@@ -27717,13 +27717,24 @@ fn rack_tree_model(
     let dirs = crate::assets::dirs_in_order_list(files, pref);
     let mut groups: Vec<RackDirGroup> = rack_dir_tree(&dirs)
         .into_iter()
-        .map(|(top, kids)| RackDirGroup {
-            top,
-            kids,
-            total: 0,
-            any: [false; 4],
-            direct: Vec::new(),
-            kid: Vec::new(),
+        .map(|(top, kids)| {
+            // One RackKidView per kid key, SAME order as `kids`.
+            let kid = kids
+                .iter()
+                .map(|dir| RackKidView {
+                    dir: dir.clone(),
+                    total: 0,
+                    rows: Vec::new(),
+                })
+                .collect();
+            RackDirGroup {
+                top,
+                kids,
+                total: 0,
+                any: [false; 4],
+                direct: Vec::new(),
+                kid,
+            }
         })
         .collect();
     let mut top_at: HashMap<String, usize> = HashMap::new();
@@ -28265,7 +28276,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     let mut newsub = None;
                     // v29: sub-folder reorder requests, applied after paint.
                     let mut fold: Option<(String, String, i32)> = None;
-                    // v237 (card t_10ef8e14): the per-frame `all_dirs`
+                    // v237 (card t_10ef8e14): the per-frame `all-dirs`
                     // snapshot (dirs_in_order + String clones per folder,
                     // per paint) is retired — the folder-tree view model is
                     // CACHED per folder and rebuilt only when (path,
@@ -82632,7 +82643,7 @@ mod tests {
         for (g, (top, kids)) in m.groups.iter().zip(&tree0) {
             let (top, kids) = (top.as_str(), kids);
             assert_eq!(g.top, top);
-            assert_eq!(g.kids, kids);
+            assert_eq!(g.kids, *kids);
             let prefix = format!("{top}/");
             let in_top = |r: &RackFile| r.dir == top || r.dir.starts_with(&prefix);
             assert_eq!(
@@ -82747,14 +82758,19 @@ mod tests {
         assert!(b1 > b0, "the order bump rebuilds the model: {b0} -> {b1}");
         app.rack_group_by_dir = true;
         frame(&mut app, &ctx, vec![]);
-        let yv = galley_centers(&mut app, &ctx, "vox", true)
-            .first()
-            .map(|p| p.y)
-            .expect("vox header paints");
-        let yk = galley_centers(&mut app, &ctx, "#kit", true)
-            .first()
-            .map(|p| p.y)
-            .expect("kit parent header paints");
+        // Header text is "- <label> (n)" (#kit is only the collapse KEY).
+        let mut ymin = |needle: &str| {
+            galley_centers(&mut app, &ctx, needle, false)
+                .into_iter()
+                .map(|p| p.y)
+                .fold(f32::MAX, f32::min)
+        };
+        let yv = ymin("- vox (");
+        let yk = ymin("- kit (");
+        assert!(
+            yv < f32::MAX && yk < f32::MAX,
+            "both parent headers must paint (vox {yv} kit {yk})"
+        );
         assert!(
             yv < yk,
             "painted group order follows the reversed dir-order pref: vox {yv} must precede kit {yk}"
