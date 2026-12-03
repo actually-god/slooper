@@ -84950,10 +84950,11 @@ mod tests {
         v
     }
 
-    /// v254 helper: press-drag-release the published bar from its top
-    /// toward its bottom (the v89 drag idiom, stepped moves between
-    /// frames). Returns after settle.
-    fn v254_drag_bar_down(app: &mut App, ctx: &egui::Context) {
+    /// v254 helper: press-drag-release the published bar to `frac` of
+    /// its travel (the v89 drag idiom, stepped moves between frames).
+    /// ABSOLUTE pointer mapping -> frac 0.5 lands the offset at exactly
+    /// 0.5 * v_max. Returns after settle.
+    fn v254_drag_bar(app: &mut App, ctx: &egui::Context, frac: f32) {
         let bar = app.mix_sb_rect;
         assert!(!bar.is_negative(), "the bar must be painted to drag it");
         let grab = egui::pos2(bar.center().x, bar.min.y + 6.0);
@@ -84961,14 +84962,14 @@ mod tests {
         frame(app, ctx, vec![btn(grab, egui::PointerButton::Primary, true)]);
         let steps = 6;
         for s in 1..=steps {
-            let y = grab.y + (bar.height() - 30.0) * (s as f32 / steps as f32);
+            let y = grab.y + (bar.height() - 30.0) * (s as f32 / steps as f32) * frac;
             frame(app, ctx, vec![moved(egui::pos2(grab.x, y))]);
         }
         frame(
             app,
             ctx,
             vec![btn(
-                egui::pos2(grab.x, grab.y + bar.height() - 30.0),
+                egui::pos2(grab.x, grab.y + (bar.height() - 30.0) * frac),
                 egui::PointerButton::Primary,
                 false,
             )],
@@ -84976,6 +84977,10 @@ mod tests {
         for _ in 0..4 {
             frame(app, ctx, vec![]);
         }
+    }
+
+    fn v254_drag_bar_down(app: &mut App, ctx: &egui::Context) {
+        v254_drag_bar(app, ctx, 1.0);
     }
 
     /// v254 AC1: solid bar chrome on overflow in BOTH placements
@@ -85093,7 +85098,7 @@ mod tests {
         // viewport (it was off-screen at scroll 0).
         let vis = app.grid_vis;
         assert!(
-            app.lane_rects.iter().any(|(t, r)| *t == 11
+            app.lane_rects.iter().any(|((t, _), r)| *t == 11
                 && r.max.y > vis.min.y + 1.0
                 && r.min.y < vis.max.y - 1.0),
             "track 11 entered the grid viewport after the bar drag"
@@ -85151,8 +85156,9 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(!app.mix_sb_rect.is_negative(), "overflow -> bar");
-        v254_drag_bar_down(&mut app, &ctx);
-        assert!(app.mixer_scroll > 100.0, "the bar drove the own scroll: {}", app.mixer_scroll);
+        v254_drag_bar(&mut app, &ctx, 0.5);
+        let s0 = app.mixer_scroll;
+        assert!(s0 > 100.0, "the bar drove the own scroll: {s0}");
         assert_eq!(app.vscroll, 0.0, "the island never moves the grid mirror");
         let id = app.grid_scroll_id.expect("grid id");
         let st_off = ctx
@@ -85161,25 +85167,28 @@ mod tests {
             .unwrap_or(0.0);
         assert!(st_off.abs() < 1.0, "the grid's ScrollArea state stayed put: {st_off}");
         // Wheel coherence: a plain wheel over the strips adds to the
-        // SAME offset the bar wrote (no second truth, no reset).
-        let s0 = app.mixer_scroll;
+        // SAME offset the bar wrote (no second truth, no reset). The
+        // half-drag leaves head-room so the clamp cannot fake-pass.
         let band = app.mix_strip_rects[1].1;
         frame(&mut app, &ctx, v184_wheel(band.center().x, band.center().y, 0.0, -60.0, false));
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(
-            app.mixer_scroll > s0 + 40.0,
+            app.mixer_scroll > s0 + 30.0,
             "wheel keeps driving the bar's offset: {s0} -> {}",
             app.mixer_scroll
         );
     }
 
-    /// v254 AC4: resize round-trip — shrinking makes the bar appear, a
-    /// grow-back past the fit threshold removes the chrome AND clamps
-    /// the offset back (the vertical twin of the v184 horizontal resize
-    /// law); shrinking again gives a working bar. Linked half: the bar
-    /// follows the grid's own clamp.
+    /// v254 AC4: resize round-trip. The docked mixer's slot scales with
+    /// the window (v243 band law), so overflow is toggled by shrinking
+    /// the CONTENT (fewer tracks == a grown viewport, the same clamp
+    /// seam): fit -> chrome gone AND the offset clamped back (the
+    /// vertical twin of the v184 horizontal resize law); overflow again
+    /// -> the bar returns and scrolls. Real window resizes (short->tall
+    /// ->short) must neither corrupt chrome nor scroll. Linked half:
+    /// the chrome follows the GRID's own range.
     #[test]
     fn v254_mix_sb_resize_roundtrip() {
         let mut app = headless_app("v254rsz");
@@ -85196,41 +85205,72 @@ mod tests {
         assert!(!app.mix_sb_rect.is_negative(), "short viewport -> overflow -> bar");
         v254_drag_bar_down(&mut app, &ctx);
         assert!(app.mixer_scroll > 30.0, "scrolled through the short bar");
-        // Grow past the fit threshold: chrome gone, offset clamped back.
+        // Shrink the stack past the fit threshold: chrome gone, offset
+        // clamped back by the v254 seam.
+        app.n_tracks = 2;
         for _ in 0..3 {
-            v184_vp(&mut app, &ctx, 1440.0, 2000.0, vec![]);
+            v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
         }
-        assert!(app.mix_sb_rect.is_negative(), "tall viewport -> no chrome");
+        assert!(app.mix_sb_rect.is_negative(), "fitting stack -> no chrome");
         assert!(
             app.mixer_scroll.abs() < 0.01,
             "the fit clamps the own scroll back: {}",
             app.mixer_scroll
         );
-        // Shrink again: the bar is back and drives scrolling again.
+        // Overflow again: the bar is back and drives scrolling.
+        app.n_tracks = 12;
         for _ in 0..2 {
             v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
         }
         let probe = app.mix_panel_rect.center();
         v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![moved(probe)]);
         v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
-        assert!(!app.mix_sb_rect.is_negative(), "shrunk again -> bar returns");
-        v254_drag_bar_down(&mut app, &ctx);
+        assert!(!app.mix_sb_rect.is_negative(), "overflow again -> bar returns");
+        v254_drag_bar(&mut app, &ctx, 0.5);
         assert!(app.mixer_scroll > 30.0, "the returned bar scrolls: {}", app.mixer_scroll);
-        // Linked half: the bar chrome follows the GRID's range.
-        app.set_mixer_follow_tracks(true);
-        for _ in 0..3 {
-            v184_vp(&mut app, &ctx, 1440.0, 2000.0, vec![]);
+        // Real window resize round-trip (still overflowing both ways):
+        // chrome and scroll survive untouched.
+        let keep = app.mixer_scroll;
+        for _ in 0..2 {
+            v184_vp(&mut app, &ctx, 1440.0, 1200.0, vec![]);
         }
         let probe = app.mix_panel_rect.center();
-        v184_vp(&mut app, &ctx, 1440.0, 2000.0, vec![moved(probe)]);
-        v184_vp(&mut app, &ctx, 1440.0, 2000.0, vec![]);
-        assert!(app.mix_sb_rect.is_negative(), "linked + fits -> no chrome");
+        v184_vp(&mut app, &ctx, 1440.0, 1200.0, vec![moved(probe)]);
+        v184_vp(&mut app, &ctx, 1440.0, 1200.0, vec![]);
+        assert!(!app.mix_sb_rect.is_negative(), "12 tracks overflow a tall slot too");
+        assert!(
+            (app.mixer_scroll - keep).abs() < 1.0,
+            "window resize does not disturb the own scroll: {keep} -> {}",
+            app.mixer_scroll
+        );
         for _ in 0..2 {
             v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
         }
         let probe = app.mix_panel_rect.center();
         v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![moved(probe)]);
         v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
+        assert!(
+            (app.mixer_scroll - keep).abs() < 1.0,
+            "the scroll survived the round-trip: {keep} -> {}",
+            app.mixer_scroll
+        );
+        // Linked half: the chrome follows the GRID's range — 2 tracks
+        // fit at any height -> no chrome; 12 overflow -> bar back.
+        app.set_mixer_follow_tracks(true);
+        app.n_tracks = 2;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.mix_sb_rect.is_negative(), "linked + fits -> no chrome");
+        app.n_tracks = 12;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let probe = app.mix_panel_rect.center();
+        frame(&mut app, &ctx, vec![moved(probe)]);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
         assert!(!app.mix_sb_rect.is_negative(), "linked + overflow -> bar back");
     }
 
