@@ -421,6 +421,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Buttons and markers that drew empty boxes now draw their symbols.**
+  The shipped font stack has no coverage for `→ ◀ ▶ ● ✕ ✎ ✂ └` — yet the
+  UI painted them in 48 places, so every remove `✕`, mute dot, audition
+  `▶`, route/bind/automation arrow in status lines, and the automation
+  picker's selected-track marker rendered as a tofu rectangle (the
+  picker's visible-selection marker drew literally NOTHING). All moved to
+  glyphs that exist (a `>` for flow, `–` for ranges, `×` for remove, `♪`
+  for audition, `·` for the rack tree and open mute) or to vector drawing
+  (the picker marker is now an amber triangle, painted like the meters,
+  never through the font). The automation picker and rack tree also read
+  cleaner, and MIDI MONITOR's **Clear** now says what it did (with an
+  honest *already empty* when there was nothing to do).
 - **A long drum-pad sound name fits its combo again — and tells you what
   it says.** A pad whose sample name is wider than the 110-px pick combo
   painted the WHOLE stem in one enormous button: the row's trailing
