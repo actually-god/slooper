@@ -380,9 +380,14 @@ pub fn scale_axis(raw: u8, lo: u8, hi: u8) -> u8 {
 /// shortcuts (selected-track actions) plus direct per-track actions and the
 /// global transport controls.
 ///
-/// The removed v0.1 actions (overdub, import, dependent mode, undo/redo) are
-/// gone from the table; a persisted config that still names one deserializes
-/// to [`MidiAction::Reserved`] and the binding is dropped on load.
+/// The removed v0.1 actions (overdub, import, dependent mode, undo/redo) and
+/// the v255 sweep's per-track knob trio (VolLoop/GainLoop/PanLoop — superseded
+/// in v32 by the project MIDI BINDINGS window) are gone from the table; a
+/// persisted config that still names one deserializes to
+/// [`MidiAction::Reserved`] and the binding is dropped on load. DROPPED is
+/// literal: the loaders filter Reserved explicitly, because `idx()` falls back
+/// to 0 and pre-v255 a dead name silently RE-BINDING to slot 0 (RecSelected)
+/// was a live bug — never let that pattern return.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MidiAction {
     /// Record the *selected* track (capture starts now; the take becomes an
@@ -409,18 +414,18 @@ pub enum MidiAction {
     PlayAll,
     /// Stop the global transport (playhead holds its position).
     StopAll,
-    /// Set track `i`'s playback volume from a continuous controller: the
-    /// binding fires on the message VALUE (CC / note velocity, 0..=127;
-    /// 0 = -inf dB, 127 = 0 dB). Keyboard bindings cannot carry a value and
-    /// are never fired for these actions.
-    VolLoop(usize),
-    /// Set track `i`'s gain trim from a continuous controller (0 = -inf dB,
-    /// 80 = 0 dB, 127 = +10 dB). Value semantics as [`MidiAction::VolLoop`].
-    GainLoop(usize),
-    /// Set track `i`'s stereo pan from a continuous controller (0 = hard
-    /// left, 64 = centre, 127 = hard right; equal-power law). Value
-    /// semantics as [`MidiAction::VolLoop`].
-    PanLoop(usize),
+    // v255 (card t_56670810): the per-track knob trio VolLoop(i)/GainLoop(i)/
+    // PanLoop(i) is GONE from the enum. v32 deleted their SETTINGS rows in
+    // favor of the per-project MIDI BINDINGS window (v29 R7) but kept the
+    // slots live for old configs; six versions later they were unreachable in
+    // every UI (continuous actions get no key home; the BINDINGS window binds
+    // the SAME values through its own `value_binds` table). A config that
+    // still names one deserializes to Reserved and is dropped — re-bind once
+    // in MIDI BINDINGS (track volume / gain / pan targets). Conversion to
+    // value_binds was REJECTED on purpose: the two tables apply different
+    // laws (raw u8 fader dB law vs automation amplitude law), so converting
+    // would silently remap a working knob. History: this skill's
+    // references/state-history.md + the v255 CHANGELOG entry.
     /// Toggle MIDI-pattern recording on track `i`: while armed, every
     /// incoming MIDI message that is NOT bound to an action is captured
     /// into a pattern; disarming bounces it to an asset + clip (like an
@@ -428,8 +433,10 @@ pub enum MidiAction {
     MidiRec(usize),
     /// Set the MASTER volume from a continuous controller (0 = -inf dB,
     /// 127 = the top of the master slider's range). The one standard
-    /// global knob every project wants (v32). Value semantics as
-    /// [`MidiAction::VolLoop`].
+    /// global knob every project wants (v32). Value-driven: fires on the
+    /// message VALUE (CC / note velocity, 0..=127); a keyboard binding
+    /// carries no value and never fires it. Since the v255 sweep retired
+    /// the per-track knob trio this is the ONLY continuous action.
     VolMaster,
     /// v35 R3: jump the playhead to the START of the selected clips, else
     /// (no selection) the loop-region start while loop is on, else the
@@ -475,15 +482,26 @@ impl MidiAction {
     /// Every bindable action, in UI order. `ALL[i]` is the action stored at
     /// index `i` of the binding table: selected-track globals, one `Select`
     /// per track, record/clear/play for each of the 16 tracks, the metronome
-    /// and selection movers, the global transport (play all / stop all), then
-    /// the per-track continuous (knob/slider) bindings.
+    /// and selection movers, the global transport (play all / stop all), the
+    /// per-track MIDI-record family, then the master-volume knob and the
+    /// go-to / edit-command families. (Pre-v255 the transport block was
+    /// followed by per-track volume/gain/pan KNOB bindings — retired; see the
+    /// v255 note below.)
     ///
     /// v0.2 reshaped this table when overdub/import/dependent/undo/redo were
     /// removed; the old positional tables (length 140 / 25 / 9) are remapped
     /// on load (see `ui::migrate_shortcuts`). New actions must be APPENDED.
-    pub const ALL: [MidiAction; 152] = {
+    /// v255 (card t_56670810): the bindings sweep REMOVED the per-track
+    /// knob trio (VolLoop/GainLoop occupied old slots 73..=104 interleaved,
+    /// PanLoop 105..=120), shrinking the table 152 → 104. This is the ONE
+    /// documented exception to the append-only law, legal only because the
+    /// drop is a contiguous dead region plus a width migration
+    /// (`migrate_shortcuts` widths 152/140/138/137 → drop 73..=120, shift
+    /// ≥121 by −48). The append law holds for everything still in the table:
+    /// new actions APPEND at the end; nothing in 0..104 ever moves again.
+    pub const ALL: [MidiAction; 104] = {
         // const-friendly construction: the layout is fully arithmetic.
-        let mut a = [MidiAction::Reserved; 152];
+        let mut a = [MidiAction::Reserved; 104];
         a[0] = MidiAction::RecSelected;
         a[1] = MidiAction::ClearSelected;
         a[2] = MidiAction::PlaySelected;
@@ -494,11 +512,8 @@ impl MidiAction {
             a[20 + i * 3] = MidiAction::RecLoop(i);
             a[21 + i * 3] = MidiAction::ClearLoop(i);
             a[22 + i * 3] = MidiAction::PlayLoop(i);
-            a[73 + i * 2] = MidiAction::VolLoop(i);
-            a[74 + i * 2] = MidiAction::GainLoop(i);
-            a[105 + i] = MidiAction::PanLoop(i);
-            // APPENDED family (old 121-entry tables stay valid unchanged).
-            a[121 + i] = MidiAction::MidiRec(i);
+            // v255: MIDI-rec moved 121..136 → 73..88 (knob region retired).
+            a[73 + i] = MidiAction::MidiRec(i);
             i += 1;
         }
         a[68] = MidiAction::Metronome;
@@ -506,29 +521,23 @@ impl MidiAction {
         a[70] = MidiAction::SelectPrev;
         a[71] = MidiAction::PlayAll;
         a[72] = MidiAction::StopAll;
-        // v32 APPENDED: the master-volume knob sits at the first free
-        // slot after the MIDI-rec family (121..136), keeping every older
-        // positional table valid unchanged.
-        a[137] = MidiAction::VolMaster;
-        // v35 APPENDED: the go-to-beginning / go-to-end pair (138/139).
-        a[138] = MidiAction::GotoStart;
-        a[139] = MidiAction::GotoEnd;
-        // v210 APPENDED: the edit-command family (140..152) — every action
-        // that only ever had a hardcoded key, now a rebindable slot
-        // (card t_7f56fc97). Same append law as every earlier family:
-        // all positional tables up to 140 stay valid unchanged.
-        a[140] = MidiAction::SplitSelection;
-        a[141] = MidiAction::DuplicateSelection;
-        a[142] = MidiAction::MergeSelection;
-        a[143] = MidiAction::SelectAllClips;
-        a[144] = MidiAction::DeleteSelection;
-        a[145] = MidiAction::CopyClips;
-        a[146] = MidiAction::CutClips;
-        a[147] = MidiAction::PasteClips;
-        a[148] = MidiAction::CommandPalette;
-        a[149] = MidiAction::ToggleMixPage;
-        a[150] = MidiAction::ToggleLoop;
-        a[151] = MidiAction::ToggleSnap;
+        // v255 relocated tail (old 137..151 → 89..103; see migrate_shortcuts).
+        a[89] = MidiAction::VolMaster;
+        a[90] = MidiAction::GotoStart;
+        a[91] = MidiAction::GotoEnd;
+        // v210 edit-command family (old 140..151 → 92..103).
+        a[92] = MidiAction::SplitSelection;
+        a[93] = MidiAction::DuplicateSelection;
+        a[94] = MidiAction::MergeSelection;
+        a[95] = MidiAction::SelectAllClips;
+        a[96] = MidiAction::DeleteSelection;
+        a[97] = MidiAction::CopyClips;
+        a[98] = MidiAction::CutClips;
+        a[99] = MidiAction::PasteClips;
+        a[100] = MidiAction::CommandPalette;
+        a[101] = MidiAction::ToggleMixPage;
+        a[102] = MidiAction::ToggleLoop;
+        a[103] = MidiAction::ToggleSnap;
         a
     };
 
@@ -553,9 +562,6 @@ impl MidiAction {
             MidiAction::SelectPrev => "select previous track".into(),
             MidiAction::PlayAll => "play all".into(),
             MidiAction::StopAll => "stop all".into(),
-            MidiAction::VolLoop(i) => format!("track {}: volume (knob)", i + 1),
-            MidiAction::GainLoop(i) => format!("track {}: gain (knob)", i + 1),
-            MidiAction::PanLoop(i) => format!("track {}: pan (knob)", i + 1),
             MidiAction::MidiRec(i) => format!("track {}: MIDI record", i + 1),
             MidiAction::VolMaster => "master volume (knob)".into(),
             MidiAction::GotoStart => "go to start (selection/loop/project)".into(),
@@ -576,62 +582,78 @@ impl MidiAction {
         }
     }
 
-    /// True for value-driven actions (volume / gain knobs): they fire with
-    /// the message's second data byte and keyboard bindings can never fire
-    /// them (a key press carries no value).
+    /// True for value-driven actions (knobs): they fire with the message's
+    /// second data byte and keyboard bindings can never fire them (a key
+    /// press carries no value). Since v255 the per-track knob trio is gone —
+    /// the master-volume knob is the ONLY continuous action.
     pub fn is_continuous(self) -> bool {
-        matches!(
-            self,
-            MidiAction::VolLoop(_)
-                | MidiAction::GainLoop(_)
-                | MidiAction::PanLoop(_)
-                | MidiAction::VolMaster
-        )
+        matches!(self, MidiAction::VolMaster)
     }
 }
 
 /// Number of bindable actions — `MidiAction::ALL.len()`.
 pub const N_ACTIONS: usize = MidiAction::ALL.len();
 
-/// Remap a persisted keyboard-shortcut table onto the v0.2 action layout.
+/// The v255 shrink map: slot `i` of a pre-v255 (width 137..=152) positional
+/// table → slot in the 104-slot table, or `None` if `i` was one of the
+/// retired per-track knob slots (73..=120: VolLoop/GainLoop interleaved,
+/// then PanLoop). Below 73 nothing moves (the AC "live bindings' slots
+/// unchanged" law); ≥121 shifts by −48.
+pub fn drop_shift_slot(i: usize) -> Option<usize> {
+    if i < 73 {
+        Some(i)
+    } else if i < 121 {
+        None
+    } else {
+        Some(i - 48)
+    }
+}
+
+/// Remap one persisted `midi_axis` calibration slot (positional, like the
+/// shortcut table) onto the v255 layout. The persisted table carries no
+/// width of its own — the era comes from the sibling `shortcuts` table
+/// width, which every save writes from the same generation: widths
+/// 137/138/140/152 are the pre-v255 layouts (remap: knob-slot calibrations
+/// drop, the tail shifts −48); anything else (104 = current, or an
+/// untrusted width) passes through unchanged.
+pub fn migrate_axis_slot(slot: usize, shortcuts_len: usize) -> Option<usize> {
+    match shortcuts_len {
+        137 | 138 | 140 | 152 => drop_shift_slot(slot),
+        _ => Some(slot),
+    }
+}
+
+/// Remap a persisted keyboard-shortcut table onto the v255 action layout.
 ///
 /// The table is positional, so a config from an older build arrives with the
-/// old layout:
-/// Width **140** is the CURRENT-layout width for configs written v35..v209
-/// (identity map onto the first 140 slots; the v210 edit slots 140..151 start
-/// unbound) — v35 already trusted width 140, so the pre-v0.2 140-wide layout
-/// was given up back then (documented in the arm). Width **137** (v32) and
-/// **138** (v34) map forward by position. Width **25** (early
-/// v0.0.x, the 1-4-loop era) maps the few globals it had. Any other width
-/// cannot be trusted — the caller starts from the new defaults instead.
+/// old layout. v255 (card t_56670810) RETIRED the per-track knob trio, so
+/// every known legacy width now maps through [`drop_shift_slot`]: slots below
+/// 73 (the entire live transport/record/select region — identity, nothing
+/// shifts) and the tail shifted by −48; the 48 retired knob slots simply
+/// disappear (their keys could never fire anyway — continuous actions are
+/// keyless).
+/// Width **152** is the v210..v254 layout, **140** the v35..v209 CURRENT
+/// layout, **137** (v32) and **138** (v34) map forward the same way. Width
+/// **25** (early v0.0.x, the 1-4-loop era) predates the knob region
+/// entirely — its few globals all live below 73, so its remap table is
+/// unchanged. Any other width cannot be trusted — the caller starts from the
+/// new defaults instead.
 ///
 /// Returns exactly `N_ACTIONS` entries.
 pub fn migrate_shortcuts(old: &[Option<egui::Key>]) -> Vec<Option<egui::Key>> {
     let mut out = vec![None; N_ACTIONS];
     match old.len() {
         n if n == N_ACTIONS => return old.to_vec(),
-        137 => {
-            // v32: only VolMaster (slot 137) was appended — every older
-            // slot keeps its position, the new knob starts unbound.
-            out[..137].copy_from_slice(old);
-        }
-        138 => {
-            // v34: the table was 138 long with VolMaster last; the v35
-            // go-to pair appends slots 138/139 unbound.
-            out[..138].copy_from_slice(old);
-        }
-        140 => {
-            // v210 (card t_7f56fc97): the v35..v209 CURRENT-layout width.
-            // From v35 on, N_ACTIONS was 140, so the arm above TRUSTED
-            // width-140 tables as current — the old v0.1.x remap below it
-            // was already documented-unreachable (a direct v0.1.x upgrade
-            // kept its keys mapped v0.1-style; only that one build
-            // generation could carry such a table). Widening to 152 must
-            // preserve that de-facto law, else EVERY config written
-            // v35..v209 would silently fall into the dead remap and get
-            // scrambled — so width 140 keeps an identity map onto the
-            // first 140 slots and the 12 new edit slots start unbound.
-            out[..140].copy_from_slice(old);
+        137 | 138 | 140 | 152 => {
+            // The only difference between these widths is how far the tail
+            // reaches; below the knob region every slot is the SAME action
+            // across all of them, and the v255 law ("live slots unchanged")
+            // demands the tail keep byte-identity on its NEW slot.
+            for (i, k) in old.iter().enumerate() {
+                if let Some(ni) = drop_shift_slot(i) {
+                    out[ni] = *k;
+                }
+            }
         }
         25 => {
             for (o, n) in [(0, 4), (1, 5), (2, 6), (3, 7), (4, 0), (6, 1), (7, 2)] {
@@ -874,39 +896,37 @@ mod tests {
         assert!(bpc.label().contains("PC 11"));
     }
 
-    /// v32: master volume is a global standard action — APPENDED to the
-    /// table (old save files address slots by index, so positions are
-    /// sacred), continuous (a knob owns its whole axis, like fader/cross),
-    /// and the shortcut-table migration keeps every old binding.
+    /// v32: master volume is a global standard action — continuous (a knob
+    /// owns its whole axis), bindable in SETTINGS, and every legacy
+    /// shortcut-table width carries its binding forward on migration.
     #[test]
     fn v32_volmaster_appended_migrated_and_continuous() {
-        // v210 (card t_7f56fc97): the table grew to N_ACTIONS — the
-        // edit-command family APPENDED (positions still sacred, see the
-        // v210 position pin); VolMaster's slot is unchanged.
+        // v255 (card t_56670810): the knob-region retirement shifted the
+        // tail 137..151 -> 89..103 (drop_shift_slot); the LAW this pin
+        // existed for — VolMaster continuous + SETTINGS-bindable, every old
+        // width migrates its binding, current width trusted — is unchanged,
+        // only the slot NUMBER moved with the documented v255 shrink.
         assert_eq!(MidiAction::ALL.len(), crate::ui::N_ACTIONS);
-        assert_eq!(MidiAction::idx(MidiAction::VolMaster), 137);
+        assert_eq!(MidiAction::idx(MidiAction::VolMaster), 89);
         assert!(MidiAction::VolMaster.is_continuous());
         assert_eq!(MidiAction::VolMaster.label(), "master volume (knob)");
         // Positions preserved: the old last row and the first row moved
-        // nowhere.
+        // nowhere (the MIDI-rec block sits at 73..88 post-shrink).
         assert_eq!(MidiAction::ALL[0], MidiAction::RecSelected);
-        assert_eq!(MidiAction::ALL[136], MidiAction::MidiRec(15));
-        // A pre-v32 137-slot table keeps every binding; the new row starts
-        // unbound; a current-length table passes through trusted.
+        assert_eq!(MidiAction::ALL[88], MidiAction::MidiRec(15));
+        // A pre-v32 137-slot table keeps every live binding; the knob's own
+        // slot starts unbound (the 137-width era never stored a key there);
+        // a current-length table passes through trusted.
         let old: Vec<Option<egui::Key>> = (0..137)
             .map(|i| if i == 5 { Some(egui::Key::R) } else { None })
             .collect();
         let m = migrate_shortcuts(&old);
-        // v210 mirror-rule retarget: the migration TARGET width grows with
-        // the appended edit family (140 -> 152); the law it pins ("a
-        // 137-slot table keeps every binding, the new rows start unbound,
-        // a current-length table passes through") is unchanged.
         assert_eq!(m.len(), N_ACTIONS);
         assert_eq!(m[5], Some(egui::Key::R));
-        assert_eq!(m[137], None);
+        assert_eq!(m[89], None);
         let mut cur = m.clone();
-        cur[137] = Some(egui::Key::Z);
-        assert_eq!(migrate_shortcuts(&cur)[137], Some(egui::Key::Z));
+        cur[89] = Some(egui::Key::Z);
+        assert_eq!(migrate_shortcuts(&cur)[89], Some(egui::Key::Z));
     }
 
     /// v210 (card t_7f56fc97): widening N_ACTIONS 140 -> 152 must NOT
@@ -917,7 +937,7 @@ mod tests {
     /// This pin reddens if the width-140 arm ever regains a remap (the
     /// exact sabotage this widening had to defuse).
     #[test]
-    fn v210_migrate_width140_is_identity_in_152() {
+    fn v210_migrate_width140_shrinks_to_104() {
         let mut old: Vec<Option<egui::Key>> = vec![None; 140];
         old[0] = Some(egui::Key::R);
         old[4] = Some(egui::Key::Num1);
@@ -927,59 +947,154 @@ mod tests {
         old[139] = Some(egui::Key::End);
         let m = migrate_shortcuts(&old);
         assert_eq!(m.len(), N_ACTIONS);
-        assert_eq!(m.len(), 152);
-        for (i, k) in [(0, egui::Key::R), (4, egui::Key::Num1), (71, egui::Key::Space), (137, egui::Key::V), (138, egui::Key::Home), (139, egui::Key::End)] {
-            assert_eq!(m[i], Some(k), "slot {i} survived the widening unchanged");
+        assert_eq!(m.len(), 104);
+        // v255 retarget of this pin: the width-140 trust law (no dead
+        // remap; live region byte-identity) survives the shrink ON the new
+        // slots — below 73 positions are UNCHANGED, the tail shifts −48.
+        for (i, k) in [(0, egui::Key::R), (4, egui::Key::Num1), (71, egui::Key::Space), (89, egui::Key::V), (90, egui::Key::Home), (91, egui::Key::End)] {
+            assert_eq!(m[i], Some(k), "slot {i} survived the v255 shrink unchanged");
         }
-        // A DEAD-REMAP sabotage signature: the remap arm would drop
-        // slot 71's Space (it maps from old slot 89) — assert the whole
-        // tail kept byte-identity, not just the probed slots.
-        assert_eq!(&m[..140], &old[..], "width-140 tables map 1:1, no remap");
-        assert!(m[140..].iter().all(|k| k.is_none()), "new edit slots start unbound");
+        // A DEAD-REMAP sabotage signature (v210 law kept): the old remap
+        // arm would drop slot 71's Space (it mapped from old slot 89).
+        assert_eq!(&m[..73], &old[..73], "the live region maps 1:1, no remap");
+        assert_eq!(&m[73..92], &old[121..140], "the tail keeps byte-identity on its shifted slots");
+        assert!(m[92..].iter().all(|k| k.is_none()), "edit slots start unbound (140-era had none)");
     }
 
-    /// v210: every other legacy width still lands in the 152-slot table —
-    /// 137 (v32) and 138 (v34) copy forward positionally, the current
-    /// width passes through, and an unknown width yields the all-None
-    /// "apply defaults" table of the NEW length (never the old 140).
+    /// v210: every other legacy width still lands on the CURRENT table —
+    /// 137 (v32) and 138 (v34) map through the v255 drop/shift (identical
+    /// below the retired knob region), the current width passes through,
+    /// and an unknown width yields the all-None "apply defaults" table of
+    /// the NEW length (never a stale one).
     #[test]
-    fn v210_migrate_all_widths_widen() {
+    fn v210_migrate_all_widths_land_on_current() {
         let w137: Vec<Option<egui::Key>> = (0..137)
             .map(|i| if i == 3 { Some(egui::Key::E) } else { None })
             .collect();
         let m = migrate_shortcuts(&w137);
-        assert_eq!(m.len(), 152);
+        assert_eq!(m.len(), 104);
         assert_eq!(m[3], Some(egui::Key::E));
         let w138: Vec<Option<egui::Key>> = (0..138)
             .map(|i| if i == 71 { Some(egui::Key::Space) } else { None })
             .collect();
         let m = migrate_shortcuts(&w138);
-        assert_eq!(m.len(), 152);
+        assert_eq!(m.len(), 104);
         assert_eq!(m[71], Some(egui::Key::Space));
-        assert!(m[138..].iter().all(|k| k.is_none()));
+        assert!(m[89..].iter().all(|k| k.is_none()));
         let cur = migrate_shortcuts(&[Some(egui::Key::T); N_ACTIONS]);
         assert!(cur.iter().all(|k| *k == Some(egui::Key::T)), "current width trusted");
         let junk = migrate_shortcuts(&[Some(egui::Key::R); 141]);
-        assert_eq!(junk.len(), 152, "unknown width defaults at the NEW width");
+        assert_eq!(junk.len(), 104, "unknown width defaults at the NEW width");
         assert!(junk.iter().all(|k| k.is_none()));
     }
 
-    /// v210: the appended family keeps the position law — everything below
-    /// 140 sits exactly where v35..v209 put it, and the new actions own
-    /// 140..152 in declared order (the layout is a one-way door).
+    /// v210: the edit family keeps the position law — every action sits in
+    /// declared order at the END of the table (the layout is a one-way
+    /// door; v255 relocated the block 140..152 -> 92..104 by the documented
+    /// drop/shift, and from here NOTHING in 0..104 moves again).
     #[test]
     fn v210_edit_family_appended_positionally() {
-        assert_eq!(MidiAction::ALL[139], MidiAction::GotoEnd);
-        assert_eq!(MidiAction::ALL[140], MidiAction::SplitSelection);
-        assert_eq!(MidiAction::ALL[148], MidiAction::CommandPalette);
-        assert_eq!(MidiAction::ALL[151], MidiAction::ToggleSnap);
-        assert_eq!(MidiAction::ALL.len(), 152);
+        assert_eq!(MidiAction::ALL[91], MidiAction::GotoEnd);
+        assert_eq!(MidiAction::ALL[92], MidiAction::SplitSelection);
+        assert_eq!(MidiAction::ALL[100], MidiAction::CommandPalette);
+        assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap);
+        assert_eq!(MidiAction::ALL.len(), 104);
         // None of the new actions is value-driven (keys can fire them all).
-        for a in MidiAction::ALL[140..152].iter() {
+        for a in MidiAction::ALL[92..104].iter() {
             assert!(!a.is_continuous(), "{a:?} must be a discrete action");
             assert!(!a.label().is_empty(), "{a:?} needs a settings label");
         }
         // idx() round-trips the new family.
-        assert_eq!(MidiAction::idx(MidiAction::SplitSelection), 140);
+        assert_eq!(MidiAction::idx(MidiAction::SplitSelection), 92);
+    }
+
+    // ═════════ v255 (card t_56670810): the bindings-sweep shrink ═════════
+
+    /// AC3-table half: the retired knob trio is GONE from the table — the
+    /// 104 slots hold exactly the live families in declared order, and the
+    /// master-volume knob is the ONLY continuous action left.
+    #[test]
+    fn v255_knob_slots_retired_from_table() {
+        assert_eq!(MidiAction::ALL.len(), 104);
+        // Spot positions across every relocated block.
+        assert_eq!(MidiAction::ALL[72], MidiAction::StopAll);
+        assert_eq!(MidiAction::ALL[73], MidiAction::MidiRec(0));
+        assert_eq!(MidiAction::ALL[88], MidiAction::MidiRec(15));
+        assert_eq!(MidiAction::ALL[89], MidiAction::VolMaster);
+        assert_eq!(MidiAction::ALL[90], MidiAction::GotoStart);
+        assert_eq!(MidiAction::ALL[91], MidiAction::GotoEnd);
+        assert_eq!(MidiAction::ALL[92], MidiAction::SplitSelection);
+        assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap);
+        // No hole (Reserved) and exactly one continuous slot in the table.
+        let cont: Vec<_> = MidiAction::ALL.iter().filter(|a| a.is_continuous()).collect();
+        assert_eq!(cont, vec![&MidiAction::VolMaster], "only the master knob is continuous");
+        assert!(!MidiAction::ALL.contains(&MidiAction::Reserved));
+        // idx() has no fallback victim left: every non-Reserved variant is
+        // IN the table, so the loaders' Reserved filter is the whole story.
+        for a in MidiAction::ALL.iter() {
+            assert_eq!(MidiAction::ALL[MidiAction::idx(*a)], *a);
+        }
+    }
+
+    /// AC2 helper law: the drop/shift map on its documented domain — the
+    /// live region below 73 never moves, the retired knob region vanishes,
+    /// the tail shifts exactly −48.
+    #[test]
+    fn v255_drop_shift_slot_law() {
+        for i in [0usize, 67, 68, 71, 72] {
+            assert_eq!(drop_shift_slot(i), Some(i), "live slot {i} unchanged");
+        }
+        for i in [73usize, 104, 105, 120] {
+            assert_eq!(drop_shift_slot(i), None, "retired knob slot {i} dropped");
+        }
+        for (old, new) in [(121usize, 73usize), (136, 88), (137, 89), (139, 91), (151, 103)] {
+            assert_eq!(drop_shift_slot(old), Some(new), "tail slot {old} -> {new}");
+        }
+    }
+
+    /// AC2: a full 152-wide (v210..v254) table migrates with LIVE KEYS
+    /// BYTE-IDENTICAL below 73, knob-region keys gone, and the tail landed
+    /// on its shifted slots — the whole table, not just probe points.
+    #[test]
+    fn v255_migrate_full_table_live_keys_unchanged() {
+        let mut old: Vec<Option<egui::Key>> = vec![None; 152];
+        old[0] = Some(egui::Key::R);
+        old[71] = Some(egui::Key::Space);
+        old[72] = Some(egui::Key::Q); // last live slot keeps its slot
+        old[73] = Some(egui::Key::W); // retired knob keys vanish
+        old[104] = Some(egui::Key::X);
+        old[120] = Some(egui::Key::J);
+        old[121] = Some(egui::Key::K); // first shifted tail slot
+        old[137] = Some(egui::Key::V); // VolMaster's rebound key
+        old[151] = Some(egui::Key::Z); // last
+        let m = migrate_shortcuts(&old);
+        assert_eq!(m.len(), 104);
+        assert_eq!(&m[..73], &old[..73], "live region byte-identical");
+        assert!(m[73..89].iter().all(|k| *k == Some(egui::Key::K) || k.is_none()));
+        assert_eq!(m[73], Some(egui::Key::K), "old 121 lands on 73");
+        assert!(m[74..89].iter().all(|k| k.is_none()), "74..89 have no 152-era source");
+        assert_eq!(m[89], Some(egui::Key::V), "old 137 lands on 89");
+        assert_eq!(m[103], Some(egui::Key::Z), "old 151 lands on 103");
+        // The three retired keys survived nowhere: scan the whole table.
+        for dead in [egui::Key::W, egui::Key::X, egui::Key::J] {
+            assert!(!m.contains(&Some(dead)), "retired key {dead:?} must not survive");
+        }
+    }
+
+    /// AC2: the era-detected midi_axis slot migration — old-era widths
+    /// remap (knob calibrations drop, tail −48), the current (104) and any
+    /// unknown width pass through untouched.
+    #[test]
+    fn v255_axis_slot_migration_era() {
+        for era in [137usize, 138, 140, 152] {
+            assert_eq!(migrate_axis_slot(137, era), Some(89), "VolMaster cal in era {era}");
+            assert_eq!(migrate_axis_slot(121, era), Some(73));
+            assert_eq!(migrate_axis_slot(73, era), None, "knob cal dropped in era {era}");
+            assert_eq!(migrate_axis_slot(120, era), None);
+            assert_eq!(migrate_axis_slot(5, era), Some(5));
+        }
+        assert_eq!(migrate_axis_slot(89, 104), Some(89), "current era is identity");
+        assert_eq!(migrate_axis_slot(120, 104), Some(120), "current era NEVER re-shifts");
+        assert_eq!(migrate_axis_slot(9, 0), Some(9), "unknown width: identity");
     }
 }
