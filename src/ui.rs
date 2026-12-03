@@ -8084,10 +8084,10 @@ impl App {
                 // v255: identical loader as App::new — ONE seam, and the
                 // Reserved filter that stops dead action names hijacking
                 // slot 0 (the old forked loop had no filter at all).
-                self.midi_binds = load_midi_binds(&cfg);
+                self.midi_binds = load_midi_binds(cfg);
             }
             "midi_axis" => {
-                self.knob_cal = load_knob_cal(&cfg);
+                self.knob_cal = load_knob_cal(cfg);
             }
             "gui_scale" => self.gui_scale = cfg.gui_scale.clamp(0.7, 1.6),
             "latency_ms" => self.latency_ms = cfg.latency_ms.to_string(),
