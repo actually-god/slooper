@@ -8,6 +8,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **The mixer scrolls with a bar — and it moves the main GUI too.** The
+  mixer's shared vertical scroll was wheel-only and invisible; the mixer
+  panel now carries a real, draggable scrollbar on its right edge, docked
+  or floating. It appears the moment the strip stack overflows and leaves
+  no chrome when everything fits. While LINKED (the default), dragging it
+  drives the MAIN GUI's track viewport and the mixer strips together —
+  one shared position moves both views, and the bar's thumb follows the
+  grid's own scrolling back. Unlink it (link: own layout) and the bar
+  scrolls only the mixer's own view — now clamped to the content, so a
+  shrunk panel can't strand you in dead space. Wheel gestures, including
+  the shift+wheel sideways strip scroll, behave exactly as before.
 - **The mixer carries its own link switch.** A compact `link: main GUI /
   link: own layout` toggle now sits in the mixer panel's header row —
   docked or floating, the same button. Linked (the default) keeps the
