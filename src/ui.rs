@@ -85532,14 +85532,17 @@ mod tests {
         for needle in [
             concat!("bind to > ", "{cur}"),
             concat!("route {} > ", "{} {}"),
-            concat!("\"\\u{00d7}\""),
-            concat!("\"\\u{266a}\""),
+            "\"\\u{00d7}\"",
+            "\"\\u{266a}\"",
         ] {
             assert!(prod.contains(needle), "sweep replacement absent: {needle:?}");
         }
         // v255 R4 presence pair (sabotage anchors for the reworded copy).
-        let a = concat!("AUTO on the clip ", "edits it");
-        let b = concat!("then capture ", "the minimum");
+        // NOTE: single literals are safe here - the scan span excludes the
+        // tests region, so these cannot self-match (v243 concat law applies
+        // to needles inside the scanned span).
+        let a = "AUTO on the clip edits it";
+        let b = "then capture the minimum";
         assert!(prod.contains(a), "automation echo reworded away: {a:?}");
         assert!(prod.contains(b), "wizard copy reworded away: {b:?}");
     }
@@ -85609,7 +85612,7 @@ mod tests {
             "popup strip labels must paint when open (galleys {g_open:?})"
         );
         assert!(
-            t_open >= t_closed + 1,
+            t_open > t_closed,
             "selected-track vector marker (amber triangle) must paint when the \
              popup opens (closed {t_closed}, open {t_open})"
         );
