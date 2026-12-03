@@ -1,11 +1,13 @@
 // v186 (MIX-RT-1, card t_06f3524b): the track-routing graph core.
 //
-// Design authority: docs/MIXER-ROUTING.md (binding). Every track's audible
-// output (the final post-FX, post-trim, post-pan pair — the exact signal the
-// mix adds into the master today) fans out to a DESTINATION SET: MASTER and/or
-// any subset of the other tracks (the FL track-as-bus model — a bus is just a
-// track). u8 wire encoding: 0..=127 = track, 255 = MASTER, 128..=254 reserved
-// (future hardware slots).
+// Design authority: docs/MIXER-ROUTING.md (binding). Every track's
+// contribution — v253 (§ 4 amendment): the mono pre-chain, post-trim
+// signal `acc[t] × av`, PLUS everything the node itself received — fans
+// out to a DESTINATION SET: MASTER and/or any subset of the other tracks
+// (the FL track-as-bus model — a bus is just a track). A track destination
+// receives the material at its CHAIN INPUT (§ 4.1): the destination's FX
+// chain processes it. u8 wire encoding: 0..=127 = track, 255 = MASTER,
+// 128..=254 reserved (future hardware slots).
 //
 // This module is the PURE core — the same code decides the graph for the RT
 // mix (materialized on a generation bump, zero allocations in steady state),
@@ -50,6 +52,12 @@ pub struct RouteGraph {
     /// Nodes carrying >=1 incoming edge (fast membership test for the summing
     /// stage; mirrors `needs_acc` as a bit-indexed bool array).
     pub has_in: [bool; MAX_LOOPS],
+    /// v253: nodes carrying >=1 OUTGOING track edge, in topological order
+    /// (a source precedes its destinations). The RT in-loop edge sum walks
+    /// exactly this list per sample so cascades accumulate before the
+    /// downstream sender is evaluated (§ 4.1/§ 4.3).
+    pub senders: [u8; MAX_LOOPS],
+    pub n_senders: usize,
     /// True when EVERY track routes to {MASTER} only — the project takes
     /// today's untouched code path, bit-for-bit (§ 4.5 bit-exactness law).
     pub fast: bool,
@@ -64,6 +72,8 @@ impl Default for RouteGraph {
             n_needs_acc: 0,
             off: [0; MAX_LOOPS + 1],
             has_in: [false; MAX_LOOPS],
+            senders: [0; MAX_LOOPS],
+            n_senders: 0,
             fast: true,
         }
     }
@@ -181,6 +191,16 @@ impl RouteGraph {
                     g.topo[g.n_topo] = t as u8;
                     g.n_topo += 1;
                 }
+            }
+        }
+        // v253: sender walk order — nodes with outgoing track edges, in the
+        // topological order just emitted (a source always precedes its
+        // destinations, so the RT in-loop sum accumulates cascades first).
+        for k in 0..g.n_topo {
+            let t = g.topo[k] as usize;
+            if mask[t] != 0 {
+                g.senders[g.n_senders] = t as u8;
+                g.n_senders += 1;
             }
         }
         g.fast = fast;

@@ -6,6 +6,15 @@ t_55f6e149) and the SC-2 UI contract (t_fa57df56). Filed by feature-creator
 2026-11-28 from the user's request: *"every track rewirable to as many
 destinations as it likes, and sidechain listening decoupled from routing."*
 
+> **AMENDED 2026-12-03 (v253, card t_609327c5)** — user decision: *"they
+> should route pre effect chain, so that the user can chain effects through
+> different tracks."* § 4 (tap table + laws 1–3), § 5 (buffer shape) and
+> § 12 (the pre-chain rejection) are rewritten: a routed edge now carries
+> the source's **pre-effect-chain** contribution into the destination's
+> chain input, so the destination's chain processes it. §§ 1–3 and 6–11
+> stand as written (the v186 engine shipped §§ 1–12 verbatim; this is the
+> first law change to § 4).
+
 No product code in this document's PR. Every decision below is stated as a
 law ("MUST / never / exactly"), so the downstream cards implement rather
 than re-decide. Terms: **track** = the existing clip/FX/fader container;
@@ -85,44 +94,63 @@ of the design:
 
 | | tap point | chain? | fader×gain? | pan? | mute? |
 |---|---|---|---|---|---|
-| routing (this doc) | track output pair, end of chain | yes | yes | yes | yes |
+| routing (v253) | node contribution pre-chain, post-trim, mono | **into destination's chain input** | sender's yes / destination's no | destination's only | sender's and destination's: yes |
 | sidechain (v95, unchanged) | post sender gain/pan, pre chain | no | trk_gain only | fold | no |
 
 Laws:
 
-1. **The routed signal is the track's final audible contribution** —
-   exactly the `(pl, pr)` pair today added into `play_l/play_r`: clips→
-   `acc`, × ramped `av`, through the track's chain, × `pgl/pgr`. A track
-   routed ONLY to master must be **bit-exact** vs today (pin law, § 9).
+1. **The routed signal is the node's contribution BEFORE its own chain** —
+   its clips/MIDI accumulated into `acc[t]` (mono), times the ramped trim
+   `av` (= `vol × trk_gain` × automation), **plus** everything this node
+   received through its own incoming edges (law 3's cascade, § 5's
+   topological materialization), delivered into the destination's chain
+   input: the destination's FX chain processes `(own × av_dest) + Σ
+   received` as one signal. The signal a track adds to MASTER (when routed
+   there) is unchanged from before v253 — its OWN processed pair at
+   today's exact fold point — so a `{MASTER}`-only project stays
+   **bit-exact** (§ 4.5 fast path). *(Amended 2026-12-03; pre-amendment
+   this law said the routed pair was the final post-chain post-pan
+   `(pl, pr)`.)*
 2. **Edges carry no gain.** Fan-out is a unity copy: routing to 3 places
-   does not attenuate by 1/3 and there is no per-edge level in v1. All
-   gain semantics stay where the user already controls them: the sender's
-   fader/gain/pan ride the routed signal (it was shaped before it
-   splits); the destination's fader/gain/pan/FX affect ONLY the
-   destination's own clips, never what it received.
+   does not attenuate by 1/3 and there is no per-edge level in v1. Each
+   sender's fader/gain rides what it sends (the trim is applied at its own
+   tap before the split); the sender's PAN does **not** (the tap is mono,
+   pre-pan); the destination's fader affects ONLY its own clips, never
+   what it received (received material never re-meets a fader — each
+   source's gain was already baked at its own tap). The destination's
+   chain, pan and mute DO affect received material — that is the point of
+   the v253 tap.
    *Rejected for v1:* per-destination send knobs — deferred deliberately
    (mirrors how SC levels arrived later as sc-4/sc-5 once the matrix
    existed). The u8 JSON entry (§ 8) can grow a level without migration.
 3. **The destination's mute/transport gate rides the whole sum.** The
-   destination's contribution = (own processed pair) + Σ(incoming routed
-   pairs), and the existing audibility gate (`transport && track_on`) is
-   applied to that sum before it flows further. So muting a bus mutes its
-   contents (cascade), while a sender that also routes to master stays
-   audible — correct group behaviour, and the asymmetry vs. the fader
-   (which does NOT ride received material) is an accepted, pinned design
-   asymmetry: keeping it buys the bit-exact default path, zero ABI change
-   (script chains keep their mono input), and no double-pan — the sender's
-   pan is baked in once, at the sender.
+   destination's contribution = (own × `av`) + Σ(incoming routed sums),
+   taken at the chain input; the existing audibility gate (`transport &&
+   track_on`) decides whether the node runs its chain at all, so muting a
+   bus mutes everything it received (cascade), while a sender that also
+   routes to master stays audible — correct group behaviour. The fader
+   asymmetry survives the amendment (it does NOT ride received material,
+   law 2): keeping it buys the bit-exact default path, zero ABI change
+   (script chains keep their mono input), and each sender's gain stays
+   baked exactly once, at the sender.
+   **Cascade forwards at the tap:** when a node that itself received
+   material routes onward, it forwards its contribution at the tap point
+   — `(own × av) + Σ received`, **pre** its own chain — so a chain
+   A→B→C delivers A's signal to C's chain raw and only C's processing
+   applies. *(Amended 2026-12-03: the forwarding point moved with the
+   tap; pre-amendment the cascade forwarded post-chain post-pan pairs.)*
 4. **Master is a pure sink.** `play_l/play_r` receive the contributions of
    tracks routed to MASTER. The metronome and input monitoring keep today's
    law: output-mix-only, never routed, never recorded.
 5. **No added latency.** Routes must be sample-aligned (this is an audio
    path, unlike the SC bus whose one-block lag is pinned acceptable).
-   Implementation shape is MIX-RT-1's call; the constraint: the summing
-   stage runs after BOTH per-block mix stages (scripted-inline and
-   vst-mask block-wise), evaluating the DAG topologically per block. A
-   project whose routes are all default (master-only) MUST take today's
-   code path unchanged (fast path + bit-exactness pin).
+   Implementation shape (v253): the receive accumulators are summed from
+   senders in topological order **inside the per-block sample loop**, and
+   every destination's chain (scripted inline or held-back plugin block)
+   consumes `own × av + received` at the same sample index — both mix
+   paths read their chain input after the sum, so delivery is same-sample,
+   zero-latency. A project whose routes are all default (master-only) MUST
+   take today's code path unchanged (fast path + bit-exactness pin).
 
 ## 5. Sizing and RT budget (MIX-RT-1)
 
@@ -142,7 +170,11 @@ Laws:
 * RT allocates nothing steady-state; materialization (mask scan → edge
   list + topological order) happens when a routing generation counter
   bumps, mirroring the SC block setup; an unrouted project pays ~one
-  atomic AND per track (same as SC today).
+  atomic AND per track (same as SC today). v253 buffer shape: one MONO
+  receive accumulator per node with incoming edges (grown once like
+  `trk_bufs`), fed inside the sample loop by the senders in topological
+  order; the pre-v253 stereo OWN-hold + receive-pair buffers are gone
+  (the tap is mono pre-chain, § 4).
 
 ## 6. Cycle policy (pinned)
 
@@ -289,13 +321,21 @@ checks and never detects.**
 * **Per-track direct hardware-out destinations** — needs per-slot source
   selectors + 16 extra taps + per-backend split; separate feature, future
   `slot:N` u8 space kept open.
-* **Pre-fader / pre-chain routing tap (aux-send model)** — users asking
-  "route this track over there" mean its sound, not a dry key; the dry key
-  is exactly what the *separate, already-correct* SC graph provides.
+* **Pre-fader routing tap (aux-send model)** — users asking "route this
+  track over there" mean its sound, not a dry key; the dry key is exactly
+  what the *separate, already-correct* SC graph provides. *The companion
+  rejection of a **pre-chain** tap was REVOKED by the user on 2026-12-03
+  (§ 4 amendment): routes carry pre-effect-chain material so chains span
+  tracks. The pre-FADER part of this rejection stands — each sender's
+  trim is baked at its own tap and the destination fader never rides
+  received material.*
 * **Per-edge send gain in v1** — schema-expressible later without
   migration; shipping the matrix first matches the sc-1→sc-4 history.
-* **Mono-folded fan-out** — the contribution is already stereo at the tap
-  point; folding would throw away the sender's pan for free pain.
+* **Mono-folded fan-out** — pre-v253: the contribution was already stereo
+  at the tap point; folding would throw away the sender's pan for free
+  pain. *v253: the tap moved upstream of the chain and pan, where the
+  signal is legitimately mono (`acc[t]`) — the mono carry is now the law
+  (§ 4.1), and the sender's pan deliberately does NOT ride the edge.*
 * **One-block-delayed summing (SC-style)** — acceptable for detectors,
   wrong for a parallel audio path (comb vs none); § 4.5 pins the
   latency law instead.
