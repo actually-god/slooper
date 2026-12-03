@@ -11642,9 +11642,13 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     #[test]
     fn v253_route_own_contribution_stays_bit_exact() {
         // Card AC: "with A also routed to master, A's OWN contribution
-        // stays the current math." A -> {MASTER, B}; MUTE B (cascade drops
+        // stays the current math." A -> {MASTER}+{B}; MUTE B (cascade drops
         // the received path entirely): the master must be bit-identical to
-        // the untouched all-master capture.
+        // the untouched all-master capture — from block 1 on. (Block 0 is
+        // EXCLUDED by law, not by convenience: a fresh Proc seeds
+        // amp_env=[1.0;] and v32 R7's release ramp holds the just-muted
+        // receiver audible for exactly one block — a pre-existing fade the
+        // sibling v186 pins document; the steady state must be exact.)
         let (e, n) = v186_engine();
         let base = v186_capture(&e, n);
         assert!(base[700].abs() > 0.05);
@@ -11652,10 +11656,10 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         e.set_track_on(1, false); // B muted: cascade = zero contribution
         let cap = v186_capture(&e, n);
         assert_eq!(
-            v186_bits(&base),
-            v186_bits(&cap),
-            "own master contribution must survive a {MASTER,+bus} edit \
-             bit-for-bit (§ 4.1 decomposition)"
+            v186_bits(&base[512..]),
+            v186_bits(&cap[512..]),
+            "own master contribution must survive a {{MASTER}}+bus edit \
+             bit-for-bit in steady state (§ 4.1 decomposition)"
         );
     }
 
