@@ -311,7 +311,8 @@ fn sc_dests(m: u128) -> Vec<u32> {
 
 /// v197 (MIX-RT-2): route array -> (mask, master). Accepts "master", 255
 /// (the internal MASTER_DEST token) and 0-based track indices; the empty
-/// array is master-only (the seam's never-empty law). Self destinations
+/// array is NOWHERE (v254 § 7: the never-empty law is revoked — `[]` is
+/// a legal, silent, persisted destination set). Self destinations
 /// are refused pre-write (the § 6.1 setter law made visible); so are
 /// cycle-closing ones — an MCP write is an EDIT, so § 6.2's edit-time
 /// rule applies here exactly as it does to the popup (checked per entry
@@ -320,7 +321,7 @@ fn sc_dests(m: u128) -> Vec<u32> {
 fn route_set(app: &App, track: usize, value: &Value) -> Result<(u128, bool), ToolError> {
     let arr = value.as_array().ok_or_else(|| {
         ToolError::invalid(
-            "route wants an array of destinations, e.g. [\"master\", 3] or [255] \u{b7} [] = master-only",
+            "route wants an array of destinations, e.g. [\"master\", 3] or [255] \u{b7} [] = nowhere (silent)"
         )
     })?;
     let mut m = 0u128;
@@ -500,7 +501,13 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             app.status = format!(
                 "MCP: track {} route -> {}{:?}",
                 t + 1,
-                if rm { "master" } else { "(buses only)" },
+                if rm {
+                    "master"
+                } else if rt.is_empty() {
+                    "nowhere"
+                } else {
+                    "(buses only)"
+                },
                 rt
             );
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
