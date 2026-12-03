@@ -76355,10 +76355,12 @@ mod tests {
             r[2], SYNTH_WIN_DEF_W,
             "the fresh synth window opens at the v180 home width"
         );
-        // AC1: one ● and one ✕ per pad row — the tail is complete, not
-        // just "some tail somewhere".
+        // AC1: one mute tail and one ✕ per pad row — the tail is complete, not
+        // just "some tail somewhere". v255 glyph-honesty: the ● mute dot
+        // painted TOFU in the shipped font stack, so the tail now reads
+        // "m" (muted) / "·" (open) — covered glyphs only.
         let play = galley_centers(&mut app, &ctx, "\u{266a}", true);
-        let dots = galley_centers(&mut app, &ctx, "\u{25a0}", true);
+        let dots = galley_centers(&mut app, &ctx, "\u{00b7}", true);
         let xx = galley_centers(&mut app, &ctx, "\u{00d7}", true);
         assert!(!play.is_empty(), "kit pad rows painted");
         assert_eq!(

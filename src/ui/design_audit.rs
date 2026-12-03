@@ -307,7 +307,6 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_SMAP_ZONE: egui::Color32 = egui::Color32::from_gray(70);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
     ("ui.rs", ".color(Color32::from_rgb(120, 220, 160))", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
     ("ui.rs", ".color(Color32::from_rgb(240, 110, 90))", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", ".fill(Color32::from_rgb(35, 40, 50))", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
     ("ui.rs", ".fill(Color32::from_rgba_premultiplied(255, 120, 120, 24))", 1), // destructive-red alpha wash; DESTROY-with-alpha adoption is the surface owner's call (audit report)
     ("ui.rs", "2 => Color32::from_rgb(255, 120, 120),", 1), // rack kind data palette single home (v176)
     ("ui.rs", "3 => Color32::from_rgb(190, 150, 255),", 1), // rack kind data palette single home (v176)
