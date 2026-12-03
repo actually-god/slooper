@@ -7,7 +7,10 @@
 // (the FL track-as-bus model — a bus is just a track). A track destination
 // receives the material at its CHAIN INPUT (§ 4.1): the destination's FX
 // chain processes it. u8 wire encoding: 0..=127 = track, 255 = MASTER,
-// 128..=254 reserved (future hardware slots).
+// 128..=254 reserved (future hardware slots). v254 (§ 7 amendment): the
+// set may ALSO be EMPTY — a nowhere track feeds no master and no track
+// (inaudible), contributes no edges to the graph, and is still a live
+// sidechain participant (§ 9 disjointness, docs/SIDECHAIN.md).
 //
 // This module is the PURE core — the same code decides the graph for the RT
 // mix (materialized on a generation bump, zero allocations in steady state),
@@ -226,7 +229,8 @@ pub fn row_to_mask(row: &[u8]) -> (u128, bool) {
 
 /// Runtime (mask, master_on) -> canonical u8 wire row: track destinations in
 /// ascending order, MASTER value last when set. A fully empty runtime pair
-/// normalizes to the never-empty default row `{MASTER}` (§ 7).
+/// writes the empty row `[]` — nowhere, a legal persisted state (v254 § 7;
+/// pre-v254 this normalized to the never-empty default `{MASTER}`).
 pub fn mask_to_row(mask: u128, master: bool) -> Vec<u8> {
     let mut row = Vec::with_capacity(9);
     let mut mm = mask;
@@ -235,7 +239,7 @@ pub fn mask_to_row(mask: u128, master: bool) -> Vec<u8> {
         mm &= mm - 1;
         row.push(d);
     }
-    if master || row.is_empty() {
+    if master {
         row.push(MASTER_DEST);
     }
     row
@@ -243,10 +247,15 @@ pub fn mask_to_row(mask: u128, master: bool) -> Vec<u8> {
 
 /// Loader normalization + deterministic cycle breaker (doc § 8, order fixed):
 /// per row drop out-of-range destinations (>= `n_tracks` but != 255), drop
-/// self-destinations, dedup, empty -> {MASTER}; then run the § 6.3 breaker
-/// over all rows. Returns the normalized rows (index = track) and the number
-/// of CYCLE-dropped edges (the loader echoes them ONCE: `dropped N routing
-/// edge(s) — cycle`). Reserved 128..=254 entries are dropped too.
+/// self-destinations, dedup — a row left EMPTY stays empty = nowhere (v254
+/// § 7; pre-v254 an empty row normalized to `{MASTER}`). Then run the § 6.3
+/// breaker over all rows — it MAY also empty a row, same nowhere outcome.
+/// Returns the normalized rows (index = track) and the number of
+/// CYCLE-dropped edges (the loader echoes them ONCE: `dropped N routing
+/// edge(s) — cycle`). Reserved 128..=254 entries are dropped too. NOTE the
+/// loader's separate law (ui.rs apply_load): rows ABSENT from the file
+/// default to `[255]` before they ever reach here — row presence is the
+/// legacy switch (§ 7).
 pub fn normalize_routes(rows: &[Vec<u8>], n_tracks: usize) -> (Vec<Vec<u8>>, usize) {
     let n = n_tracks.clamp(1, MAX_LOOPS);
     // Track slots are bounded by MAX_LOOPS; rows past the table (a
@@ -293,9 +302,9 @@ pub fn normalize_routes(rows: &[Vec<u8>], n_tracks: usize) -> (Vec<Vec<u8>>, usi
         if row.contains(&MASTER_DEST) {
             keep.push(MASTER_DEST);
         }
-        if keep.is_empty() {
-            keep.push(MASTER_DEST); // the breaker cannot empty a set (§ 7)
-        }
+        // v254 § 7: the breaker MAY leave a set empty — nowhere is legal.
+        // (Pre-v254 this spot re-added MASTER: "the breaker cannot empty
+        // a set".)
         *row = keep;
     }
     (out, dropped)
@@ -399,53 +408,63 @@ mod tests {
         let rows = vec![vec![1u8], vec![0u8]];
         let (out, dropped) = normalize_routes(&rows, 2);
         assert_eq!(dropped, 1);
-        // § 7: a bus-only set STAYS bus-only — the breaker never force-adds
-        // MASTER; only a row left EMPTY gets the {MASTER} fallback.
+        // § 7: a bus-only set STAYS bus-only — the breaker never
+        // force-adds MASTER; and (v254 § 7 amendment) a row the breaker
+        // LEFTS EMPTY stays empty = nowhere (pre-v254 it got {MASTER}).
         assert_eq!(out[0], vec![1u8], "first edge kept (bus-only stays bus-only)");
-        assert_eq!(out[1], vec![MASTER_DEST], "closing edge dropped -> never-empty");
+        assert_eq!(out[1], Vec::<u8>::new(), "closing edge dropped -> nowhere (v254 § 7)");
 
         // Longer loop 0->1->2->0: only the closing edge (2,0) drops.
         let rows = vec![vec![1u8], vec![2u8], vec![0u8]];
         let (out, dropped) = normalize_routes(&rows, 3);
         assert_eq!(dropped, 1);
-        assert_eq!(out[2], vec![MASTER_DEST]);
+        assert_eq!(out[2], Vec::<u8>::new(), "breaker-emptied row = nowhere (v254 § 7)");
         assert_eq!(out[0], vec![1u8]);
         assert_eq!(out[1], vec![2u8]);
     }
 
     #[test]
     fn v186_rt_loader_normalizes_order() {
-        // R4/R5 § 8 order: out-of-range dropped, self dropped, dedup,
-        // empty -> {MASTER}; reserved 128..=254 dropped; a kept bus-only
-        // row stays bus-only (never-empty only fires when the row empties).
+        // R4/R5 § 8 order: out-of-range dropped, self dropped, dedup;
+        // reserved 128..=254 dropped; a kept bus-only row stays
+        // bus-only. RETARGETED v254 (§ 7 amendment): a row that entry-
+        // pruning LEAVES empty stays empty = nowhere — the empty ⇒
+        // {MASTER} fallback is gone (rows ABSENT from a file still
+        // default to {MASTER}; that law lives in apply_load + its
+        // v197/v254 UI pins).
         let rows = vec![
             vec![3u8, 3, MASTER_DEST],           // dedup keeps one 3
-            vec![1u8],                            // self-dest dropped -> {MASTER}
-            vec![40u8],                           // >= n_tracks(2) -> {MASTER}
-            vec![],                               // empty -> {MASTER}
+            vec![1u8],                            // self-dest dropped -> nowhere
+            vec![40u8],                           // >= n_tracks(2) -> nowhere
+            vec![],                               // explicit empty -> nowhere
             vec![0u8, 200u8, MASTER_DEST],        // reserved 200 dropped, 0 + MASTER kept
         ];
         let (out, dropped) = normalize_routes(&rows, 2);
         assert_eq!(dropped, 0);
         assert_eq!(out[0], vec![MASTER_DEST]); // 3 is OOR for n_tracks=2 too
-        assert_eq!(out[1], vec![MASTER_DEST]);
-        assert_eq!(out[2], vec![MASTER_DEST]);
-        assert_eq!(out[3], vec![MASTER_DEST]);
+        assert_eq!(out[1], Vec::<u8>::new(), "emptied by pruning = nowhere (v254 § 7)");
+        assert_eq!(out[2], Vec::<u8>::new(), "emptied by pruning = nowhere (v254 § 7)");
+        assert_eq!(out[3], Vec::<u8>::new(), "explicit [] row = nowhere (v254 § 7)");
         assert_eq!(out[4], vec![0, MASTER_DEST]);
     }
 
     #[test]
     fn v186_rt_legacy_migration_master_only() {
-        // R6 migration: a legacy project (field absent -> empty rows vec, or
-        // shorter vec) normalizes to EVERY track {MASTER} — the default, the
-        // back-compat story and the migration target, all one thing (§ 7).
+        // R6 migration, RETARGETED v254 (§ 7/§ 8): rows ABSENT from the
+        // file are the legacy case and the loader (apply_load) defaults
+        // EACH to [255] BEFORE normalizing — normalize_routes itself
+        // must not invent MASTER: a PRESENT row that is empty stays
+        // empty (nowhere). The all-{MASTER} legacy outcome is pinned
+        // end-to-end in the UI (v197_route_persist_reload, v254 pins).
         let (out, dropped) = normalize_routes(&[], 16);
         assert!(out.is_empty() && dropped == 0);
-        // The loader fills missing rows itself; per-row the empty row is
-        // already {MASTER}:
         let (out, _) = normalize_routes(&[vec![], vec![]], 2);
+        assert_eq!(out[0], Vec::<u8>::new(), "present [] row stays nowhere");
+        assert_eq!(out[1], Vec::<u8>::new(), "present [] row stays nowhere");
+        // ...while a [255] row (what the loader now writes for absent
+        // rows) round-trips as {MASTER}:
+        let (out, _) = normalize_routes(&[vec![MASTER_DEST]], 2);
         assert_eq!(out[0], vec![MASTER_DEST]);
-        assert_eq!(out[1], vec![MASTER_DEST]);
     }
 
     #[test]
@@ -460,14 +479,62 @@ mod tests {
 
     #[test]
     fn v186_rt_row_mask_roundtrip() {
-        // R1 encoding law both ways.
+        // R1 encoding law both ways. v254 (§ 7): the empty pair
+        // (mask 0, master off) round-trips as the EMPTY row — nowhere
+        // (pre-v254 this was the never-empty `vec![MASTER_DEST]`).
         let (m, master) = row_to_mask(&[3, 7, MASTER_DEST]);
         assert_eq!(m, (1 << 3) | (1 << 7));
         assert!(master);
         assert_eq!(mask_to_row(m, master), vec![3u8, 7, MASTER_DEST]);
-        assert_eq!(mask_to_row(0, false), vec![MASTER_DEST], "never-empty");
+        assert_eq!(mask_to_row(0, false), Vec::<u8>::new(), "nowhere row (v254 § 7)");
+        let (m, master) = row_to_mask(&[]);
+        assert_eq!(m, 0);
+        assert!(!master, "empty row reads as nowhere, not master-only");
         let (m, master) = row_to_mask(&[200u8, 5]);
         assert_eq!(m, 1 << 5);
         assert!(!master);
+    }
+
+    #[test]
+    fn v254_nowhere_graph_contributes_no_edges() {
+        // § 7 amendment + § 6: a nowhere track (mask 0, master OFF)
+        // flips the all-master fast verdict (the silent-mute path must
+        // never be swallowed by the bit-exact fast path) yet contributes
+        // ZERO edges, ZERO receive targets and ZERO senders.
+        let masks = [0u128; MAX_LOOPS];
+        let mut master = [true; MAX_LOOPS];
+        master[5] = false;
+        let mut dsts = Vec::new();
+        let g = RouteGraph::build(&masks, &master, &mut dsts);
+        assert!(!g.fast, "a nowhere set flips the fast verdict");
+        assert_eq!(g.n_topo, 0, "nowhere is not graph-involved");
+        assert_eq!(g.n_needs_acc, 0);
+        assert_eq!(g.n_senders, 0);
+        assert!(dsts.is_empty());
+        assert!(g.off.iter().all(|&o| o == 0));
+    }
+
+    #[test]
+    fn v254_nowhere_dead_end_bus_sums_but_forwards_nothing() {
+        // A bus that RECEIVES but routes nowhere (0->1, master[1] off):
+        // node 1 is involved (incoming edge -> needs_acc/has_in, its
+        // chain runs over the sum, § 4.3/§ 7) but carries no outgoing
+        // edge — off/1/senders show the zero out-degree, and the sender
+        // walk still starts at the source (topo order preserved).
+        let m = masks_from(&[(0, 1)]);
+        let mut master = [true; MAX_LOOPS];
+        master[1] = false;
+        let mut dsts = Vec::new();
+        let g = RouteGraph::build(&m, &master, &mut dsts);
+        assert!(!g.fast);
+        assert_eq!(g.n_topo, 2);
+        assert_eq!(g.topo[0], 0, "the sender precedes its destination");
+        assert!(g.has_in[1] && !g.has_in[0]);
+        assert_eq!(g.n_needs_acc, 1);
+        assert_eq!(g.needs_acc[0], 1);
+        assert_eq!(g.off[1] - g.off[0], 1, "node 0 has its one edge");
+        assert_eq!(g.off[2] - g.off[1], 0, "the nowhere bus has ZERO out-edges");
+        assert_eq!(g.n_senders, 1, "node 1 forwards nothing");
+        assert_eq!(g.senders[0], 0);
     }
 }
