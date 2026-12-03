@@ -11020,7 +11020,7 @@ impl App {
                                                         .small(),
                                                 );
                                                 if sel {
-                                                    // v255 (glyph-honesty): the selection marker was
+                                                    // v256 (glyph-honesty): the selection marker was
                                                     // a `◀` label - the font stack paints it as
                                                     // TOFU, so the visible-selected-state law drew
                                                     // nothing. Vector triangle (kit doctrine:
@@ -37055,7 +37055,7 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
             .on_hover_text("empty the monitor log")
             .clicked()
         {
-            // v255 (card t_111dd0c8): every state change echoes — a log
+            // v256 (card t_111dd0c8): every state change echoes — a log
             // emptied to zero rows is invisible if nothing says so; and
             // an already-empty log must not claim a clearing (v123
             // clip-LED honesty precedent).
@@ -37072,7 +37072,7 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
 
     if let Some(last) = &app.last_midi {
         ui.add_space(4.0);
-        // v255 (card t_111dd0c8): this frame used to hard-code a dark
+        // v256 (card t_111dd0c8): this frame used to hard-code a dark
         // fill over the theme-aware group frame - light theme painted a
         // dark slab (kit.rs: theme-following chrome, never fork fills).
         egui::Frame::group(ui.style())
@@ -76356,7 +76356,7 @@ mod tests {
             "the fresh synth window opens at the v180 home width"
         );
         // AC1: one mute tail and one ✕ per pad row — the tail is complete, not
-        // just "some tail somewhere". v255 glyph-honesty: the ● mute dot
+        // just "some tail somewhere". v256 glyph-honesty: the ● mute dot
         // painted TOFU in the shipped font stack, so the tail now reads
         // "m" (muted) / "·" (open) — covered glyphs only.
         let play = galley_centers(&mut app, &ctx, "\u{266a}", true);
@@ -85637,18 +85637,18 @@ mod tests {
         );
     }
 
-    // ==== v255 (card t_111dd0c8): subwindow glyph-honesty sweep pins ====
+    // ==== v256 (card t_111dd0c8): subwindow glyph-honesty sweep pins ====
 
-    /// v255 R1: the v35 probe freezes the COVERED glyph list; this pin
+    /// v256 R1: the v35 probe freezes the COVERED glyph list; this pin
     /// enforces the other half of the boundary - no production line may
     /// reference a glyph the font stack lacks (empirically zero-coverage:
-    /// every codepoint below rendered TOFU in the extended v255 probe
+    /// every codepoint below rendered TOFU in the extended v256 probe
     /// run). Production region = everything before the first `cfg(test)`
     /// attribute of each src/*.rs; comment lines are free (they never
     /// paint). Banned spellings are BUILT at runtime (backslash split +
     /// hex codes) so this pin can never satisfy itself.
     #[test]
-    fn v255_glyph_honesty_ban() {
+    fn v256_glyph_honesty_ban() {
         const BANNED: [u32; 20] = [
             0x2190, 0x2191, 0x2192, 0x2193, 0x2194, 0x2514, 0x25b2, 0x25b6, 0x25b8, 0x25bc,
             0x25be, 0x25c0, 0x25cf, 0x2702, 0x270e, 0x2715, 0x2229, 0x2713, 0x270f, 0x2704,
@@ -85698,7 +85698,7 @@ mod tests {
         ] {
             assert!(prod.contains(needle), "sweep replacement absent: {needle:?}");
         }
-        // v255 R4 presence pair (sabotage anchors for the reworded copy).
+        // v256 R4 presence pair (sabotage anchors for the reworded copy).
         // NOTE: single literals are safe here - the scan span excludes the
         // tests region, so these cannot self-match (v243 concat law applies
         // to needles inside the scanned span).
@@ -85708,15 +85708,15 @@ mod tests {
         assert!(prod.contains(b), "wizard copy reworded away: {b:?}");
     }
 
-    /// v255 R2: the select-value popup's visible-selected-state marker is
+    /// v256 R2: the select-value popup's visible-selected-state marker is
     /// a VECTOR triangle now (the `◀` RichText it replaced paints TOFU,
     /// so the marker itself was invisible). Open the popup for real and
     /// count the amber convex triangles gained.
     #[test]
-    fn v255_auto_pick_marker_vector() {
+    fn v256_auto_pick_marker_vector() {
         use egui::epaint::Shape;
         let run = |open_pick: bool| -> (Vec<String>, usize) {
-            let mut app = headless_app("v255marker");
+            let mut app = headless_app("v256marker");
             let ctx = egui::Context::default();
             app.open_auto_editor(None);
             app.auto_pick_open = open_pick;
@@ -85779,11 +85779,11 @@ mod tests {
         );
     }
 
-    /// v255 R3a: monitor Clear echoes its decision - and an already-empty
+    /// v256 R3a: monitor Clear echoes its decision - and an already-empty
     /// log must not claim a clearing (v123 clip-LED honesty precedent).
     #[test]
-    fn v255_monitor_clear_echoes() {
-        let mut app = headless_app("v255clear");
+    fn v256_monitor_clear_echoes() {
+        let mut app = headless_app("v256clear");
         let ctx = egui::Context::default();
         app.show_midi = true;
         app.show_binds = false;
@@ -85806,11 +85806,11 @@ mod tests {
         );
     }
 
-    /// v255 R3b: the monitor's last-message frame is theme-aware - no
+    /// v256 R3b: the monitor's last-message frame is theme-aware - no
     /// .fill() override may ride over Frame::group there (the removed
     /// hand-painted (35,40,50) slab painted dark on light - kit law).
     #[test]
-    fn v255_monitor_frame_themed() {
+    fn v256_monitor_frame_themed() {
         let ui = include_str!("ui.rs");
         let s = ui.find("fn monitor_body(").expect("monitor_body");
         let e = ui[s..].find("\nfn settings_panel(").expect("region end");
