@@ -19,6 +19,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   scrolls only the mixer's own view — now clamped to the content, so a
   shrunk panel can't strand you in dead space. Wheel gestures, including
   the shift+wheel sideways strip scroll, behave exactly as before.
+- **A channel can now route to nowhere.** The Route popup grew a
+  **None** choice (and every entry toggles freely — you can un-check the
+  last one): a track with no destinations feeds no master and no bus, so
+  it goes silent everywhere routing decides (live, exports and stems)
+  while its sidechain sends keep keying as always. The `None` row shows
+  selected exactly when nothing is picked, the strip badge reads `R0`,
+  and the empty set saves and reloads exactly (an old project without
+  route rows still loads every track routed to master). Re-pick master
+  (or any bus) and the audio returns bit-for-bit — the silent state is a
+  routing choice, never a mute.
 - **The mixer carries its own link switch.** A compact `link: main GUI /
   link: own layout` toggle now sits in the mixer panel's header row —
   docked or floating, the same button. Linked (the default) keeps the
