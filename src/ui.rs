@@ -1890,7 +1890,9 @@ pub struct App {
     show_mixer: bool,
     /// v52 R5: while true (default), a LEFT/RIGHT-docked mixer mirrors the
     /// main GUI's track heights + scroll. Off: strips keep a uniform height,
-    /// start at the panel top and own their scroll even when docked.
+    /// start below the header row and own their scroll even when docked.
+    /// v253: flipped ONLY through [`App::set_mixer_follow_tracks`] (the
+    /// mixer header's link toggle + both SETTINGS mirrors share that seam).
     mixer_follow_tracks: bool,
     /// v184 (card t_ef31d00d / MIX-SCR-1): mixer scroll mode — true
     /// (default) = LINKED, the scroller moves every strip/column
@@ -11394,6 +11396,25 @@ impl App {
             "mixer scroll: linked \u{b7} the scroller moves every strip together".into()
         } else {
             "mixer scroll: per-strip \u{b7} only the strip under the cursor moves".into()
+        };
+        true
+    }
+
+    /// v253 (card t_edb64678): the ONE seam for the mixer's link to the
+    /// main GUI (the v52 R5 `mixer_follow_tracks` bit) — state + save +
+    /// echo, the `set_mixer_scroll_linked` precedent. The mixer header's
+    /// link toggle and BOTH SETTINGS mirrors ride it, so the surfaces can
+    /// never diverge. True only on a real change.
+    fn set_mixer_follow_tracks(&mut self, follow: bool) -> bool {
+        if self.mixer_follow_tracks == follow {
+            return false;
+        }
+        self.mixer_follow_tracks = follow;
+        self.save_config();
+        self.status = if follow {
+            "mixer link: linked \u{b7} strips mirror the main GUI's track heights + scroll".into()
+        } else {
+            "mixer link: own layout \u{b7} uniform strips, their own scroll".into()
         };
         true
     }
@@ -23860,21 +23881,20 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                             }
                             // v52 R5: mixer dependent/independent of the main
                             // GUI's tracks (uniform strip height + own scroll).
+                            // v253: rides the ONE seam with the header toggle.
+                            let mut follow_on = app.mixer_follow_tracks;
                             if ui
-                                .checkbox(
-                                    &mut app.mixer_follow_tracks,
-                                    "mixer follows tracks",
-                                )
+                                .checkbox(&mut follow_on, "mixer follows tracks")
                                 .on_hover_text(
                                     "On (default): while docked left/right the mixer \
                                      mirrors the main GUI's track heights and scroll. \
-                                     Off: strips keep a uniform height, start at the \
-                                     panel top and scroll on their own — the mixer \
-                                     becomes its own view.",
+                                     Off: strips keep a uniform height, start below \
+                                     the header and scroll on their own — the \
+                                     mixer becomes its own view.",
                                 )
                                 .changed()
                             {
-                                app.save_config();
+                                app.set_mixer_follow_tracks(follow_on);
                             }
                             if ui
                                 .checkbox(&mut app.show_binds, "MIDI bindings")
@@ -30098,6 +30118,35 @@ fn mix_scroll_mode_toggle(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// v253 (card t_edb64678): the mixer's link-to-main-GUI toggle — first
+/// row of `mixer_body` (docked AND floating share that body, v35 R5).
+/// It drives the SAME persisted bit as the SETTINGS checkbox
+/// (`mixer_follow_tracks`) through the ONE `set_mixer_follow_tracks`
+/// seam; selected highlight = OWN LAYOUT (the non-default mode), the
+/// v184 house idiom. add_sized holds the RESERVED slot (the wider of
+/// the two labels) so a flip never reflows anything (the v32 law).
+fn mixer_link_toggle(ui: &mut egui::Ui, app: &mut App) {
+    let follow = app.mixer_follow_tracks;
+    let lbl = if follow { "link: main GUI" } else { "link: own layout" };
+    let r = ui
+        .add_sized(
+            [110.0, 18.0],
+            egui::Button::selectable(!follow, RichText::new(lbl).small()),
+        )
+        .on_hover_text(
+            "Link this mixer to the main GUI (default: linked). LINKED \u{b7} \
+             while docked left/right the strips mirror the main GUI's \
+             track heights and vertical scroll. OWN LAYOUT \u{b7} uniform \
+             strip height and its own scroll \u{2014} the mixer becomes its \
+             own view. Floating and bottom-docked mixers are always \
+             independent. Same setting as Settings \u{203a} visible panels \
+             \u{203a} mixer follows tracks.",
+        );
+    if r.clicked() {
+        app.set_mixer_follow_tracks(!follow);
+    }
+}
+
 /// v184: which mix-page column owns the wheel at `px` — the laid-out
 /// rect (WITH per-mode offsets) that contains it; a cursor over a gap
 /// resolves to the nearer column, so the gesture never silently no-ops.
@@ -30655,6 +30704,12 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     app.mix_geom.send_pan.push(rsp.rect);
 }
 
+/// v253 (card t_edb64678): height of the mixer's header row — the link
+/// toggle's reserved band at the panel top. It reuses the v34 header
+/// band (opaque fill + SEP hairline) in BOTH placements, so strips clip
+/// below it whether tied or independent.
+const MIX_LINK_HDR: f32 = 26.0;
+
 fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // v30-batch-2: the dock/window header carries the title, so
     // the old in-panel MIXER heading is gone (it double-stacked).
@@ -30742,9 +30797,10 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
             base.min.y
         }
     } else {
-        // Independent mode: strips start at the panel top (v44 R4: the
-        // master band that used to occupy this space is gone).
-        base.min.y + 8.0
+        // Independent mode: strips start below the header row (v44 R4:
+        // the master band that used to occupy this space is gone; v253:
+        // the band is the always-present link-toggle header).
+        base.min.y + MIX_LINK_HDR
     };
     let scroll_y = if tied { app.vscroll } else { free_scroll };
     let mut y = top - scroll_y;
@@ -30754,7 +30810,10 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // embedded master strip duplicated the MASTER OUT window (volume,
     // meter, loudness twice). The band keeps its opaque backdrop: it
     // hides track strips scrolling up through the header area.
-    let band_bottom = top.max(base.min.y);
+    // v253: the header band exists in BOTH modes — at least
+    // MIX_LINK_HDR tall, so its opaque fill (drawn below, and the strip
+    // clip shrink after this block) always backs the link toggle.
+    let band_bottom = top.max(base.min.y).max(base.min.y + MIX_LINK_HDR);
     if band_bottom - base.min.y > 24.0 {
         let band = egui::Rect::from_min_max(
             egui::pos2(base.min.x, base.min.y),
@@ -30830,6 +30889,17 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         y += th + TRACK_SEP_HIT;
     }
     let _ = ui.allocate_exact_size(base.size(), Sense::hover());
+    // v253: the link toggle rides the header band, drawn LAST on purpose:
+    // strip RESPONSE rects scroll under the band (their paint is clipped,
+    // their hits are not), so the toggle must hit-test after them to win
+    // its own clicks. The opaque band fill + hairline are painted first.
+    let hdr = egui::Rect::from_min_max(
+        egui::pos2(base.min.x + 6.0, base.min.y + (MIX_LINK_HDR - 18.0) * 0.5),
+        egui::pos2(base.max.x, band_bottom),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(hdr), |ui| {
+        mixer_link_toggle(ui, app);
+    });
 }
 
 /// v197 (MIX-RT-2): would enabling destination `d` for sender `s` close a
@@ -36982,17 +37052,20 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     app.save_config();
                 }
                 // v52 R5: dependent (default) / independent mixer layout.
+                // v253: rides the ONE seam with the mixer's header toggle.
+                let mut follow_on = app.mixer_follow_tracks;
                 if ui
-                    .checkbox(&mut app.mixer_follow_tracks, "mixer follows tracks")
+                    .checkbox(&mut follow_on, "mixer follows tracks")
                     .on_hover_text(
                         "On (default): while docked left/right the mixer mirrors \
                          the main GUI's track heights and scroll. Off: strips keep \
                          a uniform height and scroll on their own — the mixer \
-                         becomes its own view.",
+                         becomes its own view. The MIXER panel's header row \
+                         carries the same toggle.",
                     )
                     .changed()
                 {
-                    app.save_config();
+                    app.set_mixer_follow_tracks(follow_on);
                 }
                 if ui.checkbox(&mut app.show_midi, "MIDI monitor").changed() {
                     app.save_config();
