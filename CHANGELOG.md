@@ -8,6 +8,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **The mixer carries its own link switch.** A compact `link: main GUI /
+  link: own layout` toggle now sits in the mixer panel's header row —
+  docked or floating, the same button. Linked (the default) keeps the
+  historic contract: while docked left/right the strips mirror the main
+  GUI's track heights and scroll. Click to own layout and the mixer
+  instantly becomes its own view — uniform strips, its own scroll — and
+  re-linking re-adopts the grid's geometry on the spot. It drives the
+  exact same remembered setting as the old Settings ▸ "mixer follows
+  tracks" checkbox (now a live mirror, with the same status-line echo
+  from either surface), so nothing new needs re-learning.
 - **The note bar itself bends.** A note carrying a drawn pitch curve now
   renders DEFORMED along that curve — the bar's body rides the curve like
   Septabee — instead of a flat rectangle under a separate squiggle; the
