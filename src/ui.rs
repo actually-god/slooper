@@ -84946,10 +84946,10 @@ mod tests {
 
         // Current-era file: slot 89 is ALREADY VolMaster — identity (the
         // classic double-shift bug: migrating a new file as if old).
-        let cal = load_knob_cal(&mk(104, [89, 104, 73]));
+        let cal = load_knob_cal(&mk(104, [89, 45, 73]));
         assert!(cal[89].is_some(), "current-era slot 89 stays on 89");
-        assert!(cal[104 - 48].is_none() && cal[104].is_none(), "no double-shift of a new table");
-        assert!(cal[73].is_some(), "current-era 73 (MidiRec) is a live slot: kept");
+        assert!(cal[89 - 48].is_none() && cal[73 - 48].is_none(), "no double-shift of a new table");
+        assert!(cal[73].is_some() && cal[45].is_some(), "current-era live slots kept in place");
     }
 
     /// AC3 (negative pin, :53595 style): the retired knob actions never
@@ -84962,9 +84962,20 @@ mod tests {
         let ctx = egui::Context::default();
         app.show_settings = true;
         app.show_binds = true;
+        // Float the BIND window into the viewport: by default it is a docked
+        // tab and a non-active tab's body NEVER PAINTS (v47 tab law) — a
+        // vacuous negative read. Known rect (v47 pin idiom), clear of the
+        // settings column.
+        app.side_wins.dock[1] = [0, 1, 0];
+        app.side_wins.binds = [820.0, 120.0, 420.0, 600.0];
         frame(&mut app, &ctx, vec![]);
-        // Tall viewport: every row of both windows is laid out and read
-        // (v50(a) law: presence probes use the tall read, clicks not needed).
+        frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -6.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
         let dead = [
             "track 1: volume (knob)",
             "track 1: gain (knob)",
@@ -84973,16 +84984,30 @@ mod tests {
             "track 16: gain (knob)",
             "track 16: pan (knob)",
         ];
-        for d in dead {
-            assert!(label_center(&mut app, &ctx, d).is_none(), "deprecated knob row back: {d}");
+        let want = ["master volume (knob)", "track 1: MIDI record", "bound controls"];
+        // v32/v210 scroll-union idiom: the bindings section lives below the
+        // fold; wheel down, asserting ABSENCE every frame and collecting the
+        // live positives (which prove the rows were really read).
+        let mut seen: Vec<&str> = Vec::new();
+        for _step in 0..64 {
+            for d in dead {
+                assert!(label_center(&mut app, &ctx, d).is_none(), "deprecated knob row back: {d}");
+            }
+            for w in want {
+                if !seen.contains(&w) && label_center(&mut app, &ctx, w).is_some() {
+                    seen.push(w);
+                }
+            }
+            if seen.len() == want.len() {
+                break;
+            }
+            frame(&mut app, &ctx, vec![wheel.clone()]);
         }
-        // Live neighbors in the SETTINGS section prove the bindings rows painted
-        // at all this frame...
-        assert!(label_center(&mut app, &ctx, "track 1: MIDI record").is_some());
-        assert!(label_center(&mut app, &ctx, "master volume (knob)").is_some());
-        // ...and the BIND window's live target copy (the sanctioned replacement
-        // surface) is present in the same read.
-        assert!(label_center(&mut app, &ctx, "track volume (linear)").is_some());
+        let missing: Vec<&str> = want.iter().copied().filter(|w| !seen.contains(w)).collect();
+        assert!(
+            missing.is_empty(),
+            "live binding rows never painted (read is vacuous): {missing:?}"
+        );
     }
 
     /// AC4: the keyboard defaults law after the shrink — every shipped
