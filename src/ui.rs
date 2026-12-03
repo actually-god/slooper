@@ -4306,16 +4306,17 @@ impl App {
     /// (mirror table + engine atomics) — shared by `apply_load` and the
     /// MIX-RT-2 Route popup, one seam per docs/MIXER-ROUTING.md § 10, the
     /// v110 SC-mask precedent. The engine setter owns the laws (self bit
-    /// cleared, set never empty); the mirror stores the SAME normalized
-    /// values so `build_project` can never write what the engine rejects.
-    /// Callers own persistence (routes are project state; a mixer edit sets
-    /// the save-pending flag like every other project change).
+    /// cleared); v254 § 7: the never-empty normalization is GONE — (mask
+    /// 0, master off) stores as-is and means nowhere. The mirror stores
+    /// the SAME normalized values so `build_project` can never write what
+    /// the engine rejects. Callers own persistence (routes are project
+    /// state; a mixer edit sets the save-pending flag like every other
+    /// project change).
     fn set_track_route(&mut self, t: usize, mask: u128, master: bool) {
         if t >= MAX_LOOPS {
             return; // no such track slot
         }
         let m = mask & !(1u128 << t);
-        let master = master || m == 0;
         if let Some(s) = self.trk_route.get_mut(t) {
             *s = m;
             if let Some(mb) = self.trk_route_master.get_mut(t) {
@@ -4331,11 +4332,12 @@ impl App {
     /// turns ON every entry from the last-touched anchor through this one
     /// inclusive. Slot order: 0 = master, d+1 = track d (the popup never
     /// lists the sender itself; the run walk skips it too — a track never
-    /// routes to itself, § 6.1). The set is NEVER empty (§ 7): removing
-    /// the last destination is REFUSED, with the refusal echoed. Every
-    /// accepted change rides the `set_track_route` seam (the one write
-    /// home) and writes exactly ONE status line naming raw ids (ts-018
-    /// echo law; the § 10 examples `route 3 → master off`,
+    /// routes to itself, § 6.1). v254 (§ 7 amendment): entries toggle
+    /// FREELY — the last one may go OFF, emptying the set (nowhere); the
+    /// refusal class is gone with the never-empty law. Every accepted
+    /// change rides the `set_track_route` seam (the one write home) and
+    /// writes exactly ONE status line naming raw ids (ts-018 echo law;
+    /// the § 10 examples `route 3 → master off`,
     /// `route 3 → track 1 on` — "bus" reads "track" on screen, same ids).
     fn route_apply_toggle(&mut self, t: usize, slot: u8, shift: bool) {
         if t >= MAX_LOOPS || slot as usize > MAX_LOOPS {
@@ -4352,10 +4354,8 @@ impl App {
         } else {
             vec![slot]
         };
-        let set_size = master as u32 + m.count_ones();
         let mut names: Vec<String> = Vec::new();
         let mut turning_off = false;
-        let mut removals = 0u32;
         for &s in &run {
             if s != 0 && (s - 1) as usize == t {
                 continue; // a track never routes to itself (§ 6.1) — no-op
@@ -4371,12 +4371,6 @@ impl App {
                 continue; // no-op entries change nothing and echo nothing
             }
             if !want {
-                if set_size - removals <= 1 {
-                    self.status =
-                        format!("route {}: can't remove the last destination", t + 1);
-                    return; // § 7: state untouched, refusal is the answer
-                }
-                removals += 1;
                 turning_off = true;
             }
             if s == 0 {
@@ -4412,6 +4406,22 @@ impl App {
                 "on"
             }
         );
+    }
+
+    /// v254 (§ 7 amendment): the ONE home for a `None` click in the Route
+    /// popup — clears ALL destinations in one action (mask 0, master off:
+    /// the nowhere set, legal + persisted). Already-nowhere is a no-op:
+    /// it changes nothing and echoes nothing (ts-018: no state change,
+    /// no status line).
+    fn route_clear(&mut self, t: usize) {
+        if t >= MAX_LOOPS {
+            return; // no such track slot
+        }
+        if self.trk_route[t] == 0 && !self.trk_route_master[t] {
+            return;
+        }
+        self.set_track_route(t, 0, false);
+        self.status = format!("route {} \u{2192} None", t + 1);
     }
 
     /// Rebuild loop `i`'s live effect chain from its window rows and hand it
@@ -21158,15 +21168,23 @@ impl App {
         }
         // v186 (MIX-RT-1, docs/MIXER-ROUTING.md § 8): destination sets are
         // mixer state — republished for ALL 128 rows on every load that
-        // takes the mixer group. A row the file omits (every pre-feature
-        // file omits the whole field) normalizes to {MASTER}: the default,
-        // the legacy migration and the reset of last project's routes, all
-        // one thing. Normalization order (§ 8): out-of-range/self/dup
-        // entries drop, empty -> {MASTER}, then the deterministic cycle
-        // breaker; a pruned loop echoes once in the status strip.
+        // takes the mixer group. A row the file OMITS (every pre-feature
+        // file omits the whole field) defaults to `[255]` = {MASTER}: the
+        // default, the legacy migration and the reset of last project's
+        // routes, all one thing (v254 § 7: row PRESENCE is the legacy
+        // switch — a row written `[]` is an explicit nowhere, never a
+        // migration artifact). Normalization order (§ 8): absent -> {MASTER},
+        // then out-of-range/self/dup entries drop (a row may empty to
+        // nowhere, v254), then the deterministic cycle breaker; a pruned
+        // loop echoes once in the status strip.
         if sel.mixer {
             let rows: Vec<Vec<u8>> = (0..MAX_LOOPS)
-                .map(|t| pr.track_routes.get(t).cloned().unwrap_or_default())
+                .map(|t| {
+                    pr.track_routes
+                        .get(t)
+                        .cloned()
+                        .unwrap_or_else(|| vec![crate::audio::routing::MASTER_DEST])
+                })
                 .collect();
             let (rows, dropped) =
                 crate::audio::routing::normalize_routes(&rows, self.n_tracks);
@@ -31012,6 +31030,24 @@ fn route_hover(app: &App, t: usize) -> String {
 /// child tears both down the frame it opens; the fold hosts the items
 /// inline instead, like the sliders it already hosts.)
 fn route_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    // v254 (§ 7 amendment): the nowhere choice — selected exactly while
+    // the destination set is empty, one click clears everything. Listed
+    // FIRST (§ 10: Master first among destinations; None is the absence
+    // of destinations, not one).
+    let none_on = !app.trk_route_master[t] && app.trk_route[t] == 0;
+    let nr = ui
+        .selectable_label(none_on, "None")
+        .on_hover_text(if none_on {
+            "destination: none \u{b7} the track feeds no master and no \
+             bus \u{b7} currently ON \u{b7} click changes nothing"
+        } else {
+            "clears ALL destinations \u{b7} the track becomes inaudible \
+             (feeds no master, no bus) \u{b7} click routes nowhere"
+        });
+    if nr.clicked() {
+        app.route_clear(t);
+    }
+    ui.separator();
     let m_on = app.trk_route_master[t];
     let mr = ui
         .selectable_label(m_on, "Master")
@@ -78206,26 +78242,29 @@ mod tests {
         assert!(!galley_centers(&mut app, &ctx, "R1", true).is_empty(), "badge follows |set|=1");
     }
 
-    /// R3 (§ 7): removing the LAST destination is refused — state
-    /// untouched, refusal echoes.
+    /// R3 (§ 7, RETARGETED v254 — the never-empty refusal is REVOKED):
+    /// removing the LAST destination is ALLOWED — the set empties to
+    /// nowhere, the echo names the change, and the engine rides the seam
+    /// (the old body asserted the refusal + untouched state; docs
+    /// § 7 amendment, card t_a990da43).
     #[test]
-    fn v197_route_never_empty_refusal() {
-        let (mut app, ctx) = v197_mix("v197refuse");
+    fn v197_route_deselect_all_allowed() {
+        let (mut app, ctx) = v197_mix("v197deselect");
         v197_open(&mut app, &ctx, 0);
         let p = galley_at_last(&mut app, &ctx, "Master").expect("popup lists Master");
         click_pt(&mut app, &ctx, p.center());
-        assert!(app.trk_route_master[0], "the refusal changed nothing");
-        assert_eq!(app.trk_route[0], 0);
-        assert_eq!(app.status, "route 1: can't remove the last destination");
-        assert!(app.backend.engine.track_route_master(0), "engine untouched by the refusal");
-        // After a bus is on, master-off becomes allowed (the refusal is
-        // only for the LAST entry).
-        let p = galley_at_last(&mut app, &ctx, "Track 3").expect("popup still open");
-        click_pt(&mut app, &ctx, p.center());
+        assert!(!app.trk_route_master[0], "the last entry toggles OFF (v254 § 7)");
+        assert_eq!(app.trk_route[0], 0, "nowhere: empty mask too");
+        assert_eq!(app.status, "route 1 \u{2192} master off");
+        assert!(
+            !app.backend.engine.track_route_master(0) && app.backend.engine.track_route(0) == 0,
+            "the engine stores the nowhere set — no re-arming normalization"
+        );
+        // A re-click restores {MASTER}: the toggle is freely reversible.
         let p = galley_at_last(&mut app, &ctx, "Master").expect("popup still open");
         click_pt(&mut app, &ctx, p.center());
-        assert!(!app.trk_route_master[0], "master-off allowed once a bus remains");
-        assert_eq!(app.status, "route 1 \u{2192} master off");
+        assert!(app.trk_route_master[0], "master back on");
+        assert_eq!(app.status, "route 1 \u{2192} master on");
     }
 
     /// R4 (§ 6.2): a candidate that would close a loop is DISABLED and
@@ -78401,7 +78440,8 @@ mod tests {
     /// Layout contract (RETARGETED v218 MIX-DENSE): the fold tiers are
     /// GONE — the docked strip shows the full Route control at EVERY
     /// height (152 / 126 / the 96pt defaults), and the 96pt floor strip's
-    /// control is the REAL one (never-empty refusal proves the seam).
+    /// control is the REAL one (the v254 permissive last-toggle proves
+    /// the seam wiring).
     #[test]
     fn v197_strip_heights_fold_route() {
         let mut app = headless_app("v197fold");
@@ -78441,16 +78481,15 @@ mod tests {
         }
         let m = galley_at_last(&mut app, &ctx, "Master").expect("floor strip opens the route popup");
         click_pt(&mut app, &ctx, m.center());
-        assert_eq!(
-            app.status,
-            "route 3: can't remove the last destination",
-            "the 96pt floor strip is the REAL control"
-        );
+        // v254 § 7: no refusal exists — the real control toggles the last
+        // destination OFF (that is what proves this strip's seam wiring).
+        assert_eq!(app.status, "route 3 \u{2192} master off", "the 96pt floor strip is the REAL control");
+        assert!(!app.trk_route_master[2], "nowhere set stored via the floor strip's control");
     }
 
     /// (RETARGETED v218): the mid-height strip carries the full Route
     /// control — no compact tier exists anymore. Clicking it opens the
-    /// same popup; the never-empty refusal echo proves the wiring.
+    /// same popup; the v254 permissive master-off echo proves the wiring.
     #[test]
     fn v197_strip_compact_button() {
         let mut app = headless_app("v197compact");
@@ -78482,8 +78521,95 @@ mod tests {
         }
         let m = galley_at_last(&mut app, &ctx, "Master").expect("Route opens the route popup");
         click_pt(&mut app, &ctx, m.center());
-        assert_eq!(app.status, "route 2: can't remove the last destination");
-        assert!(app.trk_route_master[1], "refusal changed nothing");
+        // v254 § 7 (RETARGETED): the refusal is gone — the last toggle
+        // lands, proving the popup -> seam wiring.
+        assert_eq!(app.status, "route 2 \u{2192} master off");
+        assert!(!app.trk_route_master[1], "nowhere set stored (permissive law)");
+    }
+
+    // ============ v254 (ROUTE-NOWHERE, card t_a990da43) =================
+    // § 7 amendment: the empty destination set ("None") is legal. The
+    // pins own the popup surface (None row, R0 badge, permissive
+    // toggling) and the persistence story (empty row round-trip vs the
+    // legacy absent-row default). Engine/audio laws: audio::tests
+    // v254_* pins; loader core: routing.rs v254_* unit pins.
+
+    /// § 10: the `None` row — one click clears ALL destinations; the row
+    /// is selected exactly while the set is empty; the nowhere set wears
+    /// the R0 badge (the badge law: non-default); a no-op None click
+    /// echoes nothing; a destination click exits nowhere.
+    #[test]
+    fn v254_route_none_row_deselects() {
+        let (mut app, ctx) = v197_mix("v254none");
+        v197_open(&mut app, &ctx, 0);
+        // Put the set in a two-entry state first so the clear is observable.
+        let p = galley_at_last(&mut app, &ctx, "Track 2").expect("popup lists Track 2");
+        click_pt(&mut app, &ctx, p.center());
+        assert_eq!(app.status, "route 1 \u{2192} track 2 on");
+        let p = galley_at_last(&mut app, &ctx, "None").expect("popup lists None");
+        click_pt(&mut app, &ctx, p.center());
+        assert!(!app.trk_route_master[0] && app.trk_route[0] == 0, "None cleared everything");
+        assert_eq!(app.status, "route 1 \u{2192} None");
+        assert!(!app.backend.engine.track_route_master(0), "engine rides the clear");
+        // The R0 badge paints (§ 10: nowhere is non-default, and 0 is a
+        // count like any other — route_badge computes it for free).
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!galley_centers(&mut app, &ctx, "R0", true).is_empty(), "badge R0 marks nowhere");
+        // No-op None click: already nowhere -> nothing changes, nothing
+        // echoes (ts-018: no state change, no status line).
+        let p = galley_at_last(&mut app, &ctx, "None").expect("popup still open");
+        click_pt(&mut app, &ctx, p.center());
+        assert_eq!(app.status, "route 1 \u{2192} None", "the no-op echoed nothing");
+        // A destination click exits nowhere (plain toggle law).
+        let p = galley_at_last(&mut app, &ctx, "Master").expect("popup still open");
+        click_pt(&mut app, &ctx, p.center());
+        assert!(app.trk_route_master[0], "a Master click exits nowhere");
+        assert_eq!(app.status, "route 1 \u{2192} master on");
+    }
+
+    /// R3: the nowhere row survives the REAL project round trip — save
+    /// writes `[]` for the nowhere track (untouched siblings keep [255]),
+    /// a fresh app loads nowhere (mirror + engine + badge), and a file
+    /// WITHOUT rows (legacy) still loads every track master-on — row
+    /// presence is the legacy switch (§ 7/§ 8).
+    #[test]
+    fn v254_route_nowhere_persists() {
+        let (mut app, ctx) = v197_mix("v254save");
+        v197_open(&mut app, &ctx, 0);
+        let p = galley_at_last(&mut app, &ctx, "None").expect("popup lists None");
+        click_pt(&mut app, &ctx, p.center());
+        assert_eq!(app.status, "route 1 \u{2192} None");
+        let pr = app.build_project("v254p".into());
+        assert_eq!(pr.track_routes[0], Vec::<u8>::new(), "nowhere saves as the empty row");
+        assert_eq!(pr.track_routes[3], vec![255u8], "untouched sibling still saves [255]");
+        let dir = std::env::temp_dir().join("sp-uity-v254save");
+        let pth = crate::project::project_path(&dir, "v254p");
+        crate::project::save(&pth, &pr).expect("project save");
+        drop(app);
+        let pr2 = crate::project::load(&pth).expect("project load");
+        let (mut app2, ctx2) = v197_mix("v254save2");
+        app2.apply_load(&dir, &pr2, &LoadSel::all());
+        for _ in 0..3 {
+            frame(&mut app2, &ctx2, vec![]);
+        }
+        assert!(!app2.trk_route_master[0] && app2.trk_route[0] == 0, "nowhere survived reload");
+        assert!(
+            !app2.backend.engine.track_route_master(0) && app2.backend.engine.track_route(0) == 0,
+            "engine re-seeded nowhere"
+        );
+        assert!(!app2.backend.engine.routes_all_master(), "the nowhere row keeps the fast path off");
+        assert!(!galley_centers(&mut app2, &ctx2, "R0", true).is_empty(), "badge R0 re-appears");
+        // Legacy guard (the § 7 switch, pinned for the v254 series):
+        // rows ABSENT from the file default to {MASTER} — never silence.
+        let (mut app3, ctx3) = v197_mix("v254save3");
+        let mut pr3 = pr2.clone();
+        pr3.track_routes = Vec::new();
+        app3.apply_load(&dir, &pr3, &LoadSel::all());
+        frame(&mut app3, &ctx3, vec![]);
+        assert!(app3.trk_route_master.iter().all(|m| *m), "legacy file = every track master-on");
+        assert!(app3.trk_route.iter().all(|m| *m == 0));
     }
 
     // ============ v198 (SAMP-LP-4, card t_38df95b4) =====================

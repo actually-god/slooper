@@ -598,9 +598,20 @@ fn v197_mcp_mixer_route() {
     structured(&mut app, "mixer.set", json!({"track":0,"control":"route","value":[2]}));
     assert_eq!(app.trk_route[0], 1u128 << 2);
     assert!(!app.trk_route_master[0], "master off + bus stays off");
-    // ...and [] normalizes to master-only (the seam's never-empty law).
-    structured(&mut app, "mixer.set", json!({"track":0,"control":"route","value":[]}));
-    assert!(app.trk_route_master[0], "empty set becomes {{MASTER}}, never silent");
+    // ...and v254 (§ 7 amendment, card t_a990da43): the empty array is
+    // NOWHERE — legal, silent, persisted (pre-v254 it normalized to
+    // master-only, "never silent").
+    let s = structured(&mut app, "mixer.set", json!({"track":0,"control":"route","value":[]}));
+    assert_eq!(s["row"]["route_master"], json!(false), "v254: [] = nowhere");
+    assert_eq!(s["row"]["route_tracks"], json!([]));
+    assert!(!app.trk_route_master[0] && app.trk_route[0] == 0, "mirror stores nowhere");
+    assert!(
+        !app.backend.engine.track_route_master(0) && app.backend.engine.track_route(0) == 0,
+        "the seam stores nowhere — no re-arming normalization"
+    );
+    // Freely reversible through the same seam:
+    structured(&mut app, "mixer.set", json!({"track":0,"control":"route","value":[255]}));
+    assert!(app.trk_route_master[0], "master restored via the same seam");
     // Refusals change nothing: self, out-of-range, cycle (§ 6.2 edit-time).
     let e = is_error(&mut app, "mixer.set", json!({"track":3,"control":"route","value":[3]}));
     assert_eq!(e["error"], "out_of_range");
