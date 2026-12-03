@@ -2182,21 +2182,23 @@ impl Engine {
             | self.route_lo[i].load(Ordering::Relaxed) as u128
     }
 
-    /// v186: is track `i` routed to the master out? (default true; the
-    /// never-empty law § 7.)
+    /// v186: is track `i` routed to the master out? (default true; a
+    /// master-off track with an empty mask is "nowhere" — legal since
+    /// the v254 § 7 amendment.)
     pub fn track_route_master(&self, i: usize) -> bool {
         self.route_master[i].load(Ordering::Relaxed) != 0
     }
 
     /// v186: set track `i`'s destination set — applies from the next audio
-    /// block (like every engine control setter; the RT re-materializes on the
-    /// `route_gen` bump). Laws enforced HERE so no caller can store an
-    /// illegal set: the self bit is cleared (a track never routes to itself —
-    /// `set_sc_send` precedent) and the set is never emptied (§ 7): clearing
-    /// MASTER with no track destinations re-enables MASTER.
+    /// block (like every engine control setter; the RT re-materializes on
+    /// the `route_gen` bump). Laws enforced HERE so no caller can store an
+    /// illegal set: the self bit is cleared (a track never routes to itself
+    /// — `set_sc_send` precedent). v254 (§ 7 amendment): the never-empty
+    /// normalization is GONE — `mask == 0, master == false` stores as-is
+    /// and means nowhere (the channel is inaudible; its SC sends stay a
+    /// separate graph, docs/SIDECHAIN.md).
     pub fn set_track_route(&self, i: usize, mask: u128, master: bool) {
         let m = mask & !(1u128 << i);
-        let master = master || m == 0;
         self.route_lo[i].store(m as u64, Ordering::Relaxed);
         self.route_hi[i].store((m >> 64) as u64, Ordering::Relaxed);
         self.route_master[i].store(master as u8, Ordering::Relaxed);
@@ -3156,7 +3158,14 @@ impl Engine {
             // streaming pass, unchanged math, for everything OUTSIDE the
             // routing graph's involved set.
             for t in targets {
-                if is_rt_node[t] {
+                // v254 (§ 7): the streaming fallback is for MASTER-routed
+                // tracks only. A nowhere node (mask 0, master OFF) has no
+                // edges, so the graph never marks it topo-involved —
+                // without the second leg below it would take the
+                // historical master-only path and LEAK material into an
+                // export the speakers cannot hear (nowhere is silent on
+                // every path, full and single-track/stem alike).
+                if is_rt_node[t] || !rt_master[t] {
                     continue;
                 }
                 let (pgl, pgr) = pan_gains(self.loop_pan(t));
@@ -11401,9 +11410,11 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     }
 
     #[test]
-    fn v186_rt_setter_clears_self_and_never_empty() {
-        // R1/R4 § 5+§ 7: self bit always cleared; clearing MASTER with no
-        // track destinations re-enables MASTER (set never empty).
+    fn v186_rt_setter_clears_self_and_allows_nowhere() {
+        // R1/R4 § 5 + § 7. RETARGETED v254 (§ 7 amendment, card
+        // t_a990da43): the never-empty normalization is REVOKED —
+        // (mask 0, master off) stores as nowhere. The self bit stays
+        // cleared.
         let e = Engine::new();
         assert!(e.track_route_master(9) && e.track_route(9) == 0, "default {{MASTER}}");
         e.set_track_route(9, (1 << 9) | (1 << 20), false);
@@ -11411,9 +11422,79 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert!(!e.track_route_master(9), "bus-only set is supported");
         assert!(!e.routes_all_master(), "bus-only state flips the verdict");
         e.set_track_route(9, 1 << 9, false);
-        assert!(e.track_route_master(9), "never-empty law re-arms MASTER");
-        assert_eq!(e.track_route(9), 0);
+        assert_eq!(e.track_route(9), 0, "self-only mask empties the mask");
+        assert!(!e.track_route_master(9), "v254 § 7: MASTER is NOT re-armed");
+        assert!(!e.routes_all_master(), "a nowhere set keeps the fast path OFF");
+        e.set_track_route(9, 0, true);
+        assert!(e.track_route_master(9), "explicit {{MASTER}} restores the default");
         assert!(e.routes_all_master(), "back to explicit {{MASTER}} = fast");
+    }
+
+    #[test]
+    fn v254_nowhere_silent_in_master_and_restore_bit_exact() {
+        // Card AC (docs/MIXER-ROUTING.md § 7 amendment): deselect ALL
+        // destinations -> the channel feeds nothing (silent master, live
+        // RT path); re-enabling {MASTER} restores the untouched stream
+        // BIT-EXACTLY (§ 4.5 fast-path law survives the excursion).
+        let (e, n) = v186_engine();
+        let base = v186_capture(&e, n);
+        assert!(base[700].abs() > 0.05, "tone must ride the master (got {})", base[700]);
+        e.set_track_route(0, 0, false); // nowhere (v254 § 7)
+        assert!(!e.routes_all_master(), "nowhere must NOT be swallowed by the fast path");
+        assert!(!e.track_route_master(0) && e.track_route(0) == 0, "setter stores the empty set");
+        let off = v186_capture(&e, n);
+        assert!(
+            off[700] == 0.0 && off[900] == 0.0,
+            "a nowhere channel must be silent at the master (got {} {})",
+            off[700],
+            off[900]
+        );
+        e.set_track_route(0, 0, true); // re-enable {MASTER}
+        assert!(e.routes_all_master(), "explicit {{MASTER}} returns to the fast path");
+        let back = v186_capture(&e, n);
+        assert_eq!(
+            v186_bits(&base),
+            v186_bits(&back),
+            "re-enabling {{MASTER}} must restore today's audio bit-exact"
+        );
+    }
+
+    #[test]
+    fn v254_export_nowhere_leaks_nothing() {
+        // Export-speakers-agreement under the v254 law: a nowhere track
+        // is silent on EVERY render path. (a) full export, (b) its STEM
+        // (single-track export = what the track adds to the mix — and
+        // nowhere adds nothing), (c) material routed INTO a nowhere bus,
+        // and (d) restoring both tracks to {MASTER} returns the
+        // untouched export bit-for-bit. Pre-fix (v253 tree) (a) leaked:
+        // the nowhere node has no edges, so the routing graph never
+        // marked it involved and the historical streaming fallback
+        // rendered it into `out`.
+        let silent = |r: Option<Vec<f32>>| -> bool {
+            match r {
+                None => true,
+                Some(b) => !b.iter().any(|v| v.abs() > 1e-9),
+            }
+        };
+        let (e, n) = v186_engine();
+        let base = e.render_tracks(None, n).expect("export audible");
+        assert!(base.iter().any(|v| v.abs() > 0.05), "baseline export audible");
+        e.set_track_route(0, 0, false); // nowhere
+        assert!(silent(e.render_tracks(None, n)), "nowhere full export must be silent");
+        assert!(silent(e.render_tracks(Some(0), n)), "nowhere STEM export must be silent");
+        // Nowhere DEAD-END BUS: 0 -> {1} (sender master OFF), bus 1
+        // nowhere: the chain runs over the sum (§ 4.3) and folds nowhere.
+        e.set_track_route(0, 1 << 1, false);
+        e.set_track_route(1, 0, false);
+        assert!(
+            silent(e.render_tracks(None, n)),
+            "material routed into a nowhere bus must not leak into the export"
+        );
+        // (d) restore {MASTER} — bit-exact vs the untouched export.
+        e.set_track_route(0, 0, true);
+        e.set_track_route(1, 0, true);
+        let back = e.render_tracks(None, n).expect("restored export");
+        assert_eq!(v186_bits(&base), v186_bits(&back), "restored export bit-exact (§ 4.5)");
     }
 
     #[test]
