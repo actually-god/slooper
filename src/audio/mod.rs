@@ -11683,9 +11683,9 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let g = routing::RouteGraph::build(&mask, &master, &mut dsts);
         assert_eq!(g.n_topo, 2);
         let mut off_hit = false;
-        for t in 0..MAX_LOOPS {
+        for (t, r) in recv.iter_mut().enumerate() {
             if g.has_in[t] {
-                recv[t] = true;
+                *r = true;
                 assert_eq!(t, 42);
                 off_hit = true;
             }
@@ -12191,8 +12191,19 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             "rig must duck first: {}",
             base[1200]
         );
-        // The full v186 route matrix: senders bus to 60, 60 -> master,
-        // the consumer re-routed bus-only then back, plus a dense sweep.
+        // The route matrix, RETARGETED by v253 (§ 4.1/§ 9): sweep = keys ->
+        // 60 (master OFF), 60 -> master, consumer 1 bus-only -> 61, 61 ->
+        // master (the v186 "nowhere = master" law forces that edge anyway:
+        // `set_route(i, 0, false)` normalizes to master). Under the OLD
+        // post-FX tap this mix was bit-identical to the base (61 merely
+        // re-folded 1's ducked pair). Under the v253 pre-chain tap 61 now
+        // carries 1's RAW signal — so the pin's decomposition proof moves
+        // to the new law: with 1's own master edge ADDED, the master must
+        // be per-sample bit-exactly `own (the base duck — proving the § 9
+        // SC feed survived route churn) + bus (the raw copy)` — in steady
+        // state (block 0 excluded: the fresh-Proc amp_env seed plays the
+        // muted keys once via v32 R7's hold, with different summation
+        // associativity, in BOTH captures — a pre-existing law window).
         for s in V189_B1 {
             e.set_track_route(s, 1 << 60, false);
         }
@@ -12200,10 +12211,23 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         e.set_track_route(1, 1 << 61, false);
         e.set_track_route(61, 0, true);
         let routed = v117_run_blocks(&mut v117_proc(&e), n, 512);
-        assert_eq!(
-            v186_bits(&base),
-            v186_bits(&routed),
-            "mixer routing moved a per-slot sidechain feed (THE BUG)"
+        e.set_track_route(1, 1 << 61, true); // own master edge ADDED
+        let both = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        for k in 512..n {
+            assert_eq!(
+                v186_bits(&[both[k]])[0],
+                v186_bits(&[base[k] + routed[k]])[0],
+                "v253 § 4.1 decomposition at {k}: master must be exactly \
+                 the own ducked fold + the raw bus fold — any deviation \
+                 means route churn moved the per-slot SC feed (THE BUG) \
+                 or the edge fired twice"
+            );
+        }
+        assert!(
+            (base[1200] - 0.55).abs() < 0.02 && routed[1200] > 0.9,
+            "law shape: base ducked ({}) vs raw bus copy ({})",
+            base[1200],
+            routed[1200]
         );
         for t in 0..MAX_LOOPS {
             e.set_track_route(t, 0, true);
