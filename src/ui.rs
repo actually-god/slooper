@@ -38764,10 +38764,11 @@ mod tests {
     #[test]
     fn shortcut_table_matches_actions() {
         assert_eq!(SHORTCUT_DEFAULTS.len(), N_ACTIONS);
-        // 121 historical + 16 appended `MidiRec` slots + 1 appended v32
-        // `VolMaster` + 14 appended v210 edit-command slots (action tables
-        // are appended-only: save files address slots by index).
-        assert_eq!(N_ACTIONS, 152);
+        // 104 = 88 global + 16 appended `MidiRec` slots + v32 `VolMaster`
+        // + 14 appended v210 edit-command slots − 48 v255-retired per-track
+        // knob actions (card t_56670810; action tables are appended-only:
+        // save files address slots by index, legacy widths migrate).
+        assert_eq!(N_ACTIONS, 104);
         // Space is the global transport toggle; knob slots are never keyed.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
@@ -38777,12 +38778,13 @@ mod tests {
         // goto-edge slots (Home/End); knob slots stay unkeyed. v210
         // (card t_7f56fc97) adds exactly one more: SplitSelection ships
         // S — the key the app always honored hardcoded, now a slot row.
+        // v255: those three moved 138/139/140 -> 90/91/92.
         let keyed: Vec<usize> = (73..N_ACTIONS)
             .filter(|i| SHORTCUT_DEFAULTS[*i].is_some())
             .collect();
         assert_eq!(
             keyed,
-            vec![138, 139, 140],
+            vec![90, 91, 92],
             "only GotoStart/GotoEnd/SplitSelection are keyed at/beyond 73"
         );
         // Every default key is unique (learn mode enforces the same).
