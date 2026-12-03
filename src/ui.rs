@@ -3715,7 +3715,7 @@ impl App {
             }
             self.save_config();
             self.status = format!(
-                "bound knob {} \u{2192} {} (raw {}..{})",
+                "bound knob {} > {} (raw {}..{})",
                 axis,
                 crate::automation::describe_target(&target),
                 kl.lo,
@@ -4006,7 +4006,7 @@ impl App {
                             self.learning_slot = None;
                             self.save_config();
                             self.status = format!(
-                                "bound key {} \u{2192} {}",
+                                "bound key {} > {}",
                                 key_display(k),
                                 MidiAction::ALL[slot].label()
                             );
@@ -4405,7 +4405,7 @@ impl App {
             self.route_anchor = Some((t, slot));
         }
         self.status = format!(
-            "route {} \u{2192} {} {}",
+            "route {} > {} {}",
             t + 1,
             names.join(" + "),
             if turning_off {
@@ -4429,7 +4429,7 @@ impl App {
             return;
         }
         self.set_track_route(t, 0, false);
-        self.status = format!("route {} \u{2192} None", t + 1);
+        self.status = format!("route {} > None", t + 1);
     }
 
     /// Rebuild loop `i`'s live effect chain from its window rows and hand it
@@ -5096,7 +5096,7 @@ impl App {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         match entry.load_preset_file(path) {
-            Ok(()) => self.status = format!("preset \u{2192} \u{201c}{shown}\u{201d} (live)"),
+            Ok(()) => self.status = format!("preset > \u{201c}{shown}\u{201d} (live)"),
             Err(e) => self.status = format!("preset load FAILED: {e}"),
         }
     }
@@ -5594,7 +5594,7 @@ impl App {
                         l.location.as_deref(),
                         l.load_key.as_deref(),
                     ) {
-                        Ok(()) => self.status = format!("preset \u{2192} \u{201c}{nm}\u{201d} (live)"),
+                        Ok(()) => self.status = format!("preset > \u{201c}{nm}\u{201d} (live)"),
                         Err(e) => self.status = format!("preset load FAILED: {e}"),
                     }
                 }
@@ -5667,7 +5667,7 @@ impl App {
                     if rr.drag_stopped_by(egui::PointerButton::Primary)
                         || (!rr.dragged() && rr.changed())
                     {
-                        echo = Some(format!("{} \u{2192} {} (live)", d.name, out.readout));
+                        echo = Some(format!("{} > {} (live)", d.name, out.readout));
                     }
                 }
                 // v82: honesty footers — an empty filtered list and a
@@ -5711,7 +5711,7 @@ impl App {
         if let Some(i) = pick_prog {
             let nm = self.params_programs.get(i).cloned().unwrap_or_default();
             if entry.select_program(i) {
-                self.status = format!("program \u{2192} \u{201c}{nm}\u{201d} (live)");
+                self.status = format!("program > \u{201c}{nm}\u{201d} (live)");
                 // v62: persist where the plugin ACTUALLY landed — save
                 // also reads the live entry, but the row/table is the
                 // fallback for never-opened rows and the template path.
@@ -6495,7 +6495,7 @@ impl App {
         self.goto_what = what;
         self.backend.cmd(Cmd::Seek { pos });
         self.status = format!(
-            "playhead \u{2192} {} of {} ({pos})",
+            "playhead > {} of {} ({pos})",
             if to_start { "start" } else { "end" },
             what
         );
@@ -9049,7 +9049,7 @@ impl App {
                 });
                 ui.separator();
                 ui.label(format!(
-                    "source {:.2} s \u{2192} {:.2} s \u{b7} \u{d7}{:.2} \u{b7} {:+.0} ct",
+                    "source {:.2} s > {:.2} s \u{b7} \u{d7}{:.2} \u{b7} {:+.0} ct",
                     src_len as f64 / sr,
                     out_len as f64 / sr,
                     ed.stretch,
@@ -9131,7 +9131,7 @@ impl App {
                     || (ed.bend_end_cents - cur.bend_end_cents).abs() > 1e-6
                 {
                     v.push(format!(
-                        "bend {:+.0}\u{2192}{:+.0} ct",
+                        "bend {:+.0}\u{2013}{:+.0} ct",
                         ed.bend_start_cents, ed.bend_end_cents
                     ));
                 }
@@ -10056,7 +10056,7 @@ impl App {
         self.push_project();
         self.save_config();
         self.status = format!(
-            "track {}: automation take on {} \u{2192} clip \u{201c}{name}\u{201d} (lane {})",
+            "track {}: automation take on {} > clip \u{201c}{name}\u{201d} (lane {})",
             i + 1,
             crate::automation::describe_target(&target),
             lane + 1
@@ -11006,11 +11006,27 @@ impl App {
                                                         .small(),
                                                 );
                                                 if sel {
-                                                    ui.label(
-                                                        RichText::new("\u{25c0}")
-                                                            .small()
-                                                            .color(COL_AMBER_SEL),
+                                                    // v255 (glyph-honesty): the selection marker was
+                                                    // a `◀` label - the font stack paints it as
+                                                    // TOFU, so the visible-selected-state law drew
+                                                    // nothing. Vector triangle (kit doctrine:
+                                                    // draw vector icons, never assume coverage).
+                                                    let (mr, _) = ui.allocate_exact_size(
+                                                        egui::vec2(7.0, 10.0),
+                                                        egui::Sense::hover(),
                                                     );
+                                                    ui.painter().add(egui::Shape::convex_polygon(
+                                                        vec![
+                                                            egui::pos2(mr.max.x, mr.min.y),
+                                                            egui::pos2(mr.max.x, mr.max.y),
+                                                            egui::pos2(
+                                                                mr.min.x,
+                                                                (mr.min.y + mr.max.y) * 0.5,
+                                                            ),
+                                                        ],
+                                                        egui::Stroke::NONE,
+                                                        COL_AMBER_SEL,
+                                                    ));
                                                 }
                                             })
                                             .response
@@ -11901,7 +11917,7 @@ impl App {
                     };
                     nresp.on_hover_text(tip);
                     if ui
-                        .add(egui::Button::new("\u{25b6}").min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)))
+                        .add(egui::Button::new("\u{266a}").min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)))
                         .on_hover_text("Audition this pad")
                         .clicked()
                     {
@@ -11935,7 +11951,7 @@ impl App {
                             egui::Color32::from_rgb(90 + v / 2, 55 + v / 4, 55)
                         };
                         let mut b = egui::Button::new(
-                            egui::RichText::new(if v == 0 { " " } else { "\u{25cf}" }).color(
+                            egui::RichText::new(if v == 0 { " " } else { "\u{25a0}" }).color(
                                 if v == 0 {
                                     COL_PAD_DOT
                                 } else {
@@ -12181,7 +12197,7 @@ impl App {
                                     // with BOTH names and says what
                                     // happened to the node values.
                                     self.status = format!(
-                                        "automation target \u{2192} {label} \u{b7} {id} \u{b7} curve rescaled"
+                                        "automation target > {label} \u{b7} {id} \u{b7} curve rescaled"
                                     );
                                 }
                             }
@@ -12696,7 +12712,7 @@ impl App {
                         _ => "rush",
                     };
                     self.status = format!(
-                        "automation: segment into node #{} \u{2192} {shape} \u{b7} {id}",
+                        "automation: segment into node #{} > {shape} \u{b7} {id}",
                         idx + 1,
                         id = ed.target
                     );
@@ -13044,10 +13060,9 @@ impl App {
         self.rack_rescan(0);
         self.push_project();
         self.status = format!(
-            "automation \u{201c}{name}\u{201d} \u{2192} track {} lane {} \u{b7} {} on the clip edits it",
+            "automation \u{201c}{name}\u{201d} > track {} lane {} \u{b7} AUTO on the clip edits it",
             track + 1,
             lane + 1,
-            "\u{270e}"
         );
     }
 
@@ -14043,13 +14058,13 @@ impl App {
                     vel_trimmed = true;
                     self.status = if targets.len() > 1 {
                         format!(
-                            "velocity of {} selected notes \u{2192} {}",
+                            "velocity of {} selected notes > {}",
                             targets.len(),
                             last
                         )
                     } else {
                         format!(
-                            "velocity \u{b7} {} \u{2192} {}",
+                            "velocity \u{b7} {} > {}",
                             note_name(roll.pat.notes[i].note),
                             last
                         )
@@ -14700,7 +14715,7 @@ impl App {
                         g.t1 = g.t0 + 1;
                     }
                     self.status = format!(
-                        "glide {:+.1}\u{2192}{:+.1} st \u{b7} curve {:+}",
+                        "glide {:+.1}\u{2013}{:+.1} st \u{b7} curve {:+}",
                         g.v0, g.v1, g.curve as i32
                     );
                     roll.pat.bake_bends();
@@ -16830,7 +16845,7 @@ impl App {
         self.rack_rescan(0);
         self.push_project();
         self.status = format!(
-            "piano roll: saved \u{201c}{name}\u{201d} \u{2192} track {}, lane {}",
+            "piano roll: saved \u{201c}{name}\u{201d} > track {}, lane {}",
             track + 1,
             lane + 1
         );
@@ -18307,7 +18322,7 @@ impl App {
                     }
                     if let Some(nn) = moved_to.take() {
                         self.status =
-                            format!("sampler map: #{} root \u{2192} {}", i + 1, note_name(nn));
+                            format!("sampler map: #{} root > {}", i + 1, note_name(nn));
                     }
                 }
                 // v90: the lane strip is a rack-drop target. Hover sense
@@ -18350,7 +18365,7 @@ impl App {
                         s.asset = sp;
                         self.push_sampler_map(t);
                         self.save_config();
-                        self.status = format!("sampler map: #{} \u{2192} {}", i + 1, nm);
+                        self.status = format!("sampler map: #{} > {}", i + 1, nm);
                     }
                 }
             }
@@ -18524,7 +18539,7 @@ impl App {
                         // v178 (TS-023): key-click retarget echoes the
                         // same "#N root -> note" line the block drag uses.
                         me.status =
-                            format!("sampler map: #{} root \u{2192} {}", i + 1, note_name(note));
+                            format!("sampler map: #{} root > {}", i + 1, note_name(note));
                     }
                 }
                 me.smap_audition(t, note);
@@ -19012,7 +19027,7 @@ impl App {
                         }
                         if ui
                             .add(
-                                egui::Button::new("\u{25b6}")
+                                egui::Button::new("\u{266a}")
                                     .min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)),
                             )
                             .on_hover_text("Audition this pad")
@@ -19164,7 +19179,7 @@ impl App {
                         }
                         if ui
                             .add(
-                                egui::Button::new(if kit[p].muted { "m" } else { "\u{25cf}" })
+                                egui::Button::new(if kit[p].muted { "m" } else { "\u{00b7}" })
                                     .min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)),
                             )
                             .on_hover_text("Mute pad")
@@ -19172,7 +19187,7 @@ impl App {
                         {
                             kit[p].muted = !kit[p].muted;
                             kit_changed = true;
-                            // v178 (TS-023): a ●→m flip on one row of up to
+                            // v178 (TS-023): a ·→m flip on one row of up to
                             // 16 is easy to miss — echo which pad changed.
                             self.status = format!(
                                 "drum kit: pad {} {} \u{b7} {}",
@@ -19183,7 +19198,7 @@ impl App {
                         }
                         if ui
                             .add(
-                                egui::Button::new("\u{2715}")
+                                egui::Button::new("\u{00d7}")
                                     .min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)),
                             )
                             .on_hover_text("Remove this pad")
@@ -20347,7 +20362,7 @@ impl App {
             self.rack_rescan(0);
             self.push_project();
             self.status =
-                format!("merged MIDI \u{2192} \u{201c}{name}\u{201d} (both originals kept)");
+                format!("merged MIDI > \u{201c}{name}\u{201d} (both originals kept)");
         } else if pat_a.is_none() && pat_b.is_none() {
             let mixed: Arc<[f32]> =
                 Arc::from(crate::assets::mix_audio(&data_a, &data_b).into_boxed_slice());
@@ -20394,7 +20409,7 @@ impl App {
             self.rack_rescan(0);
             self.push_project();
             self.status =
-                format!("merged audio \u{2192} \u{201c}{name}\u{201d} (both originals kept)");
+                format!("merged audio > \u{201c}{name}\u{201d} (both originals kept)");
         } else {
             self.status = "merge: same kind only (audio+audio or MIDI+MIDI)".into();
         }
@@ -22130,7 +22145,7 @@ impl App {
                             }
                             self.save_config();
                             self.status = format!(
-                                "bound switch {} \u{2192} {}",
+                                "bound switch {} > {}",
                                 bind.label(),
                                 crate::automation::describe_target(&target)
                             );
@@ -27583,7 +27598,7 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
     egui::ComboBox::from_id_salt("vb_target")
         // Prefixed so the rack's combo never impersonates the
         // manager's own target readout (galley-matching pins).
-        .selected_text(format!("bind to \u{2192} {cur}"))
+        .selected_text(format!("bind to > {cur}"))
         .width(210.0)
         .show_ui(ui, |ui| {
             for (id, label) in shown.iter() {
@@ -27645,13 +27660,13 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
         // source control → target, which track, and how the control's
         // travel maps — the old generic hover said only "in project".
         ui.label(format!(
-            "{} \u{2192} T{} {}{tail}",
+            "{} > T{} {}{tail}",
             vb.bind.label(),
             vb.track + 1,
             lbl
         ))
         .on_hover_text(format!(
-            "{} \u{2192} {} on track {} \u{b7} {} \u{b7} bound in this \
+            "{} > {} on track {} \u{b7} {} \u{b7} bound in this \
              project; travels with the project file",
             vb.bind.label(),
             lbl,
@@ -27680,7 +27695,7 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
                 learn = Some(i);
             }
             if ui
-                .small_button("\u{2715}")
+                .small_button("\u{00d7}")
                 .on_hover_text("remove this binding \u{b7} the status line names what left")
                 .clicked()
             {
@@ -28149,7 +28164,7 @@ fn rack_file_row(
                 )
                 .on_hover_text(
                     "sample edit active \u{b7} saved with the project \
-                     \u{b7} right-click the row \u{2192} Edit sample to \
+                     \u{b7} right-click the row > Edit sample to \
                      adjust or reset",
                 );
             }
@@ -28706,7 +28721,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 .clicked()
                             {
                                 app.status = format!(
-                                    "recordings \u{2192} {}",
+                                    "recordings > {}",
                                     app.set_record_target(&path)
                                 );
                                 ui.close();
@@ -28716,7 +28731,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                             {
                                 app.record_target.clear();
                                 app.save_config();
-                                app.status = "recordings \u{2192} primary folder (default)".into();
+                                app.status = "recordings > primary folder (default)".into();
                                 ui.close();
                             }
                         });
@@ -28824,7 +28839,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         // ASCII +/- only (tofu trap).
                                         RichText::new(format!(
                                             "{}{} {} ({}){}",
-                                            if child { "\u{2514} " } else { "" },
+                                            if child { "\u{00b7} " } else { "" },
                                             if open { "-" } else { "+" },
                                             label,
                                             n,
@@ -28965,7 +28980,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                             .to_string_lossy()
                                             .into_owned();
                                         app.status = format!(
-                                            "recordings \u{2192} {}",
+                                            "recordings > {}",
                                             app.set_record_target(&t)
                                         );
                                         ui.close();
@@ -28976,7 +28991,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         app.record_target.clear();
                                         app.save_config();
                                         app.status =
-                                            "recordings \u{2192} primary folder (default)".into();
+                                            "recordings > primary folder (default)".into();
                                         ui.close();
                                     }
                                     // v34 R15: remove an (empty) sub-folder
@@ -29419,7 +29434,7 @@ fn rack_project_row(
                     )
                     .on_hover_text(
                         "sample edit active \u{b7} saved with the project \
-                         \u{b7} right-click the row \u{2192} Edit sample to \
+                         \u{b7} right-click the row > Edit sample to \
                          adjust or reset",
                     );
                 }
@@ -32345,7 +32360,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         // so "…new recordings" and "quantize" stop running together.
         ui.spacing_mut().item_spacing.x = 8.0;
         if ui
-            .button(RichText::new("\u{270e} Automation").strong())
+            .button(RichText::new("Automation").strong())
             .on_hover_text(
                 "Open the automation manager (curve editor). With a red                  automation clip selected (or an AUTO asset picked in the                  rack) it OPENS THAT curve; otherwise it starts a fresh one                  \u{2014} save creates a new asset + clip. Right-click any                  automatable control to record or create one.",
             )
@@ -32560,7 +32575,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         }
         ui.separator();
         if ui
-            .button(RichText::new("\u{2702} split").strong())
+            .button(RichText::new("split").strong())
             .on_hover_text(
                 "Split the selected clip(s) at the playhead (key: S). The two \
                  halves keep playing seamlessly; fades stay on the left half.",
@@ -34856,7 +34871,7 @@ fn roll_rmb_menu(
         Some(RollRmbHit::Glide(i)) if i < roll.pat.bend_segs.len() => {
             let s = &roll.pat.bend_segs[i];
             ui.label(
-                RichText::new(format!("glide \u{b7} {}→{} ticks", s.t0, s.t1)).strong(),
+                RichText::new(format!("glide \u{b7} {}–{} ticks", s.t0, s.t1)).strong(),
             )
             .on_hover_text(
                 "A glide bends pitch from its start value to its end value \
@@ -35836,7 +35851,7 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                             act = Act::LockAxis;
                         }
                         ui.label(
-                            RichText::new("\u{2192} then capture the minimum")
+                            RichText::new("then capture the minimum")
                                 .weak()
                                 .small(),
                         );
@@ -35878,7 +35893,7 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                     let hint = if kl.lo > kl.hi {
                         format!(
                             "Min {} > max {}: this control is INVERTED. Finish flips the \
-                             translation so turning the knob still sweeps low\u{2192}high \
+                             translation so turning the knob still sweeps low\u{2013}high \
                              across the full range.",
                             kl.lo, kl.hi
                         )
@@ -37046,13 +37061,18 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
         {
             app.midi_log.clear();
             app.last_midi = None;
+            // v255 (card t_111dd0c8): every state change echoes — a log
+            // emptied to zero rows is invisible if nothing says so.
+            app.status = "midi monitor log cleared".into();
         }
     });
 
     if let Some(last) = &app.last_midi {
         ui.add_space(4.0);
+        // v255 (card t_111dd0c8): this frame used to hard-code a dark
+        // fill over the theme-aware group frame - light theme painted a
+        // dark slab (kit.rs: theme-following chrome, never fork fills).
         egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(35, 40, 50))
             .inner_margin(6.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -41531,7 +41551,7 @@ mod tests {
                 vel: 100,
                 press: 0,
                 start: 0,
-                len: 480, // one beat at PPQ=480 → 160 px wide
+                len: 480, // one beat at PPQ=480 > 160 px wide
             bend: None,});
             (r.row_h, row)
         };
@@ -46909,7 +46929,7 @@ mod tests {
         );
         let (t, _lane, cl) = v20_placed(&app, n0 as u32).expect("automation clip placed");
         assert_eq!(t, 0, "clip on the OWNER track");
-        assert_eq!(cl.pos, 0, "no selection → snapped playhead");
+        assert_eq!(cl.pos, 0, "no selection > snapped playhead");
     }
 
     /// R3: with clips selected the bound curve spans the SELECTION
@@ -53956,7 +53976,7 @@ mod tests {
         let plus_b = row_plus_x(&mut app, &ctx).expect("strip still carries '+' after the swap");
         assert!(
             (plus_b - plus_a).abs() < 1.0,
-            "the wider 'mute' label moved the neighbour: x {plus_a:.1} → {plus_b:.1} \
+            "the wider 'mute' label moved the neighbour: x {plus_a:.1} > {plus_b:.1} \
              (on at {on_a:.1}, mute at {mute_x:.1})"
         );
         // And toggling back lands every pixel exactly where it was.
@@ -53968,7 +53988,7 @@ mod tests {
         let on_c = at(&mut app, &ctx, "on").expect("'on' back");
         assert!(
             (plus_c - plus_a).abs() < 0.5 && (on_c - on_a).abs() < 0.5,
-            "round trip shifted the strip: on {on_a:.1}→{on_c:.1}, plus {plus_a:.1}→{plus_c:.1}"
+            "round trip shifted the strip: on {on_a:.1}>{on_c:.1}, plus {plus_a:.1}>{plus_c:.1}"
         );
     }
 
@@ -54281,10 +54301,10 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         // The layout RULE: only left/right docks share the grid rhythm.
         for (d, edge, want) in [
-            (1, 0, false), // docked left  → tied
-            (1, 1, false), // docked right → tied
-            (1, 2, true),  // docked bottom → independent
-            (0, 1, true),  // floating → independent
+            (1, 0, false), // docked left  > tied
+            (1, 1, false), // docked right > tied
+            (1, 2, true),  // docked bottom > independent
+            (0, 1, true),  // floating > independent
         ] {
             app.side_wins.dock[3] = [d, edge, 0];
             assert_eq!(
@@ -64932,7 +64952,7 @@ mod tests {
         let v_after = entry.params().get(0);
         assert!(
             v_after > v_before + 0.05,
-            "the drag landed on the plugin cell ({v_before} → {v_after})"
+            "the drag landed on the plugin cell ({v_before} > {v_after})"
         );
         assert!(
             app.status.contains("V74hz") && app.status.contains("(live)"),
@@ -72604,7 +72624,7 @@ mod tests {
         clear_canvas(&mut app);
         let mut f = eframe::Frame::_new_kittest();
         for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]); // paints MASTER OUT → meter_live
+            frame(&mut app, &ctx, vec![]); // paints MASTER OUT > meter_live
         }
         let mut blk = Vec::with_capacity(2 * 48_000);
         for i in 0..48_000 {
@@ -75610,7 +75630,7 @@ mod tests {
         });
         app.show_binds = true;
         frame(&mut app, &ctx, vec![]);
-        let row = galley_at(&mut app, &ctx, "→ T1 track volume").expect("the bound row paints");
+        let row = galley_at(&mut app, &ctx, "> T1 track volume").expect("the bound row paints");
         let tip = hover_until_tip(&mut app, &ctx, row.center(), &["maps 0..1"]);
         assert!(
             tip.iter().any(|t| t.contains("track 1") && t.contains("ch02")),
@@ -76239,13 +76259,13 @@ mod tests {
     fn v178_kit_pad_echo() {
         let (mut app, ctx) = v65_synth_win("v178kitecho");
         // Mute pad 1 (stock name Kick): the ●→m flip needs naming.
-        let mut dots = galley_centers(&mut app, &ctx, "\u{25cf}", true);
+        let mut dots = galley_centers(&mut app, &ctx, "\u{25a0}", true);
         if dots.is_empty() {
             let shorts: Vec<String> = v129_texts(&mut app, &ctx)
                 .into_iter()
                 .filter(|s| s.chars().count() <= 10)
                 .collect();
-            panic!("no \u{25cf} galley; short painted texts: {shorts:?}");
+            panic!("no \u{25a0} galley; short painted texts: {shorts:?}");
         }
         dots.sort_by(|a, b| a.y.total_cmp(&b.y));
         click_pt(&mut app, &ctx, *dots.first().expect("pad mute buttons"));
@@ -76256,7 +76276,7 @@ mod tests {
             app.status
         );
         // Remove pad 2 (Snare): a whole row vanishing must be named.
-        let mut xx = galley_centers(&mut app, &ctx, "\u{2715}", true);
+        let mut xx = galley_centers(&mut app, &ctx, "\u{00d7}", true);
         xx.sort_by(|a, b| a.y.total_cmp(&b.y));
         click_pt(&mut app, &ctx, xx[1]);
         assert!(
@@ -76330,9 +76350,9 @@ mod tests {
         );
         // AC1: one ● and one ✕ per pad row — the tail is complete, not
         // just "some tail somewhere".
-        let play = galley_centers(&mut app, &ctx, "\u{25b6}", true);
-        let dots = galley_centers(&mut app, &ctx, "\u{25cf}", true);
-        let xx = galley_centers(&mut app, &ctx, "\u{2715}", true);
+        let play = galley_centers(&mut app, &ctx, "\u{266a}", true);
+        let dots = galley_centers(&mut app, &ctx, "\u{25a0}", true);
+        let xx = galley_centers(&mut app, &ctx, "\u{00d7}", true);
         assert!(!play.is_empty(), "kit pad rows painted");
         assert_eq!(
             dots.len(),
@@ -76354,7 +76374,7 @@ mod tests {
         let worst = xx.iter().map(|p| p.x).fold(f32::MIN, f32::max);
         assert!(
             worst + 8.0 <= right - 2.0,
-            "row tail crosses the clip edge: \u{2715} right {:.1} vs window right {right:.1}",
+            "row tail crosses the clip edge: \u{00d7} right {:.1} vs window right {right:.1}",
             worst + 8.0
         );
         // AC3: the tail is REAL at default — click row-1 mute, echo.
@@ -78352,7 +78372,7 @@ mod tests {
         assert_eq!(app.trk_route[0] & (1u128 << 1), 1u128 << 1, "bit lands");
         assert!(app.trk_route_master[0], "adding a bus keeps master on");
         assert_eq!(app.backend.engine.track_route(0), 1u128 << 1, "engine rides the seam");
-        assert_eq!(app.status, "route 1 \u{2192} track 2 on", "R6 echo names the raw ids");
+        assert_eq!(app.status, "route 1 > track 2 on", "R6 echo names the raw ids");
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -78361,7 +78381,7 @@ mod tests {
         // CloseOnClickOutside: the popup is STILL OPEN — toggle master off.
         let p = galley_at_last(&mut app, &ctx, "Master").expect("popup still open");
         click_pt(&mut app, &ctx, p.center());
-        assert_eq!(app.status, "route 1 \u{2192} master off");
+        assert_eq!(app.status, "route 1 > master off");
         assert!(!app.trk_route_master[0]);
         assert_eq!(app.trk_route[0], 1u128 << 1, "bus-only set persists (§ 7)");
         for _ in 0..2 {
@@ -78383,7 +78403,7 @@ mod tests {
         click_pt(&mut app, &ctx, p.center());
         assert!(!app.trk_route_master[0], "the last entry toggles OFF (v254 § 7)");
         assert_eq!(app.trk_route[0], 0, "nowhere: empty mask too");
-        assert_eq!(app.status, "route 1 \u{2192} master off");
+        assert_eq!(app.status, "route 1 > master off");
         assert!(
             !app.backend.engine.track_route_master(0) && app.backend.engine.track_route(0) == 0,
             "the engine stores the nowhere set — no re-arming normalization"
@@ -78392,7 +78412,7 @@ mod tests {
         let p = galley_at_last(&mut app, &ctx, "Master").expect("popup still open");
         click_pt(&mut app, &ctx, p.center());
         assert!(app.trk_route_master[0], "master back on");
-        assert_eq!(app.status, "route 1 \u{2192} master on");
+        assert_eq!(app.status, "route 1 > master on");
     }
 
     /// R4 (§ 6.2): a candidate that would close a loop is DISABLED and
@@ -78440,7 +78460,7 @@ mod tests {
         v197_open(&mut app, &ctx, 0);
         let p = galley_at_last(&mut app, &ctx, "Track 2").expect("first entry");
         click_pt(&mut app, &ctx, p.center()); // sets the anchor (slot 1)
-        assert_eq!(app.status, "route 1 \u{2192} track 2 on");
+        assert_eq!(app.status, "route 1 > track 2 on");
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -78453,7 +78473,7 @@ mod tests {
         );
         assert_eq!(
             app.status,
-            "route 1 \u{2192} track 3 + track 4 on",
+            "route 1 > track 3 + track 4 on",
             "one joined line; track 2 was already on (no-op entries stay silent)"
         );
         for _ in 0..2 {
@@ -78611,7 +78631,7 @@ mod tests {
         click_pt(&mut app, &ctx, m.center());
         // v254 § 7: no refusal exists — the real control toggles the last
         // destination OFF (that is what proves this strip's seam wiring).
-        assert_eq!(app.status, "route 3 \u{2192} master off", "the 96pt floor strip is the REAL control");
+        assert_eq!(app.status, "route 3 > master off", "the 96pt floor strip is the REAL control");
         assert!(!app.trk_route_master[2], "nowhere set stored via the floor strip's control");
     }
 
@@ -78651,7 +78671,7 @@ mod tests {
         click_pt(&mut app, &ctx, m.center());
         // v254 § 7 (RETARGETED): the refusal is gone — the last toggle
         // lands, proving the popup -> seam wiring.
-        assert_eq!(app.status, "route 2 \u{2192} master off");
+        assert_eq!(app.status, "route 2 > master off");
         assert!(!app.trk_route_master[1], "nowhere set stored (permissive law)");
     }
 
@@ -78673,11 +78693,11 @@ mod tests {
         // Put the set in a two-entry state first so the clear is observable.
         let p = galley_at_last(&mut app, &ctx, "Track 2").expect("popup lists Track 2");
         click_pt(&mut app, &ctx, p.center());
-        assert_eq!(app.status, "route 1 \u{2192} track 2 on");
+        assert_eq!(app.status, "route 1 > track 2 on");
         let p = galley_at_last(&mut app, &ctx, "None").expect("popup lists None");
         click_pt(&mut app, &ctx, p.center());
         assert!(!app.trk_route_master[0] && app.trk_route[0] == 0, "None cleared everything");
-        assert_eq!(app.status, "route 1 \u{2192} None");
+        assert_eq!(app.status, "route 1 > None");
         assert!(!app.backend.engine.track_route_master(0), "engine rides the clear");
         // The R0 badge paints (§ 10: nowhere is non-default, and 0 is a
         // count like any other — route_badge computes it for free).
@@ -78689,12 +78709,12 @@ mod tests {
         // echoes (ts-018: no state change, no status line).
         let p = galley_at_last(&mut app, &ctx, "None").expect("popup still open");
         click_pt(&mut app, &ctx, p.center());
-        assert_eq!(app.status, "route 1 \u{2192} None", "the no-op echoed nothing");
+        assert_eq!(app.status, "route 1 > None", "the no-op echoed nothing");
         // A destination click exits nowhere (plain toggle law).
         let p = galley_at_last(&mut app, &ctx, "Master").expect("popup still open");
         click_pt(&mut app, &ctx, p.center());
         assert!(app.trk_route_master[0], "a Master click exits nowhere");
-        assert_eq!(app.status, "route 1 \u{2192} master on");
+        assert_eq!(app.status, "route 1 > master on");
     }
 
     /// R3: the nowhere row survives the REAL project round trip — save
@@ -78708,7 +78728,7 @@ mod tests {
         v197_open(&mut app, &ctx, 0);
         let p = galley_at_last(&mut app, &ctx, "None").expect("popup lists None");
         click_pt(&mut app, &ctx, p.center());
-        assert_eq!(app.status, "route 1 \u{2192} None");
+        assert_eq!(app.status, "route 1 > None");
         let pr = app.build_project("v254p".into());
         assert_eq!(pr.track_routes[0], Vec::<u8>::new(), "nowhere saves as the empty row");
         assert_eq!(pr.track_routes[3], vec![255u8], "untouched sibling still saves [255]");
