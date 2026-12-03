@@ -1890,7 +1890,9 @@ pub struct App {
     show_mixer: bool,
     /// v52 R5: while true (default), a LEFT/RIGHT-docked mixer mirrors the
     /// main GUI's track heights + scroll. Off: strips keep a uniform height,
-    /// start at the panel top and own their scroll even when docked.
+    /// start below the header row and own their scroll even when docked.
+    /// v253: flipped ONLY through [`App::set_mixer_follow_tracks`] (the
+    /// mixer header's link toggle + both SETTINGS mirrors share that seam).
     mixer_follow_tracks: bool,
     /// v184 (card t_ef31d00d / MIX-SCR-1): mixer scroll mode — true
     /// (default) = LINKED, the scroller moves every strip/column
@@ -11394,6 +11396,25 @@ impl App {
             "mixer scroll: linked \u{b7} the scroller moves every strip together".into()
         } else {
             "mixer scroll: per-strip \u{b7} only the strip under the cursor moves".into()
+        };
+        true
+    }
+
+    /// v253 (card t_edb64678): the ONE seam for the mixer's link to the
+    /// main GUI (the v52 R5 `mixer_follow_tracks` bit) — state + save +
+    /// echo, the `set_mixer_scroll_linked` precedent. The mixer header's
+    /// link toggle and BOTH SETTINGS mirrors ride it, so the surfaces can
+    /// never diverge. True only on a real change.
+    fn set_mixer_follow_tracks(&mut self, follow: bool) -> bool {
+        if self.mixer_follow_tracks == follow {
+            return false;
+        }
+        self.mixer_follow_tracks = follow;
+        self.save_config();
+        self.status = if follow {
+            "mixer link: linked \u{b7} strips mirror the main GUI's track heights + scroll".into()
+        } else {
+            "mixer link: own layout \u{b7} uniform strips, their own scroll".into()
         };
         true
     }
@@ -23860,21 +23881,20 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                             }
                             // v52 R5: mixer dependent/independent of the main
                             // GUI's tracks (uniform strip height + own scroll).
+                            // v253: rides the ONE seam with the header toggle.
+                            let mut follow_on = app.mixer_follow_tracks;
                             if ui
-                                .checkbox(
-                                    &mut app.mixer_follow_tracks,
-                                    "mixer follows tracks",
-                                )
+                                .checkbox(&mut follow_on, "mixer follows tracks")
                                 .on_hover_text(
                                     "On (default): while docked left/right the mixer \
                                      mirrors the main GUI's track heights and scroll. \
-                                     Off: strips keep a uniform height, start at the \
-                                     panel top and scroll on their own — the mixer \
-                                     becomes its own view.",
+                                     Off: strips keep a uniform height, start below \
+                                     the header and scroll on their own — the \
+                                     mixer becomes its own view.",
                                 )
                                 .changed()
                             {
-                                app.save_config();
+                                app.set_mixer_follow_tracks(follow_on);
                             }
                             if ui
                                 .checkbox(&mut app.show_binds, "MIDI bindings")
@@ -30098,6 +30118,35 @@ fn mix_scroll_mode_toggle(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// v253 (card t_edb64678): the mixer's link-to-main-GUI toggle — first
+/// row of `mixer_body` (docked AND floating share that body, v35 R5).
+/// It drives the SAME persisted bit as the SETTINGS checkbox
+/// (`mixer_follow_tracks`) through the ONE `set_mixer_follow_tracks`
+/// seam; selected highlight = OWN LAYOUT (the non-default mode), the
+/// v184 house idiom. add_sized holds the RESERVED slot (the wider of
+/// the two labels) so a flip never reflows anything (the v32 law).
+fn mixer_link_toggle(ui: &mut egui::Ui, app: &mut App) {
+    let follow = app.mixer_follow_tracks;
+    let lbl = if follow { "link: main GUI" } else { "link: own layout" };
+    let r = ui
+        .add_sized(
+            [110.0, 18.0],
+            egui::Button::selectable(!follow, RichText::new(lbl).small()),
+        )
+        .on_hover_text(
+            "Link this mixer to the main GUI (default: linked). LINKED \u{b7} \
+             while docked left/right the strips mirror the main GUI's \
+             track heights and vertical scroll. OWN LAYOUT \u{b7} uniform \
+             strip height and its own scroll \u{2014} the mixer becomes its \
+             own view. Floating and bottom-docked mixers are always \
+             independent. Same setting as Settings \u{203a} visible panels \
+             \u{203a} mixer follows tracks.",
+        );
+    if r.clicked() {
+        app.set_mixer_follow_tracks(!follow);
+    }
+}
+
 /// v184: which mix-page column owns the wheel at `px` — the laid-out
 /// rect (WITH per-mode offsets) that contains it; a cursor over a gap
 /// resolves to the nearer column, so the gesture never silently no-ops.
@@ -30655,6 +30704,12 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     app.mix_geom.send_pan.push(rsp.rect);
 }
 
+/// v253 (card t_edb64678): height of the mixer's header row — the link
+/// toggle's reserved band at the panel top. It reuses the v34 header
+/// band (opaque fill + SEP hairline) in BOTH placements, so strips clip
+/// below it whether tied or independent.
+const MIX_LINK_HDR: f32 = 26.0;
+
 fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // v30-batch-2: the dock/window header carries the title, so
     // the old in-panel MIXER heading is gone (it double-stacked).
@@ -30742,9 +30797,10 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
             base.min.y
         }
     } else {
-        // Independent mode: strips start at the panel top (v44 R4: the
-        // master band that used to occupy this space is gone).
-        base.min.y + 8.0
+        // Independent mode: strips start below the header row (v44 R4:
+        // the master band that used to occupy this space is gone; v253:
+        // the band is the always-present link-toggle header).
+        base.min.y + MIX_LINK_HDR
     };
     let scroll_y = if tied { app.vscroll } else { free_scroll };
     let mut y = top - scroll_y;
@@ -30754,7 +30810,10 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // embedded master strip duplicated the MASTER OUT window (volume,
     // meter, loudness twice). The band keeps its opaque backdrop: it
     // hides track strips scrolling up through the header area.
-    let band_bottom = top.max(base.min.y);
+    // v253: the header band exists in BOTH modes — at least
+    // MIX_LINK_HDR tall, so its opaque fill (drawn below, and the strip
+    // clip shrink after this block) always backs the link toggle.
+    let band_bottom = top.max(base.min.y).max(base.min.y + MIX_LINK_HDR);
     if band_bottom - base.min.y > 24.0 {
         let band = egui::Rect::from_min_max(
             egui::pos2(base.min.x, base.min.y),
@@ -30771,6 +30830,20 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // Track strips may only paint BELOW the band — their absolute
     // rects shift with the shared vertical scroll, so without this
     // they'd draw over the master header when scrolled up.
+    // v253 (MIX-LINK-TOGGLE): the strip pile — its clip shrink, the
+    // per-track scopes, the panel hover sense — lives in ONE wrapper
+    // scope so the header scope below stops inheriting the loop's
+    // allocation count. egui 0.36 makes EVERY child ui id
+    // `parent.id.salt.with(parent.next_auto_id_salt)`: a scope allocated
+    // AFTER a viewport-gated loop therefore gets a viewport-dependent id,
+    // and a header toggle built that way flips ids between the tall-read
+    // and normal test frames — the press then registers on the stale id
+    // and `clicked()` never fires (v50-c family, click-lag variant).
+    // Inside ONE wrapper the wrapper consumes exactly one counter slot
+    // no matter how many strips paint.
+    ui.scope_builder(
+        egui::UiBuilder::new().id_salt("mixstrips").max_rect(base),
+        |ui| {
     ui.shrink_clip_rect(egui::Rect::from_min_max(
         egui::pos2(base.min.x, band_bottom.max(base.min.y)),
         base.max,
@@ -30830,6 +30903,30 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         y += th + TRACK_SEP_HIT;
     }
     let _ = ui.allocate_exact_size(base.size(), Sense::hover());
+        },
+    );
+    // v253: the link toggle rides the header band, drawn LAST on purpose:
+    // strip RESPONSE rects scroll under the band (their paint is clipped,
+    // their hits are not), so the toggle must hit-test after them to win
+    // its own clicks. The opaque band fill + hairline are painted first.
+    let hdr = egui::Rect::from_min_max(
+        egui::pos2(base.min.x + 6.0, base.min.y + (MIX_LINK_HDR - 18.0) * 0.5),
+        egui::pos2(base.max.x, band_bottom),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt("mixlink")
+            .max_rect(hdr),
+        |ui| {
+            // The strip loop's `shrink_clip_rect` left the ui clipped
+            // BELOW the band — widen back to the panel so the band
+            // itself paints. The id_salt matters: this body can run
+            // twice per frame (v34) and an unsalted child gets
+            // sequence ids that never match the press (v50 c).
+            ui.set_clip_rect(base);
+            mixer_link_toggle(ui, app);
+        },
+    );
 }
 
 /// v197 (MIX-RT-2): would enabling destination `d` for sender `s` close a
@@ -36982,17 +37079,20 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     app.save_config();
                 }
                 // v52 R5: dependent (default) / independent mixer layout.
+                // v253: rides the ONE seam with the mixer's header toggle.
+                let mut follow_on = app.mixer_follow_tracks;
                 if ui
-                    .checkbox(&mut app.mixer_follow_tracks, "mixer follows tracks")
+                    .checkbox(&mut follow_on, "mixer follows tracks")
                     .on_hover_text(
                         "On (default): while docked left/right the mixer mirrors \
                          the main GUI's track heights and scroll. Off: strips keep \
                          a uniform height and scroll on their own — the mixer \
-                         becomes its own view.",
+                         becomes its own view. The MIXER panel's header row \
+                         carries the same toggle.",
                     )
                     .changed()
                 {
-                    app.save_config();
+                    app.set_mixer_follow_tracks(follow_on);
                 }
                 if ui.checkbox(&mut app.show_midi, "MIDI monitor").changed() {
                     app.save_config();
@@ -84404,6 +84504,264 @@ mod tests {
         assert!(
             !texts.iter().any(|t| t.contains("click to change it")),
             "a fully-visible combo label grows NO identity tooltip: {texts:?}"
+        );
+    }
+
+    // ---- v253 (MIX-LINK-TOGGLE, card t_edb64678): the mixer's link to
+    // the main GUI is a first-class affordance — the header row's toggle,
+    // the SETTINGS mirror and the quick-menu mirror drive ONE persisted
+    // bit through ONE seam, with a status echo. The v52 R5 pins own the
+    // pitch contract and the default; these own presence, flip+echo, the
+    // single-bit cross-surface contract, persistence, and the write-home
+    // inventory.
+
+    /// v253 helper: dock the mixer LEFT and hover it (a docked panel that
+    /// is NOT hovered is memo-skipped, so it paints no galleys), pumping
+    /// frames until the strip/header content is painted.
+    fn v253_mixer_docked(app: &mut App, ctx: &egui::Context) {
+        app.side_wins.dock[3] = [1, 0, 0];
+        for _ in 0..4 {
+            frame(app, ctx, vec![moved(egui::pos2(150.0, 90.0))]);
+        }
+    }
+
+    /// R1: the toggle sits in the docked mixer's TOP ROW, and the shared
+    /// body keeps painting it in the floating placement too (v35 R5).
+    #[test]
+    fn v253_link_toggle_paints_both_placements() {
+        let mut app = headless_app("v253pos");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        v253_mixer_docked(&mut app, &ctx);
+        // DIAG (temporary): is the mixer body painting at all?
+        {
+            let texts = painted_texts(&mut app, &ctx);
+            let link: Vec<&String> = texts.iter().filter(|t| t.contains("link")).collect();
+            let track: Vec<&String> = texts.iter().filter(|t| t.contains("Track")).take(4).collect();
+            eprintln!("DIAG link-galleys={link:?} track-galleys={track:?} panel={:?}", app.mix_panel_rect);
+        }
+        let g = galley_centers(&mut app, &ctx, "link: main GUI", true)
+            .into_iter()
+            .next()
+            .expect("docked mixer header row paints the link toggle");
+        let panel = app.mix_panel_rect;
+        assert!(!panel.is_negative(), "mixer panel rect published");
+        assert!(
+            g.y > panel.min.y && g.y < panel.min.y + 28.0,
+            "the toggle rides the header band, not the strip pile: galley {g:?} panel {panel:?}"
+        );
+        assert!(
+            g.x > panel.min.x && g.x < panel.max.x,
+            "the toggle stays inside the panel's x range: {g:?} vs {panel:?}"
+        );
+        // Floating placement: the SAME body draws the toggle (independent
+        // mode — floating is always independent, the hover copy says so).
+        app.side_wins.dock[3] = [0, 0, 0];
+        assert!(!is_docked(&app, 3), "mixer floated");
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            !galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
+            "the floating mixer's header row paints the link toggle too"
+        );
+    }
+
+    /// R2: one click unlinks IMMEDIATELY — uniform strip pitch,
+    /// `mixer_independent` true, the label swaps (selected state), and
+    /// the seam echoes into the status line; a second click re-adopts
+    /// the tall grid row's pitch.
+    #[test]
+    fn v253_link_toggle_flip_echo_geometry() {
+        let mut app = headless_app("v253flip");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        v253_mixer_docked(&mut app, &ctx);
+        assert!(app.mixer_follow_tracks, "default: linked (v52 contract intact)");
+        // Grow track 0 (label "Track 1"): a FOLLOWING strip rides the
+        // tall pitch; an independent one never mirrors it.
+        let base_h = app.track_h(0);
+        app.arr.add_lane(0);
+        app.arr.add_lane(0);
+        let tall_h = app.track_h(0);
+        assert!(tall_h > base_h, "child lanes grew the row");
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![moved(egui::pos2(150.0, 90.0))]);
+        }
+        let pitch = |app: &mut App, ctx: &egui::Context| -> f32 {
+            let t1 = galley_centers(app, ctx, "Track 1", true)
+                .first()
+                .copied()
+                .expect("strip 1 paints");
+            let t2 = galley_centers(app, ctx, "Track 2", true)
+                .first()
+                .copied()
+                .expect("strip 2 paints");
+            t2.y - t1.y
+        };
+        let p_tied = pitch(&mut app, &ctx);
+        assert!(
+            (p_tied - (tall_h + TRACK_SEP_HIT)).abs() < 2.0,
+            "linked mirrors the tall grid row: {p_tied} vs {}",
+            tall_h + TRACK_SEP_HIT
+        );
+        // THE CLICK — the real affordance, not the field.
+        let g = galley_centers(&mut app, &ctx, "link: main GUI", true)
+            .first()
+            .copied()
+            .expect("toggle paints");
+        click_pt(&mut app, &ctx, g);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.mixer_follow_tracks, "the header click unlinks");
+        assert!(mixer_independent(&app), "unlinked = independent while still docked left");
+        assert!(
+            app.status.contains("own layout"),
+            "status echo names the new mode: {:?}",
+            app.status
+        );
+        assert!(
+            galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
+            "the label swapped away from linked (selected state visible)"
+        );
+        v253_mixer_docked(&mut app, &ctx);
+        let p_free = pitch(&mut app, &ctx);
+        assert!(
+            (p_free - (96.0 + TRACK_SEP_HIT)).abs() < 2.0,
+            "unlinked strips go uniform IMMEDIATELY: {p_free} vs {}",
+            96.0 + TRACK_SEP_HIT
+        );
+        // Re-link: the SAME button, grid geometry re-adopted.
+        let g2 = galley_centers(&mut app, &ctx, "link: own layout", true)
+            .first()
+            .copied()
+            .expect("unlinked label paints");
+        click_pt(&mut app, &ctx, g2);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.mixer_follow_tracks, "the second click re-links");
+        assert!(app.status.contains("linked"), "echo names linked again");
+        v253_mixer_docked(&mut app, &ctx);
+        let p_back = pitch(&mut app, &ctx);
+        assert!(
+            (p_back - (tall_h + TRACK_SEP_HIT)).abs() < 2.0,
+            "re-linking re-adopts the grid pitch: {p_back}"
+        );
+    }
+
+    /// R3: the header button and the SETTINGS checkbox drive the SAME
+    /// bit — no divergence either direction (the checkbox mirrors the
+    /// button's state AND its clicks reach the same seam).
+    #[test]
+    fn v253_link_one_bit_both_surfaces() {
+        let mut app = headless_app("v253bit");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        v253_mixer_docked(&mut app, &ctx);
+        let g = galley_centers(&mut app, &ctx, "link: main GUI", true)
+            .first()
+            .copied()
+            .expect("toggle paints");
+        click_pt(&mut app, &ctx, g);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.mixer_follow_tracks, "header click unlinked");
+        // Settings mirror: it must SHOW the button's choice (clicking
+        // the checkbox toggles the shared bit — from the mirrored false
+        // it lands true; a divergent checkbox would land false here).
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        let c = label_center(&mut app, &ctx, "mixer follows tracks").expect("settings checkbox");
+        click_pt(&mut app, &ctx, c);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.mixer_follow_tracks, "checkbox click re-links the SAME bit");
+        // And back the other way: settings unlinks, the header label
+        // adopts it on the next painted frame.
+        let c = label_center(&mut app, &ctx, "mixer follows tracks").expect("settings checkbox");
+        click_pt(&mut app, &ctx, c);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.mixer_follow_tracks, "settings side unlinks");
+        app.show_settings = false;
+        v253_mixer_docked(&mut app, &ctx);
+        assert!(
+            !galley_centers(&mut app, &ctx, "link: own layout", true).is_empty(),
+            "the header toggle adopted the checkbox's choice"
+        );
+    }
+
+    /// R4: a real click persists across restart through the EXISTING
+    /// config key (no new key was invented).
+    #[test]
+    fn v253_link_persists_restart() {
+        let mut app = headless_app("v253rt");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        v253_mixer_docked(&mut app, &ctx);
+        let g = galley_centers(&mut app, &ctx, "link: main GUI", true)
+            .first()
+            .copied()
+            .expect("toggle paints");
+        click_pt(&mut app, &ctx, g);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.mixer_follow_tracks, "click unlinked");
+        let cfg = crate::config::Config::load();
+        assert!(
+            !cfg.mixer_follow_tracks,
+            "the existing key persisted the flip (no new key)"
+        );
+        drop(app);
+        let app2 = App::new(Backend::start());
+        assert!(!app2.mixer_follow_tracks, "boot applies the persisted link state");
+    }
+
+    /// Completeness audit (v72 inventory family): the link bit has ONE
+    /// state-write home (the seam) plus exactly the sanctioned mirrors
+    /// (boot init, MCP LIVE arm), EVERY surface rides the seam, NO
+    /// surface binds the raw field any more, and the hover copy that
+    /// states the default lives in exactly one place. Needles are
+    /// concat-split so the pin cannot pass off its own literals.
+    #[test]
+    fn v253_link_write_inventory() {
+        let src = include_str!("ui.rs");
+        let active = |needle: &str| {
+            src.lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("//") && !t.starts_with("///") && l.contains(needle)
+                })
+                .count()
+        };
+        assert_eq!(
+            active(concat!("self.mixer_follow_", "tracks = follow")),
+            1,
+            "the seam is the only state-write site"
+        );
+        assert_eq!(
+            active(concat!("self.mixer_follow_", "tracks = cfg")),
+            1,
+            "the MCP arm is the only mirror-write site"
+        );
+        assert_eq!(
+            active(concat!("mixer_follow_tracks: cfg.mixer_", "follow_tracks")),
+            1,
+            "boot applies the persisted bit from exactly one init site"
+        );
+        assert_eq!(
+            active(concat!("set_mixer_follow_tracks(!", "follow)")),
+            1,
+            "the mixer header toggle rides the seam"
+        );
+        assert_eq!(
+            active(concat!("set_mixer_follow_tracks(follow", "_on)")),
+            2,
+            "both SETTINGS mirrors ride the seam"
+        );
+        assert_eq!(
+            active(concat!("&mut app.mixer_", "follow_tracks")),
+            0,
+            "no surface binds the raw field any more"
+        );
+        assert_eq!(
+            active(concat!("(default: lin", "ked)")),
+            1,
+            "the hover copy states the default from exactly one home"
         );
     }
 }
