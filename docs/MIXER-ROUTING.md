@@ -14,6 +14,15 @@ destinations as it likes, and sidechain listening decoupled from routing."*
 > chain input, so the destination's chain processes it. §§ 1–3 and 6–11
 > stand as written (the v186 engine shipped §§ 1–12 verbatim; this is the
 > first law change to § 4).
+>
+> **AMENDED 2026-12-03 (v254, card t_a990da43)** — user decision: *"The
+> user should be able to route a channel to nowhere (deselect all routing
+> options)."* § 7 is REWRITTEN — the v1 never-empty law is revoked: an
+> empty destination set is legal, persisted, and means the channel feeds
+> nothing (inaudible). § 8's loader law gains the omitted-row vs empty-row
+> distinction that keeps legacy files {MASTER}, § 5's setter sentence and
+> § 10's refusal language follow. §§ 1–6 and 9–12 stand: a nowhere node
+> contributes no edges, so no edge math changes anywhere.
 
 No product code in this document's PR. Every decision below is stated as a
 law ("MUST / never / exactly"), so the downstream cards implement rather
@@ -160,8 +169,9 @@ Laws:
   `AtomicU8 master_on` (1 = routed to master; default 1) — `MAX_LOOPS`
   consumes all 128 mask bits, so MASTER rides its own word and the u8
   wire encoding (§ 3) maps `255` to it. Setters clear the self bit
-  (precedent: `set_sc_send` clears self) and enforce the § 7
-  never-empty law.
+  (precedent: `set_sc_send` clears self); the v1 never-empty
+  enforcement was REVOKED by v254 (§ 7) — the setter stores ANY set,
+  including the empty one.
 * Grow-once engine-owned edge tables `(src, tgt)` exactly like v117's SC
   tables, structural bound `MAX_ROUTE_EDGES = MAX_LOOPS × MAX_LOOPS =
   16384`; an append can never be refused; silent truncation is
@@ -201,37 +211,59 @@ checks and never detects.**
 
 ## 7. Default-route semantics (pinned)
 
+*(REWRITTEN 2026-12-03 by the v254 amendment; the v1 "never-empty" law
+that stood here is revoked. The clauses below are the current law.)*
+
 * A track's default destination set is **{MASTER}** — exactly today's
   behaviour.
-* **The set is never empty.** Un-checking MASTER is allowed the moment ≥1
-  track destination is selected; the UI refuses to remove the last entry
-  (refusal echoes in the status strip, per the ts-018 echo law). A loader
-  that reads an empty set normalizes it to {MASTER} (defensive; a
-  silent-mute destination set must be unreachable by construction).
-* **Removing all track destinations re-enables MASTER only when the set
-  would otherwise be empty** (rule above); routing a track to buses only
-  and MASTER off is a supported, persisted state.
-* An **old project (no routes field) is every track {MASTER}** — the
-  default, the back-compat story, and the migration target, all one thing.
+* **The empty set is legal and means "nowhere".** A track whose
+  destination set is empty feeds no master and no track: it is inaudible
+  on every path routing decides — live mix, offline export, and stems
+  (a single-track export is exactly what the track adds to the mix,
+  § 9, and nowhere adds nothing). The only graph it still sits in is
+  the § 9 sidechain table: an inaudible sender still keys its targets,
+  and material routed INTO a nowhere bus still runs that bus's chain
+  (§ 4.3 cascade) — its processed output simply folds nowhere.
+* **UI (v254):** every entry (master included) toggles freely — a plain
+  click may remove the LAST destination, and a dedicated `None` row (the
+  empty-set choice, listed first, selected exactly when the set is
+  empty) clears the whole set in one click. There is no refusal any
+  more; accepted changes echo per ts-018 and no-ops echo nothing.
+* **Removing all track destinations does NOT re-enable MASTER.**
+  Buses-only, nowhere, and {MASTER} are all supported, persisted states.
+* **Row presence is the legacy switch.** An **old project (routes field
+  absent, or a row absent for a track) is every track {MASTER}** — the
+  default, the back-compat story, and the migration target, all one
+  thing — while an **explicit empty row `[]` is nowhere** (v254). Save
+  writes every row explicitly (§ 8), so only hand-edited files drop
+  rows; the loader MUST default an absent row to `[255]`, never to `[]`.
+* The § 6.3 cycle breaker **may leave a set empty**: when the last
+  surviving track edge closes a loop and MASTER is off, the row ends as
+  nowhere. (The pre-v254 `{MASTER}` re-add fallback is gone.)
 
 ## 8. Project JSON (serialization + back-compat)
 
 ```jsonc
 // Project (src/project.rs), additive field, track-indexed like track_synths:
-"track_routes": [[255], [255, 3], [1]]   // t0: master. t1: master+track3. t2: bus1 only.
+"track_routes": [[255], [255, 3], [1], []]  // t0: master. t1: master+track3. t2: bus1 only. t3: nowhere (v254).
 ```
 
 * `#[serde(default)] pub track_routes: Vec<Vec<u8>>` — index = track,
   inner = destination u8 list (§ 3). Absent (every pre-feature file) ⇒
-  empty ⇒ all tracks default to {MASTER} by the § 7 rule. Old apps ignore
-  the unknown field (serde default policy); `VERSION` stays 3 — field
-  defaults are this repo's compatibility mechanism, not version gates.
-* **Save writes every track explicitly** (master-only = `[255]`), so
-  save/load round-trip is byte-stable and "did it persist" is one pin
-  (MIX-RT-1: `vNN_rt_json_roundtrip`).
-* Loader normalization order: clamp/drop out-of-range dests (≥ `n_tracks`
-  but ≠ 255), drop self-dests, dedup, empty ⇒ {MASTER}, then run the § 6
-  cycle breaker.
+  every row absent ⇒ all tracks default to {MASTER} by the § 7 rule
+  (v254: the loader defaults each absent row to `[255]` explicitly — a
+  row written `[]` is a user decision, never a legacy default). Old apps
+  ignore the unknown field (serde default policy); `VERSION` stays 3 —
+  field defaults are this repo's compatibility mechanism, not version
+  gates.
+* **Save writes every track explicitly** (master-only = `[255]`,
+  nowhere = `[]`), so save/load round-trip is byte-stable and "did it
+  persist" is one pin (MIX-RT-1: `vNN_rt_json_roundtrip`).
+* Loader normalization order: default absent rows to `[255]`, then
+  per row clamp/drop out-of-range dests (≥ `n_tracks` but ≠ 255), drop
+  self-dests, dedup — a row that EMPTIES this way (or arrives `[]`)
+  **stays empty = nowhere** (v254 § 7) — then run the § 6 cycle breaker
+  (which may also empty a row; same nowhere outcome).
 * **Track add/remove/remap:** `track_routes` joins the existing
   track-indexed shift sweep (ui.rs track insert/delete): destinations
   above the removed index shift down, routes to the removed track are
@@ -271,8 +303,10 @@ checks and never detects.**
   Multi-select interaction is the **t_d4479e3d language**: plain click
   toggles an entry, Ctrl/Shift-click extends — same as the sidechain
   source picker, so users carry one interaction across both features.
-  Cycle-disqualified entries are disabled + tooltip (§ 6.2). Removing the
-  last entry is refused (§ 7).
+  Cycle-disqualified entries are disabled + tooltip (§ 6.2). Every entry
+  toggles freely and the set MAY be emptied (v254 § 7): the popup lists
+  a `None` choice first — selected exactly while the destination set is
+  empty, and clicking it clears all destinations in one action.
   *v197 implementation notes (shipped reality, v197 pins v197_*):*
   short strips used to fold the control into the `… more` popup as an
   INLINE Route section and mid-height strips rode a compact `R<n>`
@@ -288,11 +322,15 @@ checks and never detects.**
 * **Fan-out state visible at a glance (MIX-RT-2 AC):** the strip shows a
   compact `R<n>` badge beside the full Route control (ASCII, e.g. `R2`)
   whenever the destination set is non-default, hover-text listing the
-  destinations in full. No new lane
+  destinations in full. A nowhere set is non-default too: it wears
+  `R0` and its hover reads "sends to nowhere yet" (v254). No new lane
   furniture in the arrangement — routing is a mixer concern in v1.
 * **Echo:** every toggled destination writes one status-strip line naming
   the raw ids (`route 3 → master off`, `route 3 → bus 1 on`), ts-018
-  echo law; refusals echo too ("can't remove the last destination").
+  echo law; a `None` click echoes `route 3 → None` (v254). A no-op
+  echoes nothing (clicking `None` while already nowhere changes
+  nothing and says nothing — the refusal class died with the
+  never-empty law).
 * **One write home:** routes get a single seam like the v110/MCP-04 SC-mask
   seam (mirror + engine push + dirty-mark in one call); no direct pokes.
   Edits land next audio block (block-constant law). State persists with
