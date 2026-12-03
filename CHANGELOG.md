@@ -158,6 +158,19 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Routes now feed the destination's EFFECTS (pre-chain tap).** Routing
+  a track into another used to add only its finished, already-processed
+  output alongside the destination's mix — the destination's effect
+  chain never saw it, so chaining effects across tracks was impossible.
+  A routed edge now carries the sender's raw post-fader signal (pre its
+  chain, mono, pre-pan) straight into the destination's chain input:
+  the destination's FX process everything it receives, its pan shapes
+  it, and a cascade (A→B→C) forwards material before each node's own
+  chain so C hears A raw. The sender's own sound and every
+  master-routed contribution are unchanged — untouched projects stay
+  bit-for-bit identical — and the destination fader still never rides
+  material it received. Live and exports agree on the new law
+  (docs/MIXER-ROUTING.md § 4 as amended 2026-12-03; pins `v253_*`).
 - **The window finally sleeps.** An idle slooper used to redraw its whole
   interface ten times a second, forever — the quiet tax that made every
   other cost burn CPU and battery even while nothing moved. Backend
