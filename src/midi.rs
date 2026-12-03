@@ -1077,7 +1077,7 @@ mod tests {
         assert_eq!(m[103], Some(egui::Key::Z), "old 151 lands on 103");
         // The three retired keys survived nowhere: scan the whole table.
         for dead in [egui::Key::W, egui::Key::X, egui::Key::J] {
-            assert!(!m.iter().any(|s| *s == Some(dead)), "retired key {dead:?} must not survive");
+            assert!(!m.contains(&Some(dead)), "retired key {dead:?} must not survive");
         }
     }
 
