@@ -30987,12 +30987,23 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         (m, strip_view_h)
     };
     app.mix_sb_rect = egui::Rect::NOTHING;
-    if v_max > 0.01 {
+    let grip = ui.style().interaction.resize_grab_radius_side + 1.0;
+    let vbar = egui::Rect::from_min_max(
+        egui::pos2(base.max.x - MIX_SB_W, view_top),
+        // The resizable dock wrappers claim a grab strip INSIDE the
+        // panel edge (`interaction.resize_grab_radius_side`, default
+        // 3): stacked members' DIVIDER lives at the bottom edge
+        // (v49 R4). The bar must stop short of that grip or it steals
+        // the press that ARMS the divider (v49_master_panel_scales_-
+        // with_window is the arbiter: a stolen press freezes it). The
+        // right-edge WIDTH handle is an along-band drag the bar owns
+        // outright — no trim there (the v254 drag pin is its proof).
+        egui::pos2(base.max.x, base.max.y - grip),
+    );
+    // 24 = the thumb's own minimum height: a shorter track cannot show
+    // a thumb at all (a header-collapsed mixer, v49's rig), so no bar.
+    if v_max > 0.01 && vbar.height() >= 24.0 {
         let scroll = if tied { app.vscroll } else { app.mixer_scroll }.clamp(0.0, v_max);
-        let vbar = egui::Rect::from_min_max(
-            egui::pos2(base.max.x - MIX_SB_W, view_top),
-            egui::pos2(base.max.x, base.max.y),
-        );
         // Alloced BEFORE painting so a grab wins the hit-test against
         // the strip pile; the explicit Id is stable across the v34
         // double pass (the piano-roll `roll_hsb` precedent).
