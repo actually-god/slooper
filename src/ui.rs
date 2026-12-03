@@ -11024,8 +11024,8 @@ impl App {
                                                                 (mr.min.y + mr.max.y) * 0.5,
                                                             ),
                                                         ],
-                                                        egui::Stroke::NONE,
                                                         COL_AMBER_SEL,
+                                                        egui::Stroke::NONE,
                                                     ));
                                                 }
                                             })
@@ -37059,11 +37059,18 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
             .on_hover_text("empty the monitor log")
             .clicked()
         {
+            // v255 (card t_111dd0c8): every state change echoes — a log
+            // emptied to zero rows is invisible if nothing says so; and
+            // an already-empty log must not claim a clearing (v123
+            // clip-LED honesty precedent).
+            let had = !app.midi_log.is_empty() || app.last_midi.is_some();
             app.midi_log.clear();
             app.last_midi = None;
-            // v255 (card t_111dd0c8): every state change echoes — a log
-            // emptied to zero rows is invisible if nothing says so.
-            app.status = "midi monitor log cleared".into();
+            app.status = if had {
+                "midi monitor log cleared".into()
+            } else {
+                "midi monitor log was already empty".into()
+            };
         }
     });
 
@@ -76258,14 +76265,14 @@ mod tests {
     #[test]
     fn v178_kit_pad_echo() {
         let (mut app, ctx) = v65_synth_win("v178kitecho");
-        // Mute pad 1 (stock name Kick): the ●→m flip needs naming.
-        let mut dots = galley_centers(&mut app, &ctx, "\u{25a0}", true);
+        // Mute pad 1 (stock name Kick): the ·→m flip needs naming.
+        let mut dots = galley_centers(&mut app, &ctx, "\u{00b7}", true);
         if dots.is_empty() {
             let shorts: Vec<String> = v129_texts(&mut app, &ctx)
                 .into_iter()
                 .filter(|s| s.chars().count() <= 10)
                 .collect();
-            panic!("no \u{25a0} galley; short painted texts: {shorts:?}");
+            panic!("no \u{00b7} galley; short painted texts: {shorts:?}");
         }
         dots.sort_by(|a, b| a.y.total_cmp(&b.y));
         click_pt(&mut app, &ctx, *dots.first().expect("pad mute buttons"));
@@ -85466,6 +85473,191 @@ mod tests {
             active(concat!("get_temp_mut_or_default::<egui::scro", "ll_area::State>")),
             1,
             "the grid-state seam is written from exactly one site in the mixer"
+        );
+    }
+
+    // ==== v255 (card t_111dd0c8): subwindow glyph-honesty sweep pins ====
+
+    /// v255 R1: the v35 probe freezes the COVERED glyph list; this pin
+    /// enforces the other half of the boundary - no production line may
+    /// reference a glyph the font stack lacks (empirically zero-coverage:
+    /// every codepoint below rendered TOFU in the extended v255 probe
+    /// run). Production region = everything before the first `cfg(test)`
+    /// attribute of each src/*.rs; comment lines are free (they never
+    /// paint). Banned spellings are BUILT at runtime (backslash split +
+    /// hex codes) so this pin can never satisfy itself.
+    #[test]
+    fn v255_glyph_honesty_ban() {
+        const BANNED: [u32; 20] = [
+            0x2190, 0x2191, 0x2192, 0x2193, 0x2194, 0x2514, 0x25b2, 0x25b6, 0x25b8, 0x25bc,
+            0x25be, 0x25c0, 0x25cf, 0x2702, 0x270e, 0x2715, 0x2229, 0x2713, 0x270f, 0x2704,
+        ];
+        let bs = "\\".to_string();
+        let mut needles: Vec<(String, String)> = Vec::new();
+        for cp in BANNED {
+            let c = char::from_u32(cp).unwrap();
+            needles.push((c.to_string(), format!("{bs}u{{{{{cp:x}}}}}")));
+        }
+        let srcdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits: Vec<String> = Vec::new();
+        let mut files: Vec<_> = std::fs::read_dir(&srcdir)
+            .expect("src dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
+            .collect();
+        files.sort_by_key(|e| e.file_name());
+        for fe in files {
+            let txt = std::fs::read_to_string(fe.path()).unwrap();
+            for (i, l) in txt.lines().enumerate() {
+                if l.trim_start().starts_with("#[cfg(test)]") {
+                    break; // production region ends here
+                }
+                let s = l.trim_start();
+                if s.starts_with("//") {
+                    continue; // comments never paint
+                }
+                let low = l.to_lowercase();
+                for (ch, esc) in &needles {
+                    if l.contains(ch.as_str()) || low.contains(esc.as_str()) {
+                        hits.push(format!("{}:{}: {ch}", fe.file_name().to_string_lossy(), i + 1));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(hits.is_empty(), "TOFU GLYPHS in production sources: {hits:?}");
+        // Mirror polarity: the sweep's replacements are really there.
+        let ui = include_str!("ui.rs");
+        let prod = &ui[..ui.find("\nmod tests").expect("tests anchor")];
+        for needle in [
+            concat!("bind to > ", "{cur}"),
+            concat!("route {} > ", "{} {}"),
+            concat!("\"\\u{00d7}\""),
+            concat!("\"\\u{266a}\""),
+        ] {
+            assert!(prod.contains(needle), "sweep replacement absent: {needle:?}");
+        }
+        // v255 R4 presence pair (sabotage anchors for the reworded copy).
+        let a = concat!("AUTO on the clip ", "edits it");
+        let b = concat!("then capture ", "the minimum");
+        assert!(prod.contains(a), "automation echo reworded away: {a:?}");
+        assert!(prod.contains(b), "wizard copy reworded away: {b:?}");
+    }
+
+    /// v255 R2: the select-value popup's visible-selected-state marker is
+    /// a VECTOR triangle now (the `◀` RichText it replaced paints TOFU,
+    /// so the marker itself was invisible). Open the popup for real and
+    /// count the amber convex triangles gained.
+    #[test]
+    fn v255_auto_pick_marker_vector() {
+        use egui::epaint::Shape;
+        let run = |open_pick: bool| -> (Vec<String>, usize) {
+            let mut app = headless_app("v255marker");
+            let ctx = egui::Context::default();
+            app.open_auto_editor(None);
+            app.auto_pick_open = open_pick;
+            let mut last: Vec<String> = Vec::new();
+            let mut tris = 0usize;
+            // 16 frames x 1/64 s > animation_time: the popup ARMS on frame
+            // one and its body paints from frame two; the Area fade
+            // pre-multiplies colors (v35 trap) until it elapses.
+            for _ in 0..16 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 853.0),
+                    )),
+                    time: Some(test_time()),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+                last = out
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        Shape::Text(t) => {
+                            let s = t.galley.text().to_string();
+                            (s == "T1" || s == "T2").then_some(s)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                tris = out
+                    .shapes
+                    .iter()
+                    .filter(|cs| {
+                        matches!(&cs.shape, Shape::Path(p)
+                            if p.points.len() == 3
+                                && p.fill == crate::ui::COL_AMBER_SEL)
+                    })
+                    .count();
+                let prims =
+                    ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+                drop(prims);
+                out.textures_delta.clear(); // consume FullOutput (headless law)
+            }
+            (last, tris)
+        };
+        let (g_closed, t_closed) = run(false);
+        let (g_open, t_open) = run(true);
+        assert!(
+            !g_closed.contains(&"T1".to_string()),
+            "popup body must NOT paint when closed (galleys {g_closed:?})"
+        );
+        assert!(
+            g_open.contains(&"T1".to_string()) && g_open.contains(&"T2".to_string()),
+            "popup strip labels must paint when open (galleys {g_open:?})"
+        );
+        assert!(
+            t_open >= t_closed + 1,
+            "selected-track vector marker (amber triangle) must paint when the \
+             popup opens (closed {t_closed}, open {t_open})"
+        );
+    }
+
+    /// v255 R3a: monitor Clear echoes its decision - and an already-empty
+    /// log must not claim a clearing (v123 clip-LED honesty precedent).
+    #[test]
+    fn v255_monitor_clear_echoes() {
+        let mut app = headless_app("v255clear");
+        let ctx = egui::Context::default();
+        app.show_midi = true;
+        app.show_binds = false;
+        app.midi_sources.clear();
+        app.midi_log.push_back(MidiLine {
+            ts: "12:00:00".into(),
+            type_name: "CC",
+            describe: "CC ch1 #7 = 100".into(),
+            raw_hex: "B0 07 64".into(),
+        });
+        frame(&mut app, &ctx, vec![]);
+        let row = galley_at(&mut app, &ctx, "Clear").expect("Clear button paints");
+        click_pt(&mut app, &ctx, row.center());
+        assert_eq!(app.status, "midi monitor log cleared");
+        assert!(app.midi_log.is_empty() && app.last_midi.is_none(), "clear cleared");
+        click_pt(&mut app, &ctx, row.center());
+        assert_eq!(
+            app.status, "midi monitor log was already empty",
+            "no-op Clear must not claim a clearing"
+        );
+    }
+
+    /// v255 R3b: the monitor's last-message frame is theme-aware - no
+    /// .fill() override may ride over Frame::group there (the removed
+    /// hand-painted (35,40,50) slab painted dark on light - kit law).
+    #[test]
+    fn v255_monitor_frame_themed() {
+        let ui = include_str!("ui.rs");
+        let s = ui.find("fn monitor_body(").expect("monitor_body");
+        let e = ui[s..].find("\nfn settings_panel(").expect("region end");
+        let region = &ui[s..s + e];
+        assert!(
+            region.contains(concat!("Frame::", "group")),
+            "last-message frame still uses the themed group"
+        );
+        assert!(
+            !region.contains(concat!(".", "fill(")),
+            "monitor frame must not fork its own fill"
         );
     }
 }
