@@ -343,9 +343,16 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
 3. **`MidiAction::ALL` is position-persistent** — persisted bindings index it
    by slot. New actions may only be APPENDED, never inserted or reordered
    (the table length IS the contract: `N_ACTIONS = MidiAction::ALL.len()`
-   — currently 140). The keyboard table persists
-   positionally too: layout changes require a width bump + a migration arm
-   in `midi::migrate_shortcuts`.
+   — currently 104). The one sanctioned REMOVAL pattern (v255 retired the
+   per-track knob trio, 152 → 104): drop a contiguous dead region, remove
+   the variants (old config names then deserialize to `Reserved` via
+   `#[serde(other)]` and MUST be filtered by the loaders — `idx()`'s
+   fallback is 0, an unfiltered Reserved entry would hijack slot 0), and
+   migrate every positional table: `migrate_shortcuts` gains the old widths
+   as arms, and `midi_axis` calibration slots are remapped era-wise
+   (`migrate_axis_slot`, era = the persisted shortcuts width). The keyboard
+   table persists positionally too: layout changes require a width change +
+   a migration arm in `midi::migrate_shortcuts` — never renumber in place.
 4. **Behavior specs live in tests and docs** (`README.md`, `docs/USAGE.md`,
    `IDEA.md`, `tests/e2e.rs`, and the `vNN_*` pins). Current pins: the
    metronome defines the grid and runs on its own free-running clock while

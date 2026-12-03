@@ -687,12 +687,14 @@ const SHORTCUT_DEFAULTS: [Option<egui::Key>; N_ACTIONS] = {
     a[68] = Some(egui::Key::M); // metronome on / off
     a[71] = Some(egui::Key::Space); // play / stop all (transport toggle)
                                     // v35 R3: the go-to pair — Home / End (rebindable in Settings).
-    a[138] = Some(egui::Key::Home);
-    a[139] = Some(egui::Key::End);
-    // v210 (card t_7f56fc97): the edit family (140..152) ships unbound
-    // EXCEPT the bare `S` that has always split — it moves from a
-    // hardcoded branch into this table so the key is honestly rebindable.
-    a[140] = Some(egui::Key::S); // split clips at playhead
+                                    // v255: relocated 138/139 -> 90/91 by the knob-region drop.
+    a[90] = Some(egui::Key::Home);
+    a[91] = Some(egui::Key::End);
+    // v210 (card t_7f56fc97): the edit family (old 140..152, v255-relocated
+    // to 92..104) ships unbound EXCEPT the bare `S` that has always split —
+    // it moves from a hardcoded branch into this table so the key is
+    // honestly rebindable.
+    a[92] = Some(egui::Key::S); // split clips at playhead
     a
 };
 
@@ -740,6 +742,43 @@ fn load_short_keys(cfg_shortcuts: &[Option<String>]) -> [Option<egui::Key>; N_AC
             .flatten()
             .or(SHORTCUT_DEFAULTS[i])
     })
+}
+
+/// v255 (card t_56670810): the ONE app-global MIDI-binding table loader —
+/// `App::new` and `mcp_apply_setting("midi")` used to fork the same loop
+/// with the same bug: `MidiAction::idx(Reserved)` falls back to 0, so an
+/// entry naming a REMOVED action (deserialized to Reserved) silently
+/// RE-BOUND its message to slot 0 (RecSelected — a random CC arming
+/// recording!). The law is the enum doc's: a dead name is DROPPED on load,
+/// never bound anywhere.
+fn load_midi_binds(cfg: &Config) -> [Option<MidiBind>; N_ACTIONS] {
+    let mut out = [None; N_ACTIONS];
+    for b in &cfg.midi {
+        if b.action == MidiAction::Reserved {
+            continue; // deprecated/unknown action name: dropped, never slot 0
+        }
+        let i = MidiAction::idx(b.action);
+        if let Some(bd) = b.bind {
+            out[i] = Some(bd);
+        }
+    }
+    out
+}
+
+/// v255: the ONE knob-calibration table loader. Entries arrive positionally
+/// from the era that saved them; `migrate_axis_slot` maps pre-v255 slot
+/// numbers onto the shrunken table (knob-slot calibrations drop — the
+/// actions are gone), current-era slots pass through.
+fn load_knob_cal(cfg: &Config) -> Vec<Option<MidiAxisCal>> {
+    let mut out = vec![None; N_ACTIONS];
+    for c in &cfg.midi_axis {
+        if let Some(s) = crate::midi::migrate_axis_slot(usize::from(c.slot), cfg.shortcuts.len())
+            .and_then(|s| out.get_mut(s))
+        {
+            *s = Some(*c);
+        }
+    }
+    out
 }
 
 /// Grid subdivisions, shared by the metronome click, the quantize grid and
@@ -3026,21 +3065,8 @@ impl App {
         // nulls self-heal to the defaults, only "!" marks a deliberate
         // unbind (see `load_short_keys` for the poisoned-table history).
         let short_keys = load_short_keys(&cfg.shortcuts);
-        let mut midi_binds = [None; N_ACTIONS];
-        for b in &cfg.midi {
-            let i = MidiAction::idx(b.action);
-            if i < N_ACTIONS {
-                if let Some(bd) = b.bind {
-                    midi_binds[i] = Some(bd);
-                }
-            }
-        }
-        let mut knob_cal: Vec<Option<MidiAxisCal>> = vec![None; N_ACTIONS];
-        for c in &cfg.midi_axis {
-            if let Some(s) = knob_cal.get_mut(usize::from(c.slot)) {
-                *s = Some(*c);
-            }
-        }
+        let midi_binds = load_midi_binds(&cfg);
+        let knob_cal = load_knob_cal(&cfg);
         // Per-track levels: pad persisted vectors and push into the engine
         // atomics — those are the live source of truth for the RT thread.
         let trk_vol =
@@ -8063,25 +8089,13 @@ impl App {
                 self.short_keys = load_short_keys(&cfg.shortcuts);
             }
             "midi" => {
-                let mut binds = [None; N_ACTIONS];
-                for b in &cfg.midi {
-                    let i = MidiAction::idx(b.action);
-                    if i < N_ACTIONS {
-                        if let Some(bd) = b.bind {
-                            binds[i] = Some(bd);
-                        }
-                    }
-                }
-                self.midi_binds = binds;
+                // v255: identical loader as App::new — ONE seam, and the
+                // Reserved filter that stops dead action names hijacking
+                // slot 0 (the old forked loop had no filter at all).
+                self.midi_binds = load_midi_binds(cfg);
             }
             "midi_axis" => {
-                let mut cal: Vec<Option<MidiAxisCal>> = vec![None; N_ACTIONS];
-                for c in &cfg.midi_axis {
-                    if let Some(s) = cal.get_mut(usize::from(c.slot)) {
-                        *s = Some(*c);
-                    }
-                }
-                self.knob_cal = cal;
+                self.knob_cal = load_knob_cal(cfg);
             }
             "gui_scale" => self.gui_scale = cfg.gui_scale.clamp(0.7, 1.6),
             "latency_ms" => self.latency_ms = cfg.latency_ms.to_string(),
@@ -21955,10 +21969,7 @@ impl App {
             MidiAction::StopAll => self.backend.cmd(Cmd::StopAll),
             // Value-driven knob actions fire only through the MIDI path
             // (handle_evt passes the CC value); a key press has no value.
-            MidiAction::VolLoop(_)
-            | MidiAction::GainLoop(_)
-            | MidiAction::PanLoop(_)
-            | MidiAction::VolMaster => {}
+            MidiAction::VolMaster => {}
             MidiAction::MidiRec(i) => self.toggle_midi_rec(i),
             MidiAction::GotoStart => self.goto_edge(true),
             MidiAction::GotoEnd => self.goto_edge(false),
@@ -22295,28 +22306,13 @@ impl App {
                                         None => r,
                                     });
                                     match a {
-                                        MidiAction::VolLoop(t) => {
-                                            if let Some(v) = v {
-                                                self.set_trk_vol(t, v);
-                                                self.levels_dirty = true;
-                                            }
-                                        }
-                                        MidiAction::GainLoop(t) => {
-                                            if let Some(v) = v {
-                                                self.set_trk_gain(t, v);
-                                                self.levels_dirty = true;
-                                            }
-                                        }
-                                        MidiAction::PanLoop(t) => {
-                                            if let Some(v) = v {
-                                                self.set_trk_pan(t, v);
-                                                self.levels_dirty = true;
-                                            }
-                                        }
                                         // v32: master volume knob (the
                                         // global standard binding). Same
                                         // u8 semantics as the top-bar
                                         // slider — -inf .. slider top.
+                                        // v255: the ONLY continuous action
+                                        // left — the per-track knob trio
+                                        // retired with the v255 sweep.
                                         MidiAction::VolMaster => {
                                             if let Some(v) = v {
                                                 self.master_dirty = true;
@@ -38896,10 +38892,11 @@ mod tests {
     #[test]
     fn shortcut_table_matches_actions() {
         assert_eq!(SHORTCUT_DEFAULTS.len(), N_ACTIONS);
-        // 121 historical + 16 appended `MidiRec` slots + 1 appended v32
-        // `VolMaster` + 14 appended v210 edit-command slots (action tables
-        // are appended-only: save files address slots by index).
-        assert_eq!(N_ACTIONS, 152);
+        // 104 = 88 global + 16 appended `MidiRec` slots + v32 `VolMaster`
+        // + 14 appended v210 edit-command slots − 48 v255-retired per-track
+        // knob actions (card t_56670810; action tables are appended-only:
+        // save files address slots by index, legacy widths migrate).
+        assert_eq!(N_ACTIONS, 104);
         // Space is the global transport toggle; knob slots are never keyed.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
@@ -38909,12 +38906,13 @@ mod tests {
         // goto-edge slots (Home/End); knob slots stay unkeyed. v210
         // (card t_7f56fc97) adds exactly one more: SplitSelection ships
         // S — the key the app always honored hardcoded, now a slot row.
+        // v255: those three moved 138/139/140 -> 90/91/92.
         let keyed: Vec<usize> = (73..N_ACTIONS)
             .filter(|i| SHORTCUT_DEFAULTS[*i].is_some())
             .collect();
         assert_eq!(
             keyed,
-            vec![138, 139, 140],
+            vec![90, 91, 92],
             "only GotoStart/GotoEnd/SplitSelection are keyed at/beyond 73"
         );
         // Every default key is unique (learn mode enforces the same).
@@ -40562,20 +40560,22 @@ mod tests {
     /// v0.15: picked bindings are MUTED in the main window while the
     /// manager is open, and with REC armed their raw values draw the curve
     /// as PERCENT of the target's limits (0 = -inf, 127 = +6 dB).
+    /// v255 retarget: the binding is now the master-volume knob — the ONLY
+    /// continuous action left after the sweep retired the per-track trio;
+    /// every law this pin holds (mute / percent-scale / live after close)
+    /// is action-agnostic, only the observable moved (master_midi).
     #[test]
     fn v15_auto_mgr_rec_mutes_and_scales_percent() {
         let mut app = headless_app("v15mgrrec");
         let ctx = egui::Context::default();
-        let slot = MidiAction::ALL
-            .iter()
-            .position(|a| *a == MidiAction::VolLoop(0))
-            .unwrap();
+        let slot = MidiAction::idx(MidiAction::VolMaster);
         let bind = crate::midi::MidiBind {
             ty: 1,
             ch: 0,
             d1: 20,
         };
         app.midi_binds[slot] = Some(bind);
+        let m0 = app.master_midi;
         app.open_auto_editor(None);
         app.auto_mgr_rec = vec![(slot, bind)];
         {
@@ -40612,23 +40612,23 @@ mod tests {
             vs[1]
         );
         assert_eq!(
-            app.trk_vol[0], VOL_UNITY_MIDI,
-            "recorded binding never touched the fader"
+            app.master_midi, m0,
+            "recorded binding never touched the master knob"
         );
 
         // Manager open but REC off: still MUTED (its action must not fire).
         app.auto_edit.as_mut().unwrap().rec = false;
         app.handle_evt(cc(64));
         assert_eq!(
-            app.trk_vol[0], VOL_UNITY_MIDI,
+            app.master_midi, m0,
             "binding stays muted while the manager is open"
         );
 
-        // Manager CLOSED: the same message drives the fader again.
+        // Manager CLOSED: the same message drives the master again.
         app.auto_edit = None;
         app.handle_evt(cc(64));
         assert_eq!(
-            app.trk_vol[0], 64,
+            app.master_midi, 64,
             "binding works normally when the manager is closed"
         );
     }
@@ -85017,6 +85017,165 @@ mod tests {
             1,
             "the hover copy states the default from exactly one home"
         );
+    }
+
+    // ═════════ v255 (card t_56670810): bindings sweep — deprecated trio ═════════
+
+    /// AC2: a config whose MIDI table still NAMES a retired knob action
+    /// (the map-form serde shape `{"VolLoop":2}` the old app wrote) loads
+    /// WITHOUT error and the entry lands NOWHERE — the v0.2 enum-doc law
+    /// "dropped on load" made literal. Before v255 this exact entry
+    /// hijacked slot 0 (RecSelected): a dead name armed recording on a
+    /// random controller message. Live names keep binding unchanged.
+    #[test]
+    fn v255_legacy_knob_binding_drops_not_hijacks() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                 "midi":[
+                   {"action":{"VolLoop":2},"bind":{"ty":1,"ch":0,"d1":21}},
+                   {"action":{"GainLoop":0},"bind":{"ty":1,"ch":0,"d1":22}},
+                   {"action":{"PanLoop":15},"bind":{"ty":1,"ch":1,"d1":23}},
+                   {"action":"DefunctAction99","bind":{"ty":0,"ch":0,"d1":60}},
+                   {"action":"Metronome","bind":{"ty":0,"ch":2,"d1":61}},
+                   {"action":{"RecLoop":3},"bind":{"ty":0,"ch":3,"d1":62}}
+                 ]
+            }"#,
+        )
+        .expect("configs naming removed actions must deserialize (serde(other) -> Reserved)");
+        let binds = load_midi_binds(&cfg);
+        assert_eq!(binds[0], None, "slot 0 (RecSelected) must NOT inherit a dead name's message");
+        for (name, a) in [("Metronome", MidiAction::Metronome), ("RecLoop(3)", MidiAction::RecLoop(3))] {
+            assert!(
+                binds[MidiAction::idx(a)].is_some(),
+                "live binding {name} keeps its slot unchanged"
+            );
+        }
+        // Every retired knob slot is simply gone from the table — a scan
+        // proves no entry sits anywhere else either (104 slots, max 2
+        // survivors).
+        assert_eq!(binds.iter().filter(|b| b.is_some()).count(), 2);
+    }
+
+    /// AC2: the knob-calibration loader migrates PRE-v255 slot numbers
+    /// (era detected from the sibling shortcuts-table width): the
+    /// master-volume calibration follows its action 137 -> 89, dead knob
+    /// slots are dropped, and current-width files are never re-shifted.
+    #[test]
+    fn v255_knob_cal_loader_migrates_era() {
+        let mk = |shortcuts_len: usize, slots: [u16; 3]| -> Config {
+            let mut cfg: Config = serde_json::from_str("{}").unwrap();
+            cfg.shortcuts = vec![None; shortcuts_len];
+            cfg.midi_axis = slots.iter().map(|&s| crate::config::MidiAxisCal { slot: s, lo: 9, hi: 120 }).collect();
+            cfg
+        };
+        let cal = load_knob_cal(&mk(152, [73, 120, 137]));
+        assert!(cal[89].is_some(), "old VolMaster cal (slot 137) follows the action to 89");
+        assert_eq!(cal[89].map(|c| (c.lo, c.hi)), Some((9u8, 120u8)), "calibration travels intact");
+        assert!(cal[73].is_none() && cal.iter().enumerate().skip(73).take(16).all(|(_, c)| c.is_none()),
+            "retired knob-slot calibrations are dropped, not re-homed");
+
+        // Current-era file: slot 89 is ALREADY VolMaster — identity (the
+        // classic double-shift bug: migrating a new file as if old).
+        let cal = load_knob_cal(&mk(104, [89, 45, 73]));
+        assert!(cal[89].is_some(), "current-era slot 89 stays on 89");
+        assert!(cal[89 - 48].is_none() && cal[73 - 48].is_none(), "no double-shift of a new table");
+        assert!(cal[73].is_some() && cal[45].is_some(), "current-era live slots kept in place");
+    }
+
+    /// AC3 (negative pin, :53595 style): the retired knob actions never
+    /// appear as rows in the SETTINGS bindings section NOR in the project
+    /// MIDI BINDINGS window — while their LIVE neighbours paint (the read
+    /// is only meaningful with those present).
+    #[test]
+    fn v255_retired_knob_rows_never_paint() {
+        let mut app = headless_app("v255knobrows");
+        let ctx = egui::Context::default();
+        app.show_settings = true;
+        app.show_binds = true;
+        // Float the BIND window into the viewport: by default it is a docked
+        // tab and a non-active tab's body NEVER PAINTS (v47 tab law) — a
+        // vacuous negative read. Known rect (v47 pin idiom), clear of the
+        // settings column.
+        app.side_wins.dock[1] = [0, 1, 0];
+        app.side_wins.binds = [820.0, 120.0, 420.0, 600.0];
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -6.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let dead = [
+            "track 1: volume (knob)",
+            "track 1: gain (knob)",
+            "track 1: pan (knob)",
+            "track 16: volume (knob)",
+            "track 16: gain (knob)",
+            "track 16: pan (knob)",
+        ];
+        let want = ["master volume (knob)", "track 1: MIDI record", "bound controls"];
+        // v32/v210 scroll-union idiom: the bindings section lives below the
+        // fold; wheel down, asserting ABSENCE every frame and collecting the
+        // live positives (which prove the rows were really read).
+        let mut seen: Vec<&str> = Vec::new();
+        for _step in 0..64 {
+            for d in dead {
+                assert!(label_center(&mut app, &ctx, d).is_none(), "deprecated knob row back: {d}");
+            }
+            for w in want {
+                if !seen.contains(&w) && label_center(&mut app, &ctx, w).is_some() {
+                    seen.push(w);
+                }
+            }
+            if seen.len() == want.len() {
+                break;
+            }
+            frame(&mut app, &ctx, vec![wheel.clone()]);
+        }
+        let missing: Vec<&str> = want.iter().copied().filter(|w| !seen.contains(w)).collect();
+        assert!(
+            missing.is_empty(),
+            "live binding rows never painted (read is vacuous): {missing:?}"
+        );
+    }
+
+    /// AC4: the keyboard defaults law after the shrink — every shipped
+    /// default lands on its ACTION via idx() (numbers are never hardcoded
+    /// in a pin again), Home/End/S occupy their relocated slots, and the
+    /// empty-table load self-heals to exactly these defaults.
+    #[test]
+    fn v255_key_defaults_relocated() {
+        let want: [(MidiAction, egui::Key); 11] = [
+            (MidiAction::RecSelected, egui::Key::R),
+            (MidiAction::ClearSelected, egui::Key::C),
+            (MidiAction::Export, egui::Key::E),
+            (MidiAction::Select(0), egui::Key::Num1),
+            (MidiAction::Select(1), egui::Key::Num2),
+            (MidiAction::Select(2), egui::Key::Num3),
+            (MidiAction::Select(3), egui::Key::Num4),
+            (MidiAction::Metronome, egui::Key::M),
+            (MidiAction::PlayAll, egui::Key::Space),
+            (MidiAction::GotoStart, egui::Key::Home),
+            (MidiAction::GotoEnd, egui::Key::End),
+        ];
+        for (a, k) in want {
+            assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(a)], Some(k), "default key for {a:?}");
+        }
+        assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::SplitSelection)], Some(egui::Key::S));
+        let n = SHORTCUT_DEFAULTS.iter().filter(|s| s.is_some()).count();
+        assert_eq!(n, 12, "exactly the 11 + S defaults, no orphan entries");
+        // The relocated tail numbers ARE 90/91/92 — pin them so a silent
+        // re-shuffle (not via a documented migration) goes red.
+        assert_eq!(MidiAction::idx(MidiAction::GotoStart), 90);
+        assert_eq!(MidiAction::idx(MidiAction::GotoEnd), 91);
+        assert_eq!(MidiAction::idx(MidiAction::SplitSelection), 92);
+        // load_short_keys law survives the shrink: an empty table fills
+        // defaults.
+        let keys = load_short_keys(&[]);
+        assert_eq!(keys[MidiAction::idx(MidiAction::GotoStart)], Some(egui::Key::Home));
+        assert_eq!(keys[MidiAction::idx(MidiAction::PlayAll)], Some(egui::Key::Space));
+        assert_eq!(MidiAction::idx(MidiAction::VolMaster), 89, "VolMaster relocated");
     }
 
     // ── v254 (card t_2408681d): mixer vertical scrollbar — visible,
