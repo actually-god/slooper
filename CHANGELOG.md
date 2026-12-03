@@ -178,6 +178,21 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Deprecated key/MIDI bindings swept out of the settings.** A sweep of
+  every bindable action found one dead family: the per-track volume /
+  gain / pan MIDI KNOB actions — v32 had already removed their Settings
+  rows in favor of the project **MIDI BINDINGS** window (which binds the
+  same values per project, with calibration), and since then nothing in
+  the app could even create one. Their action slots are now gone (the
+  binding table shrank 152 → 104): old config files still load cleanly —
+  saved knob bindings are dropped on load (re-bind once in MIDI BINDINGS
+  if you miss one), every other keyboard/MIDI binding keeps its exact
+  slot, and saved knob CALIBRATIONS that belonged to live actions follow
+  them. While at it: a config entry naming any removed action used to
+  silently re-bind its controller message to RECORD SELECTED (slot 0) —
+  such entries are now truly dropped. All other settings rows were
+  audited LIVE (each dispatches to a feature reachable in the current
+  UI); the MIDI BINDINGS target list came out clean.
 - **Routes now feed the destination's EFFECTS (pre-chain tap).** Routing
   a track into another used to add only its finished, already-processed
   output alongside the destination's mix — the destination's effect

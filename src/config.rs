@@ -1894,14 +1894,24 @@ mod tests {
     #[test]
     fn removed_midi_actions_become_reserved() {
         // A persisted binding naming an action this build removed must not
-        // poison the whole config load.
+        // poison the whole config load. v255 adds the REAL retired-knob
+        // shapes: the map-form `{"VolLoop":2}` a pre-v255 app actually
+        // wrote (string names covered only the v0.2 casualties).
         let back: Config = serde_json::from_str(
             r#"{"midi":[{"action":"OdSelected","bind":{"ty":0,"ch":0,"d1":60}},
-                       {"action":{"RecLoop":3},"bind":null}]}"#,
+                       {"action":{"RecLoop":3},"bind":null},
+                       {"action":{"VolLoop":2},"bind":{"ty":1,"ch":0,"d1":7}},
+                       {"action":{"GainLoop":0},"bind":{"ty":1,"ch":0,"d1":8}},
+                       {"action":{"PanLoop":15},"bind":{"ty":1,"ch":15,"d1":10}}]}"#
         )
         .expect("old action names still deserialize");
         assert_eq!(back.midi[0].action, MidiAction::Reserved);
         assert_eq!(back.midi[1].action, MidiAction::RecLoop(3));
+        // v255: the sweep's trio landed in the same tombstone — the load
+        // path (ui::load_midi_binds) drops these, never re-homes them.
+        assert_eq!(back.midi[2].action, MidiAction::Reserved);
+        assert_eq!(back.midi[3].action, MidiAction::Reserved);
+        assert_eq!(back.midi[4].action, MidiAction::Reserved);
     }
 
     #[test]
