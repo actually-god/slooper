@@ -931,7 +931,6 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
 Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, why: "skip:continuous-scroll — v254 (card t_2408681d) scrollbar drag sets a continuous view offset; the strips+viewport moving IS the feedback, and a per-frame status echo would spam (the v34 R6 / v184 wheel paths to the same offset never echo)" },
-    Ex { kind: "blk", site: "ui.rs\tmonitor_body\tapp.midi_log.clear();", n: 1, why: "skip:same-view — removal/clear repaints visibly; echo would repeat the widget (v86 R3)" },
     // v181 (TS-025 R2): the old track_body arm into the retired
     // proj_confirm twin is GONE (gate migrated onto the standard seam);
     // the new seam fn echoes every verdict itself (v181 pins).
