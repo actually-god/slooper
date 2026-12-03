@@ -17,8 +17,27 @@ use crate::midi::{MidiAction, MidiBind};
 /// One saved MIDI binding: an action plus its trigger (None = unbound).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidiBinding {
+    /// v255 (card t_56670810) load-compat: a retired action that the old
+    /// app stored map-form (VolLoop with a payload index) CANNOT be
+    /// absorbed by `#[serde(other)]` (serde refuses an unknown variant
+    /// WITH a payload). Without this seam such a legacy config fails the
+    /// whole `Config::load` and gets quarantined to config.corrupt — so
+    /// any unparseable action name tombstones to `Reserved` here (which
+    /// the ui loaders then drop). Drift-free on purpose: no name list —
+    /// an action this build can parse is kept, anything else is dead.
+    #[serde(deserialize_with = "de_midi_action_compat")]
     pub action: MidiAction,
     pub bind: Option<MidiBind>,
+}
+
+fn de_midi_action_compat<'de, D>(de: D) -> Result<MidiAction, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(de)?;
+    // Known names (unit or map-form) round-trip through the derived impl;
+    // anything this build no longer knows is Reserved, never an error.
+    Ok(serde_json::from_value::<MidiAction>(v).unwrap_or(MidiAction::Reserved))
 }
 
 /// v29 R7: a MIDI control bound to one VALUE (mixer knob, plugin param)
@@ -1894,14 +1913,24 @@ mod tests {
     #[test]
     fn removed_midi_actions_become_reserved() {
         // A persisted binding naming an action this build removed must not
-        // poison the whole config load.
+        // poison the whole config load. v255 adds the REAL retired-knob
+        // shapes: the map-form `{"VolLoop":2}` a pre-v255 app actually
+        // wrote (string names covered only the v0.2 casualties).
         let back: Config = serde_json::from_str(
             r#"{"midi":[{"action":"OdSelected","bind":{"ty":0,"ch":0,"d1":60}},
-                       {"action":{"RecLoop":3},"bind":null}]}"#,
+                       {"action":{"RecLoop":3},"bind":null},
+                       {"action":{"VolLoop":2},"bind":{"ty":1,"ch":0,"d1":7}},
+                       {"action":{"GainLoop":0},"bind":{"ty":1,"ch":0,"d1":8}},
+                       {"action":{"PanLoop":15},"bind":{"ty":1,"ch":15,"d1":10}}]}"#
         )
         .expect("old action names still deserialize");
         assert_eq!(back.midi[0].action, MidiAction::Reserved);
         assert_eq!(back.midi[1].action, MidiAction::RecLoop(3));
+        // v255: the sweep's trio landed in the same tombstone — the load
+        // path (ui::load_midi_binds) drops these, never re-homes them.
+        assert_eq!(back.midi[2].action, MidiAction::Reserved);
+        assert_eq!(back.midi[3].action, MidiAction::Reserved);
+        assert_eq!(back.midi[4].action, MidiAction::Reserved);
     }
 
     #[test]
