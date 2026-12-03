@@ -36,6 +36,16 @@ pub(crate) const EDGE: Color32 = Color32::from_gray(58);
 pub(crate) const SEP: Color32 = Color32::from_gray(64);
 /// v174 (TS-020): the dimmer inner rule (strip-row dividers under the band).
 pub(crate) const SEP_SOFT: Color32 = Color32::from_gray(48);
+/// v254 (card t_2408681d): the ONE manual-scrollbar chrome family — track
+/// bed + thumb. Frozen at the piano roll's manual-bar values (the only
+/// other hand-painted bars in the app), so a hand-painted bar looks the
+/// same everywhere. The mixer's v254 vertical bar imports these; new
+/// manual bars must too (egui ScrollAreas keep their themed style).
+pub(crate) const SB_TRACK: Color32 = Color32::from_black_alpha(90);
+pub(crate) const SB_THUMB: Color32 = Color32::from_gray(120);
+/// v254: hover/press highlight for the manual scrollbar thumb (the
+/// every-hover-has-feedback law; the piano-roll bars predate it).
+pub(crate) const SB_THUMB_HI: Color32 = Color32::from_gray(155);
 /// Bridge caption text (dark theme). Light mode resolves through `Kit`.
 pub(crate) const TEXT: Color32 = Color32::from_gray(170);
 pub(crate) const MUTED: Color32 = Color32::from_gray(110);

@@ -2211,6 +2211,13 @@ pub struct App {
     /// over the docked strips, shift+wheel belongs to the mixer's
     /// horizontal scroller, NOT to the (invisible/off-panel) timeline pan.
     mix_panel_rect: egui::Rect,
+    /// v254 (card t_2408681d): the vbar chrome rect published by
+    /// `mixer_body` while the strip stack overflows (NOTHING while it
+    /// fits or nothing painted). Geometry-for-pins (the `mix_panel_rect`
+    /// idiom): the bar band math + chrome scans read it; the drag itself
+    /// drives the per-mode single source (grid ScrollArea state / own
+    /// free scroll), never a mirror of this rect.
+    mix_sb_rect: egui::Rect,
     /// Per-track grid-block height in points (0 = automatic:
     /// `lanes × LANE_H`). The user drags the separation bar under a track
     /// to resize it; the mixer strip mirrors the same height.
@@ -3297,6 +3304,7 @@ impl App {
             mix_col_y: [0.0; MAX_LOOPS],
             mix_strip_rects: Vec::new(),
             mix_panel_rect: egui::Rect::NOTHING,
+            mix_sb_rect: egui::Rect::NOTHING,
             sel_clips: Vec::new(),
             sel_clips_set: HashSet::new(),
             sel_anchor: None,
@@ -30724,6 +30732,11 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
 /// below it whether tied or independent.
 const MIX_LINK_HDR: f32 = 26.0;
 
+/// v254 (card t_2408681d): thickness of the mixer's vertical scrollbar —
+/// SOLID chrome (the v89 law: a 2-px dormant bar reads as "no bar" at
+/// all). ONE home, read only by `mixer_body` (bar rect + chrome scan).
+const MIX_SB_W: f32 = 12.0;
+
 fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // v30-batch-2: the dock/window header carries the title, so
     // the old in-panel MIXER heading is gone (it double-stacked).
@@ -30941,6 +30954,121 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
             mixer_link_toggle(ui, app);
         },
     );
+    // v254 (card t_2408681d): the mixer's OWN vertical scrollbar, drawn
+    // LAST (owns its pixels over the scrolling strips, the v253/v89 house
+    // law). Until now the shared scroll position was reachable only by
+    // wheel — invisible and un-grabbable. The bar rides the panel's right
+    // edge in EVERY placement and mirrors the EXISTING scroll split, so
+    // there is ONE truth per mode and nothing to drift or loop:
+    //  * TIED (linked + side dock + no mix tab, the default) — the driver
+    //    is the grid's ScrollArea state under `grid_scroll_id`, the very
+    //    field egui's wheel writes; the grid pass publishes it back into
+    //    `vscroll` and the strips follow their existing tied law. This
+    //    body NEVER writes `vscroll` itself (pinned by the write
+    //    inventory) — the single source stays the grid state.
+    //  * INDEPENDENT — the driver is `mixer_scroll`; the ABSOLUTE
+    //    pointer→offset mapping makes the v34 double content pass
+    //    idempotent (writing the same target twice moves nothing extra).
+    // Chrome law = the sampler's (t_3bee89a5/v89): solid bar on overflow,
+    // ZERO chrome when everything fits.
+    let view_top = band_bottom.max(base.min.y);
+    let stack_h: f32 = (0..app.n_tracks)
+        .map(|t| {
+            (if tied {
+                app.track_h(t)
+            } else {
+                LANE_H.max(TRACK_MIN_H)
+            }) + TRACK_SEP_HIT
+        })
+        .sum();
+    let strip_view_h = (base.max.y - view_top).max(1.0);
+    let (v_max, view_h) = if tied {
+        // The knob tracks the GRID's scroll range (single source), so the
+        // grid viewport measures it; before the first grid pass, fall
+        // back to the strip viewport (one-frame settle).
+        let gv = if app.grid_vis.height() > 0.0 {
+            app.grid_vis.height()
+        } else {
+            strip_view_h
+        };
+        ((stack_h - gv).max(0.0), gv)
+    } else {
+        let m = (stack_h - strip_view_h).max(0.0);
+        // The vertical twin of the v184 `mix_scroll_x.min(hover_w)`
+        // resize law: the wheel path has no upper clamp of its own, a
+        // shrunk panel (or fewer tracks) must pull the offset back.
+        app.mixer_scroll = app.mixer_scroll.min(m);
+        (m, strip_view_h)
+    };
+    app.mix_sb_rect = egui::Rect::NOTHING;
+    let grip = ui.style().interaction.resize_grab_radius_side + 1.0;
+    let vbar = egui::Rect::from_min_max(
+        egui::pos2(base.max.x - MIX_SB_W, view_top),
+        // The resizable dock wrappers claim a grab strip INSIDE the
+        // panel edge (`interaction.resize_grab_radius_side`, default
+        // 3): stacked members' DIVIDER lives at the bottom edge
+        // (v49 R4). The bar must stop short of that grip or it steals
+        // the press that ARMS the divider (v49_master_panel_scales_-
+        // with_window is the arbiter: a stolen press freezes it). The
+        // right-edge WIDTH handle is an along-band drag the bar owns
+        // outright — no trim there (the v254 drag pin is its proof).
+        egui::pos2(base.max.x, base.max.y - grip),
+    );
+    // 24 = the thumb's own minimum height: a shorter track cannot show
+    // a thumb at all (a header-collapsed mixer, v49's rig), so no bar.
+    if v_max > 0.01 && vbar.height() >= 24.0 {
+        let scroll = if tied { app.vscroll } else { app.mixer_scroll }.clamp(0.0, v_max);
+        // Alloced BEFORE painting so a grab wins the hit-test against
+        // the strip pile; the explicit Id is stable across the v34
+        // double pass (the piano-roll `roll_hsb` precedent).
+        let resp = ui
+            .interact(vbar, egui::Id::new("mix_vsb"), Sense::drag())
+            .on_hover_text(
+                "Drag to scroll the mixer \u{b7} while linked the \
+                 main GUI's track view scrolls with it",
+            );
+        let bar_h = vbar.height().max(1.0);
+        let thumb_h = (view_h / stack_h.max(1.0) * bar_h).clamp(24.0, bar_h);
+        let ty = vbar.min.y + (scroll / v_max) * (bar_h - thumb_h);
+        ui.painter().rect_filled(vbar, 0.0, crate::kit::SB_TRACK);
+        let thumb = if resp.dragged() || resp.hovered() {
+            crate::kit::SB_THUMB_HI
+        } else {
+            crate::kit::SB_THUMB
+        };
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(vbar.min.x + 1.5, ty + 1.5),
+                egui::pos2(vbar.max.x - 1.5, ty + thumb_h - 1.5),
+            ),
+            3.0,
+            thumb,
+        );
+        if resp.dragged_by(egui::PointerButton::Primary) || resp.clicked() {
+            if let Some(pp) = resp.interact_pointer_pos() {
+                let travel = (bar_h - thumb_h).max(1.0);
+                let target = ((pp.y - vbar.min.y - thumb_h * 0.5) / travel)
+                    .clamp(0.0, 1.0)
+                    * v_max;
+                if tied {
+                    // Write the grid's OWN scroll state — the same seam
+                    // egui's wheel handler writes (the v240 pins drive it
+                    // the same way); `vscroll` and the strips arrive via
+                    // the grid pass's existing mirror.
+                    if let Some(id) = app.grid_scroll_id {
+                        ui.ctx().data_mut(|d| {
+                            d.get_temp_mut_or_default::<egui::scroll_area::State>(id)
+                                .offset
+                                .y = target;
+                        });
+                    }
+                } else {
+                    app.mixer_scroll = target;
+                }
+            }
+        }
+        app.mix_sb_rect = vbar;
+    }
 }
 
 /// v197 (MIX-RT-2): would enabling destination `d` for sender `s` close a
@@ -85048,5 +85176,435 @@ mod tests {
         assert_eq!(keys[MidiAction::idx(MidiAction::GotoStart)], Some(egui::Key::Home));
         assert_eq!(keys[MidiAction::idx(MidiAction::PlayAll)], Some(egui::Key::Space));
         assert_eq!(MidiAction::idx(MidiAction::VolMaster), 89, "VolMaster relocated");
+    }
+
+    // ── v254 (card t_2408681d): mixer vertical scrollbar — visible,
+    // draggable, and while LINKED it drives the main GUI's track
+    // viewport through the grid's ScrollArea state (single source). ──
+
+    /// v254 helper: 12-track rig (shared pitch 96+7 = 103 px/track ->
+    /// ~1236 px of stack overflows the ~790 px viewport in every mode).
+    /// Settles, then holds the pointer inside the mixer panel (a docked
+    /// panel that is NOT hovered can memo-skip its content pass — every
+    /// geometric probe must hover first, the v34 law).
+    fn v254_rig(app: &mut App, ctx: &egui::Context) {
+        app.n_tracks = 12;
+        frame(app, ctx, vec![]);
+        let probe = if app.mix_panel_rect.is_negative() {
+            egui::pos2(1300.0, 400.0)
+        } else {
+            app.mix_panel_rect.center()
+        };
+        frame(app, ctx, vec![moved(probe)]);
+        for _ in 0..3 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// v254 helper: raw-run one frame and collect the hand-painted
+    /// scrollbar chrome whose fill byte-matches `fill` AND sits in the
+    /// mixer's right-edge band (the bar's x column, width-filtered —
+    /// any other gray-120/track-alpha rect elsewhere in the app cannot
+    /// impersonate it). animation_time is zeroed by the CALLER (v89 law).
+    fn v254_bar_shapes(
+        app: &mut App,
+        ctx: &egui::Context,
+        fill: egui::Color32,
+        x0: f32,
+        x1: f32,
+    ) -> Vec<egui::Rect> {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        let mut v: Vec<egui::Rect> = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Rect(rs) = &cs.shape {
+                let r = rs.rect;
+                if rs.fill == fill
+                    && !r.is_negative()
+                    && r.width() > 4.0
+                    && r.width() < 16.0
+                    && r.height() >= 24.0
+                    && r.min.x >= x0
+                    && r.max.x <= x1
+                {
+                    v.push(r);
+                }
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v
+    }
+
+    /// v254 helper: press-drag-release the published bar to `frac` of
+    /// its travel (the v89 drag idiom, stepped moves between frames).
+    /// ABSOLUTE pointer mapping -> frac 0.5 lands the offset at exactly
+    /// 0.5 * v_max. Returns after settle.
+    fn v254_drag_bar(app: &mut App, ctx: &egui::Context, frac: f32) {
+        let bar = app.mix_sb_rect;
+        assert!(!bar.is_negative(), "the bar must be painted to drag it");
+        let grab = egui::pos2(bar.center().x, bar.min.y + 6.0);
+        frame(app, ctx, vec![moved(grab)]);
+        frame(app, ctx, vec![btn(grab, egui::PointerButton::Primary, true)]);
+        let steps = 6;
+        for s in 1..=steps {
+            let y = grab.y + (bar.height() - 30.0) * (s as f32 / steps as f32) * frac;
+            frame(app, ctx, vec![moved(egui::pos2(grab.x, y))]);
+        }
+        frame(
+            app,
+            ctx,
+            vec![btn(
+                egui::pos2(grab.x, grab.y + (bar.height() - 30.0) * frac),
+                egui::PointerButton::Primary,
+                false,
+            )],
+        );
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    fn v254_drag_bar_down(app: &mut App, ctx: &egui::Context) {
+        v254_drag_bar(app, ctx, 1.0);
+    }
+
+    /// v254 AC1: solid bar chrome on overflow in BOTH placements
+    /// (docked + floating); ZERO chrome when everything fits. Chrome =
+    /// a track rect exactly where `mix_sb_rect` says AND a thumb inside
+    /// it (kit tokens, so the scan is exact-color). animation_time=0
+    /// first (the v89 card law).
+    #[test]
+    fn v254_mix_sb_chrome_overflow_both_placements() {
+        let mut app = headless_app("v254chrome");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v254_rig(&mut app, &ctx);
+        assert!(
+            app.mixer_follow_tracks && app.grid_anchor > 0.0,
+            "default rig is LINKED side-dock"
+        );
+        // -- overflow (12 tracks): published bar + track + thumb shapes.
+        let bar = app.mix_sb_rect;
+        assert!(!bar.is_negative(), "12 tracks overflow -> bar published");
+        let x0 = bar.min.x - 2.0;
+        let x1 = bar.max.x + 2.0;
+        let tracks = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_TRACK, x0, x1);
+        assert!(
+            tracks.iter().any(|t| (t.width() - MIX_SB_W).abs() < 1.0
+                && (t.min.y - bar.min.y).abs() < 1.0
+                && (t.max.y - bar.max.y).abs() < 1.0),
+            "track bed painted exactly at the published bar: {tracks:?}"
+        );
+        let thumbs = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB, x0, x1);
+        assert!(
+            thumbs.iter().any(|t| bar.contains(t.center()) && t.height() >= 24.0),
+            "thumb painted inside the bar: {thumbs:?}"
+        );
+        // The bar never covers the header band: it starts at/after the
+        // panel top + the link-header band.
+        assert!(
+            bar.min.y >= app.mix_panel_rect.min.y + MIX_LINK_HDR - 1.0,
+            "bar starts below the header band: bar {bar:?} panel {:?}",
+            app.mix_panel_rect
+        );
+        // -- fit (2 tracks): no bar, no chrome shapes at all.
+        app.n_tracks = 2;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.mix_sb_rect.is_negative(), "fitting stack -> no bar");
+        let p = app.mix_panel_rect;
+        let tracks = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_TRACK, p.max.x - 16.0, p.max.x + 2.0);
+        assert!(tracks.is_empty(), "fitting stack paints NO track chrome: {tracks:?}");
+        // -- floating placement: same overflow -> the bar rides the
+        // floating window's right edge too.
+        app.n_tracks = 12;
+        app.side_wins.dock[3] = [0, 1, 0];
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let probe = if app.mix_panel_rect.is_negative() {
+            egui::pos2(700.0, 400.0)
+        } else {
+            app.mix_panel_rect.center()
+        };
+        frame(&mut app, &ctx, vec![moved(probe)]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let fbar = app.mix_sb_rect;
+        let fpanel = app.mix_panel_rect;
+        assert!(!fbar.is_negative(), "floating mixer overflow -> bar");
+        assert!(
+            (fbar.max.x - fpanel.max.x).abs() < 1.5 && fbar.max.y <= fpanel.max.y + 1.0,
+            "floating bar rides the window's right edge: bar {fbar:?} panel {fpanel:?}"
+        );
+    }
+
+    /// v254 AC2: LINKED — dragging the bar scrolls the MAIN GUI track
+    /// viewport and the mixer strips simultaneously. Single source of
+    /// truth: egui's grid ScrollArea state == `app.vscroll` == the strip
+    /// shift (no drift, no second variable).
+    #[test]
+    fn v254_mix_sb_linked_drag_drives_grid() {
+        let mut app = headless_app("v254link");
+        let ctx = egui::Context::default();
+        v254_rig(&mut app, &ctx);
+        assert_eq!(app.vscroll.abs(), 0.0, "starts unscrolled");
+        let id = app.grid_scroll_id.expect("grid publishes its ScrollArea id");
+        v254_drag_bar_down(&mut app, &ctx);
+        let st_off = ctx
+            .data(|d| d.get_temp::<egui::scroll_area::State>(id))
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(app.vscroll > 100.0, "the bar scrolled the grid: {}", app.vscroll);
+        assert!(
+            (st_off - app.vscroll).abs() < 1.0,
+            "single source: grid state {st_off} == mirror {}",
+            app.vscroll
+        );
+        // The strips followed the SAME position (tied law intact).
+        assert!(!app.mix_strip_rects.is_empty(), "strips still paint");
+        let mut y = app.grid_anchor - app.vscroll;
+        let mut expect_y = Vec::with_capacity(app.n_tracks);
+        for t in 0..app.n_tracks {
+            expect_y.push(y);
+            y += app.track_h(t) + TRACK_SEP_HIT;
+        }
+        for (t, r) in &app.mix_strip_rects {
+            assert!(
+                (r.min.y - expect_y[*t]).abs() < 1.0,
+                "strip {t} follows the shared position: {} vs {}",
+                r.min.y,
+                expect_y[*t]
+            );
+        }
+        // The MAIN GUI really moved: the BOTTOM track entered the grid
+        // viewport (it was off-screen at scroll 0).
+        let vis = app.grid_vis;
+        assert!(
+            app.lane_rects.iter().any(|((t, _), r)| *t == 11
+                && r.max.y > vis.min.y + 1.0
+                && r.min.y < vis.max.y - 1.0),
+            "track 11 entered the grid viewport after the bar drag"
+        );
+    }
+
+    /// v254 AC2b (coherence): the bar MIRRORS a grid-side scroll too —
+    // a direct state write (the v240 wheel stand-in; headless cannot
+    // pass egui's wheel hover gate) moves the thumb down proportionally.
+    #[test]
+    fn v254_mix_sb_linked_knob_follows_grid() {
+        let mut app = headless_app("v254knob");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v254_rig(&mut app, &ctx);
+        let bar = app.mix_sb_rect;
+        let x0 = bar.min.x - 2.0;
+        let x1 = bar.max.x + 2.0;
+        let before = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB, x0, x1);
+        let top0 = before
+            .iter()
+            .find(|t| bar.contains(t.center()))
+            .map(|t| t.min.y)
+            .expect("thumb at the top while unscrolled");
+        // The v240 wheel stand-in: drive the grid's own state seam.
+        v240_scroll_bottom(&mut app, &ctx);
+        let after = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB, x0, x1);
+        let top1 = after
+            .iter()
+            .find(|t| bar.contains(t.center()))
+            .map(|t| t.min.y)
+            .expect("thumb after the grid scrolled");
+        assert!(
+            top1 > top0 + 40.0,
+            "a grid-side scroll moves the bar's thumb: {top0} -> {top1}"
+        );
+    }
+
+    /// v254 AC3: UNLINKED (own layout) — the bar scrolls ONLY the mixer
+    /// (v34 R6 island): the grid's state and `vscroll` never budge, and
+    /// the plain wheel over the strips keeps feeding the SAME offset the
+    /// bar writes (one driver, coherent, v184 axis untouched).
+    #[test]
+    fn v254_mix_sb_unlinked_island() {
+        let mut app = headless_app("v254unl");
+        let ctx = egui::Context::default();
+        v254_rig(&mut app, &ctx);
+        app.set_mixer_follow_tracks(false);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let probe = app.mix_panel_rect.center();
+        frame(&mut app, &ctx, vec![moved(probe)]);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!app.mix_sb_rect.is_negative(), "overflow -> bar");
+        v254_drag_bar(&mut app, &ctx, 0.5);
+        let s0 = app.mixer_scroll;
+        assert!(s0 > 100.0, "the bar drove the own scroll: {s0}");
+        assert_eq!(app.vscroll, 0.0, "the island never moves the grid mirror");
+        let id = app.grid_scroll_id.expect("grid id");
+        let st_off = ctx
+            .data(|d| d.get_temp::<egui::scroll_area::State>(id))
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(st_off.abs() < 1.0, "the grid's ScrollArea state stayed put: {st_off}");
+        // Wheel coherence: a plain wheel over the strips adds to the
+        // SAME offset the bar wrote (no second truth, no reset). The
+        // half-drag leaves head-room so the clamp cannot fake-pass.
+        let band = app.mix_strip_rects[1].1;
+        frame(&mut app, &ctx, v184_wheel(band.center().x, band.center().y, 0.0, -60.0, false));
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.mixer_scroll > s0 + 30.0,
+            "wheel keeps driving the bar's offset: {s0} -> {}",
+            app.mixer_scroll
+        );
+    }
+
+    /// v254 AC4: resize round-trip. The docked mixer's slot scales with
+    /// the window (v243 band law), so overflow is toggled by shrinking
+    /// the CONTENT (fewer tracks == a grown viewport, the same clamp
+    /// seam): fit -> chrome gone AND the offset clamped back (the
+    /// vertical twin of the v184 horizontal resize law); overflow again
+    /// -> the bar returns and scrolls. Real window resizes (short->tall
+    /// ->short) must neither corrupt chrome nor scroll. Linked half:
+    /// the chrome follows the GRID's own range.
+    #[test]
+    fn v254_mix_sb_resize_roundtrip() {
+        let mut app = headless_app("v254rsz");
+        let ctx = egui::Context::default();
+        // Short viewport, UNLINKED so the clamp is mixer_body's own.
+        v254_rig(&mut app, &ctx);
+        app.set_mixer_follow_tracks(false);
+        for _ in 0..2 {
+            v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
+        }
+        let probe = app.mix_panel_rect.center();
+        v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![moved(probe)]);
+        v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
+        assert!(!app.mix_sb_rect.is_negative(), "short viewport -> overflow -> bar");
+        v254_drag_bar_down(&mut app, &ctx);
+        assert!(app.mixer_scroll > 30.0, "scrolled through the short bar");
+        // Shrink the stack past the fit threshold: chrome gone, offset
+        // clamped back by the v254 seam.
+        app.n_tracks = 2;
+        for _ in 0..3 {
+            v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
+        }
+        assert!(app.mix_sb_rect.is_negative(), "fitting stack -> no chrome");
+        assert!(
+            app.mixer_scroll.abs() < 0.01,
+            "the fit clamps the own scroll back: {}",
+            app.mixer_scroll
+        );
+        // Overflow again: the bar is back and drives scrolling.
+        app.n_tracks = 12;
+        for _ in 0..2 {
+            v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
+        }
+        let probe = app.mix_panel_rect.center();
+        v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![moved(probe)]);
+        v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
+        assert!(!app.mix_sb_rect.is_negative(), "overflow again -> bar returns");
+        v254_drag_bar(&mut app, &ctx, 0.5);
+        assert!(app.mixer_scroll > 30.0, "the returned bar scrolls: {}", app.mixer_scroll);
+        // Real window resize round-trip (still overflowing both ways):
+        // chrome and scroll survive untouched.
+        let keep = app.mixer_scroll;
+        for _ in 0..2 {
+            v184_vp(&mut app, &ctx, 1440.0, 1200.0, vec![]);
+        }
+        let probe = app.mix_panel_rect.center();
+        v184_vp(&mut app, &ctx, 1440.0, 1200.0, vec![moved(probe)]);
+        v184_vp(&mut app, &ctx, 1440.0, 1200.0, vec![]);
+        assert!(!app.mix_sb_rect.is_negative(), "12 tracks overflow a tall slot too");
+        assert!(
+            (app.mixer_scroll - keep).abs() < 1.0,
+            "window resize does not disturb the own scroll: {keep} -> {}",
+            app.mixer_scroll
+        );
+        for _ in 0..2 {
+            v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
+        }
+        let probe = app.mix_panel_rect.center();
+        v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![moved(probe)]);
+        v184_vp(&mut app, &ctx, 1440.0, 400.0, vec![]);
+        assert!(
+            (app.mixer_scroll - keep).abs() < 1.0,
+            "the scroll survived the round-trip: {keep} -> {}",
+            app.mixer_scroll
+        );
+        // Linked half: the chrome follows the GRID's range — 2 tracks
+        // fit at any height -> no chrome; 12 overflow -> bar back.
+        app.set_mixer_follow_tracks(true);
+        app.n_tracks = 2;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.mix_sb_rect.is_negative(), "linked + fits -> no chrome");
+        app.n_tracks = 12;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let probe = app.mix_panel_rect.center();
+        frame(&mut app, &ctx, vec![moved(probe)]);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!app.mix_sb_rect.is_negative(), "linked + overflow -> bar back");
+    }
+
+    /// v254 completeness audit (the v253/v184 write-inventory idiom,
+    /// region-scoped to `mixer_body`): the bar NEVER writes `vscroll`
+    /// (the grid's ScrollArea state stays the single LINKED truth), the
+    /// own-scroll has exactly three sanctioned write sites (wheel, the
+    /// v254 resize clamp, the bar), and the grid-state seam is written
+    /// from exactly one place. Needles concat-split (v243 law).
+    #[test]
+    fn v254_mix_sb_write_inventory() {
+        let src = include_str!("ui.rs");
+        let a = src.find("fn mixer_body(").expect("mixer_body");
+        let z = src.find("fn route_closes_cycle").expect("region end");
+        let region = &src[a..z];
+        let active = |needle: &str| {
+            region
+                .lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("//") && !t.starts_with("///") && l.contains(needle)
+                })
+                .count()
+        };
+        assert_eq!(
+            active(concat!("app.vscroll", " = ")),
+            0,
+            "mixer_body never writes the grid mirror — the single source stays the grid state"
+        );
+        assert_eq!(
+            active(concat!("app.mixer_scroll", " = ")),
+            3,
+            "own-scroll writers: wheel + v254 resize clamp + bar, exactly"
+        );
+        assert_eq!(
+            active(concat!("get_temp_mut_or_default::<egui::scro", "ll_area::State>")),
+            1,
+            "the grid-state seam is written from exactly one site in the mixer"
+        );
     }
 }
