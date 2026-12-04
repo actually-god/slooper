@@ -517,6 +517,8 @@ mod ffi {
         ),
     }
 
+    pub const CLAP_AUDIO_PORT_IS_MAIN: u32 = 1 << 0;
+
     #[repr(C)]
     pub struct ClapAudioPortInfo {
         pub id: u32,
@@ -525,6 +527,15 @@ mod ffi {
         pub channel_count: u32,
         pub port_type: *const c_char,
         pub in_place_pair: u32,
+        // v261 (card t_4f016777): trailing fields added by later CLAP
+        // 1.x minors (supports_double, is_cv, sidechain). We negotiate
+        // 1.0 in the descriptor so a correct plugin stops at
+        // in_place_pair, but declaring the tail keeps this struct >= the
+        // largest upstream layout — a 1.2-era plugin writing its full
+        // struct into our zeroed buffer cannot spill the stack.
+        pub supports_double: bool,
+        pub is_cv: bool,
+        pub sidechain: bool,
     }
 
     #[repr(C)]
@@ -1294,6 +1305,16 @@ struct RtState {
     in_chans: Vec<*mut f32>,
     out_chans: Vec<*mut f32>,
     in_buf: ffi::ClapAudioBuffer,
+    /// v261 (docs/SIDECHAIN.md § HOST SC BUS): the side-chain feed port
+    /// (first NON-MAIN input port; sc_channels = 0 when the plugin
+    /// declares none). sc_data is the staged mono key per internal
+    /// block; every SC channel aliases it (inputs are host-owned and
+    /// plugin-read-only, so duplication is safe and allocation-free).
+    sc_buf: ffi::ClapAudioBuffer,
+    sc_data: Vec<f32>,
+    sc_chans: Vec<*mut f32>,
+    sc_channels: usize,
+
     out_buf: ffi::ClapAudioBuffer,
     /// Event pool: reserved to capacity at open, never reallocated.
     ev_pool: Vec<EvSlot>,
@@ -1671,17 +1692,44 @@ impl ClapStageEntry {
         self.fill_events(s, s.abs_processed);
 
         let frames = VST_BLOCK as u32;
+        // v261: with a side-chain feed port the inputs become the
+        // index-mapped array [main, sc] (stack-only POD copy per block —
+        // the buffers themselves live in RtState, nothing allocates).
+        let ib = &s.in_buf;
+        let mut in_arr = [
+            ffi::ClapAudioBuffer {
+                data32: ib.data32,
+                data64: ib.data64,
+                channel_count: ib.channel_count,
+                latency: ib.latency,
+                constant_mask: ib.constant_mask,
+            },
+            ffi::ClapAudioBuffer {
+                data32: std::ptr::null_mut(),
+                data64: std::ptr::null_mut(),
+                channel_count: 0,
+                latency: 0,
+                constant_mask: 0,
+            },
+        ];
+        if s.sc_channels > 0 {
+            in_arr[1].data32 = s.sc_buf.data32;
+            in_arr[1].channel_count = s.sc_buf.channel_count;
+        }
+        let ninputs = if self.in_ports == 0 {
+            0u32
+        } else if s.sc_channels > 0 {
+            2
+        } else {
+            1
+        };
         let mut proc = ffi::ClapProcess {
             steady_time: s.abs_processed,
             frames_count: frames,
             transport: std::ptr::null(),
-            audio_inputs: if self.in_ports > 0 {
-                &s.in_buf
-            } else {
-                std::ptr::null()
-            },
+            audio_inputs: if ninputs > 0 { in_arr.as_ptr() } else { std::ptr::null() },
             audio_outputs: &mut s.out_buf,
-            audio_inputs_count: if self.in_ports > 0 { 1 } else { 0 },
+            audio_inputs_count: ninputs,
             audio_outputs_count: 1,
             in_events: &s.in_list,
             out_events: &s.out_list,
@@ -2021,6 +2069,23 @@ impl StageEntry for ClapStageEntry {
     }
 
     fn process(&self, input: &[f32], output: &mut [f32]) {
+        self.process_sc(input, &[], output)
+    }
+    fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
+        self.process_sc(input, sc, output)
+    }
+    fn process_with_midi(&self, input: &[f32], output: &mut [f32], events: &[(usize, [u8; 3])]) {
+        ClapStageEntry::process_with_midi(self, input, output, events)
+    }
+}
+
+impl ClapStageEntry {
+
+    /// v261: `process` with a side-chain feed (docs/SIDECHAIN.md § HOST
+    /// SC BUS): `sc` is the mono key aligned to this call's input
+    /// window; staged into `sc_data` per internal block with the same
+    /// absolute-position law as the vsthost twin.
+    fn process_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         // Mirrors RtStageEntry::process: mono-in/out, internal 512 blocks,
         // echo passthrough until the plugin produces.
         let s = unsafe { &mut *self.state.get() };
@@ -2043,6 +2108,19 @@ impl StageEntry for ClapStageEntry {
         if let Err(e) = crate::ffiguard::guarded(|| {
             while s.in_ring.len() >= VST_BLOCK {
                 s.in_ring.drain_into(&mut s.stage_l);
+                if s.sc_channels > 0 {
+                    // v261: stage this block's key window (see the
+                    // vsthost process_inner twin for the alignment law).
+                    let rel = s.abs_processed - (s.abs_fed - n as i64);
+                    for (i, v) in s.sc_data[..VST_BLOCK].iter_mut().enumerate() {
+                        let k = rel + i as i64;
+                        *v = if k >= 0 && (k as usize) < sc.len() {
+                            sc[k as usize]
+                        } else {
+                            0.0
+                        };
+                    }
+                }
                 s.stage_r.copy_from_slice(&s.stage_l);
                 s.stage_ol.fill(0.0);
                 s.stage_or.fill(0.0);
@@ -2343,9 +2421,27 @@ fn open_inner(
 
     // ---- audio ports: first input/output port shapes the buffers ----
     let mut in_ports = 0u32;
+    // v261 (docs/SIDECHAIN.md § HOST SC BUS): the side-chain feed port
+    // is the input port at index 1 when index 0 carries
+    // CLAP_AUDIO_PORT_IS_MAIN — the canonical topology (lsp-plugins,
+    // Surge XT). Anything else (SC deeper than index 1, or no main flag
+    // at 0) stays unfed in v261: the array we hand the plugin is
+    // index-mapped, and guessing port order would misroute audio.
+    let mut sc_channels = 0usize;
     let mut out_channels = 2u32;
     if !ports_ext.is_null() {
         in_ports = unsafe { ((*ports_ext).count)(plugin, true) };
+        if in_ports == 2 {
+            let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
+            let main_at_0 = unsafe { ((*ports_ext).get)(plugin, 0, true, &mut info) }
+                && (info.flags & ffi::CLAP_AUDIO_PORT_IS_MAIN) != 0;
+            if main_at_0
+                && unsafe { ((*ports_ext).get)(plugin, 1, true, &mut info) }
+                && (info.flags & ffi::CLAP_AUDIO_PORT_IS_MAIN) == 0
+            {
+                sc_channels = info.channel_count.clamp(1, 2) as usize;
+            }
+        }
         let nout = unsafe { ((*ports_ext).count)(plugin, false) };
         if nout > 0 {
             let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
@@ -2442,6 +2538,17 @@ fn open_inner(
             latency: 0,
             constant_mask: 0,
         },
+        sc_buf: ffi::ClapAudioBuffer {
+            data32: std::ptr::null_mut(),
+            data64: std::ptr::null_mut(),
+            channel_count: 0,
+            latency: 0,
+            constant_mask: 0,
+        },
+        sc_data: vec![0.0; VST_BLOCK],
+        sc_chans: Vec::new(),
+        sc_channels,
+
         out_buf: ffi::ClapAudioBuffer {
             data32: std::ptr::null_mut(),
             data64: std::ptr::null_mut(),
@@ -2505,6 +2612,14 @@ fn open_inner(
         s.out_chans = vec![s.stage_ol.as_mut_ptr(), s.stage_or.as_mut_ptr()];
         s.in_buf.data32 = s.in_chans.as_mut_ptr();
         s.in_buf.channel_count = 2;
+        if s.sc_channels > 0 {
+            // v261: every SC channel points at the one staged key
+            // buffer (read-only duplication; see RtState::sc_data).
+            s.sc_chans =
+                vec![s.sc_data.as_mut_ptr(); s.sc_channels];
+            s.sc_buf.data32 = s.sc_chans.as_mut_ptr();
+            s.sc_buf.channel_count = s.sc_channels as u32;
+        }
         s.out_buf.data32 = s.out_chans.as_mut_ptr();
         s.out_buf.channel_count = s.out_buf.channel_count.clamp(1, 2);
         // Single-channel plugins: only L is fed/drained.
