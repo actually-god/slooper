@@ -2058,11 +2058,11 @@ impl Engine {
         self.sc_recv[t * MAX_LOOPS + s].store(g.max(0.0).to_bits(), Ordering::Relaxed);
     }
 
-    /// v260 (SC-LISTEN): the v99 per-SENDER send gain/pan seam
-    /// (`sc_send_gain`/`set_sc_send_gain`/`sc_send_pan`/`set_sc_send_pan`)
-    /// is REMOVED — the user ruling of 2026-12-03 retires every
-    /// sender-side surface (docs/SIDECHAIN.md § LISTEN-ONLY model).
-    /// Key-level shaping lives on the consumer side only (v97 receive).
+    // v260 (SC-LISTEN): the v99 per-SENDER send gain/pan seam
+    // (`sc_send_gain`/`set_sc_send_gain`/`sc_send_pan`/`set_sc_send_pan`)
+    // is REMOVED — the user ruling of 2026-12-03 retires every
+    // sender-side surface (docs/SIDECHAIN.md § LISTEN-ONLY model).
+    // Key-level shaping lives on the consumer side only (v97 receive).
 
     /// v189 (MIX-SC-1): per-consumer sidechain source mask of chain slot
     /// `k` on track `t` (0 = the slot consumes the track-level feed).
@@ -2184,9 +2184,9 @@ impl Engine {
         (0..MAX_LOOPS).all(|t| self.track_route(t) == 0 && self.track_route_master(t))
     }
 
-    /// v260 (SC-LISTEN): `sc_out_scale` (v99 sender gain x send-pan fold)
-    /// is REMOVED with the sender-side model — the tap scale is the plain
-    /// v95 law at both the live `sc_fold` and the export mirror.
+    // v260 (SC-LISTEN): `sc_out_scale` (v99 sender gain x send-pan fold)
+    // is REMOVED with the sender-side model — the tap scale is the plain
+    // v95 law at both the live `sc_fold` and the export mirror.
 
     /// v95 (sc-3): union of every target's send mask = the set of tracks
     /// that key SOME chain this block. Read once per RT block; gates the
