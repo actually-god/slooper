@@ -49296,9 +49296,12 @@ mod tests {
         settle_plugin_drop();
     }
 
-    /// v36 R3: a CLAP instrument has no window of its own, so the track
-    /// GUI button opens the host PARAMETER window (dockable) instead of
-    /// dying silently — and the window says so honestly.
+    /// v36 R3 (AMENDED v259, docs/PLUGINS.md "CLAP plugins"): the track
+    /// GUI button opens the host PARAMETER window (dockable, honest
+    /// wording) for a plugin that ships NO embeddable GUI — a GUI-less
+    /// CLAP descriptor like fixture-sine, or a GUI-less VST3 — instead
+    /// of dying silently. GUI-bearing descriptors open their own window
+    /// (see the v259 pins).
     #[test]
     fn v36_gui_opens_params_for_editorless_synth() {
         let Some(path) = crate::claphost::tests::fixture_clap() else {
