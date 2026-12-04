@@ -578,7 +578,16 @@ struct PianoRoll {
     /// v105: curve snapshot at the grab of an Alt+Z magnitude warp
     /// (NbWarp) — the warp scales from these bases every frame, never
     /// compounds on itself.
-    nb_base: Vec<(f32, f32)>,
+    nb_base: Vec<crate::midipat::NBPt>,
+    /// v264 (card t_0dc36e26): the selected curve point (note idx, point
+    /// idx) — the bottom curve-TYPE strip pops up for it, the same
+    /// selection law as the automation manager's nodes. Pruned whenever
+    /// the owning note loses selection or its curve.
+    sel_nb_pt: Option<(usize, usize)>,
+    /// v264: painted curve-dot centers `(note idx, point idx, pos)` —
+    /// registered by every paint pass so the wheel-over-dot/hold amount
+    /// law can hit-test (twin of `App::auto_edit_pts`).
+    nb_pts: Vec<(usize, usize, egui::Pos2)>,
     /// v55 (S2): press-point frozen when plain RMB opened the note menu.
     /// The menu targets THIS point (grid v20 R4 anchor pattern), not the
     /// drifting pointer. Cleared when the menu closes.
@@ -2477,6 +2486,11 @@ pub struct App {
     /// reads them at the START of the next frame so bending a node
     /// happens before any ScrollArea can eat the wheel.
     auto_node_pts: Vec<(usize, usize, egui::Pos2)>,
+    /// v264 (card t_0dc36e26): manager-window twin of `auto_node_pts` —
+    /// screen dots of the EDIT BUFFER's nodes (node index, pos), painted
+    /// by `auto_inner`; the same wheel router bends the selected node's
+    /// curvature (hover, or while the node is held mid-drag).
+    auto_edit_pts: Vec<(usize, egui::Pos2)>,
     /// v34 R13: press point of a strip press that started no gesture; a
     /// release within a few px of it counts as a clip-body CLICK (egui's
     /// clicked() is dead after the container's dragged() ran — the repo's
@@ -3025,6 +3039,13 @@ pub(crate) fn preview_set_from_cfg(cfg: &Config) -> Vec<usize> {
     set
 }
 
+/// v264 (card t_0dc36e26): the ONE echo-copy home for the "which node
+/// changed shape" status line. The v179 echo-inventory pin counts this
+/// literal at exactly 1x in prod — all three echo sites (double-click
+/// cycle, type-strip pick, wheel bend) format through it, so the pin,
+/// the strips and the status line can never drift apart in wording.
+const AUTO_SEG_ECHO: &str = "automation: segment into node #";
+
 impl App {
     pub fn new(backend: Backend) -> Self {
         // v34 R10: export-status channel for the off-thread render.
@@ -3517,6 +3538,7 @@ impl App {
             kit_drop_rects: Vec::new(),
             auto_node: None,
             auto_node_pts: Vec::new(),
+            auto_edit_pts: Vec::new(),
             params_preset_name: String::new(),
             params_presets: Vec::new(),
             params_presets_for: String::new(),
@@ -12354,7 +12376,7 @@ impl App {
                     }
                     ui.label(
                         RichText::new(
-                            "click = add \u{b7} drag = move \u{b7} dbl-click = curvature \u{b7} r-click = delete",
+                            "click = add \u{b7} drag = move \u{b7} dbl-click / wheel = curvature \u{b7} r-click = delete",
                         )
                             .weak()
                             .italics(),
@@ -12553,8 +12575,13 @@ impl App {
             }
         }
         // nodes
+        self.auto_edit_pts.clear();
         for (idx, n) in ed.nodes.iter().enumerate() {
             let c = egui::pos2(x_of(n.t), y_of(n.v));
+            // v264: hand this dot to the global wheel router (consumed
+            // at the start of the NEXT frame — same last-frame pattern
+            // as the arranger clip dots).
+            self.auto_edit_pts.push((idx, c));
             let sel = idx == ed.sel;
             ui.painter().circle_filled(
                 c,
@@ -12697,29 +12724,31 @@ impl App {
         // double-click on empty space first ADDS a node (first
         // click), and the cycle applies to that new node, which is
         // never a misfire.
+        // v264 (card t_0dc36e26): the three cycle values ARE the named
+        // CURVE_TYPES the bottom strip offers — one law, one value set.
         if resp.double_clicked() {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 if let Some(idx) = nearest_auto_node(&ed.nodes, pos, x_of, y_of) {
                     if let Some(n) = ed.nodes.get_mut(idx) {
                         n.c = if n.c.abs() < 1e-6 {
-                            0.75
+                            crate::automation::CURVE_TYPES[1].1
                         } else if n.c > 0.0 {
-                            -0.75
+                            crate::automation::CURVE_TYPES[2].1
                         } else {
-                            0.0
+                            crate::automation::CURVE_TYPES[0].1
                         };
                     }
                     ed.sel = idx;
                     ed.changed = true;
                     // v179: the curvature cycle is invisible until the
                     // next repaint settles — echo the new shape word.
-                    let shape = match ed.nodes.get(idx).map(|n| n.c) {
-                        Some(c) if c.abs() < 1e-6 => "straight",
-                        Some(c) if c > 0.0 => "settle",
-                        _ => "rush",
-                    };
+                    let shape = ed
+                        .nodes
+                        .get(idx)
+                        .map(|n| crate::automation::shape_word(n.c))
+                        .unwrap_or("straight");
                     self.status = format!(
-                        "automation: segment into node #{} > {shape} \u{b7} {id}",
+                        "{AUTO_SEG_ECHO}{} > {shape} \u{b7} {id}",
                         idx + 1,
                         id = ed.target
                     );
@@ -12730,7 +12759,7 @@ impl App {
             ed.drag = None;
         }
         resp.on_hover_text(format!(
-            "automation curve for {} (drives {} from {:.2} to {:.2}): click empty space to add a node, drag nodes to move them, double-click a node to cycle its segment curvature, right-click a node to delete it",
+            "automation curve for {} (drives {} from {:.2} to {:.2}): click empty space to add a node, drag nodes to move them, double-click a node to cycle its segment curvature, right-click a node to delete it \u{b7} wheel over a node (or HOLD it and wheel) bends its curvature \u{b1}0.1, pick the segment TYPE in the bottom strip",
             ed.target,
             crate::automation::describe_target(&ed.target),
             rmin,
@@ -12934,6 +12963,57 @@ impl App {
                 ui.label(RichText::new("unsaved").weak().italics()).on_hover_text(
                     "edits live in this window only \u{b7} a Save button writes the asset",
                 );
+            }
+            // ---- v264 (card t_0dc36e26): per-node curve TYPE strip --
+            // The user's strategic blank spot: the EMPTY RIGHT BAND of
+            // this, the window's bottom row (an extra row under the
+            // actions falls off the fixed 460-px clipped body — the
+            // v44 sizing law — so the strip rides the last visible row
+            // and POPS UP only when the selection carries an arriving
+            // segment; node 0 has none, so its curvature is inert and
+            // the strip stays away). TYPE picks the documented preset
+            // (straight / settle / rush — exactly the double-click
+            // cycle values, `automation::CURVE_TYPES`); the AMOUNT
+            // lives in the node row's slider and in the wheel law:
+            // wheel over the node — hover, or HOLDING it — bends it
+            // ±0.1 per notch, clamp ±1. On-surface copy of the amended
+            // v27 law in `Node::c`.
+            if ed.sel > 0 && ed.sel < ed.nodes.len() {
+                let cur = ed.nodes[ed.sel].c;
+                ui.separator();
+                ui.label(RichText::new("curve type:").weak())
+                    .on_hover_text("shape of the segment arriving at the selected node");
+                for (name, val, tip) in crate::automation::CURVE_TYPES.iter().map(|(n, v)| {
+                    (
+                        *n,
+                        *v,
+                        match *n {
+                            "straight" => "straight line into this node (amount 0.00)",
+                            "settle" => {
+                                "rush away from the previous node, arrive SOFT here (+0.75)"
+                            }
+                            _ => "ease away from the previous node, RUSH in here (-0.75)",
+                        },
+                    )
+                }) {
+                    let active = crate::automation::shape_word(cur) == name;
+                    if ui
+                        .selectable_label(active, name)
+                        .on_hover_text(format!(
+                            "{tip} \u{b7} amount: wheel over the node, or HOLD it and wheel (\u{b1}0.1 per notch, \u{b1}1 = strongest) \u{b7} dbl-click a node cycles"
+                        ))
+                        .clicked()
+                        && (cur - val).abs() > 1e-6
+                    {
+                        ed.nodes[ed.sel].c = val;
+                        ed.changed = true;
+                        self.status = format!(
+                            "{AUTO_SEG_ECHO}{} > {name} ({val:+.2}) \u{b7} {id}",
+                            ed.sel + 1,
+                            id = ed.target
+                        );
+                    }
+                }
             }
         });
     }
@@ -14027,8 +14107,73 @@ impl App {
         // above; it consumes the wheel). Geometry mirrors roll_inner's
         // (scrollbar 10 px, key strip 58 px) — the row/second math must
         // stay identical to the hit test a PRESS uses.
+        // v264 (card t_0dc36e26): a curve DOT beats the note body for the
+        // wheel — hover, or HOLD the point's drag — and bends that point's
+        // curvature AMOUNT +-0.1 per notch, clamp +-1 (verbatim the
+        // automation-manager node law, docs/SAMPLER-PITCH.md § 4). The
+        // registered centers are the ones PAINTED last frame; the held
+        // gesture targets its own point even mid-drag.
+        let mut dot_bent = false;
+        if over_canvas && wheel_dy != 0.0 && !roll.nb_pts.is_empty() {
+            let held = match roll.gesture {
+                RollGesture::NbPt { idx, pi } => Some((idx, pi)),
+                _ => None,
+            };
+            let hp = ui.ctx().input(|i| i.pointer.hover_pos());
+            let target = held
+                .and_then(|(i, p)| {
+                    roll.nb_pts
+                        .iter()
+                        .any(|(a, b, _)| *a == i && *b == p)
+                        .then_some((i, p))
+                })
+                .or_else(|| {
+                    hp.and_then(|h| {
+                        roll.nb_pts
+                            .iter()
+                            .find(|(_, _, pos)| pos.distance(h) <= 8.0)
+                            .map(|(a, b, _)| (*a, *b))
+                    })
+                });
+            if let Some((ni, pi)) = target {
+                let ci = roll.pat.notes.get(ni).and_then(|n| n.bend);
+                if let Some(ci) = ci {
+                    let bend = if let Some(nb) = roll.pat.note_bends.get_mut(ci as usize) {
+                        if let Some(p) = nb.pts.get_mut(pi) {
+                            let cur = p.c.unwrap_or(0.0);
+                            let nc = (cur + wheel_dy.signum() * 0.1).clamp(-1.0, 1.0);
+                            p.c = Some(nc);
+                            roll.sel_nb_pt = Some((ni, pi));
+                            roll.changed = true;
+                            roll.pat.bake_bends();
+                            Some(nc)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(nc) = bend {
+                        dot_bent = true;
+                        let nm = roll
+                            .pat
+                            .notes
+                            .get(ni)
+                            .map(|n| note_name(n.note))
+                            .unwrap_or_default();
+                        self.status = format!(
+                            "pitch curve: segment into point #{} bent (wheel) > {:+.2} > {} \u{b7} {}",
+                            pi + 1,
+                            nc,
+                            crate::automation::shape_word(nc),
+                            nm
+                        );
+                    }
+                }
+            }
+        }
         let mut vel_trimmed = false;
-        if over_canvas && wheel_dy != 0.0 {
+        if over_canvas && wheel_dy != 0.0 && !dot_bent {
             if let (Some(hp), Some(cv)) =
                 (ui.ctx().input(|i| i.pointer.hover_pos()), roll.canvas_rect)
             {
@@ -14079,7 +14224,7 @@ impl App {
                 }
             }
         }
-        if wheel_dy != 0.0 && !vel_trimmed {
+        if wheel_dy != 0.0 && !vel_trimmed && !dot_bent {
             roll.vscroll_px = (roll.vscroll_px + wheel_dy * roll.row_h * 2.0)
                 .clamp(0.0, (128.0 * roll.row_h - 40.0).max(0.0));
         }
@@ -14761,6 +14906,16 @@ impl App {
         }
         // Remembered for the wheel routers on the NEXT frame.
         roll.canvas_rect = Some(rect);
+        // v264 (card t_0dc36e26): the selected curve point follows its
+        // note — prune when the owning note loses its selection, its
+        // index, or its curve (the strip pops away with it).
+        if let Some((ni, _)) = roll.sel_nb_pt {
+            let alive = roll.sel_notes.contains(&ni)
+                && roll.pat.notes.get(ni).and_then(|n| n.bend).is_some();
+            if !alive {
+                roll.sel_nb_pt = None;
+            }
+        }
         // Owned painter clipped to the canvas (painting before or
         // after `ui`-mutating widgets never races).
         let painter = ui.painter_at(rect);
@@ -14974,6 +15129,10 @@ impl App {
         // WRITE in roll_inner happens after both loops (gesture handlers), so the
         // set equals the Vec throughout the paint (the Vec stays the source of truth).
         let sel_note_set: HashSet<usize> = roll.sel_notes.iter().copied().collect();
+        // v264 (card t_0dc36e26): curve-dot centers painted THIS pass —
+        // registered into roll.nb_pts after the loop (roll is borrowed by
+        // it) for the wheel-over-dot/hold amount law.
+        let mut nb_painted: Vec<(usize, usize, egui::Pos2)> = Vec::new();
         for (idx, note) in roll.pat.notes.iter().enumerate() {
             let n = note.note as i32;
             if n < lo as i32 - 1 || n > hi as i32 + 1 {
@@ -15079,13 +15238,20 @@ impl App {
                     tx += 3.0;
                 }
                 if is_sel {
-                    for (k, (pt_t, pt_c)) in nb.pts.iter().enumerate() {
+                    for (k, p) in nb.pts.iter().enumerate() {
                         let endp = k == 0 || k + 1 == nb.pts.len();
-                        let q = egui::pos2(
-                            x_of(s0 + *pt_t as f64 * dur),
-                            y_of_c(n, *pt_c),
-                        );
+                        let q = egui::pos2(x_of(s0 + p.t as f64 * dur), y_of_c(n, p.cents));
                         painter.circle_filled(q, if endp { 4.0 } else { 3.0 }, tcol);
+                        if roll.sel_nb_pt == Some((idx, k)) {
+                            // v264: the selected point wears a ring
+                            // (selection feedback law #1).
+                            painter.circle_stroke(
+                                q,
+                                6.5,
+                                egui::Stroke::new(1.5f32, crate::kit::ACCENT),
+                            );
+                        }
+                        nb_painted.push((idx, k, q));
                     }
                 } else {
                     // v228: unselected notes with a curve show DIM dots — the
@@ -15093,17 +15259,15 @@ impl App {
                     // grabbing one now auto-selects (dot drag = 2 gestures).
                     // Dim (alpha < 255) keeps every a=255 trail/color probe
                     // of the old contract exact.
-                    for (k, (pt_t, pt_c)) in nb.pts.iter().enumerate() {
+                    for (k, p) in nb.pts.iter().enumerate() {
                         let endp = k == 0 || k + 1 == nb.pts.len();
-                        let q = egui::pos2(
-                            x_of(s0 + *pt_t as f64 * dur),
-                            y_of_c(n, *pt_c),
-                        );
+                        let q = egui::pos2(x_of(s0 + p.t as f64 * dur), y_of_c(n, p.cents));
                         painter.circle_filled(
                             q,
                             if endp { 3.0 } else { 2.0 },
                             tcol.linear_multiply(0.55),
                         );
+                        nb_painted.push((idx, k, q));
                     }
                 }
             }
@@ -15130,6 +15294,7 @@ impl App {
                 }
             }
         }
+        roll.nb_pts = nb_painted;
         // marquee rectangle while rubber-banding
         if let RollGesture::Marquee { from, .. } = roll.gesture {
             if let Some(hp) = hover {
@@ -15500,11 +15665,8 @@ impl App {
                 if pt.x < x0 - 8.0 || pt.x > x1 + 8.0 {
                     return None;
                 }
-                for (pi, (pt_t, pt_c)) in nb.pts.iter().enumerate() {
-                    let q = egui::pos2(
-                        x_of(s0 + *pt_t as f64 * dur),
-                        y_of_c(n.note as i32, *pt_c),
-                    );
+                for (pi, p) in nb.pts.iter().enumerate() {
+                    let q = egui::pos2(x_of(s0 + p.t as f64 * dur), y_of_c(n.note as i32, p.cents));
                     if (pt - q).length() <= 8.0 {
                         return Some((ni, pi));
                     }
@@ -15581,11 +15743,18 @@ impl App {
                             .get(ci as usize)
                             .and_then(|nb| nb.pts.get(pi))
                             .copied();
-                        if let Some((_, c)) = pt {
+                        if let Some(p) = pt {
+                            let c = p.cents;
                             dot_txt = format!(
-                                " \u{b7} dot {} ({:+.0} cents)",
+                                " \u{b7} dot {} ({:+.0} cents{})",
                                 crate::tune::label_pitch_text_live(n.note as i32, c),
-                                c
+                                c,
+                                // v264: teach the new gestures right where
+                                // the point is hovered.
+                                match p.c.map(crate::automation::shape_word) {
+                                    Some(w) => format!(" \u{b7} {w} \u{b7} wheel = amount"),
+                                    None => " \u{b7} wheel = amount".to_string(),
+                                }
                             );
                         }
                     }
@@ -15857,8 +16026,12 @@ impl App {
                         roll.sel_anchor = Some(idx);
                     }
                     roll.gesture = RollGesture::NbPt { idx, pi };
+                    // v264 (card t_0dc36e26): grabbing a point SELECTS it —
+                    // the bottom curve-type strip pops up for it.
+                    roll.sel_nb_pt = Some((idx, pi));
                     self.status =
-                        "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents"
+                        "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents \
+                         \u{b7} wheel = amount \u{b7} strip below = type"
                             .into();
                 } else {
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
@@ -16141,13 +16314,13 @@ impl App {
                                     ));
                                     let last = nb.pts.len() - 1;
                                     if pi == 0 || pi == last {
-                                        nb.pts[pi].1 = c;
+                                        nb.pts[pi].cents = c;
                                     } else {
-                                        let tmin = nb.pts[pi - 1].0 + 1e-3;
-                                        let tmax = nb.pts[pi + 1].0 - 1e-3;
-                                        nb.pts[pi].0 =
+                                        let tmin = nb.pts[pi - 1].t + 1e-3;
+                                        let tmax = nb.pts[pi + 1].t - 1e-3;
+                                        nb.pts[pi].t =
                                             (t as f32).clamp(tmin.min(1.0), tmax.max(0.0));
-                                        nb.pts[pi].1 = c;
+                                        nb.pts[pi].cents = c;
                                     }
                                     edited = true;
                                 }
@@ -16197,14 +16370,15 @@ impl App {
                                         nb.pts = roll
                                             .nb_base
                                             .iter()
-                                            .map(|(t, v)| {
-                                                (
-                                                    *t,
-                                                    (v * f).clamp(
-                                                        -crate::midipat::NB_MAX_CENTS,
-                                                        crate::midipat::NB_MAX_CENTS,
-                                                    ),
-                                                )
+                                            .map(|p| crate::midipat::NBPt {
+                                                t: p.t,
+                                                cents: (p.cents * f).clamp(
+                                                    -crate::midipat::NB_MAX_CENTS,
+                                                    crate::midipat::NB_MAX_CENTS,
+                                                ),
+                                                // v264: the shape rides along —
+                                                // warp scales AMOUNTS, never TYPE.
+                                                c: p.c,
                                             })
                                             .collect();
                                         edited = true;
@@ -16364,7 +16538,8 @@ impl App {
                         roll.pat.bake_bends();
                         roll.changed = true;
                         *preview = true;
-                        if let Some((t, c)) = echo {
+                        if let Some(p0) = echo {
+                            let (t, c) = (p0.t, p0.cents);
                             let row = roll.pat.notes.get(idx).map(|n| n.note as i32);
                             *curve_echo = Some(match row {
                                 Some(row) => format!(
@@ -16386,7 +16561,7 @@ impl App {
                             .note_bends
                             .get(ci as usize)
                             .and_then(|nb| nb.pts.last())
-                            .map(|p| p.1);
+                            .map(|p| p.cents);
                         roll.pat.bake_bends();
                         roll.changed = true;
                         *preview = true;
@@ -16587,6 +16762,107 @@ impl App {
             }
             _ => {}
         }
+        // ---- v264 (card t_0dc36e26): per-point curve TYPE strip -------
+        // Identical interaction law as the automation manager: select a
+        // curve point and the named presets pop up on a band at the
+        // window's bottom. The roll body is ONE full-size canvas that
+        // cannot host a layout row, so the band is a translucent overlay
+        // at the canvas bottom edge just above the scrollbar — the
+        // strategic blank spot, visible only while a point is selected.
+        // TYPE = the documented c presets (automation::CURVE_TYPES —
+        // exactly the automation values); AMOUNT = wheel over the point
+        // (or HOLD it and wheel). Widgets paint AFTER the canvas
+        // interaction, so they win the hit-test overlap.
+        if let Some((ni, pi)) = roll.sel_nb_pt {
+            if rect.height() > 90.0 {
+                let info = roll
+                    .pat
+                    .notes
+                    .get(ni)
+                    .and_then(|n| n.bend)
+                    .and_then(|ci| roll.pat.note_bends.get(ci as usize))
+                    .and_then(|nb| nb.pts.get(pi))
+                    .map(|p| p.c);
+                if let Some(c_opt) = info {
+                    let cur = c_opt.unwrap_or(0.0);
+                    let w = crate::automation::shape_word(cur);
+                    let band = egui::Rect::from_min_max(
+                        egui::pos2(rect.min.x + 62.0, rect.max.y - SB - 30.0),
+                        egui::pos2(
+                            (rect.min.x + 620.0).min(rect.max.x - 4.0),
+                            rect.max.y - SB - 6.0,
+                        ),
+                    );
+                    ui.painter().rect_filled(band, 4.0, crate::kit::SB_STRIP_BED);
+                    let mut picked: Option<(&'static str, f32)> = None;
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(band), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("curve type:").weak().small())
+                                .on_hover_text("shape of the segment arriving at the selected curve point");
+                            for (name, val, tip) in
+                                crate::automation::CURVE_TYPES.iter().map(|(n, v)| {
+                                    (
+                                        *n,
+                                        *v,
+                                        match *n {
+                                            "straight" => {
+                                                "straight line into this point (amount 0.00)"
+                                            }
+                                            "settle" => {
+                                                "rush away from the previous point, arrive SOFT here (+0.75)"
+                                            }
+                                            _ => {
+                                                "ease away from the previous point, RUSH in here (-0.75)"
+                                            }
+                                        },
+                                    )
+                                })
+                            {
+                                if ui
+                                    .selectable_label(w == name, name)
+                                    .on_hover_text(format!(
+                                        "{tip} \u{b7} amount: wheel over the point, or HOLD it and wheel (\u{b1}0.1 per notch, \u{b1}1 = strongest)"
+                                    ))
+                                    .clicked()
+                                {
+                                    picked = Some((name, val));
+                                }
+                            }
+                            ui.label(RichText::new(format!("amount {:+.2}", cur)).weak().small())
+                                .on_hover_text(
+                                    "curvature of the segment arriving at this point",
+                                );
+                        });
+                    });
+                    if let Some((name, val)) = picked {
+                        let ci = roll.pat.notes.get(ni).and_then(|n| n.bend);
+                        let mut done = false;
+                        if let Some(ci) = ci {
+                            if let Some(nb) = roll.pat.note_bends.get_mut(ci as usize) {
+                                if let Some(p) = nb.pts.get_mut(pi) {
+                                    p.c = Some(val);
+                                    roll.changed = true;
+                                    roll.pat.bake_bends();
+                                    done = true;
+                                }
+                            }
+                        }
+                        if done {
+                            let nm = roll
+                                .pat
+                                .notes
+                                .get(ni)
+                                .map(|n| note_name(n.note))
+                                .unwrap_or_default();
+                            self.status = format!(
+                                "pitch curve: segment into point #{} > {name} ({val:+.2}) \u{b7} {nm}",
+                                pi + 1
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// In-place edit-save: overwrite the MIDI asset the roll was opened
@@ -16717,6 +16993,8 @@ impl App {
                     sel_bend: None,
                     nb_live: Vec::new(),
             nb_base: Vec::new(),
+            sel_nb_pt: None,
+            nb_pts: Vec::new(),
                     menu_anchor: None,
                 }));
                 self.roll_keep_focus = true;
@@ -23051,6 +23329,52 @@ impl App {
         // v34 R13: plain wheel over an automation NODE bends its
         // curvature and is consumed HERE (before any panel or scroll
         // area can claim it). Node dots were registered last frame.
+        // v264 (card t_0dc36e26): the manager window gets the SAME law
+        // (it had no wheel at all — the wheel just scrolled its body):
+        // hover over a node, or HOLD one mid-drag, wheel = amount.
+        // Checked FIRST — the window floats over the arranger.
+        let edit_pts = std::mem::take(&mut self.auto_edit_pts);
+        if !edit_pts.is_empty() {
+            if let Some(hp) = ui.ctx().pointer_hover_pos() {
+                let hit = if let Some(ed) = self.auto_edit.as_ref() {
+                    let held = ed.drag;
+                    edit_pts
+                        .iter()
+                        .find(|(i, p)| held == Some(*i) || p.distance(hp) <= 8.0)
+                        .map(|(i, _)| *i)
+                } else {
+                    None
+                };
+                if let Some(idx) = hit {
+                    let dy = ui.ctx().input_mut(|i| {
+                        let mut d = 0.0f32;
+                        i.events.retain(|e| match e {
+                            egui::Event::MouseWheel { delta, .. } => {
+                                d += delta.y;
+                                false
+                            }
+                            _ => true,
+                        });
+                        d
+                    });
+                    if dy != 0.0 {
+                        if let Some(ed) = self.auto_edit.as_mut() {
+                            if let Some(n) = ed.nodes.get_mut(idx) {
+                                n.c = (n.c + dy.signum() * 0.1).clamp(-1.0, 1.0);
+                                ed.sel = idx;
+                                ed.changed = true;
+                                self.status = format!(
+                                    "{AUTO_SEG_ECHO}{} bent (wheel) > {:+.2} \u{b7} {id}",
+                                    idx + 1,
+                                    n.c,
+                                    id = ed.target
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let npoints = std::mem::take(&mut self.auto_node_pts);
         if !npoints.is_empty() {
             let hp = ui.ctx().input(|i| i.pointer.hover_pos());
@@ -46353,6 +46677,8 @@ mod tests {
             sel_bend: None,
             nb_live: Vec::new(),
             nb_base: Vec::new(),
+            sel_nb_pt: None,
+            nb_pts: Vec::new(),
             menu_anchor: None,
         }));
         frame(&mut app, &ctx, vec![]);
@@ -46614,6 +46940,8 @@ mod tests {
             sel_bend: None,
             nb_live: Vec::new(),
             nb_base: Vec::new(),
+            sel_nb_pt: None,
+            nb_pts: Vec::new(),
             menu_anchor: None,
         }));
         frame(&mut app, &ctx, vec![]);
@@ -50126,8 +50454,12 @@ mod tests {
 
     // ---- v27: continuous curvature + visual value-picker pins ---------
 
-    /// The node row's curvature slider (the dropdown is gone) edits the
-    /// segment of the selected node continuously.
+    /// The node row's curvature slider edits the segment of the
+    /// selected node continuously. v264 (card t_0dc36e26) AMENDED the
+    /// v27 "continuous dial INSTEAD OF A MODE MENU" law — the bottom
+    /// strip re-added named TYPE presets (see
+    /// `v264_auto_type_buttons_set_c`); the slider stays the AMOUNT
+    /// editor and this pin keeps its contract.
     #[test]
     fn v27_curvature_slider_sets_node() {
         let mut app = headless_app("v27curv");
@@ -50174,6 +50506,335 @@ mod tests {
             ed.nodes[sel].c
         );
         assert!(ed.changed);
+    }
+
+    /// v264 (card t_0dc36e26): selecting a node that HAS an arriving
+    /// segment pops up the curve-TYPE strip at the window's bottom band;
+    /// selecting node 0 (no arriving segment — its curvature is inert)
+    /// hides it again. Amends the v27 "no mode menu" law (Node::c doc).
+    #[test]
+    fn v264_auto_type_strip_pops_on_select() {
+        use crate::automation::Node;
+        let mut app = headless_app("v264strip");
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        app.auto_edit.as_mut().unwrap().nodes = vec![
+            Node { t: 0, v: 1.0, c: 0.0 },
+            Node { t: len / 2, v: 1.0, c: 0.0 },
+            Node { t: len, v: 1.0, c: 0.0 },
+        ];
+        app.auto_edit.as_mut().unwrap().sel = 0;
+        v26_settle(&mut app, &ctx);
+        assert!(
+            galley_at(&mut app, &ctx, "curve type").is_none(),
+            "node 0 has no arriving segment — no strip (status {})",
+            app.status
+        );
+        // Real UI: click the center node (it rides value 1.0 of 0..2 =
+        // canvas center, exactly like the v26 dbl-click pin).
+        let rect = painted_rect(&mut app, &ctx, (16, 18, 24)).expect("automation canvas");
+        click_pt(&mut app, &ctx, rect.center());
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.auto_edit.as_ref().unwrap().sel, 1);
+        let g = galley_at(&mut app, &ctx, "curve type:");
+        assert!(g.is_some(), "strip popped up on the bottom row (status {})", app.status);
+        // Node 0 again -> the strip is gone.
+        let c0 = egui::pos2(rect.min.x + 3.0, rect.center().y);
+        click_pt(&mut app, &ctx, c0);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.auto_edit.as_ref().unwrap().sel, 0);
+        assert!(
+            galley_at(&mut app, &ctx, "curve type").is_none(),
+            "node 0 hides the strip again"
+        );
+    }
+
+    /// v264 (card t_0dc36e26): the strip's TYPE buttons write the
+    /// documented c values (0 / +0.75 / −0.75 — the SAME values the
+    /// dbl-click cycle walks) onto the selected node and echo.
+    #[test]
+    fn v264_auto_type_buttons_set_c() {
+        use crate::automation::Node;
+        let mut app = headless_app("v264types");
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        app.auto_edit.as_mut().unwrap().nodes = vec![
+            Node { t: 0, v: 1.0, c: 0.0 },
+            Node { t: len / 2, v: 1.0, c: 0.0 },
+            Node { t: len, v: 1.0, c: 0.0 },
+        ];
+        v26_settle(&mut app, &ctx);
+        let rect = painted_rect(&mut app, &ctx, (16, 18, 24)).expect("automation canvas");
+        click_pt(&mut app, &ctx, rect.center());
+        frame(&mut app, &ctx, vec![]);
+        for (word, want) in [("settle", 0.75f32), ("rush", -0.75), ("straight", 0.0)] {
+            // The strip paints the three names; click THIS word's last
+            // match (the strip buttons paint after the canvas).
+            let g = galley_at_last(&mut app, &ctx, word)
+                .unwrap_or_else(|| panic!("strip button {word}"));
+            click_pt(&mut app, &ctx, g.center());
+            frame(&mut app, &ctx, vec![]);
+            let ed = app.auto_edit.as_ref().unwrap();
+            assert!(
+                (ed.nodes[1].c - want).abs() < 1e-6,
+                "{word} set c={}, want {want}",
+                ed.nodes[1].c
+            );
+            assert!(ed.changed, "{word} counts as an edit");
+            assert!(
+                app.status.contains(word) && app.status.contains("segment into node #2"),
+                "echo names the segment + type: {}",
+                app.status
+            );
+        }
+    }
+
+    /// v264 (card t_0dc36e26): AMOUNT law — wheel over a node bends it,
+    /// AND wheel while HOLDING the node bends it (the manager window
+    /// had NO wheel at all pre-fix: it scrolled the window body).
+    /// +-0.1 per notch, clamp +-1.
+    #[test]
+    fn v264_auto_wheel_hold_bends_node() {
+        use crate::automation::Node;
+        let mut app = headless_app("v264wheel");
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        app.auto_edit.as_mut().unwrap().nodes = vec![
+            Node { t: 0, v: 1.0, c: 0.0 },
+            Node { t: len / 2, v: 1.0, c: 0.0 },
+            Node { t: len, v: 1.0, c: 0.0 },
+        ];
+        v26_settle(&mut app, &ctx);
+        let rect = painted_rect(&mut app, &ctx, (16, 18, 24)).expect("automation canvas");
+        let node1 = rect.center();
+        let wheel = |up: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, up),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Start,
+        };
+        // --- hover wheel (no button down) ---
+        frame(&mut app, &ctx, vec![moved(node1)]);
+        frame(&mut app, &ctx, vec![wheel(1.0)]);
+        {
+            let ed = app.auto_edit.as_ref().unwrap();
+            assert!(
+                (ed.nodes[1].c - 0.1).abs() < 1e-6,
+                "wheel over node bends +0.1, got {}",
+                ed.nodes[1].c
+            );
+            assert_eq!(ed.sel, 1, "the wheel selects what it bent");
+        }
+        // --- HOLD the node, wheel the other way, and clamp ---
+        frame(&mut app, &ctx, vec![moved(node1)]);
+        frame(&mut app, &ctx, vec![btn(node1, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(node1 + egui::vec2(2.0, 0.0))]);
+        for _ in 0..25 {
+            frame(
+                &mut app,
+                &ctx,
+                vec![moved(node1 + egui::vec2(2.0, 0.0)), wheel(-1.0)],
+            );
+        }
+        {
+            let ed = app.auto_edit.as_ref().unwrap();
+            assert!(
+                (ed.nodes[1].c + 1.0).abs() < 1e-6,
+                "wheel while HOLDING bends and clamps at -1, got {}",
+                ed.nodes[1].c
+            );
+        }
+        // Release; a wheel far from any node must NOT bend anything.
+        frame(&mut app, &ctx, vec![btn(node1, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let before = app.auto_edit.as_ref().unwrap().nodes[1].c;
+        let far = egui::pos2(rect.min.x + 5.0, rect.min.y + 5.0);
+        frame(&mut app, &ctx, vec![moved(far)]);
+        frame(&mut app, &ctx, vec![wheel(1.0)]);
+        assert!(
+            (app.auto_edit.as_ref().unwrap().nodes[1].c - before).abs() < 1e-6,
+            "wheel off a node leaves curvature alone"
+        );
+    }
+
+    /// v264 (card t_0dc36e26) AC1: the amendment of the v27 "no mode
+    /// menu" law must be RECORDED where the law lives — the
+    /// `automation::Node::c` doc, the USAGE copy, and the on-surface
+    /// hover text — never smuggled in as behavior alone. Needles are
+    /// concat-split so this pin's own source can't satisfy them
+    /// vacuously (the repo's source-pin trap).
+    #[test]
+    fn v264_law_copy_amended() {
+        let auto_src = include_str!("automation.rs");
+        let usage = include_str!("../docs/USAGE.md");
+        let ui_src = include_str!("ui.rs");
+        let amends = concat!("AMENDS the v27 ", "ruling");
+        assert!(
+            auto_src.contains(amends),
+            "Node::c doc must record the overruling of the v27 decision"
+        );
+        assert!(
+            auto_src.contains(concat!("CURVE_TYPES", ": [(&str, f32); 3]")),
+            "the type law has ONE documented value home"
+        );
+        let usage_needle = concat!("holding the node and ", "scrolling");
+        assert!(
+            usage.contains(usage_needle),
+            "USAGE.md teaches the wheel-HOLD amount gesture"
+        );
+        assert!(
+            ui_src.contains(["HOLD it and ", "wheel"].join("").as_str()),
+            "the strip's hover text explains the gesture on-surface"
+        );
+    }
+
+    /// v265 (card t_0dc36e26): the piano-roll curve point obeys the ONE
+    /// interaction law — grabbing a dot SELECTS the point, a curve TYPE
+    /// strip pops up on the canvas bottom band (straight / settle / rush
+    /// = the automation::CURVE_TYPES values), the wheel over a dot bends
+    /// its AMOUNT +-0.1 per notch (hover, or HOLDING it), clamp +-1, the
+    /// dot wheel no longer trims velocity, and the strip follows the
+    /// selection away.
+    #[test]
+    fn v265_roll_nb_type_strip_and_wheel() {
+        let mut app = headless_app("v265roll");
+        let ctx = egui::Context::default();
+        v105_curve_rig(&mut app, &ctx);
+        let dots = app.piano_roll.as_ref().unwrap().nb_pts.clone();
+        assert_eq!(dots.len(), 2, "rig curve's two control dots registered for the wheel law");
+        let (ni, pi, pdot) = dots[1];
+        assert_eq!((ni, pi), (0, 1));
+        click_pt(&mut app, &ctx, pdot);
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().sel_nb_pt,
+            Some((0, 1)),
+            "grabbing a dot selects that point (status {})",
+            app.status
+        );
+        assert!(
+            galley_at(&mut app, &ctx, "curve type:").is_some(),
+            "type strip popped up on the canvas bottom band (status {})",
+            app.status
+        );
+        // The rush preset writes c = -0.75 and echoes (status-echo law).
+        let br = galley_at_last(&mut app, &ctx, "rush").expect("rush preset painted");
+        click_pt(&mut app, &ctx, br.center());
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.unwrap() as usize;
+            assert_eq!(r.pat.note_bends[ci].pts[1].c, Some(-0.75), "status {}", app.status);
+        }
+        assert!(
+            app.status.contains("segment into point #2 > rush"),
+            "preset echoes in the status line: {}",
+            app.status
+        );
+        // Wheel over the dot: AMOUNT +0.1 per notch, NO velocity trim
+        // (the dot beats the note body, exactly like a press).
+        let vel_before = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                moved(pdot),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 1.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.unwrap() as usize;
+            let c1 = r.pat.note_bends[ci].pts[1].c;
+            assert!((c1.unwrap() + 0.65).abs() < 1e-4, "one notch = +0.1, got {c1:?}");
+            assert_eq!(r.pat.notes[0].vel, vel_before, "dot wheel must NOT trim velocity");
+        }
+        assert!(app.status.contains("bent (wheel)"), "wheel echoes: {}", app.status);
+        // Clamp at -1: more down-notches stop at the wall.
+        for _ in 0..5 {
+            frame(
+                &mut app,
+                &ctx,
+                vec![
+                    moved(pdot),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, -1.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.unwrap() as usize;
+            assert_eq!(
+                r.pat.note_bends[ci].pts[1].c,
+                Some(-1.0),
+                "wheel-hold amount clamps at +-1 (status {})",
+                app.status
+            );
+        }
+        // HOLDING the point the wheel still bends it (the card's gesture):
+        frame(&mut app, &ctx, vec![moved(pdot), btn(pdot, egui::PointerButton::Primary, true)]);
+        assert!(
+            matches!(
+                app.piano_roll.as_ref().unwrap().gesture,
+                RollGesture::NbPt { idx: 0, pi: 1 }
+            ),
+            "press holds the point"
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.unwrap() as usize;
+            let c1 = r.pat.note_bends[ci].pts[1].c;
+            assert!((c1.unwrap() + 0.9).abs() < 1e-4, "wheel while HOLDING bends: {c1:?}");
+        }
+        frame(&mut app, &ctx, vec![btn(pdot, egui::PointerButton::Primary, false)]);
+        // Deselecting the note prunes the point selection and the strip.
+        app.piano_roll.as_mut().unwrap().sel_notes.clear();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.piano_roll.as_ref().unwrap().sel_nb_pt.is_none(), "selection pruned with the note");
+        assert!(galley_at(&mut app, &ctx, "curve type:").is_none(), "strip hidden when nothing is selected");
+    }
+
+    /// v265 (card t_0dc36e26): the ONE-LAW source law — both strips read
+    /// the same preset table, and the amended law is written down where
+    /// users and future code read it (SAMPLER-PITCH § 4 + USAGE).
+    /// Needles concat!-split (self-file vacuity doctrine).
+    #[test]
+    fn v265_nb_one_law_source() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let auto = v86_fn_region(prod, "fn auto_inner(");
+        let table = concat!("automation::", "CURVE_TYPES");
+        assert!(roll.contains(table), "the roll strip must use the shared preset table");
+        assert!(auto.contains(table), "the automation strip reads the SAME table");
+        let pitch_doc = include_str!("../docs/SAMPLER-PITCH.md");
+        assert!(pitch_doc.contains("slooper-npbc"), "persistence law documented in SAMPLER-PITCH");
+        assert!(pitch_doc.contains("curve-TYPE selector"), "type-selector law documented");
+        let usage = include_str!("../docs/USAGE.md");
+        assert!(usage.contains("**curve type** selector"), "type selector documented in USAGE");
+        assert!(usage.contains("**wheel over the dot**"), "wheel-amount law documented in USAGE");
     }
 
     /// The picker shows one mixer strip per track and the master, but only
@@ -50683,7 +51344,11 @@ mod tests {
     }
 
     /// R3: double-clicking a node cycles the curvature of the segment
-    /// leading into it (the hint text promises it; the node combo shows it).
+    /// leading into it (the hint text promises it; the node combo shows
+    /// it). v264 (card t_0dc36e26): the three cycle values are now the
+    /// named `CURVE_TYPES` the bottom strip offers — one documented
+    /// value set (0 / +0.75 / −0.75), and the amended v27 law lives in
+    /// `automation::Node`'s doc.
     #[test]
     fn v26_auto_dbl_click_cycles_shape() {
         use crate::automation::Node;
@@ -52626,7 +53291,10 @@ mod tests {
             app.status
         );
 
-        // --- wheel over a node bends its curvature ---
+        // --- wheel over a node bends its curvature --- (v264: this is
+        // the arranger-clip leg of the ONE wheel law — hover, or HOLD,
+        // ±0.1 per notch; the manager-window twin is
+        // v264_auto_wheel_hold_bends_node; law text in automation::Node)
         let dots2 = node_dots(&mut app, &ctx, vec![moved(strip_mid)]);
         assert!(!dots2.is_empty());
         let left = dots2[0];
@@ -58479,11 +59147,11 @@ mod tests {
             let nb = &r.pat.note_bends[ci as usize];
             assert!(nb.active(), "curve is audible");
             assert_eq!(nb.pts.len(), 2, "2-pt straight slide: {:?}", nb.pts);
-            assert_eq!((nb.pts[0].0, nb.pts[0].1), (0.0, 0.0), "starts in tune");
+            assert_eq!((nb.pts[0].t, nb.pts[0].cents), (0.0, 0.0), "starts in tune");
             assert!(
-                (nb.pts[1].1 - 300.0).abs() < 1.0,
+                (nb.pts[1].cents - 300.0).abs() < 1.0,
                 "ends at target pitch +300 cents, got {}",
-                nb.pts[1].1
+                nb.pts[1].cents
             );
             assert!(r.nb_live.is_empty(), "stroke buffer cleared on commit");
             // v167 (pbc-1): the curve is NOT baked to the audible lane —
@@ -58651,7 +59319,7 @@ mod tests {
         assert_eq!(r.pat.note_bends.len(), 1, "nothing committed");
         assert_eq!(
             r.pat.note_bends[0].pts,
-            vec![(0.0, 0.0), (1.0, 300.0)],
+            vec![crate::midipat::NBPt::plain(0.0, 0.0), crate::midipat::NBPt::plain(1.0, 300.0)],
             "old curve untouched by the click (no commit, no reuse-overwrite)"
         );
     }
@@ -58679,8 +59347,8 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             let nb = &r.pat.note_bends[0];
             assert_eq!(nb.pts.len(), 2, "still 2 points");
-            assert_eq!(nb.pts[1].0, 1.0, "endpoint time is pinned");
-            assert!(nb.pts[1].1 > 800.0, "endpoint pulled way up: {}", nb.pts[1].1);
+            assert_eq!(nb.pts[1].t, 1.0, "endpoint time is pinned");
+            assert!(nb.pts[1].cents > 800.0, "endpoint pulled way up: {}", nb.pts[1].cents);
             // v167 (pbc-1): edits keep the curve OUT of the audible lane;
             // the window bookkeeping is what must stay live.
             assert!(r.pat.bends.is_empty(), "v167: lane excludes owned curves");
@@ -58726,9 +59394,9 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             let nb = &r.pat.note_bends[0];
             assert!(
-                (nb.pts[1].1 - (-300.0)).abs() < 12.0,
+                (nb.pts[1].cents - (-300.0)).abs() < 12.0,
                 "ratio -1 warps +300 to -300, got {}",
-                nb.pts[1].1
+                nb.pts[1].cents
             );
             assert!(r.nb_base.is_empty(), "warp snapshot dropped");
         }
@@ -73128,6 +73796,8 @@ mod tests {
             sel_bend: None,
             nb_live: Vec::new(),
             nb_base: Vec::new(),
+            sel_nb_pt: None,
+            nb_pts: Vec::new(),
             menu_anchor: None,
         }));
         frame(&mut app, &ctx, vec![]);
@@ -73493,7 +74163,7 @@ mod tests {
         let c = v105_curve_rig(&mut app, &ctx);
         {
             let r = app.piano_roll.as_mut().unwrap();
-            r.pat.note_bends[0].pts = vec![(0.0, 0.0), (1.0, 1200.0)];
+            r.pat.note_bends[0].pts = vec![crate::midipat::NBPt::plain(0.0, 0.0), crate::midipat::NBPt::plain(1.0, 1200.0)];
             r.pat.bake_bends();
         }
         frame(&mut app, &ctx, vec![]);
@@ -73515,7 +74185,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         {
             let r = app.piano_roll.as_ref().unwrap();
-            let end = r.pat.note_bends[0].pts[1].1;
+            let end = r.pat.note_bends[0].pts[1].cents;
             assert!((end - 2400.0).abs() < 60.0, "+48 px = the model cap: {end}");
         }
         assert!(
@@ -73532,7 +74202,7 @@ mod tests {
             let r = app.piano_roll.as_mut().unwrap();
             r.row_h = 22.0;
             r.vscroll_px = 500.0 + 665.5;
-            r.pat.note_bends[0].pts = vec![(0.0, 0.0), (1.0, 1200.0)];
+            r.pat.note_bends[0].pts = vec![crate::midipat::NBPt::plain(0.0, 0.0), crate::midipat::NBPt::plain(1.0, 1200.0)];
             r.pat.bake_bends();
         }
         frame(&mut app, &ctx, vec![]);
@@ -73545,7 +74215,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         {
             let r = app.piano_roll.as_ref().unwrap();
-            let end = r.pat.note_bends[0].pts[1].1;
+            let end = r.pat.note_bends[0].pts[1].cents;
             assert!(
                 (end - 1500.0).abs() < 30.0,
                 "zoomed: 55 px at 44px/1200¢ = 1500¢, got {end}"
@@ -73666,7 +74336,11 @@ mod tests {
         let shapes = v168_probe(&mut app, &ctx, vec![egui::Event::PointerMoved(dot)]);
         let found = shapes.iter().any(|cs| {
             matches!(&cs.shape, egui::epaint::Shape::Text(t)
-                if t.galley.text().contains("dot D#4 (+300 cents)"))
+                // v264 (card t_0dc36e26): the hover line now also teaches
+                // the wheel-amount gesture after the pitch — the pitch
+                // label contract itself is unchanged.
+                if t.galley.text().contains("dot D#4 (+300 cents")
+                    && t.galley.text().contains("wheel = amount"))
         });
         assert!(found, "hover on a curve dot echoes its pitch label");
         crate::tune::set(crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT);
@@ -83516,7 +84190,7 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             assert_eq!(r.sel_notes, vec![0], "the dot grab selected the note");
             let ci = r.pat.notes[0].bend.unwrap() as usize;
-            let end = r.pat.note_bends[ci].pts[1].1;
+            let end = r.pat.note_bends[ci].pts[1].cents;
             assert!((end - 1500.0).abs() < 60.0, "endpoint dragged to ~+1500 c: {end}");
         }
         assert!(
@@ -84351,10 +85025,12 @@ mod tests {
         assert!(bpos < first_loop, "the set must be built before the note loops");
         // 13 per-frame+per-event contains sites existed; the 2 paint sites became
         // set reads — the 11 PER-EVENT linear sites must survive verbatim.
+        // v265 (card t_0dc36e26) adds a 12th: the curve-dot selection prune
+        // reads sel_notes membership once per event, same per-event idiom.
         assert_eq!(
             prod.matches(concat!("roll.sel_notes.", "contains(")).count(),
-            11,
-            "the per-event linear sites survive as-is (13 minus the 2 paint loops)"
+            12,
+            "the per-event linear sites survive as-is (13 minus the 2 paint loops, plus v265's prune)"
         );
     }
 

@@ -46,6 +46,11 @@ pub(crate) const SB_THUMB: Color32 = Color32::from_gray(120);
 /// v254: hover/press highlight for the manual scrollbar thumb (the
 /// every-hover-has-feedback law; the piano-roll bars predate it).
 pub(crate) const SB_THUMB_HI: Color32 = Color32::from_gray(155);
+/// v265 (card t_0dc36e26): the floating canvas-strip bed — the curve-TYPE
+/// strips (automation manager + piano roll, one law) sit OVER the graph,
+/// so their band dims whatever paints under it. Both strips must use
+/// this token; never hand-paint a strip scrim again.
+pub(crate) const SB_STRIP_BED: Color32 = Color32::from_black_alpha(180);
 /// Bridge caption text (dark theme). Light mode resolves through `Kit`.
 pub(crate) const TEXT: Color32 = Color32::from_gray(170);
 pub(crate) const MUTED: Color32 = Color32::from_gray(110);

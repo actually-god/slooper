@@ -493,6 +493,10 @@ the note body, no separate lane to discover:
   (up to 16 points, ±2 octaves of deflection) — drag a dot; **Shift**
   snaps its time to the grid, **Ctrl** snaps its pitch to 100-cent
   steps. **Alt + Z** + drag warps the whole curve's magnitude at once.
+  Grab a dot and a **curve type** selector (straight / settle / rush)
+  pops up at the window's bottom, and the **wheel over the dot** —
+  hovering it or HOLDING it — bends its **curvature amount** ±0.1 per
+  notch (same law as the automation manager's nodes).
 - **Clear**: **Shift + right-click** clears just the curve and keeps
   the note (the note's right-click menu offers the same).
 - **You hear what you drew**: every commit bakes the curve and
@@ -523,6 +527,15 @@ plugin/effect parameters, grid tempo, …):
   box) to record movement into a curve or create one from scratch; the
   manager's node canvas lets you add/move/delete points, snap, and shape
   curvature — every gesture echoes with the target named.
+- **Curve type & amount per node**: select a node (node 2 or later) and
+  a **curve type** strip pops up at the bottom of the window —
+  **straight / settle / rush** presets for the segment arriving at that
+  node. Fine-tune the AMOUNT by scrolling the **wheel over the node** —
+  or **holding the node and scrolling** — in **±0.1** steps across
+  **−1…+1** (±1 are the classic slow/fast cubic curves); double-clicking
+  a node cycles the same three types. (This is the v264 companion to
+  the continuous curvature: the named types ARE documented curvature
+  values — straight `0`, settle `+0.75`, rush `−0.75`.)
 - **MIDI-to-value bindings** map a controller knob or button onto a
   project value (e.g. a hardware fader → track volume, a pad → mute).
   Open the dockable **MIDI bindings** window (Windows menu or Settings →
