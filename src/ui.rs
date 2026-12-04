@@ -578,7 +578,16 @@ struct PianoRoll {
     /// v105: curve snapshot at the grab of an Alt+Z magnitude warp
     /// (NbWarp) — the warp scales from these bases every frame, never
     /// compounds on itself.
-    nb_base: Vec<(f32, f32)>,
+    nb_base: Vec<crate::midipat::NBPt>,
+    /// v264 (card t_0dc36e26): the selected curve point (note idx, point
+    /// idx) — the bottom curve-TYPE strip pops up for it, the same
+    /// selection law as the automation manager's nodes. Pruned whenever
+    /// the owning note loses selection or its curve.
+    sel_nb_pt: Option<(usize, usize)>,
+    /// v264: painted curve-dot centers `(note idx, point idx, pos)` —
+    /// registered by every paint pass so the wheel-over-dot/hold amount
+    /// law can hit-test (twin of `App::auto_edit_pts`).
+    nb_pts: Vec<(usize, usize, egui::Pos2)>,
     /// v55 (S2): press-point frozen when plain RMB opened the note menu.
     /// The menu targets THIS point (grid v20 R4 anchor pattern), not the
     /// drifting pointer. Cleared when the menu closes.
@@ -14091,8 +14100,73 @@ impl App {
         // above; it consumes the wheel). Geometry mirrors roll_inner's
         // (scrollbar 10 px, key strip 58 px) — the row/second math must
         // stay identical to the hit test a PRESS uses.
+        // v264 (card t_0dc36e26): a curve DOT beats the note body for the
+        // wheel — hover, or HOLD the point's drag — and bends that point's
+        // curvature AMOUNT +-0.1 per notch, clamp +-1 (verbatim the
+        // automation-manager node law, docs/SAMPLER-PITCH.md § 4). The
+        // registered centers are the ones PAINTED last frame; the held
+        // gesture targets its own point even mid-drag.
+        let mut dot_bent = false;
+        if over_canvas && wheel_dy != 0.0 && !roll.nb_pts.is_empty() {
+            let held = match roll.gesture {
+                RollGesture::NbPt { idx, pi } => Some((idx, pi)),
+                _ => None,
+            };
+            let hp = ui.ctx().input(|i| i.pointer.hover_pos());
+            let target = held
+                .and_then(|(i, p)| {
+                    roll.nb_pts
+                        .iter()
+                        .any(|(a, b, _)| *a == i && *b == p)
+                        .then_some((i, p))
+                })
+                .or_else(|| {
+                    hp.and_then(|h| {
+                        roll.nb_pts
+                            .iter()
+                            .find(|(_, _, pos)| pos.distance(h) <= 8.0)
+                            .map(|(a, b, _)| (*a, *b))
+                    })
+                });
+            if let Some((ni, pi)) = target {
+                let ci = roll.pat.notes.get(ni).and_then(|n| n.bend);
+                if let Some(ci) = ci {
+                    let bend = if let Some(nb) = roll.pat.note_bends.get_mut(ci as usize) {
+                        if let Some(p) = nb.pts.get_mut(pi) {
+                            let cur = p.c.unwrap_or(0.0);
+                            let nc = (cur + wheel_dy.signum() * 0.1).clamp(-1.0, 1.0);
+                            p.c = Some(nc);
+                            roll.sel_nb_pt = Some((ni, pi));
+                            roll.changed = true;
+                            roll.pat.bake_bends();
+                            Some(nc)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(nc) = bend {
+                        dot_bent = true;
+                        let nm = roll
+                            .pat
+                            .notes
+                            .get(ni)
+                            .map(|n| note_name(n.note))
+                            .unwrap_or_default();
+                        self.status = format!(
+                            "pitch curve: segment into point #{} bent (wheel) > {:+.2} > {} \u{b7} {}",
+                            pi + 1,
+                            nc,
+                            crate::automation::shape_word(nc),
+                            nm
+                        );
+                    }
+                }
+            }
+        }
         let mut vel_trimmed = false;
-        if over_canvas && wheel_dy != 0.0 {
+        if over_canvas && wheel_dy != 0.0 && !dot_bent {
             if let (Some(hp), Some(cv)) =
                 (ui.ctx().input(|i| i.pointer.hover_pos()), roll.canvas_rect)
             {
@@ -14143,7 +14217,7 @@ impl App {
                 }
             }
         }
-        if wheel_dy != 0.0 && !vel_trimmed {
+        if wheel_dy != 0.0 && !vel_trimmed && !dot_bent {
             roll.vscroll_px = (roll.vscroll_px + wheel_dy * roll.row_h * 2.0)
                 .clamp(0.0, (128.0 * roll.row_h - 40.0).max(0.0));
         }
@@ -14825,6 +14899,16 @@ impl App {
         }
         // Remembered for the wheel routers on the NEXT frame.
         roll.canvas_rect = Some(rect);
+        // v264 (card t_0dc36e26): the selected curve point follows its
+        // note — prune when the owning note loses its selection, its
+        // index, or its curve (the strip pops away with it).
+        if let Some((ni, _)) = roll.sel_nb_pt {
+            let alive = roll.sel_notes.iter().any(|s| *s == ni)
+                && roll.pat.notes.get(ni).and_then(|n| n.bend).is_some();
+            if !alive {
+                roll.sel_nb_pt = None;
+            }
+        }
         // Owned painter clipped to the canvas (painting before or
         // after `ui`-mutating widgets never races).
         let painter = ui.painter_at(rect);
@@ -15038,6 +15122,10 @@ impl App {
         // WRITE in roll_inner happens after both loops (gesture handlers), so the
         // set equals the Vec throughout the paint (the Vec stays the source of truth).
         let sel_note_set: HashSet<usize> = roll.sel_notes.iter().copied().collect();
+        // v264 (card t_0dc36e26): curve-dot centers painted THIS pass —
+        // registered into roll.nb_pts after the loop (roll is borrowed by
+        // it) for the wheel-over-dot/hold amount law.
+        let mut nb_painted: Vec<(usize, usize, egui::Pos2)> = Vec::new();
         for (idx, note) in roll.pat.notes.iter().enumerate() {
             let n = note.note as i32;
             if n < lo as i32 - 1 || n > hi as i32 + 1 {
@@ -15143,13 +15231,20 @@ impl App {
                     tx += 3.0;
                 }
                 if is_sel {
-                    for (k, (pt_t, pt_c)) in nb.pts.iter().enumerate() {
+                    for (k, p) in nb.pts.iter().enumerate() {
                         let endp = k == 0 || k + 1 == nb.pts.len();
-                        let q = egui::pos2(
-                            x_of(s0 + *pt_t as f64 * dur),
-                            y_of_c(n, *pt_c),
-                        );
+                        let q = egui::pos2(x_of(s0 + p.t as f64 * dur), y_of_c(n, p.cents));
                         painter.circle_filled(q, if endp { 4.0 } else { 3.0 }, tcol);
+                        if roll.sel_nb_pt == Some((idx, k)) {
+                            // v264: the selected point wears a ring
+                            // (selection feedback law #1).
+                            painter.circle_stroke(
+                                q,
+                                6.5,
+                                egui::Stroke::new(1.5f32, crate::kit::ACCENT),
+                            );
+                        }
+                        nb_painted.push((idx, k, q));
                     }
                 } else {
                     // v228: unselected notes with a curve show DIM dots — the
@@ -15157,17 +15252,15 @@ impl App {
                     // grabbing one now auto-selects (dot drag = 2 gestures).
                     // Dim (alpha < 255) keeps every a=255 trail/color probe
                     // of the old contract exact.
-                    for (k, (pt_t, pt_c)) in nb.pts.iter().enumerate() {
+                    for (k, p) in nb.pts.iter().enumerate() {
                         let endp = k == 0 || k + 1 == nb.pts.len();
-                        let q = egui::pos2(
-                            x_of(s0 + *pt_t as f64 * dur),
-                            y_of_c(n, *pt_c),
-                        );
+                        let q = egui::pos2(x_of(s0 + p.t as f64 * dur), y_of_c(n, p.cents));
                         painter.circle_filled(
                             q,
                             if endp { 3.0 } else { 2.0 },
                             tcol.linear_multiply(0.55),
                         );
+                        nb_painted.push((idx, k, q));
                     }
                 }
             }
@@ -15194,6 +15287,7 @@ impl App {
                 }
             }
         }
+        roll.nb_pts = nb_painted;
         // marquee rectangle while rubber-banding
         if let RollGesture::Marquee { from, .. } = roll.gesture {
             if let Some(hp) = hover {
@@ -15564,11 +15658,8 @@ impl App {
                 if pt.x < x0 - 8.0 || pt.x > x1 + 8.0 {
                     return None;
                 }
-                for (pi, (pt_t, pt_c)) in nb.pts.iter().enumerate() {
-                    let q = egui::pos2(
-                        x_of(s0 + *pt_t as f64 * dur),
-                        y_of_c(n.note as i32, *pt_c),
-                    );
+                for (pi, p) in nb.pts.iter().enumerate() {
+                    let q = egui::pos2(x_of(s0 + p.t as f64 * dur), y_of_c(n.note as i32, p.cents));
                     if (pt - q).length() <= 8.0 {
                         return Some((ni, pi));
                     }
@@ -15645,11 +15736,18 @@ impl App {
                             .get(ci as usize)
                             .and_then(|nb| nb.pts.get(pi))
                             .copied();
-                        if let Some((_, c)) = pt {
+                        if let Some(p) = pt {
+                            let c = p.cents;
                             dot_txt = format!(
-                                " \u{b7} dot {} ({:+.0} cents)",
+                                " \u{b7} dot {} ({:+.0} cents{})",
                                 crate::tune::label_pitch_text_live(n.note as i32, c),
-                                c
+                                c,
+                                // v264: teach the new gestures right where
+                                // the point is hovered.
+                                match p.c.map(crate::automation::shape_word) {
+                                    Some(w) => format!(" \u{b7} {w} \u{b7} wheel = amount"),
+                                    None => " \u{b7} wheel = amount".to_string(),
+                                }
                             );
                         }
                     }
@@ -15921,8 +16019,12 @@ impl App {
                         roll.sel_anchor = Some(idx);
                     }
                     roll.gesture = RollGesture::NbPt { idx, pi };
+                    // v264 (card t_0dc36e26): grabbing a point SELECTS it —
+                    // the bottom curve-type strip pops up for it.
+                    roll.sel_nb_pt = Some((idx, pi));
                     self.status =
-                        "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents"
+                        "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents \
+                         \u{b7} wheel = amount \u{b7} strip below = type"
                             .into();
                 } else {
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
@@ -16205,13 +16307,13 @@ impl App {
                                     ));
                                     let last = nb.pts.len() - 1;
                                     if pi == 0 || pi == last {
-                                        nb.pts[pi].1 = c;
+                                        nb.pts[pi].cents = c;
                                     } else {
-                                        let tmin = nb.pts[pi - 1].0 + 1e-3;
-                                        let tmax = nb.pts[pi + 1].0 - 1e-3;
-                                        nb.pts[pi].0 =
+                                        let tmin = nb.pts[pi - 1].t + 1e-3;
+                                        let tmax = nb.pts[pi + 1].t - 1e-3;
+                                        nb.pts[pi].t =
                                             (t as f32).clamp(tmin.min(1.0), tmax.max(0.0));
-                                        nb.pts[pi].1 = c;
+                                        nb.pts[pi].cents = c;
                                     }
                                     edited = true;
                                 }
@@ -16261,14 +16363,15 @@ impl App {
                                         nb.pts = roll
                                             .nb_base
                                             .iter()
-                                            .map(|(t, v)| {
-                                                (
-                                                    *t,
-                                                    (v * f).clamp(
-                                                        -crate::midipat::NB_MAX_CENTS,
-                                                        crate::midipat::NB_MAX_CENTS,
-                                                    ),
-                                                )
+                                            .map(|p| crate::midipat::NBPt {
+                                                t: p.t,
+                                                cents: (p.cents * f).clamp(
+                                                    -crate::midipat::NB_MAX_CENTS,
+                                                    crate::midipat::NB_MAX_CENTS,
+                                                ),
+                                                // v264: the shape rides along —
+                                                // warp scales AMOUNTS, never TYPE.
+                                                c: p.c,
                                             })
                                             .collect();
                                         edited = true;
@@ -16428,7 +16531,8 @@ impl App {
                         roll.pat.bake_bends();
                         roll.changed = true;
                         *preview = true;
-                        if let Some((t, c)) = echo {
+                        if let Some(p0) = echo {
+                            let (t, c) = (p0.t, p0.cents);
                             let row = roll.pat.notes.get(idx).map(|n| n.note as i32);
                             *curve_echo = Some(match row {
                                 Some(row) => format!(
@@ -16450,7 +16554,7 @@ impl App {
                             .note_bends
                             .get(ci as usize)
                             .and_then(|nb| nb.pts.last())
-                            .map(|p| p.1);
+                            .map(|p| p.cents);
                         roll.pat.bake_bends();
                         roll.changed = true;
                         *preview = true;
@@ -16651,6 +16755,107 @@ impl App {
             }
             _ => {}
         }
+        // ---- v264 (card t_0dc36e26): per-point curve TYPE strip -------
+        // Identical interaction law as the automation manager: select a
+        // curve point and the named presets pop up on a band at the
+        // window's bottom. The roll body is ONE full-size canvas that
+        // cannot host a layout row, so the band is a translucent overlay
+        // at the canvas bottom edge just above the scrollbar — the
+        // strategic blank spot, visible only while a point is selected.
+        // TYPE = the documented c presets (automation::CURVE_TYPES —
+        // exactly the automation values); AMOUNT = wheel over the point
+        // (or HOLD it and wheel). Widgets paint AFTER the canvas
+        // interaction, so they win the hit-test overlap.
+        if let Some((ni, pi)) = roll.sel_nb_pt {
+            if rect.height() > 90.0 {
+                let info = roll
+                    .pat
+                    .notes
+                    .get(ni)
+                    .and_then(|n| n.bend)
+                    .and_then(|ci| roll.pat.note_bends.get(ci as usize))
+                    .and_then(|nb| nb.pts.get(pi))
+                    .map(|p| p.c);
+                if let Some(c_opt) = info {
+                    let cur = c_opt.unwrap_or(0.0);
+                    let w = crate::automation::shape_word(cur);
+                    let band = egui::Rect::from_min_max(
+                        egui::pos2(rect.min.x + 62.0, rect.max.y - SB - 30.0),
+                        egui::pos2(
+                            (rect.min.x + 620.0).min(rect.max.x - 4.0),
+                            rect.max.y - SB - 6.0,
+                        ),
+                    );
+                    ui.painter().rect_filled(band, 4.0, Color32::from_black_alpha(180));
+                    let mut picked: Option<(&'static str, f32)> = None;
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(band), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("curve type:").weak().small())
+                                .on_hover_text("shape of the segment arriving at the selected curve point");
+                            for (name, val, tip) in
+                                crate::automation::CURVE_TYPES.iter().map(|(n, v)| {
+                                    (
+                                        *n,
+                                        *v,
+                                        match *n {
+                                            "straight" => {
+                                                "straight line into this point (amount 0.00)"
+                                            }
+                                            "settle" => {
+                                                "rush away from the previous point, arrive SOFT here (+0.75)"
+                                            }
+                                            _ => {
+                                                "ease away from the previous point, RUSH in here (-0.75)"
+                                            }
+                                        },
+                                    )
+                                })
+                            {
+                                if ui
+                                    .selectable_label(w == name, name)
+                                    .on_hover_text(format!(
+                                        "{tip} \u{b7} amount: wheel over the point, or HOLD it and wheel (\u{b1}0.1 per notch, \u{b1}1 = strongest)"
+                                    ))
+                                    .clicked()
+                                {
+                                    picked = Some((name, val));
+                                }
+                            }
+                            ui.label(RichText::new(format!("amount {:+.2}", cur)).weak().small())
+                                .on_hover_text(
+                                    "curvature of the segment arriving at this point",
+                                );
+                        });
+                    });
+                    if let Some((name, val)) = picked {
+                        let ci = roll.pat.notes.get(ni).and_then(|n| n.bend);
+                        let mut done = false;
+                        if let Some(ci) = ci {
+                            if let Some(nb) = roll.pat.note_bends.get_mut(ci as usize) {
+                                if let Some(p) = nb.pts.get_mut(pi) {
+                                    p.c = Some(val);
+                                    roll.changed = true;
+                                    roll.pat.bake_bends();
+                                    done = true;
+                                }
+                            }
+                        }
+                        if done {
+                            let nm = roll
+                                .pat
+                                .notes
+                                .get(ni)
+                                .map(|n| note_name(n.note))
+                                .unwrap_or_default();
+                            self.status = format!(
+                                "pitch curve: segment into point #{} > {name} ({val:+.2}) \u{b7} {nm}",
+                                pi + 1
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// In-place edit-save: overwrite the MIDI asset the roll was opened
@@ -16781,6 +16986,8 @@ impl App {
                     sel_bend: None,
                     nb_live: Vec::new(),
             nb_base: Vec::new(),
+            sel_nb_pt: None,
+            nb_pts: Vec::new(),
                     menu_anchor: None,
                 }));
                 self.roll_keep_focus = true;
@@ -46463,6 +46670,8 @@ mod tests {
             sel_bend: None,
             nb_live: Vec::new(),
             nb_base: Vec::new(),
+            sel_nb_pt: None,
+            nb_pts: Vec::new(),
             menu_anchor: None,
         }));
         frame(&mut app, &ctx, vec![]);
@@ -46724,6 +46933,8 @@ mod tests {
             sel_bend: None,
             nb_live: Vec::new(),
             nb_base: Vec::new(),
+            sel_nb_pt: None,
+            nb_pts: Vec::new(),
             menu_anchor: None,
         }));
         frame(&mut app, &ctx, vec![]);
@@ -50471,6 +50682,152 @@ mod tests {
             ui_src.contains(concat!("HOLD it and wheel")),
             "the strip's hover text explains the gesture on-surface"
         );
+    }
+
+    /// v265 (card t_0dc36e26): the piano-roll curve point obeys the ONE
+    /// interaction law — grabbing a dot SELECTS the point, a curve TYPE
+    /// strip pops up on the canvas bottom band (straight / settle / rush
+    /// = the automation::CURVE_TYPES values), the wheel over a dot bends
+    /// its AMOUNT +-0.1 per notch (hover, or HOLDING it), clamp +-1, the
+    /// dot wheel no longer trims velocity, and the strip follows the
+    /// selection away.
+    #[test]
+    fn v265_roll_nb_type_strip_and_wheel() {
+        let mut app = headless_app("v265roll");
+        let ctx = egui::Context::default();
+        v105_curve_rig(&mut app, &ctx);
+        let dots = app.piano_roll.as_ref().unwrap().nb_pts.clone();
+        assert_eq!(dots.len(), 2, "rig curve's two control dots registered for the wheel law");
+        let (ni, pi, pdot) = dots[1];
+        assert_eq!((ni, pi), (0, 1));
+        click_pt(&mut app, &ctx, pdot);
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().sel_nb_pt,
+            Some((0, 1)),
+            "grabbing a dot selects that point (status {})",
+            app.status
+        );
+        assert!(
+            galley_at(&mut app, &ctx, "curve type:").is_some(),
+            "type strip popped up on the canvas bottom band (status {})",
+            app.status
+        );
+        // The rush preset writes c = -0.75 and echoes (status-echo law).
+        let br = galley_at_last(&mut app, &ctx, "rush").expect("rush preset painted");
+        click_pt(&mut app, &ctx, br.center());
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.unwrap() as usize;
+            assert_eq!(r.pat.note_bends[ci].pts[1].c, Some(-0.75), "status {}", app.status);
+        }
+        assert!(
+            app.status.contains("segment into point #2 > rush"),
+            "preset echoes in the status line: {}",
+            app.status
+        );
+        // Wheel over the dot: AMOUNT +0.1 per notch, NO velocity trim
+        // (the dot beats the note body, exactly like a press).
+        let vel_before = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                moved(pdot),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 1.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.unwrap() as usize;
+            let c1 = r.pat.note_bends[ci].pts[1].c;
+            assert!((c1.unwrap() + 0.65).abs() < 1e-4, "one notch = +0.1, got {c1:?}");
+            assert_eq!(r.pat.notes[0].vel, vel_before, "dot wheel must NOT trim velocity");
+        }
+        assert!(app.status.contains("bent (wheel)"), "wheel echoes: {}", app.status);
+        // Clamp at -1: more down-notches stop at the wall.
+        for _ in 0..5 {
+            frame(
+                &mut app,
+                &ctx,
+                vec![
+                    moved(pdot),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, -1.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.unwrap() as usize;
+            assert_eq!(
+                r.pat.note_bends[ci].pts[1].c,
+                Some(-1.0),
+                "wheel-hold amount clamps at +-1 (status {})",
+                app.status
+            );
+        }
+        // HOLDING the point the wheel still bends it (the card's gesture):
+        frame(&mut app, &ctx, vec![moved(pdot), btn(pdot, egui::PointerButton::Primary, true)]);
+        assert!(
+            matches!(
+                app.piano_roll.as_ref().unwrap().gesture,
+                RollGesture::NbPt { idx: 0, pi: 1 }
+            ),
+            "press holds the point"
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.unwrap() as usize;
+            let c1 = r.pat.note_bends[ci].pts[1].c;
+            assert!((c1.unwrap() + 0.9).abs() < 1e-4, "wheel while HOLDING bends: {c1:?}");
+        }
+        frame(&mut app, &ctx, vec![btn(pdot, egui::PointerButton::Primary, false)]);
+        // Deselecting the note prunes the point selection and the strip.
+        app.piano_roll.as_mut().unwrap().sel_notes.clear();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.piano_roll.as_ref().unwrap().sel_nb_pt.is_none(), "selection pruned with the note");
+        assert!(galley_at(&mut app, &ctx, "curve type:").is_none(), "strip hidden when nothing is selected");
+    }
+
+    /// v265 (card t_0dc36e26): the ONE-LAW source law — both strips read
+    /// the same preset table, and the amended law is written down where
+    /// users and future code read it (SAMPLER-PITCH § 4 + USAGE).
+    /// Needles concat!-split (self-file vacuity doctrine).
+    #[test]
+    fn v265_nb_one_law_source() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let auto = v86_fn_region(prod, "fn auto_inner(");
+        let table = concat!("automation::", "CURVE_TYPES");
+        assert!(roll.contains(table), "the roll strip must use the shared preset table");
+        assert!(auto.contains(table), "the automation strip reads the SAME table");
+        let pitch_doc = include_str!("../docs/SAMPLER-PITCH.md");
+        assert!(pitch_doc.contains("slooper-npbc"), "persistence law documented in SAMPLER-PITCH");
+        assert!(pitch_doc.contains("curve-TYPE selector"), "type-selector law documented");
+        let usage = include_str!("../docs/USAGE.md");
+        assert!(usage.contains("**curve type** selector"), "type selector documented in USAGE");
+        assert!(usage.contains("**wheel over the dot**"), "wheel-amount law documented in USAGE");
     }
 
     /// The picker shows one mixer strip per track and the master, but only
@@ -58783,11 +59140,11 @@ mod tests {
             let nb = &r.pat.note_bends[ci as usize];
             assert!(nb.active(), "curve is audible");
             assert_eq!(nb.pts.len(), 2, "2-pt straight slide: {:?}", nb.pts);
-            assert_eq!((nb.pts[0].0, nb.pts[0].1), (0.0, 0.0), "starts in tune");
+            assert_eq!((nb.pts[0].t, nb.pts[0].cents), (0.0, 0.0), "starts in tune");
             assert!(
-                (nb.pts[1].1 - 300.0).abs() < 1.0,
+                (nb.pts[1].cents - 300.0).abs() < 1.0,
                 "ends at target pitch +300 cents, got {}",
-                nb.pts[1].1
+                nb.pts[1].cents
             );
             assert!(r.nb_live.is_empty(), "stroke buffer cleared on commit");
             // v167 (pbc-1): the curve is NOT baked to the audible lane —
@@ -58955,7 +59312,7 @@ mod tests {
         assert_eq!(r.pat.note_bends.len(), 1, "nothing committed");
         assert_eq!(
             r.pat.note_bends[0].pts,
-            vec![(0.0, 0.0), (1.0, 300.0)],
+            vec![crate::midipat::NBPt::plain(0.0, 0.0), crate::midipat::NBPt::plain(1.0, 300.0)],
             "old curve untouched by the click (no commit, no reuse-overwrite)"
         );
     }
@@ -58983,8 +59340,8 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             let nb = &r.pat.note_bends[0];
             assert_eq!(nb.pts.len(), 2, "still 2 points");
-            assert_eq!(nb.pts[1].0, 1.0, "endpoint time is pinned");
-            assert!(nb.pts[1].1 > 800.0, "endpoint pulled way up: {}", nb.pts[1].1);
+            assert_eq!(nb.pts[1].t, 1.0, "endpoint time is pinned");
+            assert!(nb.pts[1].cents > 800.0, "endpoint pulled way up: {}", nb.pts[1].cents);
             // v167 (pbc-1): edits keep the curve OUT of the audible lane;
             // the window bookkeeping is what must stay live.
             assert!(r.pat.bends.is_empty(), "v167: lane excludes owned curves");
@@ -59030,9 +59387,9 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             let nb = &r.pat.note_bends[0];
             assert!(
-                (nb.pts[1].1 - (-300.0)).abs() < 12.0,
+                (nb.pts[1].cents - (-300.0)).abs() < 12.0,
                 "ratio -1 warps +300 to -300, got {}",
-                nb.pts[1].1
+                nb.pts[1].cents
             );
             assert!(r.nb_base.is_empty(), "warp snapshot dropped");
         }
@@ -73432,6 +73789,8 @@ mod tests {
             sel_bend: None,
             nb_live: Vec::new(),
             nb_base: Vec::new(),
+            sel_nb_pt: None,
+            nb_pts: Vec::new(),
             menu_anchor: None,
         }));
         frame(&mut app, &ctx, vec![]);
@@ -73797,7 +74156,7 @@ mod tests {
         let c = v105_curve_rig(&mut app, &ctx);
         {
             let r = app.piano_roll.as_mut().unwrap();
-            r.pat.note_bends[0].pts = vec![(0.0, 0.0), (1.0, 1200.0)];
+            r.pat.note_bends[0].pts = vec![crate::midipat::NBPt::plain(0.0, 0.0), crate::midipat::NBPt::plain(1.0, 1200.0)];
             r.pat.bake_bends();
         }
         frame(&mut app, &ctx, vec![]);
@@ -73819,7 +74178,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         {
             let r = app.piano_roll.as_ref().unwrap();
-            let end = r.pat.note_bends[0].pts[1].1;
+            let end = r.pat.note_bends[0].pts[1].cents;
             assert!((end - 2400.0).abs() < 60.0, "+48 px = the model cap: {end}");
         }
         assert!(
@@ -73836,7 +74195,7 @@ mod tests {
             let r = app.piano_roll.as_mut().unwrap();
             r.row_h = 22.0;
             r.vscroll_px = 500.0 + 665.5;
-            r.pat.note_bends[0].pts = vec![(0.0, 0.0), (1.0, 1200.0)];
+            r.pat.note_bends[0].pts = vec![crate::midipat::NBPt::plain(0.0, 0.0), crate::midipat::NBPt::plain(1.0, 1200.0)];
             r.pat.bake_bends();
         }
         frame(&mut app, &ctx, vec![]);
@@ -73849,7 +74208,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         {
             let r = app.piano_roll.as_ref().unwrap();
-            let end = r.pat.note_bends[0].pts[1].1;
+            let end = r.pat.note_bends[0].pts[1].cents;
             assert!(
                 (end - 1500.0).abs() < 30.0,
                 "zoomed: 55 px at 44px/1200¢ = 1500¢, got {end}"
@@ -73970,7 +74329,11 @@ mod tests {
         let shapes = v168_probe(&mut app, &ctx, vec![egui::Event::PointerMoved(dot)]);
         let found = shapes.iter().any(|cs| {
             matches!(&cs.shape, egui::epaint::Shape::Text(t)
-                if t.galley.text().contains("dot D#4 (+300 cents)"))
+                // v264 (card t_0dc36e26): the hover line now also teaches
+                // the wheel-amount gesture after the pitch — the pitch
+                // label contract itself is unchanged.
+                if t.galley.text().contains("dot D#4 (+300 cents")
+                    && t.galley.text().contains("wheel = amount"))
         });
         assert!(found, "hover on a curve dot echoes its pitch label");
         crate::tune::set(crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT);
@@ -83820,7 +84183,7 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             assert_eq!(r.sel_notes, vec![0], "the dot grab selected the note");
             let ci = r.pat.notes[0].bend.unwrap() as usize;
-            let end = r.pat.note_bends[ci].pts[1].1;
+            let end = r.pat.note_bends[ci].pts[1].cents;
             assert!((end - 1500.0).abs() < 60.0, "endpoint dragged to ~+1500 c: {end}");
         }
         assert!(

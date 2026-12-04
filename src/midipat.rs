@@ -121,11 +121,50 @@ pub fn st_to_bend(v: f32) -> u16 {
 /// Hermite (PCHIP): 2 points degrade to EXACTLY the old linear sweep, and
 /// strokes never overshoot their control values (vibrato-safe). Past the
 /// last point the value HOLDS (808 slides stay put — no return-to-0).
+///
+/// v264 (card t_0dc36e26), mirroring the automation manager: each point
+/// may carry a per-segment CURVATURE [`NBPt::c`] (the shape of the
+/// segment ARRIVING at that point) so a roll curve point gets the same
+/// TYPE (straight/settle/rush) + AMOUNT law as an automation node —
+/// see [`crate::automation::Node::c`] for the amended v27 interaction
+/// law, quoted verbatim for the roll at docs/SAMPLER-PITCH.md § 4.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct NoteBend {
     /// Control points, sorted by t, strictly increasing t (2..=16; the
     /// engine clamps, sorts and decimates on [`NoteBend::sanitize`]).
-    pub pts: Vec<(f32, f32)>,
+    pub pts: Vec<NBPt>,
+}
+
+/// One control point of a per-note pitch curve: note-fraction `t`,
+/// pitch offset `cents`, and the OPTIONAL curvature `c` of the segment
+/// arriving here (−1..=1, same family as [`crate::automation::Node::c`]).
+/// `None` = "unshaped": while EVERY point is unshaped the curve evaluates
+/// with the exact v105 PCHIP (bit-identical); once ANY point carries a c
+/// the curve evaluates as per-segment warp interpolation
+/// (`automation::warp(c, s)` between the endpoint values — monotone,
+/// never overshooting, and c = 0 reproduces the straight lerp).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NBPt {
+    pub t: f32,
+    pub cents: f32,
+    pub c: Option<f32>,
+}
+
+impl NBPt {
+    /// Unshaped point (the legacy `(t, cents)` tuple).
+    pub fn plain(t: f32, cents: f32) -> Self {
+        NBPt { t, cents, c: None }
+    }
+    /// Shaped point: `c` warps the segment arriving here.
+    pub fn shaped(t: f32, cents: f32, c: f32) -> Self {
+        NBPt { t, cents, c: Some(c) }
+    }
+}
+
+impl From<(f32, f32)> for NBPt {
+    fn from((t, cents): (f32, f32)) -> Self {
+        NBPt::plain(t, cents)
+    }
 }
 
 /// Point cap the engine enforces on top of the UI's (RDP simplification
@@ -143,61 +182,100 @@ pub fn cents_to_freq_mult(cents: f32) -> f32 {
 
 impl NoteBend {
     /// Sanitize + wrap a control-point list (what the UI/API hands in).
-    pub fn new(pts: Vec<(f32, f32)>) -> Self {
-        let mut nb = NoteBend { pts };
+    /// Accepts plain `(t, cents)` tuples — unshaped points, the v105 form.
+    pub fn new(pts: impl IntoIterator<Item = impl Into<NBPt>>) -> Self {
+        let mut nb = NoteBend { pts: pts.into_iter().map(Into::into).collect() };
         nb.sanitize();
         nb
+    }
+
+    /// True when any point carries a curvature (shaped evaluation mode).
+    pub fn shaped(&self) -> bool {
+        self.pts.iter().any(|p| p.c.is_some())
     }
 
     /// Clamp ranges, sort by t, drop duplicate/decreasing t (keeps the
     /// FIRST of a tie), decimate to [`NB_MAX_PTS`] keeping endpoints.
     pub fn sanitize(&mut self) {
         for p in self.pts.iter_mut() {
-            p.0 = p.0.clamp(0.0, 1.0);
-            p.1 = p.1.clamp(-NB_MAX_CENTS, NB_MAX_CENTS);
+            p.t = p.t.clamp(0.0, 1.0);
+            p.cents = p.cents.clamp(-NB_MAX_CENTS, NB_MAX_CENTS);
+            p.c = p.c.map(|c| c.clamp(-1.0, 1.0));
         }
         self.pts
-            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        self.pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-5);
+            .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        self.pts.dedup_by(|a, b| (a.t - b.t).abs() < 1e-5);
         while self.pts.len() > NB_MAX_PTS {
             // Uniform-ish decimation: drop the middle point each pass.
             self.pts.remove(self.pts.len() / 2);
         }
     }
 
-    /// Curve value in CENTS at note-fraction `t` (PCHIP; hold-first /
-    /// hold-last outside the point span; empty = 0 = no bend).
+    /// Curve value in CENTS at note-fraction `t`. Unshaped curves (every
+    /// `c = None` — the whole v105/v168 corpus): exact PCHIP, hold-first /
+    /// hold-last outside the point span, empty = 0 = no bend. Shaped
+    /// curves: per-segment warp interpolation between the endpoint values
+    /// (`automation::warp(c, s)` on the segment ARRIVING at each point;
+    /// unshaped segments use the straight lerp). Both are monotone and
+    /// never overshoot the control values.
     pub fn cents_at(&self, t: f32) -> f32 {
         let p = &self.pts;
+        if self.shaped() {
+            return match p.len() {
+                0 => 0.0,
+                1 => p[0].cents,
+                _ => {
+                    if t <= p[0].t {
+                        return p[0].cents;
+                    }
+                    let n = p.len().min(NB_MAX_PTS);
+                    if t >= p[n - 1].t {
+                        return p[n - 1].cents;
+                    }
+                    let mut k = 0usize;
+                    while k + 1 < n - 1 && t > p[k + 1].t {
+                        k += 1;
+                    }
+                    let h = p[k + 1].t - p[k].t;
+                    let s = ((t - p[k].t) / h).clamp(0.0, 1.0);
+                    let sp = match p[k + 1].c {
+                        Some(c) => crate::automation::warp(c, s),
+                        None => s,
+                    };
+                    (p[k].cents + (p[k + 1].cents - p[k].cents) * sp)
+                        .clamp(-NB_MAX_CENTS, NB_MAX_CENTS)
+                }
+            };
+        }
         match p.len() {
             0 => 0.0,
-            1 => p[0].1,
+            1 => p[0].cents,
             // 2 points == the legacy linear sweep, bit-for-bit the lerp.
             2 => {
-                if t <= p[0].0 {
-                    return p[0].1;
+                if t <= p[0].t {
+                    return p[0].cents;
                 }
-                if t >= p[1].0 {
-                    return p[1].1;
+                if t >= p[1].t {
+                    return p[1].cents;
                 }
-                p[0].1 + (p[1].1 - p[0].1) * ((t - p[0].0) / (p[1].0 - p[0].0))
+                p[0].cents + (p[1].cents - p[0].cents) * ((t - p[0].t) / (p[1].t - p[0].t))
             }
             _ => {
                 let n = p.len().min(NB_MAX_PTS);
-                if t <= p[0].0 {
-                    return p[0].1;
+                if t <= p[0].t {
+                    return p[0].cents;
                 }
-                if t >= p[n - 1].0 {
-                    return p[n - 1].1;
+                if t >= p[n - 1].t {
+                    return p[n - 1].cents;
                 }
                 // Secant slopes d[i] over [i, i+1].
                 let mut d = [0f32; NB_MAX_PTS];
                 for i in 0..n - 1 {
-                    d[i] = (p[i + 1].1 - p[i].1) / (p[i + 1].0 - p[i].0);
+                    d[i] = (p[i + 1].cents - p[i].cents) / (p[i + 1].t - p[i].t);
                 }
-                // Segment k with p[k].0 < t <= p[k+1].0.
+                // Segment k with p[k].t < t <= p[k+1].t.
                 let mut k = 0usize;
-                while k + 1 < n - 1 && t > p[k + 1].0 {
+                while k + 1 < n - 1 && t > p[k + 1].t {
                     k += 1;
                 }
                 // Fritsch–Carlson monotone tangents: simple ends, interior
@@ -210,20 +288,20 @@ impl NoteBend {
                     m[i] = if d[i - 1] * d[i] <= 0.0 {
                         0.0
                     } else {
-                        let h0 = p[i].0 - p[i - 1].0;
-                        let h1 = p[i + 1].0 - p[i].0;
+                        let h0 = p[i].t - p[i - 1].t;
+                        let h1 = p[i + 1].t - p[i].t;
                         let w1 = 2.0 * h1 + h0;
                         let w2 = h1 + 2.0 * h0;
                         (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
                     };
                 }
-                let h = p[k + 1].0 - p[k].0;
-                let s = (t - p[k].0) / h;
+                let h = p[k + 1].t - p[k].t;
+                let s = (t - p[k].t) / h;
                 let s2 = s * s;
                 let s3 = s2 * s;
-                ((2.0 * s3 - 3.0 * s2 + 1.0) * p[k].1
+                ((2.0 * s3 - 3.0 * s2 + 1.0) * p[k].cents
                     + (s3 - 2.0 * s2 + s) * h * m[k]
-                    + (-2.0 * s3 + 3.0 * s2) * p[k + 1].1
+                    + (-2.0 * s3 + 3.0 * s2) * p[k + 1].cents
                     + (s3 - s2) * h * m[k + 1])
                     .clamp(-NB_MAX_CENTS, NB_MAX_CENTS)
             }
@@ -240,7 +318,7 @@ impl NoteBend {
     /// bound is simply the largest |point| — the engine uses it to size the
     /// plugin bend range (RPN0) a curve needs, with zero evaluation.
     pub fn max_cents_abs(&self) -> f32 {
-        self.pts.iter().fold(0.0f32, |a, &(_, c)| a.max(c.abs()))
+        self.pts.iter().fold(0.0f32, |a, p| a.max(p.cents.abs()))
     }
 }
 
@@ -569,8 +647,8 @@ impl Pattern {
         for (_, ci, ns, nl) in items {
             let nb = &self.note_bends[ci];
             let len = nl.max(1) as f32;
-            let ts = nb.pts[0].0;
-            let te = nb.pts[nb.pts.len() - 1].0;
+            let ts = nb.pts[0].t;
+            let te = nb.pts[nb.pts.len() - 1].t;
             let t0 = (ns as f32 + ts * len).round() as u32;
             let t1 = ((ns as f32 + te * len).round() as u32).max(t0 + 1);
             let steps = ((t1 - t0) / 8).max(1);
@@ -745,13 +823,50 @@ impl Pattern {
                     }
                     s.push_str(&format!(
                         "{}:{}",
-                        (p.0 * 1000.0).round() as u32,
-                        (p.1 * 100.0).round() as i32
+                        (p.t * 1000.0).round() as u32,
+                        (p.cents * 100.0).round() as i32
                     ));
                 }
             }
             if !s.is_empty() {
                 let s = format!("slooper-npb {s}");
+                tr.extend_from_slice(&vlq(0));
+                tr.push(0xFF);
+                tr.push(0x01);
+                tr.extend_from_slice(&vlq(s.len() as u32));
+                tr.extend_from_slice(s.as_bytes());
+            }
+        }
+        // v264 (card t_0dc36e26): per-point CURVATURE add-on meta — its
+        // OWN text record so readers before v264 ignore it wholesale
+        // (their curves load unshaped, exactly the pre-v264 audio). One
+        // entry per shaped point: <ch>:<pitch>:<start>:<pt-i>,<c>x1000
+        // — c in 1/1000 of the ±1 curvature range.
+        {
+            let mut s = String::new();
+            for n in &self.notes {
+                let Some(i) = n.bend else { continue };
+                let Some(nb) = self.note_bends.get(i as usize) else { continue };
+                if !nb.active() {
+                    continue;
+                }
+                for (k, p) in nb.pts.iter().enumerate() {
+                    let Some(c) = p.c else { continue };
+                    if !s.is_empty() {
+                        s.push(' ');
+                    }
+                    s.push_str(&format!(
+                        "{}:{}:{}:{},{}",
+                        n.ch & 0xF,
+                        n.note & 0x7F,
+                        n.start,
+                        k,
+                        (c * 1000.0).round() as i32
+                    ));
+                }
+            }
+            if !s.is_empty() {
+                let s = format!("slooper-npbc {s}");
                 tr.extend_from_slice(&vlq(0));
                 tr.push(0xFF);
                 tr.push(0x01);
@@ -836,6 +951,8 @@ impl Pattern {
         // resolve after the track loop once every note has its final
         // (ch, pitch, start) key.
         let mut nb_links: Vec<(u8, u8, u32, u32)> = Vec::new();
+        // v264 (card t_0dc36e26): deferred (ch,pitch,start,pt_i,curvature).
+        let mut nb_shapes: Vec<(u8, u8, u32, usize, f32)> = Vec::new();
         let mut pos = 14usize;
         for tk in 0..ntrk {
             if pos + 8 > b.len() || &b[pos..pos + 4] != b"MTrk" {
@@ -911,6 +1028,42 @@ impl Pattern {
                                             });
                                         }
                                     }
+                                }
+                            } else if let Some(rest) = txt.strip_prefix("slooper-npbc") {
+                                // v264 (card t_0dc36e26): deferred per-point
+                                // curvatures — <ch>:<pitch>:<start>:<pt-i>,<c>x1000;
+                                // applied AFTER the npb links below. Tested
+                                // BEFORE `slooper-npb` — that prefix would
+                                // otherwise swallow it.
+                                for g in rest.split_whitespace() {
+                                    let f: Vec<&str> = g.splitn(4, ':').collect();
+                                    if f.len() != 4 {
+                                        continue;
+                                    }
+                                    let (Ok(ch), Ok(pitch), Ok(start)) = (
+                                        f[0].parse::<u8>(),
+                                        f[1].parse::<u8>(),
+                                        f[2].parse::<u32>(),
+                                    ) else {
+                                        continue;
+                                    };
+                                    let mut pv = f[3].split(',');
+                                    let (pi, cv) = match (pv.next(), pv.next()) {
+                                        (Some(a), Some(b)) => {
+                                            match (a.parse::<usize>(), b.parse::<i32>()) {
+                                                (Ok(pi), Ok(cv)) => (pi, cv),
+                                                _ => continue,
+                                            }
+                                        }
+                                        _ => continue,
+                                    };
+                                    nb_shapes.push((
+                                        ch & 0xF,
+                                        pitch & 0x7F,
+                                        start,
+                                        pi,
+                                        cv as f32 / 1000.0,
+                                    ));
                                 }
                             } else if let Some(rest) = txt.strip_prefix("slooper-npb") {
                                 // v101 (pb-2): in-roll per-note pitch curves.
@@ -1101,6 +1254,22 @@ impl Pattern {
                 .find(|n| n.ch == ch && n.note == pitch && n.start == start && n.bend.is_none())
             {
                 n.bend = Some(idx);
+            }
+        }
+        // v264 (card t_0dc36e26): apply the deferred per-point CURVATUREs
+        // (slooper-npbc). The file's baked 0xE lane already SOUNDS them
+        // (save bakes after shaping); this informs the EDITOR so the
+        // strip re-reads the saved types. Same author key as the links;
+        // a shape for a point that sanitize dropped simply lands nowhere.
+        for &(ch, pitch, start, pi, c) in nb_shapes.iter() {
+            for &(lch, lpitch, lstart, lidx) in nb_links.iter() {
+                if lch == ch && lpitch == pitch && lstart == start {
+                    if let Some(nb) = pat.note_bends.get_mut(lidx as usize) {
+                        if let Some(p) = nb.pts.get_mut(pi) {
+                            p.c = Some(c.clamp(-1.0, 1.0));
+                        }
+                    }
+                }
             }
         }
         // v52 R6: file finalization — an editable meta layer is
@@ -1551,10 +1720,10 @@ mod tests {
         let mut i = 0;
         while i + 1 < c.pts.len() {
             let (a, b) = (c.pts[i], c.pts[i + 1]);
-            let lo = a.1.min(b.1);
-            let hi = a.1.max(b.1);
+            let lo = a.cents.min(b.cents);
+            let hi = a.cents.max(b.cents);
             for k in 0..=40 {
-                let t = a.0 + (b.0 - a.0) * k as f32 / 40.0;
+                let t = a.t + (b.t - a.t) * k as f32 / 40.0;
                 let v = c.cents_at(t);
                 assert!(
                     v >= lo - 1e-3 && v <= hi + 1e-3,
@@ -1565,7 +1734,7 @@ mod tests {
         }
         // Control points are hit EXACTLY (a curve must render as drawn).
         for p in &c.pts {
-            assert!((c.cents_at(p.0) - p.1).abs() < 1e-3);
+            assert!((c.cents_at(p.t) - p.cents).abs() < 1e-3);
         }
     }
 
@@ -1579,11 +1748,11 @@ mod tests {
         let c = NoteBend::new(pts);
         assert!(c.pts.len() <= NB_MAX_PTS, "cap enforced");
         for w in c.pts.windows(2) {
-            assert!(w[0].0 < w[1].0, "strictly increasing t: {:?}", c.pts);
+            assert!(w[0].t < w[1].t, "strictly increasing t: {:?}", c.pts);
         }
         for p in &c.pts {
-            assert!(p.0 >= 0.0 && p.0 <= 1.0, "t clamped");
-            assert!(p.1 >= -NB_MAX_CENTS && p.1 <= NB_MAX_CENTS, "cents clamped");
+            assert!(p.t >= 0.0 && p.t <= 1.0, "t clamped");
+            assert!(p.cents >= -NB_MAX_CENTS && p.cents <= NB_MAX_CENTS, "cents clamped");
         }
         // Empty curve = no bend, no panic.
         assert_eq!(NoteBend::default().cents_at(0.5), 0.0);
@@ -1737,16 +1906,16 @@ mod tests {
         assert!(p.notes[0].bend.is_some(), "owning note gained the curve");
         let c = &p.note_bends[p.notes[0].bend.unwrap() as usize];
         assert_eq!(c.pts.len(), 2, "curve-0 seg -> linear 2-pt curve");
-        assert!((c.pts[0].0 - 20.0 / 240.0).abs() < 1e-4);
-        assert!((c.pts[0].1 - 0.0).abs() < 0.5);
-        assert!((c.pts[1].0 - 220.0 / 240.0).abs() < 1e-4);
-        assert!((c.pts[1].1 - 500.0).abs() < 0.5, "cents = st x100");
+        assert!((c.pts[0].t - 20.0 / 240.0).abs() < 1e-4);
+        assert!((c.pts[0].cents - 0.0).abs() < 0.5);
+        assert!((c.pts[1].t - 220.0 / 240.0).abs() < 1e-4);
+        assert!((c.pts[1].cents - 500.0).abs() < 0.5, "cents = st x100");
         // Warped owned seg -> 3 pts carrying the warp's extra midpoint.
         assert!(p.notes[1].bend.is_some(), "warped seg migrated too");
         let cw = &p.note_bends[p.notes[1].bend.unwrap() as usize];
         assert_eq!(cw.pts.len(), 3, "curve-100 warp adds a midpoint");
-        assert!((cw.pts[1].0 - 0.5).abs() < 1e-4, "midpoint at mid tick");
-        assert!((cw.pts[1].1 - 750.0).abs() < 1.0, "warped value at midpoint (s=.5 -> sp=.75)");
+        assert!((cw.pts[1].t - 0.5).abs() < 1e-4, "midpoint at mid tick");
+        assert!((cw.pts[1].cents - 750.0).abs() < 1.0, "warped value at midpoint (s=.5 -> sp=.75)");
         // The WARP really bulges: linear would sit at 500 cents there.
         assert!((cw.cents_at(0.5) - 500.0).abs() > 50.0, "warp shape survives, not flattened");
         // Idempotent: second run is a no-op (no owner-less segs match).
@@ -1843,8 +2012,8 @@ mod tests {
         let orig = &p.note_bends[0];
         assert_eq!(c.pts.len(), orig.pts.len());
         for (a, b) in c.pts.iter().zip(orig.pts.iter()) {
-            assert!((a.0 - b.0).abs() <= 0.0005, "t resolution 1/1000");
-            assert!((a.1 - b.1).abs() <= 0.011, "cents resolution 1/100");
+            assert!((a.t - b.t).abs() <= 0.0005, "t resolution 1/1000");
+            assert!((a.cents - b.cents).abs() <= 0.011, "cents resolution 1/100");
         }
         let n55 = q.notes.iter().find(|n| n.note == 55).unwrap();
         let n57 = q.notes.iter().find(|n| n.note == 57).unwrap();
@@ -2023,8 +2192,8 @@ mod tests {
         let i = p.notes[0].bend.expect("owned seg became a curve");
         let nb = &p.note_bends[i as usize];
         assert_eq!(nb.pts.len(), 2);
-        assert_eq!(nb.pts[0], (0.0, 0.0));
-        assert_eq!(nb.pts[1], (1.0, 600.0), "curve cents == old seg x100, bit-exact");
+        assert_eq!(nb.pts[0], NBPt::plain(0.0, 0.0));
+        assert_eq!(nb.pts[1], NBPt::plain(1.0, 600.0), "curve cents == old seg x100, bit-exact");
         // v167: the curve is the carrier.
         assert_eq!(p.curve_regions(), vec![(0, 480)], "curve owns its note window");
         assert_eq!(p.curve_demand_st(), 6, "RPN0 demand == widest curve (st)");
@@ -2226,5 +2395,119 @@ mod tests {
         assert!(p.curve_regions().is_empty(), "no notes, no regions");
         assert_eq!(p.curve_demand_st(), 0, "no curve, no RPN0 demand");
         assert_eq!(p.bake_bends_for_export(), p.bends, "curve-free: export lane == audible lane");
+    }
+
+    /// v265 (card t_0dc36e26): per-point curvature — the all-unshaped path
+    /// stays the EXACT v105 PCHIP, a shaped segment interpolates through
+    /// the shared `automation::warp` (wiring asserted against the one
+    /// function; the c=0 preset reproduces the straight line), sanitize
+    /// clamps c, and the |cents| bound holds in both modes.
+    #[test]
+    fn v265_nb_cents_at_pchip_exact_and_warp_wired() {
+        use crate::automation::warp;
+        let unshaped = NoteBend::new(vec![(0.0f32, -1200.0f32), (0.5, 0.0), (1.0, 1200.0)]);
+        assert!(!unshaped.shaped(), "plain tuples = unshaped (v105 corpus)");
+        // Equally-spaced symmetric PCHIP runs straight through:
+        assert!(
+            (unshaped.cents_at(0.25) + 600.0).abs() < 1e-3,
+            "PCHIP straight: {}",
+            unshaped.cents_at(0.25)
+        );
+        let nb = NoteBend {
+            pts: vec![
+                NBPt::plain(0.0, -1200.0),
+                NBPt::shaped(0.5, 0.0, 0.75),
+                NBPt::plain(1.0, 1200.0),
+            ],
+        };
+        assert!(nb.shaped());
+        let want = -1200.0 + 1200.0 * warp(0.75, 0.5);
+        let got = nb.cents_at(0.25);
+        assert!(
+            (got - want).abs() < 1e-3,
+            "shaped segment must interpolate via automation::warp: got {got} want {want}"
+        );
+        assert!((got + 600.0).abs() > 50.0, "shape must move the midpoint off the straight");
+        // The straight PRESET (c=0) reproduces the unshaped straight:
+        let straight = NoteBend {
+            pts: vec![
+                NBPt::plain(0.0, -1200.0),
+                NBPt::shaped(0.5, 0.0, 0.0),
+                NBPt::plain(1.0, 1200.0),
+            ],
+        };
+        assert!((straight.cents_at(0.25) + 600.0).abs() < 1e-3, "c=0 == straight");
+        // Hold-last survives shaping; bound stays exact (both modes):
+        assert!((nb.cents_at(2.0) - 1200.0).abs() < 1e-6);
+        assert!((nb.max_cents_abs() - 1200.0).abs() < 1e-6);
+        assert!((unshaped.max_cents_abs() - 1200.0).abs() < 1e-6);
+        // sanitize clamps the amount range:
+        let mut wild = NoteBend {
+            pts: vec![NBPt::shaped(0.0, 0.0, 0.0), NBPt::shaped(1.0, 500.0, 5.0)],
+        };
+        wild.sanitize();
+        assert_eq!(wild.pts[1].c, Some(1.0), "c clamped to +-1");
+    }
+
+    /// v265 (card t_0dc36e26): shapes persist through the ADDITIVE
+    /// `slooper-npbc` meta — round-trip exact, unshaped curves write no
+    /// extra record (older builds see byte-unchanged files), and the
+    /// audible export lane of a shaped curve actually SOUNDS the shape
+    /// (differs from the same curve unshaped).
+    #[test]
+    fn v265_nb_wire_shapes_roundtrip_and_additivity() {
+        let mk = |shape: Option<f32>| {
+            let mut p = Pattern::new(120);
+            p.note_bends.push(NoteBend {
+                pts: vec![
+                    NBPt::plain(0.0, 0.0),
+                    match shape {
+                        Some(c) => NBPt::shaped(0.5, -300.0, c),
+                        None => NBPt::plain(0.5, -300.0),
+                    },
+                    NBPt::plain(1.0, 600.0),
+                ],
+            });
+            p.notes.push(Note {
+                ch: 0,
+                note: 60,
+                vel: 100,
+                press: 0,
+                start: 0,
+                len: 240,
+                bend: Some(0),
+            });
+            p
+        };
+        let tmp = std::env::temp_dir();
+        let f = tmp.join(format!("sp-v265rt-{}.mid", std::process::id()));
+        // Unshaped file carries NO extra meta (old-reader byte law):
+        let p0 = mk(None);
+        p0.save_mid(&f).unwrap();
+        let bytes0 = std::fs::read(&f).unwrap();
+        assert!(
+            !bytes0.windows(b"slooper-npbc".len()).any(|w| w == b"slooper-npbc"),
+            "unshaped curve must write no npbc record"
+        );
+        // Shaped file round-trips the shapes:
+        let p1 = mk(Some(0.75));
+        let lane_shaped = p1.bake_bends_for_export();
+        p1.save_mid(&f).unwrap();
+        let bytes1 = std::fs::read(&f).unwrap();
+        assert!(
+            bytes1.windows(b"slooper-npbc".len()).any(|w| w == b"slooper-npbc"),
+            "shaped curve must write the npbc record"
+        );
+        let q = Pattern::load_mid(&f).unwrap();
+        std::fs::remove_file(&f).ok();
+        let qi = q.notes[0].bend.expect("curve re-linked");
+        let qnb = &q.note_bends[qi as usize];
+        assert_eq!(qnb.pts.len(), 3);
+        assert_eq!(qnb.pts[1].c, Some(0.75), "shape exact at 1/1000 wire resolution");
+        assert!(qnb.pts[0].c.is_none() && qnb.pts[2].c.is_none(), "unshaped stay None");
+        assert!((qnb.cents_at(0.25) - mk(Some(0.75)).note_bends[0].cents_at(0.25)).abs() < 0.02);
+        // The EXPORT lane sounds the shape (it differs from unshaped):
+        let lane_plain = mk(None).bake_bends_for_export();
+        assert_ne!(lane_shaped, lane_plain, "shape must reach the audible bake");
     }
 }
