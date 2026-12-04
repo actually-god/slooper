@@ -3723,9 +3723,6 @@ fn open_v3(
         let vendor = pinfo.map(|i| i.vendor).unwrap_or_default();
         note_instantiated(path, VstKind::V3, plugin_name(path), vendor, instrument);
     }
-    plugin
-        .start_processing()
-        .map_err(|e| format!("start: {e}"))?;
     // v261 (card t_4f016777, docs/SIDECHAIN.md § HOST SC BUS): detect a
     // SideChain INPUT bus (official busType 1) and OPT INTO it — real SC
     // plugins ship the bus inactive; the key signal must be requested.
@@ -3750,6 +3747,9 @@ fn open_v3(
             }
         }
     }
+    plugin
+        .start_processing()
+        .map_err(|e| format!("start: {e}"))?;
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
     let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
