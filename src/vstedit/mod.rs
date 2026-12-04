@@ -47,12 +47,12 @@ pub use win32::*;
 /// ALREADY live (the CLAP spec hosts the gui on the live instance — there
 /// is no CLAP shadow), so the req carries the `GuiCtl` control plane, the
 /// per-entry plugin→host sink, and the chain's shared parameter cells.
-pub struct ClapEditorReq {
+pub(crate) struct ClapEditorReq {
     pub path: String,
     /// v85 naming rule: the editor title carries the plugin identity.
     pub title: String,
     pub gui: crate::claphost::GuiCtl,
-    pub host_slot: std::sync::Arc<crate::claphost::HostSlot>,
+    pub(crate) host_slot: std::sync::Arc<crate::claphost::HostSlot>,
     pub cells: std::sync::Arc<crate::vsthost::VstParams>,
     pub ncell: usize,
 }

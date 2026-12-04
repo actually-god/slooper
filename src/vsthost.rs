@@ -3313,7 +3313,7 @@ pub fn probe_editor(path: &Path, kind: VstKind, plugin_id: Option<&str>) -> Edit
         .env("SLOOPER_EDITOR_PROBE_PATH", path)
         .env(
             "SLOOPER_EDITOR_PROBE_ID",
-            plugin_id.unwrap_or_default().to_string(),
+            plugin_id.unwrap_or_default(),
         )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
