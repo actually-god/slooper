@@ -49,13 +49,23 @@ pub struct Node {
     pub t: i64,
     pub v: f32,
     /// v27: CURVATURE of the segment LEADING INTO this node (from the
-    /// previous one), one continuous value in −1..=1 — a continuous
-    /// curvature dial instead of a mode menu:
+    /// previous one), one continuous value in −1..=1 — the ONE stored
+    /// curvature truth every widget edits:
     /// * `0`  — straight line,
     /// * `+`  — fast away from the previous node, SOFT ARRIVAL here
     ///   (c = +1 is the old `Slow` cubic exactly),
     /// * `−`  — soft away from the previous node, RUSHING ARRIVAL here
     ///   (c = −1 is the old `Fast` cubic exactly).
+    ///
+    /// v264 (card t_0dc36e26) AMENDS the v27 ruling "a continuous dial
+    /// INSTEAD OF A MODE MENU": users want a discrete curve TYPE as well
+    /// as the amount. The storage stays this single continuous value —
+    /// the bottom strip of the automation manager (and the piano-roll
+    /// point strip) offers the named [`CURVE_TYPES`] presets at EXACTLY
+    /// the c values above, the double-click cycles the same three, and
+    /// the wheel over a node — hover, or HOLDING it — edits the amount
+    /// live (0.1 per notch, clamp −1..=1). The menu overrules v27's
+    /// "no menu" wording, never the storage model.
     #[serde(default, skip_serializing_if = "is_zero_c")]
     pub c: f32,
 }
@@ -209,6 +219,34 @@ pub fn warp(c: f32, u: f32) -> f32 {
     } else {
         // ease-in family: creeping away, rushing into the node.
         u.powf(1.0 - 2.0 * c)
+    }
+}
+
+/// v264 (card t_0dc36e26): the named curve TYPE law for per-node
+/// curvature. Each type IS its `Node::c` value — the bottom strips of
+/// the automation manager and the piano roll offer these buttons, the
+/// canvas double-click cycles through exactly them, and the wheel
+/// (hover or hold over the node) then edits the AMOUNT live. Keeping
+/// one value home means a pin, a status echo and a button can never
+/// disagree about what "settle" means.
+pub const CURVE_TYPES: [(&str, f32); 3] = [
+    // straight segment (amount 0)
+    ("straight", 0.0),
+    // ease-out: rushes away, soft arrival (a strong but not extreme +c)
+    ("settle", 0.75),
+    // ease-in: eases away, rushing arrival
+    ("rush", -0.75),
+];
+
+/// Shape WORD for a curvature value — one home for the double-click
+/// echo, the type strip highlight and the status lines.
+pub fn shape_word(c: f32) -> &'static str {
+    if c.abs() < 1e-6 {
+        "straight"
+    } else if c > 0.0 {
+        "settle"
+    } else {
+        "rush"
     }
 }
 
