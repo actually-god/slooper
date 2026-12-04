@@ -2823,6 +2823,13 @@ pub struct App {
     /// 1000 = idle safety net). Observation seam for the heartbeat pins.
     /// v257 (card t_554e161c): + 50 = unfocused background tier.
     paint_tick_ms: u64,
+    /// v258 (card t_a21b9228): last `Engine::audio_activity` value seen by
+    /// the paint-tier decision; movement since then = live audio.
+    meter_act_seen: u64,
+    /// v258: when audio/editor activity last justified the smooth tier;
+    /// the tier holds briefly after so meter decay and one-shot chrome
+    /// updates land in the same smooth pass.
+    live_tail: Option<std::time::Instant>,
 }
 
 
@@ -3552,6 +3559,8 @@ impl App {
             midi_log: VecDeque::with_capacity(300),
             peak_disp: 0.0,
             paint_tick_ms: 0,
+            meter_act_seen: 0,
+            live_tail: None,
         }
     }
 
@@ -22548,15 +22557,49 @@ impl eframe::App for App {
             || self.backend.engine.preview_active()
             || self.backend.engine.audition_active()
             || (0..MAX_LOOPS).any(|t| self.backend.engine.rec_state_of(t) == TR_REC);
+        // v258 (card t_a21b9228): the v251 predicate only knew the four
+        // ENGINE activities; states that are OBSERVABLY moving without
+        // them fell to the 1 s backstop and read as recurring ~0.5 s
+        // freezes (user report, measured as flat 983 ms frame gaps while
+        // the master meter was live). Extend the wake-source coverage:
+        // audio movement (RT bumps `audio_activity` per audible block —
+        // monitoring / external playback / jamming), an OPEN plugin
+        // editor (its chrome + persist echo update per frame), and a
+        // short post-activity tail so meter decay and one-shot chrome
+        // updates ride the same smooth pass. Silence without editors
+        // still idles at the 1 s safety net (v251's CPU goal survives).
+        let act = self.backend.engine.audio_activity();
+        let audio_live = act != self.meter_act_seen;
+        self.meter_act_seen = act;
+        if active
+            || audio_live
+            || !self.fx_vst_editors.is_empty()
+            || !self.vst_editors.is_empty()
+        {
+            self.live_tail = Some(std::time::Instant::now());
+        }
+        let active = active
+            || audio_live
+            || !self.fx_vst_editors.is_empty()
+            || !self.vst_editors.is_empty()
+            || self
+                .live_tail
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
         // v257 (card t_554e161c): focus arrives through egui's viewport info
         // (egui-winit sets ViewportInfo.focused from WindowEvent::Focused —
         // same seam the rack focus-edge read uses); the master-peak atomic
-        // says audio is flowing even when the transport is stopped.
+        // says audio is flowing even when the transport is stopped. The
+        // v258 wake-source extension feeds `active`; the tier LAW stays
+        // v257's pure function.
         let focused = ctx.input(|i| i.viewport().focused);
         let scene_live =
             f32::from_bits(self.backend.peak.load(Ordering::Relaxed)) > 1e-4;
         self.paint_tick_ms = paint_tier_ms(active, scene_live, focused);
         ctx.request_repaint_after(std::time::Duration::from_millis(self.paint_tick_ms));
+        // v258 (card t_a21b9228): frame-gap recorder (SLOOPER_FRAMELOG=
+        // <path>): one CSV row per frame — gap/logic/ui/tail ms. No-op
+        // when the env var is unset; never influences scheduling.
+        crate::frametime::logic_in(active, self.paint_tick_ms);
 
         // v107: MCP server — hot start/stop pair + drain of the command
         // queue onto the UI thread (docs/MCP-DESIGN.md D3). Worker threads
@@ -22760,6 +22803,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+        // v258: ui-hook duration stamp for the frame recorder.
+        let _m = crate::frametime::ui_mark_pair();
         self.ui_root(ui);
     }
 }
@@ -84474,6 +84519,10 @@ mod tests {
              pumps its retire/watchdog at 10 Hz)"
         );
         eng.stop_audition();
+        // v258 CONTRACT CHANGE (retarget): the fast tier now outlives the
+        // activity by a decay tail (meter smoothness); age the tail to
+        // "elapsed" instead of sleeping, then the backstop must return.
+        app.live_tail = Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
         v251_logic_pass(&mut app, &ctx);
         assert_eq!(app.paint_tick_ms, 1000, "back to the safety net once silent");
     }
@@ -85783,6 +85832,137 @@ mod tests {
         );
     }
 
+    // ── v258 (card t_a21b9228): observable-activity paint tier ────────────
+    //
+    // User report: "the GUI freezes every few seconds for about half a
+    // second." Measured (SLOOPER_FRAMELOG seam, desktop slot @ 316922f):
+    // with the audio engine live but the transport parked, frame gaps
+    // form a flat ~983 ms line — the v251 idle backstop only yields to
+    // the four ENGINE activities (transport/preview/audition/rec), so
+    // every state that is OBSERVABLY moving without them updates at
+    // 1 fps: a live master meter (monitoring, external playback,
+    // jamming with no transport) and an open plugin editor's chrome.
+    // These pins lock the WAKE-SOURCE COVERAGE (the root cause), not a
+    // raised tick interval: silence with no editors must still idle at
+    // the 1 s safety net (v251's CPU goal survives).
+
+    #[test]
+    fn v258_meter_activity_keeps_fast_tier() {
+        let mut app = headless_app("v258act");
+        let ctx = egui::Context::default();
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 1000,
+            "baseline: a silent UI with no editors idles at the backstop"
+        );
+        // One audible master block lands (the RT bumps the same counter).
+        app.backend.engine.bump_audio_activity();
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 20,
+            "meter movement must keep the smooth tier — a 1 s UI refresh \
+             while the master meter is live is the reported freeze"
+        );
+    }
+
+    #[test]
+    fn v258_audio_tail_decays_to_backstop() {
+        let mut app = headless_app("v258tail");
+        let ctx = egui::Context::default();
+        app.backend.engine.bump_audio_activity();
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(app.paint_tick_ms, 20, "audio movement → fast tier");
+        // The SECOND pass sees no counter movement: only the decay tail
+        // can still hold the fast tier here (this is what keeps meter
+        // decay smooth right after the last audible block).
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 20,
+            "the decay tail (not counter movement) must still hold the fast tier"
+        );
+        // Once audio stops moving AND the decay tail has elapsed, the
+        // safety net must return (measured via the seam, no sleeping).
+        app.live_tail = Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 1000,
+            "silence after the tail returns to the 1 s safety net"
+        );
+    }
+
+    #[test]
+    fn v258_editor_open_keeps_fast_tier() {
+        // Real plugin editor (SLOOPER_VST_SMOKE=1 + X11 + wolf-shaper, the
+        // v12/v102 contract): an OPEN editor must hold the smooth tier —
+        // its chrome (slot geometry, persist echo) updates per frame.
+        if std::env::var("SLOOPER_VST_SMOKE").unwrap_or_default() != "1"
+            || std::env::var("DISPLAY").is_err()
+        {
+            eprintln!("skip: SLOOPER_VST_SMOKE=1 + DISPLAY required");
+            return;
+        }
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).expect("HOME");
+        let path = home.join(".vst3/wolf-shaper.vst3");
+        if !path.exists() {
+            eprintln!("skip: no {}", path.display());
+            return;
+        }
+        let mut app = headless_app("v258ed");
+        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::V3, 48_000, None)
+            .expect("wolf-shaper loads");
+        let entry = &load.entry;
+        assert!(entry.has_editor());
+        let win = entry
+            .open_vst3_editor(48_000, entry.name())
+            .expect("shadow editor opens");
+        let mut waited = 0u32;
+        while !win.painted() && !win.is_closed() && waited < 8_000 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            waited += 100;
+        }
+        assert!(win.painted(), "editor never painted ({waited} ms)");
+        app.vst_editors.insert(0, win);
+        let ctx = egui::Context::default();
+        v251_logic_pass(&mut app, &ctx);
+        let paint = app.paint_tick_ms;
+        if let Some(mut w) = app.vst_editors.remove(&0) {
+            w.close();
+        }
+        assert_eq!(
+            paint, 20,
+            "an open plugin editor must hold the smooth tier while it is open"
+        );
+    }
+
+    /// The producer side: the RT tick must bump `audio_activity` behind
+    /// the audible-floor guard (behavioral pins bump via the seam, so
+    /// only a source pin catches a missing/buried live bump — v251
+    /// worker-ping doctrine, incl. the active-line scan: a commented
+    /// bump must not count).
+    #[test]
+    fn v258_rt_bump_source_pin() {
+        let src = include_str!("audio/mod.rs");
+        // RT-specific access path only (`self.engine.audio_activity…`
+        // from Proc): the bare `self.audio_activity…` form is ALSO the
+        // test-seam body (self = Engine) and would satisfy this pin
+        // vacuously — the v23 "unique call-site marker" trap, re-armed
+        // against my own seam by the S4 sabotage run.
+        let hits: usize = src
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//")
+                    && !t.starts_with("///")
+                    && l.contains("engine.audio_activity.fetch_add(1")
+            })
+            .count();
+        assert!(
+            hits >= 1,
+            "RT tick must bump audio_activity on audible blocks (live wake source)"
+        );
+    }
+
+
     // ---- v257 (card t_554e161c): tabbed-out background paint tier ----
     //
     // The user report: with the window unfocused the UI crawled at ~1 fps —
@@ -85840,6 +86020,11 @@ mod tests {
         );
         // Unfocused + transport OFF + silent: back to the 1 s safety net.
         app.backend.engine.set_transport(false);
+        // v258 CONTRACT CHANGE (retarget, card t_a21b9228): the smooth tier
+        // now outlives the last activity by a decay tail (meter smoothness);
+        // age the tail to "elapsed" instead of sleeping, then the backstop
+        // must return (same pattern as the v251 tail-pin retarget).
+        app.live_tail = Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
         v251_logic_pass(&mut app, &ctx);
         assert_eq!(
             app.paint_tick_ms, 1000,
