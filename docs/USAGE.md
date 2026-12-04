@@ -493,6 +493,10 @@ the note body, no separate lane to discover:
   (up to 16 points, ±2 octaves of deflection) — drag a dot; **Shift**
   snaps its time to the grid, **Ctrl** snaps its pitch to 100-cent
   steps. **Alt + Z** + drag warps the whole curve's magnitude at once.
+  Grab a dot and a **curve type** selector (straight / settle / rush)
+  pops up at the window's bottom, and the **wheel over the dot** —
+  hovering it or HOLDING it — bends its **curvature amount** ±0.1 per
+  notch (same law as the automation manager's nodes).
 - **Clear**: **Shift + right-click** clears just the curve and keeps
   the note (the note's right-click menu offers the same).
 - **You hear what you drew**: every commit bakes the curve and
