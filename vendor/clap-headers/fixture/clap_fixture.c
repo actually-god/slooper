@@ -185,12 +185,19 @@ static void fx_apply_param(const clap_plugin_t *p, const clap_event_param_value_
       // clap_host_gui::closed (was_destroyed = false: the HOST still
       // owns the gui here; the pump must hide+destroy exactly once).
       f->close_reported = true;
+      /* value >= 0.75 simulates the OTHER closed() polarity: the plugin
+         destroyed its own gui first and the host must NOT destroy twice. */
+      bool gone = v->value >= 0.75;
       const clap_host_gui_t *hg = NULL;
       if (f->host && f->host->get_extension)
          hg = (const clap_host_gui_t *)f->host->get_extension(f->host, CLAP_EXT_GUI);
       if (hg && hg->closed) {
-         hg->closed(f->host, false);
-         gui_log(f, "host-close 1");
+         if (gone) {
+            f->gui_created = false; /* simulate self-destruction (leak) */
+            gui_log(f, "self-destroy");
+         }
+         hg->closed(f->host, gone);
+         gui_log(f, gone ? "host-close 2" : "host-close 1");
       } else {
          gui_log(f, "host-close NO-SINK");
       }

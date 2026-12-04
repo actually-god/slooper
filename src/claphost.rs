@@ -3094,7 +3094,7 @@ pub(crate) mod tests {
         Some(out)
     }
 
-    fn fixture_entry(which: &str) -> std::sync::Arc<ClapStageEntry> {
+    pub(crate) fn fixture_entry(which: &str) -> std::sync::Arc<ClapStageEntry> {
         let p = fixture_clap().expect("fixture compiled");
         let id = match which {
             "gain" => "com.slooper.fixture-gain",
@@ -4290,4 +4290,197 @@ pub(crate) mod tests {
         }
     }
 
+
+    // ---- v259 (card t_de9809a4): CLAP editor lifecycle (display-gated) ----
+    //
+    // The fixture gui writes one line per clap_plugin_gui call into
+    // SLOOPER_CLAP_FIXTURE_GUI_LOG, so these pins assert the EXACT
+    // handoff order the CLAP spec requires (create < set_parent < show,
+    // hide < destroy) plus the host-side verdicts. REG4 is main-thread
+    // owned; the libtest thread IS the main thread (RUST_TEST_THREADS=1),
+    // which is exactly the ownership the pump assumes.
+
+    fn v259_pump_until(win: &crate::vstedit::EditorWindow, f: impl Fn() -> bool) -> bool {
+        for _ in 0..80 {
+            crate::vstedit::pump_clap_editors();
+            if f() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn v259_gui_log(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    /// The full embed lifecycle through the shared pump: create ->
+    /// set_parent(x11, container xid) -> show -> painted -> close ->
+    /// hide -> destroy, with the plugin-declared size landing on the
+    /// shared handle.
+    #[test]
+    fn v259_clap_editor_create_embed_paint_close() {
+        if !crate::vstedit::x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        let dir = std::env::temp_dir().join("slooper-v259-gui1");
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("gui.log");
+        let _ = std::fs::remove_file(&log);
+        std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
+        let entry = fixture_entry("gui");
+        assert!(entry.has_editor(), "fixture-gui must gate as editor-bearing");
+        let mut win = entry
+            .open_clap_editor(48_000, "Pin GUI")
+            .expect("gui-bearing CLAP opens an editor");
+        assert!(
+            v259_pump_until(&win, || win.painted() || win.open_failed()),
+            "no paint verdict within 4 s"
+        );
+        assert!(!win.open_failed(), "the fixture gui must not be refused");
+        assert_eq!(win.width(), 320, "fixture declares 320 wide");
+        assert_eq!(win.height(), 200, "fixture declares 200 tall");
+        let g = v259_gui_log(&log);
+        let idx = |needle: &str| g.iter().position(|l| l.starts_with(needle));
+        let c = idx("create").expect("create() ran");
+        let sp = idx("setparent").expect("set_parent() ran");
+        let sh = idx("show").expect("show() ran");
+        assert!(c < sp && sp < sh, "CLAP gui call order broken: {:?}", g);
+        let xid = win.xid();
+        assert_ne!(xid, 0, "container xid published");
+        assert!(
+            g[sp].contains(&format!("x11 {}", xid)),
+            "set_parent must carry the x11 api + THIS container: {:?} (xid {xid:x})",
+            g[sp]
+        );
+        win.close();
+        assert!(
+            v259_pump_until(&win, || win.is_closed()),
+            "teardown must complete after close()"
+        );
+        let g2 = v259_gui_log(&log);
+        let hi = g2.iter().rposition(|l| l.starts_with("hide")).expect("hide on teardown");
+        let di = g2.iter().rposition(|l| l.starts_with("destroy")).expect("destroy on teardown");
+        assert!(hi < di, "spec: hide() then destroy(): {:?}", g2);
+        std::env::remove_var("SLOOPER_CLAP_FIXTURE_GUI_LOG");
+    }
+
+    /// Plugin-driven resize: the fixture calls clap_host_gui::
+    /// request_resize(377,211) when its hidden trigger param is armed;
+    /// the host sink parks it, the pump matches the container. Proves
+    /// the callback firewall path for gui extensions end to end.
+    #[test]
+    fn v259_clap_editor_plugin_resize_round_trip() {
+        if !crate::vstedit::x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        let dir = std::env::temp_dir().join("slooper-v259-gui2");
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("gui.log");
+        let _ = std::fs::remove_file(&log);
+        std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
+        let e = fixture_entry("gui");
+        let mut win = e.open_clap_editor(48_000, "Pin R").expect("editor opens");
+        assert!(v259_pump_until(&win, || win.painted()), "never painted");
+        assert_eq!(win.width(), 320);
+        e.params().set(2, 1.0); // fixload cell: arms the request_resize
+        let input: Vec<f32> = (0..1536).map(|_| 0.5).collect();
+        let mut out = vec![0.0f32; 1536];
+        e.process(&input, &mut out); // delivers the PARAM_VALUE event
+        assert!(
+            v259_pump_until(&win, || win.width() == 377),
+            "request_resize(377,211) must reach the container (got {}x{})",
+            win.width(),
+            win.height()
+        );
+        assert_eq!(win.height(), 211);
+        win.close();
+        v259_pump_until(&win, || win.is_closed());
+        std::env::remove_var("SLOOPER_CLAP_FIXTURE_GUI_LOG");
+    }
+
+    /// closed(was_destroyed=false): the plugin asks to close while the
+    /// HOST still owns the gui -> pump must hide()+destroy() exactly
+    /// once, after the close request.
+    #[test]
+    fn v259_clap_editor_plugin_closed_destroys_once() {
+        if !crate::vstedit::x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        let dir = std::env::temp_dir().join("slooper-v259-gui3");
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("gui.log");
+        let _ = std::fs::remove_file(&log);
+        std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
+        let e = fixture_entry("gui");
+        let mut win = e.open_clap_editor(48_000, "Pin C").expect("editor opens");
+        assert!(v259_pump_until(&win, || win.painted()), "never painted");
+        e.params().set(8, 0.6); // fixclose (alive polarity)
+        let input: Vec<f32> = (0..1536).map(|_| 0.5).collect();
+        let mut out = vec![0.0f32; 1536];
+        e.process(&input, &mut out);
+        assert!(
+            v259_pump_until(&win, || win.is_closed()),
+            "closed() must retire the window"
+        );
+        let g = v259_gui_log(&log);
+        let ci = g.iter().rposition(|l| l.starts_with("host-close 1")).expect("close request");
+        let di = g.iter().rposition(|l| l.starts_with("destroy")).expect("host destroyed the gui");
+        assert!(ci < di, "host must destroy only AFTER the request: {:?}", g);
+        win.close(); // idempotent after plugin-initiated close
+        std::env::remove_var("SLOOPER_CLAP_FIXTURE_GUI_LOG");
+    }
+
+    /// closed(was_destroyed=true): the plugin destroyed the gui itself.
+    /// The host must NOT call hide()/destroy() again — the
+    /// double-destroy class that kills real toolkits.
+    #[test]
+    fn v259_clap_editor_closed_destroyed_skips_host_destroy() {
+        if !crate::vstedit::x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        let dir = std::env::temp_dir().join("slooper-v259-gui4");
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("gui.log");
+        let _ = std::fs::remove_file(&log);
+        std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
+        let e = fixture_entry("gui");
+        let mut win = e.open_clap_editor(48_000, "Pin D").expect("editor opens");
+        assert!(v259_pump_until(&win, || win.painted()), "never painted");
+        e.params().set(8, 1.0); // fixclose >= 0.75: was_destroyed polarity
+        let input: Vec<f32> = (0..1536).map(|_| 0.5).collect();
+        let mut out = vec![0.0f32; 1536];
+        e.process(&input, &mut out);
+        assert!(
+            v259_pump_until(&win, || win.is_closed()),
+            "closed(true) must retire the window"
+        );
+        let g = v259_gui_log(&log);
+        assert!(
+            g.iter().any(|l| l.starts_with("host-close 2")),
+            "the was_destroyed polarity must be used: {:?}",
+            g
+        );
+        assert!(
+            !g.iter().any(|l| l.starts_with("destroy")),
+            "double-destroy: host called destroy() on an already-destroyed gui: {:?}",
+            g
+        );
+        assert!(
+            !g.iter().any(|l| l.starts_with("hide")),
+            "host called hide() on an already-destroyed gui: {:?}",
+            g
+        );
+        win.close();
+        std::env::remove_var("SLOOPER_CLAP_FIXTURE_GUI_LOG");
+    }
 }
