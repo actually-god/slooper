@@ -127,7 +127,7 @@ Recipe (the GUI installer's PureBasic stub deadlocks under wine — skip it):
    `MSVCP140_CODECVT_IDS.dll`).
 4. `yabridgectl add ~/AudioFOSS/arturia/win64 && yabridgectl sync`
    (flat directory so slooper's VST2 scan finds the wrapper).
-5. `WINELOADER=~ Tools/winege/bin/wine64` must be in the host's environment
+5. `WINELOADER=~/Tools/winege/bin/wine64` must be in the host's environment
    (set via `~/.config/environment.d/yabridge-wine.conf`).
 
 AL V is a synth **with an audio input** — the VST2 probe must read

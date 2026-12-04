@@ -52,6 +52,8 @@ require an X11 display (XWayland counts).
 src/            application source (Rust 2021 edition)
   main.rs         entry point, window setup
   lib.rs          crate root (pub mods)
+  readme.rs       README human-header immutability guard (invariant #11:
+                  golden copy src/readme_human_header.golden.md + pin)
   audio/mod.rs    backend-neutral realtime DAW engine (Cmd/Evt channels);
                   the RT core is Proc::process_block (W4) — every audio
                   backend calls exactly that per block (jack: Linux,
@@ -62,6 +64,11 @@ src/            application source (Rust 2021 edition)
                   offline renders
   audio/jack.rs   Linux shim: JACK/PipeWire-JACK client (NO_START)
   audio/wasapi.rs Windows shim: WASAPI shared-mode, event-driven
+  audio/routing.rs
+                  v186 (MIX-RT-1): the track-routing graph core — per-track
+                  multi-destination edges fed by the mono pre-chain,
+                  post-trim tap (design authority: docs/MIXER-ROUTING.md,
+                  § 4 as amended by v253)
   arrange.rs      arrangement model: tracks → lanes → clips
                   (asset id + start sample + `cut` trim offset + `play_len`
                   — `play_len > avail` renders a silent extension);
@@ -90,6 +97,9 @@ src/            application source (Rust 2021 edition)
   synth_api.rs    the synth-script ABI contract — the ONE copy lives in
                   synths/ (compiled via #[path] + embedded via include_str!
                   from there; v149 single source, never recreate a src/ twin)
+  scriptbuild.rs  v248: shared build machinery for the bundled script
+                  compilations (fx effects + synth instruments compile in
+                  parallel on a cold tree)
   vsthost.rs      VST2/VST3 hosting: folder scan, block-based processing
                   (live RT 512-block queue + offline renders), parameter
                   relay via generation counter (VST2 via the patched
@@ -104,6 +114,11 @@ src/            application source (Rust 2021 edition)
                   pitch/bend/stretch as non-destructive per-asset edits
   meter.rs        peak/RMS meters + BS.1770-4 loudness + STFT spectrum
                   (feeds the MASTER OUT window)
+  wake.rs         v251: the ONE seam background threads use to wake the egui
+                  frame loop (replaced the unconditional 10 Hz repaint
+                  heartbeat; the paint-tier decisions read its pings)
+  frametime.rs    v258: opt-in inter-frame time recorder (SLOOPER_FRAMELOG)
+                  — the GUI stutter measurement seam
   crash.rs        Windows crash reporting: minidump + in-app report window
   vstedit/        VST2 + VST3 editor hosting, OS seam (W8a): mod.rs wires
                   cfg(unix)=x11.rs (the shipped X11 plug/replug container,
@@ -202,6 +217,12 @@ src/            application source (Rust 2021 edition)
   ports.rs        JACK port enumeration helpers
   quantize.rs     metronome grid math, content quantize, silence trim,
                   zero-crossing refinement + seam crossfade
+  tune.rs         v164: arbitrary N-EDO tuning core — one primitive maps a
+                  physical MIDI key to a sounding pitch (EDO key labels,
+                  per-note pitch-curve math ride it)
+  xfcurve.rs      v188 (SAMP-XF-1): sampler crossfade-curve model — the
+                  host-side source of truth for crossfade weight pairs
+                  (design authority: docs/SAMPLER-XFADE.md)
   samples808.rs   bundled TR-808 pack: WAVs embedded via include_bytes!,
                   seeded to $XDG_DATA_HOME/slooper/samples/808 on startup
                   (size-compare, so deletions self-heal); default rack folder
@@ -230,6 +251,14 @@ src/            application source (Rust 2021 edition)
                   table; native plugin editor windows are list/close-only
                   (opening stays a crash-guarded GUI action); every ack
                   echoes post-change geometry.
+  ui/coverage_audit.rs
+                  v173 (TS-027): whole-program hover + status-echo
+                  invariant harness (the program-wide coverage scan the
+                  narrow per-surface audits could not make)
+  ui/design_audit.rs
+                  v176 (ts-028): the design-language tripwire — a NEW
+                  literal color, numeric geometry const, or forked row
+                  painter fails CI until migrated to its token home
 synths/         bundled synth scripts (piano, sampler, drums, granular,
                 pad, fm, additive, pluck, tri_osc — 9 scripts, all seeded
                 + updated in place)
@@ -251,6 +280,8 @@ examples/       live dev probes run via `cargo run --example <name>`.
                 sinco_emu) — recoverable from git history if ever
                 wanted again; lore lives in the skill references.
                   examples/editor_smoke    VST2 editor paints (X11 smoke)
+                  examples/edo_bend_spike  v164 hosted-plugin pitch-bend
+                                  physics probe (EDO onset behavior)
                   examples/plugin_audit    all plugins audibly alive
                   examples/plugin_one      one plugin per child process
                   examples/plugin_sustain  long-note sustain host path
@@ -264,7 +295,8 @@ examples/       live dev probes run via `cargo run --example <name>`.
                   examples/v165_diag       v165 IMidiMapping param-route diag
 tests/e2e.rs    end-to-end tests that drive a LIVE JACK server
 tests/packaging.sh  packaging regression test (needs a PKGBUILD; see below)
-assets/icon.png 256x256 app icon (placeholder artwork)
+assets/icon.png 256x256 app icon (artist-made — see the README
+                human header)
 slooper.desktop  freedesktop menu entry
 docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 SIDECHAIN.md, SAMPLER-PITCH.md, MCP.md (human docs),
@@ -280,7 +312,7 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
 
 | Command | Notes |
 | --- | --- |
-| `cargo build --release` | release profile: LTO + panic=abort; ~13–15 MB binary |
+| `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~13–15 MB binary |
 | `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]`) + gnullvm compile check + clippy-zero. Run after every change. |
 | `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + doctests + both parity gates. Run before a release tag; CI runs the same coverage on every push/PR. |
 | `cargo test -- --test-threads=1` | raw full monolith (everything incl. ignored); the two scripts above are the sanctioned workflow — a monolith risks the known dlopen deadlock class |
@@ -313,8 +345,9 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
   Windows `%APPDATA%\slooper` / `%LOCALAPPDATA%\slooper`;
   `SLOOPER_CONFIG_DIR` / `SLOOPER_DATA_DIR` override everything.
 - Config: `paths::config_dir()/config.json`
-- Projects: `~/.local/share/slooper-projects/` by default (setting in
-  the config: `project_dir`); one `<name>.slooper` JSON per project,
+- Projects: `~/slooper-projects/` by default (`%USERPROFILE%\slooper-projects`
+  on Windows; setting in the config: `project_dir`); one `<name>.slooper`
+  JSON per project,
   plus a `<name> audio/` sidecar folder for derived assets at save time
 - Rack folders: `rack_folders: [...]` — **entry 0 is the primary folder**
   where take WAVs / MREC `.mid` / piano-roll `roll.mid` are recorded
@@ -331,7 +364,7 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
 1. **Realtime safety**: the JACK `ProcessHandler` must stay lock-free and
    allocation-free; GUI↔audio only via bounded Cmd/Evt channels + atomics.
    Mix/transport/take logic lives ONLY in `Proc::process_block` (W4) —
-   backend shims (jack today, WASAPI in W5) stay pure plumbing
+   backend shims (jack on Linux, wasapi on Windows) stay pure plumbing
    (frames/MIDI/buffers in, call, return); `w4_*` pins guard the seam.
    The arrangement crosses as one `Arc<Arrangement>` per edit
    (`Cmd::SetProject`); never read GUI state from RT. Replaced chain/plugin
