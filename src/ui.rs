@@ -2090,13 +2090,10 @@ pub struct App {
     /// v97 (sc-4): sidechain RECEIVE level per route, target-major index
     /// `t * MAX_LOOPS + s` (linear amplitude). Mirrors the engine `sc_recv`
     /// atomics; only non-unity entries persist (sparse config save).
+    /// v260 (SC-LISTEN): the v99 per-SENDER mirrors `sc_out_gain`/
+    /// `sc_out_pan` are REMOVED with the sender-side model (docs/
+    /// SIDECHAIN.md § LISTEN-ONLY model).
     sc_recv_gain: [f32; MAX_LOOPS * MAX_LOOPS],
-    /// v99 (sc-5): per-SENDER general sidechain send level, engine units
-    /// (gain 1.0 = unity, pan 0.5 = centre). Mirrors the engine
-    /// `sc_out_*` atomics; persisted as SELF-PAIR entries in
-    /// `Config.sc_recv_gain` (sparse — only non-default senders written).
-    sc_out_gain: [f32; MAX_LOOPS],
-    sc_out_pan: [f32; MAX_LOOPS],
     /// Last track selection propagated to the audio engine (input
     /// monitoring follows the selected track's chain/gain/pan).
     sel_sent: usize,
@@ -3086,21 +3083,14 @@ impl App {
         }
         // v97 (sc-4): per-route sidechain receive levels → App mirror +
         // engine atomics. Absent routes stay at the unity table default.
-        // v99 (sc-5): SELF-PAIR entries (t == s) carry the sender's general
-        // SEND gain/pan instead (config pan -1..=1 -> engine [0,1]).
+        // v260 (SC-LISTEN) MIGRATION: v99-era SELF-PAIR entries (t == s)
+        // still deserialize but are IGNORED on load — they stored the
+        // retired sender send gain/pan (docs/SIDECHAIN.md); they are
+        // never re-written (see the config save home).
         let mut sc_recv_gain = [1.0f32; MAX_LOOPS * MAX_LOOPS];
-        let mut sc_out_gain = [1.0f32; MAX_LOOPS];
-        let mut sc_out_pan = [0.5f32; MAX_LOOPS];
         for r in &cfg.sc_recv_gain {
             let (t, s) = (r.t as usize, r.s as usize);
-            if t == s && t < MAX_LOOPS {
-                let g = r.gain.max(0.0);
-                let p = (r.pan.clamp(-1.0, 1.0) * 0.5 + 0.5).clamp(0.0, 1.0);
-                sc_out_gain[s] = g;
-                sc_out_pan[s] = p;
-                backend.engine.set_sc_send_gain(s, g);
-                backend.engine.set_sc_send_pan(s, p);
-            } else if t < MAX_LOOPS && s < MAX_LOOPS {
+            if t < MAX_LOOPS && s < MAX_LOOPS && t != s {
                 let g = r.gain.max(0.0);
                 sc_recv_gain[t * MAX_LOOPS + s] = g;
                 backend.engine.set_sc_recv_gain(t, s, g);
@@ -3243,8 +3233,6 @@ impl App {
             sc_anchor: None,
             sc_slot_anchor: None,
             sc_recv_gain,
-            sc_out_gain,
-            sc_out_pan,
             sel_sent: usize::MAX,
             levels_dirty: false,
             // v68: mix-page session state (see the `mix_tab` field).
@@ -4688,7 +4676,9 @@ impl App {
     }
 
     /// v204 (MIX-SC-2): the popup's `none` action — clear every track-level
-    /// key of this track (each sender keeps its own send-out level). Rides
+    /// LISTEN key of this track (per-sender trims died with v99/v260 — see
+    /// the v99 RETIRED section in docs/SIDECHAIN.md; a v99 file's self
+    /// pairs are already inert and never rewritten). Rides
     /// the same one-write home as the toggles.
     fn sc_clear(&mut self, t: usize) {
         if t >= MAX_LOOPS || self.sc_send[t] == 0 {
@@ -7995,17 +7985,9 @@ impl App {
                         pan: 0.0,
                     })
                 })
-                // v99 (sc-5): per-sender general send levels as SELF-PAIR
-                // entries (t == s) — sparse, same Vec, see ScRecvGain.
-                .chain((0..MAX_LOOPS).filter_map(|s| {
-                    let (g, p) = (self.sc_out_gain[s], self.sc_out_pan[s]);
-                    (g != 1.0 || p != 0.5).then_some(ScRecvGain {
-                        t: s as u8,
-                        s: s as u8,
-                        gain: g,
-                        pan: (p - 0.5) * 2.0,
-                    })
-                }))
+                // v260 (SC-LISTEN): v99's SELF-PAIR sender entries are NEVER
+                // written anymore (retired surface); old files that carry
+                // them load them as IGNORED (see the App::new migration).
                 .collect(),
             editor_probe: self.editor_probe.clone(),
             track_vst: Vec::new(),
@@ -8197,27 +8179,15 @@ impl App {
                 }
             }
             "sc_recv_gain" => {
-                // Rebuild the v97/v99 tables + engine atomics exactly as
-                // App::new seeds them (self-pair entries = sender gain/pan).
+                // Rebuild the v97 receive table + engine atomics exactly as
+                // App::new seeds them (v260: self-pair entries are the
+                // retired v99 sender trim — deserialized, IGNORED).
                 for i in 0..MAX_LOOPS * MAX_LOOPS {
                     self.sc_recv_gain[i] = 1.0;
                 }
-                for s in 0..MAX_LOOPS {
-                    self.sc_out_gain[s] = 1.0;
-                    self.sc_out_pan[s] = 0.5;
-                    self.backend.engine.set_sc_send_gain(s, 1.0);
-                    self.backend.engine.set_sc_send_pan(s, 0.5);
-                }
                 for r in &cfg.sc_recv_gain {
                     let (t, s) = (r.t as usize, r.s as usize);
-                    if t == s && t < MAX_LOOPS {
-                        let g = r.gain.max(0.0);
-                        let p = (r.pan.clamp(-1.0, 1.0) * 0.5 + 0.5).clamp(0.0, 1.0);
-                        self.sc_out_gain[s] = g;
-                        self.sc_out_pan[s] = p;
-                        self.backend.engine.set_sc_send_gain(s, g);
-                        self.backend.engine.set_sc_send_pan(s, p);
-                    } else if t < MAX_LOOPS && s < MAX_LOOPS {
+                    if t < MAX_LOOPS && s < MAX_LOOPS && t != s {
                         let g = r.gain.max(0.0);
                         self.sc_recv_gain[t * MAX_LOOPS + s] = g;
                         self.backend.engine.set_sc_recv_gain(t, s, g);
@@ -30089,19 +30059,8 @@ const MIX_COL_FH_RESERVE: f32 = 180.0; // v204: +22 for the SC row (v197 route-r
 /// taller page pins that axis at offset 0 (negative control).
 const MIX_COL_MIN_H: f32 = MIX_COL_FH_TOP + 56.0 + MIX_COL_FH_RESERVE;
 
-/// v99 (sc-5): "L40" / "C" / "R40" readout for a send-pan value in engine
-/// units ([0,1], 0.5 = centre). Shared by the slider formatter and the
-/// status echo so the two strings cannot drift.
-fn sc_pan_text(p01: f32) -> String {
-    let d = ((p01 - 0.5) * 128.0).round() as i32;
-    if d < 0 {
-        format!("L{}", -d)
-    } else if d > 0 {
-        format!("R{d}")
-    } else {
-        "C".to_string()
-    }
-}
+/// v260 (SC-LISTEN): sc_pan_text (v99 send-pan "L40"/"C"/"R40" readout)
+/// was REMOVED together with the sender-side send/pan rows.
 
 /// v68: screen rects the mix page painted THIS frame (the v63 SeGeom
 /// pattern): pins hit-test exact column rects instead of guessing.
@@ -30113,9 +30072,7 @@ struct MixGeom {
     fader: Vec<egui::Rect>,
     gain: Vec<egui::Rect>,
     pan: Vec<egui::Rect>,
-    /// v99 (sc-5): the sender's general send-gain / send-pan sliders.
-    send_gain: Vec<egui::Rect>,
-    send_pan: Vec<egui::Rect>,
+    // v260 (SC-LISTEN): send_gain/send_pan rects retired with the v99 rows.
 }
 
 /// v68 (S4): the full-page mixer. One channel column per track: header
@@ -30307,8 +30264,6 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
             app.mix_geom.fader.push(egui::Rect::NOTHING);
             app.mix_geom.gain.push(egui::Rect::NOTHING);
             app.mix_geom.pan.push(egui::Rect::NOTHING);
-            app.mix_geom.send_gain.push(egui::Rect::NOTHING);
-            app.mix_geom.send_pan.push(egui::Rect::NOTHING);
             continue;
         }
         ui.scope_builder(
@@ -30615,95 +30570,10 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             .selectable(false),
         );
     });
-    // ---- v99 (sc-5): the sender's GENERAL sidechain send level ----
-    // This track keys every chain that routes it (Sidechain in, in the
-    // TARGET's chain window). These rows scale the tapped key bus before
-    // it routes to ANY receiver; each receiver then mixes the send per
-    // route (v97 sliders). Fixed rows in EVERY column (geometry constant,
-    // content varies) — the v68 page alignment holds.
-    let mut sg = app.sc_out_gain[t];
-    let rsg = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.add_sized(
-                [32.0, 18.0],
-                egui::Label::new(RichText::new("send").monospace().small()).selectable(false),
-            );
-            // egui sizes Sliders from spacing.slider_width, NOT from
-            // add_sized (the widget re-lays itself) — pin the width here
-            // so the row (and its value text) stays inside the column clip.
-            ui.spacing_mut().slider_width = 84.0;
-            ui.add(
-                Slider::new(&mut sg, 0.0..=2.0)
-                    .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
-            )
-        })
-        .inner
-        .on_hover_text(format!(
-            "general sidechain send level · scales this track's key for EVERY \
-             track that routes it (Sidechain in, in the target's chain window) · \
-             the fader and mute never touch the key · {:.0} %",
-            sg * 100.0
-        ));
-    let mut echo_sg = false;
-    if rsg.changed() {
-        let g = sg.max(0.0);
-        app.sc_out_gain[t] = g;
-        app.backend.engine.set_sc_send_gain(t, g);
-        app.fx_save_pending = true;
-        echo_sg = !rsg.dragged();
-    }
-    if rsg.drag_stopped() {
-        echo_sg = true;
-    }
-    if echo_sg {
-        app.status = format!(
-            "sidechain send-out T{}: {:.0} %",
-            t + 1,
-            app.sc_out_gain[t] * 100.0
-        );
-    }
-    // Send pan rides the key BEFORE its mono-summing detector (the SC bus
-    // carries ONE summed f32 per sample): centre = unity, hard L/R ×0.707
-    // — exactly the v95 track-pan law (docs/SIDECHAIN.md).
-    let mut sp = (app.sc_out_pan[t] - 0.5) * 2.0; // engine [0,1] -> slider -1..=1
-    let rsp = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.add_sized(
-                [32.0, 18.0],
-                egui::Label::new(RichText::new("s-pan").monospace().small()).selectable(false),
-            );
-            ui.spacing_mut().slider_width = 84.0;
-            ui.add(
-                Slider::new(&mut sp, -1.0..=1.0)
-                    .custom_formatter(|v, _| sc_pan_text((v * 0.5 + 0.5) as f32)),
-            )
-        })
-        .inner
-        .on_hover_text(
-            "sidechain send pan · pans the KEY before its mono-summed detector \
-             (centre = full key level, hard L/R = ×0.707 — the same law as track \
-             panning); balance becomes audible when a stereo key consumer lands",
-        );
-    let mut echo_sp = false;
-    if rsp.changed() {
-        let p = (sp * 0.5 + 0.5).clamp(0.0, 1.0);
-        app.sc_out_pan[t] = p;
-        app.backend.engine.set_sc_send_pan(t, p);
-        app.fx_save_pending = true;
-        echo_sp = !rsp.dragged();
-    }
-    if rsp.drag_stopped() {
-        echo_sp = true;
-    }
-    if echo_sp {
-        app.status = format!(
-            "sidechain send-out T{} pan: {}",
-            t + 1,
-            sc_pan_text(app.sc_out_pan[t])
-        );
-    }
+    // ---- v260 (SC-LISTEN): the v99 sender `send`/`s-pan` rows are ----
+    // REMOVED here (listen-only model, docs/SIDECHAIN.md). The column
+    // keeps only the consumer-side SC control; `v260_sc_no_sender_rows_`
+    // `paint` pins the negative.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if ui
@@ -30737,8 +30607,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     app.mix_geom.fader.push(rv.rect);
     app.mix_geom.gain.push(rg.rect);
     app.mix_geom.pan.push(rp.rect);
-    app.mix_geom.send_gain.push(rsg.rect);
-    app.mix_geom.send_pan.push(rsp.rect);
+    // v260 (SC-LISTEN): send_gain/send_pan geometry retired with the rows.
 }
 
 /// v253 (card t_edb64678): height of the mixer's header row — the link
@@ -31451,7 +31320,7 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
             if ui
                 .small_button("none")
                 .on_hover_text(format!(
-                    "remove every sidechain key of T{} (each sender keeps its own send-out level)",
+                    "remove every sidechain key of T{}",
                     t + 1
                 ))
                 .clicked()
@@ -70052,170 +69921,160 @@ mod tests {
         frame(app, ctx, vec![]);
     }
 
-    /// v99 (sc-5): every mix-page channel column carries TWO fixed send
-    /// rows (send gain 0-200 %, send pan L/C/R). Dragging the gain row
-    /// moves the App mirror, the engine atomic and the status echo — for
-    /// THAT sender only; the pan row does the same for the pan table; and
-    /// the sparse save writes SELF-PAIR entries (`t == s`) that reload.
+    /// v99 (sc-5) -> v260 (SC-LISTEN) RETARGET (card t_4f016777): the MIX
+    /// page's sender-side `send`/`s-pan` rows and the whole per-sender trim
+    /// seam are REMOVED — the LISTEN-ONLY model (docs/SIDECHAIN.md § LISTEN-
+    /// ONLY model) keeps the consumer-side pickers as the only selectors.
+    /// NEGATIVE polarity: the mix page still paints (anti-vacuity: the
+    /// consumer `SC` row per column, v204) and the sender echo sentence is
+    /// gone from the painted runtime (the source scan below proves it for
+    /// the whole file; the slider geometry fields died with the struct,
+    /// which is compile-time proof a drag can never reach a sender trim).
     #[test]
-    fn v99_ui_mix_send_rows_paint_drag_echo() {
-        let mut app = headless_app("v99sendrows");
+    fn v260_sc_no_sender_rows_paint() {
+        let mut app = headless_app("v260scrows");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         app.show_master = false;
         frame(&mut app, &ctx, vec![]);
         v99_open_mix(&mut app, &ctx);
         assert!(app.mix_tab, "F9 opened the mix page");
-        // R5 paint: the unity/centre values render as the exact galleys
-        // "100 %" and "C" (the track pan readout is the SEPARATE galley
-        // "pan    C", so exact scans stay clean). Columns past the body's
-        // right edge carry layout rects but paint nothing — real on-screen
-        // clipping — so prove several columns render and that BOTH rows
-        // render TOGETHER (count parity); per-column geometry is the
-        // aligned pin's job.
         let painted = app.mix_geom.fader.iter().filter(|r| r.height() > 0.0).count();
-        assert!(painted >= 6, "several columns laid out: {painted}");
-        let gain_txt = galleys_all(&mut app, &ctx, "100 %");
-        let pan_txt = galleys_all(&mut app, &ctx, "C");
+        assert!(painted >= 6, "the mix page still lays out columns: {painted}");
+        // Anti-vacuity: the consumer-side SC control (v204) still paints a
+        // button per column — the LISTEN row survived the retirements.
+        let sc_g = galleys_all(&mut app, &ctx, "SC");
         assert!(
-            gain_txt.len() >= 4 && pan_txt.len() >= 4,
-            "send rows paint in visible columns: gain {}, pan {}",
-            gain_txt.len(),
-            pan_txt.len()
+            sc_g.len() >= 4,
+            "consumer-side SC rows still paint: {}",
+            sc_g.len()
+        );
+    }
+
+    /// v99 (sc-5) -> v260 (SC-LISTEN) RETARGET, source-scan polarity (v72
+    /// doctrine, ACTIVE-LINE scan per the W12e comment-needle trap): the
+    /// sender-side surfaces — App mirrors, engine seam calls, the
+    /// "sidechain send-out" echo, the geometry pushes, and the v99 MIX rows'
+    /// hover copy — may appear on ACTIVE lines of ui.rs / audio/mod.rs
+    /// ZERO times. Retirement tombstone comments are legal; live code is
+    /// not. Positive controls (v97 receive law, v204 listen picker,
+    /// v110 `sc_send` mask seam) must survive — counted exactly once here
+    /// so a mass-delete cannot pass this pin vacuously.
+    #[test]
+    fn v260_sc_sender_surfaces_absent_scan() {
+        let active_lines = |src: &str| -> Vec<String> {
+            src.replace("\r\n", "\n")
+                .lines()
+                .map(|l| l.trim_start())
+                .filter(|l| !l.starts_with("//"))
+                .map(|l| l.to_string())
+                .collect::<Vec<String>>()
+        };
+        let ui = active_lines(include_str!("ui.rs"));
+        let au = active_lines(include_str!("audio/mod.rs"));
+        let count = |lines: &[String], needle: &str| -> usize {
+            lines.iter().filter(|l| l.contains(needle)).count()
+        };
+        for (lines, name) in [(&ui, "ui.rs"), (&au, "audio/mod.rs")] {
+            for needle in ["sc_out_gain", "sc_out_pan", "sc_out_scale"] {
+                assert_eq!(
+                    count(lines, needle),
+                    0,
+                    "the retired sender table `{needle}` must not appear on any ACTIVE line of {name}"
+                );
+            }
+            for needle in ["set_sc_send_gain", "set_sc_send_pan", "sc_send_gain(", "sc_send_pan("] {
+                assert_eq!(
+                    count(lines, needle),
+                    0,
+                    "the retired engine seam `{needle}` must not be CALLED from ACTIVE code in {name}"
+                );
+            }
+        }
+        assert_eq!(
+            count(&ui, "sidechain send-out"),
+            0,
+            "the sender-out echo sentence must be gone from ACTIVE ui.rs"
         );
         assert_eq!(
-            gain_txt.len(),
-            pan_txt.len(),
-            "the gain row and pan row co-paint every visible column"
+            count(&ui, "scales this track's key for EVERY"),
+            0,
+            "the v99 send-gain hover copy must be gone from ACTIVE ui.rs"
         );
-        // Drag track 2's send gain up (index 1): > 1.4, engine follows.
-        let r = app.mix_geom.send_gain[1];
-        assert!(r.height() > 0.0, "column 2 send-gain row visible");
-        drag_pt(
-            &mut app,
-            &ctx,
-            r.center(),
-            egui::pos2(r.center().x + 48.0, r.center().y),
+        assert_eq!(
+            count(&ui, "pans the KEY before its mono-summed detector"),
+            0,
+            "the v99 send-pan hover copy must be gone from ACTIVE ui.rs"
         );
-        frame(&mut app, &ctx, vec![]);
+        // POSITIVE controls (vacuity guards — the consumer side lives on):
         assert!(
-            app.sc_out_gain[1] > 1.4,
-            "drag raises the sender's send gain: {}",
-            app.sc_out_gain[1]
+            count(&ui, "set_sc_send_mask") >= 2,
+            "the listener's one-write mask seam must still exist"
         );
         assert!(
-            (app.backend.engine.sc_send_gain(1) - app.sc_out_gain[1]).abs() < 1e-6,
-            "the engine atomic follows the slider"
-        );
-        assert_eq!(app.sc_out_gain[2], 1.0, "the neighbour sender is untouched");
-        assert!(
-            app.status.contains("sidechain send-out T2:"),
-            "status echo on release: {:?}",
-            app.status
-        );
-        // Drag the send pan LEFT: engine units drop below centre, echo
-        // names the pan, neighbours stay centred.
-        let rp = app.mix_geom.send_pan[1];
-        assert!(rp.height() > 0.0, "column 2 send-pan row visible");
-        drag_pt(
-            &mut app,
-            &ctx,
-            rp.center(),
-            egui::pos2(rp.center().x - 40.0, rp.center().y),
-        );
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.sc_out_pan[1] < 0.35,
-            "drag pans the send left: {}",
-            app.sc_out_pan[1]
+            count(&ui, "set_sc_recv_gain") >= 2,
+            "the v97 per-pair receive seam (consumer side) must still exist in ui.rs"
         );
         assert!(
-            (app.backend.engine.sc_send_pan(1) - app.sc_out_pan[1]).abs() < 1e-6,
-            "the engine pan atomic follows"
+            count(&au, "fn set_sc_recv_gain(") == 1,
+            "the v97 engine receive seam definition lives"
         );
-        assert_eq!(app.sc_out_pan[2], 0.5, "neighbour sender stays centred");
         assert!(
-            app.status.contains("pan: L"),
-            "pan echo names the side: {:?}",
-            app.status
+            count(&au, "fn set_sc_send(") == 1,
+            "the v32 listen-row engine seam (renamed semantics, same name) lives"
         );
-        // R4 save path: the non-default sender persists as a SELF-PAIR
-        // entry (t == s) whose pan converts engine [0,1] -> config
-        // -1..=1; reloading reproduces the exact values.
+    }
+
+    /// v260 (SC-LISTEN) MIGRATION law (docs/SIDECHAIN.md § v99 RETIRED):
+    /// a v99-era file carrying SELF-PAIR entries (t == s, the retired
+    /// sender trim) must still LOAD (no quarantine), the v97 per-pair
+    /// entries must land on the engine + mirror, the self pairs must be
+    /// IGNORED, the consumer listen masks must survive, and a re-save must
+    /// NEVER re-write self pairs.
+    #[test]
+    fn v260_sc_config_selfpair_migration() {
+        let dir = std::env::temp_dir().join(format!("sp-v260selfpair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("slooper")).unwrap();
+        std::fs::write(
+            dir.join("slooper/config.json"),
+            r#"{"sc_send":[4,0,0],"sc_recv_gain":[{"t":1,"s":0,"gain":0.5},{"t":2,"s":2,"gain":1.25,"pan":-0.4}]}"#,
+        )
+        .unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        std::env::set_var("SLOOPER_CONFIG_DIR", dir.join("slooper")); // W12d
+        let mut app = App::new(Backend::start());
+        // v97 per-pair receive level lands (engine + App mirror).
+        assert!(
+            (app.backend.engine.sc_recv_gain(1, 0) - 0.5).abs() < 1e-6,
+            "the v97 pair entry still applies"
+        );
+        assert!((app.sc_recv_gain[1 * MAX_LOOPS + 0] - 0.5).abs() < 1e-6, "mirror follows");
+        // v99 self pair (t == s == 2): IGNORED — there is no sender table
+        // to land on anymore; loading must not fail and must not fabricate
+        // a route (the engine send mask stays empty for track 2).
+        assert_eq!(app.sc_recv_gain[2 * MAX_LOOPS + 2], 1.0, "diagonal stays unity");
+        assert_eq!(app.backend.engine.sc_send(2), 0, "a self pair is never a route");
+        // Consumer listen masks survive the migration untouched.
+        assert_eq!(app.sc_send[0], 4, "the listener's row loaded");
+        assert_eq!(app.backend.engine.sc_send(0), 4, "and reached the engine");
+        // Re-save: v97 pair persists, self pairs are NEVER re-written.
         app.save_config();
         let cfg = Config::load();
-        let selfe = cfg
-            .sc_recv_gain
-            .iter()
-            .find(|r| r.t == 1 && r.s == 1)
-            .expect("self-pair send entry saved");
-        assert!((selfe.gain - app.sc_out_gain[1]).abs() < 1e-6, "gain round trip");
         assert!(
-            (selfe.pan - (app.sc_out_pan[1] - 0.5) * 2.0).abs() < 1e-6,
-            "pan converts to config units"
+            cfg.sc_recv_gain.iter().all(|r| r.t != r.s),
+            "retired self pairs must never be re-written: {:?}",
+            cfg.sc_recv_gain
         );
-        let unity = cfg.sc_recv_gain.iter().find(|r| r.t == 2);
-        assert!(unity.is_none(), "default senders stay sparse (never written)");
+        assert!(
+            cfg.sc_recv_gain.iter().any(|r| r.t == 1 && r.s == 0),
+            "the v97 per-pair entry persists"
+        );
+        assert_eq!(cfg.sc_send.get(0).copied(), Some(4), "listen row round-trips");
+        std::env::remove_var("SLOOPER_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// v99 (sc-5): the two new rows are FIXED geometry — every painted
-    /// column shares their lines (the v68 alignment contract extends), and
-    /// they sit BELOW the pan row (between the pan readout and the FX
-    /// chips), keeping every column's layout identical.
-    #[test]
-    fn v99_ui_mix_send_rows_aligned() {
-        let mut app = headless_app("v99sendalign");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.show_master = false;
-        frame(&mut app, &ctx, vec![]);
-        v99_open_mix(&mut app, &ctx);
-        let drawn: Vec<(egui::Rect, egui::Rect, egui::Rect)> = app
-            .mix_geom
-            .fader
-            .iter()
-            .zip(&app.mix_geom.send_gain)
-            .zip(&app.mix_geom.send_pan)
-            .map(|((f, g), p)| (*f, *g, *p))
-            .filter(|(f, _, _)| f.height() > 0.0)
-            .collect();
-        assert!(drawn.len() >= 2, "several columns visible: {drawn:?}");
-        let (f0, sg0, sp0) = drawn[0];
-        let _ = f0;
-        for (i, (_f, sg, sp)) in drawn.iter().enumerate() {
-            assert!((sg.top() - sg0.top()).abs() < 0.5, "col {i} send-gain row line");
-            assert!((sg.height() - sg0.height()).abs() < 0.5, "col {i} send-gain height");
-            assert!((sp.top() - sp0.top()).abs() < 0.5, "col {i} send-pan row line");
-            assert!(sg.height() > 10.0, "the send rows are usable height: {sg:?}");
-            assert!(sp.min.y > sg.max.y - 1.0, "the pan row sits under the gain row: {sg:?} {sp:?}");
-        }
-        // Between the pan slider and the FX chips: the gain row starts
-        // BELOW the column's pan slider (the chips follow the rows).
-        let pan = app.mix_geom.pan[0];
-        assert!(pan.height() > 0.0 && sg0.min.y > pan.max.y - 1.0, "rows follow the pan row: {pan:?} then {sg0:?}");
-    }
-
-    /// v99 (sc-5) source-scan (v72 doctrine): both hover explanations —
-    /// the fader/mute independence and the mono-sum fold CHOICE the card
-    /// asks to document — must exist EXACTLY once in prod ui.rs.
-    #[test]
-    fn v99_ui_send_row_hover_copy_present() {
-        let src = include_str!("ui.rs").replace("\r\n", "\n");
-        let cut = src.find("\nmod tests").expect("mod tests at column 0");
-        let prod = &src[..cut];
-        let gain = "scales this track's key for EVERY";
-        let pan = "pans the KEY before its mono-summed detector";
-        assert_eq!(
-            prod.matches(gain).count(),
-            1,
-            "the send-gain hover (independence + routing pointer) must exist exactly once"
-        );
-        assert_eq!(
-            prod.matches(pan).count(),
-            1,
-            "the send-pan hover (mono-sum fold documented per the card) must exist exactly once"
-        );
-    }
 
     // ---- v96 (sc-2): multi-track preview — SC finally audible -------------
 
