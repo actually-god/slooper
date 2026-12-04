@@ -4099,9 +4099,18 @@ mod tests {
             eprintln!("skip: no X display");
             return;
         }
-        let path = dirs_home().join(".clap/CHOWTapeModel.clap");
+        // Env-ONLY opt-in (v259): the slow-tier monolith must not dlopen
+        // a JUCE plugin — loader contamination deadlocks a later VST2 pin
+        // (measured locally + CI). Evidence runs set the env explicitly.
+        let path = match std::env::var_os("SLOOPER_CLAP_REAL_TEST") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => {
+                eprintln!("skip: SLOOPER_CLAP_REAL_TEST unset (opt-in evidence pin)");
+                return;
+            }
+        };
         if !path.is_file() {
-            eprintln!("skip: no CHOWTapeModel.clap");
+            eprintln!("skip: no CLAP at {}", path.display());
             return;
         }
         let load = crate::vsthost::open(&path, crate::vsthost::VstKind::Clap, 48_000, None)

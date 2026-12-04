@@ -4325,6 +4325,10 @@ pub(crate) mod tests {
     /// shared handle.
     #[test]
     fn v259_clap_editor_create_embed_paint_close() {
+        if cfg!(windows) {
+            eprintln!("skip: X11-twin lifecycle pins (fixture child window is X11); win32 twin covered by the source-parity pins + windows suite");
+            return;
+        }
         if !crate::vstedit::x11_available() {
             eprintln!("skip: no X display");
             return;
@@ -4377,6 +4381,10 @@ pub(crate) mod tests {
     /// the callback firewall path for gui extensions end to end.
     #[test]
     fn v259_clap_editor_plugin_resize_round_trip() {
+        if cfg!(windows) {
+            eprintln!("skip: X11-twin lifecycle pins (fixture child window is X11); win32 twin covered by the source-parity pins + windows suite");
+            return;
+        }
         if !crate::vstedit::x11_available() {
             eprintln!("skip: no X display");
             return;
@@ -4411,6 +4419,10 @@ pub(crate) mod tests {
     /// once, after the close request.
     #[test]
     fn v259_clap_editor_plugin_closed_destroys_once() {
+        if cfg!(windows) {
+            eprintln!("skip: X11-twin lifecycle pins (fixture child window is X11); win32 twin covered by the source-parity pins + windows suite");
+            return;
+        }
         if !crate::vstedit::x11_available() {
             eprintln!("skip: no X display");
             return;
@@ -4444,6 +4456,10 @@ pub(crate) mod tests {
     /// double-destroy class that kills real toolkits.
     #[test]
     fn v259_clap_editor_closed_destroyed_skips_host_destroy() {
+        if cfg!(windows) {
+            eprintln!("skip: X11-twin lifecycle pins (fixture child window is X11); win32 twin covered by the source-parity pins + windows suite");
+            return;
+        }
         if !crate::vstedit::x11_available() {
             eprintln!("skip: no X display");
             return;
