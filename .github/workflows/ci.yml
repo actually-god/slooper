@@ -182,14 +182,23 @@ jobs:
           # newest release (v2.0.0-beta.1 at time of writing), so walk the
           # full list newest-first and take the first windows.zip.
           URL=$(curl -sL "https://api.github.com/repos/fsecada01/bus_channel_strip/releases?per_page=10" | grep browser_download_url | grep -i windows.zip | head -1 | cut -d '"' -f 4)
-          test -n "$URL" || { echo "::warning::no Bus-Channel-Strip zip found"; exit 0; }
+          test -n "$URL" || { echo "::error::no Bus-Channel-Strip zip found"; exit 1; }
           curl -sL "$URL" -o bcs.zip
           rm -rf /c/bcs && mkdir -p /c/bcs
-          unzip -o -q bcs.zip -d /c/bcs || { echo "::warning::unzip failed"; exit 0; }
+          # unzip CANNOT do this zip: the members use backslash separators,
+          # which it reports as a warning and exits 1 (the `|| exit 0`
+          # this replaces was a VACUOUS green — run 47338599598 proved
+          # the cargo step never ran). 7-Zip normalizes them to dirs.
+          "/c/Program Files/7-Zip/7z.exe" x bcs.zip -o"C:\\bcs" -y >/dev/null || { echo "::error::7z extraction failed"; exit 1; }
           CLAPF=$(find /c/bcs -iname '*.clap' | head -1)
-          test -n "$CLAPF" || { echo "::warning::no .clap inside zip"; exit 0; }
+          test -n "$CLAPF" || { echo "::error::no .clap inside zip"; exit 1; }
           echo "using $CLAPF"
-          SLOOPER_CLAP_REAL_TEST="$CLAPF" cargo test --profile citest --lib v259_real_clap_editor_paints_any_os -- --ignored --nocapture
+          SLOOPER_CLAP_REAL_TEST="$CLAPF" cargo test --profile citest --lib v259_real_clap_editor_paints_any_os -- --ignored --nocapture 2>&1 | tee /c/clap-lane.log
+          # Verdict from OUTPUT, never the conclusion column: the evidence
+          # line prints ONLY after both paint/size asserts, so its presence
+          # rules out skip paths AND the filtered-out-vacuity at once.
+          grep -q "evidence: painted" /c/clap-lane.log || { echo "::error::evidence line missing — pin skipped or never ran"; exit 1; }
+          echo "CLAP-EVIDENCE-GREEN"
       - name: Full lib suite (BLOCKING — verdict = tee'd-log guard, v84)
         # --include-ignored: run the slow tier too (Linux splits it into a
         # second step for the dlopen-deadlock class; the Windows loader is
