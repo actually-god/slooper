@@ -819,6 +819,12 @@ pub(crate) trait PluginInternal: Send {
             "bus-aware audio processing is not supported for this plugin".to_string(),
         ))
     }
+    /// SLOOPER-PATCH (v261): audio INPUT bus (busType, channel_count)
+    /// pairs in bus-index order (official BusInfo.busType: 1 =
+    /// SideChain). Default = not wired (process-isolated mode).
+    fn audio_input_bus_types(&self) -> Vec<(i32, i32)> {
+        Vec::new()
+    }
     /// Process buffers while preserving VST3 bus boundaries.
     fn process_buses(&mut self, _buffers: &mut BusAudioBuffers) -> Result<()> {
         Err(Error::Other(
@@ -2068,6 +2074,15 @@ impl Plugin {
             .as_ref()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .audio_bus_layout()
+    }
+
+    /// SLOOPER-PATCH (v261): audio INPUT bus (busType, channel_count)
+    /// pairs in bus-index order; busType 1 = SideChain. Control thread.
+    pub fn audio_input_bus_types(&self) -> Vec<(i32, i32)> {
+        match self.internal.as_ref() {
+            Some(inner) => inner.audio_input_bus_types(),
+            None => Vec::new(),
+        }
     }
 
     /// Allocate a bus-aware silent buffer set matching the plug-in's current configuration.
