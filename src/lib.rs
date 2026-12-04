@@ -67,8 +67,13 @@ pub use midi::{MidiAction, MidiBind, MidiMsg};
 /// release version is Cargo.toml's version — read through
 /// `env!("CARGO_PKG_VERSION")` (header, host reports, crash reports).
 /// This constant is the ONLY place the internal series number lives:
-/// bump one line here per pass; the settings-panel footer reads it.
-/// Never rendered in the header (pins v91_* hold that seam).
+/// one line here (FROZEN at v130 since v217 — per-build freshness moved
+/// to BUILD_STAMP below). Never rendered in the header (pins v91_* hold
+/// that seam). v262 (card t_4680e9bf): the settings-panel footer shows
+/// it ONLY as a clearly-labeled SECONDARY row (`dev chain: vNN`) — a
+/// user must never read the chain number as THE version; the footer's
+/// PRIMARY row is the public version (same single-source rule as the
+/// header).
 pub const INTERNAL_VERSION: &str = "v130";
 
 /// v217 (card t_e894ae51): per-build provenance stamp — `git describe
@@ -77,7 +82,10 @@ pub const INTERNAL_VERSION: &str = "v130";
 /// build time (release tarballs, hosts without git). Baked by build.rs;
 /// unlike the frozen chain stamp above this CHANGES with every commit, so
 /// one Settings-footer screenshot proves which build is running (desktop
-/// freshness triage). Pins v217_* hold the wiring and the sentinel.
+/// freshness triage). v262 (card t_4680e9bf): the footer's PRIMARY row
+/// leads with the public version and carries this stamp (`version:
+/// v<semver> · build <stamp>`); the chain stamp rides a secondary
+/// `dev chain:` row. Pins v91_*/v217_* hold the wiring, sentinel, format.
 pub const BUILD_STAMP: &str = env!("SLOOPER_BUILD_SHA");
 
 /// Arm the vendor-teardown hush (v73/S8, shared body): SIGTRAP becomes
