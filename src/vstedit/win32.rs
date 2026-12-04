@@ -2382,7 +2382,7 @@ unsafe fn make_editor_clap(req: crate::vstedit::ClapEditorReq, shared: Shared) -
         let can = parented && e.gui.can_resize();
         (parented, shown, can)
     };
-    if !parented || !shown {
+    if super::clap_embed_refused(parented, shown) {
         if dbg {
             eprintln!("[vstedit-clap] {title}: set_parent={parented} show={shown} - refused");
         }
@@ -2399,6 +2399,11 @@ unsafe fn make_editor_clap(req: crate::vstedit::ClapEditorReq, shared: Shared) -
         e.shared.closed.store(true, Ordering::SeqCst);
         e.phase = Phase::Done;
         return None;
+    }
+    // v263 (card t_b71497b9): a lying show() after a LIVE embed is not a
+    // refusal (see `clap_embed_refused`) — the Verify watchdog decides.
+    if parented && !shown && dbg {
+        eprintln!("[vstedit-clap] {title}: show()=false after set_parent=true - kept, verify decides");
     }
     if !can {
         e.fixed = Some((w0, h0));
