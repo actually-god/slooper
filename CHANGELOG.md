@@ -199,6 +199,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Tabbed out, but still watching — the UI now breathes at ~20 fps.** With
+  another window focused and the transport or audio running, slooper crawled
+  at about 1 fps: v251's idle safety net (one repaint a second) fired
+  because nothing wakes the frame loop when no input arrives. Focus is now
+  part of the paint-tier decision: an unfocused window with a live scene
+  (transport, recording, or audible input — anything with moving position,
+  lamps or meters) repaints at a background tier of ~20 fps, so the show
+  stays viewable across a second screen. A focused window keeps the exact
+  v251 50 fps path, and a silent idle one — focused or not — the 1 s safety
+  net: the background tier only exists while something actually moves.
 - **Deprecated key/MIDI bindings swept out of the settings.** A sweep of
   every bindable action found one dead family: the per-track volume /
   gain / pan MIDI KNOB actions — v32 had already removed their Settings
