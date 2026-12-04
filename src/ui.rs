@@ -3039,6 +3039,13 @@ pub(crate) fn preview_set_from_cfg(cfg: &Config) -> Vec<usize> {
     set
 }
 
+/// v264 (card t_0dc36e26): the ONE echo-copy home for the "which node
+/// changed shape" status line. The v179 echo-inventory pin counts this
+/// literal at exactly 1x in prod — all three echo sites (double-click
+/// cycle, type-strip pick, wheel bend) format through it, so the pin,
+/// the strips and the status line can never drift apart in wording.
+const AUTO_SEG_ECHO: &str = "automation: segment into node #";
+
 impl App {
     pub fn new(backend: Backend) -> Self {
         // v34 R10: export-status channel for the off-thread render.
@@ -12741,7 +12748,7 @@ impl App {
                         .map(|n| crate::automation::shape_word(n.c))
                         .unwrap_or("straight");
                     self.status = format!(
-                        "automation: segment into node #{} > {shape} \u{b7} {id}",
+                        "{AUTO_SEG_ECHO}{} > {shape} \u{b7} {id}",
                         idx + 1,
                         id = ed.target
                     );
@@ -13001,7 +13008,7 @@ impl App {
                         ed.nodes[ed.sel].c = val;
                         ed.changed = true;
                         self.status = format!(
-                            "automation: segment into node #{} > {name} ({val:+.2}) \u{b7} {id}",
+                            "{AUTO_SEG_ECHO}{} > {name} ({val:+.2}) \u{b7} {id}",
                             ed.sel + 1,
                             id = ed.target
                         );
@@ -16786,7 +16793,7 @@ impl App {
                             rect.max.y - SB - 6.0,
                         ),
                     );
-                    ui.painter().rect_filled(band, 4.0, Color32::from_black_alpha(180));
+                    ui.painter().rect_filled(band, 4.0, crate::kit::SB_STRIP_BED);
                     let mut picked: Option<(&'static str, f32)> = None;
                     ui.scope_builder(egui::UiBuilder::new().max_rect(band), |ui| {
                         ui.horizontal(|ui| {
@@ -23357,7 +23364,7 @@ impl App {
                                 ed.sel = idx;
                                 ed.changed = true;
                                 self.status = format!(
-                                    "automation: segment into node #{} bent (wheel) > {:+.2} \u{b7} {id}",
+                                    "{AUTO_SEG_ECHO}{} bent (wheel) > {:+.2} \u{b7} {id}",
                                     idx + 1,
                                     n.c,
                                     id = ed.target
