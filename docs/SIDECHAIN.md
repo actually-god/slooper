@@ -292,6 +292,21 @@ plugins without a SC input behave exactly as before (no bus, no key).
 
 ## Tests
 
+* `v261_sc_vst3_bus_activated_and_fed` / `v261_sc_vst3_unfed_key_stays_silent`
+  / `v261_sc_entry_without_bus_is_unchanged` (`vsthost.rs`): the raw-C
+  fixture (`scripts/porting/v261_sc_vst3_fixture.c`) with a busType-1
+  opt-in SideChain bus — fed key lands sample-exactly (OUT = IN + 0.5*SC)
+  and the plugin's own state observers count it; an un-fed key stays
+  exactly silent (negative control); a plugin WITHOUT the bus is
+  bit-identical through the new `process_with_sc` seam.
+* `v261_sc_clap_feed_port_and_energy` / `v261_sc_clap_unfed_port_stays_silent`
+  (`claphost.rs`): the second NON-MAIN input port is discovered at open;
+  the key arrives on `audio_inputs[1]` (echo + probe-param energy
+  counters), silence law otherwise.
+* `v261_sc_chain_row_law_reaches_plugin_slots` (`audio/mod.rs`): stub
+  plugin entries in a real chain prove the per-slot LISTEN row law is
+  the scripted arm's row law (empty mask → track row; own mask → own
+  row only) — the engine hands the RIGHT row to the host seam above.
 * `v117_live_edge_table_*` (`audio/mod.rs`): the LIVE path driven
   directly (`new_proc` + stub `BlockIo`) — 400-edge and 16,002-edge
   rigs demand every routed target's key arrives (pre-v117 the 256-entry

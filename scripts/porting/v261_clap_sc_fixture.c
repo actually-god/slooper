@@ -66,7 +66,6 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
    const clap_audio_buffer_t *sc =
       proc->audio_inputs_count > 1 ? &proc->audio_inputs[1] : NULL;
    if (sc) {
-      f->sc_blocks++;
       double acc = 0.0;
       for (uint32_t c = 0; c < sc->channel_count; c++) {
          const float *d = sc->data32 ? sc->data32[c] : NULL;
@@ -74,6 +73,9 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
          for (uint32_t i = 0; i < proc->frames_count; i++)
             acc += d[i] < 0 ? -d[i] : d[i];
       }
+      // Energy-gated, exactly like the VST3 twin: a zeroed but non-null
+      // SC buffer must NOT count as a received key.
+      if (acc > 0.0) f->sc_blocks++;
       f->sc_sum += acc * 1e6;
    }
 

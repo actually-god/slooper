@@ -2807,6 +2807,93 @@ pub(crate) mod tests {
         open(&p, Some(id), 48_000, None, None).unwrap_or_else(|e| panic!("open {id}: {e}"))
     }
 
+    /// Compile (or reuse) the v261 side-chain fixture plugin. Same
+    /// graceful-skip doctrine as [`fixture_clap`]: no cc -> no pins.
+    pub fn fixture_sc_clap() -> Option<PathBuf> {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let src = manifest.join("scripts/porting/v261_clap_sc_fixture.c");
+        let out_dir = manifest.join("target/clap-fixture");
+        let out = out_dir.join("v261-sc.clap");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let stale = match (std::fs::metadata(&out), std::fs::metadata(&src)) {
+            (Ok(o), Ok(s)) => o.modified().ok()? < s.modified().ok()?,
+            _ => true,
+        };
+        if stale {
+            let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+            let status = std::process::Command::new(cc)
+                .arg("-shared")
+                .arg("-fPIC")
+                .arg("-O1")
+                .arg("-I")
+                .arg(manifest.join("vendor/clap-headers/include"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&out)
+                .arg("-lm")
+                .stdout(std::process::Stdio::null())
+                .status()
+                .ok()?;
+            if !status.success() {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// v261 (card t_4f016777): the plugin declares input port 1 as a
+    /// NON-MAIN feed; open must find it, and `process_with_sc` must
+    /// land the key there — the fixture echoes IN + 0.5*SC
+    /// sample-exactly and counts received key blocks in probe params
+    /// (10 sc_sum / 11 sc_blocks / 12 blocks).
+    #[test]
+    fn v261_sc_clap_feed_port_and_energy() {
+        let p = match fixture_sc_clap() {
+            Some(p) => p,
+            None => return,
+        };
+        let e = open(&p, Some("com.slooper.fixture-sc"), 48_000, None, None)
+            .expect("v261 SC clap opens");
+        let n = crate::vsthost::VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let sc = vec![0.2f32; n];
+        let mut outp = vec![-999.0f32; n];
+        crate::vsthost::StageEntry::process_with_sc(&*e, &inp, &sc, &mut outp);
+        let mut worst = 0f32;
+        for i in 0..n {
+            let want = inp[i] + 0.1;
+            worst = worst.max((outp[i] - want).abs());
+        }
+        assert!(worst < 1e-5, "OUT != IN + 0.5*SC per-sample (worst {worst})");
+        assert!(e.plug_value(12).unwrap_or(0.0) >= 1.0, "plugin processed blocks");
+        assert!(e.plug_value(11).unwrap_or(0.0) >= 1.0, "a non-null SC port buffer was presented");
+        assert!(e.plug_value(10).unwrap_or(0.0) > 0.0, "sc_sum observed");
+    }
+
+    /// Negative control: plain `process` presents the SC port buffer as
+    /// pure silence (the staging buffer is zeroed when no key is fed) —
+    /// the fixture sees zero energy, and the output is a clean echo.
+    #[test]
+    fn v261_sc_clap_unfed_port_stays_silent() {
+        let p = match fixture_sc_clap() {
+            Some(p) => p,
+            None => return,
+        };
+        let e = open(&p, Some("com.slooper.fixture-sc"), 48_000, None, None)
+            .expect("v261 SC clap opens");
+        let n = crate::vsthost::VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let mut outp = vec![-999.0f32; n];
+        crate::vsthost::StageEntry::process(&*e, &inp, &mut outp);
+        let mut worst = 0f32;
+        for i in 0..n {
+            worst = worst.max((outp[i] - inp[i]).abs());
+        }
+        assert!(worst < 1e-5, "un-fed SC port must leave a pure echo (worst {worst})");
+        assert_eq!(e.plug_value(11), Some(0.0), "no non-null SC energy presented");
+        assert_eq!(e.plug_value(10), Some(0.0), "sc_sum must stay exactly zero");
+    }
+
     #[test]
     fn v34_clap_probe_lists_plugins_and_roles() {
         let p = match fixture_clap() {
