@@ -1199,12 +1199,9 @@ pub struct Engine {
     /// target `t`'s SC row. Default 1.0 — every pre-v97 project is
     /// bit-identical (docs/SIDECHAIN.md).
     sc_recv: [AtomicU32; MAX_LOOPS * MAX_LOOPS],
-    /// v99 (sc-5): per-SENDER general sidechain send level. Gain (f32 bits,
-    /// default 1.0) and pan position (f32 bits in [0,1], default 0.5 =
-    /// centre) applied to sender `t`'s tap BEFORE it routes to any target
-    /// (signal order tap -> send -> receive -> sum, docs/SIDECHAIN.md).
-    sc_out_gain: [AtomicU32; MAX_LOOPS],
-    sc_out_pan: [AtomicU32; MAX_LOOPS],
+    // v260 (SC-LISTEN): the v99 per-SENDER `sc_out_gain`/`sc_out_pan`
+    // atomic pair was REMOVED with the sender-side model (docs/SIDECHAIN.md
+    // § LISTEN-ONLY model); the tap is the pure v95 law.
     /// v189 (MIX-SC-1): union of EVERY per-slot sidechain source mask
     /// (all tracks, all chain slots) — maintained by chain publishes
     /// (`set_track_fx` / `set_sc_slot_src`, off-RT) so `sc_src_mask()`
@@ -1461,8 +1458,6 @@ impl Engine {
             sc_send_lo: core::array::from_fn(|_| AtomicU64::new(0)),
             sc_send_hi: core::array::from_fn(|_| AtomicU64::new(0)),
             sc_recv: core::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
-            sc_out_gain: core::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
-            sc_out_pan: core::array::from_fn(|_| AtomicU32::new(0.5f32.to_bits())),
             sc_slot_union_lo: AtomicU64::new(0),
             sc_slot_union_hi: AtomicU64::new(0),
             pan: core::array::from_fn(|_| AtomicU32::new(0.5f32.to_bits())),
@@ -2063,34 +2058,11 @@ impl Engine {
         self.sc_recv[t * MAX_LOOPS + s].store(g.max(0.0).to_bits(), Ordering::Relaxed);
     }
 
-    /// v99 (sc-5): the sender's GENERAL sidechain send gain — scales source
-    /// `s`'s tap toward EVERY target routing it, before any per-receive
-    /// level. Default 1.0; independent of the sender's volume/mute (the v95
-    /// tap law). Applies from the next block, like every SC setter.
-    pub fn sc_send_gain(&self, s: usize) -> f32 {
-        f32::from_bits(self.sc_out_gain[s].load(Ordering::Relaxed))
-    }
-
-    /// v99 (sc-5): set a sender's send gain (clamped to >= 0).
-    pub fn set_sc_send_gain(&self, s: usize, g: f32) {
-        self.sc_out_gain[s].store(g.max(0.0).to_bits(), Ordering::Relaxed);
-    }
-
-    /// v99 (sc-5): the sender's send pan position, [0,1] with 0.5 = centre
-    /// (the track-pan convention). The SC bus feeds a MONO-SUMMED detector
-    /// (script ABI v2 carries one f32 per sample), so the pan applies to the
-    /// key BEFORE the mono downmix: fold = (spl + spr)/sqrt(2) — centre is
-    /// unity, hard L/R x0.707, exactly the v95 track-pan law. The choice is
-    /// documented in docs/SIDECHAIN.md; balance semantics activate when a
-    /// stereo key consumer (plugin sidechain bus) is wired.
-    pub fn sc_send_pan(&self, s: usize) -> f32 {
-        f32::from_bits(self.sc_out_pan[s].load(Ordering::Relaxed))
-    }
-
-    /// v99 (sc-5): set a sender's send pan (clamped to [0,1]).
-    pub fn set_sc_send_pan(&self, s: usize, p: f32) {
-        self.sc_out_pan[s].store(p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-    }
+    /// v260 (SC-LISTEN): the v99 per-SENDER send gain/pan seam
+    /// (`sc_send_gain`/`set_sc_send_gain`/`sc_send_pan`/`set_sc_send_pan`)
+    /// is REMOVED — the user ruling of 2026-12-03 retires every
+    /// sender-side surface (docs/SIDECHAIN.md § LISTEN-ONLY model).
+    /// Key-level shaping lives on the consumer side only (v97 receive).
 
     /// v189 (MIX-SC-1): per-consumer sidechain source mask of chain slot
     /// `k` on track `t` (0 = the slot consumes the track-level feed).
@@ -2212,27 +2184,9 @@ impl Engine {
         (0..MAX_LOOPS).all(|t| self.track_route(t) == 0 && self.track_route_master(t))
     }
 
-    /// v99 (sc-5): the sender's full send scale — send gain x send-pan mono
-    /// fold — shared by the live `sc_fold` and the export mirror so live
-    /// and export stay bit-identical. A bit-compare fast path returns
-    /// exactly 1.0 for untouched senders (defaults cost no trig, and
-    /// pre-v99 taps are bit-for-bit preserved).
-    fn sc_out_scale(&self, s: usize) -> f32 {
-        let gb = self.sc_out_gain[s].load(Ordering::Relaxed);
-        let g = if gb == 1.0f32.to_bits() {
-            1.0
-        } else {
-            f32::from_bits(gb)
-        };
-        let pb = self.sc_out_pan[s].load(Ordering::Relaxed);
-        let fold = if pb == 0.5f32.to_bits() {
-            1.0
-        } else {
-            let (spl, spr) = pan_gains(f32::from_bits(pb));
-            (spl + spr) * F1S2
-        };
-        g * fold
-    }
+    /// v260 (SC-LISTEN): `sc_out_scale` (v99 sender gain x send-pan fold)
+    /// is REMOVED with the sender-side model — the tap scale is the plain
+    /// v95 law at both the live `sc_fold` and the export mirror.
 
     /// v95 (sc-3): union of every target's send mask = the set of tracks
     /// that key SOME chain this block. Read once per RT block; gates the
@@ -2947,11 +2901,10 @@ impl Engine {
             for (src, slot) in tap_hold.iter_mut().enumerate() {
                 if (src_mask >> src) & 1 != 0 {
                     let (pgl, pgr) = pan_gains(self.loop_pan(src));
-                    // v99 (sc-5): the sender's general send gain/pan scales
-                    // its tap toward EVERY target — the exact mirror of the
-                    // live sc_fold (defaults = bit-exact pre-v99 scale).
-                    let scale =
-                        self.loop_gain(src) * (pgl + pgr) * F1S2 * self.sc_out_scale(src);
+                    // v260 (SC-LISTEN): the v99 sender send gain/pan fold is
+                    // retired — the tap is the pure v95 law, mirrored exactly
+                    // by the live sc_fold below.
+                    let scale = self.loop_gain(src) * (pgl + pgr) * F1S2;
                     *slot = track_dry_s(src, scale);
                 }
             }
@@ -7752,13 +7705,12 @@ impl Proc {
         // writes it before the sample loop); pgl/pgr carry automation pan.
         let mut sc_fold = [0.0f32; MAX_LOOPS];
         if sc_any || sr_any {
-            // v99 (sc-5): the sender's general send gain/pan rides the tap
-            // fold — BEFORE the per-edge receive level (multiplied at
-            // e_scale below), matching the tap -> send -> receive -> sum
-            // signal order (docs/SIDECHAIN.md).
+            // v260 (SC-LISTEN): the v99 sender-side fold is retired (listen-
+            // only model) — the tap is exactly the v95 law:
+            // gain x pan-law, volume/mute never touch the key.
             for t in 0..MAX_LOOPS {
                 let g = f32::from_bits(self.engine.trk_gain[t].load(Ordering::Relaxed));
-                sc_fold[t] = g * (pgl[t] + pgr[t]) * F1S2 * self.engine.sc_out_scale(t);
+                sc_fold[t] = g * (pgl[t] + pgr[t]) * F1S2;
             }
         }
         // v97 (sc-4): fold each edge's receive level into a per-edge tap
@@ -10885,35 +10837,37 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// v99 (sc-5): the per-SENDER send-level tables default to unity gain
-    /// and centre pan (an untouched project's key is bit-identical to
-    /// pre-v99) and every setter clamps and stays per-sender.
+    /// v99 (sc-5) -> v260 (SC-LISTEN) RETARGET (card t_4f016777): the
+    /// per-SENDER send gain/pan seam is REMOVED (docs/SIDECHAIN.md §
+    /// LISTEN-ONLY model). Its engine-direct coverage moves to the tap
+    /// itself: with no sender fold, the export duck of a MUTED sender is
+    /// exactly the v95 law on BOTH targets at once, and per-pair (v97)
+    /// receive levels still mix them independently. (The sender tables'
+    /// absence is compile-time proof here — the setters do not exist —
+    /// plus the ACTIVE-line scan pin `v260_sc_sender_surfaces_absent_scan`
+    /// in ui::tests.)
     #[test]
-    fn v99_engine_sc_out_defaults_and_clamps() {
+    fn v260_sc_engine_listen_row_defaults() {
         let e = Engine::new();
-        assert_eq!(e.sc_send_gain(0), 1.0, "unity default = pre-v99 tap");
-        assert_eq!(e.sc_send_pan(9), 0.5, "centre default");
-        e.set_sc_send_gain(2, 0.5);
-        assert!((e.sc_send_gain(2) - 0.5).abs() < 1e-6);
-        assert_eq!(e.sc_send_gain(3), 1.0, "neighbour senders independent");
-        e.set_sc_send_gain(4, -2.0);
-        assert_eq!(e.sc_send_gain(4), 0.0, "negative clamps to silence");
-        e.set_sc_send_pan(2, 3.0);
-        assert_eq!(e.sc_send_pan(2), 1.0, "pan clamps to hard right");
-        e.set_sc_send_pan(2, -3.0);
-        assert_eq!(e.sc_send_pan(2), 0.0, "pan clamps to hard left");
-        assert_eq!(e.sc_send_pan(5), 0.5, "pan neighbours untouched");
-        // Send LEVELS never touch the routing MASK table (the shared config
-        // entry shape keeps them in separate engine state).
-        e.set_sc_send_gain(7, 0.25);
-        assert_eq!(e.sc_send(7), 0, "send level does not touch the send mask");
+        // Receive table: v97 law intact (unity default, clamp, per-pair).
+        assert_eq!(e.sc_recv_gain(0, 1), 1.0, "unity default");
+        e.set_sc_recv_gain(3, 1, 0.5);
+        assert!((e.sc_recv_gain(3, 1) - 0.5).abs() < 1e-6);
+        assert_eq!(e.sc_recv_gain(3, 2), 1.0, "neighbour pair independent");
+        e.set_sc_recv_gain(4, 1, -2.0);
+        assert_eq!(e.sc_recv_gain(4, 1), 0.0, "negative clamps to silence");
+        // The listen-row seam keeps the v32 self-bit law untouched.
+        e.set_sc_send(7, 1 << 7 | 1 << 2);
+        assert_eq!(e.sc_send(7), 1 << 2, "self bit cleared on the way in");
     }
 
-    /// v99 rig: ONE sender (0.25 DC, MUTED — v95: mute keeps the key) into
-    /// TWO targets (tracks 1 and 2, each running the v48sc duck script over
-    /// a 1.0 click: out = 1 - 0.9 x |sc|). Target A's click lands at
-    /// sample 400, B's at 600, so the render output reads both ducks —
-    /// one sender knob must move them TOGETHER, per-receive levels apart.
+    /// v99 rig (kept for v260 LISTEN-ONLY retargets): ONE sender (0.25 DC,
+    /// MUTED — v95: mute keeps the key) into TWO targets (tracks 1 and 2,
+    /// each running the v48sc duck script over a 1.0 click: out =
+    /// 1 - 0.9 x |sc|). Target A's click lands at sample 400, B's at 600,
+    /// so the render output reads both ducks — the v260 pins prove the
+    /// two targets share the v95 tap exactly and diverge only under their
+    /// own per-pair receive levels.
     fn v99_sc_rig(tag: &str) -> (Arc<Engine>, std::path::PathBuf) {
         let (reg, dir) = v48_reg(tag, "v48sc", V48_SC_SRC);
         let e = Engine::new();
@@ -10944,43 +10898,26 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         (e, dir)
     }
 
-    /// v99 (sc-5): the sender's general send level scales EVERY target's
-    /// duck by the same exact factor (export mirror; the live path shares
-    /// `sc_out_scale`, e2e proves the RT side). Hard send pan = the
-    /// documented mono-sum fold x 1/sqrt(2) — a LEVEL choice, documented
-    /// in docs/SIDECHAIN.md (the detector sums the key to one f32).
+    /// v99 (sc-5) -> v260 (SC-LISTEN) RETARGET: the sender-level scaling
+    /// legs are retired (no sender fold exists); the export mirror must
+    /// now produce EXACTLY the v95 tap law on both targets (muted sender,
+    /// default project = unity tap 0.25) and per-pair (v97) receive levels
+    /// keep mixing them independently — consumer-side-only key shaping
+    /// (docs/SIDECHAIN.md § LISTEN-ONLY model).
     #[test]
-    fn v99_sc_export_send_level_scales_both_targets_exactly() {
+    fn v260_sc_export_v95_tap_both_targets_exact() {
         if !crate::fx::rustc_available() {
             return;
         }
-        let (e, dir) = v99_sc_rig("v99send");
-        // Default: unity send, centred — the v95 duck on BOTH targets.
+        let (e, dir) = v99_sc_rig("v260tap");
+        // No sender table anymore: unity tap = the pure v95 law, BOTH
+        // targets duck identically (v99 asserted the same numbers AT unity
+        // send — they are now the ONLY numbers).
         let o = e.render_project().expect("render");
         v48_tap(&o, 400, 1.0 - 0.9 * 0.25);
         v48_tap(&o, 600, 1.0 - 0.9 * 0.25);
-        // Half send: both ducks move identically shallower — one knob,
-        // all receivers (the card's contract).
-        e.set_sc_send_gain(0, 0.5);
-        let o = e.render_project().expect("render");
-        v48_tap(&o, 400, 1.0 - 0.9 * 0.125);
-        v48_tap(&o, 600, 1.0 - 0.9 * 0.125);
-        // Send pan hard right: the mono-summed detector sees the key at
-        // 1/sqrt(2) (the fold), send gain still applies on top.
-        e.set_sc_send_pan(0, 1.0);
-        let o = e.render_project().expect("render");
-        let f1s2 = std::f32::consts::FRAC_1_SQRT_2;
-        v48_tap(&o, 400, 1.0 - 0.9 * (0.125 * f1s2));
-        v48_tap(&o, 600, 1.0 - 0.9 * (0.125 * f1s2));
-        // Send gain zero: routed but silent key — both clicks unducked.
-        e.set_sc_send_gain(0, 0.0);
-        let o = e.render_project().expect("render");
-        v48_tap(&o, 400, 1.0);
-        v48_tap(&o, 600, 1.0);
-        // Per-receive levels keep mixing UNDER the send (order check:
-        // send unity/centre again, A half-open, B closed — they diverge).
-        e.set_sc_send_gain(0, 1.0);
-        e.set_sc_send_pan(0, 0.5);
+        // Per-receive levels shape the KEY at the LISTENER: A half-open,
+        // B closed — they diverge exactly.
         e.set_sc_recv_gain(1, 0, 0.5);
         e.set_sc_recv_gain(2, 0, 0.0);
         let o = e.render_project().expect("render");
@@ -11381,18 +11318,17 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     #[test]
     fn v186_rt_sc_independence() {
         // R8 § 9 decoupling law: route writes never touch an SC atomic.
+        // (v260 SC-LISTEN retarget: the per-sender gain/pan tables are
+        // retired with the sender model — the surviving SC state is the
+        // listen-row masks + the per-pair receive levels.)
         let e = Engine::new();
         e.set_sc_send(3, 1 << 9);
         e.set_sc_recv_gain(4, 2, 0.4);
-        e.set_sc_send_gain(5, 0.7);
-        e.set_sc_send_pan(5, 0.2);
         let sends: Vec<u128> = (0..MAX_LOOPS).map(|t| e.sc_send(t)).collect();
         let recvs: Vec<f32> = (0..64usize)
             .flat_map(|t| (0..64usize).map(move |s| (t, s)))
             .map(|(t, s)| e.sc_recv_gain(t, s))
             .collect();
-        let gains: Vec<f32> = (0..MAX_LOOPS).map(|t| e.sc_send_gain(t)).collect();
-        let pans: Vec<f32> = (0..MAX_LOOPS).map(|t| e.sc_send_pan(t)).collect();
         // A dense burst of route writes (including the same tracks).
         for t in 0..MAX_LOOPS {
             e.set_track_route(t, (1u128 << ((t + 1) % MAX_LOOPS)) | (1u128 << ((t + 7) % MAX_LOOPS)), t % 3 != 0);
@@ -11405,8 +11341,6 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
                 .collect::<Vec<_>>(),
             recvs
         );
-        assert_eq!((0..MAX_LOOPS).map(|t| e.sc_send_gain(t)).collect::<Vec<_>>(), gains);
-        assert_eq!((0..MAX_LOOPS).map(|t| e.sc_send_pan(t)).collect::<Vec<_>>(), pans);
     }
 
     #[test]
@@ -12053,22 +11987,29 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             "zero-VOLUME slot sources must still key: {} want 0.55",
             got[1200]
         );
-        // The v99 send-out knob IS the kill switch (per-sender gain 0).
+        // v260 (SC-LISTEN): the per-pair LISTEN level IS the kill switch
+        // (the v99 per-sender send gain is retired with the sender model).
         for s in V189_B1 {
-            e.set_sc_send_gain(s, 0.0);
+            e.set_sc_recv_gain(1, s, 0.0);
         }
         let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
         assert!(
             (got[1200] - 1.0).abs() < 0.02,
-            "send gain 0 kills the key (v99 law): {} want 1.0",
+            "receive level 0 kills the key (v97 law, listener side): {} want 1.0",
             got[1200]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// v260 (SC-LISTEN) RETARGET of `v189_slot_and_track_rows_share_the_
+    /// sender_fold` (card t_4f016777): with the per-sender fold retired
+    /// (docs/SIDECHAIN.md § LISTEN-ONLY model), BOTH consumer rows share
+    /// the RAW v95 tap — unity tap 0.5 keys each row to 0.55 (sum 1.10) —
+    /// and each row is now silenced INDEPENDENTLY by its own per-pair
+    /// (v97) listen level, not by a shared sender knob.
     #[test]
-    fn v189_slot_and_track_rows_share_the_sender_fold() {
-        let Some((reg, dir)) = v189_rig("v189fold") else { return };
+    fn v260_sc_slot_and_track_rows_share_the_tap() {
+        let Some((reg, dir)) = v189_rig("v260tap2") else { return };
         let n = 1536usize;
         let mut arr = Arrangement::new();
         // One shared click asset serves BOTH consumers (v117 pattern).
@@ -12095,25 +12036,34 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         v189_duck_track(&e, &reg, 2, 0); // track row keys from B1 (legacy)
         e.set_sc_send(2, m1);
         e.set_transport(true);
-        // Send gain 0.5 scales the shared tap: both consumers see
-        // sc = 0.5 * 0.5 = 0.25 -> factor 0.775 each -> sum 1.55.
+        // Unity tap with NO sender fold: each consumer sees sc = 0.5 ->
+        // factor 0.55 each -> sum 1.10.
+        let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
+        assert!(
+            (got[1200] - 1.10).abs() < 0.03,
+            "shared raw tap: {} want 1.10 (0.55 + 0.55)",
+            got[1200]
+        );
+        // The SLOT consumer's listen levels silence it alone: the track
+        // row keeps keying at 0.55 while its own bus rides open.
         for s in V189_B1 {
-            e.set_sc_send_gain(s, 0.5);
+            e.set_sc_recv_gain(1, s, 0.0);
         }
         let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
         assert!(
             (got[1200] - 1.55).abs() < 0.03,
-            "shared fold: {} want 1.55 (0.775 + 0.775)",
+            "per-pair listen level silences ONE row only: {} want 1.55",
             got[1200]
         );
-        // Send gain 0 kills BOTH consumer rows identically.
+        // ...and the track-row consumer's own levels silence the other:
+        // both listeners closed -> unducked sum.
         for s in V189_B1 {
-            e.set_sc_send_gain(s, 0.0);
+            e.set_sc_recv_gain(2, s, 0.0);
         }
         let got = v117_run_blocks(&mut v117_proc(&e), n, 512);
         assert!(
             (got[1200] - 2.0).abs() < 0.02,
-            "send gain 0 kills both rows: {} want 2.0",
+            "closing both listeners opens both rows: {} want 2.0",
             got[1200]
         );
         let _ = std::fs::remove_dir_all(&dir);
