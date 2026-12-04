@@ -8880,20 +8880,29 @@ mod tests {
     #[test]
     fn v259_probe_spawn_carries_clap_token_and_pid() {
         let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
-        // The match arm: Clap maps to the CLAP token literal written
-        // split in the source (vacuity law).
+        // REGION-scoped: the token mapping must live INSIDE probe_editor
+        // (the battery taught us a global contains() passes off the
+        // unrelated kind-decode arm at the top of the file).
+        let from = src
+            .find("pub fn probe_editor")
+            .expect("probe_editor exists");
+        let rel = src[from..]
+            .find("\n    fn ")
+            .or_else(|| src[from..].find("\n    pub fn \n"))
+            .unwrap_or(4096);
+        let region = &src[from..from + rel.min(4096)];
         let joined = format!("{} => \"{}\"", "VstKind::Clap", concat!("CLA", "P"));
         assert!(
-            src.contains(&joined),
-            "probe_editor must translate VstKind::Clap into the probe token"
+            region.contains(&joined),
+            "probe_editor itself must translate VstKind::Clap into the probe token"
         );
         let pid_env = format!("SLOOPER_EDITOR_{}", "PROBE_ID");
         assert!(
-            src.contains(&pid_env),
+            region.contains(&pid_env),
             "probe spawn must forward the descriptor id (multi-plugin .clap files)"
         );
         // active_call polarity: the mapping must live on an ACTIVE line.
-        for line in src.lines().filter(|l| l.contains(&joined)) {
+        for line in region.lines().filter(|l| l.contains(&joined)) {
             let t = line.trim_start();
             assert!(
                 !t.starts_with("//") && !t.starts_with("///"),
