@@ -5589,3 +5589,29 @@ fn v250_audition_note_off_never_leaks_into_next_voice() {
          (round-B note-off: NONE; late-window peak {peak})"
     );
 }
+
+
+/// v259 (card t_de9809a4): the crash-guard child must understand the
+/// CLAP token end to end — a real JUCE CLAP (CHOWTapeModel) opens its
+/// editor IN the throwaway child and must verdict safe (exit 0), never
+/// crash the parent with a bad token or a thread bug (the JUCE
+/// main-thread deadlock class the v259 redesign exists to avoid).
+#[test]
+fn v259_probe_child_safe_verdict_for_real_clap() {
+    if !slooper::vstedit::x11_available() {
+        eprintln!("skip: no X display for editor probes");
+        return;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let clap = std::path::Path::new(&home).join(".clap/CHOWTapeModel.clap");
+    if !clap.is_file() {
+        eprintln!("skip: no CHOWTapeModel.clap");
+        return;
+    }
+    let st = v23_probe_child(&clap, "CLAP");
+    assert_eq!(
+        st.code(),
+        Some(0),
+        "a safe CLAP editor must verdict 0 from the probe child (status {st:?})"
+    );
+}

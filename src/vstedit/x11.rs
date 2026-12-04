@@ -746,6 +746,14 @@ impl EditorWindow {
     pub fn open_failed(&self) -> bool {
         self.open_failed.load(Ordering::SeqCst)
     }
+    /// Current container size (0 until created; updated by the pump on
+    /// plugin `request_resize` and on accepted user drags).
+    pub fn width(&self) -> i32 {
+        self.width.load(Ordering::SeqCst)
+    }
+    pub fn height(&self) -> i32 {
+        self.height.load(Ordering::SeqCst)
+    }
     /// True once the plugin's own editor window has been seen mapped with
     /// real geometry (the container is showing live plugin UI, not a
     /// blank panel). False while waiting, or forever on broken editors.
@@ -4076,5 +4084,59 @@ mod tests {
         }
         assert!(w.is_closed(), "WM close ignored after {closed} ms");
         w.close();
+    }
+
+
+    /// v259 desktop evidence (slow-tier): a REAL gui-bearing CLAP
+    /// (CHOWTapeModel — a full JUCE toolkit) must go create -> parent ->
+    /// show -> painted through the shared pump exactly like the VST3
+    /// fleet. Acquisition: ~/.clap/CHOWTapeModel.clap (FOSS, see card
+    /// t_de9809a4 comment). Not bundled — verification only.
+    #[test]
+    #[ignore = "slow-tier: dlopen+desktop"]
+    fn v259_real_clap_editor_paints() {
+        if !x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        let path = dirs_home().join(".clap/CHOWTapeModel.clap");
+        if !path.is_file() {
+            eprintln!("skip: no CHOWTapeModel.clap");
+            return;
+        }
+        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::Clap, 48_000, None)
+            .expect("clap loads");
+        let entry = load.entry;
+        if !entry.has_editor() {
+            eprintln!("skip: plugin reports no embeddable gui");
+            return;
+        }
+        let mut win = entry
+            .open_clap_editor(48_000, entry.name())
+            .expect("gui-bearing CLAP opens an editor");
+        let mut painted = false;
+        for _ in 0..240 {
+            pump_clap_editors();
+            if win.painted() || win.open_failed() {
+                painted = win.painted();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (w, h) = (win.width(), win.height());
+        let failed = win.open_failed();
+        win.close();
+        for _ in 0..40 {
+            pump_clap_editors();
+            if win.is_closed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            painted,
+            "real CLAP editor never painted (open_failed={failed})"
+        );
+        assert!(w >= 64 && h >= 48, "painted editor had no size: {w}x{h}");
     }
 }
