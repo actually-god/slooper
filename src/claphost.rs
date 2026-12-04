@@ -26,12 +26,22 @@
 //!   values and delivers them as sample-accurate `PARAM_VALUE` events.
 //!
 //! Deliberate scope cuts for v1:
-//! - No CLAP GUI hosting (the `clap.gui` extension wants a native window per
-//!   plugin, unlike VST's reparenting): `has_editor()` is false and the
-//!   slider window is the editor, like GUI-less VST3 instruments.
+//! - ~~No CLAP GUI hosting~~ **AMENDED v259 (card t_de9809a4, user report
+//!   2026-12-03): the `clap.gui` extension IS hosted.** An embedded native
+//!   window (x11 on Linux, win32 on the parity lane) is created on the
+//!   SOUNDING instance through `vstedit`'s shared editor pump — the same
+//!   container/verify/harvest windowing a VST3 editor uses. `has_editor()`
+//!   is true exactly when the plugin answers `clap.gui` AND
+//!   `is_api_supported(native, embedded)`; the host parameter window is
+//!   the fallback ONLY for plugins that truly ship no window (the v36
+//!   fallback path). The old v34 "window-less, the slider window IS the
+//!   editor" doctrine no longer governs.
+//! - Floating-only gui (`is_floating` support without any embed api) is
+//!   not hosted: such plugins keep the parameter-window fallback.
 //! - Output events (plugin→host param echo, NOTE_END voice tracking) are
-//!   received and counted but not consumed; nothing in slooper needs them
-//!   without an editor.
+//!   received and counted but not consumed; the editor pump instead POLLS
+//!   `params.get_value` on its housekeeping beat (main-thread, spec-legal:
+//!   that is what the shared GUI thread IS; the RT path never calls it).
 //! - Latency reports are ignored (same as the VST paths: the echo ring
 //!   carries dry audio until the plugin produces output).
 //! - A `.clap` file may contain several plugins; every descriptor is
@@ -109,6 +119,18 @@ mod ffi {
         c"clap.preset-discovery-factory/2";
     pub static CLAP_PRESET_DISCOVERY_FACTORY_ID_COMPAT_C: &CStr =
         c"clap.preset-discovery-factory/draft-2";
+    /// v259 (overrides the v34 window-less doctrine): `clap.gui` hosting.
+    /// Id + windowing API strings are byte-exact against the vendored
+    /// `ext/gui.h` (pinned by `v259_clap_gui_header_parity`).
+    pub static CLAP_EXT_GUI_C: &CStr = c"clap.gui";
+    /// The API this build embeds plugin windows with: x11 on the Linux/
+    /// XWayland lane, win32 on the parity lane. Floating windows are never
+    /// hosted (v259: embed-only; floating-only plugins keep the parameter
+    /// window fallback).
+    #[cfg(unix)]
+    pub static CLAP_WINDOW_API_NATIVE_C: &CStr = c"x11";
+    #[cfg(windows)]
+    pub static CLAP_WINDOW_API_NATIVE_C: &CStr = c"win32";
     /// v79: `clap_preset_discovery_flags` (only what the crawl reads).
     pub const CLAP_PRESET_DISCOVERY_IS_FACTORY_CONTENT: u32 = 1 << 0;
 
@@ -313,6 +335,85 @@ mod ffi {
             location: *const c_char,
             load_key: *const c_char,
         ) -> bool,
+    }
+
+    // ---- v259: gui family (ext/gui.h) ----
+
+    /// `clap_window_t`: api tag + the handle union. ONE `usize` slot is
+    /// layout-faithful on both hosted targets: the union's largest member
+    /// is a pointer (8 bytes on x86-64 everywhere), x11's `clap_xwnd` is
+    /// a 64-bit `unsigned long` under LP64, and win32's `clap_hwnd` is a
+    /// `void*`. (v60 trap class: C `long` widths differ per target — the
+    /// union never narrows below pointer size, so `usize` is exact.)
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct ClapWindow {
+        pub api: *const c_char,
+        pub handle: usize,
+    }
+
+    #[repr(C)]
+    pub struct ClapGuiResizeHints {
+        pub can_resize_horizontally: bool,
+        pub can_resize_vertically: bool,
+        pub preserve_aspect_ratio: bool,
+        pub aspect_ratio_width: u32,
+        pub aspect_ratio_height: u32,
+    }
+
+    /// v259: plugin side of `clap.gui` (host-implemented side is
+    /// [`ClapHostGui`]). Plugin-IMPLEMENTED vtable ⇒ plain `"C"` (we call
+    /// through it; `ffiguard::guarded` at the call site is the firewall —
+    /// v116/v117 doctrine).
+    #[allow(clippy::type_complexity)] // the ABI's own fn-pointer table; field order IS the contract
+    #[repr(C)]
+    pub struct ClapPluginGui {
+        pub is_api_supported: unsafe extern "C" fn(
+            p: *const ClapPlugin,
+            api: *const c_char,
+            is_floating: bool,
+        ) -> bool,
+        pub get_preferred_api: unsafe extern "C" fn(
+            p: *const ClapPlugin,
+            api: *const *const c_char,
+            is_floating: *mut bool,
+        ) -> bool,
+        pub create: unsafe extern "C" fn(
+            p: *const ClapPlugin,
+            api: *const c_char,
+            is_floating: bool,
+        ) -> bool,
+        pub destroy: unsafe extern "C" fn(p: *const ClapPlugin),
+        pub set_scale: unsafe extern "C" fn(p: *const ClapPlugin, scale: f64) -> bool,
+        pub get_size:
+            unsafe extern "C" fn(p: *const ClapPlugin, w: *mut u32, h: *mut u32) -> bool,
+        pub can_resize: unsafe extern "C" fn(p: *const ClapPlugin) -> bool,
+        pub get_resize_hints:
+            unsafe extern "C" fn(p: *const ClapPlugin, hints: *mut ClapGuiResizeHints) -> bool,
+        pub adjust_size:
+            unsafe extern "C" fn(p: *const ClapPlugin, w: *mut u32, h: *mut u32) -> bool,
+        pub set_size: unsafe extern "C" fn(p: *const ClapPlugin, w: u32, h: u32) -> bool,
+        pub set_parent:
+            unsafe extern "C" fn(p: *const ClapPlugin, window: *const ClapWindow) -> bool,
+        pub set_transient:
+            unsafe extern "C" fn(p: *const ClapPlugin, window: *const ClapWindow) -> bool,
+        pub suggest_title: unsafe extern "C" fn(p: *const ClapPlugin, title: *const c_char),
+        pub show: unsafe extern "C" fn(p: *const ClapPlugin) -> bool,
+        pub hide: unsafe extern "C" fn(p: *const ClapPlugin) -> bool,
+    }
+
+    /// v259: HOST side of `clap.gui` — the plugin's channel to ask for
+    /// resize / show / hide / report-close. Host-implemented ⇒ C-unwind
+    /// (v117 rule: plain "C" frames abort instead of letting ffiguard
+    /// catch a plugin-side throw).
+    #[repr(C)]
+    pub struct ClapHostGui {
+        pub resize_hints_changed: unsafe extern "C-unwind" fn(host: *const ClapHost),
+        pub request_resize:
+            unsafe extern "C-unwind" fn(host: *const ClapHost, w: u32, h: u32) -> bool,
+        pub request_show: unsafe extern "C-unwind" fn(host: *const ClapHost) -> bool,
+        pub request_hide: unsafe extern "C-unwind" fn(host: *const ClapHost) -> bool,
+        pub closed: unsafe extern "C-unwind" fn(host: *const ClapHost, was_destroyed: bool),
     }
 
     // ---- v79: preset-discovery family (factory/preset-discovery.h) ----
@@ -660,22 +761,38 @@ static HOST: LazyLock<HostGlobals> = LazyLock::new(|| {
     }
 });
 
-/// v67: per-entry sink for plugin-side preset-load reports. Each entry
-/// hands its plugins a dedicated `clap_host_t` whose `host_data` points
-/// here (both the Box and the Arc clone it holds are LEAKED - plugins are
-/// never unloaded and entries are never destroyed), so the one global
-/// `PRESET_LOAD` vtable can route every callback to the reporting entry.
+/// v67: per-entry sink for plugin→host callbacks — the ONLY thing a
+/// plugin can reach through `clap_host_t::host_data` (both the Box and
+/// the Arc clone inside are LEAKED - plugins are never unloaded and
+/// entries are never destroyed). v67: the preset-load report slot;
+/// v259 (card t_de9809a4): gained the `clap.gui` request slot, so the
+/// one global `HOST_GUI` vtable can route every request to its entry.
 #[derive(Default)]
-struct PresetSlot {
+pub(crate) struct HostSlot {
     report: std::sync::Mutex<Option<crate::vsthost::PresetLoadEvent>>,
+    pub(crate) gui: GuiSlot,
 }
 
-static PRESET_LOAD: ffi::ClapHostPresetLoad = ffi::ClapHostPresetLoad {
-    on_error: host_preset_error,
-    loaded: host_preset_loaded,
-};
+/// v259: the pending `clap_host_gui` requests for one entry. Plugin
+/// threads write (the callbacks are documented thread-safe); the editor
+/// pump on the GUI thread swaps them out. No locks: plain atomics.
+#[derive(Default)]
+pub(crate) struct GuiSlot {
+    /// Packed (w << 32 | h) resize request from `request_resize`; 0 =
+    /// none pending. The pump swaps it to 0 when it applies the size.
+    pub req_resize: AtomicU64,
+    pub req_show: AtomicBool,
+    pub req_hide: AtomicBool,
+    /// `closed(was_destroyed)` from the plugin. 0 = none, 1 = asked to
+    /// close (host still owns the gui: pump must hide()+destroy()),
+    /// 2 = the plugin ALREADY destroyed it (pump must NOT call destroy
+    /// again — the double-destroy class that kills JUCE editors).
+    pub closed: AtomicU8,
+    /// `resize_hints_changed`: the pump re-queries `get_resize_hints`.
+    pub hints_dirty: AtomicBool,
+}
 
-unsafe fn preset_slot_of(host: *const ffi::ClapHost) -> Option<&'static PresetSlot> {
+unsafe fn host_slot_of(host: *const ffi::ClapHost) -> Option<&'static HostSlot> {
     if host.is_null() {
         return None;
     }
@@ -683,7 +800,86 @@ unsafe fn preset_slot_of(host: *const ffi::ClapHost) -> Option<&'static PresetSl
     if data.is_null() {
         return None;
     }
-    Some(unsafe { &*(data as *const PresetSlot) })
+    Some(unsafe { &*(data as *const HostSlot) })
+}
+
+static PRESET_LOAD: ffi::ClapHostPresetLoad = ffi::ClapHostPresetLoad {
+    on_error: host_preset_error,
+    loaded: host_preset_loaded,
+};
+
+// ---- v259: the HOST side of clap.gui (one global vtable, per-entry
+// routing through host_data; every callback is thread-safe per spec, so
+// they only touch atomics and return — plugin threads must never block
+// on a Rust lock the GUI thread could hold). ----
+
+static HOST_GUI: ffi::ClapHostGui = ffi::ClapHostGui {
+    resize_hints_changed: host_gui_hints_changed,
+    request_resize: host_gui_request_resize,
+    request_show: host_gui_request_show,
+    request_hide: host_gui_request_hide,
+    closed: host_gui_closed,
+};
+
+unsafe extern "C-unwind" fn host_gui_hints_changed(host: *const ffi::ClapHost) {
+    host_cb_guard(|| {
+        if let Some(slot) = unsafe { host_slot_of(host) } {
+            slot.gui.hints_dirty.store(true, Ordering::Relaxed);
+        }
+    })
+}
+
+unsafe extern "C-unwind" fn host_gui_request_resize(
+    host: *const ffi::ClapHost,
+    w: u32,
+    h: u32,
+) -> bool {
+    host_cb_guard(|| {
+        match unsafe { host_slot_of(host) } {
+            // Accept async: the editor pump applies the size on the GUI
+            // thread (spec: a true return means "acknowledged"; a host
+            // that cannot honor it reverts with set_size — we clamp to
+            // the plugin's own adjust_size instead). A window-less entry
+            // (no editor open) drops the request honestly.
+            Some(slot) if w >= 8 && h >= 8 => {
+                slot.gui
+                    .req_resize
+                    .store(((w as u64) << 32) | h as u64, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
+    })
+}
+
+unsafe extern "C-unwind" fn host_gui_request_show(host: *const ffi::ClapHost) -> bool {
+    host_cb_guard(|| {
+        if let Some(slot) = unsafe { host_slot_of(host) } {
+            slot.gui.req_show.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    })
+}
+
+unsafe extern "C-unwind" fn host_gui_request_hide(host: *const ffi::ClapHost) -> bool {
+    host_cb_guard(|| {
+        if let Some(slot) = unsafe { host_slot_of(host) } {
+            slot.gui.req_hide.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    })
+}
+
+unsafe extern "C-unwind" fn host_gui_closed(host: *const ffi::ClapHost, was_destroyed: bool) {
+    host_cb_guard(|| {
+        if let Some(slot) = unsafe { host_slot_of(host) } {
+            slot.gui
+                .closed
+                .store(if was_destroyed { 2 } else { 1 }, Ordering::SeqCst);
+        }
+    })
 }
 
 unsafe extern "C-unwind" fn host_preset_loaded(
@@ -693,7 +889,7 @@ unsafe extern "C-unwind" fn host_preset_loaded(
     load_key: *const c_char,
 ) {
     host_cb_guard(|| {
-        if let Some(slot) = unsafe { preset_slot_of(host) } {
+        if let Some(slot) = unsafe { host_slot_of(host) } {
             let mut report = slot.report.lock().unwrap_or_else(|p| p.into_inner());
             *report = Some(crate::vsthost::PresetLoadEvent::Loaded {
                 location: unsafe { cstr_to_string(location) },
@@ -712,7 +908,7 @@ unsafe extern "C-unwind" fn host_preset_error(
     msg: *const c_char,
 ) {
     host_cb_guard(|| {
-        if let Some(slot) = unsafe { preset_slot_of(host) } {
+        if let Some(slot) = unsafe { host_slot_of(host) } {
             let mut report = slot.report.lock().unwrap_or_else(|p| p.into_inner());
             *report = Some(crate::vsthost::PresetLoadEvent::Failed {
                 location: unsafe { cstr_to_string(location) },
@@ -1004,6 +1200,11 @@ unsafe extern "C-unwind" fn host_get_extension(
         // Primary + compat ids both answered.
         if id == ffi::CLAP_EXT_PRESET_LOAD_C || id == ffi::CLAP_EXT_PRESET_LOAD_COMPAT_C {
             return &PRESET_LOAD as *const _ as *const c_void;
+        }
+        // v259: clap.gui HOST sink (request_resize/show/hide/closed) —
+        // routed per entry through host_data (the GuiSlot above).
+        if id == ffi::CLAP_EXT_GUI_C {
+            return &HOST_GUI as *const _ as *const c_void;
         }
         std::ptr::null()
     })
@@ -1392,12 +1593,22 @@ pub struct ClapStageEntry {
     in_ports: u32,
     midi_drops: std::sync::Arc<AtomicU64>,
     /// v67: plugin-side preset-load reports (CLAP `clap.preset-load`).
-    preset_slot: std::sync::Arc<PresetSlot>,
+    /// v259: HostSlot also carries the `clap.gui` request sink.
+    host_slot: std::sync::Arc<HostSlot>,
     /// v103: per-track pitch-bend range (see vsthost::StageEntry).
     bend_range: std::sync::Arc<AtomicU8>,
-    /// Test-only read-back path (fixture probe params): the params
-    /// extension captured at open. NEVER called while processing.
-    #[cfg(test)]
+    /// v259 (amends v34): plugin side of `clap.gui` (null = the plugin
+    /// ships no window at all). Captured once at open; `open_clap_editor`
+    /// is the only consumer, always on the shared GUI thread.
+    gui: *const ffi::ClapPluginGui,
+    /// v259: cached `is_api_supported(CLAP_WINDOW_API_NATIVE, embedded)`
+    /// probed ONCE at open (plugin code — has_editor() runs on the UI
+    /// thread every frame and must stay lock-free and plugin-silent).
+    gui_api_ok: AtomicBool,
+    /// Read-back path to the params extension (fixture probe params and,
+    /// since v259, the editor's housekeeping param pull — `params.get_value`
+    /// is [main-thread] per ext/params.h: only the shared GUI thread and
+    /// solo test drivers ever call it; the RT path never does).
     params_ext: *const ffi::ClapPluginParams,
 }
 
@@ -1878,9 +2089,55 @@ impl StageEntry for ClapStageEntry {
         &self.params
     }
     fn has_editor(&self) -> bool {
-        // CLAP GUI hosting (the `clap.gui` extension + native windows) is
-        // not implemented: the slider window IS the editor for CLAP.
-        false
+        // v259 (AMENDS the v34 "CLAP has no window of its own" doctrine —
+        // see the module doc's amended scope-cuts section): true exactly
+        // when the plugin answers `clap.gui` AND supports the native
+        // EMBEDDED windowing api. Both facts were probed once at open on
+        // the plugin main thread; the UI asks every frame, so this stays
+        // a lock-free atomic read that never touches the plugin.
+        !self.gui.is_null() && self.gui_api_ok.load(Ordering::Relaxed)
+    }
+
+    /// v259 (card t_de9809a4): open the plugin's own editor window ON THE
+    /// SOUNDING INSTANCE (VST2 model — unlike the VST3 shadow: the CLAP
+    /// spec hosts the gui on the live instance, its [main-thread] gui
+    /// calls serializing with the plugin's own model, and the editor pump
+    /// pulls `params.get_value` back into the shared cells so gestures in
+    /// the plugin's UI move the sound exactly like sliders do). Returns
+    /// the same `EditorWindow` handle every format uses: identity title,
+    /// verified paint, WM close, shared pump.
+    fn open_clap_editor(
+        &self,
+        _sample_rate: u32,
+        title: &str,
+    ) -> Result<crate::vstedit::EditorWindow, String> {
+        if !self.has_editor() {
+            return Err("CLAP plugin ships no embeddable gui window".into());
+        }
+        let pull_cells: Vec<(u32, f64, f64)> = self
+            .descs
+            .iter()
+            .zip(self.ranges.iter())
+            .map(|(d, (mn, mx))| (d.id, *mn, *mx))
+            .collect();
+        let gui = GuiCtl {
+            plugin: self.plugin,
+            gui: self.gui,
+            params: self.params_ext,
+            pull_cells,
+        };
+        crate::vstedit::open_clap_editor(crate::vstedit::ClapEditorReq {
+            path: self.spec.0.to_string_lossy().into_owned(),
+            title: if title.is_empty() {
+                self.name.clone()
+            } else {
+                title.to_string()
+            },
+            gui,
+            cells: self.params.clone(),
+            host_slot: self.host_slot.clone(),
+            ncell: self.descs.len(),
+        })
     }
     fn set_param(&self, index: usize, value: f32) {
         self.set_param_cell(index, value);
@@ -1899,7 +2156,7 @@ impl StageEntry for ClapStageEntry {
     }
 
     fn take_preset_report(&self) -> Option<crate::vsthost::PresetLoadEvent> {
-        self.preset_slot
+        self.host_slot
             .report
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1985,7 +2242,7 @@ impl StageEntry for ClapStageEntry {
             )
         });
         let report = self
-            .preset_slot
+            .host_slot
             .report
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2275,18 +2532,19 @@ fn open_inner(
     }
 
     // v67: per-entry `clap_host_t` - `host_data` routes this plugin's
-    // preset-load reports back to the owning entry (the vtable itself
-    // stays one global). The Box and the Arc clone inside host_data are
+    // plugin→host callbacks (v67 preset-load reports; v259 clap.gui
+    // requests) back to the owning entry (the vtables themselves stay
+    // one global). The Box and the Arc clone inside host_data are
     // leaked on purpose: plugins are never unloaded, entries never
     // destroyed (standing leak policy).
-    let preset_slot = std::sync::Arc::new(PresetSlot::default());
+    let host_slot = std::sync::Arc::new(HostSlot::default());
     let host = Box::leak(Box::new(ffi::ClapHost {
         clap_version: ffi::ClapVersion {
             major: 1,
             minor: 2,
             revision: 0,
         },
-        host_data: std::sync::Arc::into_raw(preset_slot.clone()) as *mut c_void,
+        host_data: std::sync::Arc::into_raw(host_slot.clone()) as *mut c_void,
         name: HOST.name.as_ptr(),
         vendor: HOST.vendor.as_ptr(),
         url: HOST.url.as_ptr(),
@@ -2321,6 +2579,19 @@ fn open_inner(
     if preset_load.is_null() {
         preset_load = get_ext(ffi::CLAP_EXT_PRESET_LOAD_COMPAT_C) as *const ffi::ClapPluginPresetLoad;
     }
+    // v259 (amends the v34 window-less doctrine): plugin side of clap.gui
+    // + the ONE probe of native embed support. This runs inside the
+    // guarded handshake (open_unlocked), on the plugin's main thread —
+    // the only place plugin code may answer the has_editor question.
+    let gui_ext = get_ext(ffi::CLAP_EXT_GUI_C) as *const ffi::ClapPluginGui;
+    let gui_api_ok = !gui_ext.is_null()
+        && unsafe {
+            ((*gui_ext).is_api_supported)(
+                plugin,
+                ffi::CLAP_WINDOW_API_NATIVE_C.as_ptr(),
+                false,
+            )
+        };
     // v79: entry-level preset-discovery factory pointer probed under the
     // open lock; the handshake itself is LAZY (first `preset_locations()`).
     let get_factory = entry.get_factory;
@@ -2599,9 +2870,10 @@ fn open_inner(
         preset_cache: std::sync::Mutex::new(None),
         in_ports,
         midi_drops: std::sync::Arc::new(AtomicU64::new(0)),
-        preset_slot,
+        host_slot,
         bend_range,
-        #[cfg(test)]
+        gui: gui_ext,
+        gui_api_ok: AtomicBool::new(gui_api_ok),
         params_ext,
     });
     unsafe {
@@ -2657,6 +2929,146 @@ fn default_from_plain(cur: f64, info: &ffi::ClapParamInfo) -> f32 {
         ((cur - info.min_value) / span) as f32
     } else {
         0.0
+    }
+}
+
+// ================================================================= gui ===
+//
+// v259 (amends the v34 doctrine): `clap.gui` hosting. `GuiCtl` bundles
+// the entry's plugin-side gui vtable with the plumbing the vstedit
+// editor pump needs to poll the plugin's parameter model. The handle
+// moves into the shared VST GUI thread (vstedit `EditorClap`, thread-
+// local registry) and is NEVER touched by the RT thread: CLAP's gui and
+// `params.get_value` are [main-thread] calls, and this thread IS the
+// plugin main thread (instantiation and all control-plane traffic
+// already run there). Every call runs inside `ffiguard::guarded` — a
+// throwing vendor gui becomes a refused open or a skipped poll, never a
+// dead DAW (t_cb95ff24 doctrine, extended to the CLAP editor surface).
+// Under `vst_loader_lock()` at create/teardown, per the VST hosting hard
+// rule (toolkit GUI bootstrap touches process-global state).
+
+pub struct GuiCtl {
+    plugin: *const ffi::ClapPlugin,
+    gui: *const ffi::ClapPluginGui,
+    params: *const ffi::ClapPluginParams,
+    /// Per CELL (index == VstParams cell order): (param id, plain min,
+    /// plain max). Built from the entry's descriptor table at editor
+    /// open; NEVER changes while the editor lives.
+    pull_cells: Vec<(u32, f64, f64)>,
+}
+
+// GUI-thread-only ownership (thread_local REG inside vstedit); the raw
+// pointers outlive every editor: leak policy keeps plugins and entries
+// alive for the whole process (never dlclosed, never destroyed).
+unsafe impl Send for GuiCtl {}
+unsafe impl Sync for GuiCtl {}
+
+impl GuiCtl {
+    fn guard<T>(&self, what: &str, f: impl FnOnce() -> T) -> Option<T> {
+        match crate::ffiguard::guarded(f) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("[slooper] CLAP gui {what} threw (bridge lost?): {e}");
+                None
+            }
+        }
+    }
+
+    /// `create(api, embedded)`. Returns false if the plugin refused or
+    /// the call threw — the caller then reports an honest open failure.
+    pub fn create(&self) -> bool {
+        self.guard("create", || unsafe {
+            ((*self.gui).create)(self.plugin, ffi::CLAP_WINDOW_API_NATIVE_C.as_ptr(), false)
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn destroy(&self) {
+        let _ = self.guard("destroy", || unsafe { ((*self.gui).destroy)(self.plugin) });
+    }
+
+    /// Embed the plugin window into the container `handle` (X11 window
+    /// id on Linux, HWND on the parity lane — `ClapWindow`'s union slot
+    /// is pointer-sized on both).
+    pub fn set_parent(&self, handle: usize) -> bool {
+        let w = ffi::ClapWindow {
+            api: ffi::CLAP_WINDOW_API_NATIVE_C.as_ptr(),
+            handle,
+        };
+        self.guard("set_parent", || unsafe {
+            ((*self.gui).set_parent)(self.plugin, &w)
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn show(&self) -> bool {
+        self.guard("show", || unsafe { ((*self.gui).show)(self.plugin) })
+            .unwrap_or(false)
+    }
+
+    pub fn hide(&self) -> bool {
+        self.guard("hide", || unsafe { ((*self.gui).hide)(self.plugin) })
+            .unwrap_or(false)
+    }
+
+    /// Current editor size (post-create). None = plugin declined.
+    pub fn get_size(&self) -> Option<(u32, u32)> {
+        let mut w: u32 = 0;
+        let mut h: u32 = 0;
+        let ok = self.guard("get_size", || unsafe {
+            ((*self.gui).get_size)(self.plugin, &mut w, &mut h)
+        })?;
+        if ok {
+            Some((w, h))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_size(&self, w: u32, h: u32) -> bool {
+        self.guard("set_size", || unsafe {
+            ((*self.gui).set_size)(self.plugin, w, h)
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn can_resize(&self) -> bool {
+        self.guard("can_resize", || unsafe { ((*self.gui).can_resize)(self.plugin) })
+            .unwrap_or(false)
+    }
+
+    /// Housekeeping pull: the plugin's current value of cell `cell`,
+    /// normalized (the plugin's model is the source of truth when the
+    /// user drags inside its own GUI — same doctrine as the VST2
+    /// readback and the VST3 model-sync). [main-thread]: ONLY call from
+    /// the shared GUI thread (the editor pump) or a solo test driver.
+    pub fn poll_cell(&self, cell: usize) -> Option<f32> {
+        if self.params.is_null() {
+            return None;
+        }
+        let (id, mn, mx) = *self.pull_cells.get(cell)?;
+        let mut v = 0.0f64;
+        let ok = self.guard("get_value", || unsafe {
+            ((*self.params).get_value)(self.plugin, id, &mut v)
+        })?;
+        if !ok {
+            return None;
+        }
+        let span = mx - mn;
+        let norm = if span.abs() > f64::EPSILON {
+            ((v - mn) / span) as f32
+        } else {
+            0.0
+        };
+        Some(norm.clamp(0.0, 1.0))
+    }
+}
+
+impl std::fmt::Debug for GuiCtl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuiCtl")
+            .field("cells", &self.pull_cells.len())
+            .finish()
     }
 }
 
@@ -2795,12 +3207,12 @@ pub(crate) mod tests {
         Some(out)
     }
 
-    fn fixture_entry(which: &str) -> std::sync::Arc<ClapStageEntry> {
+    pub(crate) fn fixture_entry(which: &str) -> std::sync::Arc<ClapStageEntry> {
         let p = fixture_clap().expect("fixture compiled");
-        let id = if which == "gain" {
-            "com.slooper.fixture-gain"
-        } else {
-            "com.slooper.fixture-sine"
+        let id = match which {
+            "gain" => "com.slooper.fixture-gain",
+            "gui" => "com.slooper.fixture-gui",
+            _ => "com.slooper.fixture-sine",
         };
         // (open/probe/chunk lock the loader internally — this mutex is
         //  NOT reentrant; taking it here too would self-deadlock.)
@@ -2903,7 +3315,9 @@ pub(crate) mod tests {
         // (open/probe/chunk lock the loader internally — this mutex is
         //  NOT reentrant; taking it here too would self-deadlock.)
         let probes = probe(&p).unwrap();
-        assert_eq!(probes.len(), 2, "fixture exports two plugins");
+        // v259 (card t_de9809a4): the fixture grew a third descriptor,
+        // fixture-gui — the one that exposes `clap.gui` (editor pins).
+        assert_eq!(probes.len(), 3, "fixture exports three plugins");
         let gain = probes
             .iter()
             .find(|x| x.plugin_id == "com.slooper.fixture-gain")
@@ -2940,7 +3354,11 @@ pub(crate) mod tests {
         ids.sort_unstable();
         assert_eq!(
             ids,
-            vec!["com.slooper.fixture-gain", "com.slooper.fixture-sine"],
+            vec![
+                "com.slooper.fixture-gain",
+                "com.slooper.fixture-gui",
+                "com.slooper.fixture-sine",
+            ],
             "one scan row per CLAP descriptor"
         );
         let sine = entries
@@ -2960,9 +3378,11 @@ pub(crate) mod tests {
         // v67: fixture-gain gained `fixload` (the preset-load trigger) - 3.
         // v103: +2 HIDDEN probe params (bend currency) - 5.
         // v104: +3 HIDDEN probe params (poly-AT observer, card t_0ab25d9a) - 8.
-        // Hidden params stay in descs (v66 doctrine: the mirror must keep
-        // them); they are NOT writable, so no new knobs appear in any window.
-        assert_eq!(e.descs().len(), 8);
+        // v259: +1 writable `fixclose` (clap_host_gui closed trigger, card
+        // t_de9809a4) - 9. Hidden params stay in descs (v66 doctrine: the
+        // mirror must keep them); they are NOT writable, so no new knobs
+        // appear in any window.
+        assert_eq!(e.descs().len(), 9);
         assert_eq!(e.descs()[0].name, "fixgain");
         // plain default 1.0 on [0,1] normalizes to 1.0
         assert!((e.descs()[0].default - 1.0).abs() < 1e-6);
@@ -3653,6 +4073,13 @@ pub(crate) mod tests {
             "host_get_extension",
             "host_noop",
             "host_log_cb",
+            // v259 (card t_de9809a4): the clap_host_gui callbacks — same
+            // class rule (plugin frames sit under them: C-unwind only).
+            "host_gui_hints_changed",
+            "host_gui_request_resize",
+            "host_gui_request_show",
+            "host_gui_request_hide",
+            "host_gui_closed",
             "cb_in_size",
             "cb_in_get",
             "cb_out_try_push",
@@ -3696,6 +4123,11 @@ pub(crate) mod tests {
             "host_get_extension",
             "host_noop",
             "host_log_cb",
+            "host_gui_hints_changed",
+            "host_gui_request_resize",
+            "host_gui_request_show",
+            "host_gui_request_hide",
+            "host_gui_closed",
             "cb_in_size",
             "cb_in_get",
             "cb_out_try_push",
@@ -3733,11 +4165,11 @@ pub(crate) mod tests {
             );
             guarded_n += 1;
         }
-        assert_eq!(guarded_n, 20, "full class inventoried");
+        assert_eq!(guarded_n, 25, "full class inventoried (v259: +5 clap_host_gui)");
         // concat!-split needle: the raw source bytes of this very assert
         // must not match the pattern it counts (vacuity guard).
         let wraps = src.matches(concat!("host_cb_guard", "(|| ")).count();
-        assert_eq!(wraps, 20, "every host-impl callback body must be wrapped (found {wraps})");
+        assert_eq!(wraps, 25, "every host-impl callback body must be wrapped (found {wraps})");
     }
 
     /// End-to-end proof of what the boundary catch buys: with the panic
@@ -4036,5 +4468,237 @@ pub(crate) mod tests {
                  {want:?} missing (v106/card t_a4df161f state)"
             );
         }
+    }
+
+    // ---- v259 (card t_de9809a4): CLAP gui factory hosting ----
+
+    /// The v34 "window-less CLAP" doctrine is AMENDED (docs/PLUGINS.md
+    /// v259 section): a CLAP exposing `clap_plugin.gui` NOW has an
+    /// editor. The gate must say yes ONLY for gui-bearing descriptors.
+    #[test]
+    fn v259_clap_gui_descriptor_has_editor() {
+        let gui = fixture_entry("gui");
+        assert!(
+            gui.has_editor(),
+            "fixture-gui exports the clap_plugin.gui descriptor - has_editor              must be true (v259 amendment of the v34 window-less rule)"
+        );
+        // Negative polarity: the same factory without the extension.
+        for kind in ["gain", "sine"] {
+            let e = fixture_entry(kind);
+            assert!(
+                !e.has_editor(),
+                "{kind} carries no gui descriptor - has_editor must stay false                  (the fallback param window depends on this)"
+            );
+        }
+    }
+
+
+    // ---- v259 (card t_de9809a4): CLAP editor lifecycle (display-gated) ----
+    //
+    // The fixture gui writes one line per clap_plugin_gui call into
+    // SLOOPER_CLAP_FIXTURE_GUI_LOG, so these pins assert the EXACT
+    // handoff order the CLAP spec requires (create < set_parent < show,
+    // hide < destroy) plus the host-side verdicts. REG4 is main-thread
+    // owned; the libtest thread IS the main thread (RUST_TEST_THREADS=1),
+    // which is exactly the ownership the pump assumes.
+
+    fn v259_pump_until(f: impl Fn() -> bool) -> bool {
+        for _ in 0..80 {
+            crate::vstedit::pump_clap_editors();
+            if f() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn v259_gui_log(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    /// The full embed lifecycle through the shared pump: create ->
+    /// set_parent(x11, container xid) -> show -> painted -> close ->
+    /// hide -> destroy, with the plugin-declared size landing on the
+    /// shared handle.
+    #[test]
+    fn v259_clap_editor_create_embed_paint_close() {
+        if cfg!(windows) {
+            eprintln!("skip: X11-twin lifecycle pins (fixture child window is X11); win32 twin covered by the source-parity pins + windows suite");
+            return;
+        }
+        if !crate::vstedit::x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        let dir = std::env::temp_dir().join("slooper-v259-gui1");
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("gui.log");
+        let _ = std::fs::remove_file(&log);
+        std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
+        let entry = fixture_entry("gui");
+        assert!(entry.has_editor(), "fixture-gui must gate as editor-bearing");
+        let mut win = entry
+            .open_clap_editor(48_000, "Pin GUI")
+            .expect("gui-bearing CLAP opens an editor");
+        assert!(
+            v259_pump_until(|| win.painted() || win.open_failed()),
+            "no paint verdict within 4 s"
+        );
+        assert!(!win.open_failed(), "the fixture gui must not be refused");
+        assert_eq!(win.width(), 320, "fixture declares 320 wide");
+        assert_eq!(win.height(), 200, "fixture declares 200 tall");
+        let g = v259_gui_log(&log);
+        let idx = |needle: &str| g.iter().position(|l| l.starts_with(needle));
+        let c = idx("create").expect("create() ran");
+        let sp = idx("setparent").expect("set_parent() ran");
+        let sh = idx("show").expect("show() ran");
+        assert!(c < sp && sp < sh, "CLAP gui call order broken: {:?}", g);
+        let xid = win.xid();
+        assert_ne!(xid, 0, "container xid published");
+        assert!(
+            g[sp].contains(&format!("x11 {}", xid)),
+            "set_parent must carry the x11 api + THIS container: {:?} (xid {xid:x})",
+            g[sp]
+        );
+        win.close();
+        assert!(
+            v259_pump_until(|| win.is_closed()),
+            "teardown must complete after close()"
+        );
+        let g2 = v259_gui_log(&log);
+        let hi = g2.iter().rposition(|l| l.starts_with("hide")).expect("hide on teardown");
+        let di = g2.iter().rposition(|l| l.starts_with("destroy")).expect("destroy on teardown");
+        assert!(hi < di, "spec: hide() then destroy(): {:?}", g2);
+        std::env::remove_var("SLOOPER_CLAP_FIXTURE_GUI_LOG");
+    }
+
+    /// Plugin-driven resize: the fixture calls clap_host_gui::
+    /// request_resize(377,211) when its hidden trigger param is armed;
+    /// the host sink parks it, the pump matches the container. Proves
+    /// the callback firewall path for gui extensions end to end.
+    #[test]
+    fn v259_clap_editor_plugin_resize_round_trip() {
+        if cfg!(windows) {
+            eprintln!("skip: X11-twin lifecycle pins (fixture child window is X11); win32 twin covered by the source-parity pins + windows suite");
+            return;
+        }
+        if !crate::vstedit::x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        let dir = std::env::temp_dir().join("slooper-v259-gui2");
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("gui.log");
+        let _ = std::fs::remove_file(&log);
+        std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
+        let e = fixture_entry("gui");
+        let mut win = e.open_clap_editor(48_000, "Pin R").expect("editor opens");
+        assert!(v259_pump_until(|| win.painted()), "never painted");
+        assert_eq!(win.width(), 320);
+        e.params().set(2, 1.0); // fixload cell: arms the request_resize
+        let input: Vec<f32> = (0..1536).map(|_| 0.5).collect();
+        let mut out = vec![0.0f32; 1536];
+        e.process(&input, &mut out); // delivers the PARAM_VALUE event
+        assert!(
+            v259_pump_until(|| win.width() == 377),
+            "request_resize(377,211) must reach the container (got {}x{})",
+            win.width(),
+            win.height()
+        );
+        assert_eq!(win.height(), 211);
+        win.close();
+        v259_pump_until(|| win.is_closed());
+        std::env::remove_var("SLOOPER_CLAP_FIXTURE_GUI_LOG");
+    }
+
+    /// closed(was_destroyed=false): the plugin asks to close while the
+    /// HOST still owns the gui -> pump must hide()+destroy() exactly
+    /// once, after the close request.
+    #[test]
+    fn v259_clap_editor_plugin_closed_destroys_once() {
+        if cfg!(windows) {
+            eprintln!("skip: X11-twin lifecycle pins (fixture child window is X11); win32 twin covered by the source-parity pins + windows suite");
+            return;
+        }
+        if !crate::vstedit::x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        let dir = std::env::temp_dir().join("slooper-v259-gui3");
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("gui.log");
+        let _ = std::fs::remove_file(&log);
+        std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
+        let e = fixture_entry("gui");
+        let mut win = e.open_clap_editor(48_000, "Pin C").expect("editor opens");
+        assert!(v259_pump_until(|| win.painted()), "never painted");
+        e.params().set(8, 0.6); // fixclose (alive polarity)
+        let input: Vec<f32> = (0..1536).map(|_| 0.5).collect();
+        let mut out = vec![0.0f32; 1536];
+        e.process(&input, &mut out);
+        assert!(
+            v259_pump_until(|| win.is_closed()),
+            "closed() must retire the window"
+        );
+        let g = v259_gui_log(&log);
+        let ci = g.iter().rposition(|l| l.starts_with("host-close 1")).expect("close request");
+        let di = g.iter().rposition(|l| l.starts_with("destroy")).expect("host destroyed the gui");
+        assert!(ci < di, "host must destroy only AFTER the request: {:?}", g);
+        win.close(); // idempotent after plugin-initiated close
+        std::env::remove_var("SLOOPER_CLAP_FIXTURE_GUI_LOG");
+    }
+
+    /// closed(was_destroyed=true): the plugin destroyed the gui itself.
+    /// The host must NOT call hide()/destroy() again — the
+    /// double-destroy class that kills real toolkits.
+    #[test]
+    fn v259_clap_editor_closed_destroyed_skips_host_destroy() {
+        if cfg!(windows) {
+            eprintln!("skip: X11-twin lifecycle pins (fixture child window is X11); win32 twin covered by the source-parity pins + windows suite");
+            return;
+        }
+        if !crate::vstedit::x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        let dir = std::env::temp_dir().join("slooper-v259-gui4");
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("gui.log");
+        let _ = std::fs::remove_file(&log);
+        std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
+        let e = fixture_entry("gui");
+        let mut win = e.open_clap_editor(48_000, "Pin D").expect("editor opens");
+        assert!(v259_pump_until(|| win.painted()), "never painted");
+        e.params().set(8, 1.0); // fixclose >= 0.75: was_destroyed polarity
+        let input: Vec<f32> = (0..1536).map(|_| 0.5).collect();
+        let mut out = vec![0.0f32; 1536];
+        e.process(&input, &mut out);
+        assert!(
+            v259_pump_until(|| win.is_closed()),
+            "closed(true) must retire the window"
+        );
+        let g = v259_gui_log(&log);
+        assert!(
+            g.iter().any(|l| l.starts_with("host-close 2")),
+            "the was_destroyed polarity must be used: {:?}",
+            g
+        );
+        assert!(
+            !g.iter().any(|l| l.starts_with("destroy")),
+            "double-destroy: host called destroy() on an already-destroyed gui: {:?}",
+            g
+        );
+        assert!(
+            !g.iter().any(|l| l.starts_with("hide")),
+            "host called hide() on an already-destroyed gui: {:?}",
+            g
+        );
+        win.close();
+        std::env::remove_var("SLOOPER_CLAP_FIXTURE_GUI_LOG");
     }
 }

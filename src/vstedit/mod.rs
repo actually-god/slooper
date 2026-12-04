@@ -40,6 +40,23 @@ mod win32;
 #[cfg(windows)]
 pub use win32::*;
 
+// ================================================================ clap (v259)
+
+/// One CLAP editor hand-off (card t_de9809a4, v259). Built by
+/// `claphost::ClapStageEntry::open_clap_editor`; the sounding instance is
+/// ALREADY live (the CLAP spec hosts the gui on the live instance — there
+/// is no CLAP shadow), so the req carries the `GuiCtl` control plane, the
+/// per-entry plugin→host sink, and the chain's shared parameter cells.
+pub(crate) struct ClapEditorReq {
+    pub path: String,
+    /// v85 naming rule: the editor title carries the plugin identity.
+    pub title: String,
+    pub gui: crate::claphost::GuiCtl,
+    pub(crate) host_slot: std::sync::Arc<crate::claphost::HostSlot>,
+    pub cells: std::sync::Arc<crate::vsthost::VstParams>,
+    pub ncell: usize,
+}
+
 // ---------------------------------------------------------------- W12c dpi
 //
 /// The chrome slot of a plugin editor, in egui LOGICAL points.
@@ -771,10 +788,11 @@ mod seam_tests {
                 "{os}: probe_child leaked a plain return — vendor teardown \
                  (sfizz LeakDetector class) would speak before process exit"
             );
+            // v259 added the CLAP refusal exit: 7 zero-exits per twin.
             assert_eq!(
                 body.matches("probe_exit(0)").count(),
-                6,
-                "{os}: probe_exit(0) milestone count drifted (7 exits, one non-zero)"
+                7,
+                "{os}: probe_exit(0) milestone count drifted (8 exits, one non-zero)"
             );
             assert_eq!(
                 body.matches("probe_exit(2)").count(),
@@ -806,26 +824,31 @@ mod seam_tests {
     #[test]
     fn v85_decorate_raises_front_after_proof() {
         let x = code_lines(&twin_path("x11"));
+        // VST2 + VST3 + CLAP decorate = 3, plus the CLAP req_show
+        // re-raise (v259 plugin-driven bring-to-front) = 4.
         assert_eq!(
             x.matches("XRaiseWindow(self.d, self.win)").count(),
-            2,
-            "both decorate fns (VST2 + VST3) must raise the front"
+            4,
+            "all three decorate fns (VST2 + VST3 + CLAP) must raise the front"
         );
+        // v259: declaration + 3 decorate sites + the XEmbed _XEMBED_INFO
+        // write = 5.
         assert_eq!(
             x.matches("XChangeProperty").count(),
-            3,
-            "1 FFI declaration + 2 decorate sites publish _NET_WM_NAME"
+            5,
+            "FFI declaration + all three decorate sites publish _NET_WM_NAME"
         );
         assert_eq!(
             x.matches("c\"_NET_WM_NAME\"").count(),
-            2,
-            "both decorates carry the UTF-8 identity title"
+            3,
+            "all three decorates carry the UTF-8 identity title"
         );
         let w = code_lines(&twin_path("win32"));
+        // 3 decorate raises + the CLAP req_show re-raise (v259) = 4.
         assert_eq!(
             w.matches("SWP_NOMOVE | SWP_NOSIZE").count(),
-            2,
-            "both Win32 decorate fns raise (front-on-open twin parity)"
+            4,
+            "all Win32 decorate fns raise (front-on-open twin parity)"
         );
         assert!(
             w.contains("SetWindowPos"),
@@ -856,11 +879,71 @@ mod seam_tests {
         for os in ["x11", "win32"] {
             let c = code_lines(&twin_path(os));
             assert_eq!(c.matches("pub fn identity(&self) -> &str").count(), 1, "{os}: identity accessor");
-            assert_eq!(c.matches("\n        identity,").count(), 2, "{os}: both constructors set it");
+            // v259: three open paths (VST2, VST3, CLAP) — all carry it.
+            assert_eq!(c.matches("\n        identity,").count(), 3, "{os}: every constructor sets it");
             assert!(c.contains("let identity = title.clone();"), "{os}: handle must keep its own copy (title moves into the GUI-thread closure)");
         }
     }
 }
+
+
+    /// v259 (card t_de9809a4) AC1 evidence pin, CROSS-OS: opens a REAL
+    /// gui-bearing CLAP through the shipped flow and proves the
+    /// create/parent/show/verify path paints on the OS running the test.
+    /// Path from SLOOPER_CLAP_REAL_TEST (CI windows step); default
+    /// ~/.clap/CHOWTapeModel.clap (the FOSS JUCE plugin, acquisition
+    /// recorded on the card). Skips silently when the file is absent —
+    /// the Linux lane runs it via the ignored slow-tier invocation, the
+    /// windows CI step downloads it and runs it with the env set.
+    #[test]
+    #[ignore = "slow-tier: dlopen+desktop"]
+    fn v259_real_clap_editor_paints_any_os() {
+        // Env-ONLY: the slow-tier monolith must NOT dlopen a JUCE plugin
+        // (loader contamination deadlocks a later VST2 pin — measured on
+        // both the local box and CI). Explicit opt-in = the evidence run.
+        let path = match std::env::var_os("SLOOPER_CLAP_REAL_TEST") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => {
+                eprintln!("skip: SLOOPER_CLAP_REAL_TEST unset (opt-in evidence pin)");
+                return;
+            }
+        };
+        if !path.is_file() {
+            eprintln!("skip: no real CLAP at {}", path.display());
+            return;
+        }
+        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::Clap, 48_000, None)
+            .expect("real clap loads");
+        let entry = load.entry;
+        if !entry.has_editor() {
+            eprintln!("skip: {} reports no embeddable gui", path.display());
+            return;
+        }
+        let mut win = entry
+            .open_clap_editor(48_000, entry.name())
+            .expect("gui-bearing CLAP opens an editor");
+        let mut painted = false;
+        for _ in 0..240 {
+            pump_clap_editors();
+            if win.painted() || win.open_failed() {
+                painted = win.painted();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let (w, h) = (win.width(), win.height());
+        let failed = win.open_failed();
+        win.close();
+        for _ in 0..40 {
+            pump_clap_editors();
+            if win.is_closed() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(painted, "real CLAP editor never painted (open_failed={failed})");
+        assert!(w >= 64 && h >= 48, "painted editor had no size: {w}x{h}");
+    }
 
 // ---------------------------------------------------------- v221 gate pins
 //
@@ -1161,23 +1244,26 @@ mod pull_budget_tests {
     fn twin_pull_wiring(os: &str) {
         let path = format!("{}/src/vstedit/{}.rs", env!("CARGO_MANIFEST_DIR"), os);
         let code = code_lines(&path);
-        // Exactly one beat site, and it is the budgeted one.
+        // One beat site PER EDITOR FAMILY, and every one is the budgeted
+        // one (v259 added the CLAP family: Editor3 + EditorClap = 2).
         assert_eq!(
             code.matches(concat!("self.pull", ".beat(self.ncell,")).count(),
-            1,
-            "{os}: the housekeeping param pull must run through PullBudget (single beat site)"
+            2,
+            "{os}: every housekeeping param pull must run through PullBudget"
         );
         assert_eq!(
             code.matches(concat!("pull: super::", "PullBudget::new(),")).count(),
-            1,
-            "{os}: Editor must own a PullBudget cursor"
+            2,
+            "{os}: every editor family must own a PullBudget cursor"
         );
-        // The ONLY naked full pull left is the teardown/persistence
-        // sync — a re-added full-range beat loop is the storm.
+        // The only naked full pulls are the teardown/persistence syncs
+        // (one per editor family — v259 CLAP twin adds the second); a
+        // re-added full-range BEAT loop in the housekeeping path is the
+        // storm this pin exists to catch.
         assert_eq!(
             code.matches("for k in 0..self.ncell").count(),
-            1,
-            "{os}: exactly one full-range pull may survive — teardown persistence"
+            2,
+            "{os}: only teardown-persistence full pulls may survive"
         );
     }
 
@@ -1186,9 +1272,11 @@ mod pull_budget_tests {
         twin_pull_wiring("x11");
         let path = format!("{}/src/vstedit/x11.rs", env!("CARGO_MANIFEST_DIR"));
         let code = code_lines(&path);
+        // One final readback per editor family that uses the cell-sync
+        // helper (VST3 shadow + v259 CLAP = 2).
         assert_eq!(
             code.matches(concat!("self.", "sync_cells();")).count(),
-            1,
+            2,
             "x11: teardown final readback must survive the budget rework"
         );
     }
