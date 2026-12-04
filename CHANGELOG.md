@@ -8,6 +8,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **CLAP plugins open their own windows.** A CLAP that ships an editor
+  (`clap.gui`) now gets its real plugin window exactly like a VST3 —
+  identity in the title, open/close/raise, resize within the plugin's
+  declared limits, and gestures in the plugin's GUI move the sound
+  through the same parameter mirror the sliders use. The automatic
+  parameter window stays as the honest fallback for CLAPs that carry no
+  GUI (or whose window fails the paint deadline), and its wording now
+  says which case you are in. (Earlier releases hosted CLAP window-less
+  by design; this release amends that deliberately.)
+
 - **The mixer scrolls with a bar — and it moves the main GUI too.** The
   mixer's shared vertical scroll was wheel-only and invisible; the mixer
   panel now carries a real, draggable scrollbar on its right edge, docked
