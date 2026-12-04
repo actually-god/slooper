@@ -1,4 +1,4 @@
-# Sidechain routing (v32 R5; tap semantics v95; per-send levels v97; sender send gain/pan v99)
+# Sidechain routing (v32 R5; tap semantics v95; per-send levels v97; sender send gain/pan v99 RETIRED by v260; LISTEN-ONLY model + hosted plugin SC bus v260)
 
 ## What sidechaining is
 
@@ -15,9 +15,12 @@ any other track's compressor.
 
 Everything runs on the realtime thread with zero allocations and no locks:
 
-* **Send matrix.** Each track owns a 128-bit send mask (`u128`, stored as
-  an atomic lo/hi `u64` pair — there is no `AtomicU128`): bit *k* of
-  track *t*'s word means "track *k* keys *t*'s effect chain".
+* **Listen matrix (v260 naming; field name `sc_send` retained).** Each
+  track owns a 128-bit mask (`u128`, stored as an atomic lo/hi `u64` pair
+  — there is no `AtomicU128`): bit *k* of track *t*'s word means "track
+  *k* keys *t*'s effect chain". Despite the legacy field name the word
+  lives on the LISTENER and is edited on the listener's mixer strip — it
+  is a *listen* row, not a send row (v260 listen-only model, below).
   `Engine::set_sc_send` clears the self-bit on the way in — a track can
   never key itself (that would be ordinary audio feedback through the
   detector).
@@ -57,9 +60,9 @@ Everything runs on the realtime thread with zero allocations and no locks:
   stopped source with clips/MIDI still expands edges (its key flows!),
   a source with nothing to play contributes nothing.
 * **The consumers.** `fx_mix` and `run_chain_block` pass the track's
-  sidechain row down to scripted slots. Plugins see silence for `sc` —
-  VST3 sidechain inputs need extra JACK port plumbing and are future
-  work (see below).
+  sidechain row down to scripted slots AND to hosted plugins that expose
+  a side-chain input (v260 — see "Hosted plugin side-chain bus" below;
+  plugins without a SC bus receive no key, matching pre-v260 behavior).
 * **Per-send receive levels (v97).** Each (target, source) pair carries a
   receive level (linear, default 1.0) that scales that source's tap
   *before* the sum — so a target fed by several sources can MIX its keys
@@ -70,21 +73,21 @@ Everything runs on the realtime thread with zero allocations and no locks:
   the offline mirror apply the identical factor. The slider in the mixer
   (see below) is the only editor; old project/config files carry no
   entries and therefore load at unity — pre-v97 behavior bit-for-bit.
-* **Per-sender send levels (v99).** Every SENDER additionally carries a
-  general send gain (linear, default 1.0) and a send pan (default centre)
-  applied to its tap BEFORE it routes to any receiver, so the full signal
-  order is tap → sender gain/pan → per-pair receive level → sum → the
-  target's SC row → detector. The pan re-pans the key before the mono
-  downmix (the SC bus carries ONE f32 per sample — script ABI v2's `sc`
-  argument): fold = (spl + spr)/√2 with the pan-law gains — centre =
-  unity, hard L/R = 0.707, exactly the v95 track-pan law. The documented
-  consequence: with every consumer mono-summing today, send pan acts as a
-  key-level trim (hard pan = 0.707 of the key, like −3 dB of send gain);
-  balance semantics activate when a stereo key consumer (plugin sidechain
-  bus, below) lands. Both values are block-constant and live + offline
-  share one `sc_out_scale` helper, so live and export ducks stay
-  bit-identical; a bit-compare fast path keeps untouched senders exactly
-  pre-v99 (defaults cost no trig).
+* **Per-sender send levels (v99) — RETIRED by v260 (LISTEN-ONLY model).**
+  v99 gave every SENDER a general send gain + send pan applied to its tap
+  before any receiver, edited by `send`/`s-pan` rows on the MIX page, and
+  persisted them as SELF-PAIR entries (`t == s`) in `Config::sc_recv_gain`.
+  The user ruling of 2026-12-03 ("a SC send AND a SC listen is redundant;
+  sidechain should be the LISTENING selection") overrides that design:
+  source selection lives ONLY on the consumer side (the listener's mixer
+  `SC` popup + the per-effect `SC` override), and per-key level shaping
+  lives ONLY on the receiver's side (the v97 per-pair receive level).
+  The sender-side sliders, the engine `sc_out_*` atomics, and the
+  `sc_out_scale` fold are REMOVED from both the live bus and the offline
+  mirror; the tap is exactly the v95 law (`dry × track_gain × pan-law`).
+  Migration: self-pair entries in old `sc_recv_gain` tables still
+  deserialize (old files must load) but are IGNORED on load and never
+  re-written; per-pair v97 entries are untouched. (`v260_sc_*` pins.)
 * **MIDI senders.** A muted source track's patterns still key the
   target when its synth instance is DEDICATED to that track. Tracks
   sharing one synth instance (e.g. several strips on the default piano)
@@ -130,9 +133,9 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   EXCLUSIVE**: the track-level send mask contributes nothing to that
   slot; the effect hears exactly its own source list.
 * The per-consumer row applies the SAME laws as the track row: tap
-  post sender pan/gain and mute/volume-independent (v95), the sender's
-  v99 send gain/pan fold, the v97 per-pair receive level, summed per
-  block with the same one-block detector lag. A source keyed into both
+  post sender pan/gain and mute/volume-independent (v95), the v97
+  per-pair receive level, summed per block with the same one-block
+  detector lag. A source keyed into both
   a track row and a slot row contributes the identical scaled tap to
   both. `Engine::sc_src_mask()` ORs a published slot-source union, so
   a muted source feeding only a SLOT still renders and keys it (v95
@@ -154,9 +157,11 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   serde-default — old projects load empty = bit-exact legacy behavior).
   The row format is shared by project saves, `Config.track_chain` and
   track templates, so all three round-trip the pick.
-* **Plugins**: a plugin slot STORES its pick (it persists and republishes
-  like a script slot), but the audible plugin SC bus is future work —
-  until then the mask on a VST row is inert plumbing (see Limitations).
+* **Plugins ride the row audibly (v260).** A plugin slot stores its pick
+  (persists and republishes like a script slot), and since v260 the pick
+  FEEDS the plugin's side-chain input bus when it has one — the same
+  two-tier law as scripts: `sc_srcs` non-zero = own row, zero = the
+  track-level row. See "Hosted plugin side-chain bus" below.
 * **Stock effects ride the row too (v207, MIX-SC-3).** The bundled
   dynamics + wah read their slot's row behind an appended `ext sc`
   (0..1) slider — `det = (1-amt)*|input| + amt*|key|`, amt=0 keeping the
@@ -170,6 +175,71 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   their picker surfacing is future work (their masks stay inert until
   then — default-feed behavior unchanged).
 
+## LISTEN-ONLY model (v260)
+
+Source selection is a LISTENER's decision and nothing else. The only
+sidechain selectors in the whole app are consumer-side:
+
+* the `SC` popup on the LISTENING track's mixer strip (track-level row —
+  "what keys THIS chain"), and
+* the per-effect `SC` override on a chain row (per-slot row — "what keys
+  THIS effect"; empty = fall back to the track row).
+
+Both speak the t_d4479e3d multi-select language. There is NO sender-side
+surface: v32's send-mask framing, v97's MIX-page relocation, and v99's
+sender `send`/`s-pan` trims are all overridden — v97's per-pair receive
+slider survives but lives inside the LISTENER's popup (it shapes what the
+listener mixes in, which is a listener decision). A source track's
+mixer strip never shows or edits who keys off it. Engine routing is
+derived from consumer requests only (track rows + slot rows); the tap
+law (v95) and the SC-vs-routing disjointness (docs/MIXER-ROUTING.md § 9)
+are unchanged by this ruling.
+
+## Hosted plugin side-chain bus (v260)
+
+Hosted plugins that expose a side-chain input now HEAR the selected
+sources; scripts keep their ABI-v2 `process_sc` path untouched, and
+plugins without a SC input behave exactly as before (no bus, no key).
+
+* **VST3.** At open, the audio INPUT bus list is enumerated
+  (`IComponent::getBusInfo`; the vendored vst3-host gained a
+  `audio_input_bus_types()` accessor — official `busType 1` =
+  SideChain). The SC bus is activated with `IComponent::activateBus`
+  before `start_processing` — the vendored crate REFUSES bus edits
+  while processing, so detection+activation must precede it (found via
+  the fixture: activation after start_processing left the bus silent).
+  Real SC plugins ship the bus INACTIVE; a host that never opts in
+  never gets a key). Routing stays on the
+  flat `AudioBuffers` frame: input channels are laid out
+  `[main.. | sc..]` in bus-index order — the vendored crate flattens
+  bus buffers in that order — so channels `[out_ch .. out_ch+sc_ch)`
+  carry the slot's key row (mono key duplicated across the SC bus's
+  channels; balance semantics are meaningless for a mono-downmixed
+  key — documented v99 consequence). The frame and its SC staging
+  vector are built ONCE at open (no per-block allocation on RT).
+* **CLAP.** FINDING (v261 research): the CLAP 1.x headers this tree
+  vendors define NO `side-channels` extension — the canonical
+  mechanism is the **audio-ports** extension: a plugin declares its
+  side-chain feed as an extra NON-MAIN input port
+  (`CLAP_AUDIO_PORT_IS_MAIN` absent; main is port 0), and
+  `clap_process.audio_inputs` is an ARRAY of per-port buffers mapped
+  by port index. The host scans input ports at instantiate, keeps the
+  first non-main port as the SC port, and grows its input buffer array
+  to feed `audio_inputs[1]` from the same slot rows (mono key
+  duplicated across the port's channels).
+* **Row law.** The SC buffer fed to a plugin slot is chosen exactly like
+  a scripted slot's: `sc_srcs != 0` → the per-slot row; `0` → the track
+  row. The offline export mirror feeds the identical rows (export-
+  speakers-agreement law).
+* **Test rigs.** Deterministic: compiled-C fixtures
+  (`scripts/porting/v261_sc_vst3_fixture.c` — VST3 with an opt-in
+  SideChain bus + energy observers in the state chunk;
+  `scripts/porting/v261_clap_sc_fixture.c` — CLAP declaring a second
+  non-main input port + hidden probe params `sc_sum`/`sc_blocks`/
+  `blocks`) report the RECEIVED SC energy to the pins.
+  Real-world (LOCAL rig only, never bundled): lsp-plugins VST3 (GPL) —
+  its compressor/limiter/gate classes carry side-chain input buses.
+
 ## Mixer integration
 
 * v204 (MIX-SC-2) moved sidechain INTO the mixer: the mixer strip / MIX
@@ -177,8 +247,10 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   in the shared click-toggle language (plain click toggles a source
   track, Shift+click extends a run, `none` clears; self excluded). The
   badge reads `SC<n>` (n track-level keys) or `SC+` (only per-effect
-  picks) — hover names every actual source. A routed row carries the
-  per-send **level slider** (v97, relocated verbatim): 0–200 %, `nnn %`
+  picks) — hover names every actual source. An ON row carries the
+  per-source **receive level slider** (v97, relocated verbatim; on the
+  LISTENER's side — the v260 listen-only model keeps it): 0–200 %,
+  `nnn %`
   readout, hover explains it and the status line echoes the pair +
   percent on release. The chain window's old **Sidechain in** editor is
   REMOVED — it now shows a read-only deference line ("Sidechain in —
@@ -189,39 +261,30 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   THIS effect listens to (empty = the track's `SC` row; a pick flips the
   slot to its exclusive list; `track row` resets). Echo:
   `sc "<effect>" listens to track n on/off`.
-* The MIX page (F9) channel columns carry two fixed **send rows** (v99):
-  `send` — a 0–200 % `nnn %` slider — and `s-pan` — an L/C/R slider with
-  `L40`/`C`/`R40` readout. These are the sender-side companions of the
-  v97 receive sliders: one knob shapes the key for EVERY target routing
-  this track (source picking lives on the TARGET's mixer `SC` popup).
-  Rows paint in every column (values persist live even unrouted); hover
-  explains the fader/mute independence and the mono-sum fold choice; the
-  status line echoes `sidechain send-out T<n>: nn %` / `pan: L<n>` on
-  release.
-* Sends persist per project (`Config::sc_send`, mirrored into the engine
+* The MIX page (F9) sender-side **send rows** (v99: `send` level +
+  `s-pan`) are REMOVED by v260 — they were the last sender-side surface,
+  and the listen-only model (above) retires them together with the
+  engine's per-sender trim. Columns now carry only the consumer-side
+  `SC` row. (`v260_sc_no_sender_rows_paint` pins the negative.)
+* Listen rows persist per project (`Config::sc_send` — the legacy name
+  of the consumer's listen mask; mirrored into the engine
   on boot and on every change; `write_config_deferred`). Receive levels
   persist sparsely as `Config::sc_recv_gain: Vec<ScRecvGain { t, s, gain, pan }>`
-  — only non-unity pairs are written (v97). Per-sender send levels ride
-  the SAME Vec as SELF-PAIR entries (`t == s`, v99): the self-bit is
-  never a legal route in the send mask, so the slot is provably free;
-  `gain` = send gain, `pan` = send pan in −1..=1 (0 = centre; the engine
-  and UI use [0,1] with 0.5 = centre). v97-era files carry no self
-  entries and no `pan` key and load at unity/centre — pre-v99 behavior
-  bit-for-bit.
+  — only non-unity pairs are written (v97). v99-era files may carry
+  SELF-PAIR entries (`t == s`) that stored the retired sender trims:
+  they still deserialize (old files must load) but are IGNORED on load
+  and never re-written (v260 migration law, pinned in config.rs); the
+  optional `pan` key of older files loads and vanishes harmlessly.
 * The chain window tags effects loaded through the v2 entry so it is
   visible whether an insert can actually *use* a key.
 
 ## Limitations / future work
 
-* **Plugins**: VST3/VST2 sidechain inputs (`BusInfo` sidechain bus, extra
-  JACK input ports fed from the same bus) are not wired yet — the SC bus
-  currently feeds scripted effects only. The mixer model is identical
-  either way, so plugin support is plumbing, not redesign. v189: plugin
-  slots already STORE a per-consumer source pick; feeding it audibly is
-  the remaining plumbing.
-* The bus is mono (post-pan downmix factor per the tap law above) — the
-  v99 send pan is therefore the documented mono fold of that same law:
-  until a stereo key consumer exists it is a key-level trim, ±0…−3 dB.
+* The bus is mono (post-pan downmix factor per the tap law above).
+  Stereo side-chain inputs on hosted plugins therefore receive the mono
+  key duplicated (v260) — documented, since the tap law already folds
+  the key to mono; true stereo keys would need a per-side tap law, not
+  yet designed.
 * Muted MIDI sources key only through dedicated synth instances (above).
 * 128 tracks max ⇒ exactly one `u128` per track; no per-target edge
   budget tuning needed at this scale. v117: the live edge table carries
@@ -232,6 +295,21 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
 
 ## Tests
 
+* `v261_sc_vst3_bus_activated_and_fed` / `v261_sc_vst3_unfed_key_stays_silent`
+  / `v261_sc_entry_without_bus_is_unchanged` (`vsthost.rs`): the raw-C
+  fixture (`scripts/porting/v261_sc_vst3_fixture.c`) with a busType-1
+  opt-in SideChain bus — fed key lands sample-exactly (OUT = IN + 0.5*SC)
+  and the plugin's own state observers count it; an un-fed key stays
+  exactly silent (negative control); a plugin WITHOUT the bus is
+  bit-identical through the new `process_with_sc` seam.
+* `v261_sc_clap_feed_port_and_energy` / `v261_sc_clap_unfed_port_stays_silent`
+  (`claphost.rs`): the second NON-MAIN input port is discovered at open;
+  the key arrives on `audio_inputs[1]` (echo + probe-param energy
+  counters), silence law otherwise.
+* `v261_sc_chain_row_law_reaches_plugin_slots` (`audio/mod.rs`): stub
+  plugin entries in a real chain prove the per-slot LISTEN row law is
+  the scripted arm's row law (empty mask → track row; own mask → own
+  row only) — the engine hands the RIGHT row to the host seam above.
 * `v117_live_edge_table_*` (`audio/mod.rs`): the LIVE path driven
   directly (`new_proc` + stub `BlockIo`) — 400-edge and 16,002-edge
   rigs demand every routed target's key arrives (pre-v117 the 256-entry
