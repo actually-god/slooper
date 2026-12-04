@@ -1,10 +1,11 @@
 # Sampler crossfade curves — design (SAMP-XF-0)
 
-Status: **accepted design; binding** for SAMP-XF-1 (engine curves,
-t_16b88781), SAMP-XF-2 (picker + preview UI, t_c5364e27), SAMP-XF-3
-(custom curve presets: data model + eval + persistence, t_2330024a),
-SAMP-XF-4 (preset management UI, t_72c1ddbc) and SAMP-LP-3 (loop-seam
-crossfade shape, t_0743a172). Filed by plugin-designer 2026-11-28 from
+Status: **IMPLEMENTED (series closed)** — SAMP-XF-1 v188 (engine curves),
+SAMP-XF-3 v193 (custom curve presets: eval, transport, persistence),
+SAMP-XF-2 v194 (picker + live shape preview), SAMP-LP-3 v195 (loop-seam
+crossfade shape), SAMP-XF-4 v196 (preset manager UI). The decisions below
+stay the binding law for the shipped
+code. Filed by plugin-designer 2026-11-28 from
 the user's request: *crossfades should offer selectable curve types like
 the automation manager, and user-drawn curves should be savable with the
 instrument.*
