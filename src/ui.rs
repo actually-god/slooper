@@ -22522,6 +22522,10 @@ impl eframe::App for App {
             || (0..MAX_LOOPS).any(|t| self.backend.engine.rec_state_of(t) == TR_REC);
         self.paint_tick_ms = if active { 20 } else { 1000 };
         ctx.request_repaint_after(std::time::Duration::from_millis(self.paint_tick_ms));
+        // v258 (card t_a21b9228): frame-gap recorder (SLOOPER_FRAMELOG=
+        // <path>): one CSV row per frame — gap/logic/ui/tail ms. No-op
+        // when the env var is unset; never influences scheduling.
+        crate::frametime::logic_in(active, self.paint_tick_ms);
 
         // v107: MCP server — hot start/stop pair + drain of the command
         // queue onto the UI thread (docs/MCP-DESIGN.md D3). Worker threads
@@ -22717,6 +22721,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+        // v258: ui-hook duration stamp for the frame recorder.
+        let _m = crate::frametime::ui_mark_pair();
         self.ui_root(ui);
     }
 }

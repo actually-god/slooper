@@ -29,6 +29,7 @@ pub mod crash;
 pub mod ffiguard;
 pub mod fx;
 pub mod fxgui;
+pub mod frametime;
 pub(crate) mod kit;
 pub mod mcp;
 pub mod mcp_plugins;
