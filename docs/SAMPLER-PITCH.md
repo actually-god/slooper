@@ -126,6 +126,20 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   septabee's Alt+Z curve adjust). Right-click note = menu: *clear pitch
   curve*, *numeric editor* (replaces the v52 glide numeric rows; reuse
   that widget). Shift+RMB on the curve = delete (existing language).
+- **Type + amount per point** (v264, card t_0dc36e26 — one interaction
+  law with the automation manager): grabbing a dot SELECTS it — a
+  curve-TYPE selector (`straight / settle / rush`, the documented
+  `automation::CURVE_TYPES` presets 0 / +0.75 / −0.75) pops up on a
+  band at the window's bottom (canvas bottom edge, above the scrollbar
+  — the strategic blank spot). The AMOUNT is the wheel over the point —
+  hover, or HOLDING it — ±0.1 per notch, clamp ±1, verbatim the
+  automation `Node::c` law (see src/automation.rs). Storage: each point
+  may carry an optional curvature `NBPt::c` shaping the segment that
+  ARRIVES there; all-unshaped curves keep evaluating with the exact
+  v105 PCHIP, once any point is shaped the curve evaluates as per-segment
+  warp interpolation. Persistence: shapes ride the additive
+  `slooper-npbc` meta — readers before v264 ignore it wholesale, so old
+  projects load bit-identically and old builds simply play unshaped.
 - **Visual**: note body grows a curve trail (cents ↕, note row = 0).
   v168 (pbc-2): the axis is LINEAR — ±1200 ¢ = trail_half px
   (= max(2·row_h, 24)), px-per-cent CONSTANT, and the trail EXTENDS
