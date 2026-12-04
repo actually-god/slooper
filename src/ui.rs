@@ -2821,6 +2821,7 @@ pub struct App {
     peak_disp: f32,
     /// v251: the repaint delay this frame requested (20 = active,
     /// 1000 = idle safety net). Observation seam for the heartbeat pins.
+    /// v257 (card t_554e161c): + 50 = unfocused background tier.
     paint_tick_ms: u64,
 }
 
@@ -21993,7 +21994,13 @@ impl App {
 
     fn handle_evt(&mut self, evt: Evt) {
         match evt {
-            Evt::Unavailable(msg) => self.status = msg,
+            Evt::Unavailable(msg) => {
+                // v257: a frozen nonzero master peak (RT thread died mid-
+                // audio) must not pin the tabbed-out background tier — the
+                // hand-off clears the stale atomic (paint_tier_ms law).
+                self.backend.peak.store(0, Ordering::Relaxed);
+                self.status = msg;
+            }
             Evt::Ready {
                 client_name,
                 sample_rate,
@@ -22477,6 +22484,44 @@ fn paint_edo_label(
     }
 }
 
+// ---- v257 (card t_554e161c): tabbed-out viewability ------------------------
+// The repaint-tier decision lives HERE, pure, so headless pins hold the whole
+// contract (no live winit focus event needed to test it). Law:
+//  * FOCUSED + active          -> `PAINT_MS_ACTIVE` (v251 ~50 fps) — unchanged.
+//  * UNFOCUSED + scene alive   -> `PAINT_MS_BG` (~20 fps): transport position,
+//    record lamps and meters keep moving viewably while the user works in
+//    another window (the report: the tabbed-out UI crawled at the ~1 fps
+//    idle safety net).
+//  * everything else           -> `PAINT_MS_IDLE` (v251 1 s backstop): a
+//    silent unfocused UI costs exactly what a focused idle one costs — the
+//    background tier is NOT the resurrected unconditional 10 Hz heartbeat.
+// `focused == None` (state not yet plumbed / headless ctx) counts as FOCUSED:
+// v251 behavior is the safe default.
+// Hidden/occluded policy: App gets NO usable hidden signal on Wayland (winit
+// 0.30.13 `is_visible()/is_minimized()` return `None` — "clients don't know";
+// KWin simply stops presenting occluded surfaces), while on X11/Xwayland
+// eframe itself clamps repaints of invisible/minimized windows to 100 ms
+// (`INVISIBLE_WINDOW_REPAINT_INTERVAL`, eframe-0.36 run.rs). So the
+// background tier only ever costs a live scene a compositor presents.
+pub(crate) const PAINT_MS_ACTIVE: u64 = 20;
+pub(crate) const PAINT_MS_BG: u64 = 50;
+pub(crate) const PAINT_MS_IDLE: u64 = 1000;
+
+/// Pick the heartbeat tier. `scene_live` = audio is flowing right now (the
+/// RT master-peak atomic sits above the noise floor), which is what makes
+/// unfocused-but-visible worth ~20 fps even with the transport stopped
+/// (live input / an instrument being played — the meters are the moving
+/// surface then).
+pub(crate) fn paint_tier_ms(active: bool, scene_live: bool, focused: Option<bool>) -> u64 {
+    if focused == Some(false) && (active || scene_live) {
+        PAINT_MS_BG
+    } else if active {
+        PAINT_MS_ACTIVE
+    } else {
+        PAINT_MS_IDLE
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
         // W8b (Windows): remember the main window's HWND — this thread
@@ -22503,7 +22548,14 @@ impl eframe::App for App {
             || self.backend.engine.preview_active()
             || self.backend.engine.audition_active()
             || (0..MAX_LOOPS).any(|t| self.backend.engine.rec_state_of(t) == TR_REC);
-        self.paint_tick_ms = if active { 20 } else { 1000 };
+        // v257 (card t_554e161c): focus arrives through egui's viewport info
+        // (egui-winit sets ViewportInfo.focused from WindowEvent::Focused —
+        // same seam the rack focus-edge read uses); the master-peak atomic
+        // says audio is flowing even when the transport is stopped.
+        let focused = ctx.input(|i| i.viewport().focused);
+        let scene_live =
+            f32::from_bits(self.backend.peak.load(Ordering::Relaxed)) > 1e-4;
+        self.paint_tick_ms = paint_tier_ms(active, scene_live, focused);
         ctx.request_repaint_after(std::time::Duration::from_millis(self.paint_tick_ms));
 
         // v107: MCP server — hot start/stop pair + drain of the command
@@ -84500,11 +84552,14 @@ mod tests {
         // CONCAT-SPLIT (v215 lesson re-learned by THIS battery): a
         // single-segment literal lets a global prod edit rewrite the pin's
         // own needle in lockstep -> vacuous pass. Keep the split.
-        let tiers = concat!("= if active { 20 } else { 100", "0 };");
+        // v257: the tier VALUES moved into `paint_tier_ms` (still ONE place,
+        // pinned by v257_tier_source_pin); the logic seam must call it with
+        // all three inputs — active, scene_live, focused.
+        let tier_call = concat!("paint_tier_ms(", "active, scene_live, focused);");
         assert_eq!(
-            body.matches(tiers).count(),
+            body.matches(tier_call).count(),
             1,
-            "active=50fps / idle=1 s safety net (bump in ONE place)"
+            "v257: active/scene-live/focused feed the ONE tier decision"
         );
         assert!(
             body.contains("audition_active()"),
@@ -85725,6 +85780,143 @@ mod tests {
         assert!(
             !region.contains(concat!(".", "fill(")),
             "monitor frame must not fork its own fill"
+        );
+    }
+
+    // ---- v257 (card t_554e161c): tabbed-out background paint tier ----
+    //
+    // The user report: with the window unfocused the UI crawled at ~1 fps —
+    // exactly the v251 idle safety net. The fix: unfocused + a live scene
+    // (transport/rec/preview/audition active, OR audio flowing so meters
+    // move) repaints at the ~20 fps background tier; everything idle keeps
+    // the 1 s backstop, focused keeps 20 ms untouched.
+
+    /// Focus injection seam mirroring egui-winit (which sets both the flat
+    /// `RawInput::focused` and `ViewportInfo.focused`, lib.rs Focused arm +
+    /// `viewport_info.focused = Some(window.has_focus())`).
+    fn v257_set_focused(ctx: &egui::Context, focused: Option<bool>) {
+        ctx.input_mut(|i| {
+            i.raw.focused = focused.unwrap_or(true);
+            if let Some(v) = i.raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+                v.focused = focused;
+            }
+        });
+    }
+
+    #[test]
+    fn v257_paint_tier_table() {
+        // focused/unknown + active = v251 fast tier, LITERAL 20 (not the
+        // constant — a pin that reads the constant cannot catch a bump).
+        assert_eq!(paint_tier_ms(true, false, Some(true)), 20);
+        assert_eq!(paint_tier_ms(true, true, Some(true)), 20);
+        assert_eq!(
+            paint_tier_ms(true, false, None),
+            20,
+            "focus not plumbed yet counts as focused (v251 default)"
+        );
+        // unfocused + something alive = background ~20 fps
+        assert_eq!(paint_tier_ms(true, false, Some(false)), 50);
+        assert_eq!(paint_tier_ms(false, true, Some(false)), 50);
+        // idle unfocused costs what focused idle costs — no resurrected 10 Hz
+        assert_eq!(paint_tier_ms(false, false, Some(false)), 1000);
+        assert_eq!(paint_tier_ms(false, false, None), 1000);
+        assert_eq!(paint_tier_ms(false, false, Some(true)), 1000);
+    }
+
+    #[test]
+    fn v257_bg_tier_frames_through_real_logic() {
+        let mut app = headless_app("v257bg");
+        let ctx = egui::Context::default();
+        // Focused/unknown + transport: unchanged fast tier.
+        app.backend.engine.set_transport(true);
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(app.paint_tick_ms, 20, "focused active tier unchanged");
+        // Unfocused + transport: the background tier (>= 15 fps viewable).
+        v257_set_focused(&ctx, Some(false));
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 50,
+            "unfocused + transport must animate at the background tier"
+        );
+        // Unfocused + transport OFF + silent: back to the 1 s safety net.
+        app.backend.engine.set_transport(false);
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 1000,
+            "idle unfocused keeps the v251 power contract"
+        );
+        // Unfocused + live audio, no transport (meters moving): background.
+        app.backend
+            .peak
+            .store(0.05f32.to_bits(), Ordering::Relaxed);
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 50,
+            "meters must animate while tabbed out (live input, transport off)"
+        );
+        // ...and silence returns to the net; focused never uses 50.
+        app.backend.peak.store(0, Ordering::Relaxed);
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(app.paint_tick_ms, 1000);
+        v257_set_focused(&ctx, Some(true));
+        app.backend
+            .peak
+            .store(0.05f32.to_bits(), Ordering::Relaxed);
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 1000,
+            "focused idle (even with audio) stays on the safety net — v251 law"
+        );
+    }
+
+    #[test]
+    fn v257_dead_backend_cannot_pin_bg_tier() {
+        // A frozen nonzero master peak must not hold a silent unfocused UI at
+        // the background tier: the Unavailable hand-off clears the stale
+        // atomic (the tier reads it every frame).
+        let mut app = headless_app("v257dead");
+        app.backend
+            .peak
+            .store(0.3f32.to_bits(), Ordering::Relaxed);
+        app.handle_evt(crate::audio::Evt::Unavailable("test: server gone".into()));
+        assert_eq!(
+            app.backend.peak.load(Ordering::Relaxed),
+            0,
+            "Unavailable clears the stale RT peak"
+        );
+    }
+
+    #[test]
+    fn v257_tier_source_pin() {
+        let src = include_str!("ui.rs");
+        let cut = src.find("\nmod tests").expect("mod tests boundary");
+        let prod = &src[..cut];
+        let l0 = prod.find("fn logic(").expect("logic seam");
+        let l1 = prod[l0..].find("\n    fn ui(").expect("logic body ends at fn ui(");
+        let body = &prod[l0..l0 + l1];
+        assert_eq!(
+            body.matches(concat!("viewport()", ".focused")).count(),
+            1,
+            "focus is read once per frame through the egui viewport seam"
+        );
+        assert_eq!(
+            body.matches(concat!("paint_tier_ms(", "active, scene_live, focused)")).count(),
+            1,
+            "the tier call takes exactly the three pinned inputs"
+        );
+        assert_eq!(
+            body.matches(concat!("> 1e-", "4")).count(),
+            1,
+            "scene-live probe threshold is pinned (-80 dBFS noise floor)"
+        );
+        // Tier VALUES live exactly once in the module (bump in ONE place).
+        assert_eq!(prod.matches("PAINT_MS_ACTIVE: u64 = 20").count(), 1);
+        assert_eq!(prod.matches(concat!("PAINT_MS_BG: u64 = 5", "0")).count(), 1);
+        assert_eq!(prod.matches("PAINT_MS_IDLE: u64 = 1000").count(), 1);
+        assert_eq!(
+            prod.matches(concat!("peak.store(0, ", "Ordering::Relaxed)")).count(),
+            1,
+            "exactly one stale-peak clear seam (Unavailable)"
         );
     }
 
