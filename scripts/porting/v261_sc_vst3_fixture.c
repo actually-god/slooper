@@ -188,7 +188,7 @@ static int64_t bus_energy(AudioBusBuffers* bus, int32_t frames) {
     for (int32_t c = 0; c < bus->numChannels; c++) {
         float* d = ch[c];
         if (!d) continue;
-        for (int32_t i = 0; i < frames; i++) sum += (int64_t)(d[i] < 0 ? -d[i] : d[i]) * 1000000;
+        for (int32_t i = 0; i < frames; i++) sum += (int64_t)((d[i] < 0 ? -d[i] : d[i]) * 1000000.0);
     }
     return sum;
 }
