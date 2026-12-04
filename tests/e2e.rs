@@ -5109,13 +5109,19 @@ fn e2e_v260_sc_recv_levels_shape_both_targets_live() {
         l1 < base_l * 1.25 && r1 > base_r * 1.5,
         "closing the other receive opens the OTHER bus only: L {l0}->{l1}, R {r0}->{r1}"
     );
-    // Re-open both: back under the baseline duck (no stuck state).
+    // Re-open the closed pair: THAT bus dives back under the baseline
+    // duck; the other bus already sits at the full-duck floor and must
+    // HOLD there (no stuck state either way).
     b.engine.set_sc_recv_gain(1, 0, 1.0);
     let (fl, fr) = v99_both(&ring_l, &ring_r, &widx, sr);
     b.cmd(Cmd::StopAll);
     assert!(
-        fl < l1 * 0.85 && fr < r1 * 0.85,
-        "re-opening both restores the deep duck: L {fl} vs open {l1}; R {fr} vs open {r1}"
+        fr < r1 * 0.85,
+        "re-opening the closed pair restores the deep duck: R {r1} -> {fr}"
+    );
+    assert!(
+        (fl - l1).abs() < l1 * 0.1,
+        "the never-touched bus holds its full duck: L {l1} -> {fl}"
     );
 }
 
