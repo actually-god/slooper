@@ -1344,6 +1344,13 @@ pub struct Engine {
     /// does not move while auditioning, so reading `pos` left the bar
     /// permanently static, the v10.2 report).
     preview_pos: AtomicU64,
+    /// v258 (card t_a21b9228): bumped once per RT block whose master peak
+    /// clears the -70 dBFS activity floor. Counter MOVEMENT tells the
+    /// paint tier "audio is observable right now" (the master meter is
+    /// live) without the GUI ever reading audio buffers; silence costs a
+    /// single compare per block. Consumed by the v251 heartbeat decision
+    /// in `ui::App::logic`.
+    audio_activity: AtomicU64,
     /// v38 R1: piano-roll AUDITION voice pool (see `play_audition`). Each
     /// voice stages `(relative sample, kind, ch, d1, d2)` events through a
     /// track's LIVE synth + chain — the offline `bounce_track_preview`
@@ -1506,6 +1513,7 @@ impl Engine {
             preview_on: AtomicU8::new(0),
             preview_drained: AtomicBool::new(false),
             preview_pos: AtomicU64::new(0),
+            audio_activity: AtomicU64::new(0),
             aud_voices: std::sync::Mutex::new(Arc::new(Vec::new())),
             aud_vid: AtomicU64::new(0),
             aud_gen: AtomicU64::new(0),
@@ -2641,6 +2649,18 @@ impl Engine {
 
     pub fn audition_pos(&self) -> u64 {
         self.aud_pos.load(Ordering::Relaxed)
+    }
+
+    /// v258 (card t_a21b9228): movement of this counter = "audio passed
+    /// the master activity floor recently" — the paint-tier wake source
+    /// for monitoring / external playback / jamming without transport.
+    pub fn audio_activity(&self) -> u64 {
+        self.audio_activity.load(Ordering::Relaxed)
+    }
+
+    /// Simulate one audible block (the RT tick path; test/diagnostic seam).
+    pub fn bump_audio_activity(&self) {
+        self.audio_activity.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn aud_gen(&self) -> u64 {
@@ -8399,6 +8419,13 @@ impl Proc {
             Ordering::Relaxed,
         );
         self.peak.store(peak_val, Ordering::Relaxed);
+        // v258 (card t_a21b9228): a block whose peak clears ~-70 dBFS is
+        // observable on the master meter — count it so the paint tier can
+        // keep the UI smooth while audio moves. Silence: one compare.
+        // (`peak_val` is the f32 peak in ATOMIC-u32 bit patterns.)
+        if f32::from_bits(peak_val) > 3e-4 {
+            self.engine.audio_activity.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
