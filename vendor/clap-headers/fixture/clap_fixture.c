@@ -1,4 +1,4 @@
-// slooper CLAP host test fixture: two deterministic plugins in one DSO.
+// slooper CLAP host test fixture: three deterministic plugins in one DSO.
 //
 //   com.slooper.fixture-gain — stereo effect: out = in * gain (param "gain",
 //                              plain 0..1, default 1.0).
@@ -6,8 +6,17 @@
 //                              ideal sine at 440 Hz (key A4; other keys
 //                              follow 12-TET) with amplitude 0.5 * velocity
 //                              * amp, param "amp" plain 0..1 default 1.0.
+//   com.slooper.fixture-gui  — effect with a clap.gui factory (v259):
+//                              embedded X11/Win32 only (no floating); every
+//                              gui call appends one line to the file named
+//                              by SLOOPER_CLAP_FIXTURE_GUI_LOG so the host
+//                              pins can assert the exact handoff order;
+//                              on Linux set_parent creates a REAL child
+//                              window (mapped only by show()) so the
+//                              container's paint-verification logic is
+//                              exercised for real.
 //
-// Both implement clap.params, clap.audio-ports, clap.state so scan, param
+// All implement clap.params, clap.audio-ports, clap.state so scan, param
 // relay, audio and state round-trips are all pinned against known output.
 // State is plain text: "F1 <gain> <amp>" (load tolerates missing fields).
 // v79: the GAIN plugin additionally implements clap_plugin_preset_load
@@ -42,6 +51,10 @@ static const char *fix_getenv(const char *name) { return getenv(name); }
 
 #include <clap/clap.h>
 
+#ifdef __linux__
+#include <X11/Xlib.h>
+#endif
+
 #define SINE_VOICES 8
 #define TWO_PI 6.2831853071795864769
 
@@ -55,6 +68,18 @@ typedef struct fixture_plugin {
    clap_plugin_t             plugin;
    const clap_host_t        *host;
    bool                      is_sine; // select behaviour by descriptor id
+   bool                      is_gui;  // v259: descriptor carries clap.gui
+
+   // v259: gui hosting state (fixture-gui only)
+   bool     gui_created;
+   bool     gui_shown;
+   bool     gui_req_sent;   // host_gui request_resize trigger fired
+   bool     close_reported; // v259: host_gui closed trigger fired
+   uint32_t gui_w, gui_h;   // current size (default 320x200)
+#ifdef __linux__
+   void           *gui_dpy; // Display* — own connection, child at set_parent
+   unsigned long   gui_win; // X Window id of the child
+#endif
 
    double                    gain; // plain 0..1 (effect)
    double                    amp;  // plain 0..1 (synth)
@@ -84,6 +109,10 @@ typedef struct fixture_plugin {
 } fixture_plugin_t;
 
 static fixture_plugin_t *selfp(const clap_plugin_t *p) { return (fixture_plugin_t *)p->plugin_data; }
+
+// v259: append one line to the gui-call log (SLOOPER_CLAP_FIXTURE_GUI_LOG).
+// Defined below (gui section); declared here for fx_apply_param.
+static void gui_log(const fixture_plugin_t *f, const char *line);
 
 //////////////////////////  plugin core  //////////////////////////////////
 
@@ -133,7 +162,47 @@ static void fx_apply_param(const clap_plugin_t *p, const clap_event_param_value_
    fixture_plugin_t *f = selfp(p);
    if (v->param_id == 1) f->gain = v->value;
    else if (v->param_id == 2) f->amp = v->value;
-   else if (v->param_id == 3 && v->value >= 0.5 && !f->load_armed) {
+   else if (v->param_id == 3 && f->is_gui && v->value >= 0.5 && !f->gui_req_sent) {
+      // v259: stand-in for a plugin-driven resize — reach the host's
+      // clap.gui sink and request a size the pin then reads back from
+      // the container. Deterministic hook: the param event (same
+      // pattern as the v67 preset-load report).
+      const clap_host_gui_t *hg = NULL;
+      f->gui_req_sent = true;
+      if (f->host && f->host->get_extension)
+         hg = (const clap_host_gui_t *)f->host->get_extension(f->host, CLAP_EXT_GUI);
+      if (hg && hg->request_resize) {
+         bool accepted = hg->request_resize(f->host, 377, 211);
+         char buf[64];
+         snprintf(buf, sizeof(buf), "host-request-resize %d", accepted ? 1 : 0);
+         gui_log(f, buf);
+      } else {
+         gui_log(f, "host-request-resize NO-SINK");
+      }
+   }
+   else if (v->param_id == 9 && f->is_gui && v->value >= 0.5 && !f->close_reported) {
+      // v259: deterministic plugin-side close — call the host's
+      // clap_host_gui::closed (was_destroyed = false: the HOST still
+      // owns the gui here; the pump must hide+destroy exactly once).
+      f->close_reported = true;
+      /* value >= 0.75 simulates the OTHER closed() polarity: the plugin
+         destroyed its own gui first and the host must NOT destroy twice. */
+      bool gone = v->value >= 0.75;
+      const clap_host_gui_t *hg = NULL;
+      if (f->host && f->host->get_extension)
+         hg = (const clap_host_gui_t *)f->host->get_extension(f->host, CLAP_EXT_GUI);
+      if (hg && hg->closed) {
+         if (gone) {
+            f->gui_created = false; /* simulate self-destruction (leak) */
+            gui_log(f, "self-destroy");
+         }
+         hg->closed(f->host, gone);
+         gui_log(f, gone ? "host-close 2" : "host-close 1");
+      } else {
+         gui_log(f, "host-close NO-SINK");
+      }
+   }
+   else if (v->param_id == 3 && !f->is_gui && v->value >= 0.5 && !f->load_armed) {
       // v67: "load one of my presets" - report through the host's
       // clap.preset-load sink, then mutate our own gain so a chunk
       // harvest proves the host captured a plugin-side change.
@@ -252,7 +321,7 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
 
 //////////////////////////  params  ///////////////////////////////////////
 
-#define PARAM_COUNT 8 /* +5 hidden probe params (v103 x2, v104 x3) */
+#define PARAM_COUNT 9 /* +5 hidden probe params (v103 x2, v104 x3) + v259 fixclose */
 
 static uint32_t pm_count(const clap_plugin_t *p) { (void)p; return PARAM_COUNT; }
 
@@ -299,11 +368,17 @@ static bool pm_get_info(const clap_plugin_t *p, uint32_t idx, clap_param_info_t 
      snprintf(info->name, CLAP_NAME_SIZE, "%s", "probe-poly-n");
      info->min_value = 0.0; info->max_value = 4095.0; info->default_value = 0.0;
      info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
-   } else {
+   } else if (idx == 7) {
      info->id = 8;
      snprintf(info->name, CLAP_NAME_SIZE, "%s", "probe-poly-p");
      info->min_value = 0.0; info->max_value = 127.0; info->default_value = 0.0;
      info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
+   } else {
+     // v259 (card t_de9809a4): "close the gui" trigger for the closed()
+     // pump pin (gui descriptor only).
+     info->id = 9;
+     snprintf(info->name, CLAP_NAME_SIZE, "%s", "fixclose");
+     info->min_value = 0.0; info->max_value = 1.0; info->default_value = 0.0;
    }
    return true;
 }
@@ -318,6 +393,7 @@ static bool pm_get_value(const clap_plugin_t *p, clap_id id, double *out) {
    if (id == 6) { *out = (double)f->poly_msgs; return true; }
    if (id == 7) { *out = (double)((f->poly_ch << 8) | f->poly_note); return true; }
    if (id == 8) { *out = (double)f->poly_press; return true; }
+   if (id == 9) { *out = f->close_reported ? 1.0 : 0.0; return true; }
    return false;
 }
 
@@ -588,6 +664,196 @@ static const clap_preset_discovery_provider_descriptor_t *prov_factory_desc(
 static const clap_preset_discovery_factory_t s_discovery_factory = {
    prov_factory_count, prov_factory_desc, prov_create };
 
+////////////////////  gui factory (v259)  //////////////////////////////////
+//
+// Implements the FULL clap_plugin_gui surface. Every call appends one
+// line to SLOOPER_CLAP_FIXTURE_GUI_LOG (when set) so host pins assert the
+// exact create/set_parent/show/hide/destroy handoff order and the window
+// identity. Embed-only: x11 (Linux, real child window) and win32 (API
+// string only — no child: windows-lane verification uses a real plugin).
+
+static void gui_log(const fixture_plugin_t *f, const char *line) {
+   const char *p;
+   FILE *fp;
+   (void)f;
+   p = fix_getenv("SLOOPER_CLAP_FIXTURE_GUI_LOG");
+   if (!p || !*p) return;
+   fp = fopen(p, "a");
+   if (!fp) return;
+   fprintf(fp, "%s\n", line);
+   fclose(fp);
+}
+
+static bool gui_is_api(const clap_plugin_t *p, const char *api, bool is_floating) {
+   (void)p;
+   if (is_floating) return false; // embed-only fixture
+   return api && (strcmp(api, CLAP_WINDOW_API_X11) == 0 ||
+                  strcmp(api, CLAP_WINDOW_API_WIN32) == 0);
+}
+
+static bool gui_get_preferred(const clap_plugin_t *p, const char **api, bool *is_floating) {
+   (void)p; (void)api; (void)is_floating;
+   return false; // no preference
+}
+
+static bool gui_create(const clap_plugin_t *p, const char *api, bool is_floating) {
+   fixture_plugin_t *f = selfp(p);
+   char buf[96];
+   if (is_floating) return false;
+   if (!gui_is_api(p, api, false)) return false;
+   snprintf(buf, sizeof(buf), "create %s", api ? api : "?");
+   gui_log(f, buf);
+   f->gui_created = true;
+   if (f->gui_w == 0) f->gui_w = 320;
+   if (f->gui_h == 0) f->gui_h = 200;
+   return true;
+}
+
+static void gui_destroy(const clap_plugin_t *p) {
+   fixture_plugin_t *f = selfp(p);
+   gui_log(f, "destroy");
+#ifdef __linux__
+   if (f->gui_dpy && f->gui_win) {
+      Display *d = (Display *)f->gui_dpy;
+      XDestroyWindow(d, (Window)f->gui_win);
+      XCloseDisplay(d);
+      f->gui_dpy = NULL;
+      f->gui_win = 0;
+   }
+#endif
+   f->gui_created = false;
+   f->gui_shown = false;
+}
+
+static bool gui_set_scale(const clap_plugin_t *p, double scale) {
+   (void)p; (void)scale;
+   return false; // ignored
+}
+
+static bool gui_get_size(const clap_plugin_t *p, uint32_t *w, uint32_t *h) {
+   fixture_plugin_t *f = selfp(p);
+   char buf[64];
+   if (!f->gui_created || !w || !h) return false;
+   *w = f->gui_w;
+   *h = f->gui_h;
+   snprintf(buf, sizeof(buf), "getsize %u %u", *w, *h);
+   gui_log(f, buf);
+   return true;
+}
+
+static bool gui_can_resize(const clap_plugin_t *p) { (void)p; return true; }
+
+static bool gui_get_resize_hints(const clap_plugin_t *p, clap_gui_resize_hints_t *hints) {
+   (void)p;
+   if (!hints) return false;
+   hints->can_resize_horizontally = true;
+   hints->can_resize_vertically = true;
+   hints->preserve_aspect_ratio = false;
+   hints->aspect_ratio_width = 0;
+   hints->aspect_ratio_height = 0;
+   return true;
+}
+
+static bool gui_adjust_size(const clap_plugin_t *p, uint32_t *w, uint32_t *h) {
+   (void)p;
+   if (!w || !h) return false;
+   if (*w < 64) *w = 64;
+   if (*h < 48) *h = 48;
+   return true;
+}
+
+static bool gui_set_size(const clap_plugin_t *p, uint32_t w, uint32_t h) {
+   fixture_plugin_t *f = selfp(p);
+   char buf[64];
+   if (!f->gui_created) return false;
+   f->gui_w = w;
+   f->gui_h = h;
+   snprintf(buf, sizeof(buf), "setsize %u %u", w, h);
+   gui_log(f, buf);
+   return true;
+}
+
+static bool gui_set_parent(const clap_plugin_t *p, const clap_window_t *w) {
+   fixture_plugin_t *f = selfp(p);
+   char buf[128];
+   if (!f->gui_created || !w || !w->api) return false;
+   snprintf(buf, sizeof(buf), "setparent %s %lu", w->api,
+            (unsigned long)w->x11);
+   gui_log(f, buf);
+#ifdef __linux__
+   if (strcmp(w->api, CLAP_WINDOW_API_X11) == 0 && w->x11 != 0 && f->gui_win == 0) {
+      // A REAL child window on our own X connection: reparented into the
+      // host container, mapped only by show() — exactly the lifecycle the
+      // host's paint-verification and teardown watchdogs key on.
+      Display *d = XOpenDisplay(NULL);
+      if (d) {
+         Window kid = XCreateSimpleWindow(d, (Window)w->x11, 0, 0,
+                                          f->gui_w, f->gui_h, 0, 0, 0xFFFFFF);
+         f->gui_dpy = d;
+         f->gui_win = (unsigned long)kid;
+      }
+   }
+#else
+   (void)w;
+#endif
+   return true;
+}
+
+static bool gui_set_transient(const clap_plugin_t *p, const clap_window_t *w) {
+   (void)p; (void)w;
+   return false; // no floating support
+}
+
+static void gui_suggest_title(const clap_plugin_t *p, const char *title) {
+   (void)p; (void)title;
+}
+
+static bool gui_show(const clap_plugin_t *p) {
+   fixture_plugin_t *f = selfp(p);
+   if (!f->gui_created) return false;
+   gui_log(f, "show");
+#ifdef __linux__
+   if (f->gui_dpy && f->gui_win) {
+      XMapWindow((Display *)f->gui_dpy, (Window)f->gui_win);
+      XFlush((Display *)f->gui_dpy);
+   }
+#endif
+   f->gui_shown = true;
+   return true;
+}
+
+static bool gui_hide(const clap_plugin_t *p) {
+   fixture_plugin_t *f = selfp(p);
+   if (!f->gui_created) return false;
+   gui_log(f, "hide");
+#ifdef __linux__
+   if (f->gui_dpy && f->gui_win) {
+      XUnmapWindow((Display *)f->gui_dpy, (Window)f->gui_win);
+      XFlush((Display *)f->gui_dpy);
+   }
+#endif
+   f->gui_shown = false;
+   return true;
+}
+
+static const clap_plugin_gui_t s_gui = {
+   .is_api_supported   = gui_is_api,
+   .get_preferred_api  = gui_get_preferred,
+   .create             = gui_create,
+   .destroy            = gui_destroy,
+   .set_scale          = gui_set_scale,
+   .get_size           = gui_get_size,
+   .can_resize         = gui_can_resize,
+   .get_resize_hints   = gui_get_resize_hints,
+   .adjust_size        = gui_adjust_size,
+   .set_size           = gui_set_size,
+   .set_parent         = gui_set_parent,
+   .set_transient      = gui_set_transient,
+   .suggest_title      = gui_suggest_title,
+   .show               = gui_show,
+   .hide               = gui_hide,
+};
+
 //////////////////////////  extension dispatch  ///////////////////////////
 
 static const void *fx_get_extension(const clap_plugin_t *p, const char *id) {
@@ -598,8 +864,11 @@ static const void *fx_get_extension(const clap_plugin_t *p, const char *id) {
    // v79: ONLY the gain plugin implements host-commanded preset load -
    // the sine is the negative-polarity control (supports_preset_load
    // must be false for it).
-   if (!selfp(p)->is_sine && strcmp(id, CLAP_EXT_PRESET_LOAD) == 0)
+   if (!selfp(p)->is_sine && !selfp(p)->is_gui && strcmp(id, CLAP_EXT_PRESET_LOAD) == 0)
       return &s_preset_load;
+   // v259: ONLY the gui descriptor ships a window (gain/sine are the
+   // negative-polarity controls for has_editor()).
+   if (selfp(p)->is_gui && strcmp(id, CLAP_EXT_GUI) == 0) return &s_gui;
    return NULL;
 }
 
@@ -633,18 +902,35 @@ static const clap_plugin_descriptor_t s_desc_sine = {
    .features = (const char *[]){CLAP_PLUGIN_FEATURE_NOTE_EFFECT, NULL},
 };
 
+static const clap_plugin_descriptor_t s_desc_gui = {
+   .clap_version = CLAP_VERSION_INIT,
+   .id = "com.slooper.fixture-gui",
+   .name = "Fixture Gui",
+   .vendor = "slooper",
+   .url = "https://github.com/actually-god/slooper",
+   .manual_url = NULL,
+   .support_url = NULL,
+   .version = "1.0.0",
+   .description = "Deterministic gui-factory effect used by the v259 editor pins",
+   .features = (const char *[]){CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, NULL},
+};
+
 static const clap_plugin_t *fx_create(const clap_plugin_factory_t *factory,
                                       const clap_host_t *host, const char *id) {
    (void)factory;
    bool gain = strcmp(id, "com.slooper.fixture-gain") == 0;
    bool sine = strcmp(id, "com.slooper.fixture-sine") == 0;
-   if (!gain && !sine) return NULL;
+   bool gui = strcmp(id, "com.slooper.fixture-gui") == 0;
+   if (!gain && !sine && !gui) return NULL;
 
    fixture_plugin_t *f = (fixture_plugin_t *)calloc(1, sizeof(*f));
    if (!f) return NULL;
    f->gain = 1.0;
    f->amp = 1.0;
    f->is_sine = sine;
+   f->is_gui = gui;
+   f->gui_w = 320;
+   f->gui_h = 200;
    for (int i = 0; i < SINE_VOICES; i++) f->voices[i].key = -1;
 
    static const clap_plugin_t s_vtable_gain = {
@@ -673,16 +959,29 @@ static const clap_plugin_t *fx_create(const clap_plugin_factory_t *factory,
       .get_extension = fx_get_extension,
       .on_main_thread = fx_on_main_thread,
    };
-   f->plugin = gain ? s_vtable_gain : s_vtable_sine;
+   static const clap_plugin_t s_vtable_gui = {
+      .desc = &s_desc_gui,
+      .init = fx_init,
+      .destroy = fx_destroy,
+      .activate = fx_activate,
+      .deactivate = fx_deactivate,
+      .start_processing = fx_start,
+      .stop_processing = fx_stop,
+      .reset = fx_reset,
+      .process = fx_process,
+      .get_extension = fx_get_extension,
+      .on_main_thread = fx_on_main_thread,
+   };
+   f->plugin = gain ? s_vtable_gain : (sine ? s_vtable_sine : s_vtable_gui);
    f->plugin.plugin_data = f;
    f->host = host;
    return &f->plugin;
 }
 
-static uint32_t factory_count(const clap_plugin_factory_t *f) { (void)f; return 2; }
+static uint32_t factory_count(const clap_plugin_factory_t *f) { (void)f; return 3; }
 static const clap_plugin_descriptor_t *factory_desc(const clap_plugin_factory_t *f, uint32_t i) {
    (void)f;
-   return i == 0 ? &s_desc_gain : (i == 1 ? &s_desc_sine : NULL);
+   return i == 0 ? &s_desc_gain : (i == 1 ? &s_desc_sine : (i == 2 ? &s_desc_gui : NULL));
 }
 
 static const clap_plugin_factory_t s_factory = {
