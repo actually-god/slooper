@@ -53,6 +53,17 @@
 //! ```
 
 #![deny(missing_docs)]
+// SLOOPER-PATCH (v261, card t_4f016777): bindgen renders some C enum /
+// bitfield reprs with target-dependent widths, so this crate's
+// `as i32` casts around VstBusInfo/enum fields are REQUIRED to keep
+// both native and x86_64-pc-windows-gnullvm compiling — clippy only
+// sees one target at a time and flags them as no-ops (removing the
+// cast breaks the OS it is not looking at). Annotated `transmute`
+// sites are the same third-party code. slooper's own lint gate is
+// unaffected (this crate is a path dependency, only the vendor build
+// replays these lints when the tree is fresh — exactly CI's case).
+#![allow(clippy::unnecessary_cast)]
+#![allow(clippy::missing_transmute_annotations)]
 
 pub mod audio;
 pub mod error;
