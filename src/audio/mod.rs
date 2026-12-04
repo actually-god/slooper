@@ -14601,6 +14601,118 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         );
     }
 
+    // ==== v261 (card t_4f016777): the LISTEN row reaches PLUGIN slots ====
+
+    /// Stub plugin entry: records the side-chain slice of every
+    /// `process_with_sc` call (and asserts `process` arrives with an
+    /// empty one). Both trait methods are implemented explicitly so the
+    /// default mutual-delegation can never recurse here.
+    #[derive(Default)]
+    struct V261Probe {
+        got: std::sync::Mutex<Vec<Vec<f32>>>,
+    }
+    impl crate::vsthost::StageEntry for V261Probe {
+        fn name(&self) -> &str {
+            "v261-probe"
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("/")
+        }
+        fn spec(&self) -> &(std::path::PathBuf, crate::vsthost::VstKind) {
+            static S: std::sync::OnceLock<(std::path::PathBuf, crate::vsthost::VstKind)> =
+                std::sync::OnceLock::new();
+            S.get_or_init(|| (std::path::PathBuf::from("/"), crate::vsthost::VstKind::V2))
+        }
+        fn kind(&self) -> crate::vsthost::VstKind {
+            crate::vsthost::VstKind::V2
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn descs(&self) -> &[crate::vsthost::VstParamDesc] {
+            &[]
+        }
+        fn params(&self) -> &std::sync::Arc<crate::vsthost::VstParams> {
+            static P: std::sync::OnceLock<std::sync::Arc<crate::vsthost::VstParams>> =
+                std::sync::OnceLock::new();
+            P.get_or_init(|| crate::vsthost::VstParams::new(&[]))
+        }
+        fn has_editor(&self) -> bool {
+            false
+        }
+        fn set_param(&self, _i: usize, _v: f32) {}
+        fn set_param_rt(&self, _i: usize, _v: f32) {}
+        fn process(&self, i: &[f32], o: &mut [f32]) {
+            self.got.lock().unwrap().push(Vec::new());
+            let n = i.len().min(o.len());
+            o[..n].copy_from_slice(&i[..n]);
+        }
+        fn process_with_sc(&self, i: &[f32], sc: &[f32], o: &mut [f32]) {
+            self.got.lock().unwrap().push(sc.to_vec());
+            let n = i.len().min(o.len());
+            o[..n].copy_from_slice(&i[..n]);
+        }
+        fn process_with_midi(&self, i: &[f32], o: &mut [f32], _e: &[(usize, [u8; 3])]) {
+            self.process(i, o);
+        }
+        fn all_notes_off(&self) {}
+        fn flush(&self) {}
+        fn midi_drops(&self) -> u64 {
+            0
+        }
+    }
+
+    /// The chain pass hands a VST slot EXACTLY the row law the scripted
+    /// arm uses (docs/SIDECHAIN.md § row law): empty mask -> the
+    /// track-level row; per-slot mask -> its own row only. This is the
+    /// LISTEN-selection -> plugin-SC-bus seam; the fixture pins prove
+    /// the host->plugin hop, this pin proves the engine hands over the
+    /// RIGHT row per slot.
+    #[test]
+    fn v261_sc_chain_row_law_reaches_plugin_slots() {
+        let e = Engine::new();
+        let p0 = std::sync::Arc::new(V261Probe::default());
+        let p1 = std::sync::Arc::new(V261Probe::default());
+        e.set_track_fx(
+            0,
+            TrackFx {
+                slots: Arc::new(vec![
+                    FxSlot::vst(p0.clone()),
+                    FxSlot::vst(p1.clone()).with_sc_srcs(1 << 2),
+                ]),
+            },
+        );
+        let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
+        let mut p = new_proc(
+            EvtTx(h),
+            Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            Arc::new(crate::meter::MeterRing::new()),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            e.clone(),
+            48000,
+        );
+        let n = 8usize;
+        let track_sc = vec![0.5f32; n];
+        // srows are SLOT-indexed (run_chain_block's contract): slot 1
+        // carries the row for its own mask; slot 0 gets an unused row.
+        let srows: Vec<Vec<f32>> = vec![Vec::new(), vec![0.25f32; n]];
+        let mut buf = vec![1.0f32; n];
+        let mut buf2 = vec![1.0f32; n];
+        let mut tmp = vec![0.0f32; n];
+        p.run_chain_block(0, &mut buf, &mut buf2, &mut tmp, &track_sc, &srows);
+        let g0 = p0.got.lock().unwrap();
+        let g1 = p1.got.lock().unwrap();
+        assert_eq!(g0.len(), 1, "slot 0 ran");
+        assert_eq!(&g0[0][..n], &track_sc[..], "empty mask consumes the track row");
+        assert_eq!(g1.len(), 1, "slot 1 ran");
+        assert_eq!(&g1[0][..n], &vec![0.25f32; n][..], "masked slot consumes ONLY its own row");
+        assert!(g1[0].iter().all(|v| (*v - 0.25).abs() < 1e-9), "no track-row leak into a masked slot");
+    }
+
     // ==== v158 (card t_6be29eaa): offline VST bounce shares the live byte map ====
 
     /// Recording `StageEntry` (v60-Dummy shape): captures every raw
