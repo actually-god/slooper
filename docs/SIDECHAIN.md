@@ -205,8 +205,11 @@ plugins without a SC input behave exactly as before (no bus, no key).
   (`IComponent::getBusInfo`; the vendored vst3-host gained a
   `audio_input_bus_types()` accessor — official `busType 1` =
   SideChain). The SC bus is activated with `IComponent::activateBus`
-  before the RT runner starts (real SC plugins ship the bus INACTIVE;
-  a host that never opts in never gets a key). Routing stays on the
+  before `start_processing` — the vendored crate REFUSES bus edits
+  while processing, so detection+activation must precede it (found via
+  the fixture: activation after start_processing left the bus silent).
+  Real SC plugins ship the bus INACTIVE; a host that never opts in
+  never gets a key). Routing stays on the
   flat `AudioBuffers` frame: input channels are laid out
   `[main.. | sc..]` in bus-index order — the vendored crate flattens
   bus buffers in that order — so channels `[out_ch .. out_ch+sc_ch)`
