@@ -178,7 +178,10 @@ jobs:
         shell: bash
         run: |
           set -x
-          URL=$(curl -sL https://api.github.com/repos/fsecada01/bus_channel_strip/releases/latest | grep browser_download_url | grep -i windows.zip | cut -d '"' -f 4)
+          # /releases/latest SKIPS prereleases — the zip lives on the
+          # newest release (v2.0.0-beta.1 at time of writing), so walk the
+          # full list newest-first and take the first windows.zip.
+          URL=$(curl -sL "https://api.github.com/repos/fsecada01/bus_channel_strip/releases?per_page=10" | grep browser_download_url | grep -i windows.zip | head -1 | cut -d '"' -f 4)
           test -n "$URL" || { echo "::warning::no Bus-Channel-Strip zip found"; exit 0; }
           curl -sL "$URL" -o bcs.zip
           rm -rf /c/bcs && mkdir -p /c/bcs
