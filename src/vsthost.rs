@@ -3276,7 +3276,7 @@ fn probe_banned(path: &Path, why: String, persist: bool) -> EditorProbe {
 /// Run the child-process editor probe. BLOCKS (up to ~45 s: Surge XT's
 /// factory alone takes seconds) — call from a worker thread, never the UI
 /// or GUI thread.
-pub fn probe_editor(path: &Path, kind: VstKind) -> EditorProbe {
+pub fn probe_editor(path: &Path, kind: VstKind, plugin_id: Option<&str>) -> EditorProbe {
     if !crate::vstedit::x11_available() {
         // No X display: editors cannot open at all here; the regular open
         // path reports that honestly. Not an editor verdict.
@@ -3301,13 +3301,20 @@ pub fn probe_editor(path: &Path, kind: VstKind) -> EditorProbe {
     let child = std::process::Command::new(exe)
         .env(
             "SLOOPER_EDITOR_PROBE",
-            if matches!(kind, VstKind::V3) {
-                "V3"
-            } else {
-                "V2"
+            match kind {
+                VstKind::V3 => "V3",
+                // v259 (card t_de9809a4): CLAP boot-probe lane — the
+                // descriptor id rides a separate env var (multi-plugin
+                // files; the spec token must stay a clean single word).
+                VstKind::Clap => "CLAP",
+                VstKind::V2 => "V2",
             },
         )
         .env("SLOOPER_EDITOR_PROBE_PATH", path)
+        .env(
+            "SLOOPER_EDITOR_PROBE_ID",
+            plugin_id.unwrap_or_default().to_string(),
+        )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -6119,7 +6126,7 @@ mod tests {
         if !adl.is_file() {
             return;
         }
-        match probe_editor(&adl, VstKind::V2) {
+        match probe_editor(&adl, VstKind::V2, None) {
             EditorProbe::Skip => {}
             other => panic!("probe must refuse inside a test harness, got {other:?}"),
         }

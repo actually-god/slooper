@@ -3111,7 +3111,9 @@ pub(crate) mod tests {
         // (open/probe/chunk lock the loader internally — this mutex is
         //  NOT reentrant; taking it here too would self-deadlock.)
         let probes = probe(&p).unwrap();
-        assert_eq!(probes.len(), 2, "fixture exports two plugins");
+        // v259 (card t_de9809a4): the fixture grew a third descriptor,
+        // fixture-gui — the one that exposes `clap.gui` (editor pins).
+        assert_eq!(probes.len(), 3, "fixture exports three plugins");
         let gain = probes
             .iter()
             .find(|x| x.plugin_id == "com.slooper.fixture-gain")
@@ -3148,7 +3150,11 @@ pub(crate) mod tests {
         ids.sort_unstable();
         assert_eq!(
             ids,
-            vec!["com.slooper.fixture-gain", "com.slooper.fixture-sine"],
+            vec![
+                "com.slooper.fixture-gain",
+                "com.slooper.fixture-gui",
+                "com.slooper.fixture-sine",
+            ],
             "one scan row per CLAP descriptor"
         );
         let sine = entries
@@ -3861,6 +3867,13 @@ pub(crate) mod tests {
             "host_get_extension",
             "host_noop",
             "host_log_cb",
+            // v259 (card t_de9809a4): the clap_host_gui callbacks — same
+            // class rule (plugin frames sit under them: C-unwind only).
+            "host_gui_hints_changed",
+            "host_gui_request_resize",
+            "host_gui_request_show",
+            "host_gui_request_hide",
+            "host_gui_closed",
             "cb_in_size",
             "cb_in_get",
             "cb_out_try_push",
@@ -3904,6 +3917,11 @@ pub(crate) mod tests {
             "host_get_extension",
             "host_noop",
             "host_log_cb",
+            "host_gui_hints_changed",
+            "host_gui_request_resize",
+            "host_gui_request_show",
+            "host_gui_request_hide",
+            "host_gui_closed",
             "cb_in_size",
             "cb_in_get",
             "cb_out_try_push",
@@ -3941,11 +3959,11 @@ pub(crate) mod tests {
             );
             guarded_n += 1;
         }
-        assert_eq!(guarded_n, 20, "full class inventoried");
+        assert_eq!(guarded_n, 25, "full class inventoried (v259: +5 clap_host_gui)");
         // concat!-split needle: the raw source bytes of this very assert
         // must not match the pattern it counts (vacuity guard).
         let wraps = src.matches(concat!("host_cb_guard", "(|| ")).count();
-        assert_eq!(wraps, 20, "every host-impl callback body must be wrapped (found {wraps})");
+        assert_eq!(wraps, 25, "every host-impl callback body must be wrapped (found {wraps})");
     }
 
     /// End-to-end proof of what the boundary catch buys: with the panic

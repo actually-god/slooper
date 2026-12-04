@@ -4829,6 +4829,16 @@ impl App {
                 cells,
                 n,
             )
+        } else if entry.kind() == crate::vsthost::VstKind::Clap {
+            // v259 (card t_de9809a4): CLAP editors on the SOUNDING instance
+            // (the spec hosts the gui on it — no shadow). `has_editor()`
+            // already gates on clap.gui + the embedded windowing api, so
+            // reaching here means the plugin truly has a native window;
+            // a refused handshake still falls back honestly upstream.
+            entry.open_clap_editor(
+                self.sample_rate.max(48_000),
+                &editor_window_title(target, entry.name()),
+            )
         } else {
             entry.open_vst3_editor(
                 self.sample_rate.max(48_000),
@@ -4967,9 +4977,12 @@ impl App {
                 }
                 let pth = std::path::PathBuf::from(&path);
                 let kind = entry.kind();
+                // v259: multi-plugin files (CLAP) need the descriptor id
+                // inside the probe child too.
+                let pid = entry.plugin_id().map(|s| s.to_string());
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let verdict = crate::vsthost::probe_editor(&pth, kind);
+                    let verdict = crate::vsthost::probe_editor(&pth, kind, pid.as_deref());
                     let _ = tx.send(verdict);
                     // v251-wake-ping: verdict landing must wake
                     // poll_editor_probes promptly (1 s backstop only
@@ -49288,7 +49301,14 @@ mod tests {
             crate::claphost::open(&path, Some("com.slooper.fixture-sine"), 48_000, None, None)
                 .expect("fixture instrument opens");
         use crate::vsthost::StageEntry as _;
-        assert!(!entry.has_editor(), "CLAP has no window of its own (v34)");
+        // v259 AMENDED the v34 "CLAP has no window" doctrine (docs/PLUGINS.md
+        // → "CLAP plugins"): a descriptor WITH clap.gui now opens its own
+        // editor; THIS fixture descriptor (fixture-sine) ships no gui, so
+        // the params-window fallback below is exactly the amended rule.
+        assert!(
+            !entry.has_editor(),
+            "fixture-sine ships no clap.gui \u{2014} honest fallback path (docs PLUGINS.md, v259)"
+        );
         let mut app = headless_app("v36clapgui");
         let ctx = egui::Context::default();
         app.track_synth_inst[0] = Some(std::sync::Arc::new(crate::audio::SynthHandle::Vst(
