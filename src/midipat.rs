@@ -2506,6 +2506,16 @@ mod tests {
         assert_eq!(qnb.pts[1].c, Some(0.75), "shape exact at 1/1000 wire resolution");
         assert!(qnb.pts[0].c.is_none() && qnb.pts[2].c.is_none(), "unshaped stay None");
         assert!((qnb.cents_at(0.25) - mk(Some(0.75)).note_bends[0].cents_at(0.25)).abs() < 0.02);
+        // Absolute shape fact (the equality above reads BOTH sides with
+        // the same evaluator and cannot catch a warp-off fallback): a
+        // c=+0.75 segment LEADS linear at its midpoint — warp(0.75,0.5)
+        // = 0.823, so 0.25 of the note must already sit below -220 cents
+        // (linear would say -150). A shape-less fallback reddens here.
+        assert!(
+            qnb.cents_at(0.25) < -220.0,
+            "shaped segment must lead linear mid-segment, got {}",
+            qnb.cents_at(0.25)
+        );
         // The EXPORT lane sounds the shape (it differs from unshaped):
         let lane_plain = mk(None).bake_bends_for_export();
         assert_ne!(lane_shaped, lane_plain, "shape must reach the audible bake");
