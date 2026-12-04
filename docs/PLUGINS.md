@@ -109,11 +109,19 @@ and a binding id carries the plugin id: `clap:/path/to/file.clap#com.vendor.plug
   advertising `instrument` / `note-effect` can bind to a track's synth
   slot and is played by that track's MIDI clips; the rest load into
   effect chains beside VSTs and scripted effects.
-- **The editor is the automatic parameter sliders.** CLAP's GUI
-  extension wants a native window per plugin instead of VST's
-  reparenting, and slooper does not host those windows — the slider
-  window works like the editor of a GUI-less VST3 instrument, live in
-  both directions.
+- **The plugin's own window opens when it has one (v259).** A CLAP that
+  exposes the `clap.gui` extension with embedded windowing (X11 on
+  Linux/wayland-via-XWayland, Win32 on Windows) gets its real editor
+  window exactly like a VST3: identity in the title, open/close/raise,
+  resize within the plugin's declared constraints, and parameter
+  read-back so gestures in the plugin's UI move the sound. (Earlier
+  doctrine — v34 — hosted CLAP window-less on parameter sliders only;
+  v259 amends it, card t_de9809a4.)
+- **The automatic parameter sliders are the honest fallback.** When a
+  CLAP descriptor ships no embeddable GUI (or its window handshake
+  refuses within the paint deadline), the parameter window opens in its
+  place — it works like the editor of a GUI-less VST3 instrument, live
+  in both directions, and the status line says which case you are in.
 - **Presets:** the CLAP v1 ABI has no factory program list. When a
   plugin loads a preset on its own (from its internal browser), slooper
   notices and persists the plugin-side state with the project; the

@@ -349,6 +349,19 @@ pub trait StageEntry: Send + Sync {
     ) -> Result<crate::vstedit::EditorWindow, String> {
         Err("this plugin format hosts no editor window".into())
     }
+    /// v259 (card t_de9809a4, amends the v34 CLAP window-less doctrine):
+    /// the plugin's OWN CLAP editor — an embedded native window on the
+    /// SOUNDING instance (see `claphost::GuiCtl`; VST2-style same-instance
+    /// hosting, not a VST3-style shadow). Error for every other format;
+    /// `has_editor()` is the gate the UI checks first (probed once at
+    /// open, lock-free). Same handle contract as `open_vst3_editor`.
+    fn open_clap_editor(
+        &self,
+        _sample_rate: u32,
+        _title: &str,
+    ) -> Result<crate::vstedit::EditorWindow, String> {
+        Err("this plugin format hosts no editor window".into())
+    }
 }
 
 /// v103: per-track pitch-bend range default (semitones, ±). Most hardware
@@ -3283,7 +3296,7 @@ fn probe_banned(path: &Path, why: String, persist: bool) -> EditorProbe {
 /// Run the child-process editor probe. BLOCKS (up to ~45 s: Surge XT's
 /// factory alone takes seconds) — call from a worker thread, never the UI
 /// or GUI thread.
-pub fn probe_editor(path: &Path, kind: VstKind) -> EditorProbe {
+pub fn probe_editor(path: &Path, kind: VstKind, plugin_id: Option<&str>) -> EditorProbe {
     if !crate::vstedit::x11_available() {
         // No X display: editors cannot open at all here; the regular open
         // path reports that honestly. Not an editor verdict.
@@ -3308,13 +3321,20 @@ pub fn probe_editor(path: &Path, kind: VstKind) -> EditorProbe {
     let child = std::process::Command::new(exe)
         .env(
             "SLOOPER_EDITOR_PROBE",
-            if matches!(kind, VstKind::V3) {
-                "V3"
-            } else {
-                "V2"
+            match kind {
+                VstKind::V3 => "V3",
+                // v259 (card t_de9809a4): CLAP boot-probe lane — the
+                // descriptor id rides a separate env var (multi-plugin
+                // files; the spec token must stay a clean single word).
+                VstKind::Clap => "CLAP",
+                VstKind::V2 => "V2",
             },
         )
         .env("SLOOPER_EDITOR_PROBE_PATH", path)
+        .env(
+            "SLOOPER_EDITOR_PROBE_ID",
+            plugin_id.unwrap_or_default(),
+        )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -6190,7 +6210,7 @@ mod tests {
         if !adl.is_file() {
             return;
         }
-        match probe_editor(&adl, VstKind::V2) {
+        match probe_editor(&adl, VstKind::V2, None) {
             EditorProbe::Skip => {}
             other => panic!("probe must refuse inside a test harness, got {other:?}"),
         }
@@ -6238,8 +6258,10 @@ mod tests {
             compile_probe_fixture(&dir, "hang", "for(;;){ volatile int k=0; k++; }"),
         )
         .unwrap();
-        // Innocent: the two-plugin CLAP fixture (proves rows AFTER the
-        // killers still land, and multi-descriptor CLAPs survive the pipe).
+        // Innocent: the CLAP fixture (v259 grew it to THREE descriptors —
+        // gain + gui + sine; proves rows AFTER the killers still land,
+        // multi-descriptor CLAPs survive the pipe, and the new gui-bearing
+        // descriptor scans like the others).
         std::fs::copy(&fixture, dir.join("good.clap")).unwrap();
 
         std::env::set_var("SLOOPER_PROBE_TIMEOUT_SECS", "4");
@@ -6262,7 +6284,7 @@ mod tests {
             .collect();
         assert_eq!(
             goods.len(),
-            2,
+            3, // v259: Fixture Gui joined the fixture's descriptor list
             "multi-descriptor CLAP must survive the isolated probe: {found:?}"
         );
         assert!(goods.iter().all(|e| e.error.is_none()));
@@ -9103,5 +9125,44 @@ mod tests {
         partition_due(&mut pending, &mut deliver, 1);
         assert_eq!(pending.len(), 2);
         assert!(deliver.is_empty());
+    }
+
+    /// v259 (card t_de9809a4): the probe spawn must carry the CLAP kind
+    /// token (the child's main.rs dispatch arm exists ONLY for tokens it
+    /// parses) and forward the descriptor id for multi-entry bundles.
+    /// Split-literal scan: the pin's own needles must never re-form in
+    /// the source (vacuity law).
+    #[test]
+    fn v259_probe_spawn_carries_clap_token_and_pid() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
+        // REGION-scoped: the token mapping must live INSIDE probe_editor
+        // (the battery taught us a global contains() passes off the
+        // unrelated kind-decode arm at the top of the file).
+        let from = src
+            .find("pub fn probe_editor")
+            .expect("probe_editor exists");
+        let rel = src[from..]
+            .find("\n    fn ")
+            .or_else(|| src[from..].find("\n    pub fn \n"))
+            .unwrap_or(4096);
+        let region = &src[from..from + rel.min(4096)];
+        let joined = format!("{} => \"{}\"", "VstKind::Clap", concat!("CLA", "P"));
+        assert!(
+            region.contains(&joined),
+            "probe_editor itself must translate VstKind::Clap into the probe token"
+        );
+        let pid_env = format!("SLOOPER_EDITOR_{}", "PROBE_ID");
+        assert!(
+            region.contains(&pid_env),
+            "probe spawn must forward the descriptor id (multi-plugin .clap files)"
+        );
+        // active_call polarity: the mapping must live on an ACTIVE line.
+        for line in region.lines().filter(|l| l.contains(&joined)) {
+            let t = line.trim_start();
+            assert!(
+                !t.starts_with("//") && !t.starts_with("///"),
+                "the Clap token mapping sits on a COMMENT line (inactive)"
+            );
+        }
     }
 }

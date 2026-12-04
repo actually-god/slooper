@@ -1124,6 +1124,14 @@ impl EditorWindow {
     pub fn open_failed(&self) -> bool {
         self.open_failed.load(Ordering::SeqCst)
     }
+    /// Current container size (0 until created; updated by the pump on
+    /// plugin `request_resize` and on accepted user drags).
+    pub fn width(&self) -> i32 {
+        self.width.load(Ordering::SeqCst)
+    }
+    pub fn height(&self) -> i32 {
+        self.height.load(Ordering::SeqCst)
+    }
     /// True once the plugin's own editor window has been seen visible with
     /// real geometry (the container is showing live plugin UI).
     pub fn painted(&self) -> bool {
@@ -2281,6 +2289,375 @@ fn probe_exit(code: u32) -> ! {
     std::process::abort()
 }
 
+// ------------------------------------------------------------- CLAP editors
+//
+// Verbatim architecture twin of the X11 `EditorClap` (read that first —
+// the phases, the drain protocol, the PullBudget beat, the v36 blue-
+// sentinel pin and the closed(was_destroyed) double-destroy law are
+// identical; only the windowing verbs differ). MAIN-THREAD OWNERSHIP
+// likewise: the CLAP gui calls run on the thread that opened the editor
+// (the UI thread / probe-child top level) — the JUCE MessageManagerLock
+// deadlock class is OS-independent, and `clap_window_api = "win32"`
+// means the plugin creates its OWN child HWND inside our container
+// (plain Win32 reparenting semantics — no XEmbed step).
+
+static CLAP_EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// How many CLAP editor sessions are alive (UI: only pump when non-zero).
+pub(crate) fn clap_editors_active() -> usize {
+    CLAP_EDITORS_ACTIVE.load(Ordering::Relaxed)
+}
+
+struct EditorClap {
+    gui: crate::claphost::GuiCtl,
+    slot: std::sync::Arc<crate::claphost::HostSlot>,
+    fixed: Option<(i32, i32)>,
+    cells: Arc<crate::vsthost::VstParams>,
+    pull: super::PullBudget,
+    ncell: usize,
+    win: HWND,
+    title: String,
+    phase: Phase,
+    shared: Shared,
+    dbg: bool,
+    created: Instant,
+    house: Instant,
+    dead_ticks: u32,
+}
+
+unsafe fn make_editor_clap(req: crate::vstedit::ClapEditorReq, shared: Shared) -> Option<EditorClap> {
+    let dbg = std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some();
+    let title = req.title.clone();
+    let win = match unsafe { create_container(&title, (640, 420)) } {
+        Ok(w) => w,
+        Err(_) => {
+            shared.open_failed.store(true, Ordering::SeqCst);
+            shared.closed.store(true, Ordering::SeqCst);
+            return None;
+        }
+    };
+    shared.hwnd.store(win.0 as usize, Ordering::SeqCst);
+    let opened = {
+        let _loader = crate::vsthost::vst_loader_lock();
+        req.gui.create()
+    };
+    if dbg {
+        eprintln!("[vstedit-clap] {title}: gui.create -> {opened}");
+    }
+    if !opened {
+        let _ = DestroyWindow(win);
+        forget_window(win);
+        shared.open_failed.store(true, Ordering::SeqCst);
+        shared.closed.store(true, Ordering::SeqCst);
+        return None;
+    }
+    let (w0, h0) = {
+        let _loader = crate::vsthost::vst_loader_lock();
+        req.gui.get_size().unwrap_or((640, 420))
+    };
+    let (w0, h0) = (w0.max(8) as i32, h0.max(8) as i32);
+    set_client_size(win, w0, h0);
+    shared.width.store(w0, Ordering::SeqCst);
+    shared.height.store(h0, Ordering::SeqCst);
+    let mut e = EditorClap {
+        gui: req.gui,
+        slot: req.host_slot,
+        fixed: None,
+        cells: req.cells,
+        pull: super::PullBudget::new(),
+        ncell: req.ncell,
+        win,
+        title: title.clone(),
+        phase: Phase::Verify { it: 0 },
+        shared,
+        dbg,
+        created: Instant::now(),
+        house: Instant::now(),
+        dead_ticks: 0,
+    };
+    let (parented, shown, can) = {
+        let _loader = crate::vsthost::vst_loader_lock();
+        let parented = e.gui.set_parent(win.0 as usize);
+        let shown = parented && e.gui.show();
+        let can = parented && e.gui.can_resize();
+        (parented, shown, can)
+    };
+    if !parented || !shown {
+        if dbg {
+            eprintln!("[vstedit-clap] {title}: set_parent={parented} show={shown} - refused");
+        }
+        // Retire the half-built session cleanly (gui contract FIRST,
+        // before the container vanishes from under the toolkit).
+        {
+            let _loader = crate::vsthost::vst_loader_lock();
+            e.gui.hide();
+            e.gui.destroy();
+        }
+        let _ = DestroyWindow(win);
+        forget_window(win);
+        e.shared.open_failed.store(true, Ordering::SeqCst);
+        e.shared.closed.store(true, Ordering::SeqCst);
+        e.phase = Phase::Done;
+        return None;
+    }
+    if !can {
+        e.fixed = Some((w0, h0));
+        lock_wm_size(win, Some((w0, h0)));
+    }
+    EDITORS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    CLAP_EDITORS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    Some(e)
+}
+
+impl EditorClap {
+    fn step(&mut self) {
+        unsafe {
+            match self.phase {
+                Phase::Done => {}
+                Phase::Verify { it } => {
+                    if take_close_request(self.win) {
+                        self.teardown(false);
+                        return;
+                    }
+                    let c = self.slot.gui.closed.swap(0, Ordering::SeqCst);
+                    if c != 0 {
+                        self.teardown_with(false, c == 2);
+                        return;
+                    }
+                    let child_live = first_sized_child(self.win)
+                        .is_some_and(|(_, w, h, vis)| w >= 8 && h >= 8 && vis);
+                    let px = container_painted(self.win);
+                    if self.dbg && (it < 3 || it % 10 == 0) {
+                        eprintln!("[vstedit-clap] verify {it}: live-child={child_live} px={px}");
+                    }
+                    if child_live || px {
+                        self.shared.painted.store(true, Ordering::SeqCst);
+                        self.decorate();
+                        self.phase = Phase::Live {
+                            last_size: (0, 0),
+                            last_container: (0, 0),
+                        };
+                        return;
+                    }
+                    if self.created.elapsed() >= VERIFY_PATIENCE {
+                        self.teardown(true);
+                    } else {
+                        self.phase = Phase::Verify { it: it + 1 };
+                    }
+                }
+                Phase::Live {
+                    ref mut last_size,
+                    ref mut last_container,
+                } => {
+                    if take_close_request(self.win) {
+                        self.teardown(false);
+                        return;
+                    }
+                    let c = self.slot.gui.closed.swap(0, Ordering::SeqCst);
+                    if c != 0 {
+                        self.teardown_with(false, c == 2);
+                        return;
+                    }
+                    if self.slot.gui.req_hide.swap(false, Ordering::SeqCst) {
+                        self.teardown(false);
+                        return;
+                    }
+                    if self.slot.gui.req_show.swap(false, Ordering::SeqCst) {
+                        self.gui.show();
+                        let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                    }
+                    if let Some(packed) =
+                        { Some(self.slot.gui.req_resize.swap(0, Ordering::SeqCst)) }.filter(|p| *p != 0)
+                    {
+                        let w = (packed >> 32) as u32;
+                        let h = (packed & 0xffff_ffff) as u32;
+                        if w >= 8 && h >= 8 {
+                            if self.fixed.is_some() {
+                                self.fixed = Some((w as i32, h as i32));
+                                lock_wm_size(self.win, Some((w as i32, h as i32)));
+                            }
+                            set_client_size(self.win, w as i32, h as i32);
+                            self.shared.width.store(w as i32, Ordering::SeqCst);
+                            self.shared.height.store(h as i32, Ordering::SeqCst);
+                        }
+                    }
+                    if self.slot.gui.hints_dirty.swap(false, Ordering::SeqCst) {
+                        let can = self.gui.can_resize();
+                        self.fixed = if can {
+                            None
+                        } else {
+                            let (w, h) = (
+                                self.shared.width.load(Ordering::SeqCst),
+                                self.shared.height.load(Ordering::SeqCst),
+                            );
+                            if w >= 8 && h >= 8 {
+                                Some((w, h))
+                            } else {
+                                None
+                            }
+                        };
+                        lock_wm_size(self.win, self.fixed);
+                    }
+                    if let Some((w, h)) = take_resize(self.win) {
+                        if let Some((fw, fh)) = self.fixed {
+                            if (w as i32, h as i32) != (fw, fh) {
+                                set_client_size(self.win, fw, fh);
+                            }
+                        } else if (w, h) != *last_container && w >= 8 && h >= 8 {
+                            *last_container = (w, h);
+                            let ok = self.gui.set_size(w, h);
+                            if ok {
+                                self.shared.width.store(w as i32, Ordering::SeqCst);
+                                self.shared.height.store(h as i32, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    if self.house.elapsed() >= HOUSEKEEPING {
+                        self.house = Instant::now();
+                        self.pull.beat(self.ncell, |k| {
+                            if let Some(v) = self.gui.poll_cell(k) {
+                                self.cells.set(k, v);
+                            }
+                        });
+                        let kids = count_children(self.win);
+                        self.shared.children.store(kids, Ordering::SeqCst);
+                        let alive = first_sized_child(self.win)
+                            .is_some_and(|(_, w, h, vis)| w >= 8 && h >= 8 && vis)
+                            || container_painted(self.win);
+                        self.dead_ticks = if alive { 0 } else { self.dead_ticks + 1 };
+                        if self.dead_ticks > DEAD_TICKS_PATIENCE {
+                            self.teardown(true);
+                            return;
+                        }
+                        let cur = self.gui.get_size();
+                        if let Some((w, h)) = cur.map(|(w, h)| (w as i32, h as i32)) {
+                            if w >= 8 && h >= 8 {
+                                self.shared.width.store(w, Ordering::SeqCst);
+                                self.shared.height.store(h, Ordering::SeqCst);
+                                if (w, h) != *last_size {
+                                    *last_size = (w, h);
+                                    set_client_size(self.win, w, h);
+                                    if self.fixed.is_some() {
+                                        self.fixed = Some((w, h));
+                                        lock_wm_size(self.win, Some((w, h)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_cells(&self) {
+        for k in 0..self.ncell {
+            if let Some(v) = self.gui.poll_cell(k) {
+                self.cells.set(k, v);
+            }
+        }
+    }
+
+    unsafe fn decorate(&mut self) {
+        let t = utf16(&format!("slooper \u{2014} {}", self.title));
+        let _ = SetWindowTextW(self.win, PCWSTR(t.as_ptr()));
+        let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    }
+
+    fn teardown(&mut self, refused: bool) {
+        self.teardown_with(refused, false);
+    }
+
+    /// `gui_gone` = the plugin already destroyed the gui itself
+    /// (`clap_host_gui::closed(was_destroyed = true)`): a second
+    /// hide()/destroy() would be the double-destroy class.
+    fn teardown_with(&mut self, refused: bool, gui_gone: bool) {
+        unsafe {
+            if !refused && !gui_gone {
+                self.sync_cells();
+            }
+            if self.shared.hwnd.load(Ordering::SeqCst) != 0 {
+                EDITORS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+                CLAP_EDITORS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+                if !gui_gone {
+                    let _loader = crate::vsthost::vst_loader_lock();
+                    self.gui.hide();
+                    self.gui.destroy();
+                }
+                if IsWindow(Some(self.win)).as_bool() {
+                    let _ = DestroyWindow(self.win);
+                }
+                forget_window(self.win);
+            }
+            self.shared.open_failed.store(refused, Ordering::SeqCst);
+            self.shared.closed.store(true, Ordering::SeqCst);
+            self.phase = Phase::Done;
+        }
+    }
+}
+
+impl Drop for EditorClap {
+    fn drop(&mut self) {
+        if !matches!(self.phase, Phase::Done) {
+            self.teardown(true);
+        }
+    }
+}
+
+thread_local! {
+    static REG4: std::cell::RefCell<Vec<EditorClap>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drive every live CLAP editor once (see the X twin for the full
+/// contract). MAIN THREAD ONLY — REG4 is main-thread owned there too.
+pub(crate) fn pump_clap_editors() {
+    REG4.with(|reg| {
+        let mut eds = reg.borrow_mut();
+        for e in eds.iter_mut() {
+            if e.shared.stop.load(Ordering::SeqCst) {
+                if !matches!(e.phase, Phase::Done) {
+                    e.teardown(false);
+                }
+                continue;
+            }
+            e.step();
+        }
+        eds.retain(|e| !matches!(e.phase, Phase::Done));
+    });
+}
+
+/// Open a CLAP plugin's own editor window (Win32 twin of the X11
+/// `open_clap_editor` — read that doc first). Same handle contract;
+/// `clap_window_api = "win32"`: the plugin parents its own child into
+/// our container. Main-thread ownership is the SAME law as the X twin
+/// (JUCE MessageManagerLock deadlocks off-main on Windows too).
+pub(crate) fn open_clap_editor(req: crate::vstedit::ClapEditorReq) -> Result<EditorWindow, String> {
+    let shared = Shared::new();
+    let identity = req.title.clone(); // v85 naming rule
+    let path_h = req.path.clone();
+    REG4.with(|reg| {
+        // SAFETY: caller is the process main thread (UI update or probe
+        // child top level) — the sole owner of REG4 (see doc above).
+        if let Some(e) = unsafe { make_editor_clap(req, shared.clone()) } {
+            reg.borrow_mut().push(e);
+        }
+    });
+    Ok(EditorWindow {
+        path: path_h,
+        identity,
+        stop: shared.stop.clone(),
+        closed: shared.closed.clone(),
+        open_failed: shared.open_failed.clone(),
+        painted: shared.painted.clone(),
+        children: shared.children.clone(),
+        width: shared.width.clone(),
+        height: shared.height.clone(),
+        hwnd: shared.hwnd.clone(),
+        state: shared.state.clone(),
+        params: shared.params.clone(),
+    })
+}
+
 pub fn probe_child(spec: &str) -> i32 {
     enter_probe_mode();
     // Two env vars on purpose: env strings are NUL-terminated, and paths
@@ -2289,10 +2666,11 @@ pub fn probe_child(spec: &str) -> i32 {
     let Ok(path) = std::env::var("SLOOPER_EDITOR_PROBE_PATH") else {
         probe_exit(0);
     };
-    let kind = if spec == "V3" {
-        crate::vsthost::VstKind::V3
-    } else {
-        crate::vsthost::VstKind::V2
+    let kind = match spec {
+        "V3" => crate::vsthost::VstKind::V3,
+        // v259 (card t_de9809a4): CLAP boot-probe twin (X twin first).
+        "CLAP" => crate::vsthost::VstKind::Clap,
+        _ => crate::vsthost::VstKind::V2,
     };
     if !x11_available() {
         probe_exit(0); // unreachable on Windows; kept for twin symmetry
@@ -2302,7 +2680,12 @@ pub fn probe_child(spec: &str) -> i32 {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let load = match crate::vsthost::open(path, kind, 48_000, None) {
+    // v259 twin: multi-entry bundles probe the EXACT descriptor the
+    // parent keyed the verdict to (X twin parity).
+    let pid = std::env::var("SLOOPER_EDITOR_PROBE_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let load = match crate::vsthost::open_pid(path, kind, pid.as_deref(), 48_000, None, None) {
         Ok(l) => l,
         Err(_) => probe_exit(2),
     };
@@ -2321,6 +2704,11 @@ pub fn probe_child(spec: &str) -> i32 {
             Ok(w) => w,
             Err(_) => probe_exit(0), // honest refusal: the app path reports it
         }
+    } else if kind == crate::vsthost::VstKind::Clap {
+        match entry.open_clap_editor(48_000, entry.name()) {
+            Ok(w) => w,
+            Err(_) => probe_exit(0),
+        }
     } else {
         match entry.open_vst3_editor(48_000, entry.name()) {
             Ok(w) => w,
@@ -2328,8 +2716,11 @@ pub fn probe_child(spec: &str) -> i32 {
         }
     };
     // Verify window is 3 s; allow slack for the toolkit's own bootstrap.
+    // v259: CLAP editors are MAIN-thread state machines — the probe
+    // child's sleep loop must pump them itself (no egui loop here).
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
+        pump_clap_editors();
         if win.painted() || win.open_failed() || win.is_closed() {
             break;
         }
@@ -2340,6 +2731,7 @@ pub fn probe_child(spec: &str) -> i32 {
     win.close();
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
+        pump_clap_editors();
         if win.is_closed() {
             break;
         }
