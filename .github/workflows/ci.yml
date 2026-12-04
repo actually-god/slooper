@@ -165,28 +165,42 @@ jobs:
         # src/crash.rs writes resolve to module+function names. Prove the
         # real profile builds, not a look-alike.
         run: cargo build --profile winrel --locked
-      - name: Real CLAP editor evidence (v259, Bus-Channel-Strip win64)
+      - name: Real CLAP editor evidence (v259, Surge XT win64 CLAP)
         # v259 (card t_de9809a4): the win32 twin hosts a REAL gui-bearing
-        # CLAP (JUCE). Acquisition: fsecada01/bus_channel_strip (GPLv3)
-        # release zip ships Bus-Channel-Strip.clap for win64 — plain zip,
-        # no installer unwrapping. Not bundled, ever. (CHOWTapeModel stays
-        # the Linux-lane plugin: its win asset is a proprietary-installer
-        # exe that no unpacker opens; BCS ships the clap directly.)
+        # CLAP (clap-juce-bridge — same toolkit family as the Linux-lane
+        # CHOWTapeModel). Acquisition: surge-synthesizer/surge "Nightly"
+        # tag, win64 pluginsonly.zip ships "Surge XT.clap" directly (plain
+        # zip). Not bundled, ever. Rationale for the plugin swap: the
+        # previous target (Bus-Channel-Strip) is a Rust/baseview GL plugin
+        # that fails editor create on BOTH OSes under ANY embed host
+        # (Linux: show() refused; Windows: baseview gl/win.rs:227 unwrap
+        # panic — reproduced locally, card comment) — it cannot evidence
+        # win32 hosting even when the host is correct.
         # continue-on-error: external asset flakiness must not hostage
         # the merge gate; escalation to blocking tracked on the card.
         continue-on-error: true
         shell: bash
         run: |
           set -x
-          URL=$(curl -sL https://api.github.com/repos/fsecada01/bus_channel_strip/releases/latest | grep browser_download_url | grep -i windows.zip | cut -d '"' -f 4)
-          test -n "$URL" || { echo "::warning::no Bus-Channel-Strip zip found"; exit 0; }
-          curl -sL "$URL" -o bcs.zip
-          rm -rf /c/bcs && mkdir -p /c/bcs
-          unzip -o -q bcs.zip -d /c/bcs || { echo "::warning::unzip failed"; exit 0; }
-          CLAPF=$(find /c/bcs -iname '*.clap' | head -1)
-          test -n "$CLAPF" || { echo "::warning::no .clap inside zip"; exit 0; }
+          # Surge's nightlies live on the mutable "Nightly" tag (not
+          # "latest"); pick the x64 build (juce6 default naming: no juce7/
+          # arm markers) from the newest asset list.
+          URL=$(curl -sL "https://api.github.com/repos/surge-synthesizer/surge/releases/tags/Nightly" | grep browser_download_url | grep "win64-NIGHTLY" | grep pluginsonly | head -1 | cut -d '"' -f 4)
+          test -n "$URL" || { echo "::error::no Surge win64 pluginsonly zip found"; exit 1; }
+          curl -sL "$URL" -o surge.zip
+          rm -rf /c/surge && mkdir -p /c/surge
+          # plain zip, but 7z keeps one extraction path for CI; Surge XT
+          # Effects.clap is an EFFECT - take only the synth (name-checked).
+          "/c/Program Files/7-Zip/7z.exe" x surge.zip -o"C:\\surge" -y "Surge XT.clap" >/dev/null || { echo "::error::7z extraction failed"; exit 1; }
+          CLAPF=$(find /c/surge -iname 'Surge XT.clap' | head -1)
+          test -n "$CLAPF" || { echo "::error::no 'Surge XT.clap' inside zip"; exit 1; }
           echo "using $CLAPF"
-          SLOOPER_CLAP_REAL_TEST="$CLAPF" cargo test --profile citest --lib v259_real_clap_editor_paints_any_os -- --ignored --nocapture
+          SLOOPER_CLAP_REAL_TEST="$CLAPF" cargo test --profile citest --lib v259_real_clap_editor_paints_any_os -- --ignored --nocapture 2>&1 | tee /c/clap-lane.log
+          # Verdict from OUTPUT, never the conclusion column: the evidence
+          # line prints ONLY after both paint/size asserts, so its presence
+          # rules out skip paths AND the filtered-out-vacuity at once.
+          grep -q "evidence: painted" /c/clap-lane.log || { echo "::error::evidence line missing — pin skipped or never ran"; exit 1; }
+          echo "CLAP-EVIDENCE-GREEN"
       - name: Full lib suite (BLOCKING — verdict = tee'd-log guard, v84)
         # --include-ignored: run the slow tier too (Linux splits it into a
         # second step for the dlopen-deadlock class; the Windows loader is

@@ -943,6 +943,10 @@ mod seam_tests {
         }
         assert!(painted, "real CLAP editor never painted (open_failed={failed})");
         assert!(w >= 64 && h >= 48, "painted editor had no size: {w}x{h}");
+        // Positive evidence line the CI clap-lane step greps: a vacuous
+        // 0-ran/filtered-out run NEVER prints it (#249 lesson: the step
+        // must be judged by its OUTPUT, never its conclusion column).
+        eprintln!("evidence: painted {w}x{h}");
     }
 
 // ---------------------------------------------------------- v221 gate pins
