@@ -886,6 +886,64 @@ mod seam_tests {
     }
 }
 
+
+    /// v259 (card t_de9809a4) AC1 evidence pin, CROSS-OS: opens a REAL
+    /// gui-bearing CLAP through the shipped flow and proves the
+    /// create/parent/show/verify path paints on the OS running the test.
+    /// Path from SLOOPER_CLAP_REAL_TEST (CI windows step); default
+    /// ~/.clap/CHOWTapeModel.clap (the FOSS JUCE plugin, acquisition
+    /// recorded on the card). Skips silently when the file is absent —
+    /// the Linux lane runs it via the ignored slow-tier invocation, the
+    /// windows CI step downloads it and runs it with the env set.
+    #[test]
+    #[ignore = "slow-tier: dlopen+desktop"]
+    fn v259_real_clap_editor_paints_any_os() {
+        let path = match std::env::var_os("SLOOPER_CLAP_REAL_TEST") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => {
+                let home = std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .unwrap_or_default();
+                std::path::Path::new(&home).join(".clap").join("CHOWTapeModel.clap")
+            }
+        };
+        if !path.is_file() {
+            eprintln!("skip: no real CLAP at {}", path.display());
+            return;
+        }
+        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::Clap, 48_000, None)
+            .expect("real clap loads");
+        let entry = load.entry;
+        if !entry.has_editor() {
+            eprintln!("skip: {} reports no embeddable gui", path.display());
+            return;
+        }
+        let mut win = entry
+            .open_clap_editor(48_000, entry.name())
+            .expect("gui-bearing CLAP opens an editor");
+        let mut painted = false;
+        for _ in 0..240 {
+            pump_clap_editors();
+            if win.painted() || win.open_failed() {
+                painted = win.painted();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let (w, h) = (win.width(), win.height());
+        let failed = win.open_failed();
+        win.close();
+        for _ in 0..40 {
+            pump_clap_editors();
+            if win.is_closed() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(painted, "real CLAP editor never painted (open_failed={failed})");
+        assert!(w >= 64 && h >= 48, "painted editor had no size: {w}x{h}");
+    }
+
 // ---------------------------------------------------------- v221 gate pins
 //
 // opt-sweep-20261130-host finding #1 (HIGH, card t_6e3b3bfe): the VST3
