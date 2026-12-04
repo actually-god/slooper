@@ -66554,11 +66554,12 @@ mod tests {
             Some(i) => &srcs[..i],
             None => srcs,
         };
-        // Helper wiring: 4 call sites (VST2 open, VST3 open, ok echo,
-        // err echo) — a lower bound so a regex drift can't vacuate this.
+        // Helper wiring: 5 call sites (VST2 open, VST3 open, CLAP open
+        // (v259), ok echo, err echo) — a lower bound so a regex drift
+        // can't vacuate this.
         assert_eq!(
             prod.matches("editor_window_title(target, entry.name())").count(),
-            4,
+            5,
             "identity must be composed in exactly the open/echo sites"
         );
         // Echoes (positive polarity).
