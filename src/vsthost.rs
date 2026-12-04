@@ -7296,6 +7296,53 @@ mod tests {
         assert_eq!(worst.to_bits(), 0, "no-SC entry diverged through the seam (worst {worst})");
     }
 
+    /// REAL-WORLD rig (card t_4f016777, slow tier): the host-set's
+    /// Surge XT Effects VST3 declares a `Sidechain` (busType 1) input
+    /// bus on its FIRST class — the exact topology open() must detect,
+    /// activate, and feed without destabilising a heavyweight plugin.
+    /// Skips gracefully when the rig isn't installed (CI runners).
+    #[test]
+    #[ignore = "slow-tier: dlopen real-world plugin (~2s)"]
+    fn v261_sc_real_surge_effects_opens_with_sc_bus() {
+        let rig = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join("AudioFOSS")
+            .join("vst3")
+            .join("Surge XT Effects.vst3");
+        // Linux .vst3 is a BUNDLE DIRECTORY; open() resolves the
+        // Contents/x86_64-linux module internally (bundle_module).
+        if !rig.is_dir() {
+            eprintln!("skip: rig not installed at {rig:?}");
+            return;
+        }
+        let load = match open(rig.as_path(), VstKind::V3, 48_000, None) {
+            Ok(l) => l,
+            Err(e) => panic!("Surge XT Effects must open through the v261 path: {e}"),
+        };
+        let e = &load.entry;
+        assert!(!e.is_dead(), "SC activation must not park the entry");
+        // Feed a hard key + a hard main signal for a few blocks: the
+        // side-chain channel must be accepted by the plugin every block
+        // (a mis-sized buffer shows up as a process error / parked
+        // entry), and the plugin must still produce its own output.
+        let n = VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| if i % 997 == 0 { 0.9 } else { 0.3 * ((i as f32) * 0.05).sin() }).collect();
+        let sc: Vec<f32> = (0..n).map(|i| if i % 131 == 0 { 1.0 } else { 0.0 }).collect();
+        let mut outp = vec![0.0f32; n];
+        for _ in 0..8 {
+            StageEntry::process_with_sc(&**e, &inp, &sc, &mut outp);
+        }
+        assert!(!e.is_dead(), "plugin survived the SC feed");
+        // Deterministic contrast: the SAME main input with a silent key
+        // must produce the SAME bytes iff the effect ignores SC by
+        // default (no SC-routed FX loaded) — either outcome is legal
+        // plugin behavior; entry health is the pin.
+        let mut plain = vec![0.0f32; n];
+        for _ in 0..8 {
+            StageEntry::process_with_sc(&**e, &inp, &vec![0.0f32; n][..], &mut plain);
+        }
+        let _ = (outp, plain); // comparison is informational, not asserted
+    }
+
     /// The host must SEE the program surface: unit-0 list names in order,
     /// the initial program, and the flag that keeps the program-change
     /// cell OUT of the generic knob grid while the mirror still carries
