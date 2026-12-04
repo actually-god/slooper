@@ -117,6 +117,13 @@ and a binding id carries the plugin id: `clap:/path/to/file.clap#com.vendor.plug
   read-back so gestures in the plugin's UI move the sound. (Earlier
   doctrine — v34 — hosted CLAP window-less on parameter sliders only;
   v259 amends it, card t_de9809a4.)
+- **A plugin that lies about `show()` is believed only by its pixels
+  (v263).** Some toolkits build and map the real editor during the
+  embed handshake and their `show()` then answers `false` anyway
+  (nice-plug 0.1.x's CLAP wrapper — the vizia plugin class, e.g.
+  Bus-Channel-Strip). A successful embed is kept regardless: the
+  plugin's window is judged by what actually appears within the paint
+  deadline, never by that one handshake answer. (card t_b71497b9.)
 - **The automatic parameter sliders are the honest fallback.** When a
   CLAP descriptor ships no embeddable GUI (or its window handshake
   refuses within the paint deadline), the parameter window opens in its
