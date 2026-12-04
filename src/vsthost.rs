@@ -304,6 +304,16 @@ pub trait StageEntry: Send + Sync {
     /// [`Self::process`] with per-sample-offset raw MIDI queued first.
     /// Audio thread only.
     fn process_with_midi(&self, input: &[f32], output: &mut [f32], events: &[(usize, [u8; 3])]);
+    /// v261 (card t_4f016777): [`Self::process`] plus a mono side-chain
+    /// feed aligned to `input` (same absolute block window). Hosted
+    /// plugins that expose a side-chain INPUT bus receive `sc` there;
+    /// entries WITHOUT such a bus (every VST2, SC-less VST3, scripts)
+    /// keep the default — the feed is dropped, behavior byte-identical.
+    /// Audio thread only.
+    fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
+        let _ = sc;
+        self.process(input, output);
+    }
     /// Panic switch (transport stop/seek). Audio thread only.
     fn all_notes_off(&self);
     /// Drop all buffered audio (transport seek). Audio thread only.
@@ -333,6 +343,19 @@ pub trait StageEntry: Send + Sync {
     /// to carry (plugin name + track/slot — see ui.rs
     /// `editor_window_title`); the default impl has no window to name.
     fn open_vst3_editor(
+        &self,
+        _sample_rate: u32,
+        _title: &str,
+    ) -> Result<crate::vstedit::EditorWindow, String> {
+        Err("this plugin format hosts no editor window".into())
+    }
+    /// v259 (card t_de9809a4, amends the v34 CLAP window-less doctrine):
+    /// the plugin's OWN CLAP editor — an embedded native window on the
+    /// SOUNDING instance (see `claphost::GuiCtl`; VST2-style same-instance
+    /// hosting, not a VST3-style shadow). Error for every other format;
+    /// `has_editor()` is the gate the UI checks first (probed once at
+    /// open, lock-free). Same handle contract as `open_vst3_editor`.
+    fn open_clap_editor(
         &self,
         _sample_rate: u32,
         _title: &str,
@@ -594,6 +617,9 @@ impl StageEntry for RtStageEntry {
     }
     fn process_with_midi(&self, input: &[f32], output: &mut [f32], events: &[(usize, [u8; 3])]) {
         RtStageEntry::process_with_midi(self, input, output, events)
+    }
+    fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
+        RtStageEntry::process_sc(self, input, sc, output)
     }
     fn all_notes_off(&self) {
         RtStageEntry::all_notes_off(self)
@@ -2567,6 +2593,10 @@ struct RtState {
     /// VST3-only: fixed-size runner buffers.
     v3_bufs: Option<vst3_host::audio::AudioBuffers>,
     v2_out_channels: usize,
+    /// v261 (card t_4f016777): count of extra VST3 INPUT channels that
+    /// belong to a detected+activated SideChain bus (0 = no SC bus:
+    /// every input channel keeps the historic all-channels=mono law).
+    sc_channels: usize,
     seen_gen: u64,
     last: Vec<f32>,
     // staging (all exactly VST_BLOCK frames, allocated at load)
@@ -2574,6 +2604,9 @@ struct RtState {
     stage_r: Vec<f32>,
     stage_ol: Vec<f32>,
     stage_or: Vec<f32>,
+    /// v261: this internal block's side-chain window (mono, duplicated
+    /// onto every SC-bus channel at fill time).
+    stage_sc: Vec<f32>,
     in_ring: FxRing,
     out_ring: FxRing,
     /// Dry echo filling the startup window until the plugin (plus any
@@ -3263,7 +3296,7 @@ fn probe_banned(path: &Path, why: String, persist: bool) -> EditorProbe {
 /// Run the child-process editor probe. BLOCKS (up to ~45 s: Surge XT's
 /// factory alone takes seconds) — call from a worker thread, never the UI
 /// or GUI thread.
-pub fn probe_editor(path: &Path, kind: VstKind) -> EditorProbe {
+pub fn probe_editor(path: &Path, kind: VstKind, plugin_id: Option<&str>) -> EditorProbe {
     if !crate::vstedit::x11_available() {
         // No X display: editors cannot open at all here; the regular open
         // path reports that honestly. Not an editor verdict.
@@ -3288,13 +3321,20 @@ pub fn probe_editor(path: &Path, kind: VstKind) -> EditorProbe {
     let child = std::process::Command::new(exe)
         .env(
             "SLOOPER_EDITOR_PROBE",
-            if matches!(kind, VstKind::V3) {
-                "V3"
-            } else {
-                "V2"
+            match kind {
+                VstKind::V3 => "V3",
+                // v259 (card t_de9809a4): CLAP boot-probe lane — the
+                // descriptor id rides a separate env var (multi-plugin
+                // files; the spec token must stay a clean single word).
+                VstKind::Clap => "CLAP",
+                VstKind::V2 => "V2",
             },
         )
         .env("SLOOPER_EDITOR_PROBE_PATH", path)
+        .env(
+            "SLOOPER_EDITOR_PROBE_ID",
+            plugin_id.unwrap_or_default(),
+        )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -3370,6 +3410,8 @@ struct RtParts {
     v3_bufs: Option<vst3_host::audio::AudioBuffers>,
     control: Option<vst3_host::realtime::RtControl>,
     out_channels: usize,
+    /// v261: extra input channels fed to a SideChain bus (VST3 only).
+    sc_channels: usize,
     /// v60: factory programs snapshotted at open (empty + -1 = none).
     programs: Vec<String>,
     program0: i32,
@@ -3401,12 +3443,14 @@ fn assemble(
         params_obj: parts.params_obj,
         v3_bufs: parts.v3_bufs,
         v2_out_channels: parts.out_channels,
+        sc_channels: parts.sc_channels,
         seen_gen,
         last,
         stage_l: stage_buf(),
         stage_r: stage_buf(),
         stage_ol: stage_buf(),
         stage_or: stage_buf(),
+        stage_sc: stage_buf(),
         in_ring: FxRing::with_capacity(RING_CAP),
         out_ring: FxRing::with_capacity(RING_CAP),
         echo: FxRing::with_capacity(RING_CAP),
@@ -3699,12 +3743,36 @@ fn open_v3(
         let vendor = pinfo.map(|i| i.vendor).unwrap_or_default();
         note_instantiated(path, VstKind::V3, plugin_name(path), vendor, instrument);
     }
+    // v261 (card t_4f016777, docs/SIDECHAIN.md § HOST SC BUS): detect a
+    // SideChain INPUT bus (official busType 1) and OPT INTO it — real SC
+    // plugins ship the bus inactive; the key signal must be requested.
+    // Activation happens BEFORE the runner takes the plugin (setup-time
+    // only, like the output-bus activation above). The extra flat
+    // channels sit AFTER the main-bus ones: the vendored crate flattens
+    // bus buffers in bus-index order, so input channels
+    // [out_ch .. out_ch+sc_ch) belong to the SC bus.
+    let mut sc_ch = 0usize;
+    {
+        let types = plugin.audio_input_bus_types();
+        if let Some((idx, &(_, ch))) =
+            types.iter().enumerate().find(|(_, (bt, _))| *bt == 1)
+        {
+            if ch > 0
+                && plugin
+                    .set_bus_active(MediaType::Audio,
+                        BusDirection::Input, idx as i32, true)
+                    .is_ok()
+            {
+                sc_ch = ch as usize;
+            }
+        }
+    }
     plugin
         .start_processing()
         .map_err(|e| format!("start: {e}"))?;
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
-    let bufs = AudioBuffers::new(out_ch, out_ch, VST_BLOCK, sample_rate as f64);
+    let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
     Ok(assemble(
         plugin_name(path),
         RtParts {
@@ -3715,6 +3783,7 @@ fn open_v3(
             v3_bufs: Some(bufs),
             control: Some(control),
             out_channels: out_ch,
+            sc_channels: sc_ch,
             // v60 gap CLOSED in v66: programs ride IUnitInfo + the
             // program-change parameter (wired via the mirror below).
             programs,
@@ -3898,6 +3967,7 @@ fn open_v2(
             v3_bufs: None,
             control: None,
             out_channels: out_ch,
+            sc_channels: 0, // v261: VST2 has no standardized SC bus model
             programs,
             program0,
             program_param: None,
@@ -4222,13 +4292,20 @@ impl RtStageEntry {
     /// next block on — the DAW never dies with the user's session because a
     /// wine host hiccupped.
     pub fn process(&self, input: &[f32], output: &mut [f32]) {
+        self.process_sc(input, &[], output);
+    }
+
+    /// v261: `process` with a side-chain feed (docs/SIDECHAIN.md § HOST
+    /// SC BUS). `sc` is the mono key aligned to `input`'s block window;
+    /// entries whose open() detected NO side-chain bus ignore it.
+    pub fn process_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         use crate::ffiguard;
         if self.dead.load(Ordering::Relaxed) {
             let n = input.len().min(output.len());
             output[..n].copy_from_slice(&input[..n]);
             return;
         }
-        if let Err(e) = ffiguard::guarded(|| self.process_inner(input, output)) {
+        if let Err(e) = ffiguard::guarded(|| self.process_inner(input, output, sc)) {
             self.dead.store(true, Ordering::Relaxed);
             eprintln!(
                 "[slooper] plugin threw during process (bridge lost?): {e} — \u{201c}{}\u{201d} bypassed; remove and re-add it to restore sound",
@@ -4265,7 +4342,7 @@ impl RtStageEntry {
         }
     }
 
-    fn process_inner(&self, input: &[f32], output: &mut [f32]) {
+    fn process_inner(&self, input: &[f32], output: &mut [f32], sc: &[f32]) {
         // SAFETY: audio-thread-only access to `state` (see `flush`).
         let s = unsafe { &mut *self.state.get() };
         let n = input.len().min(output.len());
@@ -4285,6 +4362,22 @@ impl RtStageEntry {
 
         while s.in_ring.len() >= VST_BLOCK {
             s.in_ring.drain_into(&mut s.stage_l);
+            // v261: stage this block's side-chain window: the sc slice is
+            // aligned to THIS call's input at positions
+            // [abs_fed - n, abs_fed), so the block starting at
+            // abs_processed reads sc[abs_processed - fed_start ..]. Ring
+            // startup (rel < 0) or exhaustion feeds silence — never stale.
+            if s.sc_channels > 0 {
+                let rel = s.abs_processed - (s.abs_fed - n as i64);
+                for (i, v) in s.stage_sc[..VST_BLOCK].iter_mut().enumerate() {
+                    let k = rel + i as i64;
+                    *v = if k >= 0 && (k as usize) < sc.len() {
+                        sc[k as usize]
+                    } else {
+                        0.0
+                    };
+                }
+            }
             s.stage_r.copy_from_slice(&s.stage_l);
             s.stage_ol.fill(0.0);
             s.stage_or.fill(0.0);
@@ -4629,8 +4722,19 @@ impl RtStageEntry {
             Backend::V3(runner) => {
                 let mut ok = false;
                 if let Some(bufs) = s.v3_bufs.as_mut() {
-                    for ch in bufs.inputs.iter_mut() {
-                        ch.copy_from_slice(&s.stage_l);
+                    // v261: with a SideChain bus, input channels are
+                    // [main.. | sc..]: mains keep the historic mono
+                    // fan-out, SC channels take the staged key (mono
+                    // duplicated across the SC bus's channels).
+                    let base = (bufs.inputs.len() - s.sc_channels)
+                        .min(bufs.inputs.len());
+                    for (j, ch) in bufs.inputs.iter_mut().enumerate() {
+                        if j < base {
+                            ch.copy_from_slice(&s.stage_l);
+                        } else {
+                            let n = ch.len().min(VST_BLOCK);
+                            ch.copy_from_slice(&s.stage_sc[..n]);
+                        }
                     }
                     if runner.0.process(bufs).is_ok() && !bufs.outputs.is_empty() {
                         let n = VST_BLOCK;
@@ -6106,7 +6210,7 @@ mod tests {
         if !adl.is_file() {
             return;
         }
-        match probe_editor(&adl, VstKind::V2) {
+        match probe_editor(&adl, VstKind::V2, None) {
             EditorProbe::Skip => {}
             other => panic!("probe must refuse inside a test harness, got {other:?}"),
         }
@@ -6154,8 +6258,10 @@ mod tests {
             compile_probe_fixture(&dir, "hang", "for(;;){ volatile int k=0; k++; }"),
         )
         .unwrap();
-        // Innocent: the two-plugin CLAP fixture (proves rows AFTER the
-        // killers still land, and multi-descriptor CLAPs survive the pipe).
+        // Innocent: the CLAP fixture (v259 grew it to THREE descriptors —
+        // gain + gui + sine; proves rows AFTER the killers still land,
+        // multi-descriptor CLAPs survive the pipe, and the new gui-bearing
+        // descriptor scans like the others).
         std::fs::copy(&fixture, dir.join("good.clap")).unwrap();
 
         std::env::set_var("SLOOPER_PROBE_TIMEOUT_SECS", "4");
@@ -6178,7 +6284,7 @@ mod tests {
             .collect();
         assert_eq!(
             goods.len(),
-            2,
+            3, // v259: Fixture Gui joined the fixture's descriptor list
             "multi-descriptor CLAP must survive the isolated probe: {found:?}"
         );
         assert!(goods.iter().all(|e| e.error.is_none()));
@@ -7088,6 +7194,175 @@ mod tests {
             return None;
         }
         Some(i32::from_le_bytes(save[28..32].try_into().ok()?))
+    }
+
+    // ================= v261 (card t_4f016777): hosted SC bus =================
+
+    fn v261_fixture(name: &str) -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v261")
+            .join(name);
+        assert!(
+            p.is_file(),
+            "v261 fixture missing: {} (run scripts/porting/v261_build_fixtures.sh)",
+            p.display()
+        );
+        p
+    }
+
+    /// Parse the v261 SC fixture's observer payload (its own envelope
+    /// layout: component_len == 32, then [i64 in_sum, i64 sc_sum,
+    /// i64 blocks, i64 sc_blocks] — see v261_sc_vst3_fixture.c).
+    fn v261_state(save: &[u8]) -> Option<(i64, i64, i64, i64)> {
+        if save.len() < 60 || &save[0..16] != b"VST3HOST_STATE\0\0" {
+            return None;
+        }
+        if u32::from_le_bytes(save[20..24].try_into().ok()?) != 32 {
+            return None;
+        }
+        let g = |o: usize| -> Option<i64> {
+            Some(i64::from_le_bytes(save[o..o + 8].try_into().ok()?))
+        };
+        Some((g(28)?, g(36)?, g(44)?, g(52)?))
+    }
+
+    /// The engine seam in one pin: opening a plugin with a SideChain
+    /// bus must (a) OPT INTO the bus (activateBus — otherwise the
+    /// fixture never sees a non-null SC buffer) and (b) route
+    /// `process_with_sc`'s feed there: the fixture echoes IN + 0.5*SC
+    /// sample-exactly, and its state observers count the received key.
+    #[test]
+    fn v261_sc_vst3_bus_activated_and_fed() {
+        let file = if cfg!(windows) { "v261-sc-vst3.dll" } else { "v261-sc-vst3.so" };
+        let load = open(v261_fixture(file).as_path(), VstKind::V3, 48_000, None)
+            .expect("v261 SC fixture opens");
+        let e = &load.entry;
+        let n = VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let sc = vec![0.2f32; n];
+        let mut outp = vec![-999.0f32; n];
+        e.process_with_sc(&inp, &sc, &mut outp);
+        let mut worst = 0f32;
+        for i in 0..n {
+            let want = inp[i] + 0.1; // IN + 0.5 * 0.2
+            worst = worst.max((outp[i] - want).abs());
+        }
+        assert!(worst < 1e-5, "OUT != IN + 0.5*SC per-sample (worst {worst})");
+        let save = e
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry")
+            .save_state()
+            .expect("fixture state save");
+        let (in_sum, sc_sum, blocks, sc_blocks) = v261_state(&save).expect("observer payload");
+        assert!(blocks >= 1 && in_sum > 0, "main bus was fed (blocks {blocks})");
+        assert!(sc_blocks >= 1, "the SC bus saw a NON-ZERO feed — activateBus ran");
+        assert!(sc_sum > 0, "sc_sum {sc_sum}");
+    }
+
+    /// Plain `process` on the SAME SC-capable plugin keeps the historic
+    /// law: every input channel carries the mono signal, the (activated
+    /// but un-fed) SC bus reads silence — the fixture's key observers
+    /// stay at zero and the output is pure echo. Negative control: if
+    /// stage_sc leaked stale or dry audio into the SC channels, sc_sum
+    /// would be non-zero here.
+    #[test]
+    fn v261_sc_vst3_unfed_key_stays_silent() {
+        let file = if cfg!(windows) { "v261-sc-vst3.dll" } else { "v261-sc-vst3.so" };
+        let load = open(v261_fixture(file).as_path(), VstKind::V3, 48_000, None)
+            .expect("v261 SC fixture opens");
+        let e = &load.entry;
+        let n = VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let mut outp = vec![-999.0f32; n];
+        e.process(&inp, &mut outp);
+        let mut worst = 0f32;
+        for i in 0..n {
+            worst = worst.max((outp[i] - inp[i]).abs());
+        }
+        assert!(worst < 1e-5, "un-fed SC must leave a pure echo (worst {worst})");
+        let save = e
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry")
+            .save_state()
+            .expect("fixture state save");
+        let (in_sum, sc_sum, blocks, sc_blocks) = v261_state(&save).expect("observer payload");
+        assert!(blocks >= 1 && in_sum > 0);
+        assert_eq!(sc_blocks, 0, "no key presented");
+        assert_eq!(sc_sum, 0, "SC channels must be exactly silent");
+    }
+
+    /// Entries WITHOUT a side-chain bus (the v66 fixture) must be
+    /// bit-identical through the new seam: `process_with_sc` with a
+    /// screaming key changes nothing (RtStageEntry's process_sc takes
+    /// the sc_channels==0 path; the extra arguments are inert).
+    #[test]
+    fn v261_sc_entry_without_bus_is_unchanged() {
+        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let a = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
+            .expect("v66 fixture A");
+        let b = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
+            .expect("v66 fixture B");
+        let n = VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let sc = vec![4.0f32; n];
+        let mut oa = vec![0.0f32; n];
+        let mut ob = vec![0.0f32; n];
+        a.entry.process(&inp, &mut oa);
+        b.entry.process_with_sc(&inp, &sc, &mut ob);
+        let mut worst = 0f32;
+        for i in 0..n {
+            worst = worst.max((oa[i] - ob[i]).abs());
+        }
+        assert_eq!(worst.to_bits(), 0, "no-SC entry diverged through the seam (worst {worst})");
+    }
+
+    /// REAL-WORLD rig (card t_4f016777, slow tier): the host-set's
+    /// Surge XT Effects VST3 declares a `Sidechain` (busType 1) input
+    /// bus on its FIRST class — the exact topology open() must detect,
+    /// activate, and feed without destabilising a heavyweight plugin.
+    /// Skips gracefully when the rig isn't installed (CI runners).
+    #[test]
+    #[ignore = "slow-tier: dlopen real-world plugin (~2s)"]
+    fn v261_sc_real_surge_effects_opens_with_sc_bus() {
+        let rig = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join("AudioFOSS")
+            .join("vst3")
+            .join("Surge XT Effects.vst3");
+        // Linux .vst3 is a BUNDLE DIRECTORY; open() resolves the
+        // Contents/x86_64-linux module internally (bundle_module).
+        if !rig.is_dir() {
+            eprintln!("skip: rig not installed at {rig:?}");
+            return;
+        }
+        let load = match open(rig.as_path(), VstKind::V3, 48_000, None) {
+            Ok(l) => l,
+            Err(e) => panic!("Surge XT Effects must open through the v261 path: {e}"),
+        };
+        let e = &load.entry;
+        assert!(!e.is_dead(), "SC activation must not park the entry");
+        // Feed a hard key + a hard main signal for a few blocks: the
+        // side-chain channel must be accepted by the plugin every block
+        // (a mis-sized buffer shows up as a process error / parked
+        // entry), and the plugin must still produce its own output.
+        let n = VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| if i % 997 == 0 { 0.9 } else { 0.3 * ((i as f32) * 0.05).sin() }).collect();
+        let sc: Vec<f32> = (0..n).map(|i| if i % 131 == 0 { 1.0 } else { 0.0 }).collect();
+        let mut outp = vec![0.0f32; n];
+        for _ in 0..8 {
+            StageEntry::process_with_sc(&**e, &inp, &sc, &mut outp);
+        }
+        assert!(!e.is_dead(), "plugin survived the SC feed");
+        // Deterministic contrast: the SAME main input with a silent key
+        // must produce the SAME bytes iff the effect ignores SC by
+        // default (no SC-routed FX loaded) — either outcome is legal
+        // plugin behavior; entry health is the pin.
+        let mut plain = vec![0.0f32; n];
+        for _ in 0..8 {
+            StageEntry::process_with_sc(&**e, &inp, &vec![0.0f32; n][..], &mut plain);
+        }
+        let _ = (outp, plain); // comparison is informational, not asserted
     }
 
     /// The host must SEE the program surface: unit-0 list names in order,
@@ -8850,5 +9125,44 @@ mod tests {
         partition_due(&mut pending, &mut deliver, 1);
         assert_eq!(pending.len(), 2);
         assert!(deliver.is_empty());
+    }
+
+    /// v259 (card t_de9809a4): the probe spawn must carry the CLAP kind
+    /// token (the child's main.rs dispatch arm exists ONLY for tokens it
+    /// parses) and forward the descriptor id for multi-entry bundles.
+    /// Split-literal scan: the pin's own needles must never re-form in
+    /// the source (vacuity law).
+    #[test]
+    fn v259_probe_spawn_carries_clap_token_and_pid() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
+        // REGION-scoped: the token mapping must live INSIDE probe_editor
+        // (the battery taught us a global contains() passes off the
+        // unrelated kind-decode arm at the top of the file).
+        let from = src
+            .find("pub fn probe_editor")
+            .expect("probe_editor exists");
+        let rel = src[from..]
+            .find("\n    fn ")
+            .or_else(|| src[from..].find("\n    pub fn \n"))
+            .unwrap_or(4096);
+        let region = &src[from..from + rel.min(4096)];
+        let joined = format!("{} => \"{}\"", "VstKind::Clap", concat!("CLA", "P"));
+        assert!(
+            region.contains(&joined),
+            "probe_editor itself must translate VstKind::Clap into the probe token"
+        );
+        let pid_env = format!("SLOOPER_EDITOR_{}", "PROBE_ID");
+        assert!(
+            region.contains(&pid_env),
+            "probe spawn must forward the descriptor id (multi-plugin .clap files)"
+        );
+        // active_call polarity: the mapping must live on an ACTIVE line.
+        for line in region.lines().filter(|l| l.contains(&joined)) {
+            let t = line.trim_start();
+            assert!(
+                !t.starts_with("//") && !t.starts_with("///"),
+                "the Clap token mapping sits on a COMMENT line (inactive)"
+            );
+        }
     }
 }

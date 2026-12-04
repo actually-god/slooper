@@ -484,6 +484,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("vstedit/win32.rs", "const DEAD_TICKS_PATIENCE: u32 = 8;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/x11.rs", "const DEAD_TICKS_PATIENCE: u32 = 8;", 1), // non-UI file vstedit/x11.rs: ABI/plumbing const
     ("claphost.rs", "const DISCOVERY_MAX_FILES: usize = 512;", 1), // non-UI file claphost.rs: ABI/plumbing const
+    ("claphost.rs", "pub const CLAP_AUDIO_PORT_IS_MAIN: u32 = 1 << 0;", 1), // non-UI file claphost.rs: CLAP ABI flag (v261 SC bus detection)
     ("claphost.rs", "const DISCOVERY_MAX_PRESETS: usize = 1024;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("claphost.rs", "const DISCOVERY_MAX_PROVIDERS: u32 = 8;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("ui.rs", "const DRUM_MAX_PADS: usize = 16;", 1), // geometry single-home declaration

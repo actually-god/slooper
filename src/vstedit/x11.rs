@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::vsthost::Vst2Handle;
+use super::ClapEditorReq;
 
 // ------------------------------------------------------------------ xlib FFI
 #[repr(C)]
@@ -179,6 +180,15 @@ fn install_x_error_handler() {
 /// this through `vsthost::gui_tx` to pick its tick: fast while editors
 /// exist, idle-cost-zero while none do).
 static EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// v259: CLAP editors are pumped on the MAIN thread (App::update); the
+/// UI needs to know when to keep frames coming even with no animation.
+static CLAP_EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// How many CLAP editor windows the main thread is pumping right now.
+pub(crate) fn clap_editors_active() -> usize {
+    CLAP_EDITORS_ACTIVE.load(Ordering::Relaxed)
+}
 
 /// How many plugin editor windows the GUI thread is serving right now.
 pub fn editors_active() -> usize {
@@ -735,6 +745,14 @@ impl EditorWindow {
     /// (or it created no window at all).
     pub fn open_failed(&self) -> bool {
         self.open_failed.load(Ordering::SeqCst)
+    }
+    /// Current container size (0 until created; updated by the pump on
+    /// plugin `request_resize` and on accepted user drags).
+    pub fn width(&self) -> i32 {
+        self.width.load(Ordering::SeqCst)
+    }
+    pub fn height(&self) -> i32 {
+        self.height.load(Ordering::SeqCst)
     }
     /// True once the plugin's own editor window has been seen mapped with
     /// real geometry (the container is showing live plugin UI, not a
@@ -2198,6 +2216,555 @@ impl Drop for Editor3 {
     }
 }
 
+// ---------------------------------------------------------------- CLAP editors
+//
+// v259 (card t_de9809a4, amends the v34 window-less doctrine): the CLAP
+// backend's own editor window. STRUCTURALLY THE VST2 `Editor` — same
+// container lifecycle (bare map → plugin reparents its child → verified
+// paint → decorate → live pump), same dead-editor watchdog — on the
+// SOUNDING instance through `claphost::GuiCtl` (the CLAP spec hosts the
+// gui on the live instance; unlike VST3 there is no shadow). What CLAP
+// has that VST2 lacks replaces `effEditIdle`:
+//  * a housekeeping beat pulls `params.get_value` into the shared cells
+//    (the plugin's model is truth for gestures made inside its GUI),
+//  * the `clap_host_gui` requests (request_resize / request_show /
+//    request_hide / closed) drain from the entry's HostSlot every step,
+//  * plugin-side resize honors `can_resize`; a plugin that cannot reflow
+//    gets the v36 WM-size pin (the blue-sentinel family).
+// Every plugin call is ffiguarded + loader-locked at create/teardown.
+
+struct EditorClap {
+    gui: crate::claphost::GuiCtl,
+    /// Per-entry plugin→host sink (v259 GuiSlot): drained every step.
+    slot: std::sync::Arc<crate::claphost::HostSlot>,
+    /// v36 pin family: `Some(size)` while the WM frame is pinned because
+    /// the plugin answered `can_resize == false` (or pinned itself).
+    fixed: Option<(i32, i32)>,
+    cells: Arc<crate::vsthost::VstParams>,
+    pull: super::PullBudget,
+    ncell: usize,
+    d: *mut Display,
+    win: XWindow,
+    title: String,
+    wm_protocols: Atom,
+    wm_delete: Atom,
+    phase: Phase,
+    shared: Shared,
+    dbg: bool,
+    created: Instant,
+    house: Instant,
+    dead_ticks: u32,
+}
+
+/// Size a BARE container, then run the CLAP gui handshake ON the live
+/// instance under the loader lock: `create(api, embedded)` → `get_size`
+/// → `set_parent(container)` → `show()`. `None` retires with the failure
+/// flags set (honest parameter-window fallback, doctrine unchanged).
+unsafe fn make_editor_clap(req: ClapEditorReq, shared: Shared) -> Option<EditorClap> {
+    install_x_error_handler();
+    let d = XOpenDisplay(ptr::null());
+    if d.is_null() {
+        shared.open_failed.store(true, Ordering::SeqCst);
+        shared.closed.store(true, Ordering::SeqCst);
+        return None;
+    }
+    let fail = |d: *mut Display, win: Option<XWindow>| -> Option<EditorClap> {
+        if let Some(w) = win {
+            XDestroySubwindows(d, w);
+            XDestroyWindow(d, w);
+        }
+        XCloseDisplay(d);
+        shared.open_failed.store(true, Ordering::SeqCst);
+        shared.closed.store(true, Ordering::SeqCst);
+        None
+    };
+    let root = root_window(d);
+    // Seed size + sentinel background: identical to the VST2/VST3 rule —
+    // the pixel probe must tell "plugin drew here" from "empty furniture",
+    // and the container is mapped BARE (decoration waits for `decorate`).
+    let win = XCreateSimpleWindow(d, root, 0, 0, 640, 420, 0, CONTAINER_BG, CONTAINER_BG);
+    if probe_mode() {
+        hide_from_wm(d, win);
+    }
+    shared.xid.store(win as usize, Ordering::SeqCst);
+    let wm_delete = XInternAtom(d, c"WM_DELETE_WINDOW".as_ptr(), 0);
+    let wm_protocols = XInternAtom(d, c"WM_PROTOCOLS".as_ptr(), 0);
+    if !probe_mode() || std::env::var_os("SLOOPER_VSTEDIT_KEEP").is_some() {
+        XMapWindow(d, win);
+    }
+    XSync(d, 0);
+    let dbg = std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some();
+    let title = req.title.clone();
+    // v259 hard rule: the whole plugin-side gui handshake runs under
+    // vst_loader_lock (toolkit GUI bootstrap touches process-global
+    // state) and inside ffiguard per call (GuiCtl methods).
+    eprintln!("[v259probe] win={win:x} pre-create");
+    let opened = {
+        let _loader = crate::vsthost::vst_loader_lock();
+        req.gui.create()
+    };
+    eprintln!("[v259probe] post-create opened={opened}");
+    if dbg {
+        eprintln!("[vstedit-clap] {title}: gui.create -> {opened}");
+    }
+    if !opened {
+        return fail(d, Some(win));
+    }
+    let (w0, h0) = {
+        let _loader = crate::vsthost::vst_loader_lock();
+        req.gui.get_size().unwrap_or((640, 420))
+    };
+    let (w0, h0) = (w0.max(8) as i32, h0.max(8) as i32);
+    XResizeWindow(d, win, w0, h0);
+    shared.width.store(w0, Ordering::SeqCst);
+    shared.height.store(h0, Ordering::SeqCst);
+    let mut e = EditorClap {
+        gui: req.gui,
+        slot: req.host_slot,
+        fixed: None,
+        cells: req.cells,
+        pull: super::PullBudget::new(),
+        ncell: req.ncell,
+        d,
+        win,
+        title: title.clone(),
+        wm_protocols,
+        wm_delete,
+        phase: Phase::Verify { it: 0 },
+        shared,
+        dbg,
+        created: Instant::now(),
+        house: Instant::now(),
+        dead_ticks: 0,
+    };
+    let (parented, shown, can) = {
+        let _loader = crate::vsthost::vst_loader_lock();
+        let parented = e.gui.set_parent(win as usize);
+        eprintln!("[v259probe] set_parent={parented}");
+        let shown = parented && e.gui.show();
+        let can = parented && e.gui.can_resize();
+        (parented, shown, can)
+    };
+    if !parented || !shown {
+        if dbg {
+            eprintln!("[vstedit-clap] {title}: set_parent={parented} show={shown} — refused");
+        }
+        // Retire the half-built session cleanly: gui contract, window,
+        // then Done flags BEFORE the EditorClap drop (a Drop teardown
+        // would touch the closed display and underflow EDITORS_ACTIVE).
+        {
+            let _loader = crate::vsthost::vst_loader_lock();
+            e.gui.hide();
+            e.gui.destroy();
+        }
+        XDestroySubwindows(d, win);
+        XDestroyWindow(d, win);
+        XFlush(d);
+        XCloseDisplay(d);
+        e.shared.open_failed.store(true, Ordering::SeqCst);
+        e.shared.closed.store(true, Ordering::SeqCst);
+        e.phase = Phase::Done;
+        e.d = ptr::null_mut();
+        return None;
+    }
+    // v36 blue-sentinel family: a plugin that cannot reflow gets the WM
+    // frame pinned to its initial size so dragging cannot expose the
+    // sentinel background.
+    if !can {
+        e.fixed = Some((w0, h0));
+        lock_wm_size(d, win, Some((w0, h0)));
+    }
+    EDITORS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    CLAP_EDITORS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    Some(e)
+}
+
+impl EditorClap {
+    fn step(&mut self) {
+        unsafe {
+            match self.phase {
+                Phase::Done => {}
+                Phase::Verify { it } => {
+                    let mut _resized = None;
+                    if drain_events(
+                        self.d,
+                        self.win,
+                        self.wm_protocols,
+                        self.wm_delete,
+                        &mut _resized,
+                    ) {
+                        self.teardown(false);
+                        return;
+                    }
+                    // Plugin asked to close / destroyed its gui already.
+                    let c = self.slot.gui.closed.swap(0, Ordering::SeqCst);
+                    if c != 0 {
+                        self.teardown_with(false, c == 2);
+                        return;
+                    }
+                    // Same verified-paint doctrine as VST2/VST3: a live
+                    // mapped sized child OR real pixels over the sentinel.
+                    let child_live = first_sized_child(self.d, self.win)
+                        .is_some_and(|(k, w, h)| w >= 8 && h >= 8 && is_viewable(self.d, k));
+                    if !child_live {
+                        // v259: child there but unmapped = the plugin is
+                        // waiting for the XEmbed handshake; re-send it
+                        // (cheap + idempotent) until the child maps.
+                        self.xembed_handshake();
+                    }
+                    let px = container_painted(self.d, self.win);
+                    if self.dbg && (it < 3 || it % 10 == 0) {
+                        let (kid, w, h) = first_sized_child(self.d, self.win).unwrap_or((0, 0, 0));
+                        eprintln!(
+                            "[vstedit-clap] verify {it}: child=({kid:x} {w}x{h}) px={px} live={child_live}"
+                        );
+                    }
+                    if child_live || px {
+                        self.shared.painted.store(true, Ordering::SeqCst);
+                        self.decorate();
+                        self.phase = Phase::Live {
+                            last_size: (0, 0),
+                            last_container: (0, 0),
+                        };
+                        return;
+                    }
+                    if self.created.elapsed() >= VERIFY_PATIENCE {
+                        self.teardown(true);
+                    } else {
+                        self.phase = Phase::Verify { it: it + 1 };
+                    }
+                }
+                Phase::Live {
+                    ref mut last_size,
+                    ref mut last_container,
+                } => {
+                    let mut resized = None;
+                    if drain_events(
+                        self.d,
+                        self.win,
+                        self.wm_protocols,
+                        self.wm_delete,
+                        &mut resized,
+                    ) {
+                        self.teardown(false);
+                        return;
+                    }
+                    // clap_host_gui requests (thread-safe sink, drained
+                    // here on the GUI thread — see claphost::GuiSlot).
+                    let c = self.slot.gui.closed.swap(0, Ordering::SeqCst);
+                    if c != 0 {
+                        // closed(was_destroyed): code 2 means the plugin
+                        // already destroyed the gui — the host must NOT
+                        // destroy it again (double-destroy kills JUCE).
+                        self.teardown_with(false, c == 2);
+                        return;
+                    }
+                    if self.slot.gui.req_hide.swap(false, Ordering::SeqCst) {
+                        // "hide" in slooper's model = retire the window
+                        // (a re-open recreates it; VST2 close behaves the
+                        // same — no hidden-but-alive editor states).
+                        self.teardown(false);
+                        return;
+                    }
+                    if self.slot.gui.req_show.swap(false, Ordering::SeqCst) {
+                        // Pump-time plugin calls run WITHOUT the loader
+                        // lock — the VST2 effEditIdle precedent: a long
+                        // open elsewhere must never stall the UI frame.
+                        self.gui.show();
+                        XMapWindow(self.d, self.win);
+                        XRaiseWindow(self.d, self.win);
+                        XFlush(self.d);
+                    }
+                    if let Some(packed) =
+                        { Some(self.slot.gui.req_resize.swap(0, Ordering::SeqCst)) }.filter(|p| *p != 0)
+                    {
+                        let w = (packed >> 32) as u32;
+                        let h = (packed & 0xffff_ffff) as u32;
+                        if w >= 8 && h >= 8 {
+                            // Spec: the host accepted the request, so the
+                            // PLUGIN resizes its own window; the host's
+                            // job is matching the container.
+                            if self.fixed.is_some() {
+                                self.fixed = Some((w as i32, h as i32));
+                                lock_wm_size(self.d, self.win, Some((w as i32, h as i32)));
+                            }
+                            XResizeWindow(self.d, self.win, w as c_int, h as c_int);
+                            self.shared.width.store(w as i32, Ordering::SeqCst);
+                            self.shared.height.store(h as i32, Ordering::SeqCst);
+                        }
+                    }
+                    if self.slot.gui.hints_dirty.swap(false, Ordering::SeqCst) {
+                        let can = self.gui.can_resize();
+                        self.fixed = if can {
+                            None
+                        } else {
+                            let (w, h) = (self.shared.width.load(Ordering::SeqCst), self.shared.height.load(Ordering::SeqCst));
+                            if w >= 8 && h >= 8 {
+                                Some((w, h))
+                            } else {
+                                None
+                            }
+                        };
+                        lock_wm_size(self.d, self.win, self.fixed);
+                    }
+                    // The user dragged the frame: route through the
+                    // plugin (CLAP's host-driven resize is set_size).
+                    if let Some((w, h)) = resized {
+                        if let Some((fw, fh)) = self.fixed {
+                            if (w as i32, h as i32) != (fw, fh) {
+                                XResizeWindow(self.d, self.win, fw, fh);
+                                XFlush(self.d);
+                            }
+                        } else if (w, h) != *last_container && w >= 8 && h >= 8 {
+                            *last_container = (w, h);
+                            let ok = self.gui.set_size(w, h);
+                            if ok {
+                                self.shared.width.store(w as i32, Ordering::SeqCst);
+                                self.shared.height.store(h as i32, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    if self.house.elapsed() >= HOUSEKEEPING {
+                        self.house = Instant::now();
+                        // Plugin-side param edits → cell mirror (budgeted,
+                        // v238 PullBudget — a CLAP gui may hold hundreds of
+                        // params; get_value per cell is a cheap in-process
+                        // call here, still keep the cap for pathological
+                        // vendor models).
+                        self.pull.beat(self.ncell, |k| {
+                            if let Some(v) = self.gui.poll_cell(k) {
+                                self.cells.set(k, v);
+                            }
+                        });
+                        let kids = count_children_local(self.d, self.win);
+                        self.shared.children.store(kids, Ordering::SeqCst);
+                        let alive = first_sized_child(self.d, self.win)
+                            .is_some_and(|(k, w, h)| w >= 8 && h >= 8 && is_viewable(self.d, k))
+                            || container_painted(self.d, self.win);
+                        self.dead_ticks = if alive { 0 } else { self.dead_ticks + 1 };
+                        if self.dead_ticks > DEAD_TICKS_PATIENCE {
+                            self.teardown(true);
+                            return;
+                        }
+                        // The plugin owns its size: re-pin the container to
+                        // the plugin's current get_size when it moved on
+                        // its own (preset load, internal layout change).
+                        let cur = self.gui.get_size();
+                        if let Some((w, h)) = cur.map(|(w, h)| (w as i32, h as i32)) {
+                            if w >= 8 && h >= 8 {
+                                self.shared.width.store(w, Ordering::SeqCst);
+                                self.shared.height.store(h, Ordering::SeqCst);
+                                if (w, h) != *last_size {
+                                    *last_size = (w, h);
+                                    XResizeWindow(self.d, self.win, w, h);
+                                    if self.fixed.is_some() {
+                                        self.fixed = Some((w, h));
+                                        lock_wm_size(self.d, self.win, Some((w, h)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_cells(&self) {
+        for k in 0..self.ncell {
+            if let Some(v) = self.gui.poll_cell(k) {
+                self.cells.set(k, v);
+            }
+        }
+    }
+
+    /// XEmbed handshake for the plugin's child window (freedesktop
+    /// XEmbed spec, sections 3.2-3.3). The CLAP "x11" windowing api is
+    /// XEmbed: JUCE-family toolkits park the reparented child UNMAPPED
+    /// until `_XEMBED_INFO` + `XEMBED_EMBEDDED_NOTIFY` arrive from the
+    /// host — observed live with CHOWTapeModel (child 720x620, forever
+    /// unmapped, verify timed out). Idempotent: safe to re-send every
+    /// verify tick until the child maps itself.
+    unsafe fn xembed_handshake(&mut self) {
+        let Some((k, _, _)) = first_sized_child(self.d, self.win) else {
+            return;
+        };
+        let xembed = XInternAtom(self.d, c"_XEMBED".as_ptr(), 0);
+        let xembed_info = XInternAtom(self.d, c"_XEMBED_INFO".as_ptr(), 0);
+        // CARDINAL[2] { version=0, flags=XEMBED_MAPPED }
+        let info: [u32; 2] = [0, 1];
+        XChangeProperty(
+            self.d,
+            k,
+            xembed_info,
+            xembed_info,
+            32,
+            0,
+            info.as_ptr() as *const u8,
+            2,
+        );
+        let mut ev = [0u64; 24];
+        ev[0] = EVENT_CLIENT_MESSAGE as u64;
+        ev[2] = 1; // send_event
+        ev[3] = self.d as u64; // display
+        ev[4] = k; // event window
+        ev[5] = xembed; // message type
+        ev[6] = 32; // format
+        ev[7] = 0; // data.l[0] = XEMBED_EMBEDDED_NOTIFY
+        ev[8] = self.win; // data.l[1] = the embedder window
+        ev[9] = 0; // data.l[2] = version
+        ev[10] = 0; // data.l[3] = embedding_type = XEMBED_AUTO_SIZE
+        XSendEvent(self.d, k, 0, 0, ev.as_ptr());
+        XFlush(self.d);
+    }
+
+    /// Same decorate contract as the VST2/VST3 twins: identity title,
+    /// WM protocols, raise — only after the editor proved itself.
+    unsafe fn decorate(&mut self) {
+        XSelectInput(
+            self.d,
+            self.win,
+            STRUCTURE_NOTIFY_MASK | KEY_PRESS_MASK | KEY_RELEASE_MASK | FOCUS_CHANGE_MASK,
+        );
+        let title_full = format!("slooper \u{2014} {}", self.title);
+        if let Ok(cname) = CString::new(title_full.as_str()) {
+            XStoreName(self.d, self.win, cname.as_ptr());
+        }
+        let net_wm_name = XInternAtom(self.d, c"_NET_WM_NAME".as_ptr(), 0);
+        let utf8_string = XInternAtom(self.d, c"UTF8_STRING".as_ptr(), 0);
+        let tb = title_full.as_bytes();
+        XChangeProperty(
+            self.d,
+            self.win,
+            net_wm_name,
+            utf8_string,
+            8,
+            0,
+            tb.as_ptr(),
+            tb.len() as c_int,
+        );
+        let mut protocols = [self.wm_delete];
+        XSetWMProtocols(self.d, self.win, protocols.as_mut_ptr(), 1);
+        XRaiseWindow(self.d, self.win);
+        XFlush(self.d);
+    }
+
+    fn teardown(&mut self, refused: bool) {
+        self.teardown_with(refused, false);
+    }
+
+    /// `gui_gone` = the plugin already destroyed the gui itself
+    /// (`clap_host_gui::closed(was_destroyed = true)`): calling
+    /// hide()/destroy() again would be the double-destroy class.
+    fn teardown_with(&mut self, refused: bool, gui_gone: bool) {
+        unsafe {
+            if !refused && !gui_gone {
+                // Final readback: the last gesture inside the plugin GUI
+                // (within the last housekeeping tick) reaches the cells.
+                self.sync_cells();
+            }
+            if !self.d.is_null() {
+                EDITORS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+                CLAP_EDITORS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+                if !gui_gone {
+                    // CLAP gui contract: hide() then destroy() when done
+                    // (spec step 14). The INSTANCE stays alive (leak
+                    // policy) — only the gui session retires.
+                    let _loader = crate::vsthost::vst_loader_lock();
+                    self.gui.hide();
+                    self.gui.destroy();
+                }
+                XDestroySubwindows(self.d, self.win);
+                XDestroyWindow(self.d, self.win);
+                XFlush(self.d);
+                XCloseDisplay(self.d);
+                self.d = ptr::null_mut();
+            }
+            self.shared.open_failed.store(refused, Ordering::SeqCst);
+            self.shared.closed.store(true, Ordering::SeqCst);
+            self.phase = Phase::Done;
+        }
+    }
+}
+
+impl Drop for EditorClap {
+    fn drop(&mut self) {
+        if !matches!(self.phase, Phase::Done) {
+            self.teardown(true);
+        }
+    }
+}
+
+thread_local! {
+    static REG4: std::cell::RefCell<Vec<EditorClap>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Pump the CLAP editor state machines. CALL EVERY FRAME from the main
+/// thread (`App::update`) — these editors live and die there (main-thread
+/// gui requirement, see [`open_clap_editor`]). Free no-op when none exist.
+pub(crate) fn pump_clap_editors() {
+    REG4.with(|reg| {
+        let mut eds = reg.borrow_mut();
+        for e in eds.iter_mut() {
+            if e.shared.stop.load(Ordering::SeqCst) {
+                if !matches!(e.phase, Phase::Done) {
+                    e.teardown(false);
+                }
+                continue;
+            }
+            e.step();
+        }
+        eds.retain(|e| !matches!(e.phase, Phase::Done));
+    });
+}
+
+/// Open a CLAP plugin's own editor window. Same handle contract for the
+/// caller as [`open_editor`] / [`open_vst3_editor`]: verified-paint rule
+/// (nothing drawn within ~3 s → refused, honest fallback), WM close,
+/// shared handle type. v259 amends the v34 "CLAP has no window" doctrine
+/// — see the claphost module doc.
+///
+/// **MAIN-THREAD OWNERSHIP (measured, not stylistic):** JUCE-family CLAP
+/// gui factories (`ClapJuceWrapper::guiCreate` → `MessageManagerLock`)
+/// DEADLOCK when called off the process main thread — proved with a
+/// minimal C harness: `create` returns 1 on main, hangs forever on a
+/// worker, core dump at `WaitableEvent::wait`. So unlike the VST2/VST3
+/// twins (vst2-gui thread), this editor is BUILT AND PUMPED on the main
+/// thread: the caller (UI / probe child) runs here, and
+/// [`pump_clap_editors`] is called from `App::update` every frame. The
+/// one-time create cost (~seconds) is a UI hitch we accept, mirroring
+/// every other JUCE host; plugin calls run lock-free in the pump like
+/// the VST2 idle path (loader lock only at create/teardown).
+pub(crate) fn open_clap_editor(req: ClapEditorReq) -> Result<EditorWindow, String> {
+    if !x11_available() {
+        return Err("no X11 display (CLAP editors need X11/XWayland)".into());
+    }
+    let shared = Shared::new();
+    let identity = req.title.clone(); // v85 naming rule
+    let path_h = req.path.clone();
+    REG4.with(|reg| {
+        // SAFETY: caller is the process main thread (UI update or probe
+        // child top level) — the sole owner of REG4 (see doc above).
+        if let Some(e) = unsafe { make_editor_clap(req, shared.clone()) } {
+            reg.borrow_mut().push(e);
+        }
+    });
+    Ok(EditorWindow {
+        path: path_h,
+        identity,
+        stop: shared.stop.clone(),
+        closed: shared.closed.clone(),
+        open_failed: shared.open_failed.clone(),
+        painted: shared.painted.clone(),
+        children: shared.children.clone(),
+        width: shared.width.clone(),
+        height: shared.height.clone(),
+        xid: shared.xid.clone(),
+        state: shared.state.clone(),
+        params: shared.params.clone(),
+    })
+}
+
 /// Whether an X display is configured for the session. Env-only by
 /// design: opening a probe display here would drag the UI thread into
 /// libX11 alongside the GUI thread's live connections.
@@ -2236,6 +2803,7 @@ fn probe_exit(code: i32) -> ! {
 }
 
 pub fn probe_child(spec: &str) -> i32 {
+    eprintln!("[v259probe] entered spec={spec}");
     // v24: every window this process creates is throwaway — park it
     // off-screen and WM-invisible so the safety check is never seen
     // (the v23 "opens, closes, opens again" flash).
@@ -2246,10 +2814,12 @@ pub fn probe_child(spec: &str) -> i32 {
     let Ok(path) = std::env::var("SLOOPER_EDITOR_PROBE_PATH") else {
         probe_exit(0);
     };
-    let kind = if spec == "V3" {
-        crate::vsthost::VstKind::V3
-    } else {
-        crate::vsthost::VstKind::V2
+    let kind = match spec {
+        "V3" => crate::vsthost::VstKind::V3,
+        // v259 (card t_de9809a4): CLAP boot-probe — the parent passes the
+        // descriptor id through SLOOPER_EDITOR_PROBE_ID (multi-plugin files).
+        "CLAP" => crate::vsthost::VstKind::Clap,
+        _ => crate::vsthost::VstKind::V2,
     };
     if !x11_available() {
         probe_exit(0); // nothing testable; parent only probes with DISPLAY set
@@ -2259,10 +2829,19 @@ pub fn probe_child(spec: &str) -> i32 {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let load = match crate::vsthost::open(path, kind, 48_000, None) {
-        Ok(l) => l,
+    let pid = std::env::var("SLOOPER_EDITOR_PROBE_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let load = match crate::vsthost::open_pid(path, kind, pid.as_deref(), 48_000, None, None) {
+        Ok(l) => {
+            eprintln!("[v259probe] loaded ok");
+            l
+        }
         // Load failure is NOT an editor verdict (parent maps 2 → Safe).
-        Err(_) => probe_exit(2),
+        Err(e) => {
+            eprintln!("[v259probe] load failed: {e}");
+            probe_exit(2)
+        }
     };
     let entry = load.entry;
     if !entry.has_editor() {
@@ -2280,6 +2859,13 @@ pub fn probe_child(spec: &str) -> i32 {
             // Honest refusal: the app path reports it.
             Err(_) => probe_exit(0),
         }
+    } else if kind == crate::vsthost::VstKind::Clap {
+        // v259: the sounding instance is already live (CLAP hosts the gui
+        // on it); the shared-envelope probe flow is otherwise identical.
+        match entry.open_clap_editor(48_000, entry.name()) {
+            Ok(w) => w,
+            Err(_) => probe_exit(0),
+        }
     } else {
         match entry.open_vst3_editor(48_000, entry.name()) {
             Ok(w) => w,
@@ -2287,8 +2873,11 @@ pub fn probe_child(spec: &str) -> i32 {
         }
     };
     // Verify window is 3 s; allow slack for the toolkit's own bootstrap.
+    // v259: CLAP editors are MAIN-thread state machines — the probe
+    // child's sleep loop must pump them itself (no egui loop here).
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
+        pump_clap_editors();
         if win.painted() || win.open_failed() || win.is_closed() {
             break;
         }
@@ -2297,9 +2886,14 @@ pub fn probe_child(spec: &str) -> i32 {
     // idle pump right after the first frame (the user sees a solid-color
     // window for a heartbeat before the app dies).
     std::thread::sleep(std::time::Duration::from_millis(500));
+    if std::env::var_os("SLOOPER_VSTEDIT_KEEP").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(6)); // TEMP evidence
+    }
+    pump_clap_editors();
     win.close();
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
+        pump_clap_editors();
         if win.is_closed() {
             break;
         }
@@ -3490,5 +4084,68 @@ mod tests {
         }
         assert!(w.is_closed(), "WM close ignored after {closed} ms");
         w.close();
+    }
+
+
+    /// v259 desktop evidence (slow-tier): a REAL gui-bearing CLAP
+    /// (CHOWTapeModel — a full JUCE toolkit) must go create -> parent ->
+    /// show -> painted through the shared pump exactly like the VST3
+    /// fleet. Acquisition: ~/.clap/CHOWTapeModel.clap (FOSS, see card
+    /// t_de9809a4 comment). Not bundled — verification only.
+    #[test]
+    #[ignore = "slow-tier: dlopen+desktop"]
+    fn v259_real_clap_editor_paints() {
+        if !x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        // Env-ONLY opt-in (v259): the slow-tier monolith must not dlopen
+        // a JUCE plugin — loader contamination deadlocks a later VST2 pin
+        // (measured locally + CI). Evidence runs set the env explicitly.
+        let path = match std::env::var_os("SLOOPER_CLAP_REAL_TEST") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => {
+                eprintln!("skip: SLOOPER_CLAP_REAL_TEST unset (opt-in evidence pin)");
+                return;
+            }
+        };
+        if !path.is_file() {
+            eprintln!("skip: no CLAP at {}", path.display());
+            return;
+        }
+        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::Clap, 48_000, None)
+            .expect("clap loads");
+        let entry = load.entry;
+        if !entry.has_editor() {
+            eprintln!("skip: plugin reports no embeddable gui");
+            return;
+        }
+        let mut win = entry
+            .open_clap_editor(48_000, entry.name())
+            .expect("gui-bearing CLAP opens an editor");
+        let mut painted = false;
+        for _ in 0..240 {
+            pump_clap_editors();
+            if win.painted() || win.open_failed() {
+                painted = win.painted();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (w, h) = (win.width(), win.height());
+        let failed = win.open_failed();
+        win.close();
+        for _ in 0..40 {
+            pump_clap_editors();
+            if win.is_closed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            painted,
+            "real CLAP editor never painted (open_failed={failed})"
+        );
+        assert!(w >= 64 && h >= 48, "painted editor had no size: {w}x{h}");
     }
 }
