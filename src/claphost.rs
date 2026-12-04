@@ -123,8 +123,6 @@ mod ffi {
     /// Id + windowing API strings are byte-exact against the vendored
     /// `ext/gui.h` (pinned by `v259_clap_gui_header_parity`).
     pub static CLAP_EXT_GUI_C: &CStr = c"clap.gui";
-    pub static CLAP_WINDOW_API_X11_C: &CStr = c"x11";
-    pub static CLAP_WINDOW_API_WIN32_C: &CStr = c"win32";
     /// The API this build embeds plugin windows with: x11 on the Linux/
     /// XWayland lane, win32 on the parity lane. Floating windows are never
     /// hosted (v259: embed-only; floating-only plugins keep the parameter
@@ -4300,7 +4298,7 @@ pub(crate) mod tests {
     // owned; the libtest thread IS the main thread (RUST_TEST_THREADS=1),
     // which is exactly the ownership the pump assumes.
 
-    fn v259_pump_until(win: &crate::vstedit::EditorWindow, f: impl Fn() -> bool) -> bool {
+    fn v259_pump_until(f: impl Fn() -> bool) -> bool {
         for _ in 0..80 {
             crate::vstedit::pump_clap_editors();
             if f() {
@@ -4340,7 +4338,7 @@ pub(crate) mod tests {
             .open_clap_editor(48_000, "Pin GUI")
             .expect("gui-bearing CLAP opens an editor");
         assert!(
-            v259_pump_until(&win, || win.painted() || win.open_failed()),
+            v259_pump_until(|| win.painted() || win.open_failed()),
             "no paint verdict within 4 s"
         );
         assert!(!win.open_failed(), "the fixture gui must not be refused");
@@ -4361,7 +4359,7 @@ pub(crate) mod tests {
         );
         win.close();
         assert!(
-            v259_pump_until(&win, || win.is_closed()),
+            v259_pump_until(|| win.is_closed()),
             "teardown must complete after close()"
         );
         let g2 = v259_gui_log(&log);
@@ -4388,21 +4386,21 @@ pub(crate) mod tests {
         std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
         let e = fixture_entry("gui");
         let mut win = e.open_clap_editor(48_000, "Pin R").expect("editor opens");
-        assert!(v259_pump_until(&win, || win.painted()), "never painted");
+        assert!(v259_pump_until(|| win.painted()), "never painted");
         assert_eq!(win.width(), 320);
         e.params().set(2, 1.0); // fixload cell: arms the request_resize
         let input: Vec<f32> = (0..1536).map(|_| 0.5).collect();
         let mut out = vec![0.0f32; 1536];
         e.process(&input, &mut out); // delivers the PARAM_VALUE event
         assert!(
-            v259_pump_until(&win, || win.width() == 377),
+            v259_pump_until(|| win.width() == 377),
             "request_resize(377,211) must reach the container (got {}x{})",
             win.width(),
             win.height()
         );
         assert_eq!(win.height(), 211);
         win.close();
-        v259_pump_until(&win, || win.is_closed());
+        v259_pump_until(|| win.is_closed());
         std::env::remove_var("SLOOPER_CLAP_FIXTURE_GUI_LOG");
     }
 
@@ -4422,13 +4420,13 @@ pub(crate) mod tests {
         std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
         let e = fixture_entry("gui");
         let mut win = e.open_clap_editor(48_000, "Pin C").expect("editor opens");
-        assert!(v259_pump_until(&win, || win.painted()), "never painted");
+        assert!(v259_pump_until(|| win.painted()), "never painted");
         e.params().set(8, 0.6); // fixclose (alive polarity)
         let input: Vec<f32> = (0..1536).map(|_| 0.5).collect();
         let mut out = vec![0.0f32; 1536];
         e.process(&input, &mut out);
         assert!(
-            v259_pump_until(&win, || win.is_closed()),
+            v259_pump_until(|| win.is_closed()),
             "closed() must retire the window"
         );
         let g = v259_gui_log(&log);
@@ -4455,13 +4453,13 @@ pub(crate) mod tests {
         std::env::set_var("SLOOPER_CLAP_FIXTURE_GUI_LOG", &log);
         let e = fixture_entry("gui");
         let mut win = e.open_clap_editor(48_000, "Pin D").expect("editor opens");
-        assert!(v259_pump_until(&win, || win.painted()), "never painted");
+        assert!(v259_pump_until(|| win.painted()), "never painted");
         e.params().set(8, 1.0); // fixclose >= 0.75: was_destroyed polarity
         let input: Vec<f32> = (0..1536).map(|_| 0.5).collect();
         let mut out = vec![0.0f32; 1536];
         e.process(&input, &mut out);
         assert!(
-            v259_pump_until(&win, || win.is_closed()),
+            v259_pump_until(|| win.is_closed()),
             "closed(true) must retire the window"
         );
         let g = v259_gui_log(&log);

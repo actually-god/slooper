@@ -186,7 +186,7 @@ static EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static CLAP_EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// How many CLAP editor windows the main thread is pumping right now.
-pub fn clap_editors_active() -> usize {
+pub(crate) fn clap_editors_active() -> usize {
     CLAP_EDITORS_ACTIVE.load(Ordering::Relaxed)
 }
 
@@ -2702,7 +2702,7 @@ thread_local! {
 /// Pump the CLAP editor state machines. CALL EVERY FRAME from the main
 /// thread (`App::update`) — these editors live and die there (main-thread
 /// gui requirement, see [`open_clap_editor`]). Free no-op when none exist.
-pub fn pump_clap_editors() {
+pub(crate) fn pump_clap_editors() {
     REG4.with(|reg| {
         let mut eds = reg.borrow_mut();
         for e in eds.iter_mut() {
@@ -2735,7 +2735,7 @@ pub fn pump_clap_editors() {
 /// one-time create cost (~seconds) is a UI hitch we accept, mirroring
 /// every other JUCE host; plugin calls run lock-free in the pump like
 /// the VST2 idle path (loader lock only at create/teardown).
-pub fn open_clap_editor(req: ClapEditorReq) -> Result<EditorWindow, String> {
+pub(crate) fn open_clap_editor(req: ClapEditorReq) -> Result<EditorWindow, String> {
     if !x11_available() {
         return Err("no X11 display (CLAP editors need X11/XWayland)".into());
     }
