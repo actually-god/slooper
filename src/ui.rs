@@ -14910,7 +14910,7 @@ impl App {
         // note — prune when the owning note loses its selection, its
         // index, or its curve (the strip pops away with it).
         if let Some((ni, _)) = roll.sel_nb_pt {
-            let alive = roll.sel_notes.iter().any(|s| *s == ni)
+            let alive = roll.sel_notes.contains(&ni)
                 && roll.pat.notes.get(ni).and_then(|n| n.bend).is_some();
             if !alive {
                 roll.sel_nb_pt = None;
@@ -50686,7 +50686,7 @@ mod tests {
             "USAGE.md teaches the wheel-HOLD amount gesture"
         );
         assert!(
-            ui_src.contains(concat!("HOLD it and wheel")),
+            ui_src.contains(["HOLD it and ", "wheel"].join("").as_str()),
             "the strip's hover text explains the gesture on-surface"
         );
     }
