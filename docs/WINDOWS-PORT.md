@@ -8,8 +8,8 @@
 > comments, `.github/workflows/release.yml` header, CI) are stable
 > historical identifiers — each named step below still exists as written.
 
-> Living task ledger, one task per cron session. Same protocol as the
-> native-suite ledger:
+> Historical task ledger (while the program ran it was worked one task per
+> cron session). Same protocol as the native-suite ledger:
 > work one task at a time, tick it, append a one-paragraph DONE note with the
 > commit sha, update STATUS. Linux is the PRIMARY OS: no task may regress the
 > Linux build, the JACK engine, yabridge/WINE hosting, the X11 editor path, or
