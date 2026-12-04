@@ -262,6 +262,26 @@ pub struct DetailedPluginInfo {
     /// Effective current/retired class-id mappings (moduleinfo, or runtime fallback).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compatibility: Vec<ClassCompatibility>,
+    /// SLOOPER-PATCH (v261, card t_4f016777): per-CLASS bus layouts —
+    /// multi-class bundles (lsp-plugins: 396 classes in ONE file) expose
+    /// their side-chain buses only on the owning class; the single
+    /// `buses` field reports the FIRST audio class, which is never the
+    /// side-chain one. The host loader's first-class-only rule makes
+    /// this a DIAGNOSTIC (probe) view: it proves which real-world
+    /// classes carry a busType==1 (SideChain) input bus.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_buses: Vec<ClassBusReport>,
+}
+
+/// SLOOPER-PATCH (v261): one entry of [`DetailedPluginInfo::class_buses`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClassBusReport {
+    /// Factory class id (formatted UID).
+    pub class_id: String,
+    /// ASCII class name as reported by the factory.
+    pub name: String,
+    /// That class instance's audio + event bus layout.
+    pub buses: BusLayout,
 }
 
 /// A complete, serializable report of a plugin: static introspection plus its parameter
@@ -627,13 +647,23 @@ pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
         let num_classes = factory.countClasses();
         let mut classes = Vec::new();
         let mut audio_cid: Option<[std::os::raw::c_char; 16]> = None;
+        // SLOOPER-PATCH (v261): EVERY audio class id (+ ASCII name) for
+        // the per-class bus diagnostic; capped so a hostile factory
+        // cannot make this loop unbounded.
+        let mut audio_cids_all: Vec<([std::os::raw::c_char; 16], String)> = Vec::new();
         for i in 0..num_classes {
             let mut ci: PClassInfo = std::mem::zeroed();
             if factory.getClassInfo(i, &mut ci) == kResultOk {
                 let category = crate::internal::utils::c_str_to_string(&ci.category);
                 let class_id = crate::internal::utils::format_class_uid(&ci.cid);
-                if category.contains("Audio Module Class") && audio_cid.is_none() {
-                    audio_cid = Some(ci.cid);
+                if category.contains("Audio Module Class") {
+                    if audio_cid.is_none() {
+                        audio_cid = Some(ci.cid);
+                    }
+                    if audio_cids_all.len() < 512 {
+                        audio_cids_all
+                            .push((ci.cid, crate::internal::utils::c_str_to_string(&ci.name)));
+                    }
                 }
                 let mut name = crate::internal::utils::c_str_to_string(&ci.name);
                 let mut version = String::new();
@@ -707,6 +737,55 @@ pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
             }
         }
 
+        // SLOOPER-PATCH (v261): per-class bus diagnostic (see
+        // DetailedPluginInfo::class_buses) — instantiate every audio
+        // class and dump its buses, so a host audit can SEE which class
+        // of a 396-class bundle owns the side-chain input bus.
+        let mut class_buses: Vec<ClassBusReport> = Vec::new();
+        for (cid, cname) in audio_cids_all.iter() {
+            let mut component_ptr: *mut IComponent = ptr::null_mut();
+            let result = factory.createInstance(
+                cid.as_ptr(),
+                IComponent::IID.as_ptr() as *const std::os::raw::c_char,
+                &mut component_ptr as *mut _ as *mut _,
+            );
+            if result != kResultOk || component_ptr.is_null() {
+                continue;
+            }
+            let Some(component) = ComPtr::<IComponent>::from_raw(component_ptr) else {
+                continue;
+            };
+            component.initialize(context);
+            let collect = |media: i32, dir: i32| -> Vec<crate::discovery::BusInfo> {
+                let mut out = Vec::new();
+                let count = component.getBusCount(media, dir);
+                for i in 0..count {
+                    let mut bi: VstBusInfo = std::mem::zeroed();
+                    if component.getBusInfo(media, dir, i, &mut bi) == kResultOk {
+                        out.push(crate::discovery::BusInfo {
+                            name: crate::internal::utils::vst_string_to_string(&bi.name),
+                            bus_type: bi.busType,
+                            flags: bi.flags as i32,
+                            channel_count: bi.channelCount,
+                        });
+                    }
+                }
+                out
+            };
+            let buses = BusLayout {
+                audio_inputs: collect(kAudio as i32, kInput as i32),
+                audio_outputs: collect(kAudio as i32, kOutput as i32),
+                event_inputs: collect(kEvent as i32, kInput as i32),
+                event_outputs: collect(kEvent as i32, kOutput as i32),
+            };
+            class_buses.push(ClassBusReport {
+                class_id: crate::internal::utils::format_class_uid(cid),
+                name: cname.clone(),
+                buses,
+            });
+            component.terminate();
+        }
+
         Ok(DetailedPluginInfo {
             info,
             factory: factory_info,
@@ -714,6 +793,7 @@ pub fn get_detailed_plugin_info(path: &Path) -> Result<DetailedPluginInfo> {
             buses,
             module_info,
             compatibility,
+            class_buses,
         })
     }
 }

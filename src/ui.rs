@@ -2090,13 +2090,10 @@ pub struct App {
     /// v97 (sc-4): sidechain RECEIVE level per route, target-major index
     /// `t * MAX_LOOPS + s` (linear amplitude). Mirrors the engine `sc_recv`
     /// atomics; only non-unity entries persist (sparse config save).
+    /// v260 (SC-LISTEN): the v99 per-SENDER mirrors `sc_out_gain`/
+    /// `sc_out_pan` are REMOVED with the sender-side model (docs/
+    /// SIDECHAIN.md § LISTEN-ONLY model).
     sc_recv_gain: [f32; MAX_LOOPS * MAX_LOOPS],
-    /// v99 (sc-5): per-SENDER general sidechain send level, engine units
-    /// (gain 1.0 = unity, pan 0.5 = centre). Mirrors the engine
-    /// `sc_out_*` atomics; persisted as SELF-PAIR entries in
-    /// `Config.sc_recv_gain` (sparse — only non-default senders written).
-    sc_out_gain: [f32; MAX_LOOPS],
-    sc_out_pan: [f32; MAX_LOOPS],
     /// Last track selection propagated to the audio engine (input
     /// monitoring follows the selected track's chain/gain/pan).
     sel_sent: usize,
@@ -2824,7 +2821,15 @@ pub struct App {
     peak_disp: f32,
     /// v251: the repaint delay this frame requested (20 = active,
     /// 1000 = idle safety net). Observation seam for the heartbeat pins.
+    /// v257 (card t_554e161c): + 50 = unfocused background tier.
     paint_tick_ms: u64,
+    /// v258 (card t_a21b9228): last `Engine::audio_activity` value seen by
+    /// the paint-tier decision; movement since then = live audio.
+    meter_act_seen: u64,
+    /// v258: when audio/editor activity last justified the smooth tier;
+    /// the tier holds briefly after so meter decay and one-shot chrome
+    /// updates land in the same smooth pass.
+    live_tail: Option<std::time::Instant>,
 }
 
 
@@ -3086,21 +3091,14 @@ impl App {
         }
         // v97 (sc-4): per-route sidechain receive levels → App mirror +
         // engine atomics. Absent routes stay at the unity table default.
-        // v99 (sc-5): SELF-PAIR entries (t == s) carry the sender's general
-        // SEND gain/pan instead (config pan -1..=1 -> engine [0,1]).
+        // v260 (SC-LISTEN) MIGRATION: v99-era SELF-PAIR entries (t == s)
+        // still deserialize but are IGNORED on load — they stored the
+        // retired sender send gain/pan (docs/SIDECHAIN.md); they are
+        // never re-written (see the config save home).
         let mut sc_recv_gain = [1.0f32; MAX_LOOPS * MAX_LOOPS];
-        let mut sc_out_gain = [1.0f32; MAX_LOOPS];
-        let mut sc_out_pan = [0.5f32; MAX_LOOPS];
         for r in &cfg.sc_recv_gain {
             let (t, s) = (r.t as usize, r.s as usize);
-            if t == s && t < MAX_LOOPS {
-                let g = r.gain.max(0.0);
-                let p = (r.pan.clamp(-1.0, 1.0) * 0.5 + 0.5).clamp(0.0, 1.0);
-                sc_out_gain[s] = g;
-                sc_out_pan[s] = p;
-                backend.engine.set_sc_send_gain(s, g);
-                backend.engine.set_sc_send_pan(s, p);
-            } else if t < MAX_LOOPS && s < MAX_LOOPS {
+            if t < MAX_LOOPS && s < MAX_LOOPS && t != s {
                 let g = r.gain.max(0.0);
                 sc_recv_gain[t * MAX_LOOPS + s] = g;
                 backend.engine.set_sc_recv_gain(t, s, g);
@@ -3243,8 +3241,6 @@ impl App {
             sc_anchor: None,
             sc_slot_anchor: None,
             sc_recv_gain,
-            sc_out_gain,
-            sc_out_pan,
             sel_sent: usize::MAX,
             levels_dirty: false,
             // v68: mix-page session state (see the `mix_tab` field).
@@ -3563,6 +3559,8 @@ impl App {
             midi_log: VecDeque::with_capacity(300),
             peak_disp: 0.0,
             paint_tick_ms: 0,
+            meter_act_seen: 0,
+            live_tail: None,
         }
     }
 
@@ -4688,7 +4686,9 @@ impl App {
     }
 
     /// v204 (MIX-SC-2): the popup's `none` action — clear every track-level
-    /// key of this track (each sender keeps its own send-out level). Rides
+    /// LISTEN key of this track (per-sender trims died with v99/v260 — see
+    /// the v99 RETIRED section in docs/SIDECHAIN.md; a v99 file's self
+    /// pairs are already inert and never rewritten). Rides
     /// the same one-write home as the toggles.
     fn sc_clear(&mut self, t: usize) {
         if t >= MAX_LOOPS || self.sc_send[t] == 0 {
@@ -8008,17 +8008,9 @@ impl App {
                         pan: 0.0,
                     })
                 })
-                // v99 (sc-5): per-sender general send levels as SELF-PAIR
-                // entries (t == s) — sparse, same Vec, see ScRecvGain.
-                .chain((0..MAX_LOOPS).filter_map(|s| {
-                    let (g, p) = (self.sc_out_gain[s], self.sc_out_pan[s]);
-                    (g != 1.0 || p != 0.5).then_some(ScRecvGain {
-                        t: s as u8,
-                        s: s as u8,
-                        gain: g,
-                        pan: (p - 0.5) * 2.0,
-                    })
-                }))
+                // v260 (SC-LISTEN): v99's SELF-PAIR sender entries are NEVER
+                // written anymore (retired surface); old files that carry
+                // them load them as IGNORED (see the App::new migration).
                 .collect(),
             editor_probe: self.editor_probe.clone(),
             track_vst: Vec::new(),
@@ -8210,27 +8202,15 @@ impl App {
                 }
             }
             "sc_recv_gain" => {
-                // Rebuild the v97/v99 tables + engine atomics exactly as
-                // App::new seeds them (self-pair entries = sender gain/pan).
+                // Rebuild the v97 receive table + engine atomics exactly as
+                // App::new seeds them (v260: self-pair entries are the
+                // retired v99 sender trim — deserialized, IGNORED).
                 for i in 0..MAX_LOOPS * MAX_LOOPS {
                     self.sc_recv_gain[i] = 1.0;
                 }
-                for s in 0..MAX_LOOPS {
-                    self.sc_out_gain[s] = 1.0;
-                    self.sc_out_pan[s] = 0.5;
-                    self.backend.engine.set_sc_send_gain(s, 1.0);
-                    self.backend.engine.set_sc_send_pan(s, 0.5);
-                }
                 for r in &cfg.sc_recv_gain {
                     let (t, s) = (r.t as usize, r.s as usize);
-                    if t == s && t < MAX_LOOPS {
-                        let g = r.gain.max(0.0);
-                        let p = (r.pan.clamp(-1.0, 1.0) * 0.5 + 0.5).clamp(0.0, 1.0);
-                        self.sc_out_gain[s] = g;
-                        self.sc_out_pan[s] = p;
-                        self.backend.engine.set_sc_send_gain(s, g);
-                        self.backend.engine.set_sc_send_pan(s, p);
-                    } else if t < MAX_LOOPS && s < MAX_LOOPS {
+                    if t < MAX_LOOPS && s < MAX_LOOPS && t != s {
                         let g = r.gain.max(0.0);
                         self.sc_recv_gain[t * MAX_LOOPS + s] = g;
                         self.backend.engine.set_sc_recv_gain(t, s, g);
@@ -22023,7 +22003,13 @@ impl App {
 
     fn handle_evt(&mut self, evt: Evt) {
         match evt {
-            Evt::Unavailable(msg) => self.status = msg,
+            Evt::Unavailable(msg) => {
+                // v257: a frozen nonzero master peak (RT thread died mid-
+                // audio) must not pin the tabbed-out background tier — the
+                // hand-off clears the stale atomic (paint_tier_ms law).
+                self.backend.peak.store(0, Ordering::Relaxed);
+                self.status = msg;
+            }
             Evt::Ready {
                 client_name,
                 sample_rate,
@@ -22507,6 +22493,44 @@ fn paint_edo_label(
     }
 }
 
+// ---- v257 (card t_554e161c): tabbed-out viewability ------------------------
+// The repaint-tier decision lives HERE, pure, so headless pins hold the whole
+// contract (no live winit focus event needed to test it). Law:
+//  * FOCUSED + active          -> `PAINT_MS_ACTIVE` (v251 ~50 fps) — unchanged.
+//  * UNFOCUSED + scene alive   -> `PAINT_MS_BG` (~20 fps): transport position,
+//    record lamps and meters keep moving viewably while the user works in
+//    another window (the report: the tabbed-out UI crawled at the ~1 fps
+//    idle safety net).
+//  * everything else           -> `PAINT_MS_IDLE` (v251 1 s backstop): a
+//    silent unfocused UI costs exactly what a focused idle one costs — the
+//    background tier is NOT the resurrected unconditional 10 Hz heartbeat.
+// `focused == None` (state not yet plumbed / headless ctx) counts as FOCUSED:
+// v251 behavior is the safe default.
+// Hidden/occluded policy: App gets NO usable hidden signal on Wayland (winit
+// 0.30.13 `is_visible()/is_minimized()` return `None` — "clients don't know";
+// KWin simply stops presenting occluded surfaces), while on X11/Xwayland
+// eframe itself clamps repaints of invisible/minimized windows to 100 ms
+// (`INVISIBLE_WINDOW_REPAINT_INTERVAL`, eframe-0.36 run.rs). So the
+// background tier only ever costs a live scene a compositor presents.
+pub(crate) const PAINT_MS_ACTIVE: u64 = 20;
+pub(crate) const PAINT_MS_BG: u64 = 50;
+pub(crate) const PAINT_MS_IDLE: u64 = 1000;
+
+/// Pick the heartbeat tier. `scene_live` = audio is flowing right now (the
+/// RT master-peak atomic sits above the noise floor), which is what makes
+/// unfocused-but-visible worth ~20 fps even with the transport stopped
+/// (live input / an instrument being played — the meters are the moving
+/// surface then).
+pub(crate) fn paint_tier_ms(active: bool, scene_live: bool, focused: Option<bool>) -> u64 {
+    if focused == Some(false) && (active || scene_live) {
+        PAINT_MS_BG
+    } else if active {
+        PAINT_MS_ACTIVE
+    } else {
+        PAINT_MS_IDLE
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
         // W8b (Windows): remember the main window's HWND — this thread
@@ -22533,8 +22557,49 @@ impl eframe::App for App {
             || self.backend.engine.preview_active()
             || self.backend.engine.audition_active()
             || (0..MAX_LOOPS).any(|t| self.backend.engine.rec_state_of(t) == TR_REC);
-        self.paint_tick_ms = if active { 20 } else { 1000 };
+        // v258 (card t_a21b9228): the v251 predicate only knew the four
+        // ENGINE activities; states that are OBSERVABLY moving without
+        // them fell to the 1 s backstop and read as recurring ~0.5 s
+        // freezes (user report, measured as flat 983 ms frame gaps while
+        // the master meter was live). Extend the wake-source coverage:
+        // audio movement (RT bumps `audio_activity` per audible block —
+        // monitoring / external playback / jamming), an OPEN plugin
+        // editor (its chrome + persist echo update per frame), and a
+        // short post-activity tail so meter decay and one-shot chrome
+        // updates ride the same smooth pass. Silence without editors
+        // still idles at the 1 s safety net (v251's CPU goal survives).
+        let act = self.backend.engine.audio_activity();
+        let audio_live = act != self.meter_act_seen;
+        self.meter_act_seen = act;
+        if active
+            || audio_live
+            || !self.fx_vst_editors.is_empty()
+            || !self.vst_editors.is_empty()
+        {
+            self.live_tail = Some(std::time::Instant::now());
+        }
+        let active = active
+            || audio_live
+            || !self.fx_vst_editors.is_empty()
+            || !self.vst_editors.is_empty()
+            || self
+                .live_tail
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
+        // v257 (card t_554e161c): focus arrives through egui's viewport info
+        // (egui-winit sets ViewportInfo.focused from WindowEvent::Focused —
+        // same seam the rack focus-edge read uses); the master-peak atomic
+        // says audio is flowing even when the transport is stopped. The
+        // v258 wake-source extension feeds `active`; the tier LAW stays
+        // v257's pure function.
+        let focused = ctx.input(|i| i.viewport().focused);
+        let scene_live =
+            f32::from_bits(self.backend.peak.load(Ordering::Relaxed)) > 1e-4;
+        self.paint_tick_ms = paint_tier_ms(active, scene_live, focused);
         ctx.request_repaint_after(std::time::Duration::from_millis(self.paint_tick_ms));
+        // v258 (card t_a21b9228): frame-gap recorder (SLOOPER_FRAMELOG=
+        // <path>): one CSV row per frame — gap/logic/ui/tail ms. No-op
+        // when the env var is unset; never influences scheduling.
+        crate::frametime::logic_in(active, self.paint_tick_ms);
 
         // v107: MCP server — hot start/stop pair + drain of the command
         // queue onto the UI thread (docs/MCP-DESIGN.md D3). Worker threads
@@ -22738,6 +22803,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+        // v258: ui-hook duration stamp for the frame recorder.
+        let _m = crate::frametime::ui_mark_pair();
         self.ui_root(ui);
     }
 }
@@ -30110,19 +30177,8 @@ const MIX_COL_FH_RESERVE: f32 = 180.0; // v204: +22 for the SC row (v197 route-r
 /// taller page pins that axis at offset 0 (negative control).
 const MIX_COL_MIN_H: f32 = MIX_COL_FH_TOP + 56.0 + MIX_COL_FH_RESERVE;
 
-/// v99 (sc-5): "L40" / "C" / "R40" readout for a send-pan value in engine
-/// units ([0,1], 0.5 = centre). Shared by the slider formatter and the
-/// status echo so the two strings cannot drift.
-fn sc_pan_text(p01: f32) -> String {
-    let d = ((p01 - 0.5) * 128.0).round() as i32;
-    if d < 0 {
-        format!("L{}", -d)
-    } else if d > 0 {
-        format!("R{d}")
-    } else {
-        "C".to_string()
-    }
-}
+// v260 (SC-LISTEN): sc_pan_text (v99 send-pan "L40"/"C"/"R40" readout)
+// was REMOVED together with the sender-side send/pan rows.
 
 /// v68: screen rects the mix page painted THIS frame (the v63 SeGeom
 /// pattern): pins hit-test exact column rects instead of guessing.
@@ -30134,9 +30190,7 @@ struct MixGeom {
     fader: Vec<egui::Rect>,
     gain: Vec<egui::Rect>,
     pan: Vec<egui::Rect>,
-    /// v99 (sc-5): the sender's general send-gain / send-pan sliders.
-    send_gain: Vec<egui::Rect>,
-    send_pan: Vec<egui::Rect>,
+    // v260 (SC-LISTEN): send_gain/send_pan rects retired with the v99 rows.
 }
 
 /// v68 (S4): the full-page mixer. One channel column per track: header
@@ -30328,8 +30382,6 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
             app.mix_geom.fader.push(egui::Rect::NOTHING);
             app.mix_geom.gain.push(egui::Rect::NOTHING);
             app.mix_geom.pan.push(egui::Rect::NOTHING);
-            app.mix_geom.send_gain.push(egui::Rect::NOTHING);
-            app.mix_geom.send_pan.push(egui::Rect::NOTHING);
             continue;
         }
         ui.scope_builder(
@@ -30636,95 +30688,10 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             .selectable(false),
         );
     });
-    // ---- v99 (sc-5): the sender's GENERAL sidechain send level ----
-    // This track keys every chain that routes it (Sidechain in, in the
-    // TARGET's chain window). These rows scale the tapped key bus before
-    // it routes to ANY receiver; each receiver then mixes the send per
-    // route (v97 sliders). Fixed rows in EVERY column (geometry constant,
-    // content varies) — the v68 page alignment holds.
-    let mut sg = app.sc_out_gain[t];
-    let rsg = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.add_sized(
-                [32.0, 18.0],
-                egui::Label::new(RichText::new("send").monospace().small()).selectable(false),
-            );
-            // egui sizes Sliders from spacing.slider_width, NOT from
-            // add_sized (the widget re-lays itself) — pin the width here
-            // so the row (and its value text) stays inside the column clip.
-            ui.spacing_mut().slider_width = 84.0;
-            ui.add(
-                Slider::new(&mut sg, 0.0..=2.0)
-                    .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
-            )
-        })
-        .inner
-        .on_hover_text(format!(
-            "general sidechain send level · scales this track's key for EVERY \
-             track that routes it (Sidechain in, in the target's chain window) · \
-             the fader and mute never touch the key · {:.0} %",
-            sg * 100.0
-        ));
-    let mut echo_sg = false;
-    if rsg.changed() {
-        let g = sg.max(0.0);
-        app.sc_out_gain[t] = g;
-        app.backend.engine.set_sc_send_gain(t, g);
-        app.fx_save_pending = true;
-        echo_sg = !rsg.dragged();
-    }
-    if rsg.drag_stopped() {
-        echo_sg = true;
-    }
-    if echo_sg {
-        app.status = format!(
-            "sidechain send-out T{}: {:.0} %",
-            t + 1,
-            app.sc_out_gain[t] * 100.0
-        );
-    }
-    // Send pan rides the key BEFORE its mono-summing detector (the SC bus
-    // carries ONE summed f32 per sample): centre = unity, hard L/R ×0.707
-    // — exactly the v95 track-pan law (docs/SIDECHAIN.md).
-    let mut sp = (app.sc_out_pan[t] - 0.5) * 2.0; // engine [0,1] -> slider -1..=1
-    let rsp = ui
-        .horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.add_sized(
-                [32.0, 18.0],
-                egui::Label::new(RichText::new("s-pan").monospace().small()).selectable(false),
-            );
-            ui.spacing_mut().slider_width = 84.0;
-            ui.add(
-                Slider::new(&mut sp, -1.0..=1.0)
-                    .custom_formatter(|v, _| sc_pan_text((v * 0.5 + 0.5) as f32)),
-            )
-        })
-        .inner
-        .on_hover_text(
-            "sidechain send pan · pans the KEY before its mono-summed detector \
-             (centre = full key level, hard L/R = ×0.707 — the same law as track \
-             panning); balance becomes audible when a stereo key consumer lands",
-        );
-    let mut echo_sp = false;
-    if rsp.changed() {
-        let p = (sp * 0.5 + 0.5).clamp(0.0, 1.0);
-        app.sc_out_pan[t] = p;
-        app.backend.engine.set_sc_send_pan(t, p);
-        app.fx_save_pending = true;
-        echo_sp = !rsp.dragged();
-    }
-    if rsp.drag_stopped() {
-        echo_sp = true;
-    }
-    if echo_sp {
-        app.status = format!(
-            "sidechain send-out T{} pan: {}",
-            t + 1,
-            sc_pan_text(app.sc_out_pan[t])
-        );
-    }
+    // ---- v260 (SC-LISTEN): the v99 sender `send`/`s-pan` rows are ----
+    // REMOVED here (listen-only model, docs/SIDECHAIN.md). The column
+    // keeps only the consumer-side SC control; `v260_sc_no_sender_rows_`
+    // `paint` pins the negative.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if ui
@@ -30758,8 +30725,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     app.mix_geom.fader.push(rv.rect);
     app.mix_geom.gain.push(rg.rect);
     app.mix_geom.pan.push(rp.rect);
-    app.mix_geom.send_gain.push(rsg.rect);
-    app.mix_geom.send_pan.push(rsp.rect);
+    // v260 (SC-LISTEN): send_gain/send_pan geometry retired with the rows.
 }
 
 /// v253 (card t_edb64678): height of the mixer's header row — the link
@@ -31472,7 +31438,7 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
             if ui
                 .small_button("none")
                 .on_hover_text(format!(
-                    "remove every sidechain key of T{} (each sender keeps its own send-out level)",
+                    "remove every sidechain key of T{}",
                     t + 1
                 ))
                 .clicked()
@@ -70084,170 +70050,172 @@ mod tests {
         frame(app, ctx, vec![]);
     }
 
-    /// v99 (sc-5): every mix-page channel column carries TWO fixed send
-    /// rows (send gain 0-200 %, send pan L/C/R). Dragging the gain row
-    /// moves the App mirror, the engine atomic and the status echo — for
-    /// THAT sender only; the pan row does the same for the pan table; and
-    /// the sparse save writes SELF-PAIR entries (`t == s`) that reload.
+    /// v99 (sc-5) -> v260 (SC-LISTEN) RETARGET (card t_4f016777): the MIX
+    /// page's sender-side `send`/`s-pan` rows and the whole per-sender trim
+    /// seam are REMOVED — the LISTEN-ONLY model (docs/SIDECHAIN.md § LISTEN-
+    /// ONLY model) keeps the consumer-side pickers as the only selectors.
+    /// NEGATIVE polarity: the mix page still paints (anti-vacuity: the
+    /// consumer `SC` row per column, v204) and the sender echo sentence is
+    /// gone from the painted runtime (the source scan below proves it for
+    /// the whole file; the slider geometry fields died with the struct,
+    /// which is compile-time proof a drag can never reach a sender trim).
     #[test]
-    fn v99_ui_mix_send_rows_paint_drag_echo() {
-        let mut app = headless_app("v99sendrows");
+    fn v260_sc_no_sender_rows_paint() {
+        let mut app = headless_app("v260scrows");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         app.show_master = false;
         frame(&mut app, &ctx, vec![]);
         v99_open_mix(&mut app, &ctx);
         assert!(app.mix_tab, "F9 opened the mix page");
-        // R5 paint: the unity/centre values render as the exact galleys
-        // "100 %" and "C" (the track pan readout is the SEPARATE galley
-        // "pan    C", so exact scans stay clean). Columns past the body's
-        // right edge carry layout rects but paint nothing — real on-screen
-        // clipping — so prove several columns render and that BOTH rows
-        // render TOGETHER (count parity); per-column geometry is the
-        // aligned pin's job.
         let painted = app.mix_geom.fader.iter().filter(|r| r.height() > 0.0).count();
-        assert!(painted >= 6, "several columns laid out: {painted}");
-        let gain_txt = galleys_all(&mut app, &ctx, "100 %");
-        let pan_txt = galleys_all(&mut app, &ctx, "C");
+        assert!(painted >= 6, "the mix page still lays out columns: {painted}");
+        // Anti-vacuity: the consumer-side SC control (v204) still paints a
+        // button per column — the LISTEN row survived the retirements.
+        let sc_g = galleys_all(&mut app, &ctx, "SC");
         assert!(
-            gain_txt.len() >= 4 && pan_txt.len() >= 4,
-            "send rows paint in visible columns: gain {}, pan {}",
-            gain_txt.len(),
-            pan_txt.len()
+            sc_g.len() >= 4,
+            "consumer-side SC rows still paint: {}",
+            sc_g.len()
+        );
+    }
+
+    /// v99 (sc-5) -> v260 (SC-LISTEN) RETARGET, source-scan polarity (v72
+    /// doctrine, ACTIVE-LINE scan per the W12e comment-needle trap): the
+    /// sender-side surfaces — App mirrors, engine seam calls, the
+    /// "sidechain send-out" echo, the geometry pushes, and the v99 MIX rows'
+    /// hover copy — may appear on ACTIVE lines of ui.rs / audio/mod.rs
+    /// ZERO times. Retirement tombstone comments are legal; live code is
+    /// not. Positive controls (v97 receive law, v204 listen picker,
+    /// v110 `sc_send` mask seam) must survive — counted exactly once here
+    /// so a mass-delete cannot pass this pin vacuously.
+    #[test]
+    fn v260_sc_sender_surfaces_absent_scan() {
+        // Every needle is concat!-SPLIT (v12e trap: a source-scan pin
+        // whose needle lives in the SAME file it include_str!-s passes
+        // vacuously off its own literal — split each polarity and the
+        // sabotage battery proves both sides separately).
+        let active_lines = |src: &str| -> Vec<String> {
+            src.replace("\r\n", "\n")
+                .lines()
+                .map(|l| l.trim_start())
+                .filter(|l| !l.starts_with("//"))
+                .map(|l| l.to_string())
+                .collect::<Vec<String>>()
+        };
+        let ui = active_lines(include_str!("ui.rs"));
+        let au = active_lines(include_str!("audio/mod.rs"));
+        let count = |lines: &[String], needle: &str| -> usize {
+            lines.iter().filter(|l| l.contains(needle)).count()
+        };
+        for (lines, name) in [(&ui, "ui.rs"), (&au, "audio/mod.rs")] {
+            for needle in [
+                concat!("sc_out_", "gain"),
+                concat!("sc_out_", "pan"),
+                concat!("sc_out_", "scale"),
+            ] {
+                assert_eq!(
+                    count(lines, needle),
+                    0,
+                    "the retired sender table `{needle}` must not appear on any ACTIVE line of {name}"
+                );
+            }
+            for needle in [
+                concat!("set_sc_send_", "gain"),
+                concat!("set_sc_send_", "pan"),
+                concat!("sc_send_gain", "("),
+                concat!("sc_send_pan", "("),
+            ] {
+                assert_eq!(
+                    count(lines, needle),
+                    0,
+                    "the retired engine seam `{needle}` must not be CALLED from ACTIVE code in {name}"
+                );
+            }
+        }
+        assert_eq!(
+            count(&ui, concat!("sidechain send", "-out")),
+            0,
+            "the sender-out echo sentence must be gone from ACTIVE ui.rs"
         );
         assert_eq!(
-            gain_txt.len(),
-            pan_txt.len(),
-            "the gain row and pan row co-paint every visible column"
+            count(&ui, concat!("scales this track", "'s key for EVERY")),
+            0,
+            "the v99 send-gain hover copy must be gone from ACTIVE ui.rs"
         );
-        // Drag track 2's send gain up (index 1): > 1.4, engine follows.
-        let r = app.mix_geom.send_gain[1];
-        assert!(r.height() > 0.0, "column 2 send-gain row visible");
-        drag_pt(
-            &mut app,
-            &ctx,
-            r.center(),
-            egui::pos2(r.center().x + 48.0, r.center().y),
+        assert_eq!(
+            count(&ui, concat!("pans the KEY before its ", "mono-summed detector")),
+            0,
+            "the v99 send-pan hover copy must be gone from ACTIVE ui.rs"
         );
-        frame(&mut app, &ctx, vec![]);
+        // POSITIVE controls (vacuity guards — the consumer side lives on;
+        // concat!-split for the same self-match reason).
         assert!(
-            app.sc_out_gain[1] > 1.4,
-            "drag raises the sender's send gain: {}",
-            app.sc_out_gain[1]
+            count(&ui, concat!("set_sc_send_", "mask")) >= 3,
+            "the listener's one-write mask seam must still exist (def + calls)"
         );
         assert!(
-            (app.backend.engine.sc_send_gain(1) - app.sc_out_gain[1]).abs() < 1e-6,
-            "the engine atomic follows the slider"
-        );
-        assert_eq!(app.sc_out_gain[2], 1.0, "the neighbour sender is untouched");
-        assert!(
-            app.status.contains("sidechain send-out T2:"),
-            "status echo on release: {:?}",
-            app.status
-        );
-        // Drag the send pan LEFT: engine units drop below centre, echo
-        // names the pan, neighbours stay centred.
-        let rp = app.mix_geom.send_pan[1];
-        assert!(rp.height() > 0.0, "column 2 send-pan row visible");
-        drag_pt(
-            &mut app,
-            &ctx,
-            rp.center(),
-            egui::pos2(rp.center().x - 40.0, rp.center().y),
-        );
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.sc_out_pan[1] < 0.35,
-            "drag pans the send left: {}",
-            app.sc_out_pan[1]
+            count(&ui, concat!("set_sc_recv_", "gain")) >= 2,
+            "the v97 per-pair receive seam (consumer side) must still exist in ui.rs"
         );
         assert!(
-            (app.backend.engine.sc_send_pan(1) - app.sc_out_pan[1]).abs() < 1e-6,
-            "the engine pan atomic follows"
+            count(&au, concat!("fn set_sc_recv_", "gain(")) == 1,
+            "the v97 engine receive seam definition lives"
         );
-        assert_eq!(app.sc_out_pan[2], 0.5, "neighbour sender stays centred");
         assert!(
-            app.status.contains("pan: L"),
-            "pan echo names the side: {:?}",
-            app.status
+            count(&au, concat!("fn set_sc_", "send(")) == 1,
+            "the v32 listen-row engine seam (renamed semantics, same name) lives"
         );
-        // R4 save path: the non-default sender persists as a SELF-PAIR
-        // entry (t == s) whose pan converts engine [0,1] -> config
-        // -1..=1; reloading reproduces the exact values.
+    }    /// v260 (SC-LISTEN) MIGRATION law (docs/SIDECHAIN.md § v99 RETIRED):
+    /// a v99-era file carrying SELF-PAIR entries (t == s, the retired
+    /// sender trim) must still LOAD (no quarantine), the v97 per-pair
+    /// entries must land on the engine + mirror, the self pairs must be
+    /// IGNORED, the consumer listen masks must survive, and a re-save must
+    /// NEVER re-write self pairs.
+    #[test]
+    fn v260_sc_config_selfpair_migration() {
+        let dir = std::env::temp_dir().join(format!("sp-v260selfpair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("slooper")).unwrap();
+        std::fs::write(
+            dir.join("slooper/config.json"),
+            r#"{"sc_send":[4,0,0],"sc_recv_gain":[{"t":1,"s":0,"gain":0.5},{"t":2,"s":2,"gain":1.25,"pan":-0.4}]}"#,
+        )
+        .unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        std::env::set_var("SLOOPER_CONFIG_DIR", dir.join("slooper")); // W12d
+        let app = App::new(Backend::start());
+        // v97 per-pair receive level lands (engine + App mirror).
+        assert!(
+            (app.backend.engine.sc_recv_gain(1, 0) - 0.5).abs() < 1e-6,
+            "the v97 pair entry still applies"
+        );
+        assert!((app.sc_recv_gain[MAX_LOOPS] - 0.5).abs() < 1e-6, "mirror follows");
+        // v99 self pair (t == s == 2): IGNORED — there is no sender table
+        // to land on anymore; loading must not fail and must not fabricate
+        // a route (the engine send mask stays empty for track 2).
+        assert_eq!(app.sc_recv_gain[2 * MAX_LOOPS + 2], 1.0, "diagonal stays unity");
+        assert_eq!(app.backend.engine.sc_send(2), 0, "a self pair is never a route");
+        // Consumer listen masks survive the migration untouched.
+        assert_eq!(app.sc_send[0], 4, "the listener's row loaded");
+        assert_eq!(app.backend.engine.sc_send(0), 4, "and reached the engine");
+        // Re-save: v97 pair persists, self pairs are NEVER re-written.
         app.save_config();
         let cfg = Config::load();
-        let selfe = cfg
-            .sc_recv_gain
-            .iter()
-            .find(|r| r.t == 1 && r.s == 1)
-            .expect("self-pair send entry saved");
-        assert!((selfe.gain - app.sc_out_gain[1]).abs() < 1e-6, "gain round trip");
         assert!(
-            (selfe.pan - (app.sc_out_pan[1] - 0.5) * 2.0).abs() < 1e-6,
-            "pan converts to config units"
+            cfg.sc_recv_gain.iter().all(|r| r.t != r.s),
+            "retired self pairs must never be re-written: {:?}",
+            cfg.sc_recv_gain
         );
-        let unity = cfg.sc_recv_gain.iter().find(|r| r.t == 2);
-        assert!(unity.is_none(), "default senders stay sparse (never written)");
+        assert!(
+            cfg.sc_recv_gain.iter().any(|r| r.t == 1 && r.s == 0),
+            "the v97 per-pair entry persists"
+        );
+        assert_eq!(cfg.sc_send.first().copied(), Some(4), "listen row round-trips");
+        std::env::remove_var("SLOOPER_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// v99 (sc-5): the two new rows are FIXED geometry — every painted
-    /// column shares their lines (the v68 alignment contract extends), and
-    /// they sit BELOW the pan row (between the pan readout and the FX
-    /// chips), keeping every column's layout identical.
-    #[test]
-    fn v99_ui_mix_send_rows_aligned() {
-        let mut app = headless_app("v99sendalign");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.show_master = false;
-        frame(&mut app, &ctx, vec![]);
-        v99_open_mix(&mut app, &ctx);
-        let drawn: Vec<(egui::Rect, egui::Rect, egui::Rect)> = app
-            .mix_geom
-            .fader
-            .iter()
-            .zip(&app.mix_geom.send_gain)
-            .zip(&app.mix_geom.send_pan)
-            .map(|((f, g), p)| (*f, *g, *p))
-            .filter(|(f, _, _)| f.height() > 0.0)
-            .collect();
-        assert!(drawn.len() >= 2, "several columns visible: {drawn:?}");
-        let (f0, sg0, sp0) = drawn[0];
-        let _ = f0;
-        for (i, (_f, sg, sp)) in drawn.iter().enumerate() {
-            assert!((sg.top() - sg0.top()).abs() < 0.5, "col {i} send-gain row line");
-            assert!((sg.height() - sg0.height()).abs() < 0.5, "col {i} send-gain height");
-            assert!((sp.top() - sp0.top()).abs() < 0.5, "col {i} send-pan row line");
-            assert!(sg.height() > 10.0, "the send rows are usable height: {sg:?}");
-            assert!(sp.min.y > sg.max.y - 1.0, "the pan row sits under the gain row: {sg:?} {sp:?}");
-        }
-        // Between the pan slider and the FX chips: the gain row starts
-        // BELOW the column's pan slider (the chips follow the rows).
-        let pan = app.mix_geom.pan[0];
-        assert!(pan.height() > 0.0 && sg0.min.y > pan.max.y - 1.0, "rows follow the pan row: {pan:?} then {sg0:?}");
-    }
-
-    /// v99 (sc-5) source-scan (v72 doctrine): both hover explanations —
-    /// the fader/mute independence and the mono-sum fold CHOICE the card
-    /// asks to document — must exist EXACTLY once in prod ui.rs.
-    #[test]
-    fn v99_ui_send_row_hover_copy_present() {
-        let src = include_str!("ui.rs").replace("\r\n", "\n");
-        let cut = src.find("\nmod tests").expect("mod tests at column 0");
-        let prod = &src[..cut];
-        let gain = "scales this track's key for EVERY";
-        let pan = "pans the KEY before its mono-summed detector";
-        assert_eq!(
-            prod.matches(gain).count(),
-            1,
-            "the send-gain hover (independence + routing pointer) must exist exactly once"
-        );
-        assert_eq!(
-            prod.matches(pan).count(),
-            1,
-            "the send-pan hover (mono-sum fold documented per the card) must exist exactly once"
-        );
-    }
 
     // ---- v96 (sc-2): multi-track preview — SC finally audible -------------
 
@@ -84551,6 +84519,10 @@ mod tests {
              pumps its retire/watchdog at 10 Hz)"
         );
         eng.stop_audition();
+        // v258 CONTRACT CHANGE (retarget): the fast tier now outlives the
+        // activity by a decay tail (meter smoothness); age the tail to
+        // "elapsed" instead of sleeping, then the backstop must return.
+        app.live_tail = Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
         v251_logic_pass(&mut app, &ctx);
         assert_eq!(app.paint_tick_ms, 1000, "back to the safety net once silent");
     }
@@ -84629,11 +84601,14 @@ mod tests {
         // CONCAT-SPLIT (v215 lesson re-learned by THIS battery): a
         // single-segment literal lets a global prod edit rewrite the pin's
         // own needle in lockstep -> vacuous pass. Keep the split.
-        let tiers = concat!("= if active { 20 } else { 100", "0 };");
+        // v257: the tier VALUES moved into `paint_tier_ms` (still ONE place,
+        // pinned by v257_tier_source_pin); the logic seam must call it with
+        // all three inputs — active, scene_live, focused.
+        let tier_call = concat!("paint_tier_ms(", "active, scene_live, focused);");
         assert_eq!(
-            body.matches(tiers).count(),
+            body.matches(tier_call).count(),
             1,
-            "active=50fps / idle=1 s safety net (bump in ONE place)"
+            "v257: active/scene-live/focused feed the ONE tier decision"
         );
         assert!(
             body.contains("audition_active()"),
@@ -85854,6 +85829,279 @@ mod tests {
         assert!(
             !region.contains(concat!(".", "fill(")),
             "monitor frame must not fork its own fill"
+        );
+    }
+
+    // ── v258 (card t_a21b9228): observable-activity paint tier ────────────
+    //
+    // User report: "the GUI freezes every few seconds for about half a
+    // second." Measured (SLOOPER_FRAMELOG seam, desktop slot @ 316922f):
+    // with the audio engine live but the transport parked, frame gaps
+    // form a flat ~983 ms line — the v251 idle backstop only yields to
+    // the four ENGINE activities (transport/preview/audition/rec), so
+    // every state that is OBSERVABLY moving without them updates at
+    // 1 fps: a live master meter (monitoring, external playback,
+    // jamming with no transport) and an open plugin editor's chrome.
+    // These pins lock the WAKE-SOURCE COVERAGE (the root cause), not a
+    // raised tick interval: silence with no editors must still idle at
+    // the 1 s safety net (v251's CPU goal survives).
+
+    #[test]
+    fn v258_meter_activity_keeps_fast_tier() {
+        let mut app = headless_app("v258act");
+        let ctx = egui::Context::default();
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 1000,
+            "baseline: a silent UI with no editors idles at the backstop"
+        );
+        // One audible master block lands (the RT bumps the same counter).
+        app.backend.engine.bump_audio_activity();
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 20,
+            "meter movement must keep the smooth tier — a 1 s UI refresh \
+             while the master meter is live is the reported freeze"
+        );
+    }
+
+    #[test]
+    fn v258_audio_tail_decays_to_backstop() {
+        let mut app = headless_app("v258tail");
+        let ctx = egui::Context::default();
+        app.backend.engine.bump_audio_activity();
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(app.paint_tick_ms, 20, "audio movement → fast tier");
+        // The SECOND pass sees no counter movement: only the decay tail
+        // can still hold the fast tier here (this is what keeps meter
+        // decay smooth right after the last audible block).
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 20,
+            "the decay tail (not counter movement) must still hold the fast tier"
+        );
+        // Once audio stops moving AND the decay tail has elapsed, the
+        // safety net must return (measured via the seam, no sleeping).
+        app.live_tail = Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 1000,
+            "silence after the tail returns to the 1 s safety net"
+        );
+    }
+
+    #[test]
+    fn v258_editor_open_keeps_fast_tier() {
+        // Real plugin editor (SLOOPER_VST_SMOKE=1 + X11 + wolf-shaper, the
+        // v12/v102 contract): an OPEN editor must hold the smooth tier —
+        // its chrome (slot geometry, persist echo) updates per frame.
+        if std::env::var("SLOOPER_VST_SMOKE").unwrap_or_default() != "1"
+            || std::env::var("DISPLAY").is_err()
+        {
+            eprintln!("skip: SLOOPER_VST_SMOKE=1 + DISPLAY required");
+            return;
+        }
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).expect("HOME");
+        let path = home.join(".vst3/wolf-shaper.vst3");
+        if !path.exists() {
+            eprintln!("skip: no {}", path.display());
+            return;
+        }
+        let mut app = headless_app("v258ed");
+        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::V3, 48_000, None)
+            .expect("wolf-shaper loads");
+        let entry = &load.entry;
+        assert!(entry.has_editor());
+        let win = entry
+            .open_vst3_editor(48_000, entry.name())
+            .expect("shadow editor opens");
+        let mut waited = 0u32;
+        while !win.painted() && !win.is_closed() && waited < 8_000 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            waited += 100;
+        }
+        assert!(win.painted(), "editor never painted ({waited} ms)");
+        app.vst_editors.insert(0, win);
+        let ctx = egui::Context::default();
+        v251_logic_pass(&mut app, &ctx);
+        let paint = app.paint_tick_ms;
+        if let Some(mut w) = app.vst_editors.remove(&0) {
+            w.close();
+        }
+        assert_eq!(
+            paint, 20,
+            "an open plugin editor must hold the smooth tier while it is open"
+        );
+    }
+
+    /// The producer side: the RT tick must bump `audio_activity` behind
+    /// the audible-floor guard (behavioral pins bump via the seam, so
+    /// only a source pin catches a missing/buried live bump — v251
+    /// worker-ping doctrine, incl. the active-line scan: a commented
+    /// bump must not count).
+    #[test]
+    fn v258_rt_bump_source_pin() {
+        let src = include_str!("audio/mod.rs");
+        // RT-specific access path only (`self.engine.audio_activity…`
+        // from Proc): the bare `self.audio_activity…` form is ALSO the
+        // test-seam body (self = Engine) and would satisfy this pin
+        // vacuously — the v23 "unique call-site marker" trap, re-armed
+        // against my own seam by the S4 sabotage run.
+        let hits: usize = src
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//")
+                    && !t.starts_with("///")
+                    && l.contains("engine.audio_activity.fetch_add(1")
+            })
+            .count();
+        assert!(
+            hits >= 1,
+            "RT tick must bump audio_activity on audible blocks (live wake source)"
+        );
+    }
+
+
+    // ---- v257 (card t_554e161c): tabbed-out background paint tier ----
+    //
+    // The user report: with the window unfocused the UI crawled at ~1 fps —
+    // exactly the v251 idle safety net. The fix: unfocused + a live scene
+    // (transport/rec/preview/audition active, OR audio flowing so meters
+    // move) repaints at the ~20 fps background tier; everything idle keeps
+    // the 1 s backstop, focused keeps 20 ms untouched.
+
+    /// Focus injection seam mirroring egui-winit (which sets both the flat
+    /// `RawInput::focused` and `ViewportInfo.focused`, lib.rs Focused arm +
+    /// `viewport_info.focused = Some(window.has_focus())`).
+    fn v257_set_focused(ctx: &egui::Context, focused: Option<bool>) {
+        ctx.input_mut(|i| {
+            i.raw.focused = focused.unwrap_or(true);
+            if let Some(v) = i.raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+                v.focused = focused;
+            }
+        });
+    }
+
+    #[test]
+    fn v257_paint_tier_table() {
+        // focused/unknown + active = v251 fast tier, LITERAL 20 (not the
+        // constant — a pin that reads the constant cannot catch a bump).
+        assert_eq!(paint_tier_ms(true, false, Some(true)), 20);
+        assert_eq!(paint_tier_ms(true, true, Some(true)), 20);
+        assert_eq!(
+            paint_tier_ms(true, false, None),
+            20,
+            "focus not plumbed yet counts as focused (v251 default)"
+        );
+        // unfocused + something alive = background ~20 fps
+        assert_eq!(paint_tier_ms(true, false, Some(false)), 50);
+        assert_eq!(paint_tier_ms(false, true, Some(false)), 50);
+        // idle unfocused costs what focused idle costs — no resurrected 10 Hz
+        assert_eq!(paint_tier_ms(false, false, Some(false)), 1000);
+        assert_eq!(paint_tier_ms(false, false, None), 1000);
+        assert_eq!(paint_tier_ms(false, false, Some(true)), 1000);
+    }
+
+    #[test]
+    fn v257_bg_tier_frames_through_real_logic() {
+        let mut app = headless_app("v257bg");
+        let ctx = egui::Context::default();
+        // Focused/unknown + transport: unchanged fast tier.
+        app.backend.engine.set_transport(true);
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(app.paint_tick_ms, 20, "focused active tier unchanged");
+        // Unfocused + transport: the background tier (>= 15 fps viewable).
+        v257_set_focused(&ctx, Some(false));
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 50,
+            "unfocused + transport must animate at the background tier"
+        );
+        // Unfocused + transport OFF + silent: back to the 1 s safety net.
+        app.backend.engine.set_transport(false);
+        // v258 CONTRACT CHANGE (retarget, card t_a21b9228): the smooth tier
+        // now outlives the last activity by a decay tail (meter smoothness);
+        // age the tail to "elapsed" instead of sleeping, then the backstop
+        // must return (same pattern as the v251 tail-pin retarget).
+        app.live_tail = Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 1000,
+            "idle unfocused keeps the v251 power contract"
+        );
+        // Unfocused + live audio, no transport (meters moving): background.
+        app.backend
+            .peak
+            .store(0.05f32.to_bits(), Ordering::Relaxed);
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 50,
+            "meters must animate while tabbed out (live input, transport off)"
+        );
+        // ...and silence returns to the net; focused never uses 50.
+        app.backend.peak.store(0, Ordering::Relaxed);
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(app.paint_tick_ms, 1000);
+        v257_set_focused(&ctx, Some(true));
+        app.backend
+            .peak
+            .store(0.05f32.to_bits(), Ordering::Relaxed);
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 1000,
+            "focused idle (even with audio) stays on the safety net — v251 law"
+        );
+    }
+
+    #[test]
+    fn v257_dead_backend_cannot_pin_bg_tier() {
+        // A frozen nonzero master peak must not hold a silent unfocused UI at
+        // the background tier: the Unavailable hand-off clears the stale
+        // atomic (the tier reads it every frame).
+        let mut app = headless_app("v257dead");
+        app.backend
+            .peak
+            .store(0.3f32.to_bits(), Ordering::Relaxed);
+        app.handle_evt(crate::audio::Evt::Unavailable("test: server gone".into()));
+        assert_eq!(
+            app.backend.peak.load(Ordering::Relaxed),
+            0,
+            "Unavailable clears the stale RT peak"
+        );
+    }
+
+    #[test]
+    fn v257_tier_source_pin() {
+        let src = include_str!("ui.rs");
+        let cut = src.find("\nmod tests").expect("mod tests boundary");
+        let prod = &src[..cut];
+        let l0 = prod.find("fn logic(").expect("logic seam");
+        let l1 = prod[l0..].find("\n    fn ui(").expect("logic body ends at fn ui(");
+        let body = &prod[l0..l0 + l1];
+        assert_eq!(
+            body.matches(concat!("viewport()", ".focused")).count(),
+            1,
+            "focus is read once per frame through the egui viewport seam"
+        );
+        assert_eq!(
+            body.matches(concat!("paint_tier_ms(", "active, scene_live, focused)")).count(),
+            1,
+            "the tier call takes exactly the three pinned inputs"
+        );
+        assert_eq!(
+            body.matches(concat!("> 1e-", "4")).count(),
+            1,
+            "scene-live probe threshold is pinned (-80 dBFS noise floor)"
+        );
+        // Tier VALUES live exactly once in the module (bump in ONE place).
+        assert_eq!(prod.matches("PAINT_MS_ACTIVE: u64 = 20").count(), 1);
+        assert_eq!(prod.matches(concat!("PAINT_MS_BG: u64 = 5", "0")).count(), 1);
+        assert_eq!(prod.matches("PAINT_MS_IDLE: u64 = 1000").count(), 1);
+        assert_eq!(
+            prod.matches(concat!("peak.store(0, ", "Ordering::Relaxed)")).count(),
+            1,
+            "exactly one stale-peak clear seam (Unavailable)"
         );
     }
 
