@@ -517,6 +517,8 @@ mod ffi {
         ),
     }
 
+    pub const CLAP_AUDIO_PORT_IS_MAIN: u32 = 1 << 0;
+
     #[repr(C)]
     pub struct ClapAudioPortInfo {
         pub id: u32,
@@ -525,6 +527,15 @@ mod ffi {
         pub channel_count: u32,
         pub port_type: *const c_char,
         pub in_place_pair: u32,
+        // v261 (card t_4f016777): trailing fields added by later CLAP
+        // 1.x minors (supports_double, is_cv, sidechain). We negotiate
+        // 1.0 in the descriptor so a correct plugin stops at
+        // in_place_pair, but declaring the tail keeps this struct >= the
+        // largest upstream layout — a 1.2-era plugin writing its full
+        // struct into our zeroed buffer cannot spill the stack.
+        pub supports_double: bool,
+        pub is_cv: bool,
+        pub sidechain: bool,
     }
 
     #[repr(C)]
@@ -1294,6 +1305,16 @@ struct RtState {
     in_chans: Vec<*mut f32>,
     out_chans: Vec<*mut f32>,
     in_buf: ffi::ClapAudioBuffer,
+    /// v261 (docs/SIDECHAIN.md § HOST SC BUS): the side-chain feed port
+    /// (first NON-MAIN input port; sc_channels = 0 when the plugin
+    /// declares none). sc_data is the staged mono key per internal
+    /// block; every SC channel aliases it (inputs are host-owned and
+    /// plugin-read-only, so duplication is safe and allocation-free).
+    sc_buf: ffi::ClapAudioBuffer,
+    sc_data: Vec<f32>,
+    sc_chans: Vec<*mut f32>,
+    sc_channels: usize,
+
     out_buf: ffi::ClapAudioBuffer,
     /// Event pool: reserved to capacity at open, never reallocated.
     ev_pool: Vec<EvSlot>,
@@ -1671,17 +1692,44 @@ impl ClapStageEntry {
         self.fill_events(s, s.abs_processed);
 
         let frames = VST_BLOCK as u32;
+        // v261: with a side-chain feed port the inputs become the
+        // index-mapped array [main, sc] (stack-only POD copy per block —
+        // the buffers themselves live in RtState, nothing allocates).
+        let ib = &s.in_buf;
+        let mut in_arr = [
+            ffi::ClapAudioBuffer {
+                data32: ib.data32,
+                data64: ib.data64,
+                channel_count: ib.channel_count,
+                latency: ib.latency,
+                constant_mask: ib.constant_mask,
+            },
+            ffi::ClapAudioBuffer {
+                data32: std::ptr::null_mut(),
+                data64: std::ptr::null_mut(),
+                channel_count: 0,
+                latency: 0,
+                constant_mask: 0,
+            },
+        ];
+        if s.sc_channels > 0 {
+            in_arr[1].data32 = s.sc_buf.data32;
+            in_arr[1].channel_count = s.sc_buf.channel_count;
+        }
+        let ninputs = if self.in_ports == 0 {
+            0u32
+        } else if s.sc_channels > 0 {
+            2
+        } else {
+            1
+        };
         let mut proc = ffi::ClapProcess {
             steady_time: s.abs_processed,
             frames_count: frames,
             transport: std::ptr::null(),
-            audio_inputs: if self.in_ports > 0 {
-                &s.in_buf
-            } else {
-                std::ptr::null()
-            },
+            audio_inputs: if ninputs > 0 { in_arr.as_ptr() } else { std::ptr::null() },
             audio_outputs: &mut s.out_buf,
-            audio_inputs_count: if self.in_ports > 0 { 1 } else { 0 },
+            audio_inputs_count: ninputs,
             audio_outputs_count: 1,
             in_events: &s.in_list,
             out_events: &s.out_list,
@@ -2021,6 +2069,23 @@ impl StageEntry for ClapStageEntry {
     }
 
     fn process(&self, input: &[f32], output: &mut [f32]) {
+        self.process_sc(input, &[], output)
+    }
+    fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
+        self.process_sc(input, sc, output)
+    }
+    fn process_with_midi(&self, input: &[f32], output: &mut [f32], events: &[(usize, [u8; 3])]) {
+        ClapStageEntry::process_with_midi(self, input, output, events)
+    }
+}
+
+impl ClapStageEntry {
+
+    /// v261: `process` with a side-chain feed (docs/SIDECHAIN.md § HOST
+    /// SC BUS): `sc` is the mono key aligned to this call's input
+    /// window; staged into `sc_data` per internal block with the same
+    /// absolute-position law as the vsthost twin.
+    fn process_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         // Mirrors RtStageEntry::process: mono-in/out, internal 512 blocks,
         // echo passthrough until the plugin produces.
         let s = unsafe { &mut *self.state.get() };
@@ -2043,6 +2108,19 @@ impl StageEntry for ClapStageEntry {
         if let Err(e) = crate::ffiguard::guarded(|| {
             while s.in_ring.len() >= VST_BLOCK {
                 s.in_ring.drain_into(&mut s.stage_l);
+                if s.sc_channels > 0 {
+                    // v261: stage this block's key window (see the
+                    // vsthost process_inner twin for the alignment law).
+                    let rel = s.abs_processed - (s.abs_fed - n as i64);
+                    for (i, v) in s.sc_data[..VST_BLOCK].iter_mut().enumerate() {
+                        let k = rel + i as i64;
+                        *v = if k >= 0 && (k as usize) < sc.len() {
+                            sc[k as usize]
+                        } else {
+                            0.0
+                        };
+                    }
+                }
                 s.stage_r.copy_from_slice(&s.stage_l);
                 s.stage_ol.fill(0.0);
                 s.stage_or.fill(0.0);
@@ -2343,9 +2421,27 @@ fn open_inner(
 
     // ---- audio ports: first input/output port shapes the buffers ----
     let mut in_ports = 0u32;
+    // v261 (docs/SIDECHAIN.md § HOST SC BUS): the side-chain feed port
+    // is the input port at index 1 when index 0 carries
+    // CLAP_AUDIO_PORT_IS_MAIN — the canonical topology (lsp-plugins,
+    // Surge XT). Anything else (SC deeper than index 1, or no main flag
+    // at 0) stays unfed in v261: the array we hand the plugin is
+    // index-mapped, and guessing port order would misroute audio.
+    let mut sc_channels = 0usize;
     let mut out_channels = 2u32;
     if !ports_ext.is_null() {
         in_ports = unsafe { ((*ports_ext).count)(plugin, true) };
+        if in_ports == 2 {
+            let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
+            let main_at_0 = unsafe { ((*ports_ext).get)(plugin, 0, true, &mut info) }
+                && (info.flags & ffi::CLAP_AUDIO_PORT_IS_MAIN) != 0;
+            if main_at_0
+                && unsafe { ((*ports_ext).get)(plugin, 1, true, &mut info) }
+                && (info.flags & ffi::CLAP_AUDIO_PORT_IS_MAIN) == 0
+            {
+                sc_channels = info.channel_count.clamp(1, 2) as usize;
+            }
+        }
         let nout = unsafe { ((*ports_ext).count)(plugin, false) };
         if nout > 0 {
             let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
@@ -2442,6 +2538,17 @@ fn open_inner(
             latency: 0,
             constant_mask: 0,
         },
+        sc_buf: ffi::ClapAudioBuffer {
+            data32: std::ptr::null_mut(),
+            data64: std::ptr::null_mut(),
+            channel_count: 0,
+            latency: 0,
+            constant_mask: 0,
+        },
+        sc_data: vec![0.0; VST_BLOCK],
+        sc_chans: Vec::new(),
+        sc_channels,
+
         out_buf: ffi::ClapAudioBuffer {
             data32: std::ptr::null_mut(),
             data64: std::ptr::null_mut(),
@@ -2505,6 +2612,14 @@ fn open_inner(
         s.out_chans = vec![s.stage_ol.as_mut_ptr(), s.stage_or.as_mut_ptr()];
         s.in_buf.data32 = s.in_chans.as_mut_ptr();
         s.in_buf.channel_count = 2;
+        if s.sc_channels > 0 {
+            // v261: every SC channel points at the one staged key
+            // buffer (read-only duplication; see RtState::sc_data).
+            s.sc_chans =
+                vec![s.sc_data.as_mut_ptr(); s.sc_channels];
+            s.sc_buf.data32 = s.sc_chans.as_mut_ptr();
+            s.sc_buf.channel_count = s.sc_channels as u32;
+        }
         s.out_buf.data32 = s.out_chans.as_mut_ptr();
         s.out_buf.channel_count = s.out_buf.channel_count.clamp(1, 2);
         // Single-channel plugins: only L is fed/drained.
@@ -2690,6 +2805,93 @@ pub(crate) mod tests {
         // (open/probe/chunk lock the loader internally — this mutex is
         //  NOT reentrant; taking it here too would self-deadlock.)
         open(&p, Some(id), 48_000, None, None).unwrap_or_else(|e| panic!("open {id}: {e}"))
+    }
+
+    /// Compile (or reuse) the v261 side-chain fixture plugin. Same
+    /// graceful-skip doctrine as [`fixture_clap`]: no cc -> no pins.
+    pub fn fixture_sc_clap() -> Option<PathBuf> {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let src = manifest.join("scripts/porting/v261_clap_sc_fixture.c");
+        let out_dir = manifest.join("target/clap-fixture");
+        let out = out_dir.join("v261-sc.clap");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let stale = match (std::fs::metadata(&out), std::fs::metadata(&src)) {
+            (Ok(o), Ok(s)) => o.modified().ok()? < s.modified().ok()?,
+            _ => true,
+        };
+        if stale {
+            let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+            let status = std::process::Command::new(cc)
+                .arg("-shared")
+                .arg("-fPIC")
+                .arg("-O1")
+                .arg("-I")
+                .arg(manifest.join("vendor/clap-headers/include"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&out)
+                .arg("-lm")
+                .stdout(std::process::Stdio::null())
+                .status()
+                .ok()?;
+            if !status.success() {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// v261 (card t_4f016777): the plugin declares input port 1 as a
+    /// NON-MAIN feed; open must find it, and `process_with_sc` must
+    /// land the key there — the fixture echoes IN + 0.5*SC
+    /// sample-exactly and counts received key blocks in probe params
+    /// (10 sc_sum / 11 sc_blocks / 12 blocks).
+    #[test]
+    fn v261_sc_clap_feed_port_and_energy() {
+        let p = match fixture_sc_clap() {
+            Some(p) => p,
+            None => return,
+        };
+        let e = open(&p, Some("com.slooper.fixture-sc"), 48_000, None, None)
+            .expect("v261 SC clap opens");
+        let n = crate::vsthost::VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let sc = vec![0.2f32; n];
+        let mut outp = vec![-999.0f32; n];
+        crate::vsthost::StageEntry::process_with_sc(&*e, &inp, &sc, &mut outp);
+        let mut worst = 0f32;
+        for i in 0..n {
+            let want = inp[i] + 0.1;
+            worst = worst.max((outp[i] - want).abs());
+        }
+        assert!(worst < 1e-5, "OUT != IN + 0.5*SC per-sample (worst {worst})");
+        assert!(e.plug_value(12).unwrap_or(0.0) >= 1.0, "plugin processed blocks");
+        assert!(e.plug_value(11).unwrap_or(0.0) >= 1.0, "a non-null SC port buffer was presented");
+        assert!(e.plug_value(10).unwrap_or(0.0) > 0.0, "sc_sum observed");
+    }
+
+    /// Negative control: plain `process` presents the SC port buffer as
+    /// pure silence (the staging buffer is zeroed when no key is fed) —
+    /// the fixture sees zero energy, and the output is a clean echo.
+    #[test]
+    fn v261_sc_clap_unfed_port_stays_silent() {
+        let p = match fixture_sc_clap() {
+            Some(p) => p,
+            None => return,
+        };
+        let e = open(&p, Some("com.slooper.fixture-sc"), 48_000, None, None)
+            .expect("v261 SC clap opens");
+        let n = crate::vsthost::VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let mut outp = vec![-999.0f32; n];
+        crate::vsthost::StageEntry::process(&*e, &inp, &mut outp);
+        let mut worst = 0f32;
+        for i in 0..n {
+            worst = worst.max((outp[i] - inp[i]).abs());
+        }
+        assert!(worst < 1e-5, "un-fed SC port must leave a pure echo (worst {worst})");
+        assert_eq!(e.plug_value(11), Some(0.0), "no non-null SC energy presented");
+        assert_eq!(e.plug_value(10), Some(0.0), "sc_sum must stay exactly zero");
     }
 
     #[test]

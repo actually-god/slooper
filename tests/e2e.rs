@@ -5057,14 +5057,16 @@ fn v99_both(rl: &Arc<Vec<AtomicU32>>, rr: &Arc<Vec<AtomicU32>>, widx: &AtomicU64
     (v99_rms(rl, widx, sr, 200), v99_rms(rr, widx, sr, 200))
 }
 
-/// v99 (sc-5): the sender's GENERAL send gain moves EVERY target's duck by
-/// the same factor — both hard-panned buses respond together (a per-edge
-/// misapplication would make the two ratios diverge: causal fingerprint),
-/// and zero send opens both buses. Ladder thresholds are the measured
+/// v99 (sc-5) -> v260 (SC-LISTEN) RETARGET (card t_4f016777): with the
+/// per-sender send gain/pan seam retired, the LISTENER side shapes the
+/// key: arming the consumer rows ducks BOTH hard-panned buses (v95 tap
+/// law, muted sender still keys — live), zeroing ONE target's receive
+/// level opens ONLY that bus (per-pair v97 law on the live bus), and
+/// zeroing the other opens both. Ladder thresholds are the measured
 /// v97-family ratios with >=25 % margins.
 #[test]
-fn e2e_v99_sc_send_gain_moves_both_targets_equally() {
-    let Some((_g, b, ring_l, ring_r, widx, sr, _scope)) = v99_sc_setup("v99scgain") else {
+fn e2e_v260_sc_recv_levels_shape_both_targets_live() {
+    let Some((_g, b, ring_l, ring_r, widx, sr, _scope)) = v99_sc_setup("v260screcv") else {
         return;
     };
     b.cmd(Cmd::PlayAll);
@@ -5077,54 +5079,63 @@ fn e2e_v99_sc_send_gain_moves_both_targets_equally() {
         Duration::from_secs(3),
         "target tone on the probe bus",
     );
-    // Open (send un-armed) reference on both buses.
+    // Open (nothing armed) reference on both buses.
     let (open_l, open_r) = v99_both(&ring_l, &ring_r, &widx, sr);
     assert!(open_l > 0.005 && open_r > 0.005, "both tones audible: L {open_l}, R {open_r}");
-    // A MUTED sender still keys BOTH targets (v95 tap law holds).
+    // A MUTED sender still keys BOTH targets once the LISTENERS arm (v95
+    // tap law holds on the live bus).
     b.engine.set_sc_send(1, 1 << 0);
     b.engine.set_sc_send(2, 1 << 0);
     let (base_l, base_r) = v99_both(&ring_l, &ring_r, &widx, sr);
     assert!(
         base_l < open_l * 0.7 && base_r < open_r * 0.7,
-        "unity send ducks both targets: L open {open_l} -> {base_l}; R open {open_r} -> {base_r}"
+        "arming both listeners ducks both targets: L open {open_l} -> {base_l}; R open {open_r} -> {base_r}"
     );
-    // Half send: both shallower, the two ratios close (one knob).
-    b.engine.set_sc_send_gain(0, 0.5);
-    let (hl, hr) = v99_both(&ring_l, &ring_r, &widx, sr);
-    let rl = hl / base_l;
-    let rr = hr / base_r;
+    // Close ONLY target B's listen (track 2 = hard LEFT per the rig):
+    // the LEFT bus rides open again while the RIGHT bus stays ducked —
+    // consumer-side-only shaping, per-pair independence on live audio.
+    b.engine.set_sc_recv_gain(2, 0, 0.0);
+    let (l0, r0) = v99_both(&ring_l, &ring_r, &widx, sr);
     assert!(
-        hl > base_l * 1.2 && hr > base_r * 1.2,
-        "half send must lighten BOTH ducks together: L {base_l}->{hl}, R {base_r}->{hr}"
+        l0 > base_l * 1.5 && r0 < base_r * 1.25,
+        "closing one receive opens ONLY that bus: L {base_l}->{l0}, R {base_r}->{r0}"
     );
+    // Re-open it, then close the OTHER: the mirror case (right opens,
+    // left ducks) — the two pairs are truly independent.
+    b.engine.set_sc_recv_gain(2, 0, 1.0);
+    b.engine.set_sc_recv_gain(1, 0, 0.0);
+    let (l1, r1) = v99_both(&ring_l, &ring_r, &widx, sr);
     assert!(
-        (rl - rr).abs() < 0.25,
-        "the two buses must respond alike (identical scaling): L ratio {rl}, R ratio {rr}"
+        l1 < base_l * 1.25 && r1 > base_r * 1.5,
+        "closing the other receive opens the OTHER bus only: L {l0}->{l1}, R {r0}->{r1}"
     );
-    // Send zero: key silent — both buses ride open.
-    b.engine.set_sc_send_gain(0, 0.0);
-    let (zl, zr) = v99_both(&ring_l, &ring_r, &widx, sr);
-    assert!(
-        zl > open_l * 0.9 && zr > open_r * 0.9,
-        "zero send must un-duck EVERY target: L open {open_l} -> {zl}; R open {open_r} -> {zr}"
-    );
-    // Unity: back under the baseline duck.
-    b.engine.set_sc_send_gain(0, 1.0);
+    // Re-open the closed pair: THAT bus dives back under the baseline
+    // duck; the other bus already sits at the full-duck floor and must
+    // HOLD there (no stuck state either way).
+    b.engine.set_sc_recv_gain(1, 0, 1.0);
     let (fl, fr) = v99_both(&ring_l, &ring_r, &widx, sr);
     b.cmd(Cmd::StopAll);
     assert!(
-        fl < hl * 0.85 && fr < hr * 0.85,
-        "unity restores the deep duck on both: L {fl} vs half {hl}; R {fr} vs half {hr}"
+        fr < r1 * 0.85,
+        "re-opening the closed pair restores the deep duck: R {r1} -> {fr}"
+    );
+    assert!(
+        (fl - l1).abs() < l1 * 0.1,
+        "the never-touched bus holds its full duck: L {l1} -> {fl}"
     );
 }
 
-/// v99 (sc-5) pan law: the SC bus feeds a MONO-SUMMED detector (one f32 per
-/// sample — documented in docs/SIDECHAIN.md), so a hard send pan folds the
-/// key by 1/sqrt(2) and both buses duck shallower together; a panned send
-/// at zero gain still opens both.
+/// v260 (SC-LISTEN / SC-BUS groundwork, card t_4f016777): the PER-SLOT
+/// listen row (v189) — the exact table the v259 CLAP side-channels
+/// extension hands to a plugin — feeds a plugin slot LIVE with no
+/// track-row listen at all: arming slot 0 of track 1 keys its
+/// sidechain_comp (the RIGHT bus ducks) while the un-armed track 2 bus
+/// (LEFT) rides open; clearing the slot row restores it. This is the
+/// live RT proof that a consumer's per-slot selection reaches the
+/// chain feed — the same union SC-BUS plugins will receive.
 #[test]
-fn e2e_v99_sc_send_pan_folds_key_level() {
-    let Some((_g, b, ring_l, ring_r, widx, sr, _scope)) = v99_sc_setup("v99scpan") else {
+fn e2e_v260_sc_slot_row_keys_live_target() {
+    let Some((_g, b, ring_l, ring_r, widx, sr, _scope)) = v99_sc_setup("v260scslot") else {
         return;
     };
     b.cmd(Cmd::PlayAll);
@@ -5137,33 +5148,29 @@ fn e2e_v99_sc_send_pan_folds_key_level() {
         Duration::from_secs(3),
         "target tone on the probe bus",
     );
-    let (_open_l, _open_r) = v99_both(&ring_l, &ring_r, &widx, sr);
-    b.engine.set_sc_send(1, 1 << 0);
-    b.engine.set_sc_send(2, 1 << 0);
-    let (base_l, base_r) = v99_both(&ring_l, &ring_r, &widx, sr);
-    // Hard-left send pan: key folds to 1/sqrt(2) — the duck lightens on
-    // BOTH buses (a level effect at the mono detector, by design).
-    b.engine.set_sc_send_pan(0, 0.0);
-    let (pl, pr) = v99_both(&ring_l, &ring_r, &widx, sr);
+    let (open_l, open_r) = v99_both(&ring_l, &ring_r, &widx, sr);
+    assert!(open_l > 0.005 && open_r > 0.005, "both tones audible: L {open_l}, R {open_r}");
+    // Arm ONLY the slot row of track 1 (slot 0 = the sidechain_comp):
+    // the RIGHT bus ducks; the LEFT bus (track 2, nothing armed) does
+    // not move — a track-row-only feed would leave both open here, a
+    // slot row ignored entirely would fail the first assert.
+    b.engine.set_sc_slot_src(1, 0, 1 << 0);
+    let (ml, mr) = v99_both(&ring_l, &ring_r, &widx, sr);
     assert!(
-        pl > base_l * 1.15 && pr > base_r * 1.15,
-        "hard send pan must lighten BOTH ducks via the 1/sqrt(2) fold: L {base_l}->{pl}, R {base_r}->{pr}"
+        mr < open_r * 0.7,
+        "the slot row must key its own slot live: R open {open_r} -> {mr}"
     );
-    // Centre: back to the deep duck.
-    b.engine.set_sc_send_pan(0, 0.5);
-    let (cl, cr) = v99_both(&ring_l, &ring_r, &widx, sr);
     assert!(
-        cl < pl * 0.9 && cr < pr * 0.9,
-        "centre pan restores the duck: L {cl} vs panned {pl}; R {cr} vs panned {pr}"
+        ml > open_l * 0.9,
+        "an un-armed track must not move: L open {open_l} -> {ml}"
     );
-    // Panned AND zeroed: the documented composition still opens both.
-    b.engine.set_sc_send_pan(0, 1.0);
-    b.engine.set_sc_send_gain(0, 0.0);
+    // Clear the slot row: its bus rides open again (live apply).
+    b.engine.set_sc_slot_src(1, 0, 0);
     let (zl, zr) = v99_both(&ring_l, &ring_r, &widx, sr);
     b.cmd(Cmd::StopAll);
     assert!(
-        zl > base_l * 1.5 && zr > base_r * 1.5,
-        "zero send (any pan) un-ducks both buses: L {base_l}->{zl}, R {base_r}->{zr}"
+        zr > open_r * 0.9 && zl > open_l * 0.9,
+        "clearing the slot row un-ducks it: R {mr} -> {zr}; L holds open {zl}"
     );
 }
 
