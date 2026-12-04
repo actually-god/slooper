@@ -69962,6 +69962,10 @@ mod tests {
     /// so a mass-delete cannot pass this pin vacuously.
     #[test]
     fn v260_sc_sender_surfaces_absent_scan() {
+        // Every needle is concat!-SPLIT (v12e trap: a source-scan pin
+        // whose needle lives in the SAME file it include_str!-s passes
+        // vacuously off its own literal — split each polarity and the
+        // sabotage battery proves both sides separately).
         let active_lines = |src: &str| -> Vec<String> {
             src.replace("\r\n", "\n")
                 .lines()
@@ -69976,14 +69980,23 @@ mod tests {
             lines.iter().filter(|l| l.contains(needle)).count()
         };
         for (lines, name) in [(&ui, "ui.rs"), (&au, "audio/mod.rs")] {
-            for needle in ["sc_out_gain", "sc_out_pan", "sc_out_scale"] {
+            for needle in [
+                concat!("sc_out_", "gain"),
+                concat!("sc_out_", "pan"),
+                concat!("sc_out_", "scale"),
+            ] {
                 assert_eq!(
                     count(lines, needle),
                     0,
                     "the retired sender table `{needle}` must not appear on any ACTIVE line of {name}"
                 );
             }
-            for needle in ["set_sc_send_gain", "set_sc_send_pan", "sc_send_gain(", "sc_send_pan("] {
+            for needle in [
+                concat!("set_sc_send_", "gain"),
+                concat!("set_sc_send_", "pan"),
+                concat!("sc_send_gain", "("),
+                concat!("sc_send_pan", "("),
+            ] {
                 assert_eq!(
                     count(lines, needle),
                     0,
@@ -69992,40 +70005,39 @@ mod tests {
             }
         }
         assert_eq!(
-            count(&ui, "sidechain send-out"),
+            count(&ui, concat!("sidechain send", "-out")),
             0,
             "the sender-out echo sentence must be gone from ACTIVE ui.rs"
         );
         assert_eq!(
-            count(&ui, "scales this track's key for EVERY"),
+            count(&ui, concat!("scales this track", "'s key for EVERY")),
             0,
             "the v99 send-gain hover copy must be gone from ACTIVE ui.rs"
         );
         assert_eq!(
-            count(&ui, "pans the KEY before its mono-summed detector"),
+            count(&ui, concat!("pans the KEY before its ", "mono-summed detector")),
             0,
             "the v99 send-pan hover copy must be gone from ACTIVE ui.rs"
         );
-        // POSITIVE controls (vacuity guards — the consumer side lives on):
+        // POSITIVE controls (vacuity guards — the consumer side lives on;
+        // concat!-split for the same self-match reason).
         assert!(
-            count(&ui, "set_sc_send_mask") >= 2,
-            "the listener's one-write mask seam must still exist"
+            count(&ui, concat!("set_sc_send_", "mask")) >= 3,
+            "the listener's one-write mask seam must still exist (def + calls)"
         );
         assert!(
-            count(&ui, "set_sc_recv_gain") >= 2,
+            count(&ui, concat!("set_sc_recv_", "gain")) >= 2,
             "the v97 per-pair receive seam (consumer side) must still exist in ui.rs"
         );
         assert!(
-            count(&au, "fn set_sc_recv_gain(") == 1,
+            count(&au, concat!("fn set_sc_recv_", "gain(")) == 1,
             "the v97 engine receive seam definition lives"
         );
         assert!(
-            count(&au, "fn set_sc_send(") == 1,
+            count(&au, concat!("fn set_sc_", "send(")) == 1,
             "the v32 listen-row engine seam (renamed semantics, same name) lives"
         );
-    }
-
-    /// v260 (SC-LISTEN) MIGRATION law (docs/SIDECHAIN.md § v99 RETIRED):
+    }    /// v260 (SC-LISTEN) MIGRATION law (docs/SIDECHAIN.md § v99 RETIRED):
     /// a v99-era file carrying SELF-PAIR entries (t == s, the retired
     /// sender trim) must still LOAD (no quarantine), the v97 per-pair
     /// entries must land on the engine + mirror, the self pairs must be
@@ -70043,7 +70055,7 @@ mod tests {
         .unwrap();
         std::env::set_var("XDG_CONFIG_HOME", &dir);
         std::env::set_var("SLOOPER_CONFIG_DIR", dir.join("slooper")); // W12d
-        let mut app = App::new(Backend::start());
+        let app = App::new(Backend::start());
         // v97 per-pair receive level lands (engine + App mirror).
         assert!(
             (app.backend.engine.sc_recv_gain(1, 0) - 0.5).abs() < 1e-6,
