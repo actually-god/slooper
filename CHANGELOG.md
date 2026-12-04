@@ -441,6 +441,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The Settings window states the real version.** Its footer used to lead
+  with the internal development-chain stamp ("internal version: v130"),
+  which reads as an ancient version number on every fresh build. The
+  footer's first line now shows the release version the binary was built
+  from, plus its git build provenance (unchanged there); the chain stamp
+  survives, clearly labeled "dev chain", underneath.
 - **Buttons and markers that drew empty boxes now draw their symbols.**
   The shipped font stack has no coverage for `→ ◀ ▶ ● ✕ ✎ ✂ └` — yet the
   UI painted them in 48 places, so every remove `✕`, mute dot, audition
