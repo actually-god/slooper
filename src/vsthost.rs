@@ -304,6 +304,16 @@ pub trait StageEntry: Send + Sync {
     /// [`Self::process`] with per-sample-offset raw MIDI queued first.
     /// Audio thread only.
     fn process_with_midi(&self, input: &[f32], output: &mut [f32], events: &[(usize, [u8; 3])]);
+    /// v261 (card t_4f016777): [`Self::process`] plus a mono side-chain
+    /// feed aligned to `input` (same absolute block window). Hosted
+    /// plugins that expose a side-chain INPUT bus receive `sc` there;
+    /// entries WITHOUT such a bus (every VST2, SC-less VST3, scripts)
+    /// keep the default — the feed is dropped, behavior byte-identical.
+    /// Audio thread only.
+    fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
+        let _ = sc;
+        self.process(input, output);
+    }
     /// Panic switch (transport stop/seek). Audio thread only.
     fn all_notes_off(&self);
     /// Drop all buffered audio (transport seek). Audio thread only.
@@ -594,6 +604,9 @@ impl StageEntry for RtStageEntry {
     }
     fn process_with_midi(&self, input: &[f32], output: &mut [f32], events: &[(usize, [u8; 3])]) {
         RtStageEntry::process_with_midi(self, input, output, events)
+    }
+    fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
+        RtStageEntry::process_sc(self, input, sc, output)
     }
     fn all_notes_off(&self) {
         RtStageEntry::all_notes_off(self)
@@ -2567,6 +2580,10 @@ struct RtState {
     /// VST3-only: fixed-size runner buffers.
     v3_bufs: Option<vst3_host::audio::AudioBuffers>,
     v2_out_channels: usize,
+    /// v261 (card t_4f016777): count of extra VST3 INPUT channels that
+    /// belong to a detected+activated SideChain bus (0 = no SC bus:
+    /// every input channel keeps the historic all-channels=mono law).
+    sc_channels: usize,
     seen_gen: u64,
     last: Vec<f32>,
     // staging (all exactly VST_BLOCK frames, allocated at load)
@@ -2574,6 +2591,9 @@ struct RtState {
     stage_r: Vec<f32>,
     stage_ol: Vec<f32>,
     stage_or: Vec<f32>,
+    /// v261: this internal block's side-chain window (mono, duplicated
+    /// onto every SC-bus channel at fill time).
+    stage_sc: Vec<f32>,
     in_ring: FxRing,
     out_ring: FxRing,
     /// Dry echo filling the startup window until the plugin (plus any
@@ -3370,6 +3390,8 @@ struct RtParts {
     v3_bufs: Option<vst3_host::audio::AudioBuffers>,
     control: Option<vst3_host::realtime::RtControl>,
     out_channels: usize,
+    /// v261: extra input channels fed to a SideChain bus (VST3 only).
+    sc_channels: usize,
     /// v60: factory programs snapshotted at open (empty + -1 = none).
     programs: Vec<String>,
     program0: i32,
@@ -3401,12 +3423,14 @@ fn assemble(
         params_obj: parts.params_obj,
         v3_bufs: parts.v3_bufs,
         v2_out_channels: parts.out_channels,
+        sc_channels: parts.sc_channels,
         seen_gen,
         last,
         stage_l: stage_buf(),
         stage_r: stage_buf(),
         stage_ol: stage_buf(),
         stage_or: stage_buf(),
+        stage_sc: stage_buf(),
         in_ring: FxRing::with_capacity(RING_CAP),
         out_ring: FxRing::with_capacity(RING_CAP),
         echo: FxRing::with_capacity(RING_CAP),
@@ -3702,9 +3726,33 @@ fn open_v3(
     plugin
         .start_processing()
         .map_err(|e| format!("start: {e}"))?;
+    // v261 (card t_4f016777, docs/SIDECHAIN.md § HOST SC BUS): detect a
+    // SideChain INPUT bus (official busType 1) and OPT INTO it — real SC
+    // plugins ship the bus inactive; the key signal must be requested.
+    // Activation happens BEFORE the runner takes the plugin (setup-time
+    // only, like the output-bus activation above). The extra flat
+    // channels sit AFTER the main-bus ones: the vendored crate flattens
+    // bus buffers in bus-index order, so input channels
+    // [out_ch .. out_ch+sc_ch) belong to the SC bus.
+    let mut sc_ch = 0usize;
+    {
+        let types = plugin.audio_input_bus_types();
+        if let Some((idx, &(_, ch))) =
+            types.iter().enumerate().find(|(_, (bt, _))| *bt == 1)
+        {
+            if ch > 0
+                && plugin
+                    .set_bus_active(MediaType::Audio,
+                        BusDirection::Input, idx as i32, true)
+                    .is_ok()
+            {
+                sc_ch = ch as usize;
+            }
+        }
+    }
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
-    let bufs = AudioBuffers::new(out_ch, out_ch, VST_BLOCK, sample_rate as f64);
+    let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
     Ok(assemble(
         plugin_name(path),
         RtParts {
@@ -3715,6 +3763,7 @@ fn open_v3(
             v3_bufs: Some(bufs),
             control: Some(control),
             out_channels: out_ch,
+            sc_channels: sc_ch,
             // v60 gap CLOSED in v66: programs ride IUnitInfo + the
             // program-change parameter (wired via the mirror below).
             programs,
@@ -3898,6 +3947,7 @@ fn open_v2(
             v3_bufs: None,
             control: None,
             out_channels: out_ch,
+            sc_channels: 0, // v261: VST2 has no standardized SC bus model
             programs,
             program0,
             program_param: None,
@@ -4222,13 +4272,20 @@ impl RtStageEntry {
     /// next block on — the DAW never dies with the user's session because a
     /// wine host hiccupped.
     pub fn process(&self, input: &[f32], output: &mut [f32]) {
+        self.process_sc(input, &[], output);
+    }
+
+    /// v261: `process` with a side-chain feed (docs/SIDECHAIN.md § HOST
+    /// SC BUS). `sc` is the mono key aligned to `input`'s block window;
+    /// entries whose open() detected NO side-chain bus ignore it.
+    pub fn process_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         use crate::ffiguard;
         if self.dead.load(Ordering::Relaxed) {
             let n = input.len().min(output.len());
             output[..n].copy_from_slice(&input[..n]);
             return;
         }
-        if let Err(e) = ffiguard::guarded(|| self.process_inner(input, output)) {
+        if let Err(e) = ffiguard::guarded(|| self.process_inner(input, output, sc)) {
             self.dead.store(true, Ordering::Relaxed);
             eprintln!(
                 "[slooper] plugin threw during process (bridge lost?): {e} — \u{201c}{}\u{201d} bypassed; remove and re-add it to restore sound",
@@ -4265,7 +4322,7 @@ impl RtStageEntry {
         }
     }
 
-    fn process_inner(&self, input: &[f32], output: &mut [f32]) {
+    fn process_inner(&self, input: &[f32], output: &mut [f32], sc: &[f32]) {
         // SAFETY: audio-thread-only access to `state` (see `flush`).
         let s = unsafe { &mut *self.state.get() };
         let n = input.len().min(output.len());
@@ -4285,6 +4342,22 @@ impl RtStageEntry {
 
         while s.in_ring.len() >= VST_BLOCK {
             s.in_ring.drain_into(&mut s.stage_l);
+            // v261: stage this block's side-chain window: the sc slice is
+            // aligned to THIS call's input at positions
+            // [abs_fed - n, abs_fed), so the block starting at
+            // abs_processed reads sc[abs_processed - fed_start ..]. Ring
+            // startup (rel < 0) or exhaustion feeds silence — never stale.
+            if s.sc_channels > 0 {
+                let rel = s.abs_processed - (s.abs_fed - n as i64);
+                for (i, v) in s.stage_sc[..VST_BLOCK].iter_mut().enumerate() {
+                    let k = rel + i as i64;
+                    *v = if k >= 0 && (k as usize) < sc.len() {
+                        sc[k as usize]
+                    } else {
+                        0.0
+                    };
+                }
+            }
             s.stage_r.copy_from_slice(&s.stage_l);
             s.stage_ol.fill(0.0);
             s.stage_or.fill(0.0);
@@ -4629,8 +4702,19 @@ impl RtStageEntry {
             Backend::V3(runner) => {
                 let mut ok = false;
                 if let Some(bufs) = s.v3_bufs.as_mut() {
-                    for ch in bufs.inputs.iter_mut() {
-                        ch.copy_from_slice(&s.stage_l);
+                    // v261: with a SideChain bus, input channels are
+                    // [main.. | sc..]: mains keep the historic mono
+                    // fan-out, SC channels take the staged key (mono
+                    // duplicated across the SC bus's channels).
+                    let base = (bufs.inputs.len() - s.sc_channels)
+                        .min(bufs.inputs.len());
+                    for (j, ch) in bufs.inputs.iter_mut().enumerate() {
+                        if j < base {
+                            ch.copy_from_slice(&s.stage_l);
+                        } else {
+                            let n = ch.len().min(VST_BLOCK);
+                            ch.copy_from_slice(&s.stage_sc[..n]);
+                        }
                     }
                     if runner.0.process(bufs).is_ok() && !bufs.outputs.is_empty() {
                         let n = VST_BLOCK;

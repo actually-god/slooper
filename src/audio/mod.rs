@@ -3890,10 +3890,10 @@ unsafe impl Send for ClipEntry {}
 /// a no-op when the track has no insert. Fresh per render PASS (v48: one
 /// continuous chain pass per track over the whole render span; the live
 /// chain is never advanced).
-fn vst_chunk(e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32]) {
+fn vst_chunk(e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32], sc: &[f32]) {
     if let Some(e) = e {
         let src = chunk.to_vec();
-        e.process(&src, chunk);
+        e.process_with_sc(&src, sc, chunk);
     }
 }
 
@@ -4017,7 +4017,14 @@ fn run_chain_over(
             }
             FxKind::Vst(e) => {
                 if let Some(pv) = spawn_entry_private(&**e, sr) {
-                    vst_chunk(Some(pv.as_ref()), buf);
+                    // v261: exports mirror the live SC law — the private
+                    // copy receives this slot's row on its SC bus.
+                    let scol: &[f32] = if slot.sc_srcs != 0 {
+                        slot_sc.get(k).map_or(&[][..], |r| r.as_slice())
+                    } else {
+                        sc
+                    };
+                    vst_chunk(Some(pv.as_ref()), buf, scol);
                 }
             }
         }
@@ -6284,7 +6291,19 @@ impl Proc {
                     }
                 }
                 FxKind::Vst(e) => {
-                    e.process(&buf[..n], &mut tmp[..n]);
+                    // v261 (card t_4f016777, docs/SIDECHAIN.md § HOST SC
+                    // BUS): the LISTEN selection drives the plugin's own
+                    // side-chain input bus — same row law as the scripted
+                    // arm above (own mask -> own row, empty mask -> the
+                    // track-level row). Entries without an SC bus ignore
+                    // the feed (trait default), so this is behavior-
+                    // preserving for everything else.
+                    let scol: &[f32] = if slot.sc_srcs != 0 {
+                        srows.get(k).map_or(&[][..], |r| r.as_slice())
+                    } else {
+                        sc
+                    };
+                    e.process_with_sc(&buf[..n], scol, &mut tmp[..n]);
                     buf[..n].copy_from_slice(&tmp[..n]);
                     buf2[..n].copy_from_slice(&tmp[..n]);
                 }

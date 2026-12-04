@@ -202,29 +202,38 @@ sources; scripts keep their ABI-v2 `process_sc` path untouched, and
 plugins without a SC input behave exactly as before (no bus, no key).
 
 * **VST3.** At open, the audio INPUT bus list is enumerated
-  (`IBusController`); any non-main input bus (subtype `SideCh`) is the
-  side-chain bus. It is activated with `IComponent::activateBus` while
-  the component is stopped, and every processed block routes via
-  `process_buses`: bus 0 = the track row's audio, the SC bus = the
-  slot's key row (mono bus: one channel; stereo bus: the mono key
-  duplicated — balance semantics are meaningless for a mono-downmixed
-  key, documented v99 consequence). The `BusAudioBuffers` frame is built
-  ONCE and reused (no per-block allocation on RT).
-* **CLAP.** FINDING (v260 research): there is no `side-channels`
-  extension in CLAP — neither the vendored 1.2.2 headers nor upstream
-  `main` define one. The canonical mechanism is the **audio-ports**
-  extension: a plugin lists its extra non-main input ports (index 0 is
-  always main), and `clap_process.audio_inputs` is an ARRAY of
-  per-port buffers (1.2.2) mapped by port index. The host scans input
-  ports at instantiate and feeds `audio_inputs[1..]` from the same slot
-  rows (mono port = 1 channel; stereo port = key duplicated).
+  (`IComponent::getBusInfo`; the vendored vst3-host gained a
+  `audio_input_bus_types()` accessor — official `busType 1` =
+  SideChain). The SC bus is activated with `IComponent::activateBus`
+  before the RT runner starts (real SC plugins ship the bus INACTIVE;
+  a host that never opts in never gets a key). Routing stays on the
+  flat `AudioBuffers` frame: input channels are laid out
+  `[main.. | sc..]` in bus-index order — the vendored crate flattens
+  bus buffers in that order — so channels `[out_ch .. out_ch+sc_ch)`
+  carry the slot's key row (mono key duplicated across the SC bus's
+  channels; balance semantics are meaningless for a mono-downmixed
+  key — documented v99 consequence). The frame and its SC staging
+  vector are built ONCE at open (no per-block allocation on RT).
+* **CLAP.** FINDING (v261 research): the CLAP 1.x headers this tree
+  vendors define NO `side-channels` extension — the canonical
+  mechanism is the **audio-ports** extension: a plugin declares its
+  side-chain feed as an extra NON-MAIN input port
+  (`CLAP_AUDIO_PORT_IS_MAIN` absent; main is port 0), and
+  `clap_process.audio_inputs` is an ARRAY of per-port buffers mapped
+  by port index. The host scans input ports at instantiate, keeps the
+  first non-main port as the SC port, and grows its input buffer array
+  to feed `audio_inputs[1]` from the same slot rows (mono key
+  duplicated across the port's channels).
 * **Row law.** The SC buffer fed to a plugin slot is chosen exactly like
   a scripted slot's: `sc_srcs != 0` → the per-slot row; `0` → the track
   row. The offline export mirror feeds the identical rows (export-
   speakers-agreement law).
 * **Test rigs.** Deterministic: compiled-C fixtures
-  (`vendor/clap-headers/fixture/clap_sc_fixture.c`, `vendor/vst3-host`
-  fixture) expose the received SC energy as a param the host reads.
+  (`scripts/porting/v261_sc_vst3_fixture.c` — VST3 with an opt-in
+  SideChain bus + energy observers in the state chunk;
+  `scripts/porting/v261_clap_sc_fixture.c` — CLAP declaring a second
+  non-main input port + hidden probe params `sc_sum`/`sc_blocks`/
+  `blocks`) report the RECEIVED SC energy to the pins.
   Real-world (LOCAL rig only, never bundled): lsp-plugins VST3 (GPL) —
   its compressor/limiter/gate classes carry side-chain input buses.
 
