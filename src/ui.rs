@@ -4819,6 +4819,16 @@ impl App {
                 cells,
                 n,
             )
+        } else if entry.kind() == crate::vsthost::VstKind::Clap {
+            // v259 (card t_de9809a4): CLAP editors on the SOUNDING instance
+            // (the spec hosts the gui on it — no shadow). `has_editor()`
+            // already gates on clap.gui + the embedded windowing api, so
+            // reaching here means the plugin truly has a native window;
+            // a refused handshake still falls back honestly upstream.
+            entry.open_clap_editor(
+                self.sample_rate.max(48_000),
+                &editor_window_title(target, entry.name()),
+            )
         } else {
             entry.open_vst3_editor(
                 self.sample_rate.max(48_000),
@@ -4957,9 +4967,12 @@ impl App {
                 }
                 let pth = std::path::PathBuf::from(&path);
                 let kind = entry.kind();
+                // v259: multi-plugin files (CLAP) need the descriptor id
+                // inside the probe child too.
+                let pid = entry.plugin_id().map(|s| s.to_string());
                 let (tx, rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    let verdict = crate::vsthost::probe_editor(&pth, kind);
+                    let verdict = crate::vsthost::probe_editor(&pth, kind, pid.as_deref());
                     let _ = tx.send(verdict);
                     // v251-wake-ping: verdict landing must wake
                     // poll_editor_probes promptly (1 s backstop only
@@ -22567,6 +22580,14 @@ impl eframe::App for App {
             changed = true;
         }
 
+        // v259 (card t_de9809a4): CLAP editors are MAIN-thread state
+        // machines (JUCE-family gui factories deadlock off-main — see
+        // `vstedit::open_clap_editor`) — pump them here and keep frames
+        // flowing while any is open.
+        crate::vstedit::pump_clap_editors();
+        if crate::vstedit::clap_editors_active() > 0 {
+            ctx.request_repaint();
+        }
         // VST2 editor windows: drop ones the user closed (or whose plugin
         // refused to open), and stale ones whose track swapped plugins —
         // before the held-drop below, so `effEditClose` always precedes
@@ -49144,9 +49165,12 @@ mod tests {
         settle_plugin_drop();
     }
 
-    /// v36 R3: a CLAP instrument has no window of its own, so the track
-    /// GUI button opens the host PARAMETER window (dockable) instead of
-    /// dying silently — and the window says so honestly.
+    /// v36 R3 (AMENDED v259, docs/PLUGINS.md "CLAP plugins"): the track
+    /// GUI button opens the host PARAMETER window (dockable, honest
+    /// wording) for a plugin that ships NO embeddable GUI — a GUI-less
+    /// CLAP descriptor like fixture-sine, or a GUI-less VST3 — instead
+    /// of dying silently. GUI-bearing descriptors open their own window
+    /// (see the v259 pins).
     #[test]
     fn v36_gui_opens_params_for_editorless_synth() {
         let Some(path) = crate::claphost::tests::fixture_clap() else {
@@ -49157,7 +49181,14 @@ mod tests {
             crate::claphost::open(&path, Some("com.slooper.fixture-sine"), 48_000, None, None)
                 .expect("fixture instrument opens");
         use crate::vsthost::StageEntry as _;
-        assert!(!entry.has_editor(), "CLAP has no window of its own (v34)");
+        // v259 AMENDED the v34 "CLAP has no window" doctrine (docs/PLUGINS.md
+        // → "CLAP plugins"): a descriptor WITH clap.gui now opens its own
+        // editor; THIS fixture descriptor (fixture-sine) ships no gui, so
+        // the params-window fallback below is exactly the amended rule.
+        assert!(
+            !entry.has_editor(),
+            "fixture-sine ships no clap.gui \u{2014} honest fallback path (docs PLUGINS.md, v259)"
+        );
         let mut app = headless_app("v36clapgui");
         let ctx = egui::Context::default();
         app.track_synth_inst[0] = Some(std::sync::Arc::new(crate::audio::SynthHandle::Vst(
@@ -66392,11 +66423,12 @@ mod tests {
             Some(i) => &srcs[..i],
             None => srcs,
         };
-        // Helper wiring: 4 call sites (VST2 open, VST3 open, ok echo,
-        // err echo) — a lower bound so a regex drift can't vacuate this.
+        // Helper wiring: 5 call sites (VST2 open, VST3 open, CLAP open
+        // (v259), ok echo, err echo) — a lower bound so a regex drift
+        // can't vacuate this.
         assert_eq!(
             prod.matches("editor_window_title(target, entry.name())").count(),
-            4,
+            5,
             "identity must be composed in exactly the open/echo sites"
         );
         // Echoes (positive polarity).
@@ -85693,6 +85725,56 @@ mod tests {
         assert!(
             !region.contains(concat!(".", "fill(")),
             "monitor frame must not fork its own fill"
+        );
+    }
+
+    /// v259 (card t_de9809a4): the GUI-open dispatcher must route CLAP
+    /// entries through the REAL editor lane (open_clap_editor) exactly
+    /// like the VST2/VST3 arms - the v34 "always the param window"
+    /// doctrine is amended (docs/PLUGINS.md v259 section); the param
+    /// window survives only as the no-gui fallback.
+    #[test]
+    fn v259_ui_routes_clap_to_native_editor() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.rs"));
+        let call = format!("{}{}", "entry.open_", "clap_editor");
+        let mut active = 0;
+        for line in src.lines().filter(|l| l.contains(&call)) {
+            let t = line.trim_start();
+            if t.starts_with("//") || t.starts_with("///") {
+                continue; // comment copy: never counts (W12e trap)
+            }
+            active += 1;
+        }
+        assert!(
+            active >= 1,
+            "plugin_window_open must call the CLAP editor lane on an ACTIVE line"
+        );
+        // The fallback doctrine text must have been re-targeted, not
+        // silently kept: the old unconditional claim is gone.
+        let stale = format!("CLAP hosts no editor {}", "windows");
+        assert!(
+            !src.contains(&stale),
+            "the v34 no-editor doctrine line must be amended with the v259 change, "
+        );
+    }
+
+    /// The shared pump must actually be driven by the app frame, or the
+    /// CLAP editors never create/paint/teardown (the v71 param-pump
+    /// lesson: a pump nobody calls is dead code).
+    #[test]
+    fn v259_app_frame_pumps_clap_editors() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.rs"));
+        let call = format!("{}{}", "pump_c", "lap_editors();");
+        let mut active = false;
+        for line in src.lines().filter(|l| l.contains(&call)) {
+            let t = line.trim_start();
+            if !t.starts_with("//") && !t.starts_with("///") {
+                active = true;
+            }
+        }
+        assert!(
+            active,
+            "App::update must pump the CLAP editor registry every frame"
         );
     }
 }
