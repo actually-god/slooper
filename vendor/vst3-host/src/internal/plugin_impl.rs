@@ -2367,6 +2367,31 @@ impl PluginImpl {
         })
     }
 
+    /// SLOOPER-PATCH (v261, card t_4f016777): every AUDIO INPUT bus's
+    /// official `busType` and channel count, in bus-index order
+    /// (0 = Main, 1 = SideChain — Steinberg BusInfo). A control-thread
+    /// query the host uses to DETECT a side-chain bus and opt into
+    /// activating it (real SC plugins — lsp-plugins, Wave Turner, Surge
+    /// XT — all ship SC buses that are INACTIVE by default; a host that
+    /// never calls activateBus simply never gets a key signal).
+    pub(crate) fn audio_input_bus_types(&self) -> Vec<(i32, i32)> {
+        let mut out = Vec::new();
+        unsafe {
+            let count = self.component.getBusCount(kAudio as i32, kInput as i32);
+            for i in 0..count {
+                let mut info: BusInfo = std::mem::zeroed();
+                if self.component.getBusInfo(kAudio as i32, kInput as i32, i, &mut info)
+                    == kResultOk
+                {
+                    out.push((info.busType, info.channelCount.max(0)));
+                } else {
+                    out.push((0, 0));
+                }
+            }
+        }
+        out
+    }
+
     fn validate_bus_buffers(&self, buffers: &BusAudioBuffers) -> Result<()> {
         let data = self
             .process_data
@@ -2672,6 +2697,12 @@ impl PluginInternal for PluginImpl {
 
     fn audio_bus_layout(&self) -> Result<AudioBusLayout> {
         self.current_audio_bus_layout()
+    }
+
+    // SLOOPER-PATCH (v261): delegate to the inherent accessor (inherent
+    // methods win dot-resolution, so no recursion).
+    fn audio_input_bus_types(&self) -> Vec<(i32, i32)> {
+        self.audio_input_bus_types()
     }
 
     fn process_buses(&mut self, buffers: &mut BusAudioBuffers) -> Result<()> {

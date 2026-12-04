@@ -1436,13 +1436,18 @@ mod tests {
         assert_eq!(back.sc_recv_gain, c.sc_recv_gain, "round-trip exact");
     }
 
-    /// v99 (sc-5): the per-SENDER send level rides the SAME sparse Vec as
-    /// SELF-PAIR entries (`t == s`, provably inert as routes). Additivity
-    /// in BOTH directions: v97-era files (entries WITHOUT the `pan` key)
-    /// load pan = 0.0 = centre = their pre-v99 behavior, and self pairs
-    /// round-trip gain + pan exactly.
+    /// v99 (sc-5) -> v260 (SC-LISTEN) RETARGET (card t_4f016777): the
+    /// SELF-PAIR entries (`t == s`, the retired MIX sender trim — see
+    /// docs/SIDECHAIN.md § v99 RETIRED) remain deserializable ON PURPOSE:
+    /// a bad file quarantines the whole config, so v99-era files must
+    /// keep loading (the entries are then IGNORED at load — runtime law
+    /// pinned in ui::tests::v260_sc_config_selfpair_migration). Additivity
+    /// in BOTH directions stays: v97-era files (entries WITHOUT the `pan`
+    /// key) load pan = 0.0 = centre = their pre-v99 behavior, and self
+    /// pairs round-trip gain + pan exactly (a v99-era file re-saved by an
+    /// old build never blocks a new build from reading it).
     #[test]
-    fn v99_config_send_entry_roundtrip() {
+    fn v260_sc_config_selfpair_deserializes() {
         // v97-era JSON: no `pan` key on either entry -> centre default,
         // gains untouched (the exact byte-string a v97 build wrote).
         let legacy: Config = serde_json::from_str(
