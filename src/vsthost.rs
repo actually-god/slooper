@@ -7174,6 +7174,128 @@ mod tests {
         Some(i32::from_le_bytes(save[28..32].try_into().ok()?))
     }
 
+    // ================= v261 (card t_4f016777): hosted SC bus =================
+
+    fn v261_fixture(name: &str) -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v261")
+            .join(name);
+        assert!(
+            p.is_file(),
+            "v261 fixture missing: {} (run scripts/porting/v261_build_fixtures.sh)",
+            p.display()
+        );
+        p
+    }
+
+    /// Parse the v261 SC fixture's observer payload (its own envelope
+    /// layout: component_len == 32, then [i64 in_sum, i64 sc_sum,
+    /// i64 blocks, i64 sc_blocks] — see v261_sc_vst3_fixture.c).
+    fn v261_state(save: &[u8]) -> Option<(i64, i64, i64, i64)> {
+        if save.len() < 60 || &save[0..16] != b"VST3HOST_STATE\0\0" {
+            return None;
+        }
+        if u32::from_le_bytes(save[20..24].try_into().ok()?) != 32 {
+            return None;
+        }
+        let g = |o: usize| -> Option<i64> {
+            Some(i64::from_le_bytes(save[o..o + 8].try_into().ok()?))
+        };
+        Some((g(28)?, g(36)?, g(44)?, g(52)?))
+    }
+
+    /// The engine seam in one pin: opening a plugin with a SideChain
+    /// bus must (a) OPT INTO the bus (activateBus — otherwise the
+    /// fixture never sees a non-null SC buffer) and (b) route
+    /// `process_with_sc`'s feed there: the fixture echoes IN + 0.5*SC
+    /// sample-exactly, and its state observers count the received key.
+    #[test]
+    fn v261_sc_vst3_bus_activated_and_fed() {
+        let file = if cfg!(windows) { "v261-sc-vst3.dll" } else { "v261-sc-vst3.so" };
+        let load = open(v261_fixture(file).as_path(), VstKind::V3, 48_000, None)
+            .expect("v261 SC fixture opens");
+        let e = &load.entry;
+        let n = VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let sc = vec![0.2f32; n];
+        let mut outp = vec![-999.0f32; n];
+        e.process_with_sc(&inp, &sc, &mut outp);
+        let mut worst = 0f32;
+        for i in 0..n {
+            let want = inp[i] + 0.1; // IN + 0.5 * 0.2
+            worst = worst.max((outp[i] - want).abs());
+        }
+        assert!(worst < 1e-5, "OUT != IN + 0.5*SC per-sample (worst {worst})");
+        let save = e
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry")
+            .save_state()
+            .expect("fixture state save");
+        let (in_sum, sc_sum, blocks, sc_blocks) = v261_state(&save).expect("observer payload");
+        assert!(blocks >= 1 && in_sum > 0, "main bus was fed (blocks {blocks})");
+        assert!(sc_blocks >= 1, "the SC bus saw a NON-ZERO feed — activateBus ran");
+        assert!(sc_sum > 0, "sc_sum {sc_sum}");
+    }
+
+    /// Plain `process` on the SAME SC-capable plugin keeps the historic
+    /// law: every input channel carries the mono signal, the (activated
+    /// but un-fed) SC bus reads silence — the fixture's key observers
+    /// stay at zero and the output is pure echo. Negative control: if
+    /// stage_sc leaked stale or dry audio into the SC channels, sc_sum
+    /// would be non-zero here.
+    #[test]
+    fn v261_sc_vst3_unfed_key_stays_silent() {
+        let file = if cfg!(windows) { "v261-sc-vst3.dll" } else { "v261-sc-vst3.so" };
+        let load = open(v261_fixture(file).as_path(), VstKind::V3, 48_000, None)
+            .expect("v261 SC fixture opens");
+        let e = &load.entry;
+        let n = VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let mut outp = vec![-999.0f32; n];
+        e.process(&inp, &mut outp);
+        let mut worst = 0f32;
+        for i in 0..n {
+            worst = worst.max((outp[i] - inp[i]).abs());
+        }
+        assert!(worst < 1e-5, "un-fed SC must leave a pure echo (worst {worst})");
+        let save = e
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry")
+            .save_state()
+            .expect("fixture state save");
+        let (in_sum, sc_sum, blocks, sc_blocks) = v261_state(&save).expect("observer payload");
+        assert!(blocks >= 1 && in_sum > 0);
+        assert_eq!(sc_blocks, 0, "no key presented");
+        assert_eq!(sc_sum, 0, "SC channels must be exactly silent");
+    }
+
+    /// Entries WITHOUT a side-chain bus (the v66 fixture) must be
+    /// bit-identical through the new seam: `process_with_sc` with a
+    /// screaming key changes nothing (RtStageEntry's process_sc takes
+    /// the sc_channels==0 path; the extra arguments are inert).
+    #[test]
+    fn v261_sc_entry_without_bus_is_unchanged() {
+        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let a = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
+            .expect("v66 fixture A");
+        let b = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
+            .expect("v66 fixture B");
+        let n = VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let sc = vec![4.0f32; n];
+        let mut oa = vec![0.0f32; n];
+        let mut ob = vec![0.0f32; n];
+        a.entry.process(&inp, &mut oa);
+        b.entry.process_with_sc(&inp, &sc, &mut ob);
+        let mut worst = 0f32;
+        for i in 0..n {
+            worst = worst.max((oa[i] - ob[i]).abs());
+        }
+        assert_eq!(worst.to_bits(), 0, "no-SC entry diverged through the seam (worst {worst})");
+    }
+
     /// The host must SEE the program surface: unit-0 list names in order,
     /// the initial program, and the flag that keeps the program-change
     /// cell OUT of the generic knob grid while the mirror still carries
