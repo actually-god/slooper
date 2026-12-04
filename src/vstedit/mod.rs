@@ -788,10 +788,11 @@ mod seam_tests {
                 "{os}: probe_child leaked a plain return — vendor teardown \
                  (sfizz LeakDetector class) would speak before process exit"
             );
+            // v259 added the CLAP refusal exit: 7 zero-exits per twin.
             assert_eq!(
                 body.matches("probe_exit(0)").count(),
-                6,
-                "{os}: probe_exit(0) milestone count drifted (7 exits, one non-zero)"
+                7,
+                "{os}: probe_exit(0) milestone count drifted (8 exits, one non-zero)"
             );
             assert_eq!(
                 body.matches("probe_exit(2)").count(),
@@ -823,26 +824,31 @@ mod seam_tests {
     #[test]
     fn v85_decorate_raises_front_after_proof() {
         let x = code_lines(&twin_path("x11"));
+        // VST2 + VST3 + CLAP decorate = 3, plus the CLAP req_show
+        // re-raise (v259 plugin-driven bring-to-front) = 4.
         assert_eq!(
             x.matches("XRaiseWindow(self.d, self.win)").count(),
-            2,
-            "both decorate fns (VST2 + VST3) must raise the front"
+            4,
+            "all three decorate fns (VST2 + VST3 + CLAP) must raise the front"
         );
+        // v259: declaration + 3 decorate sites + the XEmbed _XEMBED_INFO
+        // write = 5.
         assert_eq!(
             x.matches("XChangeProperty").count(),
-            3,
-            "1 FFI declaration + 2 decorate sites publish _NET_WM_NAME"
+            5,
+            "FFI declaration + all three decorate sites publish _NET_WM_NAME"
         );
         assert_eq!(
             x.matches("c\"_NET_WM_NAME\"").count(),
-            2,
-            "both decorates carry the UTF-8 identity title"
+            3,
+            "all three decorates carry the UTF-8 identity title"
         );
         let w = code_lines(&twin_path("win32"));
+        // 3 decorate raises + the CLAP req_show re-raise (v259) = 4.
         assert_eq!(
             w.matches("SWP_NOMOVE | SWP_NOSIZE").count(),
-            2,
-            "both Win32 decorate fns raise (front-on-open twin parity)"
+            4,
+            "all Win32 decorate fns raise (front-on-open twin parity)"
         );
         assert!(
             w.contains("SetWindowPos"),
@@ -873,7 +879,8 @@ mod seam_tests {
         for os in ["x11", "win32"] {
             let c = code_lines(&twin_path(os));
             assert_eq!(c.matches("pub fn identity(&self) -> &str").count(), 1, "{os}: identity accessor");
-            assert_eq!(c.matches("\n        identity,").count(), 2, "{os}: both constructors set it");
+            // v259: three open paths (VST2, VST3, CLAP) — all carry it.
+            assert_eq!(c.matches("\n        identity,").count(), 3, "{os}: every constructor sets it");
             assert!(c.contains("let identity = title.clone();"), "{os}: handle must keep its own copy (title moves into the GUI-thread closure)");
         }
     }
@@ -1178,23 +1185,26 @@ mod pull_budget_tests {
     fn twin_pull_wiring(os: &str) {
         let path = format!("{}/src/vstedit/{}.rs", env!("CARGO_MANIFEST_DIR"), os);
         let code = code_lines(&path);
-        // Exactly one beat site, and it is the budgeted one.
+        // One beat site PER EDITOR FAMILY, and every one is the budgeted
+        // one (v259 added the CLAP family: Editor3 + EditorClap = 2).
         assert_eq!(
             code.matches(concat!("self.pull", ".beat(self.ncell,")).count(),
-            1,
-            "{os}: the housekeeping param pull must run through PullBudget (single beat site)"
+            2,
+            "{os}: every housekeeping param pull must run through PullBudget"
         );
         assert_eq!(
             code.matches(concat!("pull: super::", "PullBudget::new(),")).count(),
-            1,
-            "{os}: Editor must own a PullBudget cursor"
+            2,
+            "{os}: every editor family must own a PullBudget cursor"
         );
-        // The ONLY naked full pull left is the teardown/persistence
-        // sync — a re-added full-range beat loop is the storm.
+        // The only naked full pulls are the teardown/persistence syncs
+        // (one per editor family — v259 CLAP twin adds the second); a
+        // re-added full-range BEAT loop in the housekeeping path is the
+        // storm this pin exists to catch.
         assert_eq!(
             code.matches("for k in 0..self.ncell").count(),
-            1,
-            "{os}: exactly one full-range pull may survive — teardown persistence"
+            2,
+            "{os}: only teardown-persistence full pulls may survive"
         );
     }
 
@@ -1203,9 +1213,11 @@ mod pull_budget_tests {
         twin_pull_wiring("x11");
         let path = format!("{}/src/vstedit/x11.rs", env!("CARGO_MANIFEST_DIR"));
         let code = code_lines(&path);
+        // One final readback per editor family that uses the cell-sync
+        // helper (VST3 shadow + v259 CLAP = 2).
         assert_eq!(
             code.matches(concat!("self.", "sync_cells();")).count(),
-            1,
+            2,
             "x11: teardown final readback must survive the budget rework"
         );
     }
