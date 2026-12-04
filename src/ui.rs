@@ -86020,6 +86020,11 @@ mod tests {
         );
         // Unfocused + transport OFF + silent: back to the 1 s safety net.
         app.backend.engine.set_transport(false);
+        // v258 CONTRACT CHANGE (retarget, card t_a21b9228): the smooth tier
+        // now outlives the last activity by a decay tail (meter smoothness);
+        // age the tail to "elapsed" instead of sleeping, then the backstop
+        // must return (same pattern as the v251 tail-pin retarget).
+        app.live_tail = Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
         v251_logic_pass(&mut app, &ctx);
         assert_eq!(
             app.paint_tick_ms, 1000,
