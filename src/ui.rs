@@ -30059,8 +30059,8 @@ const MIX_COL_FH_RESERVE: f32 = 180.0; // v204: +22 for the SC row (v197 route-r
 /// taller page pins that axis at offset 0 (negative control).
 const MIX_COL_MIN_H: f32 = MIX_COL_FH_TOP + 56.0 + MIX_COL_FH_RESERVE;
 
-/// v260 (SC-LISTEN): sc_pan_text (v99 send-pan "L40"/"C"/"R40" readout)
-/// was REMOVED together with the sender-side send/pan rows.
+// v260 (SC-LISTEN): sc_pan_text (v99 send-pan "L40"/"C"/"R40" readout)
+// was REMOVED together with the sender-side send/pan rows.
 
 /// v68: screen rects the mix page painted THIS frame (the v63 SeGeom
 /// pattern): pins hit-test exact column rects instead of guessing.
@@ -70061,7 +70061,7 @@ mod tests {
             (app.backend.engine.sc_recv_gain(1, 0) - 0.5).abs() < 1e-6,
             "the v97 pair entry still applies"
         );
-        assert!((app.sc_recv_gain[1 * MAX_LOOPS + 0] - 0.5).abs() < 1e-6, "mirror follows");
+        assert!((app.sc_recv_gain[MAX_LOOPS] - 0.5).abs() < 1e-6, "mirror follows");
         // v99 self pair (t == s == 2): IGNORED — there is no sender table
         // to land on anymore; loading must not fail and must not fabricate
         // a route (the engine send mask stays empty for track 2).
@@ -70082,7 +70082,7 @@ mod tests {
             cfg.sc_recv_gain.iter().any(|r| r.t == 1 && r.s == 0),
             "the v97 per-pair entry persists"
         );
-        assert_eq!(cfg.sc_send.get(0).copied(), Some(4), "listen row round-trips");
+        assert_eq!(cfg.sc_send.first().copied(), Some(4), "listen row round-trips");
         std::env::remove_var("SLOOPER_CONFIG_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }
