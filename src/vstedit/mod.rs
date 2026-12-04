@@ -898,13 +898,14 @@ mod seam_tests {
     #[test]
     #[ignore = "slow-tier: dlopen+desktop"]
     fn v259_real_clap_editor_paints_any_os() {
+        // Env-ONLY: the slow-tier monolith must NOT dlopen a JUCE plugin
+        // (loader contamination deadlocks a later VST2 pin — measured on
+        // both the local box and CI). Explicit opt-in = the evidence run.
         let path = match std::env::var_os("SLOOPER_CLAP_REAL_TEST") {
             Some(p) => std::path::PathBuf::from(p),
             None => {
-                let home = std::env::var("HOME")
-                    .or_else(|_| std::env::var("USERPROFILE"))
-                    .unwrap_or_default();
-                std::path::Path::new(&home).join(".clap").join("CHOWTapeModel.clap")
+                eprintln!("skip: SLOOPER_CLAP_REAL_TEST unset (opt-in evidence pin)");
+                return;
             }
         };
         if !path.is_file() {

@@ -6174,8 +6174,10 @@ mod tests {
             compile_probe_fixture(&dir, "hang", "for(;;){ volatile int k=0; k++; }"),
         )
         .unwrap();
-        // Innocent: the two-plugin CLAP fixture (proves rows AFTER the
-        // killers still land, and multi-descriptor CLAPs survive the pipe).
+        // Innocent: the CLAP fixture (v259 grew it to THREE descriptors —
+        // gain + gui + sine; proves rows AFTER the killers still land,
+        // multi-descriptor CLAPs survive the pipe, and the new gui-bearing
+        // descriptor scans like the others).
         std::fs::copy(&fixture, dir.join("good.clap")).unwrap();
 
         std::env::set_var("SLOOPER_PROBE_TIMEOUT_SECS", "4");
@@ -6198,7 +6200,7 @@ mod tests {
             .collect();
         assert_eq!(
             goods.len(),
-            2,
+            3, // v259: Fixture Gui joined the fixture's descriptor list
             "multi-descriptor CLAP must survive the isolated probe: {found:?}"
         );
         assert!(goods.iter().all(|e| e.error.is_none()));
