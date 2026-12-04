@@ -38182,32 +38182,40 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     .weak(),
                 );
             }
-            // v91 (card t_05002c1e): the internal series stamp — ALWAYS the
-            // last row of the panel, after every section (and even when a
-            // filter hides them all: it is a footer stamp, not a setting).
-            // The public release version shows under the project name in
-            // the top bar, never here; the value reads the single source,
-            // crate::INTERNAL_VERSION (pins v91_* hold both seams).
-            // v217 (card t_e894ae51): the row gained the per-build
-            // provenance stamp (git describe of the checkout, sentinel
-            // `nogit`) — the chain number says the era, the build stamp
-            // says the exact commit (desktop-freshness triage). Pins
-            // v217_* + the updated v91 pin hold the format.
+            // v91 (card t_05002c1e) as AMENDED by v262 (card t_4680e9bf):
+            // the footer stays the LAST block of the panel, after every
+            // section (and even when a filter hides them all — it is a
+            // footer stamp, not a setting). The OLD law "public version
+            // never here; the primary row is the internal chain stamp" is
+            // OVERRIDDEN: users read this footer as THE version, so the
+            // PRIMARY row now shows the public release version from the
+            // single source `env!("CARGO_PKG_VERSION")` (same as the top
+            // bar) plus the v217 build provenance. The frozen chain stamp
+            // is demoted to a clearly-labeled SECONDARY row ("dev chain").
+            // Pins v91_*/v217_* amended to the new format cite this block.
             ui.separator();
             ui.label(
                 RichText::new(format!(
-                    "internal version: {} \u{00b7} build {}",
-                    crate::INTERNAL_VERSION,
+                    "version: v{} \u{00b7} build {}",
+                    env!("CARGO_PKG_VERSION"),
                     crate::BUILD_STAMP
                 ))
-                .weak()
                 .small(),
             )
             .on_hover_text(
-                "Internal development series (docs / PR chain). The public \
-                 release version shows under the project name at the top \
-                 of the window. The build part is the git state this binary \
-                 was compiled from ('nogit' if built without git metadata).",
+                "The release version this binary was built from, plus the \
+                 git state of its checkout ('nogit' if built without git \
+                 metadata). The public version also shows under the \
+                 project name at the top of the window.",
+            );
+            ui.label(
+                RichText::new(format!("dev chain: {}", crate::INTERNAL_VERSION))
+                    .weak()
+                    .small(),
+            )
+            .on_hover_text(
+                "Internal development chain stamp (docs / PR chain) — \
+                 NOT the release version; the row above is authoritative.",
             );
         });
     });
@@ -68404,9 +68412,12 @@ mod tests {
     }
 
     // ---- v91 (card t_05002c1e): version indicators --------------------------
-    // Public version under the project name (CARGO_PKG_VERSION); internal
-    // series stamp as the final row of the settings panel. All painted
-    // text here is ASCII — no glyph-coverage-probe entry needed.
+    // Public version under the project name (CARGO_PKG_VERSION); settings
+    // footer: PRIMARY row = public version + build stamp, SECONDARY
+    // "dev chain" row = the frozen series stamp (v262 override of the
+    // original "internal stamp is the final row; public version never
+    // here"). All painted text here is ASCII — no glyph-coverage-probe
+    // entry needed.
 
     /// All painted `(text, absolute_rect)` pairs of one frame at viewport
     /// height `h` (tall `h` defeats ScrollArea painting cull — v59 lesson).
@@ -68461,24 +68472,25 @@ mod tests {
 
     #[test]
     fn v91_settings_internal_version_footer_row() {
-        // R3: the stamp renders from crate::INTERNAL_VERSION as the LAST
-        // painted row of the settings scroll (tall viewport lays out every
-        // section), and survives a filter that hides every section — then
-        // it sits below even the "nothing matches" dead-end label, proving
-        // it is outside and after the section flow.
+        // R3 as AMENDED by v262 (card t_4680e9bf): the PRIMARY row renders
+        // the public version + build stamp (`want`); the frozen chain
+        // stamp renders as a SECONDARY `dev chain: vNN` row directly below
+        // it. Both sit in the LAST block of the settings scroll (tall
+        // viewport lays out every section) and survive a filter that
+        // hides every section — then they sit below even the "nothing
+        // matches" dead-end label, proving they are outside and after the
+        // section flow. Both `want`s must stay equal to the render format
+        // (the footer rows in the settings page); a drift turns RED here.
         let mut app = headless_app("v91sett");
         let ctx = egui::Context::default();
         app.show_settings = true;
         frame(&mut app, &ctx, vec![]);
-        // v217 (card t_e894ae51): the footer now also carries the per-build
-        // provenance stamp. The single-home + last-row laws are UNCHANGED —
-        // this `want` must stay equal to the render format (the footer row
-        // in the settings page); a format drift turns RED here.
         let want = format!(
-            "internal version: {} \u{00b7} build {}",
-            crate::INTERNAL_VERSION,
+            "version: v{} \u{00b7} build {}",
+            env!("CARGO_PKG_VERSION"),
             crate::BUILD_STAMP
         );
+        let chain = format!("dev chain: {}", crate::INTERNAL_VERSION);
         // v210 (card t_7f56fc97): the bindings section grew by ~35 rows,
         // pushing the footer past the old 2600-px tall scan. Scan taller;
         // the bottom bar rides ~90 px above the frame bottom, so the
@@ -68493,26 +68505,44 @@ mod tests {
         assert!(band.len() > 50, "panel actually painted its sections ({} rows)", band.len());
         let f: Vec<(String, egui::Rect)> =
             band.iter().filter(|(t, _)| t.contains(&want)).cloned().collect();
-        assert_eq!(f.len(), 1, "exactly one internal-version row: {f:?}");
+        assert_eq!(f.len(), 1, "exactly one primary version row: {f:?}");
+        let c: Vec<(String, egui::Rect)> =
+            band.iter().filter(|(t, _)| t.contains(&chain)).cloned().collect();
+        assert_eq!(c.len(), 1, "exactly one secondary dev-chain row: {c:?}");
+        // Footer BLOCK = last block of the panel (v262 two-row layout):
+        // the chain row is the bottom-most painted row and the primary
+        // row sits directly above it.
         let ymax = band.iter().map(|(_, r)| r.max.y).fold(0.0f32, f32::max);
         assert!(
-            (f[0].1.max.y - ymax).abs() < 0.5,
-            "footer is the bottom-most panel row: footer={:?} ymax={ymax}",
-            f[0].1
+            (c[0].1.max.y - ymax).abs() < 0.5,
+            "dev-chain row is the bottom-most panel row: chain={:?} ymax={ymax}",
+            c[0].1
         );
-        // Filter hides every section: the stamp still renders, last.
+        assert!(
+            c[0].1.min.y > f[0].1.max.y && c[0].1.min.y - f[0].1.max.y < 12.0,
+            "primary row directly above the chain row: primary={:?} chain={:?}",
+            f[0].1,
+            c[0].1
+        );
+        // Filter hides every section: both footer rows still render, last.
         app.sett_filter = "zzz".into();
         let dead = painted_text_rect(&ctx, &mut app, "nothing matches")
             .expect("dead-end label paints");
         let foot = painted_text_rect(&ctx, &mut app, &want)
-            .expect("footer renders even with all sections hidden");
+            .expect("primary version row renders even with all sections hidden");
+        let foot2 = painted_text_rect(&ctx, &mut app, &chain)
+            .expect("dev-chain row renders even with all sections hidden");
         assert!(foot.min.y > dead.max.y, "footer below the dead-end label: {dead:?} {foot:?}");
+        assert!(foot2.min.y > foot.max.y, "chain row below the primary row: {foot:?} {foot2:?}");
     }
 
     // ---- v217 (card t_e894ae51): per-build provenance stamp -------------
-    // The frozen chain stamp (v130) says WHICH ERA; BUILD_STAMP (baked by
-    // build.rs, git describe --always --dirty --abbrev=7, sentinel `nogit`)
-    // says WHICH COMMIT. Footer law (v91) unchanged: one row, last row.
+    // BUILD_STAMP (baked by build.rs, git describe --always --dirty
+    // --abbrev=7, sentinel `nogit`) says WHICH COMMIT. v262 (card
+    // t_4680e9bf) relaid the footer: PRIMARY row = public version +
+    // build stamp; SECONDARY row = "dev chain: v130" (the frozen era
+    // stamp). Footer law (v91) amended: two rows, the LAST block of the
+    // panel — the chain row is the bottom-most.
 
     /// Settings-panel band galleys via the v91 tall scan: leftmost 410 px,
     /// below the topbar, above the bottom bar (same geometry v91 uses).
@@ -68527,10 +68557,11 @@ mod tests {
 
     #[test]
     fn v217_build_stamp_renders_in_footer() {
-        // R1/R2: the footer row carries the chain stamp AND the baked
-        // build stamp; and the baked value has a legal shape — the
-        // build.rs fallback path must NEVER produce an empty, padded or
-        // multi-line value ("nogit" is the legal git-absent sentinel).
+        // R1/R2 (amended v262, card t_4680e9bf): the footer's PRIMARY row
+        // carries the PUBLIC version AND the baked build stamp; and the
+        // baked value has a legal shape — the build.rs fallback path must
+        // NEVER produce an empty, padded or multi-line value ("nogit" is
+        // the legal git-absent sentinel).
         let stamp = crate::BUILD_STAMP;
         assert!(!stamp.is_empty(), "build stamp must never be empty");
         assert_eq!(stamp.split_whitespace().count(), 1, "one token: {stamp:?}");
@@ -68540,8 +68571,8 @@ mod tests {
         app.show_settings = true;
         frame(&mut app, &ctx, vec![]);
         let want = format!(
-            "internal version: {} \u{00b7} build {}",
-            crate::INTERNAL_VERSION,
+            "version: v{} \u{00b7} build {}",
+            env!("CARGO_PKG_VERSION"),
             stamp
         );
         let band = v217_footer_band(&mut app, &ctx);
@@ -68550,32 +68581,45 @@ mod tests {
         assert_eq!(
             hits.len(),
             1,
-            "exactly one footer row in the new format: {hits:?}"
+            "exactly one primary footer row in the v262 format: {hits:?}"
         );
     }
 
     #[test]
     fn v217_footer_build_segment_last_row() {
-        // R3: with the build segment added, the v91 law still holds — the
-        // footer is the bottom-most painted row of the settings panel.
+        // R3 as amended v262 (card t_4680e9bf): the last-row law survives
+        // the footer relayout as a LAST-BLOCK law — the build-carrying
+        // primary row plus the secondary chain row end the panel: the
+        // chain row is the bottom-most painted row and the primary row is
+        // its immediate predecessor (above it).
         let mut app = headless_app("v217last");
         let ctx = egui::Context::default();
         app.show_settings = true;
         frame(&mut app, &ctx, vec![]);
         let want = format!(
-            "internal version: {} \u{00b7} build {}",
-            crate::INTERNAL_VERSION,
+            "version: v{} \u{00b7} build {}",
+            env!("CARGO_PKG_VERSION"),
             crate::BUILD_STAMP
         );
+        let chain = format!("dev chain: {}", crate::INTERNAL_VERSION);
         let band = v217_footer_band(&mut app, &ctx);
         let f: Vec<&(String, egui::Rect)> =
             band.iter().filter(|(t, _)| t.contains(&want)).collect();
-        assert_eq!(f.len(), 1, "footer painted exactly once");
+        assert_eq!(f.len(), 1, "primary build row painted exactly once");
+        let c: Vec<&(String, egui::Rect)> =
+            band.iter().filter(|(t, _)| t.contains(&chain)).collect();
+        assert_eq!(c.len(), 1, "chain row painted exactly once");
         let ymax = band.iter().map(|(_, r)| r.max.y).fold(0.0f32, f32::max);
         assert!(
-            (f[0].1.max.y - ymax).abs() < 0.5,
-            "footer is still the bottom-most row: footer={:?} ymax={ymax}",
-            f[0].1
+            (c[0].1.max.y - ymax).abs() < 0.5,
+            "footer block is still the bottom-most row: chain={:?} ymax={ymax}",
+            c[0].1
+        );
+        assert!(
+            f[0].1.max.y < c[0].1.min.y,
+            "build row sits above the chain row: {:?} {:?}",
+            f[0].1,
+            c[0].1
         );
     }
 
@@ -68610,23 +68654,36 @@ mod tests {
 
     #[test]
     fn v91_version_surfaces_do_not_cross_contaminate() {
-        // R4: internal stamp absent from the header surfaces (settings
-        // closed = nothing paints it); with settings OPEN the public
-        // version still exists exactly once — the header galley.
+        // R4 (amended v262, card t_4680e9bf): footer rows are absent
+        // while settings is closed; with settings OPEN (tall scan, so
+        // the footer paints too) the public version appears EXACTLY
+        // twice — the header galley (inside the topbar band) and the
+        // primary footer row (below it) — and the dev-chain row appears
+        // exactly once (settings open only).
         let mut app = headless_app("v91cc");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         assert!(
-            galley_at(&mut app, &ctx, "internal version").is_none(),
-            "internal stamp must not paint while settings is closed"
+            galley_at(&mut app, &ctx, "dev chain").is_none(),
+            "dev-chain row must not paint while settings is closed"
+        );
+        assert!(
+            galley_at(&mut app, &ctx, "\u{00b7} build").is_none(),
+            "primary footer version row must not paint while settings is closed"
         );
         app.show_settings = true;
-        let g = v91_scan(&mut app, &ctx, 853.0);
+        let g = v91_scan(&mut app, &ctx, 3600.0);
         let pubv = format!("v{}", env!("CARGO_PKG_VERSION"));
         let pub_hits: Vec<&(String, egui::Rect)> =
             g.iter().filter(|(t, _)| t.contains(&pubv)).collect();
-        assert_eq!(pub_hits.len(), 1, "public version painted once, header only: {pub_hits:?}");
-        assert!(pub_hits[0].1.max.y < TOPBAR_H, "the lone galley is the header: {:?}", pub_hits[0].1);
+        assert_eq!(pub_hits.len(), 2, "public version painted twice — header + footer: {pub_hits:?}");
+        let head = pub_hits.iter().filter(|(_, r)| r.max.y < TOPBAR_H).count();
+        let foot = pub_hits.iter().filter(|(_, r)| r.center().y > TOPBAR_H).count();
+        assert_eq!(head, 1, "one public-version galley is the header: {pub_hits:?}");
+        assert_eq!(foot, 1, "one public-version galley is the settings footer: {pub_hits:?}");
+        let chain_hits: Vec<&(String, egui::Rect)> =
+            g.iter().filter(|(t, _)| t.contains("dev chain")).collect();
+        assert_eq!(chain_hits.len(), 1, "dev-chain row painted exactly once: {chain_hits:?}");
     }
 
     #[test]
@@ -68635,6 +68692,11 @@ mod tests {
         // Comment lines are stripped first (the v12e needle-survives-
         // in-comment trap), and both needles are concat-split so this
         // pin's own literals can never self-match.
+        // v262 (card t_4680e9bf) AMENDED the settings-block polarity: the
+        // "public version never here" rule (t_05002c1e) is OVERRIDDEN —
+        // the footer's PRIMARY row must read CARGO_PKG_VERSION (prod read
+        // sites: 2 = top_bar + footer). The single-source law itself is
+        // unchanged: only the env! macro may read the public version.
         let strip = |s: &str| -> String {
             s.lines()
                 .filter(|l| !l.trim_start().starts_with("//"))
@@ -68655,7 +68717,10 @@ mod tests {
         let intern = concat!("crate::INTERNAL_", "VERSION");
         assert_eq!(prod.matches(intern).count(), 1, "exactly one internal-version render site in ui.rs prod");
         let pkg = concat!("CARGO_PKG_", "VERSION");
-        assert_eq!(prod.matches(pkg).count(), 1, "exactly one public-version read site in ui.rs prod");
+        // v262: TWO reads now — top_bar AND the settings footer primary
+        // row (see the settings-block asserts below; a THIRD site is a
+        // hardcode risk and goes red).
+        assert_eq!(prod.matches(pkg).count(), 2, "exactly two public-version read sites in ui.rs prod (top_bar + settings footer)");
         assert!(!prod.contains(env!("CARGO_PKG_VERSION")), "public version never hardcoded as a literal in ui.rs prod");
 
         // Header block: public version YES, internal stamp NO.
@@ -68664,14 +68729,21 @@ mod tests {
         assert_eq!(tb.matches(pkg).count(), 1, "top_bar reads the public version");
         assert!(!tb.contains(intern), "top_bar never mentions the internal series");
 
-        // Settings block: internal stamp YES — after EVERY section gate —
-        // and the public version never.
+        // Settings block (AMENDED v262, card t_4680e9bf — replaces
+        // t_05002c1e's "public version never here" polarity): the public
+        // version IS here now, exactly once — the PRIMARY footer row —
+        // and the internal chain stamp only as the labeled SECONDARY
+        // row; both AFTER every section gate (footer block last in source
+        // order, chain row rendered after the primary one).
         let sp0 = prod.find("fn settings_panel(").expect("settings_panel");
         let sp = &prod[sp0..prod.find("fn settings_sect(").expect("settings_sect")];
         let at = sp.find(intern).expect("footer reads the constant");
         let last_sect = sp.rfind("settings_sect(").expect("at least one section gate");
-        assert!(at > last_sect, "internal row is the FINAL row in source order: footer@{at} last-section-gate@{last_sect}");
-        assert!(!sp.contains(pkg), "public version never rendered inside the settings panel");
+        assert!(at > last_sect, "footer block is the FINAL block in source order: footer@{at} last-section-gate@{last_sect}");
+        assert_eq!(sp.matches(pkg).count(), 1, "settings footer reads the public version exactly once (primary row)");
+        let at_pub = sp.find(pkg).expect("public version read in the settings block");
+        assert!(at_pub > last_sect, "primary version row is after every section gate");
+        assert!(at > at_pub, "chain row renders after the primary row (source order): pub@{at_pub} chain@{at}");
     }
 
     /// v89 helper: one zero-input frame; collect thin filled prims —
@@ -69889,6 +69961,11 @@ mod tests {
         // v130 — later passes ship NO bump; per-build freshness moved to
         // BUILD_STAMP (baked by build.rs from git describe), so a footer
         // screenshot still identifies the exact build. Assert BOTH seams.
+        // v262 (card t_4680e9bf): still TRUE. The footer relayout moved
+        // the PUBLIC version into the primary row and demoted the chain
+        // stamp to a secondary "dev chain:" row — the chain number never
+        // presents itself as "the version", so the freeze + single-source
+        // law hold exactly as asserted below.
         let librs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
             .expect("lib.rs");
         assert!(
