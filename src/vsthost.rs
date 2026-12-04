@@ -8871,4 +8871,34 @@ mod tests {
         assert_eq!(pending.len(), 2);
         assert!(deliver.is_empty());
     }
+
+    /// v259 (card t_de9809a4): the probe spawn must carry the CLAP kind
+    /// token (the child's main.rs dispatch arm exists ONLY for tokens it
+    /// parses) and forward the descriptor id for multi-entry bundles.
+    /// Split-literal scan: the pin's own needles must never re-form in
+    /// the source (vacuity law).
+    #[test]
+    fn v259_probe_spawn_carries_clap_token_and_pid() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
+        // The match arm: Clap maps to the CLAP token literal written
+        // split in the source (vacuity law).
+        let joined = format!("{} => \"{}\"", "VstKind::Clap", concat!("CLA", "P"));
+        assert!(
+            src.contains(&joined),
+            "probe_editor must translate VstKind::Clap into the probe token"
+        );
+        let pid_env = format!("SLOOPER_EDITOR_{}", "PROBE_ID");
+        assert!(
+            src.contains(&pid_env),
+            "probe spawn must forward the descriptor id (multi-plugin .clap files)"
+        );
+        // active_call polarity: the mapping must live on an ACTIVE line.
+        for line in src.lines().filter(|l| l.contains(&joined)) {
+            let t = line.trim_start();
+            assert!(
+                !t.starts_with("//") && !t.starts_with("///"),
+                "the Clap token mapping sits on a COMMENT line (inactive)"
+            );
+        }
+    }
 }
