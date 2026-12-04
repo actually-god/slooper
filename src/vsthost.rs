@@ -339,6 +339,19 @@ pub trait StageEntry: Send + Sync {
     ) -> Result<crate::vstedit::EditorWindow, String> {
         Err("this plugin format hosts no editor window".into())
     }
+    /// v259 (card t_de9809a4, amends the v34 CLAP window-less doctrine):
+    /// the plugin's OWN CLAP editor — an embedded native window on the
+    /// SOUNDING instance (see `claphost::GuiCtl`; VST2-style same-instance
+    /// hosting, not a VST3-style shadow). Error for every other format;
+    /// `has_editor()` is the gate the UI checks first (probed once at
+    /// open, lock-free). Same handle contract as `open_vst3_editor`.
+    fn open_clap_editor(
+        &self,
+        _sample_rate: u32,
+        _title: &str,
+    ) -> Result<crate::vstedit::EditorWindow, String> {
+        Err("this plugin format hosts no editor window".into())
+    }
 }
 
 /// v103: per-track pitch-bend range default (semitones, ±). Most hardware
