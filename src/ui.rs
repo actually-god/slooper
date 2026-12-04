@@ -22610,6 +22610,14 @@ impl eframe::App for App {
             changed = true;
         }
 
+        // v259 (card t_de9809a4): CLAP editors are MAIN-thread state
+        // machines (JUCE-family gui factories deadlock off-main — see
+        // `vstedit::open_clap_editor`) — pump them here and keep frames
+        // flowing while any is open.
+        crate::vstedit::pump_clap_editors();
+        if crate::vstedit::clap_editors_active() > 0 {
+            ctx.request_repaint();
+        }
         // VST2 editor windows: drop ones the user closed (or whose plugin
         // refused to open), and stale ones whose track swapped plugins —
         // before the held-drop below, so `effEditClose` always precedes
@@ -85842,6 +85850,56 @@ mod tests {
         assert!(
             !region.contains(concat!(".", "fill(")),
             "monitor frame must not fork its own fill"
+        );
+    }
+
+    /// v259 (card t_de9809a4): the GUI-open dispatcher must route CLAP
+    /// entries through the REAL editor lane (open_clap_editor) exactly
+    /// like the VST2/VST3 arms - the v34 "always the param window"
+    /// doctrine is amended (docs/PLUGINS.md v259 section); the param
+    /// window survives only as the no-gui fallback.
+    #[test]
+    fn v259_ui_routes_clap_to_native_editor() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.rs"));
+        let call = format!("{}{}", "entry.open_", "clap_editor");
+        let mut active = 0;
+        for line in src.lines().filter(|l| l.contains(&call)) {
+            let t = line.trim_start();
+            if t.starts_with("//") || t.starts_with("///") {
+                continue; // comment copy: never counts (W12e trap)
+            }
+            active += 1;
+        }
+        assert!(
+            active >= 1,
+            "plugin_window_open must call the CLAP editor lane on an ACTIVE line"
+        );
+        // The fallback doctrine text must have been re-targeted, not
+        // silently kept: the old unconditional claim is gone.
+        let stale = format!("CLAP hosts no editor {}", "windows");
+        assert!(
+            !src.contains(&stale),
+            "the v34 no-editor doctrine line must be amended with the v259 change, "
+        );
+    }
+
+    /// The shared pump must actually be driven by the app frame, or the
+    /// CLAP editors never create/paint/teardown (the v71 param-pump
+    /// lesson: a pump nobody calls is dead code).
+    #[test]
+    fn v259_app_frame_pumps_clap_editors() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.rs"));
+        let call = format!("{}{}", "pump_c", "lap_editors();");
+        let mut active = false;
+        for line in src.lines().filter(|l| l.contains(&call)) {
+            let t = line.trim_start();
+            if !t.starts_with("//") && !t.starts_with("///") {
+                active = true;
+            }
+        }
+        assert!(
+            active,
+            "App::update must pump the CLAP editor registry every frame"
         );
     }
 }

@@ -74,6 +74,7 @@ typedef struct fixture_plugin {
    bool     gui_created;
    bool     gui_shown;
    bool     gui_req_sent;   // host_gui request_resize trigger fired
+   bool     close_reported; // v259: host_gui closed trigger fired
    uint32_t gui_w, gui_h;   // current size (default 320x200)
 #ifdef __linux__
    void           *gui_dpy; // Display* — own connection, child at set_parent
@@ -177,6 +178,21 @@ static void fx_apply_param(const clap_plugin_t *p, const clap_event_param_value_
          gui_log(f, buf);
       } else {
          gui_log(f, "host-request-resize NO-SINK");
+      }
+   }
+   else if (v->param_id == 9 && f->is_gui && v->value >= 0.5 && !f->close_reported) {
+      // v259: deterministic plugin-side close — call the host's
+      // clap_host_gui::closed (was_destroyed = false: the HOST still
+      // owns the gui here; the pump must hide+destroy exactly once).
+      f->close_reported = true;
+      const clap_host_gui_t *hg = NULL;
+      if (f->host && f->host->get_extension)
+         hg = (const clap_host_gui_t *)f->host->get_extension(f->host, CLAP_EXT_GUI);
+      if (hg && hg->closed) {
+         hg->closed(f->host, false);
+         gui_log(f, "host-close 1");
+      } else {
+         gui_log(f, "host-close NO-SINK");
       }
    }
    else if (v->param_id == 3 && !f->is_gui && v->value >= 0.5 && !f->load_armed) {
@@ -298,7 +314,7 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
 
 //////////////////////////  params  ///////////////////////////////////////
 
-#define PARAM_COUNT 8 /* +5 hidden probe params (v103 x2, v104 x3) */
+#define PARAM_COUNT 9 /* +5 hidden probe params (v103 x2, v104 x3) + v259 fixclose */
 
 static uint32_t pm_count(const clap_plugin_t *p) { (void)p; return PARAM_COUNT; }
 
@@ -345,11 +361,17 @@ static bool pm_get_info(const clap_plugin_t *p, uint32_t idx, clap_param_info_t 
      snprintf(info->name, CLAP_NAME_SIZE, "%s", "probe-poly-n");
      info->min_value = 0.0; info->max_value = 4095.0; info->default_value = 0.0;
      info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
-   } else {
+   } else if (idx == 7) {
      info->id = 8;
      snprintf(info->name, CLAP_NAME_SIZE, "%s", "probe-poly-p");
      info->min_value = 0.0; info->max_value = 127.0; info->default_value = 0.0;
      info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
+   } else {
+     // v259 (card t_de9809a4): "close the gui" trigger for the closed()
+     // pump pin (gui descriptor only).
+     info->id = 9;
+     snprintf(info->name, CLAP_NAME_SIZE, "%s", "fixclose");
+     info->min_value = 0.0; info->max_value = 1.0; info->default_value = 0.0;
    }
    return true;
 }
@@ -364,6 +386,7 @@ static bool pm_get_value(const clap_plugin_t *p, clap_id id, double *out) {
    if (id == 6) { *out = (double)f->poly_msgs; return true; }
    if (id == 7) { *out = (double)((f->poly_ch << 8) | f->poly_note); return true; }
    if (id == 8) { *out = (double)f->poly_press; return true; }
+   if (id == 9) { *out = f->close_reported ? 1.0 : 0.0; return true; }
    return false;
 }
 

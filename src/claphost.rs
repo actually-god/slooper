@@ -774,9 +774,11 @@ pub(crate) struct GuiSlot {
     pub req_resize: AtomicU64,
     pub req_show: AtomicBool,
     pub req_hide: AtomicBool,
-    /// `closed(was_destroyed)` from the plugin — its gui is gone or
-    /// asked to close: the pump tears the container down.
-    pub closed: AtomicBool,
+    /// `closed(was_destroyed)` from the plugin. 0 = none, 1 = asked to
+    /// close (host still owns the gui: pump must hide()+destroy()),
+    /// 2 = the plugin ALREADY destroyed it (pump must NOT call destroy
+    /// again — the double-destroy class that kills JUCE editors).
+    pub closed: AtomicU8,
     /// `resize_hints_changed`: the pump re-queries `get_resize_hints`.
     pub hints_dirty: AtomicBool,
 }
@@ -861,10 +863,12 @@ unsafe extern "C-unwind" fn host_gui_request_hide(host: *const ffi::ClapHost) ->
     })
 }
 
-unsafe extern "C-unwind" fn host_gui_closed(host: *const ffi::ClapHost, _was_destroyed: bool) {
+unsafe extern "C-unwind" fn host_gui_closed(host: *const ffi::ClapHost, was_destroyed: bool) {
     host_cb_guard(|| {
         if let Some(slot) = unsafe { host_slot_of(host) } {
-            slot.gui.closed.store(true, Ordering::SeqCst);
+            slot.gui
+                .closed
+                .store(if was_destroyed { 2 } else { 1 }, Ordering::SeqCst);
         }
     })
 }
@@ -3092,10 +3096,10 @@ pub(crate) mod tests {
 
     fn fixture_entry(which: &str) -> std::sync::Arc<ClapStageEntry> {
         let p = fixture_clap().expect("fixture compiled");
-        let id = if which == "gain" {
-            "com.slooper.fixture-gain"
-        } else {
-            "com.slooper.fixture-sine"
+        let id = match which {
+            "gain" => "com.slooper.fixture-gain",
+            "gui" => "com.slooper.fixture-gui",
+            _ => "com.slooper.fixture-sine",
         };
         // (open/probe/chunk lock the loader internally — this mutex is
         //  NOT reentrant; taking it here too would self-deadlock.)
@@ -4263,4 +4267,27 @@ pub(crate) mod tests {
             );
         }
     }
+
+    // ---- v259 (card t_de9809a4): CLAP gui factory hosting ----
+
+    /// The v34 "window-less CLAP" doctrine is AMENDED (docs/PLUGINS.md
+    /// v259 section): a CLAP exposing `clap_plugin.gui` NOW has an
+    /// editor. The gate must say yes ONLY for gui-bearing descriptors.
+    #[test]
+    fn v259_clap_gui_descriptor_has_editor() {
+        let gui = fixture_entry("gui");
+        assert!(
+            gui.has_editor(),
+            "fixture-gui exports the clap_plugin.gui descriptor - has_editor              must be true (v259 amendment of the v34 window-less rule)"
+        );
+        // Negative polarity: the same factory without the extension.
+        for kind in ["gain", "sine"] {
+            let e = fixture_entry(kind);
+            assert!(
+                !e.has_editor(),
+                "{kind} carries no gui descriptor - has_editor must stay false                  (the fallback param window depends on this)"
+            );
+        }
+    }
+
 }
