@@ -220,6 +220,23 @@ impl PullBudget {
     }
 }
 
+/// v263 (card t_b71497b9): the CLAP embed-refusal LAW, one home for both
+/// twins. A `show()` returning `false` right after a SUCCESSFUL
+/// `set_parent()` is a plugin-side lie, not a refusal: the nice-plug 0.1.10
+/// CLAP wrapper (Bus-Channel-Strip and the whole vizia/baseview plugin
+/// class) embeds AND maps its window inside `set_parent` (their
+/// `ext_gui_show` is hardcoded `false` — "wouldn't make any sense for
+/// embedded editors", their TODO) which contradicts clap `ext/gui.h`
+/// step 12: the embedded flow still ends with `show()`. Refusing on that
+/// verdict destroys a fully-mapped, painting editor. Only a failed
+/// `set_parent` is a refusal; a lying `show()` falls through to the Verify
+/// phase, which retires honestly when NO live child window or painted
+/// pixel appears within VERIFY_PATIENCE (the existing both-OS watchdog).
+pub(crate) fn clap_embed_refused(parented: bool, shown: bool) -> bool {
+    let _ = shown;
+    !parented
+}
+
 // ------------------------------------------------------------------ seam
 //
 // Source-consistency pins for the twin split (slooper-dev standing order:
@@ -882,6 +899,58 @@ mod seam_tests {
             // v259: three open paths (VST2, VST3, CLAP) — all carry it.
             assert_eq!(c.matches("\n        identity,").count(), 3, "{os}: every constructor sets it");
             assert!(c.contains("let identity = title.clone();"), "{os}: handle must keep its own copy (title moves into the GUI-thread closure)");
+        }
+    }
+
+    /// v263 (card t_b71497b9): the CLAP embed-refusal law — truth table.
+    /// A `show()` that lies (`false`) after a SUCCESSFUL `set_parent()` is
+    /// the nice-plug/vizia plugin-class signature (ext_gui_show hardcoded
+    /// false; the editor is already embedded AND mapped); it must NOT
+    /// refuse — the Verify watchdog owns that verdict. Only a failed
+    /// `set_parent` refuses outright.
+    #[test]
+    fn v263_clap_embed_refusal_law() {
+        assert!(!super::clap_embed_refused(true, true), "normal embed must proceed");
+        assert!(
+            !super::clap_embed_refused(true, false),
+            "lying show() after a live embed must NOT refuse (v263: destroys a mapped, painting editor otherwise)"
+        );
+        assert!(
+            super::clap_embed_refused(false, true),
+            "failed set_parent still refuses (honest-fallback doctrine)"
+        );
+        assert!(
+            super::clap_embed_refused(false, false),
+            "failed set_parent still refuses (honest-fallback doctrine)"
+        );
+    }
+
+    /// v263 (card t_b71497b9): BOTH twins' `make_editor_clap` must gate the
+    /// refusal through the shared law — the lying-show class is cross-OS,
+    /// and a twin drifting back to the raw `!parented || !shown` gate must
+    /// go red on the SAME scan on either OS (runs in the windows-native
+    /// lane too). `code_lines` strips `//` lines, so a commented-out call
+    /// site cannot satisfy this pin.
+    #[test]
+    fn v263_clap_twins_gate_refusal_through_law() {
+        for os in ["x11", "win32"] {
+            let code = code_lines(&twin_path(os));
+            let body = code
+                .split("fn make_editor_clap")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{os} twin has no make_editor_clap"))
+                .split("\n}")
+                .next()
+                .unwrap_or("");
+            assert!(!body.is_empty(), "{os}: empty make_editor_clap body extract");
+            assert!(
+                body.contains("super::clap_embed_refused(parented, shown)"),
+                "{os} twin: refusal gate is not wired to the shared law"
+            );
+            assert!(
+                !body.contains("!parented || !shown"),
+                "{os} twin: raw shown-gate regression (v263 law bypassed)"
+            );
         }
     }
 }
