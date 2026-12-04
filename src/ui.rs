@@ -85982,13 +85982,18 @@ mod tests {
     #[test]
     fn v258_rt_bump_source_pin() {
         let src = include_str!("audio/mod.rs");
+        // RT-specific access path only (`self.engine.audio_activity…`
+        // from Proc): the bare `self.audio_activity…` form is ALSO the
+        // test-seam body (self = Engine) and would satisfy this pin
+        // vacuously — the v23 "unique call-site marker" trap, re-armed
+        // against my own seam by the S4 sabotage run.
         let hits: usize = src
             .lines()
             .filter(|l| {
                 let t = l.trim_start();
                 !t.starts_with("//")
                     && !t.starts_with("///")
-                    && l.contains("audio_activity.fetch_add(1")
+                    && l.contains("engine.audio_activity.fetch_add(1")
             })
             .count();
         assert!(
