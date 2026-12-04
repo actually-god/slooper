@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::vsthost::Vst2Handle;
+use super::ClapEditorReq;
 
 // ------------------------------------------------------------------ xlib FFI
 #[repr(C)]
@@ -853,6 +854,7 @@ thread_local! {
 /// editors get `service_run_loop` (same 30 ms cadence both expect).
 pub fn pump_editors() {
     pump_vst3_editors();
+    pump_clap_editors();
     REG.with(|reg| {
         let mut eds = reg.borrow_mut();
         for e in eds.iter_mut() {
@@ -2295,7 +2297,7 @@ unsafe fn make_editor_clap(req: ClapEditorReq, shared: Shared) -> Option<EditorC
         req.gui.get_size().unwrap_or((640, 420))
     };
     let (w0, h0) = (w0.max(8) as i32, h0.max(8) as i32);
-    XResizeWindow(d, win, w0 as u32, h0 as u32);
+    XResizeWindow(d, win, w0, h0);
     shared.width.store(w0, Ordering::SeqCst);
     shared.height.store(h0, Ordering::SeqCst);
     let mut e = EditorClap {
@@ -2451,7 +2453,7 @@ impl EditorClap {
                                 self.fixed = Some((w as i32, h as i32));
                                 lock_wm_size(self.d, self.win, Some((w as i32, h as i32)));
                             }
-                            XResizeWindow(self.d, self.win, w, h);
+                            XResizeWindow(self.d, self.win, w as c_int, h as c_int);
                             self.shared.width.store(w as i32, Ordering::SeqCst);
                             self.shared.height.store(h as i32, Ordering::SeqCst);
                         }
@@ -2528,7 +2530,7 @@ impl EditorClap {
                                 self.shared.height.store(h, Ordering::SeqCst);
                                 if (w, h) != *last_size {
                                     *last_size = (w, h);
-                                    XResizeWindow(self.d, self.win, w as u32, h as u32);
+                                    XResizeWindow(self.d, self.win, w, h);
                                     if self.fixed.is_some() {
                                         self.fixed = Some((w, h));
                                         lock_wm_size(self.d, self.win, Some((w, h)));
@@ -2651,6 +2653,18 @@ pub fn open_clap_editor(req: ClapEditorReq) -> Result<EditorWindow, String> {
     let shared = Shared::new();
     let identity = req.title.clone(); // v85 naming rule
     let path_h = req.path.clone();
+    // Snapshot the shared flags BEFORE the closure takes ownership of
+    // `shared` (the handle-side mirror of the pump-thread state).
+    let (h_stop, h_closed, h_failed) =
+        (shared.stop.clone(), shared.closed.clone(), shared.open_failed.clone());
+    let (h_painted, h_children, h_width, h_height, h_xid) = (
+        shared.painted.clone(),
+        shared.children.clone(),
+        shared.width.clone(),
+        shared.height.clone(),
+        shared.xid.clone(),
+    );
+    let (h_state, h_params) = (shared.state.clone(), shared.params.clone());
     crate::vsthost::on_gui_thread(move || {
         REG4.with(|reg| {
             // SAFETY: runs on the GUI thread, the sole owner of all
@@ -2663,16 +2677,16 @@ pub fn open_clap_editor(req: ClapEditorReq) -> Result<EditorWindow, String> {
     Ok(EditorWindow {
         path: path_h,
         identity,
-        stop: shared.stop.clone(),
-        closed: shared.closed.clone(),
-        open_failed: shared.open_failed.clone(),
-        painted: shared.painted.clone(),
-        children: shared.children.clone(),
-        width: shared.width.clone(),
-        height: shared.height.clone(),
-        xid: shared.xid.clone(),
-        state: shared.state.clone(),
-        params: shared.params.clone(),
+        stop: h_stop,
+        closed: h_closed,
+        open_failed: h_failed,
+        painted: h_painted,
+        children: h_children,
+        width: h_width,
+        height: h_height,
+        xid: h_xid,
+        state: h_state,
+        params: h_params,
     })
 }
 
@@ -2724,10 +2738,12 @@ pub fn probe_child(spec: &str) -> i32 {
     let Ok(path) = std::env::var("SLOOPER_EDITOR_PROBE_PATH") else {
         probe_exit(0);
     };
-    let kind = if spec == "V3" {
-        crate::vsthost::VstKind::V3
-    } else {
-        crate::vsthost::VstKind::V2
+    let kind = match spec {
+        "V3" => crate::vsthost::VstKind::V3,
+        // v259 (card t_de9809a4): CLAP boot-probe — the parent passes the
+        // descriptor id through SLOOPER_EDITOR_PROBE_ID (multi-plugin files).
+        "CLAP" => crate::vsthost::VstKind::Clap,
+        _ => crate::vsthost::VstKind::V2,
     };
     if !x11_available() {
         probe_exit(0); // nothing testable; parent only probes with DISPLAY set
@@ -2737,7 +2753,10 @@ pub fn probe_child(spec: &str) -> i32 {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let load = match crate::vsthost::open(path, kind, 48_000, None) {
+    let pid = std::env::var("SLOOPER_EDITOR_PROBE_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let load = match crate::vsthost::open_pid(path, kind, pid.as_deref(), 48_000, None, None) {
         Ok(l) => l,
         // Load failure is NOT an editor verdict (parent maps 2 → Safe).
         Err(_) => probe_exit(2),
@@ -2756,6 +2775,13 @@ pub fn probe_child(spec: &str) -> i32 {
         ) {
             Ok(w) => w,
             // Honest refusal: the app path reports it.
+            Err(_) => probe_exit(0),
+        }
+    } else if kind == crate::vsthost::VstKind::Clap {
+        // v259: the sounding instance is already live (CLAP hosts the gui
+        // on it); the shared-envelope probe flow is otherwise identical.
+        match entry.open_clap_editor(48_000, entry.name()) {
+            Ok(w) => w,
             Err(_) => probe_exit(0),
         }
     } else {
