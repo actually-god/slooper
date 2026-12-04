@@ -85025,10 +85025,12 @@ mod tests {
         assert!(bpos < first_loop, "the set must be built before the note loops");
         // 13 per-frame+per-event contains sites existed; the 2 paint sites became
         // set reads — the 11 PER-EVENT linear sites must survive verbatim.
+        // v265 (card t_0dc36e26) adds a 12th: the curve-dot selection prune
+        // reads sel_notes membership once per event, same per-event idiom.
         assert_eq!(
             prod.matches(concat!("roll.sel_notes.", "contains(")).count(),
-            11,
-            "the per-event linear sites survive as-is (13 minus the 2 paint loops)"
+            12,
+            "the per-event linear sites survive as-is (13 minus the 2 paint loops, plus v265's prune)"
         );
     }
 
