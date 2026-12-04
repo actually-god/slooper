@@ -43,9 +43,10 @@ static sc_plugin_t *selfp(const clap_plugin_t *p) { return (sc_plugin_t *)p->plu
 static bool fx_init(const clap_plugin_t *p) { (void)p; return true; }
 static void fx_destroy(const clap_plugin_t *p) { free(selfp(p)); }
 
-static bool fx_activate(const clap_plugin_t *p, const clap_audio_format_t *format) {
+static bool fx_activate(const clap_plugin_t *p, double sr, uint32_t lo, uint32_t hi) {
    sc_plugin_t *f = selfp(p);
-   f->sample_rate = format ? format->sample_rate : 44100.0;
+   (void)lo; (void)hi;
+   f->sample_rate = sr > 1.0 ? sr : 44100.0;
    f->active = true;
    return true;
 }
@@ -147,61 +148,64 @@ static bool pm_get_info(const clap_plugin_t *p, uint32_t idx, clap_param_info_t 
    (void)p;
    if (!info || idx > 3) return false;
    memset(info, 0, sizeof(*info));
-   info->cookie = idx;
+   info->cookie = (void *)(uintptr_t)idx;
    switch (idx) {
    case 0:
       info->id = 1;
-      snprintf(info->name, CLAP_PARAM_NAME_SIZE, "mode");
+      snprintf(info->name, CLAP_NAME_SIZE, "mode");
       info->flags = CLAP_PARAM_IS_AUTOMATABLE;
       info->min_value = 0.0; info->max_value = 1.0;
       return true;
    case 1:
       info->id = 10;
-      snprintf(info->name, CLAP_PARAM_NAME_SIZE, "sc_sum");
+      snprintf(info->name, CLAP_NAME_SIZE, "sc_sum");
       info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
       info->min_value = 0.0; info->max_value = 1e30;
       return true;
    case 2:
       info->id = 11;
-      snprintf(info->name, CLAP_PARAM_NAME_SIZE, "sc_blocks");
+      snprintf(info->name, CLAP_NAME_SIZE, "sc_blocks");
       info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
       info->min_value = 0; info->max_value = 1e30;
       return true;
    default:
       info->id = 12;
-      snprintf(info->name, CLAP_PARAM_NAME_SIZE, "blocks");
+      snprintf(info->name, CLAP_NAME_SIZE, "blocks");
       info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
       info->min_value = 0; info->max_value = 1e30;
       return true;
    }
 }
 
-static double pm_get_value(const clap_plugin_t *p, clap_id id) {
+static bool pm_get_value(const clap_plugin_t *p, clap_id id, double *value) {
    sc_plugin_t *f = selfp(p);
+   if (!value) return false;
    switch (id) {
-   case 1:  return 0.5;
-   case 10: return f->sc_sum;
-   case 11: return (double)f->sc_blocks;
-   case 12: return (double)f->blocks;
-   default: return 0.0;
+   case 1:  *value = 0.5; return true;
+   case 10: *value = f->sc_sum; return true;
+   case 11: *value = (double)f->sc_blocks; return true;
+   case 12: *value = (double)f->blocks; return true;
+   default: *value = 0.0; return false;
    }
 }
-static bool pm_value_to_text(const clap_plugin_t *p, clap_id id, double v, char *out, size_t out_size) {
-   (void)p;
-   return snprintf(out, out_size, "%g", v) > 0;
-}
-static bool pm_text_to_value(const clap_plugin_t *p, clap_id id, const char *text, double *out) {
+static bool pm_value_to_text(const clap_plugin_t *p, clap_id id, double value, char *out, uint32_t out_size) {
    (void)p; (void)id;
-   if (!text || !out) return false;
-   *out = atof(text);
+   return snprintf(out, out_size, "%g", value) > 0;
+}
+static bool pm_text_to_value(const clap_plugin_t *p, clap_id id, const char *text, double *value) {
+   (void)p; (void)id;
+   if (!text || !value) return false;
+   *value = atof(text);
    return true;
 }
-static const void *pm_get_mod(const clap_plugin_t *p, uint32_t idx) { (void)p; (void)idx; return NULL; }
+static void pm_flush(const clap_plugin_t *p, const clap_input_events_t *in, const clap_output_events_t *out) {
+   (void)p; (void)in; (void)out;
+}
 
 static const clap_plugin_params_t s_params = {
    .count = pm_count, .get_info = pm_get_info, .get_value = pm_get_value,
    .value_to_text = pm_value_to_text, .text_to_value = pm_text_to_value,
-   .get_modulation = pm_get_mod,
+   .flush = pm_flush,
 };
 
 //////////////////////////  dispatch + factory  ///////////////////////////
