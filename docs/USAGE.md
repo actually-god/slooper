@@ -738,11 +738,11 @@ stdout), so you can verify a controller before binding anything.
 **Binding**: Settings → **MIDI + KEYBOARD BINDINGS** (search `bindings`) →
 click an action's cell (it turns blue, *listening…*) → send a
 **Note On/Off, CC, or Program Change**. The
-first message of the matching kind becomes the binding. Velocity / CC value
-is ignored for trigger actions — the per-track **volume / gain / pan
-(knob)** bindings act on the value (0–127) and support the **three-step
-axis calibration** wizard (lock min, lock max; backwards travel is inverted
-automatically).
+first message of the matching kind becomes the binding. Every app-global
+action is a trigger, so velocity / CC value is ignored — continuous
+values (track volume / gain / pan) bind in the per-project **MIDI
+bindings** window below, where the **three-step axis calibration** wizard
+lives (lock min, lock max; backwards travel is inverted automatically).
 
 **All bindable actions**: per-track **record**, **MIDI record (MREC)**,
 **clear**, **play gate** (×16 each), track select 1–16, select next/prev
@@ -829,20 +829,21 @@ pan → output buses`. The same chain runs during export renders.
 
 ### Sidechain sends
 
-Any track's effect chain can be **keyed by any other track**: open the
-chain window and tick the keying tracks in the **Sidechain in** picker
-(a track never keys itself). Each routed chip carries a per-send
-**level slider** (0–200 %) so several keys mix into one detector —
-e.g. 50 % kick + 100 % bass. On the [mix page](#the-mix-page-f9), every
-column also carries sender-side **send** and **s-pan** rows that shape
-the key this track sends to *all* of its targets. The key is tapped
-**after** the sender's gain and pan but **before** its volume fader and
-mutes: muting or fading a sender silences its audio and never its duck.
-Routing and levels persist with the project, and live and export duck
-identically. Keys currently reach scripted effects — the bundled
-**Sidechain Compressor** is the ready-made consumer; hosted plugins
-don't see the key yet. Full tap semantics and the script ABI:
-[SIDECHAIN.md](SIDECHAIN.md).
+Any track's effect chain can be **keyed by any other track**, from the
+mixer: every mixer strip and MIX-page column carries an **`SC`** popup
+beside `Route` — click to toggle a keying track, Shift+click turns a run
+on, `none` clears them all (a track never keys itself). Each routed
+source row carries its own **receive level** so several keys mix into
+one detector — e.g. 50 % kick + 100 % bass. Individual effects can
+override the track's list: their chain row carries its own `SC` button
+for what THAT effect listens to alone, with `track row` to hand it back
+to the track's list. The key is tapped **after** the sender's gain and
+pan but **before** — and fully independent of — its volume fader, its
+mutes and solo: muting or fading a sender silences its audio and never
+its duck. Keys reach scripted effects and hosted plugins that expose a
+side-chain input (VST3/CLAP). Routing and levels persist with the
+project, and live and export duck identically. Full tap semantics and
+the script ABI: [SIDECHAIN.md](SIDECHAIN.md).
 
 **Writing effects**: one standalone Rust file dropped into the effects
 folder — copy `template.rs` (also in [`../effects/`](../effects)), rename,

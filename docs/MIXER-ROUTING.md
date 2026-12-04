@@ -1,8 +1,11 @@
 # Mixer routing graph — design (MIX-RT-0)
 
-Status: **accepted design; binding** for MIX-RT-1 (engine, t_06f3524b),
-MIX-RT-2 (mixer UI, t_ccd5ffbe), MIX-SC-1 (per-effect sidechain sources,
-t_55f6e149) and the SC-2 UI contract (t_fa57df56). Filed by feature-creator
+Status: **IMPLEMENTED (series closed)** — MIX-RT-1 v186 (engine),
+MIX-RT-2 v197 (mixer UI), MIX-SC-1 v189 (per-effect sidechain sources),
+MIX-SC-2 v204 (mixer-native SC UI), MIX-SC-3 v207 (per-instance sweep);
+the sidechain half was later revised by v260 (LISTEN-ONLY model — see
+SIDECHAIN.md). The sections below stay the binding law for the shipped
+code. Filed by feature-creator
 2026-11-28 from the user's request: *"every track rewirable to as many
 destinations as it likes, and sidechain listening decoupled from routing."*
 
