@@ -2477,6 +2477,11 @@ pub struct App {
     /// reads them at the START of the next frame so bending a node
     /// happens before any ScrollArea can eat the wheel.
     auto_node_pts: Vec<(usize, usize, egui::Pos2)>,
+    /// v264 (card t_0dc36e26): manager-window twin of `auto_node_pts` —
+    /// screen dots of the EDIT BUFFER's nodes (node index, pos), painted
+    /// by `auto_inner`; the same wheel router bends the selected node's
+    /// curvature (hover, or while the node is held mid-drag).
+    auto_edit_pts: Vec<(usize, egui::Pos2)>,
     /// v34 R13: press point of a strip press that started no gesture; a
     /// release within a few px of it counts as a clip-body CLICK (egui's
     /// clicked() is dead after the container's dragged() ran — the repo's
@@ -3517,6 +3522,7 @@ impl App {
             kit_drop_rects: Vec::new(),
             auto_node: None,
             auto_node_pts: Vec::new(),
+            auto_edit_pts: Vec::new(),
             params_preset_name: String::new(),
             params_presets: Vec::new(),
             params_presets_for: String::new(),
@@ -12354,7 +12360,7 @@ impl App {
                     }
                     ui.label(
                         RichText::new(
-                            "click = add \u{b7} drag = move \u{b7} dbl-click = curvature \u{b7} r-click = delete",
+                            "click = add \u{b7} drag = move \u{b7} dbl-click / wheel = curvature \u{b7} r-click = delete",
                         )
                             .weak()
                             .italics(),
@@ -12553,8 +12559,13 @@ impl App {
             }
         }
         // nodes
+        self.auto_edit_pts.clear();
         for (idx, n) in ed.nodes.iter().enumerate() {
             let c = egui::pos2(x_of(n.t), y_of(n.v));
+            // v264: hand this dot to the global wheel router (consumed
+            // at the start of the NEXT frame — same last-frame pattern
+            // as the arranger clip dots).
+            self.auto_edit_pts.push((idx, c));
             let sel = idx == ed.sel;
             ui.painter().circle_filled(
                 c,
@@ -12697,27 +12708,29 @@ impl App {
         // double-click on empty space first ADDS a node (first
         // click), and the cycle applies to that new node, which is
         // never a misfire.
+        // v264 (card t_0dc36e26): the three cycle values ARE the named
+        // CURVE_TYPES the bottom strip offers — one law, one value set.
         if resp.double_clicked() {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 if let Some(idx) = nearest_auto_node(&ed.nodes, pos, x_of, y_of) {
                     if let Some(n) = ed.nodes.get_mut(idx) {
                         n.c = if n.c.abs() < 1e-6 {
-                            0.75
+                            crate::automation::CURVE_TYPES[1].1
                         } else if n.c > 0.0 {
-                            -0.75
+                            crate::automation::CURVE_TYPES[2].1
                         } else {
-                            0.0
+                            crate::automation::CURVE_TYPES[0].1
                         };
                     }
                     ed.sel = idx;
                     ed.changed = true;
                     // v179: the curvature cycle is invisible until the
                     // next repaint settles — echo the new shape word.
-                    let shape = match ed.nodes.get(idx).map(|n| n.c) {
-                        Some(c) if c.abs() < 1e-6 => "straight",
-                        Some(c) if c > 0.0 => "settle",
-                        _ => "rush",
-                    };
+                    let shape = ed
+                        .nodes
+                        .get(idx)
+                        .map(|n| crate::automation::shape_word(n.c))
+                        .unwrap_or("straight");
                     self.status = format!(
                         "automation: segment into node #{} > {shape} \u{b7} {id}",
                         idx + 1,
@@ -12730,7 +12743,7 @@ impl App {
             ed.drag = None;
         }
         resp.on_hover_text(format!(
-            "automation curve for {} (drives {} from {:.2} to {:.2}): click empty space to add a node, drag nodes to move them, double-click a node to cycle its segment curvature, right-click a node to delete it",
+            "automation curve for {} (drives {} from {:.2} to {:.2}): click empty space to add a node, drag nodes to move them, double-click a node to cycle its segment curvature, right-click a node to delete it \u{b7} wheel over a node (or HOLD it and wheel) bends its curvature \u{b1}0.1, pick the segment TYPE in the bottom strip",
             ed.target,
             crate::automation::describe_target(&ed.target),
             rmin,
@@ -12934,6 +12947,57 @@ impl App {
                 ui.label(RichText::new("unsaved").weak().italics()).on_hover_text(
                     "edits live in this window only \u{b7} a Save button writes the asset",
                 );
+            }
+            // ---- v264 (card t_0dc36e26): per-node curve TYPE strip --
+            // The user's strategic blank spot: the EMPTY RIGHT BAND of
+            // this, the window's bottom row (an extra row under the
+            // actions falls off the fixed 460-px clipped body — the
+            // v44 sizing law — so the strip rides the last visible row
+            // and POPS UP only when the selection carries an arriving
+            // segment; node 0 has none, so its curvature is inert and
+            // the strip stays away). TYPE picks the documented preset
+            // (straight / settle / rush — exactly the double-click
+            // cycle values, `automation::CURVE_TYPES`); the AMOUNT
+            // lives in the node row's slider and in the wheel law:
+            // wheel over the node — hover, or HOLDING it — bends it
+            // ±0.1 per notch, clamp ±1. On-surface copy of the amended
+            // v27 law in `Node::c`.
+            if ed.sel > 0 && ed.sel < ed.nodes.len() {
+                let cur = ed.nodes[ed.sel].c;
+                ui.separator();
+                ui.label(RichText::new("curve type:").weak())
+                    .on_hover_text("shape of the segment arriving at the selected node");
+                for (name, val, tip) in crate::automation::CURVE_TYPES.iter().map(|(n, v)| {
+                    (
+                        *n,
+                        *v,
+                        match *n {
+                            "straight" => "straight line into this node (amount 0.00)",
+                            "settle" => {
+                                "rush away from the previous node, arrive SOFT here (+0.75)"
+                            }
+                            _ => "ease away from the previous node, RUSH in here (-0.75)",
+                        },
+                    )
+                }) {
+                    let active = crate::automation::shape_word(cur) == name;
+                    if ui
+                        .selectable_label(active, name)
+                        .on_hover_text(format!(
+                            "{tip} \u{b7} amount: wheel over the node, or HOLD it and wheel (\u{b1}0.1 per notch, \u{b1}1 = strongest) \u{b7} dbl-click a node cycles"
+                        ))
+                        .clicked()
+                        && (cur - val).abs() > 1e-6
+                    {
+                        ed.nodes[ed.sel].c = val;
+                        ed.changed = true;
+                        self.status = format!(
+                            "automation: segment into node #{} > {name} ({val:+.2}) \u{b7} {id}",
+                            ed.sel + 1,
+                            id = ed.target
+                        );
+                    }
+                }
             }
         });
     }
@@ -23051,6 +23115,52 @@ impl App {
         // v34 R13: plain wheel over an automation NODE bends its
         // curvature and is consumed HERE (before any panel or scroll
         // area can claim it). Node dots were registered last frame.
+        // v264 (card t_0dc36e26): the manager window gets the SAME law
+        // (it had no wheel at all — the wheel just scrolled its body):
+        // hover over a node, or HOLD one mid-drag, wheel = amount.
+        // Checked FIRST — the window floats over the arranger.
+        let edit_pts = std::mem::take(&mut self.auto_edit_pts);
+        if !edit_pts.is_empty() {
+            if let Some(hp) = ui.ctx().pointer_hover_pos() {
+                let hit = if let Some(ed) = self.auto_edit.as_ref() {
+                    let held = ed.drag;
+                    edit_pts
+                        .iter()
+                        .find(|(i, p)| held == Some(*i) || p.distance(hp) <= 8.0)
+                        .map(|(i, _)| *i)
+                } else {
+                    None
+                };
+                if let Some(idx) = hit {
+                    let dy = ui.ctx().input_mut(|i| {
+                        let mut d = 0.0f32;
+                        i.events.retain(|e| match e {
+                            egui::Event::MouseWheel { delta, .. } => {
+                                d += delta.y;
+                                false
+                            }
+                            _ => true,
+                        });
+                        d
+                    });
+                    if dy != 0.0 {
+                        if let Some(ed) = self.auto_edit.as_mut() {
+                            if let Some(n) = ed.nodes.get_mut(idx) {
+                                n.c = (n.c + dy.signum() * 0.1).clamp(-1.0, 1.0);
+                                ed.sel = idx;
+                                ed.changed = true;
+                                self.status = format!(
+                                    "automation: segment into node #{} bent (wheel) > {:+.2} \u{b7} {id}",
+                                    idx + 1,
+                                    n.c,
+                                    id = ed.target
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let npoints = std::mem::take(&mut self.auto_node_pts);
         if !npoints.is_empty() {
             let hp = ui.ctx().input(|i| i.pointer.hover_pos());
@@ -50126,8 +50236,12 @@ mod tests {
 
     // ---- v27: continuous curvature + visual value-picker pins ---------
 
-    /// The node row's curvature slider (the dropdown is gone) edits the
-    /// segment of the selected node continuously.
+    /// The node row's curvature slider edits the segment of the
+    /// selected node continuously. v264 (card t_0dc36e26) AMENDED the
+    /// v27 "continuous dial INSTEAD OF A MODE MENU" law — the bottom
+    /// strip re-added named TYPE presets (see
+    /// `v264_auto_type_buttons_set_c`); the slider stays the AMOUNT
+    /// editor and this pin keeps its contract.
     #[test]
     fn v27_curvature_slider_sets_node() {
         let mut app = headless_app("v27curv");
@@ -50174,6 +50288,189 @@ mod tests {
             ed.nodes[sel].c
         );
         assert!(ed.changed);
+    }
+
+    /// v264 (card t_0dc36e26): selecting a node that HAS an arriving
+    /// segment pops up the curve-TYPE strip at the window's bottom band;
+    /// selecting node 0 (no arriving segment — its curvature is inert)
+    /// hides it again. Amends the v27 "no mode menu" law (Node::c doc).
+    #[test]
+    fn v264_auto_type_strip_pops_on_select() {
+        use crate::automation::Node;
+        let mut app = headless_app("v264strip");
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        app.auto_edit.as_mut().unwrap().nodes = vec![
+            Node { t: 0, v: 1.0, c: 0.0 },
+            Node { t: len / 2, v: 1.0, c: 0.0 },
+            Node { t: len, v: 1.0, c: 0.0 },
+        ];
+        app.auto_edit.as_mut().unwrap().sel = 0;
+        v26_settle(&mut app, &ctx);
+        assert!(
+            galley_at(&mut app, &ctx, "curve type").is_none(),
+            "node 0 has no arriving segment — no strip (status {})",
+            app.status
+        );
+        // Real UI: click the center node (it rides value 1.0 of 0..2 =
+        // canvas center, exactly like the v26 dbl-click pin).
+        let rect = painted_rect(&mut app, &ctx, (16, 18, 24)).expect("automation canvas");
+        click_pt(&mut app, &ctx, rect.center());
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.auto_edit.as_ref().unwrap().sel, 1);
+        let g = galley_at(&mut app, &ctx, "curve type:");
+        assert!(g.is_some(), "strip popped up on the bottom row (status {})", app.status);
+        // Node 0 again -> the strip is gone.
+        let c0 = egui::pos2(rect.min.x + 3.0, rect.center().y);
+        click_pt(&mut app, &ctx, c0);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.auto_edit.as_ref().unwrap().sel, 0);
+        assert!(
+            galley_at(&mut app, &ctx, "curve type").is_none(),
+            "node 0 hides the strip again"
+        );
+    }
+
+    /// v264 (card t_0dc36e26): the strip's TYPE buttons write the
+    /// documented c values (0 / +0.75 / −0.75 — the SAME values the
+    /// dbl-click cycle walks) onto the selected node and echo.
+    #[test]
+    fn v264_auto_type_buttons_set_c() {
+        use crate::automation::Node;
+        let mut app = headless_app("v264types");
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        app.auto_edit.as_mut().unwrap().nodes = vec![
+            Node { t: 0, v: 1.0, c: 0.0 },
+            Node { t: len / 2, v: 1.0, c: 0.0 },
+            Node { t: len, v: 1.0, c: 0.0 },
+        ];
+        v26_settle(&mut app, &ctx);
+        let rect = painted_rect(&mut app, &ctx, (16, 18, 24)).expect("automation canvas");
+        click_pt(&mut app, &ctx, rect.center());
+        frame(&mut app, &ctx, vec![]);
+        for (word, want) in [("settle", 0.75f32), ("rush", -0.75), ("straight", 0.0)] {
+            // The strip paints the three names; click THIS word's last
+            // match (the strip buttons paint after the canvas).
+            let g = galley_at_last(&mut app, &ctx, word)
+                .unwrap_or_else(|| panic!("strip button {word}"));
+            click_pt(&mut app, &ctx, g.center());
+            frame(&mut app, &ctx, vec![]);
+            let ed = app.auto_edit.as_ref().unwrap();
+            assert!(
+                (ed.nodes[1].c - want).abs() < 1e-6,
+                "{word} set c={}, want {want}",
+                ed.nodes[1].c
+            );
+            assert!(ed.changed, "{word} counts as an edit");
+            assert!(
+                app.status.contains(word) && app.status.contains("segment into node #2"),
+                "echo names the segment + type: {}",
+                app.status
+            );
+        }
+    }
+
+    /// v264 (card t_0dc36e26): AMOUNT law — wheel over a node bends it,
+    /// AND wheel while HOLDING the node bends it (the manager window
+    /// had NO wheel at all pre-fix: it scrolled the window body).
+    /// +-0.1 per notch, clamp +-1.
+    #[test]
+    fn v264_auto_wheel_hold_bends_node() {
+        use crate::automation::Node;
+        let mut app = headless_app("v264wheel");
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        app.auto_edit.as_mut().unwrap().nodes = vec![
+            Node { t: 0, v: 1.0, c: 0.0 },
+            Node { t: len / 2, v: 1.0, c: 0.0 },
+            Node { t: len, v: 1.0, c: 0.0 },
+        ];
+        v26_settle(&mut app, &ctx);
+        let rect = painted_rect(&mut app, &ctx, (16, 18, 24)).expect("automation canvas");
+        let node1 = rect.center();
+        let wheel = |up: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, up),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Start,
+        };
+        // --- hover wheel (no button down) ---
+        frame(&mut app, &ctx, vec![moved(node1)]);
+        frame(&mut app, &ctx, vec![wheel(1.0)]);
+        {
+            let ed = app.auto_edit.as_ref().unwrap();
+            assert!(
+                (ed.nodes[1].c - 0.1).abs() < 1e-6,
+                "wheel over node bends +0.1, got {}",
+                ed.nodes[1].c
+            );
+            assert_eq!(ed.sel, 1, "the wheel selects what it bent");
+        }
+        // --- HOLD the node, wheel the other way, and clamp ---
+        frame(&mut app, &ctx, vec![moved(node1)]);
+        frame(&mut app, &ctx, vec![btn(node1, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(node1 + egui::vec2(2.0, 0.0))]);
+        for _ in 0..25 {
+            frame(
+                &mut app,
+                &ctx,
+                vec![moved(node1 + egui::vec2(2.0, 0.0)), wheel(-1.0)],
+            );
+        }
+        {
+            let ed = app.auto_edit.as_ref().unwrap();
+            assert!(
+                (ed.nodes[1].c + 1.0).abs() < 1e-6,
+                "wheel while HOLDING bends and clamps at -1, got {}",
+                ed.nodes[1].c
+            );
+        }
+        // Release; a wheel far from any node must NOT bend anything.
+        frame(&mut app, &ctx, vec![btn(node1, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let before = app.auto_edit.as_ref().unwrap().nodes[1].c;
+        let far = egui::pos2(rect.min.x + 5.0, rect.min.y + 5.0);
+        frame(&mut app, &ctx, vec![moved(far)]);
+        frame(&mut app, &ctx, vec![wheel(1.0)]);
+        assert!(
+            (app.auto_edit.as_ref().unwrap().nodes[1].c - before).abs() < 1e-6,
+            "wheel off a node leaves curvature alone"
+        );
+    }
+
+    /// v264 (card t_0dc36e26) AC1: the amendment of the v27 "no mode
+    /// menu" law must be RECORDED where the law lives — the
+    /// `automation::Node::c` doc, the USAGE copy, and the on-surface
+    /// hover text — never smuggled in as behavior alone. Needles are
+    /// concat-split so this pin's own source can't satisfy them
+    /// vacuously (the repo's source-pin trap).
+    #[test]
+    fn v264_law_copy_amended() {
+        let auto_src = include_str!("automation.rs");
+        let usage = include_str!("../docs/USAGE.md");
+        let ui_src = include_str!("ui.rs");
+        let amends = concat!("AMENDS the v27 ", "ruling");
+        assert!(
+            auto_src.contains(amends),
+            "Node::c doc must record the overruling of the v27 decision"
+        );
+        assert!(
+            auto_src.contains(concat!("CURVE_TYPES", ": [(&str, f32); 3]")),
+            "the type law has ONE documented value home"
+        );
+        let usage_needle = concat!("holding the node and ", "scrolling");
+        assert!(
+            usage.contains(usage_needle),
+            "USAGE.md teaches the wheel-HOLD amount gesture"
+        );
+        assert!(
+            ui_src.contains(concat!("HOLD it and wheel")),
+            "the strip's hover text explains the gesture on-surface"
+        );
     }
 
     /// The picker shows one mixer strip per track and the master, but only
@@ -50683,7 +50980,11 @@ mod tests {
     }
 
     /// R3: double-clicking a node cycles the curvature of the segment
-    /// leading into it (the hint text promises it; the node combo shows it).
+    /// leading into it (the hint text promises it; the node combo shows
+    /// it). v264 (card t_0dc36e26): the three cycle values are now the
+    /// named `CURVE_TYPES` the bottom strip offers — one documented
+    /// value set (0 / +0.75 / −0.75), and the amended v27 law lives in
+    /// `automation::Node`'s doc.
     #[test]
     fn v26_auto_dbl_click_cycles_shape() {
         use crate::automation::Node;
@@ -52626,7 +52927,10 @@ mod tests {
             app.status
         );
 
-        // --- wheel over a node bends its curvature ---
+        // --- wheel over a node bends its curvature --- (v264: this is
+        // the arranger-clip leg of the ONE wheel law — hover, or HOLD,
+        // ±0.1 per notch; the manager-window twin is
+        // v264_auto_wheel_hold_bends_node; law text in automation::Node)
         let dots2 = node_dots(&mut app, &ctx, vec![moved(strip_mid)]);
         assert!(!dots2.is_empty());
         let left = dots2[0];
