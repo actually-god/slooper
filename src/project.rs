@@ -220,6 +220,15 @@ pub struct Project {
     /// Save writes every track explicitly, so round-trip is byte-stable.
     #[serde(default)]
     pub track_routes: Vec<Vec<u8>>,
+    /// v271 (card t_caf1b643, docs/MIXER-ROUTING.md § 13): the MASTER
+    /// channel's own chain — the bus every track routed to MASTER feeds
+    /// post-FX (§ 13.1). Absent (every pre-v271 file) = empty chain =
+    /// bit-exact legacy migration (§ 13.4). v271 law: SCRIPT slots
+    /// only; a Vst row (a future format) is skipped on load with an
+    /// honest status echo. Save writes the field always, so the
+    /// round-trip is byte-stable.
+    #[serde(default)]
+    pub master_chain: Vec<crate::config::ChainSave>,
 }
 
 impl Project {
@@ -347,6 +356,7 @@ mod tests {
     fn sample() -> Project {
         Project {
             n_tracks: Some(16),
+            master_chain: Vec::new(),
             format: FORMAT.into(),
             version: VERSION,
             name: "demo".into(),
@@ -622,6 +632,7 @@ mod tests {
             format: FORMAT.into(),
             version: VERSION,
             name: "colors".into(),
+            master_chain: Vec::new(),
             metro: ProjMetro {
                 bpm: 120,
                 num: 4,
@@ -705,6 +716,7 @@ mod tests {
             format: FORMAT.into(),
             version: VERSION,
             name: "programs".into(),
+            master_chain: Vec::new(),
             metro: ProjMetro {
                 bpm: 120,
                 num: 4,
