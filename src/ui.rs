@@ -61821,8 +61821,10 @@ mod tests {
         }
         // The always-full law lives inlined (byte-identity with the v266
         // default-window reduction): forward + the two law closures.
+        // (Needles concat-split: the pin's own literals must never
+        // satisfy the scan — the vacuous-pin law.)
         assert!(
-            src.contains(concat!("(v / 127.0).clamp(0.0, 1.0)")),
+            src.contains(concat!("(v / 127.0).clamp(0.0, ", "1.0)")),
             "the inlined forward law (v / 127 clamped) must be present"
         );
         assert!(
