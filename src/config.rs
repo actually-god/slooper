@@ -760,6 +760,16 @@ pub struct Config {
     /// many points (was hard-wired 5; user asked to choose it).
     #[serde(default = "default_roll_vel_step")]
     pub roll_vel_step: u8,
+    /// v266 (t_64ca107e): velocity-lane VIEW range — the velocity window
+    /// the lane maps onto its FULL height (fine editing near a region).
+    /// Global view state (an editing zoom like the roll's px-per-beat),
+    /// NOT musical data, so it lives here and not in the Pattern. The
+    /// pair is normalized at use by `ui::vel_view_pair` (hi >= lo + 1);
+    /// default (0, 127) reproduces the pre-v266 full-range lane exactly.
+    #[serde(default)]
+    pub vel_view_lo: u8,
+    #[serde(default = "default_vel_view_hi")]
+    pub vel_view_hi: u8,
     /// False only in configs written before 0.3.0, where volume was
     /// MIDI-linear (127 = 0 dB). `load` converts the stored faders once.
     #[serde(default)]
@@ -1061,6 +1071,8 @@ impl Default for Config {
             q_sub: default_grid_sub(),
             snap_sub: default_grid_sub(),
             roll_vel_step: default_roll_vel_step(),
+            vel_view_lo: 0,
+            vel_view_hi: default_vel_view_hi(),
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
             dir_memo: Default::default(),
@@ -1217,6 +1229,10 @@ fn default_metro_num() -> u32 {
 
 fn default_roll_vel_step() -> u8 {
     5
+}
+
+fn default_vel_view_hi() -> u8 {
+    127
 }
 
 fn default_grid_sub() -> u32 {
@@ -1677,6 +1693,8 @@ mod tests {
             auto_snap_on: false,
             auto_snap_sub: 8,
             roll_vel_step: default_roll_vel_step(),
+            vel_view_lo: 40,
+            vel_view_hi: 110,
             dir_memo: Default::default(),
             n_tracks: 16,
             shortcuts: vec![Some("R".into()), None, Some("Space".into())],
@@ -2452,5 +2470,20 @@ mod tests {
         assert!(m.xf_active_nodes().is_empty());
         assert!(!m.delete_xf_curve("s-2"), "double delete = false");
         assert_eq!(m.xf_curve_names(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn v266_config_vel_view_serde_defaults() {
+        // v266 (t_64ca107e): an OLD config without the lane-view keys
+        // loads the FULL window (the byte-identical-default promise at
+        // the storage layer); custom pairs round-trip through serde.
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!((c.vel_view_lo, c.vel_view_hi), (0, 127), "missing keys = full window");
+        let c2: Config =
+            serde_json::from_str(r#"{"vel_view_lo":40,"vel_view_hi":110}"#).unwrap();
+        assert_eq!((c2.vel_view_lo, c2.vel_view_hi), (40, 110));
+        let tree = serde_json::to_value(Config::default()).unwrap();
+        assert_eq!(tree["vel_view_lo"], 0);
+        assert_eq!(tree["vel_view_hi"], 127, "Default writes the full window");
     }
 }
