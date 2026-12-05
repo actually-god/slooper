@@ -394,6 +394,61 @@ pub const SPEC_F_MAX: f32 = 20_000.0;
 /// zero-phase symmetric kernel, leaving temporal attack untouched.
 pub const SMOOTH_OCTAVES: f32 = 1.0 / 12.0;
 
+/// v274 (card t_eeed80df): THE ONE bar-width law, shared by the master
+/// spectrum's POINTS painter and mirrored by the bundled plugin analysers
+/// (script effects are standalone, so the parametric EQ carries a comment
+/// cross-ref; the app-side pin `v274_eq_bars_mirror_width_law` keeps the
+/// two in sync). Every bar gets this many pixels of PITCH; the bar itself
+/// is `pitch - 1.0` wide with a 1 px gap — the parametric EQ's proven
+/// visual language.
+///
+/// Rationale (measured 2026-12-05, recorded in the PR): the pre-v274
+/// POINTS display tiled the 1024 equal-per-octave cells at
+/// `width/1024` px each — 0.439 px at a 450 px panel, 0.879 px at 900 —
+/// sub-pixel, so the trace never read as discrete bars (verified by
+/// rasterizing the real mesh geometry). The user's target ("as thin as
+/// the bar currently seen at 3 kHz") measures 1 lit cell ≈ 1 px bright
+/// core; 1 px bars at 1 px gaps alias into a 50 %-duty comb at 1x, so
+/// 2 px bar + 1 px gap is the thinnest rhythm that stays crisply
+/// discrete. Bar COUNT follows the panel width (`N = width / pitch`) so
+/// the WIDTH itself stays constant at every size — the inverse of the
+/// EQ's old width-dependent pitch (gw/239).
+pub const SPEC_BAR_PITCH_PX: f32 = 3.0;
+
+/// v274: the bar geometry for a panel `width` px wide — THE one mapping
+/// both the master painter and (mirrored) the plugin analysers use:
+/// `n_bars = max(1, floor(width / SPEC_BAR_PITCH_PX))`, `pitch =
+/// width / n_bars` (∈ [pitch_px, pitch_px·(1 + 1/n_bars))), so the bars
+/// tile the panel EXACTLY and every bar is the same width.
+pub fn spec_bar_geometry(width: f32) -> (usize, f32) {
+    let n = ((width / SPEC_BAR_PITCH_PX).floor() as usize).max(1);
+    (n, width / n as f32)
+}
+
+/// v274: display cell → bar index (cell CENTER in bar), in EXACT
+/// integer math — `floor((2c+1)·n_bars / (2·n_cells))`. Contiguous,
+/// monotone, every cell mapped; no float drift at grid boundaries.
+pub fn spec_bar_of_cell(c: usize, n_cells: usize, n_bars: usize) -> usize {
+    let n = (2 * c as i64 + 1) * n_bars as i64 / (2 * n_cells as i64);
+    n as usize
+}
+
+/// v274: the FIRST display cell of bar `j` — the exact inverse of
+/// [`spec_bar_of_cell`]: `ceil((2j·n_cells − n_bars) / (2·n_bars))`,
+/// clamped to [0, n_cells]. `j == n_bars` returns `n_cells`. The
+/// painter max-holds the cells `[first(j), first(j+1))` per bar.
+pub fn spec_bar_first_cell(j: usize, n_cells: usize, n_bars: usize) -> usize {
+    let nb = 2 * n_bars as i64;
+    let a = 2 * j as i64 * n_cells as i64 - n_bars as i64;
+    // exact integer ceil-division (a may be negative at j == 0)
+    let q = if a >= 0 {
+        (a + nb - 1) / nb
+    } else {
+        -((-a) / nb)
+    };
+    (q as usize).clamp(0, n_cells)
+}
+
 /// Real-time spectrum analyzer: keeps the last `n` mono-summed samples,
 /// applies Hann, and runs an in-place iterative radix-2 FFT on demand
 /// (GUI thread, once per paint). Bin magnitudes are dBFS-referenced: a
@@ -1143,6 +1198,71 @@ mod tests {
                 "unequal spacing at cell {i}: ratio {r} vs first {r0}"
             );
             prev = lo;
+        }
+    }
+
+    /// v274 (card t_eeed80df) AC1a: THE bar law — every bar the SAME
+    /// pixel width at any panel size, bars tile the panel exactly, and
+    /// the cell→bar mapping is exact-integer, contiguous, monotone and
+    /// mutually inverse (no float drift at grid boundaries).
+    #[test]
+    fn v274_bar_geometry_equal_width() {
+        use crate::meter::{
+            spec_bar_first_cell, spec_bar_geometry, spec_bar_of_cell, DISPLAY_POINTS,
+            SPEC_BAR_PITCH_PX,
+        };
+        for &w in &[150.0f32, 300.0, 450.0, 451.0, 900.0, 1440.0, 2000.0] {
+            let (n, pitch) = spec_bar_geometry(w);
+            assert!(n >= 1, "width {w}: at least one bar");
+            assert_eq!(
+                n,
+                ((w / SPEC_BAR_PITCH_PX).floor() as usize).max(1),
+                "width {w}: bar count law"
+            );
+            // THE equal-width law: one pitch tiles the panel exactly —
+            // every bar is `pitch` px wide by construction.
+            assert!(
+                (pitch * n as f32 - w).abs() < 1e-3,
+                "width {w}: bars must tile ({pitch} * {n} != {w})"
+            );
+            assert!(
+                pitch >= SPEC_BAR_PITCH_PX - 1e-4,
+                "width {w}: pitch {pitch} below the law"
+            );
+            let nb = n.min(DISPLAY_POINTS);
+            // cell→bar mapping: monotone, in range, contiguous bars.
+            let mut prev_bar = 0usize;
+            for c in 0..DISPLAY_POINTS {
+                let b = spec_bar_of_cell(c, DISPLAY_POINTS, nb);
+                assert!(b < nb, "width {w}: cell {c} → bar {b} out of range");
+                assert!(b >= prev_bar, "width {w}: mapping not monotone at {c}");
+                prev_bar = b;
+            }
+            // inverse consistency: first cell of bar j maps back to bar
+            // j (exact integer law — no tolerance needed), and the bar
+            // ranges advance by at most one cell (near-equal content).
+            let mut prev_first = 0usize;
+            for j in 0..=nb {
+                let c0 = spec_bar_first_cell(j, DISPLAY_POINTS, nb);
+                assert!(c0 >= prev_first, "width {w}: bar ranges must advance");
+                if j < nb {
+                    assert!(c0 < DISPLAY_POINTS, "width {w}: bar {j} empty");
+                    assert_eq!(
+                        spec_bar_of_cell(c0, DISPLAY_POINTS, nb),
+                        j,
+                        "width {w}: first cell of bar {j} must map back to {j}"
+                    );
+                }
+                if j > 0 {
+                    let len = c0 - prev_first;
+                    assert!(
+                        len >= (DISPLAY_POINTS / nb) && len <= (DISPLAY_POINTS / nb + 1),
+                        "width {w}: bar {j} holds {len} cells (near-equal split)"
+                    );
+                }
+                prev_first = c0;
+            }
+            assert_eq!(prev_first, DISPLAY_POINTS, "width {w}: last bar ends at n_cells");
         }
     }
 
