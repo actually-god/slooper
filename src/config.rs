@@ -760,16 +760,12 @@ pub struct Config {
     /// many points (was hard-wired 5; user asked to choose it).
     #[serde(default = "default_roll_vel_step")]
     pub roll_vel_step: u8,
-    /// v266 (t_64ca107e): velocity-lane VIEW range — the velocity window
-    /// the lane maps onto its FULL height (fine editing near a region).
-    /// Global view state (an editing zoom like the roll's px-per-beat),
-    /// NOT musical data, so it lives here and not in the Pattern. The
-    /// pair is normalized at use by `ui::vel_view_pair` (hi >= lo + 1);
-    /// default (0, 127) reproduces the pre-v266 full-range lane exactly.
-    #[serde(default)]
-    pub vel_view_lo: u8,
-    #[serde(default = "default_vel_view_hi")]
-    pub vel_view_hi: u8,
+    // v273 (t_001da578): the v266 vel-view RANGE fields (vel_view_lo/hi)
+    // are RETIRED — the velocity view is ALWAYS 0-127 and the only
+    // velocity-view configuration is the lane height below (v271). Old
+    // configs carrying the retired keys load clean (serde ignores
+    // unknown fields); the migration is pinned by
+    // v273_config_legacy_vel_view_keys_ignored below.
     /// v271 (t_e1e33b3c): velocity-lane VIEW-WINDOW height in px — the
     /// lane's portion of the roll is user geometry now: drag its seam to
     /// resize (the arrangement track-separator idiom), and the exact
@@ -1089,8 +1085,6 @@ impl Default for Config {
             q_sub: default_grid_sub(),
             snap_sub: default_grid_sub(),
             roll_vel_step: default_roll_vel_step(),
-            vel_view_lo: 0,
-            vel_view_hi: default_vel_view_hi(),
             vel_lane_h: default_vel_lane_h(),
             nb_draw_mode: 0,
             auto_snap_on: false,
@@ -1249,10 +1243,6 @@ fn default_metro_num() -> u32 {
 
 fn default_roll_vel_step() -> u8 {
     5
-}
-
-fn default_vel_view_hi() -> u8 {
-    127
 }
 
 /// v271: the pre-v271 velocity-lane height — mirrors the `ui::VEL_LANE_H`
@@ -1720,8 +1710,6 @@ mod tests {
             auto_snap_on: false,
             auto_snap_sub: 8,
             roll_vel_step: default_roll_vel_step(),
-            vel_view_lo: 40,
-            vel_view_hi: 110,
             vel_lane_h: default_vel_lane_h(),
             dir_memo: Default::default(),
             n_tracks: 16,
@@ -2501,18 +2489,28 @@ mod tests {
     }
 
     #[test]
-    fn v266_config_vel_view_serde_defaults() {
-        // v266 (t_64ca107e): an OLD config without the lane-view keys
-        // loads the FULL window (the byte-identical-default promise at
-        // the storage layer); custom pairs round-trip through serde.
-        let c: Config = serde_json::from_str("{}").unwrap();
-        assert_eq!((c.vel_view_lo, c.vel_view_hi), (0, 127), "missing keys = full window");
-        let c2: Config =
+    fn v273_config_legacy_vel_view_keys_ignored() {
+        // v273 (t_001da578) migration law: the v266 view-RANGE fields are
+        // RETIRED (the velocity view is ALWAYS 0-127; the lane height —
+        // v271 — is the only configuration). An OLD config carrying the
+        // retired keys must load clean (serde ignores unknown fields),
+        // and Default must no longer write them.
+        let c: Config =
             serde_json::from_str(r#"{"vel_view_lo":40,"vel_view_hi":110}"#).unwrap();
-        assert_eq!((c2.vel_view_lo, c2.vel_view_hi), (40, 110));
+        assert_eq!(
+            c.vel_lane_h,
+            default_vel_lane_h(),
+            "the retired keys change nothing else"
+        );
         let tree = serde_json::to_value(Config::default()).unwrap();
-        assert_eq!(tree["vel_view_lo"], 0);
-        assert_eq!(tree["vel_view_hi"], 127, "Default writes the full window");
+        assert!(
+            tree.get("vel_view_lo").is_none(),
+            "Default must not write the retired keys"
+        );
+        assert!(
+            tree.get("vel_view_hi").is_none(),
+            "Default must not write the retired keys"
+        );
     }
 
     #[test]
