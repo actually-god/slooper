@@ -37723,15 +37723,27 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             }
         });
     match act {
-        Some((0, k)) => match &app.fx_rows[loop_i][k] {
-            ChainRow::Script { .. } => app.open_fx_editor(loop_i, k),
-            ChainRow::Vst { entry: Some(_), .. } => {
-                // v0.10: open the plugin's own window; sliders only
-                // as the no-editor fallback (inside vst_row_gui).
-                app.vst_row_gui(loop_i, k);
+        Some((0, k)) => {
+            // v271 (D5): the FX_MASTER sentinel rides the MASTER row
+            // table — a master row is script-only, so only the Script
+            // arm can fire there. (The track arm keeps the v0.10
+            // plugin-window behavior.)
+            if loop_i == FX_MASTER {
+                if matches!(app.master_fx_rows.get(k), Some(ChainRow::Script { .. })) {
+                    app.open_fx_editor(loop_i, k);
+                }
+            } else {
+                match &app.fx_rows[loop_i][k] {
+                    ChainRow::Script { .. } => app.open_fx_editor(loop_i, k),
+                    ChainRow::Vst { entry: Some(_), .. } => {
+                        // v0.10: open the plugin's own window; sliders only
+                        // as the no-editor fallback (inside vst_row_gui).
+                        app.vst_row_gui(loop_i, k);
+                    }
+                    ChainRow::Vst { .. } => {}
+                }
             }
-            ChainRow::Vst { .. } => {}
-        },
+        }
         Some((1, k)) => app.move_fx_row(loop_i, k, -1),
         Some((2, k)) => app.move_fx_row(loop_i, k, 1),
         Some((3, k)) => app.remove_fx_row(loop_i, k),
@@ -43770,6 +43782,255 @@ mod tests {
         let buf2 = app.render_pattern_preview(&pat).expect("second preview");
         let peak2 = buf2.iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!(peak2 > 1e-3, "repeat preview peak, got {peak2}");
+    }
+
+    /// v271 (card t_caf1b643): the MASTER channel's FX-rack entry. The
+    /// MASTER OUT panel's “FX · N” button opens the MIXER CHAIN window for
+    /// the MASTER bus (the FX_MASTER sentinel — every chain-window
+    /// consumer already reads the row lists through it). Script-only law:
+    /// the master window offers “+ effect” but NEVER the “+ VST plugin”
+    /// picker (the v271 master bus is scripted effects only).
+    #[test]
+    fn v271_master_fx_entry_opens_chain_window() {
+        let mut app = headless_app("v271master");
+        let ctx = egui::Context::default();
+        // Seed ONE master row so the entry carries the unique “FX · 1”
+        // label (the strip chips paint a bare “FX”).
+        assert!(
+            app.fx_registry.desc("parametric_eq").is_some(),
+            "bundled parametric_eq must be in the registry"
+        );
+        app.add_fx_script(FX_MASTER, "parametric_eq");
+        frame(&mut app, &ctx, vec![]);
+        let p =
+            label_center(&mut app, &ctx, "FX · 1").expect("master FX entry in MASTER OUT");
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(p, egui::PointerButton::Primary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(p, egui::PointerButton::Primary, false)],
+        );
+        assert_eq!(
+            app.fx_window,
+            Some(FX_MASTER),
+            "the master FX entry opens the MASTER chain window"
+        );
+        frame(&mut app, &ctx, vec![]);
+        // The window titles itself as the MASTER bus...
+        assert!(
+            label_center(&mut app, &ctx, "MIXER CHAIN — MASTER").is_some(),
+            "master chain window title"
+        );
+        // ...and carries the script-only law: “+ effect” yes, “+ VST
+        // plugin” NO (no track window is open, so the needle's absence is
+        // the real signal).
+        assert!(
+            label_center(&mut app, &ctx, "+ effect").is_some(),
+            "master chain window offers the effect picker"
+        );
+        assert!(
+            label_center(&mut app, &ctx, "+ VST plugin").is_none(),
+            "the master bus is script-only in v271 — no plugin picker"
+        );
+    }
+
+    /// v271: the master chain window is a LIVE rack — a real popup click
+    /// appends a master row (the status echoes the MASTER bus), and the
+    /// row’s × removes it again. Same click grammar as the track chain
+    /// window (the v271 mutators mirror the track family one-for-one).
+    #[test]
+    fn v271_master_chain_window_adds_and_removes() {
+        // All exact-match galley centers for a label (the × filter needs
+        // every instance, not label_center’s first hit). Same fresh-pass
+        // pattern as label_center (t.pos + galley center).
+        fn all_centers(app: &mut App, ctx: &egui::Context, text: &str) -> Vec<egui::Pos2> {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut v = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    if t.galley.text() == text {
+                        v.push(t.pos + t.galley.rect.center().to_vec2());
+                    }
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            v
+        }
+        let mut app = headless_app("v271master2");
+        let ctx = egui::Context::default();
+        assert!(
+            app.fx_registry.desc("parametric_eq").is_some(),
+            "bundled parametric_eq must be in the registry"
+        );
+        app.master_fx_rows.push(ChainRow::Script {
+            stem: "parametric_eq".to_string(),
+            params: Vec::new(),
+            bypass: false,
+            sc_srcs: 0,
+        });
+        app.fx_window = Some(FX_MASTER);
+        frame(&mut app, &ctx, vec![]);
+        // Open the “+ effect” picker.
+        let q =
+            label_center(&mut app, &ctx, "+ effect").expect("effect picker in master window");
+        frame(&mut app, &ctx, vec![moved(q)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(q, egui::PointerButton::Primary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(q, egui::PointerButton::Primary, false)],
+        );
+        frame(&mut app, &ctx, vec![]); // the popup paints on the next frame
+        // The popup's ScrollArea folds the list at ~10 rows, so the pin
+        // clicks the FIRST stem (always inside the fold) — read it
+        // dynamically, never hard-coded. Exact item text ("Name  (stem)"),
+        // no substring risk.
+        let first = app
+            .fx_registry
+            .stems()
+            .first()
+            .cloned()
+            .expect("registry lists scripts");
+        let fname = app
+            .fx_registry
+            .desc(&first)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| first.clone());
+        let item = format!("{fname}  ({first})");
+        let hits = all_centers(&mut app, &ctx, &item);
+        assert!(
+            !hits.is_empty(),
+            "popup must list the first stem ({item:?}) inside the scroll fold"
+        );
+        let d = hits[0];
+        frame(&mut app, &ctx, vec![moved(d)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(d, egui::PointerButton::Primary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(d, egui::PointerButton::Primary, false)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.master_fx_rows.len(),
+            2,
+            "the popup click appended a master row"
+        );
+        assert!(
+            app.status.contains("MASTER chain"),
+            "the append echoes the master bus (got {})",
+            app.status
+        );
+        // Remove a row through its ×. The chain window floats LAST, and
+        // the row × galleys sit between the window title and the “+
+        // effect” row — filter by y so a stray × elsewhere can never
+        // steer the pin.
+        let ty = label_center(&mut app, &ctx, "MIXER CHAIN — MASTER")
+            .expect("title")
+            .y;
+        let ay = label_center(&mut app, &ctx, "+ effect").expect("add row").y;
+        // (ty + 20 skips the window's own title-bar close ×.)
+        let in_win: Vec<egui::Pos2> = all_centers(&mut app, &ctx, "×")
+            .into_iter()
+            .filter(|p| p.y > ty + 20.0 && p.y < ay)
+            .collect();
+        assert!(
+            !in_win.is_empty(),
+            "row remove buttons painted in the master window"
+        );
+        let x = *in_win.last().unwrap();
+        frame(&mut app, &ctx, vec![moved(x)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(x, egui::PointerButton::Primary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(x, egui::PointerButton::Primary, false)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.master_fx_rows.len(),
+            1,
+            "the row × removed a master row"
+        );
+        assert!(
+            app.status.contains("removed"),
+            "the removal echoes (got {})",
+            app.status
+        );
+    }
+
+    /// v271: a master script row opens its editor through the SAME editor
+    /// home (the FX_MASTER sentinel rides `fx_live[FX_MASTER]`), and the
+    /// editor window titles as MASTER — never as “track 129”. The
+    /// master bus carries no automation targets in v271 (the gesture
+    /// guard), so slider edits are UI-only.
+    #[test]
+    fn v271_master_row_opens_editor() {
+        let mut app = headless_app("v271mastered");
+        let ctx = egui::Context::default();
+        assert!(
+            app.fx_registry.desc("parametric_eq").is_some(),
+            "bundled parametric_eq must be in the registry"
+        );
+        app.add_fx_script(FX_MASTER, "parametric_eq");
+        app.fx_window = Some(FX_MASTER);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let p = label_center(&mut app, &ctx, "Parametric EQ")
+            .expect("master row name button");
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(p, egui::PointerButton::Primary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(p, egui::PointerButton::Primary, false)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        let ed = app
+            .fx_editor
+            .as_ref()
+            .expect("row click opened the editor");
+        assert_eq!(
+            ed.loop_i,
+            FX_MASTER,
+            "the editor rides the FX_MASTER sentinel"
+        );
+        assert_eq!(ed.slot, 0, "first master slot");
+        assert!(
+            label_center(&mut app, &ctx, "Parametric EQ — MASTER").is_some(),
+            "the master editor titles as MASTER"
+        );
     }
 
     /// Mixer chain regression pin: the "FX" chip opens the unified per-track

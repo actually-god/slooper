@@ -11643,6 +11643,185 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert_eq!(v186_bits(&base), v186_bits(&back), "restored export bit-exact (§ 4.5)");
     }
 
+    // ---- v271 (card t_caf1b643): the MASTER channel — a routable -------
+    // post-FX processing bus (docs/MIXER-ROUTING.md § 13): every track
+    // routed to MASTER contributes its POST-chain output; the sum passes
+    // through the master's OWN chain before the master fader and the
+    // ports. Harness = v186/v253's (real Proc, compiled ×2 script, rustc
+    // guard): one ×2 slot doubles a signal, so the master table is
+    // observable as a 2× on the captured physical output.
+
+    /// Publish the master chain as `n` ×2 script slots.
+    fn v271_gain_master(e: &Engine, reg: &crate::fx::Registry, n: usize) {
+        let desc = reg.desc("v253x2").unwrap().clone();
+        let slots: Vec<FxSlot> = (0..n)
+            .map(|_| {
+                FxSlot::scripted(
+                    reg.create_instance("v253x2", 48000.0, &[0.0]).unwrap(),
+                    desc.clone(),
+                )
+            })
+            .collect();
+        e.set_master_fx(TrackFx { slots: Arc::new(slots) });
+    }
+
+    #[test]
+    fn v271_master_chain_processes_the_sum() {
+        // AC pin (a): tracks whose destination set includes MASTER
+        // contribute their post-chain output, and the master chain
+        // processes the SUM. Single sender: base ~0.125, the ×2 master
+        // chain doubles the physical output. Fan-out leg: 0 -> {MASTER, 1}
+        // makes the master carry the sender TWICE (the v186 fan-out law —
+        // own copy + the copy through the neutral bus); the ×2 master
+        // chain doubles THAT sum — proving the chain processes the sum,
+        // not just the direct copy.
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v271master", "v253x2", V253_X2_SRC);
+        let (e, n) = v186_engine();
+        let base = v186_capture(&e, n);
+        assert!(
+            base[700].abs() > 0.05,
+            "tone must ride the master (got {})",
+            base[700]
+        );
+        v271_gain_master(&e, &reg, 1);
+        let doubled = v186_capture(&e, n);
+        assert!(
+            (doubled[700] - 2.0 * base[700]).abs() < 0.02,
+            "master chain must process the master sum: base {} doubled want \
+             ~{}, got {}",
+            base[700],
+            2.0 * base[700],
+            doubled[700]
+        );
+        // Fan-out sum leg: 0 -> {MASTER, 1} (master = 2x0.125 = 0.25 in,
+        // ×2 chain out = 0.5 = 4x base).
+        e.set_track_route(0, 1 << 1, true);
+        let fan = v186_capture(&e, n);
+        assert!(
+            (fan[700] - 4.0 * base[700]).abs() < 0.03,
+            "master chain processes the FAN-OUT sum: 0.25 into ×2 = 0.5 \
+             (want ~{}, got {})",
+            4.0 * base[700],
+            fan[700]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v271_master_excluded_track_absent_from_master() {
+        // AC pin (b): a track whose destinations EXCLUDE master does not
+        // appear at the master output — even with an active master chain
+        // (the chain processes silence; it never fabricates signal). The
+        // nowhere route (v254 § 7) is the exclusion law; restoring
+        // {MASTER} brings the doubled signal back (discrimination leg).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v271excl", "v253x2", V253_X2_SRC);
+        let (e, n) = v186_engine();
+        v271_gain_master(&e, &reg, 1); // the ×2 master chain stays live
+        e.set_track_route(0, 0, false); // nowhere: excludes MASTER
+        let off = v186_capture(&e, n);
+        assert!(
+            off[700] == 0.0 && off[900] == 0.0,
+            "an excluded (nowhere) track must not appear at the master \
+             output (got {} {})",
+            off[700],
+            off[900]
+        );
+        e.set_track_route(0, 0, true); // {MASTER} again
+        let back = v186_capture(&e, n);
+        assert!(
+            (back[700] - 0.25).abs() < 0.02,
+            "restoring {{MASTER}} must carry the doubled tone (~0.25, got {})",
+            back[700]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v271_default_master_chain_bit_exact() {
+        // AC pin (c) / § 13.4: the default project (every track -> MASTER,
+        // EMPTY master chain) is bit-exact vs today — the MIX-RT-1
+        // default-route law extended over the master chain: an explicit
+        // empty set_master_fx (bumping fx_gen, forcing the RT refresh)
+        // must not change one sample. The discrimination leg (a real ×2
+        // chain differs) proves the harness actually reads the master
+        // table — anti-vacuity, the v186 law.
+        let (e, n) = v186_engine();
+        let base = v186_capture(&e, n);
+        assert!(
+            base[700].abs() > 0.05,
+            "tone must ride the bus (got {})",
+            base[700]
+        );
+        e.set_master_fx(TrackFx::default());
+        let empty = v186_capture(&e, n);
+        assert_eq!(
+            v186_bits(&base),
+            v186_bits(&empty),
+            "an EMPTY master chain must be BIT-exact vs the untouched \
+             project (§ 13.4)"
+        );
+        if crate::fx::rustc_available() {
+            let (reg, dir) = v48_reg("v271bitex", "v253x2", V253_X2_SRC);
+            v271_gain_master(&e, &reg, 1);
+            let doubled = v186_capture(&e, n);
+            assert!(
+                (doubled[700] - 2.0 * base[700]).abs() < 0.02,
+                "the ×2 master chain must differ from the empty one (got {})",
+                doubled[700]
+            );
+            assert_ne!(
+                v186_bits(&base),
+                v186_bits(&doubled),
+                "the harness must DISCRIMINATE the master table"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn v271_export_master_chain_full_only() {
+        // § 13.3 export-speakers-agreement: the master chain rides the
+        // FULL export (the folded mix = what the speakers get); STEMS stay
+        // per-track/clip contributions — the master bus is not part of a
+        // stem. Empty master chain: the full export stays BIT-exact
+        // (§ 13.4 legacy law).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v271export", "v253x2", V253_X2_SRC);
+        let (e, n) = v186_engine();
+        let base_full = e.render_tracks(None, n).expect("export audible");
+        let base_stem = e.render_tracks(Some(0), n).expect("stem audible");
+        e.set_master_fx(TrackFx::default()); // explicit empty: § 13.4 law
+        let empty_full = e.render_tracks(None, n).expect("export audible");
+        assert_eq!(
+            v186_bits(&base_full),
+            v186_bits(&empty_full),
+            "empty master chain must leave the full export BIT-exact (§ 13.4)"
+        );
+        v271_gain_master(&e, &reg, 1);
+        let full = e.render_tracks(None, n).expect("export audible");
+        assert!(
+            (full[n / 2] - 2.0 * base_full[n / 2]).abs() < 0.02,
+            "the master chain must process the full export: {} want ~{}",
+            full[n / 2],
+            2.0 * base_full[n / 2]
+        );
+        let stem = e.render_tracks(Some(0), n).expect("stem audible");
+        assert_eq!(
+            v186_bits(&base_stem),
+            v186_bits(&stem),
+            "stems ignore the master bus (§ 13.3 — per-track contributions)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn v186_rt_fast_path_gate() {
         // R2 source law (unique call-site needles, not comment prose): the
