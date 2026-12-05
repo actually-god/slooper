@@ -536,6 +536,24 @@ mod seam_tests {
             w.matches("create_container(").count() >= 3,
             "create_container must serve both generations + its definition"
         );
+        // v270 (card t_36d000e8): the production open paths no longer
+        // block — the embed parent is CAPTURED on the UI lane at open
+        // time and carried into the queued creation job through the
+        // explicit-parent helper (a job-time global read would race the
+        // set_embed_parent(0) clear). Definition + both VST generations
+        // + the CLAP twin = 4 call shapes; the test wrapper adds one.
+        assert!(
+            w.contains("fn create_container_at"),
+            "win32 lost the explicit-parent container helper (v270 law)"
+        );
+        assert!(
+            w.matches("create_container_at(").count() >= 4,
+            "create_container_at must serve both VST generations + CLAP (v270 law)"
+        );
+        assert!(
+            w.matches("embed_parent().map(").count() >= 3,
+            "every production open path must CAPTURE the embed parent at open time (v270 law)"
+        );
 
         let ui = code_lines(&format!("{}/src/ui.rs", env!("CARGO_MANIFEST_DIR")));
         assert!(ui.contains("embed_wanted()"), "ui lost the embed predicate");
