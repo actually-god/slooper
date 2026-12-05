@@ -642,6 +642,11 @@ enum RollGesture {
     BendCurve { idx: usize },
     /// v52 R6: drag a bar in the velocity lane (absolute from pointer y).
     VelDrag { idx: usize },
+    /// v271 (t_e1e33b3c): drag the velocity-lane seam to resize the
+    /// view window's height (the track-separator idiom). `h0`/`y0` =
+    /// height + pointer y at grab; the lane grows with the signed delta
+    /// (drag up = taller), clamped by [`App::set_vel_lane_h`].
+    VelLaneResize { h0: f32, y0: f32 },
 }
 
 /// In-flight three-step calibration for one continuous (knob) MIDI binding.
@@ -1125,6 +1130,15 @@ const COL_VEL_BASELINE: Color32 = Color32::from_gray(85);
 /// text hue).
 const COL_VEL_GUIDE: Color32 = Color32::from_rgba_premultiplied(101, 92, 52, 110);
 const COL_VEL_HOVER_TXT: Color32 = Color32::from_rgb(230, 230, 170);
+// v271 (t_e1e33b3c): velocity-lane geometry homes. The lane IS the
+// velocity view window; its height is USER geometry (Config vel_lane_h,
+// raw storage + clamp-at-use like vel_view_pair) — drag the lane seam to
+// resize it, the arrangement track-separator idiom. VEL_LANE_H is the
+// pre-v271 height (the serde default's mirror in config.rs and the v127
+// law's byte-identity anchor); MIN/MAX are the setter's sane clamps.
+const VEL_LANE_H: f32 = 30.0;
+const VEL_LANE_MIN_H: f32 = 12.0;
+const VEL_LANE_MAX_H: f32 = 240.0;
 
 // v266 (t_64ca107e): the velocity-lane VIEW LAW. The lane can map a
 // chosen velocity window [lo..hi] onto its full height (fine editing near
@@ -2195,6 +2209,10 @@ pub struct App {
     /// normalized through `vel_view_pair` at use). (0,127) = full lane.
     vel_view_lo: u8,
     vel_view_hi: u8,
+    /// v271 (t_e1e33b3c): velocity-lane view-window height (px) — user
+    /// geometry, drag the lane seam to resize (Config mirror, raw storage;
+    /// the frame read + setter clamp to VEL_LANE_MIN_H..=VEL_LANE_MAX_H).
+    vel_lane_h: f32,
     /// v268 (t_91a42416): pitch-curve draw mode (Config mirror;
     /// 0 = continuous smart-fit multi-point, 1 = simple single segment).
     nb_draw_mode: u8,
@@ -3335,6 +3353,8 @@ impl App {
             roll_vel_step: cfg.roll_vel_step.clamp(1, 32),
             vel_view_lo: cfg.vel_view_lo,
             vel_view_hi: cfg.vel_view_hi,
+            // v271: raw storage — the frame read clamps to the lane bounds.
+            vel_lane_h: cfg.vel_lane_h,
             nb_draw_mode: cfg.nb_draw_mode,
             auto_snap_on: cfg.auto_snap_on,
             auto_snap_sub: sub_idx(cfg.auto_snap_sub),
@@ -6877,6 +6897,15 @@ impl App {
         }
     }
 
+    /// v271 (t_e1e33b3c): user height of the velocity-lane view window —
+    /// the set_track_h idiom for the lane: ONE setter, the sane clamps
+    /// live here, and the frame read re-clamps defensively (raw storage,
+    /// the vel_view_pair pattern). The seam drag calls this per frame;
+    /// the commit persists the result.
+    fn set_vel_lane_h(&mut self, h: f32) {
+        self.vel_lane_h = h.clamp(VEL_LANE_MIN_H, VEL_LANE_MAX_H);
+    }
+
     /// v46: (re)publish track `t`'s POLY copy row: one exact headless copy
     /// of its configured synth per child lane (cap 12 — lanes beyond the
     /// row share copy 0, the historic merged behaviour). Scripts respawn
@@ -8069,6 +8098,8 @@ impl App {
             roll_vel_step: self.roll_vel_step.clamp(1, 32),
             vel_view_lo: self.vel_view_lo,
             vel_view_hi: self.vel_view_hi,
+            // v271: exact user geometry survives reload (t_66272336 lesson).
+            vel_lane_h: self.vel_lane_h,
             nb_draw_mode: self.nb_draw_mode,
             dir_memo: self.dir_memo.clone(),
             vol_scale_v2: true,
@@ -8260,6 +8291,8 @@ impl App {
             // v266: raw storage; every consumer normalizes via vel_view_pair.
             "vel_view_lo" => self.vel_view_lo = cfg.vel_view_lo,
             "vel_view_hi" => self.vel_view_hi = cfg.vel_view_hi,
+            // v271: raw storage; the frame read clamps to the lane bounds.
+            "vel_lane_h" => self.vel_lane_h = cfg.vel_lane_h,
             // v268: pitch-curve draw mode (0 continuous / 1 simple).
             "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
             "project_dir" => self.project_dir = cfg.project_dir.clone(),
@@ -15496,8 +15529,18 @@ impl App {
         // the "want height not horizontal" want — drag bars there) and a
         // pitch-GLIDE lane holding editable segments (endpoints + a
         // mid-curve dot), sharing the note grid's time axis. The glide
-        // lane maps \u{b1}12 st across its height.
-        const VEL_LANE_H: f32 = 30.0;
+        // lane maps ±12 st across its height.
+        // v271: the lane height is USER geometry now (Config vel_lane_h;
+        // the VEL_LANE_MIN_H..=VEL_LANE_MAX_H clamp re-applied at the read
+        // — v266 raw-storage idiom; a non-finite stored height falls back
+        // to the VEL_LANE_H home instead of poisoning every rect). The
+        // default 30.0 keeps the v127 law byte-identical; every consumer
+        // below derives from this read.
+        let vel_lane_h = if self.vel_lane_h.is_finite() {
+            self.vel_lane_h.clamp(VEL_LANE_MIN_H, VEL_LANE_MAX_H)
+        } else {
+            VEL_LANE_H
+        };
         const BEND_LANE_H: f32 = 46.0;
         // v105 (pb-3): the GLIDE LANE RETIRED onto the notes (spec § 4
         // "Retire"). The strip exists only while a loaded project still
@@ -15517,7 +15560,7 @@ impl App {
             egui::pos2(rect.max.x - SB, lane_bot),
         );
         let vel_lane = egui::Rect::from_min_max(
-            egui::pos2(grid_x0, lane_bot - bend_h - VEL_LANE_H),
+            egui::pos2(grid_x0, lane_bot - bend_h - vel_lane_h),
             egui::pos2(rect.max.x - SB, lane_bot - bend_h),
         );
         let bend_c = (bend_lane.min.y + bend_lane.max.y) * 0.5;
@@ -15526,6 +15569,21 @@ impl App {
         let st_at = |y: f32| (((bend_c - y) / bend_amp) * 12.0).clamp(-12.0, 12.0);
         let in_bend = |pt: egui::Pos2| lane_open && bend_lane.contains(pt);
         let in_vel = |pt: egui::Pos2| vel_lane.contains(pt);
+        // v271 (t_e1e33b3c): the resize handle — the app's separator-band
+        // family (the arrangement `track_block` idiom, the SAME component
+        // family as every other main-GUI resizable element): a
+        // TRACK_SEP_HIT grab band on the GRID side of the lane seam,
+        // painted with the COL_SEP_BAR/COL_SEP_BAR_HOT seam bar and a
+        // ResizeVertical cursor on hover. STRICTLY above the seam: the
+        // shallowest v127 press is the painted top of a 127 bar at
+        // min.y + VEL_PAD, so a seam-straddling hit band would steal that
+        // press and break the ONE-geometry law; the grid side keeps its
+        // exact pixels (the painted 3px bar still straddles for the look).
+        let vel_handle = egui::Rect::from_min_max(
+            egui::pos2(grid_x0, vel_lane.min.y - TRACK_SEP_HIT),
+            egui::pos2(rect.max.x - SB, vel_lane.min.y),
+        );
+        let in_vel_handle = |pt: egui::Pos2| vel_handle.contains(pt);
         // v127 (t_b18cbbf5): ONE geometry law for the velocity lane. Bars
         // paint over [vel_bar_top(v), max.y - VEL_PAD]; `vel_at_y` is its
         // EXACT algebraic inverse, so a press/release on a painted bar-top
@@ -15533,7 +15591,7 @@ impl App {
         // anchored at the lane floor over the full 30 px (origin AND span
         // wrong) — a press on a vel-127 bar's painted top read 119 (~8 %).
         const VEL_PAD: f32 = 2.0;
-        let vel_travel = VEL_LANE_H - 2.0 * VEL_PAD;
+        let vel_travel = vel_lane_h - 2.0 * VEL_PAD;
         // v266 (t_64ca107e): the frame's view-window pair, snapshotted ONCE
         // so paint, hover echo, drag AND every readout agree. Both sides of
         // the v127 coupling now call the SHARED law fns — paint through
@@ -15575,6 +15633,29 @@ impl App {
                 ],
                 egui::Stroke::new(1.0, COL_VEL_SEAM),
             );
+            // v271 (t_e1e33b3c): the resize seam — the separator bar of
+            // the app's track-separator family (`track_block`: TRACK_SEP
+            // thickness, COL_SEP_BAR rest / COL_SEP_BAR_HOT while the
+            // grab band is hovered or the resize is in flight). It paints
+            // over the v232 seam line for the look; the HIT band is the
+            // grid-side rect above (`vel_handle`) so the v127 law's exact
+            // press pixels stay the lane's.
+            {
+                let vel_resize_hot = matches!(roll.gesture, RollGesture::VelLaneResize { .. });
+                let hot = vel_resize_hot || hover.is_some_and(in_vel_handle);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(vel_lane.min.x, vel_lane.min.y - TRACK_SEP / 2.0),
+                        egui::vec2(vel_lane.width(), TRACK_SEP),
+                    ),
+                    0.0,
+                    if hot {
+                        COL_SEP_BAR_HOT
+                    } else {
+                        COL_SEP_BAR
+                    },
+                );
+            }
             // Rhythm structure inside the lane: the grid's line hierarchy
             // dimmed one step (bars read 16ths without competing).
             {
@@ -15897,7 +15978,11 @@ impl App {
         // no exceptions — a hidden neighbour's cap must never
         // drive the cursor under the topmost note's body.
         let hover_icon = hover.and_then(|hp| {
-            if in_grid(hp) {
+            // v271: the lane-seam grab band reads as a resize handle first
+            // (the track-separator idiom) — before the grid's own cursors.
+            if in_vel_handle(hp) {
+                Some(egui::CursorIcon::ResizeVertical)
+            } else if in_grid(hp) {
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, hp) {
                     Some((_, n0, n1)) => {
                         if (x_of(n0) - hp.x).abs() <= EDGE_PX || (x_of(n1) - hp.x).abs() <= EDGE_PX
@@ -16012,6 +16097,23 @@ impl App {
                     );
                 }
             }
+        }
+        // v271 (t_e1e33b3c): the seam handle's hover echo — the affordance
+        // says what it does (the feedback law), and names the view window's
+        // current height in px (the drag + commit echoes carry the same
+        // number). Same family as the lane echo above: same anchor, hue,
+        // and size — one component language on the lane.
+        if let Some(hp) = hover.filter(|p| in_vel_handle(*p)) {
+            painter.text(
+                hp + egui::vec2(12.0, -16.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!(
+                    "velocity view {vel_lo}-{vel_hi} \u{b7} {} px \u{b7} drag to resize",
+                    vel_lane_h as i32
+                ),
+                egui::FontId::proportional(9.0),
+                COL_VEL_HOVER_TXT,
+            );
         }
         // v38 R2: a click whose press AND release landed in one
         // event frame (whenever the UI thread has any backlog —
@@ -16187,6 +16289,18 @@ impl App {
                             add: false,
                         };
                     }
+                } else if in_vel_handle(pt) {
+                    // v271 (t_e1e33b3c): the seam grab band resizes the
+                    // view window — the track-separator gesture. Placed
+                    // after the lane's own presses (the band is grid-side
+                    // of the seam, so they never overlap) and before the
+                    // Z-draw branch (the band sits ON the grid, where an
+                    // empty-space drag would otherwise draw a note).
+                    self.status = "velocity view: resize".into();
+                    roll.gesture = RollGesture::VelLaneResize {
+                        h0: vel_lane_h,
+                        y0: pt.y,
+                    };
                 } else if ui.input(|i| i.key_down(egui::Key::Z))
                     && note_hit(&roll.pat.notes, &roll.pat.note_bends, pt).is_some()
                 {
@@ -16649,6 +16763,15 @@ impl App {
                         }
                         roll.changed = true;
                     }
+                    // v271 (t_e1e33b3c): live view-window resize — the
+                    // track-separator signed-delta law (drag up = taller).
+                    // The clamps live in set_vel_lane_h and the frame read
+                    // re-clamps, so the v127 law rides the new height from
+                    // the next frame on (the sibling's height-resize
+                    // semantics drop onto this same mechanism).
+                    RollGesture::VelLaneResize { h0, y0 } => {
+                        self.set_vel_lane_h(h0 + (y0 - pt.y));
+                    }
                     RollGesture::Marquee { .. } => {} // painted live
                     RollGesture::None => {}
                 }
@@ -16658,6 +16781,7 @@ impl App {
                 let was_fresh = matches!(roll.gesture, RollGesture::Move { fresh: true, .. });
                 let was_move = matches!(roll.gesture, RollGesture::Move { .. });
                 let was_resize = matches!(roll.gesture, RollGesture::Resize { .. });
+                let was_vel_resize = matches!(roll.gesture, RollGesture::VelLaneResize { .. });
                 if let RollGesture::Marquee { from, add } = roll.gesture {
                     let box_r = egui::Rect::from_two_pos(from, pt);
                     let hits: Vec<usize> = roll
@@ -16832,6 +16956,13 @@ impl App {
                     };
                 } else if was_resize && roll.changed {
                     self.status = "note length changed \u{b7} drag the yellow caps".into();
+                } else if was_vel_resize {
+                    // v271: the track idiom's commit — the new number in
+                    // the status echo + the persist (t_66272336 lesson:
+                    // the EXACT user geometry survives reload).
+                    self.save_config();
+                    let h = self.vel_lane_h as i32;
+                    self.status = format!("velocity view \u{b7} {h} px");
                 }
                 roll.gesture = RollGesture::None;
                 roll.drag_notes.clear();
@@ -62044,6 +62175,315 @@ mod tests {
         app.save_config();
         let cfg = crate::config::Config::load();
         assert_eq!((cfg.vel_view_lo, cfg.vel_view_hi), (40, 110));
+    }
+
+    // ============ v271 (t_e1e33b3c): velocity-lane view-window resize ====
+    // The lane IS the velocity view window: drag its seam — the
+    // arrangement TRACK-SEPARATOR family (TRACK_SEP band, COL_SEP_BAR /
+    // COL_SEP_BAR_HOT seam bar, ResizeVertical cursor, signed-delta drag,
+    // clamped setter, save-on-release commit echo) — to resize it, exactly
+    // like resizing a track. The v127 ONE-geometry law and the v266 view
+    // law ride ANY height; the default geometry stays byte-identical.
+
+    #[test]
+    fn v271_vel_lane_seam_handle_paints_hover() {
+        // The handle IS the app's separator family: a COL_SEP_BAR seam
+        // band at the lane top at rest, COL_SEP_BAR_HOT while the grab
+        // band is hovered, plus the hover echo naming the affordance and
+        // the current height (the feedback law).
+        let mut app = headless_app("v271seam");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        let lane_top = bot - VEL_LANE_H; // default height (VEL_LANE_H home)
+        let lane_w = c.max.x - 10.0 - grid_x0;
+        let seam_bars = |shapes: &[egui::epaint::ClippedShape], col: Color32| -> Vec<egui::Rect> {
+            shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(r) => {
+                        if r.fill == col
+                            && (r.rect.center().y - lane_top).abs() < 2.5
+                            && (r.rect.width() - lane_w).abs() < 1.0
+                        {
+                            Some(r.rect)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let hot_bars = |shapes: &[egui::epaint::ClippedShape]| -> Vec<egui::Rect> {
+            seam_bars(shapes, COL_SEP_BAR_HOT)
+        };
+        // REST: the seam bar paints at the lane top (cool tone).
+        frame(&mut app, &ctx, vec![]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        assert!(
+            !seam_bars(&shapes, COL_SEP_BAR).is_empty(),
+            "rest seam bar paints at the lane top (v271 separator family)"
+        );
+        assert!(hot_bars(&shapes).is_empty(), "rest is the cool tone");
+        // HOVER the grab band (grid side, above the seam): hot bar + echo.
+        let hp = egui::pos2(grid_x0 + 80.0, lane_top - 3.5);
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        assert!(
+            !hot_bars(&shapes).is_empty(),
+            "hovering the grab band lights the seam (COL_SEP_BAR_HOT)"
+        );
+        let echo: Vec<String> = shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .filter(|s| s.contains("drag to resize"))
+            .collect();
+        assert!(
+            echo
+                .iter()
+                .any(|s| s.contains("velocity view") && s.contains("30 px")),
+            "hover echo names the affordance + height (got {echo:?})"
+        );
+        // UNHOVER: back to the cool tone.
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(egui::pos2(grid_x0 + 80.0, bot - 15.0))],
+        );
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        assert!(hot_bars(&shapes).is_empty(), "unhovered seam cools down");
+    }
+
+    #[test]
+    fn v271_vel_lane_resize_drag_grows_and_commits() {
+        // The seam drag resizes the view window: live during the drag
+        // (the law rides the new height), note velocities byte-identical,
+        // and the release commits with the number (track-separator idiom).
+        let mut app = headless_app("v271drag");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            // vel 127: the graded fill lands EXACTLY on the opaque token
+            // (the v127 family's probe idiom — painted_rect needs a0=255).
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 127,
+                press: 0,
+                start: 0,
+                len: 480,
+                bend: None,
+            });
+        }
+        frame(&mut app, &ctx, vec![]);
+        let p0 = egui::pos2(grid_x0 + 80.0, bot - 33.5); // band [bot-37, bot-30]
+        let p1 = egui::pos2(grid_x0 + 80.0, bot - 53.5); // up 20 px
+        frame(&mut app, &ctx, vec![moved(p0), btn(p0, egui::PointerButton::Primary, true)]);
+        assert!(
+            app.status.contains("velocity view"),
+            "press echoes the affordance: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![moved(p1)]);
+        assert!(
+            (app.vel_lane_h - 50.0).abs() < 0.01,
+            "live during the drag: {}",
+            app.vel_lane_h
+        );
+        frame(&mut app, &ctx, vec![moved(p1), btn(p1, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!((app.vel_lane_h - 50.0).abs() < 0.01);
+        assert!(
+            app.status.contains("50 px"),
+            "commit names the number: {}",
+            app.status
+        );
+        // Velocities byte-identical: resizing must not touch the notes.
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].vel, 127);
+        // The law rides the new height: travel 46 at H=50, the vel-127
+        // bar's painted top sits at bot-2-46 (the full travel).
+        let bar = painted_rect(&mut app, &ctx, (90, 160, 230)).expect("velocity bar painted");
+        let want_top = bot - 2.0 - 46.0;
+        assert!(
+            (bar.min.y - want_top).abs() < 0.6,
+            "law rides the new height: {bar:?} vs {want_top}"
+        );
+    }
+
+    #[test]
+    fn v271_vel_lane_resize_clamps() {
+        // Sane clamps (the set_vel_lane_h law): drag past the floor ->
+        // VEL_LANE_MIN_H, past the ceiling -> VEL_LANE_MAX_H. The drag is
+        // absolute (h0 + signed delta), so the clamps hold however far
+        // the pointer runs.
+        let mut app = headless_app("v271clamp");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        // DOWN past the floor: 30 - 23 = 7 -> clamped to 12.
+        let p0 = egui::pos2(grid_x0 + 80.0, bot - 33.5);
+        let pd = egui::pos2(grid_x0 + 80.0, bot - 10.5);
+        frame(&mut app, &ctx, vec![moved(p0), btn(p0, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(pd)]);
+        frame(&mut app, &ctx, vec![moved(pd), btn(pd, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            (app.vel_lane_h - VEL_LANE_MIN_H).abs() < 0.01,
+            "floor clamp: {}",
+            app.vel_lane_h
+        );
+        assert!(
+            app.status.contains("12 px"),
+            "commit names the clamped number: {}",
+            app.status
+        );
+        // UP past the ceiling: at h=12 the band sits at [bot-19, bot-12].
+        let q0 = egui::pos2(grid_x0 + 80.0, bot - 15.5);
+        let qu = egui::pos2(grid_x0 + 80.0, bot - 415.5); // up 400 px
+        frame(&mut app, &ctx, vec![moved(q0), btn(q0, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(qu)]);
+        frame(&mut app, &ctx, vec![moved(qu), btn(qu, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            (app.vel_lane_h - VEL_LANE_MAX_H).abs() < 0.01,
+            "ceiling clamp: {}",
+            app.vel_lane_h
+        );
+        assert!(
+            app.status.contains("240 px"),
+            "commit names the clamped number: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v271_vel_lane_law_scales_with_height() {
+        // v271: the v127 ONE-geometry law rides ANY height — at 60 px the
+        // travel is 56 and the coupling holds EXACTLY (press at the
+        // painted top of a bar re-reads its value; a law-y press reads the
+        // law's value). This is the mechanism the sibling's height-resize
+        // semantics drop onto.
+        let mut app = headless_app("v271law");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        app.vel_lane_h = 60.0;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 127,
+                press: 0,
+                start: 0,
+                len: 480,
+                bend: None,
+            });
+        }
+        frame(&mut app, &ctx, vec![]);
+        // Painted law at H=60: travel 56; the 127 bar spans [bot-58, bot-2].
+        let bar = painted_rect(&mut app, &ctx, (90, 160, 230)).expect("velocity bar painted");
+        assert!(
+            (bar.min.y - (bot - 2.0 - 56.0)).abs() < 0.6 && (bar.max.y - (bot - 2.0)).abs() < 0.6,
+            "painted bar must sit at [bot-58, bot-2] at H=60, got {bar:?}"
+        );
+        // Coupling: change the value away (mid-lane press), then press at
+        // the REMEMBERED painted top — 127 returns EXACTLY.
+        let mid = egui::pos2(grid_x0 + 80.0, bot - 30.0);
+        frame(&mut app, &ctx, vec![moved(mid), btn(mid, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(mid), btn(mid, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let v_mid = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
+        assert!(v_mid < 127, "mid-lane press must move velocity, got {v_mid}");
+        let top_y = bar.min.y;
+        let p = egui::pos2(grid_x0 + 80.0, top_y);
+        frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let v = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
+        assert_eq!(v, 127, "press at the ACTUAL painted top must re-read 127 at H=60");
+        // A law-y press for v=64 reads 64 EXACTLY (the inverse at height).
+        let p64 = egui::pos2(grid_x0 + 80.0, bot - 2.0 - 56.0 * 64.0 / 127.0);
+        frame(&mut app, &ctx, vec![moved(p64), btn(p64, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(p64), btn(p64, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let v64 = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
+        assert_eq!(v64, 64, "law-y press at H=60 reads the law's value");
+    }
+
+    #[test]
+    fn v271_vel_lane_default_geometry_unchanged() {
+        // Default config: the lane height IS the VEL_LANE_H home and the
+        // painted lane is byte-identical to the pre-v271 v127 law — the
+        // resize affordance adds zero geometry drift at the default.
+        let mut app = headless_app("v271defgeo");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let bot = c.max.y - 10.0;
+        assert_eq!(app.vel_lane_h, VEL_LANE_H, "default = the lane home");
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 127,
+                press: 0,
+                start: 0,
+                len: 480,
+                bend: None,
+            });
+        }
+        frame(&mut app, &ctx, vec![]);
+        let bar = painted_rect(&mut app, &ctx, (90, 160, 230)).expect("velocity bar painted");
+        assert!(
+            (bar.min.y - (bot - 2.0 - 26.0)).abs() < 0.6 && (bar.max.y - (bot - 2.0)).abs() < 0.6,
+            "v127 law at the default (travel 26): {bar:?}"
+        );
+        // The seam bar paints at the lane top at the default too (rest).
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let lane_top = bot - VEL_LANE_H;
+        let grid_x0 = c.min.x + 58.0;
+        let lane_w = c.max.x - 10.0 - grid_x0;
+        assert!(
+            shapes.iter().any(|cs| matches!(&cs.shape,
+                egui::epaint::Shape::Rect(r) if r.fill == COL_SEP_BAR
+                    && (r.rect.center().y - lane_top).abs() < 2.5
+                    && (r.rect.width() - lane_w).abs() < 1.0)),
+            "rest seam bar paints at the default lane top"
+        );
+    }
+
+    #[test]
+    fn v271_vel_lane_resize_persists_exact() {
+        // The t_66272336 dock-geometry lesson: the EXACT user geometry
+        // survives reload. Drag the seam to a FRACTIONAL height, release
+        // (the commit saves), and a fresh Config::load returns it exactly.
+        let mut app = headless_app("v271vewsave");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        let p0 = egui::pos2(grid_x0 + 80.0, bot - 33.5);
+        let p1 = egui::pos2(grid_x0 + 80.0, bot - 50.8); // up 17.3 px
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![moved(p0), btn(p0, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(p1)]);
+        frame(&mut app, &ctx, vec![moved(p1), btn(p1, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let h = app.vel_lane_h;
+        assert!((h - 47.3).abs() < 0.01, "live drag set the height: {h}");
+        let cfg = crate::config::Config::load();
+        assert_eq!(cfg.vel_lane_h, h, "EXACT geometry survives reload");
     }
 
     #[test]

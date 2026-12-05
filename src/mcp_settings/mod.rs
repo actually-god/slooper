@@ -87,6 +87,10 @@ pub const LIVE: &[&str] = &[
     "roll_vel_step",
     "vel_view_lo",
     "vel_view_hi",
+    // v271 (card t_e1e33b3c): velocity-lane view-window height — the
+    // seam drag writes it per frame and the frame read clamps it to
+    // 12..240 px; live is correct (the roll re-reads every frame).
+    "vel_lane_h",
     // v268 (card t_91a42416): pitch-curve draw mode (0=continuous,
     // 1=simple) — pure UI gate read at the next stroke commit, live is
     // correct.
@@ -210,6 +214,9 @@ fn meta(name: &str) -> Value {
         // v266: lane view window; the pair normalizes at use (hi >= lo+1).
         "vel_view_lo" => meta(Some("velocity lo"), Some(0), Some(126), None),
         "vel_view_hi" => meta(Some("velocity hi"), Some(1), Some(127), None),
+        // v271: lane view-window height; set_vel_lane_h clamps to this
+        // domain and the frame read re-clamps (raw storage).
+        "vel_lane_h" => meta(Some("px"), Some(12), Some(240), None),
         // v268: pitch-curve draw mode — u8 enum (0=continuous, 1=simple);
         // the int bounds ARE the domain (docs/SAMPLER-PITCH.md § 4).
         "nb_draw_mode" => meta(Some("draw mode 0=cont 1=simple"), Some(0), Some(1), None),
