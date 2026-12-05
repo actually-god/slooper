@@ -770,6 +770,14 @@ pub struct Config {
     pub vel_view_lo: u8,
     #[serde(default = "default_vel_view_hi")]
     pub vel_view_hi: u8,
+    /// v268 (t_91a42416): pitch-curve DRAW mode — 0 = continuous (the
+    /// smart-fit multi-point curve, the pre-v268 behaviour), 1 = simple
+    /// (every stroke commits as ONE curve point: a single segment start
+    /// -> one bend endpoint). A draw-tool preference like vel_view: it
+    /// lives here, not in the Pattern, and switching modes NEVER touches
+    /// stored curves.
+    #[serde(default)]
+    pub nb_draw_mode: u8,
     /// False only in configs written before 0.3.0, where volume was
     /// MIDI-linear (127 = 0 dB). `load` converts the stored faders once.
     #[serde(default)]
@@ -1073,6 +1081,7 @@ impl Default for Config {
             roll_vel_step: default_roll_vel_step(),
             vel_view_lo: 0,
             vel_view_hi: default_vel_view_hi(),
+            nb_draw_mode: 0,
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
             dir_memo: Default::default(),
@@ -2485,5 +2494,19 @@ mod tests {
         let tree = serde_json::to_value(Config::default()).unwrap();
         assert_eq!(tree["vel_view_lo"], 0);
         assert_eq!(tree["vel_view_hi"], 127, "Default writes the full window");
+    }
+
+    #[test]
+    fn v268_config_nb_draw_mode_serde_defaults() {
+        // v268 (t_91a42416): an OLD config without the draw-mode key
+        // loads CONTINUOUS (the pre-v268 behaviour — the
+        // byte-identical-default promise at the storage layer); the mode
+        // round-trips through serde.
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.nb_draw_mode, 0, "missing key = continuous");
+        let c2: Config = serde_json::from_str(r#"{"nb_draw_mode":1}"#).unwrap();
+        assert_eq!(c2.nb_draw_mode, 1, "simple round-trips");
+        let tree = serde_json::to_value(Config::default()).unwrap();
+        assert_eq!(tree["nb_draw_mode"], 0, "Default writes continuous");
     }
 }
