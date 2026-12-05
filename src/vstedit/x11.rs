@@ -827,10 +827,16 @@ pub fn open_editor(
     // `title`, and status echoes need the identity after the open returns.
     let identity = title.clone();
     let s2 = shared.clone();
-    // Creation (container window + effEditOpen) happens ON the GUI
-    // thread; blocking here means the returned handle already has an
-    // XID and either a live verification state machine or a verdict.
-    crate::vsthost::on_gui_thread(move || {
+    // v270 (card t_36d000e8): creation is QUEUED on the GUI thread and
+    // the handle returns IMMEDIATELY. The blocking `on_gui_thread` wait
+    // here froze the whole app until the editor mapped — the "frozen
+    // until the plugin GUI renders" tail of the load report (and it made
+    // the embed-parent wrap on win32 safe only by accident: there the
+    // wait WAS the happens-before edge; here the flags carry the verdict
+    // exactly like the CLAP async twin `clap_post`). The verify watchdog
+    // + the reaper adjudicate; a handle that never paints is reaped
+    // honestly, a failed creation lands in `open_failed`.
+    crate::vsthost::post(move || {
         REG.with(|reg| {
             // SAFETY: runs on the GUI thread, the sole owner of all
             // editor state (see module docs).
@@ -838,7 +844,7 @@ pub fn open_editor(
                 reg.borrow_mut().push(e);
             }
         });
-    })?;
+    });
     Ok(EditorWindow {
         path: path.to_string(),
         identity,
@@ -1487,7 +1493,12 @@ pub fn open_vst3_editor(
     let path_h = path.to_string();
     let path_j = path.to_string();
     let s2 = shared.clone();
-    crate::vsthost::on_gui_thread(move || {
+    // v270 (card t_36d000e8): queued, never awaited — see `open_editor`.
+    // The shadow-instance creation (dlopen + initialize + the verify
+    // state machine) used to block the caller for its whole duration;
+    // the handle now returns immediately and the GUI thread's job carries
+    // the verdict through the shared flags.
+    crate::vsthost::post(move || {
         REG3.with(|reg| {
             // SAFETY: runs on the GUI thread, the sole owner of all
             // editor state (see module docs).
@@ -1507,7 +1518,7 @@ pub fn open_vst3_editor(
                 reg.borrow_mut().push(e);
             }
         });
-    })?;
+    });
     Ok(EditorWindow {
         path: path_h,
         identity,

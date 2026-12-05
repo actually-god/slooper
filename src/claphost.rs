@@ -2486,10 +2486,27 @@ pub(crate) fn open_unlocked(
     saved: Option<&[f32]>,
     state: Option<&[u8]>,
 ) -> Result<std::sync::Arc<ClapStageEntry>, String> {
-    match crate::ffiguard::guarded(|| open_inner(path, plugin_id, sample_rate, saved, state)) {
+    // v270 (card t_36d000e8 AC-5): the per-plugin open-time stamp seam —
+    // every CLAP load funnels through here (twin of the VST stamp in
+    // `vsthost::open_inner`). The whole handshake is plugin code; the
+    // line is the measurement for slooper-side load latency.
+    let t0 = std::time::Instant::now();
+    let out = match crate::ffiguard::guarded(|| {
+        open_inner(path, plugin_id, sample_rate, saved, state)
+    }) {
         Ok(r) => r,
         Err(e) => Err(format!("CLAP plugin threw during open (bridge lost?): {e}")),
+    };
+    let name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let ms = t0.elapsed().as_millis();
+    match &out {
+        Ok(_) => eprintln!("[slooper:load] {name} (CLAP) opened in {ms} ms"),
+        Err(e) => eprintln!("[slooper:load] {name} (CLAP) FAILED after {ms} ms: {e}"),
     }
+    out
 }
 
 fn open_inner(
