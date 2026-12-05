@@ -2471,4 +2471,19 @@ mod tests {
         assert!(!m.delete_xf_curve("s-2"), "double delete = false");
         assert_eq!(m.xf_curve_names(), Vec::<&str>::new());
     }
+
+    #[test]
+    fn v266_config_vel_view_serde_defaults() {
+        // v266 (t_64ca107e): an OLD config without the lane-view keys
+        // loads the FULL window (the byte-identical-default promise at
+        // the storage layer); custom pairs round-trip through serde.
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!((c.vel_view_lo, c.vel_view_hi), (0, 127), "missing keys = full window");
+        let c2: Config =
+            serde_json::from_str(r#"{"vel_view_lo":40,"vel_view_hi":110}"#).unwrap();
+        assert_eq!((c2.vel_view_lo, c2.vel_view_hi), (40, 110));
+        let tree = serde_json::to_value(Config::default()).unwrap();
+        assert_eq!(tree["vel_view_lo"], 0);
+        assert_eq!(tree["vel_view_hi"], 127, "Default writes the full window");
+    }
 }
