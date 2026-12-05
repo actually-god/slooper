@@ -75249,7 +75249,7 @@ mod tests {
         for (x, y) in &pts {
             let t = ((x - grid_x0) / 160.0).clamp(0.0, 1.0);
             let c_paint = (row_c - y) * 100.0 / 11.0;
-            let c_audio = nb.cents_at(t as f32);
+            let c_audio = nb.cents_at(t);
             assert!(
                 (c_paint - c_audio).abs() <= 1.0,
                 "painted sample at t={t:.3}: paint says {c_paint:+.1} c, audio says {c_audio:+.1} c (gap {} c — the retired law sat 5.5x off)",
