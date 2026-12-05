@@ -677,6 +677,12 @@ The **MASTER OUT** window (top bar ▸ Windows ▸ *Master out*, or `Ctrl+K`
 → "master") is the one place for the session's master section — the mixer
 dock deliberately carries no master controls of its own:
 
+- **FX · N — the master chain**: opens the MASTER channel's chain
+  window. Every track routed to MASTER contributes its post-fader
+  output, and that sum passes through these effects *before* the master
+  fader — a master EQ for cutting a universal noise floor or tuning the
+  mix for a room. Script effects only; an empty chain passes the mix
+  through untouched (bit-identical to releases without it);
 - **master volume** (−∞…+6 dB) with a **reset I** button that restarts the
   integrated-loudness measurement pass;
 - **peak L / R** meters in dBFS with sample-peak hold and a red clip LED
@@ -696,7 +702,9 @@ other window, and it folds its meter column gracefully when shrunk.
 vol × gain × chain × pan), **every track** (one file per track — pick a
 destination *folder*; each track with clips becomes `track-<N>` at the
 full project length, empty tracks skipped), the **whole project** (every
-track summed through its chain), or the **current selection** — just the
+track summed through its chain, then through the master channel's chain —
+the exact signal the speakers get; per-track and selection exports stay
+master-free), or the **current selection** — just the
 selected clips, bounced **time-aligned** with the first clip at sample 0
 — as:
 
