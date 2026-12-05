@@ -770,6 +770,16 @@ pub struct Config {
     pub vel_view_lo: u8,
     #[serde(default = "default_vel_view_hi")]
     pub vel_view_hi: u8,
+    /// v271 (t_e1e33b3c): velocity-lane VIEW-WINDOW height in px — the
+    /// lane's portion of the roll is user geometry now: drag its seam to
+    /// resize (the arrangement track-separator idiom), and the exact
+    /// value survives reload like every other user geometry. Raw storage
+    /// (v266 idiom): consumers clamp to the lane's sane bounds at use
+    /// (`ui::VEL_LANE_MIN_H..=VEL_LANE_MAX_H`); the default is the
+    /// pre-v271 lane height (`ui::VEL_LANE_H` home), so the v127 law is
+    /// byte-identical until the user resizes.
+    #[serde(default = "default_vel_lane_h")]
+    pub vel_lane_h: f32,
     /// v268 (t_91a42416): pitch-curve DRAW mode — 0 = continuous (the
     /// smart-fit multi-point curve, the pre-v268 behaviour), 1 = simple
     /// (every stroke commits as ONE curve point: a single segment start
@@ -1081,6 +1091,7 @@ impl Default for Config {
             roll_vel_step: default_roll_vel_step(),
             vel_view_lo: 0,
             vel_view_hi: default_vel_view_hi(),
+            vel_lane_h: default_vel_lane_h(),
             nb_draw_mode: 0,
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
@@ -1242,6 +1253,13 @@ fn default_roll_vel_step() -> u8 {
 
 fn default_vel_view_hi() -> u8 {
     127
+}
+
+/// v271: the pre-v271 velocity-lane height — mirrors the `ui::VEL_LANE_H`
+/// home (config.rs owns its literal like every other default; the
+/// v271_config_vel_lane_h_serde pin freezes the pair in step).
+fn default_vel_lane_h() -> f32 {
+    30.0
 }
 
 fn default_grid_sub() -> u32 {
@@ -1704,6 +1722,7 @@ mod tests {
             roll_vel_step: default_roll_vel_step(),
             vel_view_lo: 40,
             vel_view_hi: 110,
+            vel_lane_h: default_vel_lane_h(),
             dir_memo: Default::default(),
             n_tracks: 16,
             shortcuts: vec![Some("R".into()), None, Some("Space".into())],
