@@ -633,6 +633,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("scriptbuild.rs", "pub const COMPILE_POOL_CAP: usize = 8;", 1), // v248 (card t_f50a4572): rustc compile-pool worker cap — build-plumbing const (zero geometry), single home read only by pool_cap (contention battery P8 0.48s vs P16 0.41s justifies 8; pinned by v248_run_bounded_caps_concurrency)
     ("ui.rs", "const MIX_LINK_HDR: f32 = 26.0;", 1), // v253 (card t_edb64678): mixer header-band reserved height — ONE home read only by mixer_body (independent strip top, band_bottom floor, header-rect centering); band containment pinned by v253_link_toggle_paints_both_placements; card comment on t_2076e182
     ("ui.rs", "const MIX_SB_W: f32 = 12.0;", 1), // v254 (card t_2408681d): mixer vertical scrollbar thickness — ONE home read only by mixer_body (bar rect right-edge band); solid-chrome/overflow law pinned by v254_mix_sb_chrome_overflow_both_placements; card comment on t_2076e182
+    ("ui.rs", "const NB_FIT_EPS: f32 = 4.0;", 1), // v268 (card t_91a42416): pitch-curve SMART FIT tolerance in cents — fit-law const (zero geometry), single home read only by fit_pitch_stroke + the SIMPLE commit branch; tolerance contract pinned by v268_fit_dome_fewer_nodes_than_rdp_within_band + docs/SAMPLER-PITCH.md § 4 (v268_fit_contract_doc_is_the_spec); card comment on t_2076e182
 ];
 
 
