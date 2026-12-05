@@ -158,22 +158,26 @@ pub fn set_probe_mode(v: bool) -> bool {
 // In-window editor dock: slooper's main window (the winit HWND) acts as
 // the PARENT — the container is created as a plain `WS_CHILD` under it
 // with no frame of its own, slooper draws the chrome (an egui window),
-// and geometry is synced with [`set_container_rect`]. A process-global
-// seam instead of an extra parameter is deliberate: containers are built
-// ON the GUI thread inside `open_editor`/`open_vst3_editor`, whose caller
-// BLOCKS until creation completes (`on_gui_thread`), so
-// `set_embed_parent(h); open; set_embed_parent(0)` is strictly ordered
-// per open — and the frozen `x11.rs` twin keeps its exact signatures.
-// Probe children never set a parent; embed mode is opt-in via
-// `SLOOPER_WIN_EMBED` until the v47 dock integration (W8b p2) ships.
+// and geometry is synced with [`set_container_rect`]. The seam used to
+// be a process-global read inside `create_container`, ordered by the
+// caller's BLOCKING `on_gui_thread` wait. v270 (card t_36d000e8) queued
+// the creation jobs — the global now serves only the W8b tests and the
+// probe children; the production open paths CAPTURE the parent on the
+// GUI lane at open time (the `set_embed_parent` wrap is still strictly
+// ordered around the call) and carry it into the job
+// ([`create_container_at`]). The frozen `x11.rs` twin keeps its exact
+// signatures. Probe children never set a parent; embed mode is opt-in
+// via `SLOOPER_WIN_EMBED` until the v47 dock integration (W8b p2) ships.
 
 static EMBED_PARENT: AtomicUsize = AtomicUsize::new(0);
 
 /// Enable / disable embedding for the next container creation (0 = off:
 /// containers are W8a top-levels, the default). Only slooper's UI thread
 /// calls this, wrapped around an editor open (see `ui.rs`
-/// `plugin_window_open`); `on_gui_thread` gives the required
-/// happens-before edge to the GUI thread that reads it.
+/// `plugin_window_open`). v270: the production open paths capture the
+/// value on the UI thread at call time (the wrap is strictly ordered
+/// around the call) — the global itself is only read by the W8b tests
+/// and probe children, which run single-threaded.
 pub fn set_embed_parent(handle: u64) {
     EMBED_PARENT.store(handle as usize, Ordering::SeqCst);
 }
@@ -546,9 +550,24 @@ fn container_style(embedded: bool, probe: bool) -> WINDOW_STYLE {
 /// title bar — otherwise it is the W8a top-level. Probe mode never adds
 /// `WS_VISIBLE` in either mode (the never-shown probe container).
 unsafe fn create_container(title: &str, size: (i32, i32)) -> Result<HWND, String> {
+    create_container_at(title, size, embed_parent())
+}
+
+/// Same, but the embed parent is EXPLICIT. v270 (card t_36d000e8): the
+/// production open paths capture `embed_parent()` ON the GUI lane at
+/// open time — the caller's `set_embed_parent` wrap is strictly ordered
+/// around the call — and carry the parent into the QUEUED creation job.
+/// The blocking `on_gui_thread` wait that used to guarantee the global's
+/// ordering is gone, so a job-time global read would race the
+/// `set_embed_parent(0)` clear. The W8b tests + probe children keep the
+/// global-read wrapper above (probe children never embed).
+unsafe fn create_container_at(
+    title: &str,
+    size: (i32, i32),
+    embedded: Option<HWND>,
+) -> Result<HWND, String> {
     let hinst = ensure_class()?;
     let tname = utf16(&format!("slooper \u{2014} {title}"));
-    let embedded = embed_parent();
     let style = container_style(embedded.is_some(), probe_mode());
     let (w, h) = (size.0.max(8), size.1.max(8));
     unsafe {
@@ -1200,18 +1219,23 @@ pub fn open_editor(
     // `title`, and status echoes need the identity after the open returns.
     let identity = title.clone();
     let s2 = shared.clone();
-    // Creation (container window + effEditOpen) happens ON the GUI
-    // thread; blocking here means the returned handle already has an HWND
-    // and either a live verification state machine or a verdict.
-    crate::vsthost::on_gui_thread(move || {
+    // v270 (card t_36d000e8): the embed parent is read ON the GUI lane
+    // at open time — the caller's `set_embed_parent` wrap is strictly
+    // ordered around this call — and CAPTURED into the job: with the
+    // blocking wait gone, that wait WAS the W8b happens-before edge.
+    // Creation (container window + effEditOpen) is queued on the GUI
+    // thread and never awaited; the shared flags carry the verdict
+    // (same shape as the CLAP async twin).
+    let parent = embed_parent();
+    crate::vsthost::post(move || {
         REG.with(|reg| {
             // SAFETY: runs on the GUI thread, the sole owner of all
             // editor state (see module docs).
-            if let Some(e) = unsafe { make_editor(ae, &title, s2, cells, ncell) } {
+            if let Some(e) = unsafe { make_editor(ae, &title, s2, cells, ncell, parent) } {
                 reg.borrow_mut().push(e);
             }
         });
-    })?;
+    });
     Ok(EditorWindow {
         path: path.to_string(),
         identity,
@@ -1303,14 +1327,17 @@ unsafe fn make_editor(
     shared: Shared,
     cells: Arc<crate::vsthost::VstParams>,
     ncell: usize,
+    parent: Option<HWND>,
 ) -> Option<Editor> {
     let dbg = std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some();
     // (bisect) fixed seed size, same constant as the X twin.
     let (w0, h0) = (640i32, 420i32);
     // Container creation (top-level or W8b embed child) is shared with
-    // VST3 — see [`create_container`]. Probe containers are created
-    // UNSEEN (no `WS_VISIBLE`) — the initially-unmapped container twin (v24).
-    let win = match unsafe { create_container(title, (w0, h0)) } {
+    // VST3 — see [`create_container_at`]; the parent is the one captured
+    // at open time (v270), never a job-time global read. Probe containers
+    // are created UNSEEN (no `WS_VISIBLE`) — the initially-unmapped
+    // container twin (v24).
+    let win = match unsafe { create_container_at(title, (w0, h0), parent) } {
         Ok(w) => w,
         Err(e) => {
             if dbg {
@@ -1655,7 +1682,11 @@ pub fn open_vst3_editor(
     let path_h = path.to_string();
     let path_j = path.to_string();
     let s2 = shared.clone();
-    crate::vsthost::on_gui_thread(move || {
+    // v270 (card t_36d000e8): embed parent captured at open time (see
+    // `open_editor`); the shadow instantiation + creation is queued,
+    // never awaited.
+    let parent = embed_parent();
+    crate::vsthost::post(move || {
         REG3.with(|reg| {
             // SAFETY: runs on the GUI thread, the sole owner of all
             // editor state (see module docs).
@@ -1670,12 +1701,13 @@ pub fn open_vst3_editor(
                     writable,
                     params,
                     s2,
+                    parent,
                 )
             } {
                 reg.borrow_mut().push(e);
             }
         });
-    })?;
+    });
     Ok(EditorWindow {
         path: path_h,
         identity,
@@ -1787,6 +1819,7 @@ unsafe fn make_editor3(
     writable: Vec<bool>,
     params: Arc<crate::vsthost::VstParams>,
     shared: Shared,
+    parent: Option<HWND>,
 ) -> Option<Editor3> {
     let dbg = std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some();
     // Shadow instantiation runs under the process-wide loader lock, on
@@ -1830,8 +1863,9 @@ unsafe fn make_editor3(
     let (w0, h0) = (w0.clamp(200, 3840), h0.clamp(150, 2160));
     shared.width.store(w0, Ordering::SeqCst);
     shared.height.store(h0, Ordering::SeqCst);
-    // Same shared container path as VST2 (top-level or W8b embed child).
-    let win = match unsafe { create_container(&title, (w0, h0)) } {
+    // Same shared container path as VST2 (top-level or W8b embed child;
+    // the parent was captured at open time — v270).
+    let win = match unsafe { create_container_at(&title, (w0, h0), parent) } {
         Ok(w) => w,
         Err(_) => {
             shared.open_failed.store(true, Ordering::SeqCst);
@@ -2325,10 +2359,16 @@ struct EditorClap {
     dead_ticks: u32,
 }
 
-unsafe fn make_editor_clap(req: crate::vstedit::ClapEditorReq, shared: Shared) -> Option<EditorClap> {
+unsafe fn make_editor_clap(
+    req: crate::vstedit::ClapEditorReq,
+    shared: Shared,
+    parent: Option<HWND>,
+) -> Option<EditorClap> {
     let dbg = std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some();
     let title = req.title.clone();
-    let win = match unsafe { create_container(&title, (640, 420)) } {
+    // v270: the parent was captured at open time (same race class as the
+    // VST twins — the v266 job used to read the global at job-run time).
+    let win = match unsafe { create_container_at(&title, (640, 420), parent) } {
         Ok(w) => w,
         Err(_) => {
             shared.open_failed.store(true, Ordering::SeqCst);
@@ -2643,6 +2683,11 @@ pub(crate) fn open_clap_editor(req: crate::vstedit::ClapEditorReq) -> Result<Edi
     let identity = req.title.clone(); // v85 naming rule
     let path_h = req.path.clone();
     let shared_b = shared.clone();
+    // v270 (card t_36d000e8): the embed parent is captured HERE, on the
+    // GUI lane inside the caller's wrap — the v266 job used to read the
+    // global at job-run time, which races the `set_embed_parent(0)`
+    // clear now that the wait is gone.
+    let parent = embed_parent();
     // v266 twin: the plugin-side handshake runs as a job on the clap-gui
     // owner thread; failures land in the shared flags, handle unchanged.
     crate::claphost::clap_post(move || {
@@ -2651,7 +2696,7 @@ pub(crate) fn open_clap_editor(req: crate::vstedit::ClapEditorReq) -> Result<Edi
             // of REG4 on Windows too — or INLINE on the calling main
             // thread in a probe child / headless pin (single-thread
             // lane). Either way caller == owner, no borrow race.
-            if let Some(e) = unsafe { make_editor_clap(req, shared_b.clone()) } {
+            if let Some(e) = unsafe { make_editor_clap(req, shared_b.clone(), parent) } {
                 reg.borrow_mut().push(e);
             }
         });

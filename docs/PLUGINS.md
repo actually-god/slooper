@@ -238,6 +238,18 @@ this project (v10.2):
   thread. JUCE (and FLTK) bind their *global* message loop to the
   thread that first touches the plugin; when instantiation ran
   elsewhere, editors were created, sized — and never mapped.
+- **The GUI lane never WAITS on a plugin open.** (v270, card
+  t_36d000e8 — user report: the whole app frozen 5–10 s on the first
+  load of a third-party plugin.) Owning the thread is not owning the
+  wait: instantiation and editor creation are QUEUED on the plugin
+  thread and the open call returns immediately; the verdict lands
+  through shared flags the frame loop polls (`poll_vst_opens` +
+  `wake::ping`). A chain row mid-load shows its loading state and
+  publishes a passthrough slot, so the engine never sees a half-built
+  plugin. A blocking `recv()`/join on the GUI lane in ANY add,
+  restore, or editor-open path is a freeze bug by definition — the
+  v270 pins (`v270_restore_row_loads_async_*`,
+  `v270_no_blocking_open_on_gui_lane`) hold the line.
 - **Never call `XInitThreads()`.** With it in effect (it is
   process-global), plugin editors stop mapping their windows — verified
   by bisection, identical open sequence, painted vs. never-mapped.

@@ -4577,7 +4577,7 @@ impl App {
                     path,
                     kind,
                     plugin_id,
-                    name,
+                    name: _, // v270: the error echo moved to poll_vst_opens
                     params,
                     entry,
                     open_rx,
@@ -4615,19 +4615,26 @@ impl App {
                                 }),
                                 _ => None,
                             };
-                            match crate::vsthost::open_pid(
+                            // v270 (card t_36d000e8): the lazy open NEVER
+                            // blocks the GUI lane. This used to run the sync
+                            // `open_pid` right here — Evt::Ready's restore
+                            // rebuild opened EVERY restored row on the GUI
+                            // lane (the reported 5-10 s dead app: CLAP
+                            // handshake or VST3 dlopen+initialize per row).
+                            // Queue it on the plugin thread exactly like
+                            // `add_fx_plugin`; `poll_vst_opens` lands the
+                            // entry (or the honest error into `vst_note`)
+                            // and republishes. The row paints the loading
+                            // state meanwhile; a file that vanished keeps
+                            // the "× not loaded" paint (no channel).
+                            *open_rx = Some(crate::vsthost::open_async_pid(
                                 p,
                                 *kind,
                                 plugin_id.as_deref(),
                                 sr,
                                 Some(params),
                                 patch.as_ref(),
-                            ) {
-                                Ok(load) => *entry = Some(load.entry),
-                                Err(err) => {
-                                    self.vst_note = format!("{name}: {err}");
-                                }
-                            }
+                            ));
                         }
                     }
                     match entry {
@@ -4874,9 +4881,11 @@ impl App {
     ) -> Result<crate::vstedit::EditorWindow, String> {
         // W8b: in embed mode (Windows only — `embed_hwnd` never becomes
         // Some anywhere else) the container is born as a child of the main
-        // window, BOTH generations alike. The seam is ordered: the GUI
-        // thread reads the parent inside `on_gui_thread`, which this
-        // caller blocks on, so the wrap can only ever cover THIS open.
+        // window, BOTH generations alike. The seam is ordered: v270 — the
+        // open paths CAPTURE the parent on this lane at call time (the
+        // wrap is strictly ordered around the call) and carry it into the
+        // queued creation job, so the wrap can only ever cover THIS open
+        // (the blocking wait that used to provide the edge is gone).
         let parent = if self.embed_wanted() {
             self.embed_hwnd
         } else {
@@ -44268,6 +44277,22 @@ mod tests {
         );
         drop(tx);
         drop(app);
+    }
+
+    /// v270 AC (docs law): the PLUGINS.md host rules carry the
+    /// no-blocking-wait law — the design doc and the pins must not
+    /// drift apart.
+    #[test]
+    fn v270_docs_law_gui_lane_never_waits() {
+        let docs = include_str!("../docs/PLUGINS.md");
+        assert!(
+            docs.contains("The GUI lane never WAITS on a plugin open"),
+            "docs/PLUGINS.md lost the v270 no-blocking-wait law"
+        );
+        assert!(
+            docs.contains("poll_vst_opens"),
+            "the law must name the landing mechanism (poll_vst_opens + wake::ping)"
+        );
     }
 
     // ================= v0.7 acceptance-criteria pins ======================
