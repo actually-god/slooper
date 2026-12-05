@@ -1125,6 +1125,45 @@ const COL_VEL_BASELINE: Color32 = Color32::from_gray(85);
 /// text hue).
 const COL_VEL_GUIDE: Color32 = Color32::from_rgba_premultiplied(101, 92, 52, 110);
 const COL_VEL_HOVER_TXT: Color32 = Color32::from_rgb(230, 230, 170);
+
+// v266 (t_64ca107e): the velocity-lane VIEW LAW. The lane can map a
+// chosen velocity window [lo..hi] onto its full height (fine editing near
+// a region); the window is a GLOBAL view setting (Config vel_view_lo/hi,
+// default 0..127) — an editing zoom, not musical data. The v127
+// one-geometry law EXTENDS, unchanged, in scaled space: `vel_view_norm`
+// is THE forward transform (paint) and `vel_view_denorm` ITS EXACT
+// inverse (drag) — the lane's `vel_bar_top`/`vel_at_y` closures are thin
+// wrappers over them, so paint and drag can never disagree about WHICH
+// velocity a lane pixel means. At the default pair both reduce
+// algebraically to the v127 math (`v / 127`, inverse `t * 127`), byte-
+// identical to the pre-v266 lane (the v127/v232 pins stay green).
+/// Normalize a stored view pair into the pair the lane law USES:
+/// `lo <= 126`, `hi >= lo + 1`, `hi <= 127`. Storage keeps raw values;
+/// every consumer normalizes through here (idempotent, deterministic).
+pub(crate) fn vel_view_pair(lo: u8, hi: u8) -> (u8, u8) {
+    let lo = lo.min(126);
+    (lo, hi.max(lo + 1).min(127))
+}
+/// v266 forward law: normalized [0..=1] lane position of velocity `v`
+/// (0 = the v=lo floor, 1 = the v=hi ceiling; values outside the view
+/// clamp — a below-window bar stands flat on the floor).
+#[inline]
+pub(crate) fn vel_view_norm(v: f32, lo: u8, hi: u8) -> f32 {
+    let (lo, hi) = vel_view_pair(lo, hi);
+    ((v - lo as f32) / (hi - lo) as f32).clamp(0.0, 1.0)
+}
+/// v266 inverse law: EXACT algebraic inverse of [`vel_view_norm`] —
+/// the velocity a normalized lane position `t` (0 = floor, 1 = ceiling)
+/// means. Rounding mirrors v127 (`.round().max(1)`): a press on a bar's
+/// painted top re-reads that bar's own velocity, in scaled space.
+#[inline]
+pub(crate) fn vel_view_denorm(t: f32, lo: u8, hi: u8) -> u8 {
+    let (lo, hi) = vel_view_pair(lo, hi);
+    (lo as f32 + t.clamp(0.0, 1.0) * (hi - lo) as f32)
+        .round()
+        .max(lo as f32)
+        .max(1.0) as u8
+}
 /// The legacy-glide curve-shape midpoint dot — orange = "bend the shape",
 /// distinct from the endpoint dots' COL_NOTE_CURVE.
 const COL_GLIDE_MID: Color32 = Color32::from_rgb(240, 150, 80);
@@ -2152,6 +2191,10 @@ pub struct App {
     q_sub: usize,
     /// v52 R6: wheel-tick velocity trim step for the piano roll.
     roll_vel_step: u8,
+    /// v266 (t_64ca107e): velocity-lane view window (global, persisted;
+    /// normalized through `vel_view_pair` at use). (0,127) = full lane.
+    vel_view_lo: u8,
+    vel_view_hi: u8,
     /// v34 R1: automation manager snap selector (its own, persisted).
     auto_snap_on: bool,
     auto_snap_sub: usize,
@@ -3287,6 +3330,8 @@ impl App {
             q_sub: sub_idx(cfg.q_sub),
             snap_sub: sub_idx(cfg.snap_sub),
             roll_vel_step: cfg.roll_vel_step.clamp(1, 32),
+            vel_view_lo: cfg.vel_view_lo,
+            vel_view_hi: cfg.vel_view_hi,
             auto_snap_on: cfg.auto_snap_on,
             auto_snap_sub: sub_idx(cfg.auto_snap_sub),
             last_auto_asset: None,
@@ -7993,6 +8038,8 @@ impl App {
             auto_snap_on: self.auto_snap_on,
             auto_snap_sub: SUBDIVISIONS[self.auto_snap_sub].0,
             roll_vel_step: self.roll_vel_step.clamp(1, 32),
+            vel_view_lo: self.vel_view_lo,
+            vel_view_hi: self.vel_view_hi,
             dir_memo: self.dir_memo.clone(),
             vol_scale_v2: true,
             project_dir: self.project_dir.clone(),
@@ -8180,6 +8227,9 @@ impl App {
             "snap_on" => self.snap_on = cfg.snap_on,
             "auto_snap_on" => self.auto_snap_on = cfg.auto_snap_on,
             "roll_vel_step" => self.roll_vel_step = cfg.roll_vel_step,
+            // v266: raw storage; every consumer normalizes via vel_view_pair.
+            "vel_view_lo" => self.vel_view_lo = cfg.vel_view_lo,
+            "vel_view_hi" => self.vel_view_hi = cfg.vel_view_hi,
             "project_dir" => self.project_dir = cfg.project_dir.clone(),
             "dir_memo" => self.dir_memo = cfg.dir_memo.clone(),
             "rack_collapsed" => {
@@ -14683,6 +14733,96 @@ impl App {
                             self.roll_vel_step
                         );
                     }
+                    // v266 (t_64ca107e): velocity-lane VIEW zoom — pick the
+                    // velocity range that fills the lane's full height for
+                    // fine editing near a region. Global view setting,
+                    // persisted with config (like the wheel step above).
+                    // Paint and drag share vel_view_norm/vel_view_denorm,
+                    // so the v127 coupling law holds in scaled space.
+                    let (cur_lo, cur_hi) =
+                        vel_view_pair(self.vel_view_lo, self.vel_view_hi);
+                    let view_label = if (cur_lo, cur_hi) == (0, 127) {
+                        "vel view: full".to_string()
+                    } else {
+                        format!("vel view: {cur_lo}-{cur_hi}")
+                    };
+                    let mut view_set: Option<(u8, u8)> = None;
+                    // show_ui returns InnerResponse; the hover text lands on
+                    // its .response (the anchor button).
+                    let view_inner = egui::ComboBox::from_id_salt("roll_vel_view")
+                        // CloseOnClickOutside (v47 law): the lo/hi
+                        // DragValues inside must survive focus clicks.
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .selected_text(RichText::new(view_label).small())
+                        .show_ui(ui, |ui| {
+                            for (pl, ph, ptxt) in [
+                                (0u8, 127u8, "full (0-127)"),
+                                (0, 63, "soft (0-63)"),
+                                (64, 127, "loud (64-127)"),
+                                (96, 127, "fff zoom (96-127)"),
+                            ] {
+                                if ui
+                                    .selectable_label((cur_lo, cur_hi) == (pl, ph), ptxt)
+                                    .on_hover_text(
+                                        "Map this velocity range onto the lane's full height",
+                                    )
+                                    .clicked()
+                                {
+                                    view_set = Some((pl, ph));
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                let mut l = cur_lo;
+                                let mut h = cur_hi;
+                                let lr = ui.add(
+                                    egui::DragValue::new(&mut l)
+                                        .range(0..=126)
+                                        .speed(2)
+                                        .suffix(" lo"),
+                                );
+                                let hr = ui.add(
+                                    egui::DragValue::new(&mut h)
+                                        .range(1..=127)
+                                        .speed(2)
+                                        .suffix(" hi"),
+                                );
+                                if lr.changed() || hr.changed() {
+                                    view_set = Some(vel_view_pair(l, h));
+                                }
+                            });
+                            if ui
+                                .small_button("reset (0-127)")
+                                .on_hover_text("Back to the full velocity range")
+                                .clicked()
+                            {
+                                view_set = Some((0, 127));
+                                ui.close();
+                            }
+                        });
+                    view_inner.response.on_hover_text(
+                        "Velocity-lane zoom: choose the velocity range the lane maps \
+                         onto its FULL height \u{b7} fine editing near a region \
+                         \u{b7} bars and drag follow the same window (wheel trims \
+                         stay in real velocity units)"
+                    );
+                    if let Some((nl, nh)) = view_set {
+                        if (nl, nh) != (self.vel_view_lo, self.vel_view_hi) {
+                            self.vel_view_lo = nl;
+                            self.vel_view_hi = nh;
+                            self.save_config();
+                            // The state change answers itself (v177 law).
+                            self.status = if (nl, nh) == (0, 127) {
+                                "velocity view \u{b7} full (0-127)".into()
+                            } else {
+                                format!(
+                                    "velocity view \u{b7} {nl}-{nh} \u{b7} this range now \
+                                     fills the lane"
+                                )
+                            };
+                        }
+                    }
                     // v38 R4: the preview button SHOWS the audition
                     // state — while anything is playing it reads STOP in
                     // red (was: a static green label whether or not audio
@@ -15355,13 +15495,19 @@ impl App {
         // wrong) — a press on a vel-127 bar's painted top read 119 (~8 %).
         const VEL_PAD: f32 = 2.0;
         let vel_travel = VEL_LANE_H - 2.0 * VEL_PAD;
-        let vel_bar_top = |v: f32| vel_lane.max.y - VEL_PAD - v / 127.0 * vel_travel;
+        // v266 (t_64ca107e): the frame's view-window pair, snapshotted ONCE
+        // so paint, hover echo, drag AND every readout agree. Both sides of
+        // the v127 coupling now call the SHARED law fns — paint through
+        // vel_view_norm, the drag inverse through vel_view_denorm — so the
+        // coupling law holds IN SCALED SPACE by construction (at the
+        // default (0,127) these reduce to the exact v127 math).
+        let (vel_lo, vel_hi) = vel_view_pair(self.vel_view_lo, self.vel_view_hi);
+        let vel_scaled = (vel_lo, vel_hi) != (0, 127);
+        let vel_bar_top = |v: f32| {
+            vel_lane.max.y - VEL_PAD - vel_view_norm(v, vel_lo, vel_hi) * vel_travel
+        };
         let vel_at_y = |y: f32| {
-            (((vel_lane.max.y - VEL_PAD - y) / vel_travel)
-                .clamp(0.0, 1.0)
-                * 127.0)
-                .round()
-                .max(1.0) as u8
+            vel_view_denorm((vel_lane.max.y - VEL_PAD - y) / vel_travel, vel_lo, vel_hi)
         };
         // v=0 floor the bars stand on (== the fill rect's bottom:
         // the law's anchor, now visible).
@@ -15422,7 +15568,14 @@ impl App {
             }
             // Dynamic reference lines (GM velocity landmarks) + labels:
             // the lane now shows WHERE 20 or 110 is, not just how far.
+            // v266: a line OUTSIDE the view window is meaningless (its
+            // law y would clamp onto the lane edge and LIE), so scaled
+            // views draw only the in-window lines; the default window
+            // keeps all three, byte-identical to v232.
             for (rv, tag) in [(21.0f32, "ppp"), (85.0, "mf"), (121.0, "fff")] {
+                if !(rv >= vel_lo as f32 && rv <= vel_hi as f32) {
+                    continue;
+                }
                 let y = vel_bar_top(rv);
                 painter.line_segment(
                     [
@@ -15440,10 +15593,18 @@ impl App {
                 );
             }
             // Lane name (the legacy-glide strip's label language).
+            // v266: a scaled view names its window right in the header —
+            // the active scale is legible without opening any control.
             painter.text(
                 egui::pos2(vel_lane.min.x + 3.0, vel_lane.min.y + 3.0),
                 egui::Align2::LEFT_TOP,
-                "velocity \u{b7} drag a bar \u{b7} wheel over note or bar",
+                if vel_scaled {
+                    format!(
+                        "velocity {vel_lo}-{vel_hi} \u{b7} drag a bar \u{b7} wheel over note or bar"
+                    )
+                } else {
+                    "velocity \u{b7} drag a bar \u{b7} wheel over note or bar".to_string()
+                },
                 egui::FontId::proportional(8.0),
                 COL_VEL_LABEL,
             );
@@ -15796,7 +15957,17 @@ impl App {
                     painter.text(
                         hp + egui::vec2(12.0, -16.0),
                         egui::Align2::LEFT_TOP,
-                        format!("vel {} \u{b7} drag to set", n.vel),
+                        // v266: while a view window is active the echo also
+                        // names it — the value stays honest about the space
+                        // it lives in. Default view = the v232 string as-is.
+                        if vel_scaled {
+                            format!(
+                                "vel {} \u{b7} drag to set \u{b7} view {vel_lo}-{vel_hi}",
+                                n.vel
+                            )
+                        } else {
+                            format!("vel {} \u{b7} drag to set", n.vel)
+                        },
                         egui::FontId::proportional(9.0),
                         COL_VEL_HOVER_TXT,
                     );
