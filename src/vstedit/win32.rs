@@ -2634,18 +2634,27 @@ pub(crate) fn pump_clap_editors() {
 /// Open a CLAP plugin's own editor window (Win32 twin of the X11
 /// `open_clap_editor` — read that doc first). Same handle contract;
 /// `clap_window_api = "win32"`: the plugin parents its own child into
-/// our container. Main-thread ownership is the SAME law as the X twin
-/// (JUCE MessageManagerLock deadlocks off-main on Windows too).
+/// our container. OWNER-thread ownership is the SAME law as the X twin
+/// (v266: the persistent clap-gui thread instantiates AND creates AND
+/// pumps — JUCE MessageManagerLock is bound to the first-touch thread on
+/// Windows too).
 pub(crate) fn open_clap_editor(req: crate::vstedit::ClapEditorReq) -> Result<EditorWindow, String> {
     let shared = Shared::new();
     let identity = req.title.clone(); // v85 naming rule
     let path_h = req.path.clone();
-    REG4.with(|reg| {
-        // SAFETY: caller is the process main thread (UI update or probe
-        // child top level) — the sole owner of REG4 (see doc above).
-        if let Some(e) = unsafe { make_editor_clap(req, shared.clone()) } {
-            reg.borrow_mut().push(e);
-        }
+    let shared_b = shared.clone();
+    // v266 twin: the plugin-side handshake runs as a job on the clap-gui
+    // owner thread; failures land in the shared flags, handle unchanged.
+    crate::claphost::clap_post(move || {
+        REG4.with(|reg| {
+            // SAFETY: runs ON the clap-gui owner thread — the sole owner
+            // of REG4 on Windows too — or INLINE on the calling main
+            // thread in a probe child / headless pin (single-thread
+            // lane). Either way caller == owner, no borrow race.
+            if let Some(e) = unsafe { make_editor_clap(req, shared_b.clone()) } {
+                reg.borrow_mut().push(e);
+            }
+        });
     });
     Ok(EditorWindow {
         path: path_h,

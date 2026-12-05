@@ -2946,6 +2946,123 @@ fn default_from_plain(cur: f64, info: &ffi::ClapParamInfo) -> f32 {
 // dead DAW (t_cb95ff24 doctrine, extended to the CLAP editor surface).
 // Under `vst_loader_lock()` at create/teardown, per the VST hosting hard
 // rule (toolkit GUI bootstrap touches process-global state).
+// ---------------------------------------------------------------- v266 owner
+//
+/// ONE persistent thread owns the entire CLAP control plane: dlopen +
+/// instantiate, editor create/embed/show, the per-frame editor pump, and
+/// gui teardown. WHY (card t_f7c0d075, gdb-proven 2026-12-04): a
+/// JUCE-family CLAP (`ClapJuceWrapper::guiCreate`) takes a
+/// `juce::MessageManagerLock`, and JUCE's MessageManager is a PROCESS
+/// SINGLETON permanently bound to the thread that first touched it —
+/// which is the thread that ran the plugin's static init/instantiate
+/// (inside our dlopen). The v176 per-open loader thread created the MM
+/// there and then died; the v259 editor create ran on the UI thread and
+/// its `WaitableEvent::wait` never returned: UI frame loop frozen
+/// permanently, watchdog kill ~1 s later — the user's "remove a plugin
+/// while it is opening → freeze then crash". The probe CHILD worked
+/// because ONE thread did open AND create there. This thread keeps that
+/// invariant for the whole process: first-toucher == caller == pump, so
+/// the MM lock is always same-thread (JUCE allows that reentrantly).
+/// VST2/VST3 are untouched (their twins stay on vst2-gui; VST3 editor
+/// shadows never touch JUCE MM). A stuck plugin open now queues on THIS
+/// thread only — the UI and the vst2-gui plane survive it.
+fn clap_owner_tx() -> &'static std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name("clap-gui".into())
+            .spawn(move || {
+                CLAP_OWNER.set(true);
+                loop {
+                    // Editor windows tick at UI cadence; idle, a slow
+                    // heartbeat costs nothing (no registry exists).
+                    let tick = if crate::vstedit::clap_editors_active() > 0 {
+                        12
+                    } else {
+                        50
+                    };
+                    match rx.recv_timeout(std::time::Duration::from_millis(tick)) {
+                        Ok(job) => {
+                            // Jobs call into plugin code: the firewall
+                            // keeps a C++ throw from taking the thread —
+                            // and every later CLAP call — down (v42 law).
+                            if let Err(e) = crate::ffiguard::guarded(job) {
+                                eprintln!("[slooper] CLAP job threw on clap-gui thread: {e}");
+                            }
+                            while let Ok(job) = rx.try_recv() {
+                                if let Err(e) = crate::ffiguard::guarded(job) {
+                                    eprintln!("[slooper] CLAP job threw on clap-gui thread: {e}");
+                                }
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    // The editor state machines live here now (v266):
+                    // created, verified, sized, and retired on THIS
+                    // thread — `App::update` no longer pumps them.
+                    crate::vstedit::pump_clap_editors();
+                }
+            })
+            .expect("spawn clap-gui thread");
+        tx
+    })
+}
+
+thread_local! {
+    static CLAP_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True on the clap-gui thread.
+pub(crate) fn on_clap_owner() -> bool {
+    CLAP_OWNER.with(|c| c.get())
+}
+
+/// Probe children and the lib test suite keep the v259 single-threaded
+/// shape: the CALLING thread is the owner there (a child's editor verdict
+/// and the headless pins both pump on their own main thread — routing
+/// them through a second thread would split REG ownership in half).
+fn clap_inline() -> bool {
+    std::env::var_os("SLOOPER_EDITOR_PROBE").is_some() || cfg!(test)
+}
+
+/// Queue a closure onto the clap-gui owner thread (or run it inline in
+/// the single-threaded contexts above). NEVER blocks the caller.
+pub(crate) fn clap_post(job: impl FnOnce() + Send + 'static) {
+    if on_clap_owner() || clap_inline() {
+        if let Err(e) = crate::ffiguard::guarded(job) {
+            eprintln!("[slooper] inline CLAP job threw: {e}");
+        }
+        return;
+    }
+    let _ = clap_owner_tx().send(Box::new(job));
+}
+
+/// Run `f` ON the owner thread and wait for its result. Blocking is safe
+/// only from disposable loader threads / test code — never from the UI
+/// frame loop (the v0.10 non-blocking rule); callers on the owner run
+/// inline, so reentrancy is impossible.
+pub(crate) fn clap_call<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    if on_clap_owner() || clap_inline() {
+        return match crate::ffiguard::guarded(f) {
+            Ok(v) => v,
+            Err(e) => panic!("CLAP call threw inline: {e}"),
+        };
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let f = move || {
+        let _ = tx.send(f());
+    };
+    if clap_owner_tx().send(Box::new(f)).is_err() {
+        panic!("clap-gui owner thread is gone");
+    }
+    match rx.recv() {
+        Ok(v) => v,
+        Err(_) => panic!("clap-gui owner thread died inside a call"),
+    }
+}
 
 pub struct GuiCtl {
     plugin: *const ffi::ClapPlugin,
@@ -3077,6 +3194,66 @@ impl std::fmt::Debug for GuiCtl {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// v266 (card t_f7c0d075): the clap-gui OWNER thread is real, runs
+    /// queued jobs FIFO, and runs them OFF the posting thread. Sent via
+    /// the raw queue on purpose: `clap_post` inlines under cfg(test)
+    /// (probe/pin lane), which would make this pin vacuous.
+    #[test]
+    fn v266_clap_owner_thread_runs_jobs_fifo() {
+        use std::sync::atomic::Ordering;
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let base = N.load(Ordering::SeqCst);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let me = std::thread::current().id();
+        for i in 0..3usize {
+            let tx2 = done_tx.clone();
+            clap_owner_tx()
+                .send(Box::new(move || {
+                    N.fetch_add(1, Ordering::SeqCst);
+                    if i == 2 {
+                        let _ = tx2.send(std::thread::current().id());
+                    }
+                }))
+                .expect("owner queue open");
+        }
+        let owner = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("clap-gui owner thread never ran the jobs");
+        assert_eq!(
+            N.load(Ordering::SeqCst) - base,
+            3,
+            "every queued job must run, in order"
+        );
+        assert_ne!(
+            owner, me,
+            "jobs must run ON the owner thread, not the poster's"
+        );
+    }
+
+    /// v266 (card t_f7c0d075): `clap_call` returns the job's value and
+    /// blocks only the CALLER — the owner stays alive for the next job.
+    /// Same raw-queue bypass rationale as the pin above.
+    #[test]
+    fn v266_clap_call_roundtrips_value_off_thread() {
+        // NOTE: clap_call INLINES under cfg(test); pin the routed shape
+        // by calling the thread directly through the queue.
+        let (tx, rx) = std::sync::mpsc::channel();
+        clap_owner_tx()
+            .send(Box::new(move || {
+                let _ = tx.send(6u32 + 7);
+            }))
+            .unwrap();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 13);
+        // and the owner survives it: a second job runs (loop alive).
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        clap_owner_tx()
+            .send(Box::new(move || {
+                let _ = tx2.send(true);
+            }))
+            .unwrap();
+        assert!(rx2.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+    }
 
     /// v74 (TS-002 R4): the pure CLAP enum math. Only integer min/max
     /// within the shared 64-choice cap become stepped descriptors; the
