@@ -8,6 +8,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **The master channel has an effect chain of its own.** Every track
+  routed to MASTER contributes its post-fader output, and that sum now
+  passes through a master FX chain before the master fader — the **FX · N**
+  entry in the MASTER OUT window opens the chain window (add, reorder,
+  mute, remove and edit script effects), so a master EQ can cut a
+  universal noise floor or tune the whole mix for a room. The master bus
+  carries script effects for now (plugin hosting is a documented
+  follow-up); an empty chain is bit-identical to earlier releases, and
+  the full-project export runs the master chain while stems stay
+  per-track.
+
 - **CLAP plugins open their own windows.** A CLAP that ships an editor
   (`clap.gui`) now gets its real plugin window exactly like a VST3 —
   identity in the title, open/close/raise, resize within the plugin's

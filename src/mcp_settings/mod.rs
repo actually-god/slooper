@@ -151,6 +151,10 @@ pub const RESTART: &[&str] = &[
     "vst_dirs",
     "track_fx",
     "track_chain",
+    // v272 (card t_caf1b643): the master channel's chain is a slot table
+    // like track_chain — config-load at boot, republished through
+    // set_master_fx; no live MCP write path exists for it yet.
+    "master_chain",
     "track_vst",
     "track_synth",
     "track_synth_params",

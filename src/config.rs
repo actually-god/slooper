@@ -871,6 +871,12 @@ pub struct Config {
     /// a plugin can sit anywhere in the chain (the mixer-chain model).
     #[serde(default)]
     pub track_chain: Vec<Vec<ChainSave>>,
+    /// v272 (card t_caf1b643): the MASTER channel's session chain
+    /// (docs/MIXER-ROUTING.md § 13) — the bus every track routed to
+    /// MASTER feeds post-FX. Script rows only (v272 law); absent =
+    /// empty = the bit-exact legacy migration (§ 13.4).
+    #[serde(default)]
+    pub master_chain: Vec<ChainSave>,
     /// v32 R5: sidechain send mask — bit k of `sc_send[t]` means "track k's
     /// audio keys track t's effect chain" (mixer SC picker). The live copy
     /// rides the engine atomics (`Engine::set_sc_send`).
@@ -1128,6 +1134,7 @@ impl Default for Config {
             fx_dir: String::new(),
             track_fx: Vec::new(),
             track_chain: Vec::new(),
+            master_chain: Vec::new(),
             sc_send: Vec::new(),
             sc_recv_gain: Vec::new(),
             vst_dirs: Vec::new(),
@@ -1813,6 +1820,7 @@ mod tests {
             show_master: false, // exercise the non-default round-trip
             fx_dir: "/tmp/effects".into(),
             track_chain: Vec::new(), // exercise the legacy track_fx/track_vst migration
+            master_chain: Vec::new(),
             sc_send: Vec::new(),
             sc_recv_gain: Vec::new(),
             track_fx: vec![vec![TrackFxSave {
