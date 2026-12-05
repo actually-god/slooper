@@ -2729,17 +2729,22 @@ pub(crate) fn pump_clap_editors() {
 /// shared handle type. v259 amends the v34 "CLAP has no window" doctrine
 /// — see the claphost module doc.
 ///
-/// **MAIN-THREAD OWNERSHIP (measured, not stylistic):** JUCE-family CLAP
-/// gui factories (`ClapJuceWrapper::guiCreate` → `MessageManagerLock`)
-/// DEADLOCK when called off the process main thread — proved with a
-/// minimal C harness: `create` returns 1 on main, hangs forever on a
-/// worker, core dump at `WaitableEvent::wait`. So unlike the VST2/VST3
-/// twins (vst2-gui thread), this editor is BUILT AND PUMPED on the main
-/// thread: the caller (UI / probe child) runs here, and
-/// [`pump_clap_editors`] is called from `App::update` every frame. The
-/// one-time create cost (~seconds) is a UI hitch we accept, mirroring
-/// every other JUCE host; plugin calls run lock-free in the pump like
-/// the VST2 idle path (loader lock only at create/teardown).
+/// **OWNER-THREAD OWNERSHIP (v266, gdb-proven — replaces v259's
+/// main-thread law):** JUCE-family CLAP gui factories
+/// (`ClapJuceWrapper::guiCreate` → `MessageManagerLock`) wait forever
+/// unless the calling thread IS the plugin's JUCE message thread — and
+/// that identity is bound at FIRST TOUCH, i.e. to the thread that
+/// dlopened/instantiated the plugin (the v259 C harness measured "works
+/// on main, hangs on a worker" only because its harness instantiated on
+/// main too). The v176 per-open loader thread created the MM there and
+/// died; the v259 UI-thread create then froze the whole frame loop
+/// permanently (card t_f7c0d075: user sees "remove mid-open → freeze →
+/// crash"). So like the VST2/VST3 twins, this editor is BUILT AND PUMPED
+/// on one dedicated thread — the persistent `clap-gui` owner in
+/// claphost (same thread that instantiates; see `clap_owner_tx`) — and
+/// the caller (UI thread) only receives the shared handle and returns.
+/// Probe children and headless pins run the create INLINE on their own
+/// main thread (`clap_inline`), which preserves the v259 probe verdicts.
 pub(crate) fn open_clap_editor(req: ClapEditorReq) -> Result<EditorWindow, String> {
     if !x11_available() {
         return Err("no X11 display (CLAP editors need X11/XWayland)".into());
@@ -2747,12 +2752,21 @@ pub(crate) fn open_clap_editor(req: ClapEditorReq) -> Result<EditorWindow, Strin
     let shared = Shared::new();
     let identity = req.title.clone(); // v85 naming rule
     let path_h = req.path.clone();
-    REG4.with(|reg| {
-        // SAFETY: caller is the process main thread (UI update or probe
-        // child top level) — the sole owner of REG4 (see doc above).
-        if let Some(e) = unsafe { make_editor_clap(req, shared.clone()) } {
-            reg.borrow_mut().push(e);
-        }
+    let shared_b = shared.clone();
+    // v266: the whole plugin-side handshake (create/get_size/set_parent/
+    // show) runs as a job on the owner thread; failure lands in the
+    // shared flags (open_failed) exactly as a synchronous `fail` did, so
+    // the handle contract — Verify watchdog, honest fallback — is kept.
+    crate::claphost::clap_post(move || {
+        REG4.with(|reg| {
+            // SAFETY: runs ON the clap-gui owner thread — the sole owner
+            // of REG4 in the app — or INLINE on the calling main thread
+            // in a probe child / headless pin (single-thread lane).
+            // Either way caller == owner, so the borrow never races.
+            if let Some(e) = unsafe { make_editor_clap(req, shared_b.clone()) } {
+                reg.borrow_mut().push(e);
+            }
+        });
     });
     Ok(EditorWindow {
         path: path_h,

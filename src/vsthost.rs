@@ -3151,14 +3151,30 @@ pub fn open_pid(
     // toolkit thread-affinity requirement (no hosted editors, `clap.gui`
     // unimplemented), so the caller thread + loader lock is enough.
     if kind == VstKind::Clap {
-        let _loader = vst_loader_lock();
-        let entry = crate::claphost::open_unlocked(
-            path,
-            plugin_id,
-            sample_rate,
-            saved,
-            patch.map(|x| x.chunk.as_slice()),
-        )?;
+        // v266 (card t_f7c0d075): dlopen + instantiate runs on the ONE
+        // persistent CLAP owner thread — that thread must be the plugin's
+        // first JUCE touch (MM thread identity is permanent), because the
+        // editor's `guiCreate` later takes `MessageManagerLock`, and a
+        // cross-thread wait on it never returns (gdb stack of the frozen
+        // app: `ClapJuceWrapper::guiCreate -> WaitableEvent::wait`). The
+        // loader lock travels with the job; the caller gets the same
+        // result back. Sync-from-UI callers (project restore) block only
+        // as long as the queue takes — the queue itself can no longer
+        // hang on a stranded-message-thread wait.
+        let path = path.to_path_buf();
+        let plugin_id = plugin_id.map(|s| s.to_string());
+        let saved = saved.map(|s| s.to_vec());
+        let chunk = patch.map(|x| x.chunk.clone());
+        let entry = crate::claphost::clap_call(move || {
+            let _loader = vst_loader_lock();
+            crate::claphost::open_unlocked(
+                &path,
+                plugin_id.as_deref(),
+                sample_rate,
+                saved.as_deref(),
+                chunk.as_deref(),
+            )
+        })?;
         return Ok(VstLoad { entry });
     }
     let path = path.to_path_buf();
