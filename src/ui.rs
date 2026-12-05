@@ -22951,17 +22951,27 @@ fn paint_edo_label(
 
 // ---- v257 (card t_554e161c): tabbed-out viewability ------------------------
 // The repaint-tier decision lives HERE, pure, so headless pins hold the whole
-// contract (no live winit focus event needed to test it). Law:
-//  * FOCUSED + active          -> `PAINT_MS_ACTIVE` (v251 ~50 fps) — unchanged.
+// contract (no live winit focus event needed to test it). Law (v269 amended,
+// card t_b00ed840 — docs/AGENT-GUIDE.md wake.rs "Paint-tier law" table):
+//  * FOCUSED (Some(true))      -> `PAINT_MS_ACTIVE` (v251 ~50 fps) ALWAYS,
+//    regardless of `active`/`scene_live`. v251's 1 s idle backstop made the
+//    quiet FOCUSED UI crawl at ~1 fps (the user report, 2026-12-04; mouse
+//    movement only masked it — winit input events wake the loop regardless
+//    of the pacer). The v269 user directive OVERRULES the v251 CPU goal for
+//    the focused case: the GUI framerate must NOT depend on how many pixels
+//    are actually changing.
 //  * UNFOCUSED + scene alive   -> `PAINT_MS_BG` (~20 fps): transport position,
 //    record lamps and meters keep moving viewably while the user works in
-//    another window (the report: the tabbed-out UI crawled at the ~1 fps
+//    another window (the v257 report: the tabbed-out UI crawled at the ~1 fps
 //    idle safety net).
-//  * everything else           -> `PAINT_MS_IDLE` (v251 1 s backstop): a
-//    silent unfocused UI costs exactly what a focused idle one costs — the
-//    background tier is NOT the resurrected unconditional 10 Hz heartbeat.
-// `focused == None` (state not yet plumbed / headless ctx) counts as FOCUSED:
-// v251 behavior is the safe default.
+//  * UNFOCUSED + quiet         -> `PAINT_MS_IDLE` (v251 1 s backstop): the
+//    background tier is NOT the resurrected unconditional 10 Hz heartbeat;
+//    an unfocused silent UI keeps the v251 CPU contract byte-for-byte.
+// `focused == None` (state not yet plumbed / headless ctx) keeps the v251
+// semantics: active -> ACTIVE, else IDLE. The v269 always-active law fires
+// ONLY on an affirmative focus signal — production egui-winit sets
+// ViewportInfo.focused every frame (the v257 seam), so None is transient;
+// headless pins assert the None law stays the v251 one (v258 decay pins).
 // Hidden/occluded policy: App gets NO usable hidden signal on Wayland (winit
 // 0.30.13 `is_visible()/is_minimized()` return `None` — "clients don't know";
 // KWin simply stops presenting occluded surfaces), while on X11/Xwayland
@@ -22976,9 +22986,17 @@ pub(crate) const PAINT_MS_IDLE: u64 = 1000;
 /// RT master-peak atomic sits above the noise floor), which is what makes
 /// unfocused-but-visible worth ~20 fps even with the transport stopped
 /// (live input / an instrument being played — the meters are the moving
-/// surface then).
+/// surface then). v269 (card t_b00ed840): a FOCUSED window never idles —
+/// the focused branch is unconditional (docs/AGENT-GUIDE.md "Paint-tier
+/// law" table).
 pub(crate) fn paint_tier_ms(active: bool, scene_live: bool, focused: Option<bool>) -> u64 {
-    if focused == Some(false) && (active || scene_live) {
+    if focused == Some(true) {
+        // v269 (card t_b00ed840; user law 2026-12-04): focused => ACTIVE
+        // tier ALWAYS — the framerate must not depend on pixel churn or
+        // scene liveness. The v251 1 s backstop on a focused window was
+        // the reported ~1 fps crawl.
+        PAINT_MS_ACTIVE
+    } else if focused == Some(false) && (active || scene_live) {
         PAINT_MS_BG
     } else if active {
         PAINT_MS_ACTIVE
@@ -23006,8 +23024,11 @@ impl eframe::App for App {
         // (this frame registers the ping seam). Only the ~50 fps ACTIVE
         // path stays fast: transport running, a take rolling, a preview
         // or audition sounding. A truly idle UI redraws at worst once a
-        // second — the sweep multiplier that turned every per-frame cost
-        // into constant background CPU.
+        // second (v269 amendment, card t_b00ed840; docs/AGENT-GUIDE.md
+        // "Paint-tier law": that backstop covers the UNFOCUSED and
+        // focus-unknown tiers only — a FOCUSED UI rides the active tier
+        // ALWAYS, whatever the scene does) — the sweep multiplier that
+        // turned every per-frame cost into constant background CPU.
         crate::wake::install(ctx);
         let active = self.backend.engine.transport_on()
             || self.backend.engine.preview_active()
@@ -23023,7 +23044,10 @@ impl eframe::App for App {
         // editor (its chrome + persist echo update per frame), and a
         // short post-activity tail so meter decay and one-shot chrome
         // updates ride the same smooth pass. Silence without editors
-        // still idles at the 1 s safety net (v251's CPU goal survives).
+        // still idles at the 1 s safety net — v269 amendment (card
+        // t_b00ed840): ONLY while the window is unfocused or focus-unknown;
+        // a FOCUSED window rides the active tier always, whatever the scene
+        // does (the v251 CPU goal survives for the unfocused tiers).
         let act = self.backend.engine.audio_activity();
         let audio_live = act != self.meter_act_seen;
         self.meter_act_seen = act;
@@ -86199,6 +86223,14 @@ mod tests {
             .count()
     }
 
+    /// v269 AMENDMENT (card t_b00ed840; docs/AGENT-GUIDE.md wake.rs
+    /// "Paint-tier law"): this pin runs headless with focus=None, and the
+    /// v269 law PRESERVES the v251 semantics for focus-unknown — so the
+    /// asserted 1000 ms stays CORRECT. What changed: the backstop is no
+    /// longer a universal law. A FOCUSED (Some(true)) quiet window rides
+    /// the active tier ALWAYS (pinned by v269_focused_silent_peak_zero_
+    /// logic_20ms + the amended v257 rows); this pin now pins the
+    /// FOCUS-UNKNOWN backstop — the v251 CPU goal survives there.
     #[test]
     fn v251_idle_backstop_one_second() {
         let mut app = headless_app("v251idle");
@@ -86206,8 +86238,9 @@ mod tests {
         v251_logic_pass(&mut app, &ctx);
         assert_eq!(
             app.paint_tick_ms, 1000,
-            "a truly idle UI (no transport/preview/audition/rec) must schedule \
-             the 1 s safety net, not a permanent 10 Hz redraw"
+            "v269: focus-unknown (headless) idle UI keeps the v251 1 s safety \
+             net — the backstop survives for the unfocused/None tiers; a \
+             FOCUSED quiet UI rides the 20 ms active tier (v269 law)"
         );
     }
 
@@ -87690,6 +87723,12 @@ mod tests {
     // (transport/rec/preview/audition active, OR audio flowing so meters
     // move) repaints at the ~20 fps background tier; everything idle keeps
     // the 1 s backstop, focused keeps 20 ms untouched.
+    // v269 (card t_b00ed840): the "focused keeps 20 ms" half of that
+    // sentence was ASPIRATIONAL under the old law — focused-idle actually
+    // fell to the 1 s backstop (the reported ~1 fps focused crawl). v269
+    // makes it real: focused == Some(true) => active tier ALWAYS. The
+    // unfocused rows below stay byte-identical (docs/AGENT-GUIDE.md tier
+    // table).
 
     /// Focus injection seam mirroring egui-winit (which sets both the flat
     /// `RawInput::focused` and `ViewportInfo.focused`, lib.rs Focused arm +
@@ -87712,15 +87751,22 @@ mod tests {
         assert_eq!(
             paint_tier_ms(true, false, None),
             20,
-            "focus not plumbed yet counts as focused (v251 default)"
+            "focus not plumbed yet: v251 semantics (active -> 20) — the v269 \
+             law keeps the None rows byte-identical (AGENT-GUIDE tier table)"
         );
         // unfocused + something alive = background ~20 fps
         assert_eq!(paint_tier_ms(true, false, Some(false)), 50);
         assert_eq!(paint_tier_ms(false, true, Some(false)), 50);
-        // idle unfocused costs what focused idle costs — no resurrected 10 Hz
+        // idle unfocused keeps the v251 backstop — no resurrected 10 Hz
         assert_eq!(paint_tier_ms(false, false, Some(false)), 1000);
         assert_eq!(paint_tier_ms(false, false, None), 1000);
-        assert_eq!(paint_tier_ms(false, false, Some(true)), 1000);
+        // v269 AMENDMENT (card t_b00ed840; docs/AGENT-GUIDE.md wake.rs
+        // "Paint-tier law"): the focused-quiet row FLIPS — the v257-era
+        // assert (false,false,Some(true)) == 1000 was the overruled v251
+        // law and IS the reported ~1 fps focused crawl; a focused window
+        // with a dead scene rides the active tier ALWAYS. The full focused
+        // law is pinned by v269_focused_always_active_tier.
+        assert_eq!(paint_tier_ms(false, false, Some(true)), 20);
     }
 
     #[test]
@@ -87759,18 +87805,34 @@ mod tests {
             app.paint_tick_ms, 50,
             "meters must animate while tabbed out (live input, transport off)"
         );
-        // ...and silence returns to the net; focused never uses 50.
+        // ...and silence returns to the net (unfocused).
         app.backend.peak.store(0, Ordering::Relaxed);
         v251_logic_pass(&mut app, &ctx);
         assert_eq!(app.paint_tick_ms, 1000);
+        // v269 AMENDMENT (card t_b00ed840; docs/AGENT-GUIDE.md wake.rs
+        // "Paint-tier law"): the focused block FLIPS — with focus
+        // Some(true) the window rides the ACTIVE tier even with a live
+        // scene, and even when silent; the v257-era assert (focused+peak ->
+        // 1000 "safety net") was the overruled v251 law and was the
+        // reported ~1 fps focused crawl.
         v257_set_focused(&ctx, Some(true));
         app.backend
             .peak
             .store(0.05f32.to_bits(), Ordering::Relaxed);
         v251_logic_pass(&mut app, &ctx);
         assert_eq!(
-            app.paint_tick_ms, 1000,
-            "focused idle (even with audio) stays on the safety net — v251 law"
+            app.paint_tick_ms, 20,
+            "v269: focused + live scene rides the active tier (the overruled \
+             v251 focused-idle law is gone)"
+        );
+        // And the quiet focused window too — the exact user-symptom state:
+        app.backend.peak.store(0, Ordering::Relaxed);
+        app.live_tail =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 20,
+            "v269: focused + dead-quiet scene still rides the active tier"
         );
     }
 
@@ -87823,6 +87885,135 @@ mod tests {
             1,
             "exactly one stale-peak clear seam (Unavailable)"
         );
+    }
+
+    // ---- v269 (card t_b00ed840): the focused window NEVER idles -------------
+    //
+    // The user report (2026-12-04): with the master spectrum off/down and the
+    // scene quiet, the FOCUSED GUI crawled at ~1 fps — the v251 idle backstop
+    // (PAINT_MS_IDLE 1000 ms) firing on a focused window; mouse movement only
+    // "fixed" it because winit input events wake the loop regardless of the
+    // pacer (measured: SLOOPER_FRAMELOG steady-state gaps ~984 ms on the
+    // focused silent window, tick=1000 active=false throughout — the v269
+    // pre-fix baseline rig, card evidence). The user's law: the GUI framerate
+    // must NOT depend on how many pixels are actually changing. v269
+    // OVERRULES the v251 CPU goal for the focused case:
+    // focused == Some(true) => the active tier, ALWAYS. Doc law:
+    // docs/AGENT-GUIDE.md, wake.rs entry, "Paint-tier law" table. The
+    // unfocused tiers stay byte-identical to v257 (card t_554e161c); the
+    // focus-unknown (None) default keeps the v251 semantics — the v258 decay
+    // pins and the v257 None rows run headless with focus=None and assert it.
+
+    /// The law, literal values (a pin reading the constants cannot catch a
+    /// bump): focused + quiet + peak-zero is the ACTIVE tier — the flipped
+    /// v251 row — and every focused combination is 20.
+    #[test]
+    fn v269_focused_always_active_tier() {
+        // The user-symptom row: focused, nothing active, scene dead silent.
+        assert_eq!(
+            paint_tier_ms(false, false, Some(true)),
+            20,
+            "v269 (card t_b00ed840; docs/AGENT-GUIDE.md wake.rs 'Paint-tier \
+             law'): a FOCUSED window with a dead-quiet scene rides the active \
+             tier — the v251 1 s backstop IS the reported ~1 fps crawl"
+        );
+        // Focused + any other scene state: still 20 (the law is unconditional).
+        assert_eq!(paint_tier_ms(false, true, Some(true)), 20);
+        assert_eq!(paint_tier_ms(true, false, Some(true)), 20);
+        assert_eq!(paint_tier_ms(true, true, Some(true)), 20);
+        // focused NEVER uses the background tier (50) — that is the v257
+        // unfocused law and stays untouched.
+        assert_ne!(paint_tier_ms(false, true, Some(true)), 50);
+    }
+
+    /// Unfocused (v257) + focus-unknown (v251) rows: BYTE-IDENTICAL to the
+    /// pre-v269 law. This is the regression wall for the overruling — if a
+    /// future edit lets the focused branch leak into these rows it reddens
+    /// here (and in v257_paint_tier_table / the v258 decay pins).
+    #[test]
+    fn v269_unfocused_and_none_rows_unchanged() {
+        // v257 unfocused rows (docs/AGENT-GUIDE.md wake.rs tier table).
+        assert_eq!(paint_tier_ms(true, false, Some(false)), 50);
+        assert_eq!(paint_tier_ms(false, true, Some(false)), 50);
+        assert_eq!(paint_tier_ms(false, false, Some(false)), 1000);
+        // v251/v257 focus-unknown rows: None keeps the v251 semantics
+        // (active -> 20, else the 1 s backstop) — the v269 law fires ONLY
+        // on an affirmative Some(true).
+        assert_eq!(paint_tier_ms(true, false, None), 20);
+        assert_eq!(paint_tier_ms(true, true, None), 20);
+        assert_eq!(paint_tier_ms(false, true, None), 1000);
+        assert_eq!(paint_tier_ms(false, false, None), 1000);
+    }
+
+    /// Through the REAL logic() seam (the pacer the frame loop actually
+    /// requests): focused + silent + peak-zero + no editors + aged tail =>
+    /// the 20 ms tier. This is the user's exact state; pre-fix it returned
+    /// 1000 (the ~1 fps crawl).
+    #[test]
+    fn v269_focused_silent_peak_zero_logic_20ms() {
+        let mut app = headless_app("v269focused");
+        let ctx = egui::Context::default();
+        v257_set_focused(&ctx, Some(true));
+        // The quiet scene, maximally: no transport, no preview/audition/rec,
+        // master peak zero, no open editors, decay tail aged out.
+        app.backend.peak.store(0, Ordering::Relaxed);
+        app.live_tail =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 20,
+            "v269 (docs/AGENT-GUIDE.md wake.rs 'Paint-tier law'): focused + \
+             quiet => the active tier; the 1 s backstop on a focused window \
+             is the reported 1 fps crawl (card t_b00ed840)"
+        );
+        // ...and it STAYS there over repeated passes (no decay back to idle):
+        // focused makes the tier a pure function of focus, not of scene.
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 20,
+            "sustained: quiet focused frames stay on the 20 ms tier"
+        );
+    }
+
+    /// The unfocused power contract survives: the same dead-quiet scene with
+    /// focus Some(false) keeps the v251 1 s backstop (v257/v258 law).
+    #[test]
+    fn v269_unfocused_silent_logic_unchanged() {
+        let mut app = headless_app("v269unfocused");
+        let ctx = egui::Context::default();
+        v257_set_focused(&ctx, Some(false));
+        app.backend.peak.store(0, Ordering::Relaxed);
+        app.live_tail =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(
+            app.paint_tick_ms, 1000,
+            "v269 overruling is FOCUSED-only: an unfocused silent UI keeps \
+             the v251 CPU backstop (docs/AGENT-GUIDE.md wake.rs tier table)"
+        );
+    }
+
+    /// Doc law (v267 doc-pin precedent): the AGENT-GUIDE.md wake.rs entry
+    /// carries the explicit tier table + the overruling record. Cross-file
+    /// include_str; ASCII needles, concat-split (source-pin doctrine).
+    #[test]
+    fn v269_doc_tier_table_source_pin() {
+        let doc = include_str!("../docs/AGENT-GUIDE.md");
+        let needles = [
+            concat!("Paint-tier law", " (`paint_tier_ms`"),
+            "PAINT_MS_ACTIVE 20 ms (~50 fps) ALWAYS",
+            "PAINT_MS_BG 50 ms (~20 fps)",
+            "PAINT_MS_IDLE 1000 ms (v251 CPU goal)",
+            "v251 semantics: active -> 20 ms, else 1000 ms",
+            "card t_b00ed840",
+            "byte-identical to v257",
+        ];
+        for needle in needles {
+            assert!(
+                doc.contains(needle),
+                "AGENT-GUIDE.md wake.rs tier table missing: {needle:?}"
+            );
+        }
     }
 
     /// v259 (card t_de9809a4): the GUI-open dispatcher must route CLAP
