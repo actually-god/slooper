@@ -560,6 +560,10 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TRACK_SEP: f32 = 3.0;", 1), // lane geometry home (filed to ts-021 follow-up)
     ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // lane geometry home (filed to ts-021 follow-up)
     ("ui.rs", "const VEL_LANE_H: f32 = 30.0;", 1), // lane geometry home (filed to ts-022 follow-up)
+    // v271 (t_e1e33b3c): the lane-resize clamp bounds — set_vel_lane_h and
+    // the frame read share these homes; mcp_settings/meta mirrors the domain.
+    ("ui.rs", "const VEL_LANE_MIN_H: f32 = 12.0;", 1),
+    ("ui.rs", "const VEL_LANE_MAX_H: f32 = 240.0;", 1),
     ("ui.rs", "const VEL_PAD: f32 = 2.0;", 1), // lane geometry home (filed to ts-022 follow-up)
     ("ui.rs", "const WAVE_CACHE_MAX: usize = 8;", 1), // v245: cache cap (bytes bound ≤256 KB), not layout geometry
     ("ui.rs", "const WIN_BTN_STRIP: f32 = 64.0;", 1), // geometry single-home declaration
