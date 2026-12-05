@@ -23124,11 +23124,12 @@ impl eframe::App for App {
             changed = true;
         }
 
-        // v259 (card t_de9809a4): CLAP editors are MAIN-thread state
-        // machines (JUCE-family gui factories deadlock off-main — see
-        // `vstedit::open_clap_editor`) — pump them here and keep frames
-        // flowing while any is open.
-        crate::vstedit::pump_clap_editors();
+        // v259 (card t_de9809a4): CLAP editor windows; v266 (card
+        // t_f7c0d075): their state machines are OWNED AND PUMPED by the
+        // persistent clap-gui thread (JUCE MessageManager binds to the
+        // first-touch thread — creating/pumping from the UI frame froze
+        // it permanently). Here we only keep frames flowing while any is
+        // open so shared-flag changes (painted/closed/size) repaint.
         if crate::vstedit::clap_editors_active() > 0 {
             ctx.request_repaint();
         }
@@ -87529,23 +87530,178 @@ mod tests {
         );
     }
 
-    /// The shared pump must actually be driven by the app frame, or the
-    /// CLAP editors never create/paint/teardown (the v71 param-pump
-    /// lesson: a pump nobody calls is dead code).
+    /// v266 (card t_f7c0d075) re-targets the v259 pump law: the CLAP
+    /// editor state machines are pumped by the persistent clap-gui OWNER
+    /// thread (claphost::clap_owner_tx), NEVER by the UI frame — a
+    /// UI-side create/pump waits on `juce::MessageManagerLock` forever
+    /// when the plugin's message thread was bound elsewhere (gdb-proven
+    /// freeze). The v259 pin `app frame pumps` is retired by this one
+    /// (mirror rule: contract change = re-target, not silently drop):
+    /// claphost keeps an ACTIVE pump call, and the UI pump is asserted
+    /// GONE (its return would resurrect the freeze).
     #[test]
-    fn v259_app_frame_pumps_clap_editors() {
-        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.rs"));
+    fn v266_clap_editor_pump_moves_to_owner_thread() {
+        let host = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/claphost.rs"
+        ));
         let call = format!("{}{}", "pump_c", "lap_editors();");
-        let mut active = false;
-        for line in src.lines().filter(|l| l.contains(&call)) {
-            let t = line.trim_start();
-            if !t.starts_with("//") && !t.starts_with("///") {
-                active = true;
+        // The pump must live INSIDE the owner loop's body (a pump that
+        // merely exists elsewhere in the file proves nothing — v192
+        // presence-scan lesson). The loop is spawned inside
+        // `clap_owner_tx`; slice to the next fn and require one ACTIVE
+        // pump line in that region.
+        let start = host
+            .find("fn clap_owner_tx")
+            .expect("the clap-gui owner thread must exist");
+        let end = ["\nfn ", "\npub fn ", "\npub(crate) fn "]
+            .iter()
+            .filter_map(|p| host[start + 1..].find(p).map(|i| start + 1 + i))
+            .min()
+            .unwrap_or_else(|| host.len() - 1);
+        let body = &host[start..end];
+        let active = body
+            .lines()
+            .filter(|l| l.contains(&call))
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("///")
+            })
+            .count();
+        assert_eq!(
+            active, 1,
+            "the clap-gui owner loop must pump the CLAP editors from claphost.rs"
+        );
+        let ui = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.rs"));
+        let ui_pumps = ui
+            .lines()
+            .filter(|l| l.contains(&call))
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("///")
+            })
+            .count();
+        assert_eq!(
+            ui_pumps, 0,
+            "App::update must NOT pump CLAP editors (v266: owner thread only)"
+        );
+    }
+
+    /// v266 (card t_f7c0d075): BOTH editor twins and the CLAP open must
+    /// hand plugin-side work to the owner thread. Sabatoge probe: remove
+    /// any one `clap_post`/`clap_call` call site (hand-edit the call-
+    /// site line only) and its polarity goes red.
+    #[test]
+    fn v266_clap_callsites_route_to_owner() {
+        let files: [(&str, &str); 3] = [
+            (
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vstedit/x11.rs")),
+                "clap_post(",
+            ),
+            (
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vstedit/win32.rs")),
+                "clap_post(",
+            ),
+            (
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs")),
+                "clap_call(",
+            ),
+        ];
+        for (src, needle) in files {
+            let active = src
+                .lines()
+                .filter(|l| l.contains(needle))
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("//") && !t.starts_with("///")
+                })
+                .count();
+            assert!(
+                active >= 1,
+                "a CLAP twin/opener must route plugin-side work via {needle} on an ACTIVE line"
+            );
+        }
+    }
+
+    /// v266 REPRO (card t_f7c0d075): remove an fx row while its plugin is
+    /// still opening. Drive the exact user sequence with the REAL loader
+    /// thread on a slow real plugin; then live 8 s of frames so the load
+    /// verdict lands after the row is gone. Process death = abort here.
+    #[test]
+    #[ignore = "slow-tier: real bridge/CLAP loads (v266 repro)"]
+    fn v266_repro_remove_mid_open() {
+        // Fixture convention (v259 evidence-pin doctrine): explicit
+        // V266_PLUGIN, else the CI-installed real CLAP, else SKIP loudly
+        // — the CI evidence steps grep for a run marker so a silent skip
+        // there is impossible; locally this is the slow-tier manual lane.
+        let Some(dirs) = std::env::var("V266_PLUGIN")
+            .or_else(|_| std::env::var("SLOOPER_CLAP_REAL_TEST"))
+            .ok()
+        else {
+            eprintln!("V266REPRO SKIP no plugin fixture env (set V266_PLUGIN)");
+            return;
+        };
+        let dir = std::path::PathBuf::from(dirs);
+        std::env::set_var("WINELOADER", std::env::var("HOME").unwrap() + "/Tools/winege/bin/wine64");
+        let kind = match dir.extension().and_then(|s| s.to_str()).unwrap_or("") {
+            "clap" => crate::vsthost::VstKind::Clap,
+            "so" if dir.to_string_lossy().contains("yabridge") => crate::vsthost::VstKind::V2,
+            _ => crate::vsthost::VstKind::V3,
+        };
+        let e = crate::vsthost::VstEntry {
+            path: dir.clone(),
+            kind,
+            name: "v266repro".into(),
+            vendor: String::new(),
+            instrument: false,
+            plugin_id: None,
+            error: None,
+        };
+        let mut app = if std::env::var("V266_RT").is_ok() {
+            // Faithful to main.rs: the REAL backend (manager + RT thread,
+            // PipeWire-JACK on this host) — NULL audio skips all of it.
+            std::env::remove_var("SLOOPER_NULL_AUDIO");
+            let backend = crate::audio::Backend::start();
+            let _ = std::env::var("SLOOPER_NULL_AUDIO");
+            App::new(backend)
+        } else {
+            headless_app("v266mid")
+        };
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        app.fx_window = Some(0);
+        app.vst_scanned = true;
+        app.vst_scan = vec![e.clone()];
+        app.add_fx_plugin(0, &e);
+        assert!(
+            matches!(&app.fx_rows[0][0], ChainRow::Vst { open_rx: Some(_), .. }),
+            "row must be mid-open before the removal"
+        );
+        frame(&mut app, &ctx, vec![]); // the "loading" row paints
+        // Removal lands V266_REMOVE_MS after the add: 0 = mid-open; a few
+        // seconds = after the load lands, while the EDITOR is opening.
+        let remove_ms: u64 =
+            std::env::var("V266_REMOVE_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if std::env::var("V266_EDITOR").is_ok() {
+            std::env::set_var("SLOOPER_UNSAFE_EDITOR", "1");
+        }
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(remove_ms) {
+            frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        app.remove_fx_row(0, 0); // the user's click
+        assert!(app.fx_rows[0].is_empty());
+        // Live out the aftermath: frames while the loader/editor finish.
+        let live_ms: u64 = if std::env::var("V266_EDITOR").is_ok() { 20_000 } else { 8_000 };
+        let frames = live_ms / 100;
+        for i in 0..frames {
+            frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if i % 30 == 29 {
+                println!("V266PUMP {}s", (i + 1) / 10);
             }
         }
-        assert!(
-            active,
-            "App::update must pump the CLAP editor registry every frame"
-        );
+        println!("V266REPRO ALIVE {}", dir.display());
     }
 }
