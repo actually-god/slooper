@@ -544,18 +544,6 @@ fn container_style(embedded: bool, probe: bool) -> WINDOW_STYLE {
     style
 }
 
-/// Create a container window (both generations, W8a/W8b). With an embed
-/// parent set (see the embed section) the container is born as a frameless
-/// `WS_CHILD` at the parent's client origin — slooper's egui chrome is its
-/// title bar — otherwise it is the W8a top-level. Probe mode never adds
-/// `WS_VISIBLE` in either mode (the never-shown probe container).
-/// v270: test/probe-only now — the production open paths call
-/// [`create_container_at`] with the parent captured at open time.
-#[cfg(test)]
-unsafe fn create_container(title: &str, size: (i32, i32)) -> Result<HWND, String> {
-    create_container_at(title, size, embed_parent())
-}
-
 /// Same, but the embed parent is EXPLICIT. v270 (card t_36d000e8): the
 /// production open paths capture `embed_parent()` ON the GUI lane at
 /// open time — the caller's `set_embed_parent` wrap is strictly ordered
@@ -2829,6 +2817,18 @@ mod embed_tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, IsChild, SendMessageW, WM_DPICHANGED,
     };
+
+    /// Create a container window with the GLOBAL embed parent (both
+    /// generations, W8a/W8b) — the W8b tests pin the global-read
+    /// mechanics themselves; probe children never embed. v270: the
+    /// production open paths call [`super::create_container_at`] with
+    /// the parent captured at open time, so this wrapper lives test-only
+    /// (kept OUT of the top level: a stray `#[cfg(test)]` marker there
+    /// would trip the seam pins' `code_lines` cut — the seam scans cut
+    /// at the first `\n#[cfg(test)]`).
+    unsafe fn create_container(title: &str, size: (i32, i32)) -> Result<HWND, String> {
+        create_container_at(title, size, embed_parent())
+    }
 
     /// RAII destroy for the stand-in parent window.
     struct Parent(HWND);
