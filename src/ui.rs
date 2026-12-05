@@ -2195,6 +2195,9 @@ pub struct App {
     /// normalized through `vel_view_pair` at use). (0,127) = full lane.
     vel_view_lo: u8,
     vel_view_hi: u8,
+    /// v268 (t_91a42416): pitch-curve draw mode (Config mirror;
+    /// 0 = continuous smart-fit multi-point, 1 = simple single segment).
+    nb_draw_mode: u8,
     /// v34 R1: automation manager snap selector (its own, persisted).
     auto_snap_on: bool,
     auto_snap_sub: usize,
@@ -3332,6 +3335,7 @@ impl App {
             roll_vel_step: cfg.roll_vel_step.clamp(1, 32),
             vel_view_lo: cfg.vel_view_lo,
             vel_view_hi: cfg.vel_view_hi,
+            nb_draw_mode: cfg.nb_draw_mode,
             auto_snap_on: cfg.auto_snap_on,
             auto_snap_sub: sub_idx(cfg.auto_snap_sub),
             last_auto_asset: None,
@@ -8040,6 +8044,7 @@ impl App {
             roll_vel_step: self.roll_vel_step.clamp(1, 32),
             vel_view_lo: self.vel_view_lo,
             vel_view_hi: self.vel_view_hi,
+            nb_draw_mode: self.nb_draw_mode,
             dir_memo: self.dir_memo.clone(),
             vol_scale_v2: true,
             project_dir: self.project_dir.clone(),
@@ -8230,6 +8235,8 @@ impl App {
             // v266: raw storage; every consumer normalizes via vel_view_pair.
             "vel_view_lo" => self.vel_view_lo = cfg.vel_view_lo,
             "vel_view_hi" => self.vel_view_hi = cfg.vel_view_hi,
+            // v268: pitch-curve draw mode (0 continuous / 1 simple).
+            "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
             "project_dir" => self.project_dir = cfg.project_dir.clone(),
             "dir_memo" => self.dir_memo = cfg.dir_memo.clone(),
             "rack_collapsed" => {
@@ -16188,8 +16195,15 @@ impl App {
                     if !warping {
                         roll.gesture = RollGesture::NbDraw { idx };
                         roll.nb_live = vec![(0.0, 0.0)];
+                        // v268: the mode rides the draw echo too — the user
+                        // sees WHAT will commit before releasing.
+                        let mode_hint = if self.nb_draw_mode == 1 {
+                            " \u{b7} simple: one bend"
+                        } else {
+                            ""
+                        };
                         self.status = format!(
-                            "drawing a pitch curve on {nm} \u{b7} release to keep \u{b7} Alt+Z warps it"
+                            "drawing a pitch curve on {nm}{mode_hint} \u{b7} release to keep \u{b7} Alt+Z warps it"
                         );
                     }
                 } else if let Some((idx, pi)) =
@@ -16674,8 +16688,21 @@ impl App {
                         let mut pts: Vec<(f32, f32)> =
                             live.into_iter().filter(|p| p.0 < 0.995).collect();
                         pts.push((1.0, end_c));
-                        let pts = rdp_simplify(&pts, 4.0);
-                        let nb = crate::midipat::NoteBend::new(pts);
+                        // v268 (card t_91a42416): the commit seam. SIMPLE =
+                        // exactly ONE curve point — a single segment start ->
+                        // one bend endpoint carrying the best-fit curvature;
+                        // CONTINUOUS = the deterministic smart fit (fewest
+                        // nodes within eps, each node its best curvature).
+                        let (fpts, fit_err) = if self.nb_draw_mode == 1 {
+                            let start = pts.first().copied().unwrap_or((0.0, 0.0));
+                            let (bc, berr, _) = fit_best_segment(&pts, 0, pts.len() - 1);
+                            let p0 = crate::midipat::NBPt::plain(start.0, start.1);
+                            let p1 = fit_node((1.0, end_c), bc);
+                            (vec![p0, p1], berr)
+                        } else {
+                            fit_pitch_stroke(&pts, NB_FIT_EPS)
+                        };
+                        let nb = crate::midipat::NoteBend::new(fpts);
                         let npts = nb.pts.len();
                         let cur = roll.pat.notes[idx].bend;
                         let reuse = cur
@@ -16692,11 +16719,29 @@ impl App {
                         roll.pat.bake_bends();
                         roll.changed = true;
                         *preview = true;
-                        *curve_echo = Some(format!(
-                            "pitch curve on {} \u{b7} {npts} pts \u{b7} ends {end_c:+.0} cents ({}) \u{b7} drag a dot to edit",
-                            note_name(roll.pat.notes[idx].note),
-                            crate::tune::label_pitch_text_live(srcrow, end_c)
-                        ));
+                        // v268: the commit echo answers the mode — SIMPLE
+                        // says "1 segment", CONTINUOUS carries the honest
+                        // fit deviation (only when it actually deviates).
+                        // The tune.rs home stays ONE call site per the v168
+                        // audit law: the label is computed once, both mode
+                        // branches consume it.
+                        let end_label = crate::tune::label_pitch_text_live(srcrow, end_c);
+                        *curve_echo = Some(if self.nb_draw_mode == 1 {
+                            format!(
+                                "pitch curve on {} \u{b7} simple: 1 segment \u{b7} ends {end_c:+.0} cents ({end_label}) \u{b7} drag the dot to edit",
+                                note_name(roll.pat.notes[idx].note)
+                            )
+                        } else {
+                            let fit_note = if fit_err >= 0.05 {
+                                format!(" \u{b7} fit \u{b1}{:.1} c", fit_err)
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "pitch curve on {} \u{b7} {npts} pts{fit_note} \u{b7} ends {end_c:+.0} cents ({end_label}) \u{b7} drag a dot to edit",
+                                note_name(roll.pat.notes[idx].note)
+                            )
+                        });
                     } else if !live.is_empty() {
                         self.status = "curve too short \u{b7} drag a longer stroke across the note".into();
                     }
@@ -17038,6 +17083,49 @@ impl App {
                             );
                         }
                     }
+                }
+            }
+        }
+
+        // ---- v268 (card t_91a42416): draw-MODE band -------------------------
+        // Same canvas-bottom family as the type strip above (same bed, same
+        // row, right of it): SIMPLE / CONTINUOUS for the Z+drag commit. A
+        // mode is persistent tool state (Config nb_draw_mode), not a
+        // selection edit, so the band paints whenever the roll canvas does.
+        if rect.height() > 90.0 {
+            let bx0 = rect.min.x + 626.0;
+            let bx1 = (rect.min.x + 626.0 + 234.0).min(rect.max.x - 4.0);
+            if bx1 - bx0 > 120.0 {
+                let band = egui::Rect::from_min_max(
+                    egui::pos2(bx0, rect.max.y - SB - 30.0),
+                    egui::pos2(bx1, rect.max.y - SB - 6.0),
+                );
+                ui.painter().rect_filled(band, 4.0, crate::kit::SB_STRIP_BED);
+                let mut picked_mode: Option<u8> = None;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(band), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("draw mode:").weak().small())
+                            .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
+                        for (m, name, tip) in [
+                            (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 4 cents, each node carrying its best curvature"),
+                            (1u8, "simple", "exactly ONE curve point: the stroke becomes a single segment from start to one bend endpoint"),
+                        ] {
+                            let active = self.nb_draw_mode == m;
+                            if ui.selectable_label(active, name).on_hover_text(tip).clicked() && !active {
+                                picked_mode = Some(m);
+                            }
+                        }
+                    });
+                });
+                if let Some(m) = picked_mode {
+                    self.nb_draw_mode = m;
+                    self.save_config();
+                    // The state change answers itself (v177 law).
+                    self.status = if m == 1 {
+                        "pitch-curve draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
+                    } else {
+                        "pitch-curve draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
+                    };
                 }
             }
         }
@@ -35059,6 +35147,14 @@ fn lane_row(
 /// simplification of a drawn curve stroke. Distance is VERTICAL (cents) —
 /// strokes are strictly time-increasing, so vertical deviation is the
 /// shape-faithful metric and ε reads directly in cents (spec: 4 ¢ detail).
+///
+/// v268 (card t_91a42416): RETIRED from the stroke commit path — the
+/// commit now runs the curvature-aware SMART FIT (`fit_pitch_stroke`).
+/// The function survives as the pins' comparison baseline: the card's
+/// acceptance law is "≤ current RDP count" (v268_fit_*_rdp pins) and
+/// `v105_rdp_simplify_contract` pins the reference itself. Test-only by
+/// then — production never calls it.
+#[cfg(test)]
 fn rdp_simplify(pts: &[(f32, f32)], eps: f32) -> Vec<(f32, f32)> {
     if pts.len() < 3 {
         return pts.to_vec();
@@ -35099,6 +35195,117 @@ fn rdp_simplify(pts: &[(f32, f32)], eps: f32) -> Vec<(f32, f32)> {
         }
     }
     out
+}
+
+/// v268 (card t_91a42416): the fit tolerance, in CENTS — the same eps
+/// the retired plain-RDP commit law used (spec docs/SAMPLER-PITCH.md § 4).
+const NB_FIT_EPS: f32 = 4.0;
+
+/// v268: candidate curvatures for the SMART FIT, in tie-break order —
+/// ties prefer the SIMPLEST shape, then the negative side. A superset of
+/// `automation::CURVE_TYPES` (straight/settle/rush = 0 / +0.75 / -0.75
+/// all sit on it), so a stroke sampled from a named TYPE shape recovers
+/// that exact value.
+const NB_FIT_LADDER: [f32; 9] = [0.0, -0.25, 0.25, -0.5, 0.5, -0.75, 0.75, -1.0, 1.0];
+
+/// v268: best single-segment fit of samples i..=j — endpoints fixed at
+/// (pts[i], pts[j]), curvature scanned over NB_FIT_LADDER, error = the
+/// piecewise-warp reconstruction the ENGINE evaluates (the shaped
+/// `NoteBend::cents_at` law), max |error| over the range. Returns
+/// (best c, max err, first argmax index). Deterministic: a strict
+/// improvement scanning the ladder in order = ties prefer the simplest.
+fn fit_best_segment(pts: &[(f32, f32)], i: usize, j: usize) -> (f32, f32, usize) {
+    let (ta, ca) = pts[i];
+    let (tb, cb) = pts[j];
+    let span = (tb - ta).max(1e-6);
+    let mut best_c = 0.0f32;
+    let mut best_err = f32::INFINITY;
+    let mut worst_i = i;
+    for &c in NB_FIT_LADDER.iter() {
+        let mut err = 0.0f32;
+        let mut wi = i;
+        for (off, &(tk, ck)) in pts[i..=j].iter().enumerate() {
+            let s = ((tk - ta) / span).clamp(0.0, 1.0);
+            let val = ca + (cb - ca) * crate::automation::warp(c, s);
+            let d = (ck - val).abs();
+            if d > err {
+                err = d;
+                wi = i + off;
+            }
+        }
+        if err < best_err {
+            best_err = err;
+            best_c = c;
+            worst_i = wi;
+        }
+    }
+    (best_c, best_err, worst_i)
+}
+
+/// v268: one fitted node — a ~0 curvature stays UNSHAPED (the v264
+/// zero-extra-bytes law: unshaped curves never grow the wire).
+fn fit_node(p: (f32, f32), c: f32) -> crate::midipat::NBPt {
+    if c.abs() > 1e-6 {
+        crate::midipat::NBPt::shaped(p.0, p.1, c)
+    } else {
+        crate::midipat::NBPt::plain(p.0, p.1)
+    }
+}
+
+/// v268: recursive segmentation — the FEWEST nodes such that the curve
+/// reconstructed WITH per-node curvature stays within `eps` of the drawn
+/// stroke. Returns the nodes for range i..=j; node i's c is a
+/// PLACEHOLDER (the left sibling's recursion owns it), node j's c = the
+/// best curvature of the segment arriving there. `budget` = the max
+/// nodes this range may use; a split gives the left child up to
+/// budget-1 (node m is shared) and the right child EXACTLY the
+/// remainder — total <= budget, strictly, so the engine's sanitize
+/// decimation can never fire on a fitted curve.
+fn fit_rec(
+    pts: &[(f32, f32)],
+    i: usize,
+    j: usize,
+    eps: f32,
+    budget: usize,
+) -> Vec<crate::midipat::NBPt> {
+    let (c, err, worst_i) = fit_best_segment(pts, i, j);
+    if err <= eps || j - i < 2 || budget <= 2 {
+        return vec![fit_node(pts[i], 0.0), fit_node(pts[j], c)];
+    }
+    let m = worst_i;
+    let left = fit_rec(pts, i, m, eps, budget - 1);
+    let right = fit_rec(pts, m, j, eps, budget - left.len() + 1);
+    // left ends at node m carrying its arriving curvature; right starts
+    // at the SAME node — drop the duplicate.
+    let mut out = left;
+    out.extend_from_slice(&right[1..]);
+    out
+}
+
+/// v268 (card t_91a42416): the deterministic SMART FIT that replaces
+/// plain RDP at the stroke commit. Fewest nodes such that the curve
+/// reconstructed WITH per-node curvature stays within `eps` of the drawn
+/// stroke, each node carrying its best curvature — the error metric IS
+/// the engine's shaped `cents_at` law, not a straight-line proxy, so the
+/// fit optimizes the curve the synth actually plays. Deterministic end
+/// to end (fixed ladder order, first-argmax split) so pins assert exact
+/// node counts. Returns (nodes, honest max deviation through cents_at).
+fn fit_pitch_stroke(pts: &[(f32, f32)], eps: f32) -> (Vec<crate::midipat::NBPt>, f32) {
+    if pts.len() < 2 {
+        return (
+            pts.iter()
+                .map(|&(t, c)| crate::midipat::NBPt::plain(t, c))
+                .collect(),
+            0.0,
+        );
+    }
+    let nodes = fit_rec(pts, 0, pts.len() - 1, eps, crate::midipat::NB_MAX_PTS);
+    let nb = crate::midipat::NoteBend { pts: nodes.clone() };
+    let err = pts
+        .iter()
+        .map(|&(t, c)| (nb.cents_at(t) - c).abs())
+        .fold(0.0f32, f32::max);
+    (nodes, err)
 }
 
 #[derive(Clone, Copy)]
@@ -59824,6 +60031,404 @@ mod tests {
         // (each deviates 42 cents from the sub-chords) — shape-faithful.
         assert_eq!(kept.len(), 5, "peak + shoulders survive: {kept:?}");
         assert_eq!(kept[2], (0.5, 90.0));
+    }
+
+    // ================= v268 (card t_91a42416): SMART FIT + draw modes ===
+
+    #[test]
+    fn v268_fit_straight_stroke_is_two_plain_points() {
+        // The v105 collinear contract under the NEW law: a perfectly
+        // straight stroke fits as TWO UNSHAPED points — a best curvature
+        // of ~0 stays unshaped (the v264 zero-extra-bytes law: unshaped
+        // curves never grow the slooper-npbc wire).
+        let pts: Vec<(f32, f32)> = (0..=20)
+            .map(|k| {
+                let t = k as f32 / 20.0;
+                (t, 300.0 * t)
+            })
+            .collect();
+        let (nodes, err) = fit_pitch_stroke(&pts, NB_FIT_EPS);
+        assert_eq!(nodes.len(), 2, "collinear stroke -> 2 pts: {nodes:?}");
+        assert!(err <= 0.01, "straight fit is exact: {err}");
+        assert!(nodes.iter().all(|p| p.c.is_none()), "unshaped: {nodes:?}");
+        assert_eq!((nodes[0].t, nodes[0].cents), (0.0, 0.0));
+        assert_eq!((nodes[1].t, nodes[1].cents), (1.0, 300.0));
+    }
+
+    #[test]
+    fn v268_fit_recovers_single_shaped_segment_exactly() {
+        // A stroke sampled from ONE rush (c = -0.75) segment must fit
+        // back to exactly 2 nodes carrying that curvature — the fit
+        // ladder contains the CURVE_TYPES values, so the recovery is
+        // EXACT (a zero-error candidate beats every approximation).
+        // This is the "best curvature per node" law, pinned.
+        let pts: Vec<(f32, f32)> = (0..=32)
+            .map(|k| {
+                let t = k as f32 / 32.0;
+                (t, 800.0 * crate::automation::warp(-0.75, t))
+            })
+            .collect();
+        let (nodes, err) = fit_pitch_stroke(&pts, NB_FIT_EPS);
+        assert_eq!(nodes.len(), 2, "single segment: {nodes:?}");
+        assert!(err < 1e-3, "exact recovery: {err}");
+        assert_eq!(nodes[0].c, None, "first node: no arriving segment");
+        assert_eq!(nodes[1].c, Some(-0.75), "rush curvature recovered");
+    }
+
+    #[test]
+    fn v268_fit_two_segment_shape_minimum_budget() {
+        // 0 -> +600 -> 0 with BOTH segments shaped settle (+0.75): the
+        // minimum node budget is 3 (two monotone segments); plain RDP
+        // needed 19 points for the same stroke.
+        let shape = |t: f32| -> f32 {
+            if t <= 0.5 {
+                600.0 * crate::automation::warp(0.75, t / 0.5)
+            } else {
+                600.0 - 600.0 * crate::automation::warp(0.75, (t - 0.5) / 0.5)
+            }
+        };
+        let pts: Vec<(f32, f32)> = (0..=40)
+            .map(|k| {
+                let t = k as f32 / 40.0;
+                (t, shape(t))
+            })
+            .collect();
+        let rdp = rdp_simplify(&pts, NB_FIT_EPS);
+        let (nodes, err) = fit_pitch_stroke(&pts, NB_FIT_EPS);
+        assert!(err <= NB_FIT_EPS + 0.5, "tolerance band: {err}");
+        assert_eq!(nodes.len(), 3, "minimum budget 3: {nodes:?}");
+        assert!(
+            nodes.len() < rdp.len(),
+            "fewer nodes than RDP ({} vs {})",
+            nodes.len(),
+            rdp.len()
+        );
+        assert_eq!(nodes[1].c, Some(0.75), "settle into the apex");
+        assert_eq!(nodes[2].c, Some(0.75), "settle into the end");
+    }
+
+    #[test]
+    fn v268_fit_dome_fewer_nodes_than_rdp_within_band() {
+        // The card's "drawn smooth arc": a 600-cent sine dome. The
+        // curvature-aware fit needs FEWER nodes than plain RDP at the
+        // same eps and stays INSIDE the eps band (±cents), checked both
+        // on the stroke samples and through the REAL evaluator.
+        let pts: Vec<(f32, f32)> = (0..=40)
+            .map(|k| {
+                let t = k as f32 / 40.0;
+                (t, 600.0 * (std::f32::consts::PI * t).sin())
+            })
+            .collect();
+        let rdp = rdp_simplify(&pts, NB_FIT_EPS);
+        let (nodes, err) = fit_pitch_stroke(&pts, NB_FIT_EPS);
+        assert!(
+            nodes.len() < rdp.len(),
+            "fewer nodes than RDP: {} vs {}",
+            nodes.len(),
+            rdp.len()
+        );
+        assert!(
+            nodes.len() >= 3,
+            "a dome needs >= 3 (non-monotone): {}",
+            nodes.len()
+        );
+        assert!(err <= NB_FIT_EPS + 0.5, "tolerance band +-cents: {err}");
+        let nb = crate::midipat::NoteBend::new(nodes.clone());
+        for k in 0..=400 {
+            let t = k as f32 / 400.0;
+            let d = (nb.cents_at(t) - 600.0 * (std::f32::consts::PI * t).sin()).abs();
+            assert!(
+                d <= NB_FIT_EPS + 0.5,
+                "evaluator law at t={t:.3}: {d:.2} c off the dome"
+            );
+        }
+    }
+
+    #[test]
+    fn v268_fit_node_cap_on_noise() {
+        // Pathological dense zigzag: the fit must respect the engine's
+        // NB_MAX_PTS cap so sanitize NEVER decimates a fitted curve
+        // (decimation would drop the curvature nodes it just chose).
+        let pts: Vec<(f32, f32)> = (0..=200)
+            .map(|k| {
+                let t = k as f32 / 200.0;
+                let zig = if (k / 10) % 2 == 0 { -100.0 } else { 100.0 };
+                (t, t * 400.0 + zig)
+            })
+            .collect();
+        let (nodes, _) = fit_pitch_stroke(&pts, NB_FIT_EPS);
+        assert!(
+            nodes.len() <= crate::midipat::NB_MAX_PTS,
+            "node cap: {} > {}",
+            nodes.len(),
+            crate::midipat::NB_MAX_PTS
+        );
+    }
+
+    #[test]
+    fn v268_fit_deterministic_same_input_same_output() {
+        // The simplifier is deterministic — pins assert exact node
+        // counts, which is only sound if the fit never wobbles.
+        let pts: Vec<(f32, f32)> = (0..=40)
+            .map(|k| {
+                let t = k as f32 / 40.0;
+                (t, 600.0 * (std::f32::consts::PI * t).sin())
+            })
+            .collect();
+        let a = fit_pitch_stroke(&pts, NB_FIT_EPS);
+        let b = fit_pitch_stroke(&pts, NB_FIT_EPS);
+        assert_eq!(a.0, b.0, "same input -> same nodes");
+        assert_eq!(a.1, b.1, "same input -> same error");
+    }
+
+    #[test]
+    fn v268_mode_band_toggles_and_echoes() {
+        // The draw-MODE band rides the SAME canvas-bottom family as the
+        // v264 type strip (SB_STRIP_BED bed + selectable labels): both
+        // modes paint whenever the roll canvas paints (a mode is a
+        // persistent tool state, not a selection edit), and a click sets
+        // the persisted mode + echoes (v177 law).
+        let mut app = headless_app("v268band");
+        let ctx = egui::Context::default();
+        v105_curve_rig(&mut app, &ctx);
+        assert!(
+            galley_at(&mut app, &ctx, "simple").is_some(),
+            "SIMPLE toggle painted on the bottom band"
+        );
+        assert!(
+            galley_at(&mut app, &ctx, "continuous").is_some(),
+            "CONTINUOUS toggle painted on the bottom band"
+        );
+        let sr = galley_at_last(&mut app, &ctx, "simple").expect("simple toggle painted");
+        click_pt(&mut app, &ctx, sr.center());
+        assert_eq!(
+            app.nb_draw_mode, 1,
+            "band click sets the mode (status {})",
+            app.status
+        );
+        assert!(
+            app.status.contains("simple"),
+            "mode change echoes: {}",
+            app.status
+        );
+        let cr = galley_at_last(&mut app, &ctx, "continuous").expect("continuous painted");
+        click_pt(&mut app, &ctx, cr.center());
+        assert_eq!(app.nb_draw_mode, 0, "toggle back (status {})", app.status);
+        assert!(
+            app.status.contains("continuous"),
+            "mode change echoes: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v268_simple_mode_single_segment_end_to_end() {
+        // SIMPLE end-to-end (the card's acceptance): mode via the band
+        // (real UI click), a WAVY stroke commits as EXACTLY ONE curve
+        // point (single segment: start -> one bend endpoint), the synth
+        // evaluates it with the warp law, and the endpoint dot paints at
+        // the v267 paint=audio position (row_h/100 law).
+        let mut app = headless_app("v268simple");
+        let ctx = egui::Context::default();
+        let c = v105_two_note_rig(&mut app, &ctx);
+        let sr = galley_at_last(&mut app, &ctx, "simple").expect("simple toggle painted");
+        click_pt(&mut app, &ctx, sr.center());
+        assert_eq!(app.nb_draw_mode, 1, "mode via the band (status {})", app.status);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        let z = |down: bool| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let press = egui::pos2(grid_x0 + 50.0, row60);
+        frame(
+            &mut app,
+            &ctx,
+            vec![z(true), moved(press), btn(press, egui::PointerButton::Primary, true)],
+        );
+        // wavy stroke (non-monotone): up, down, up — every shape-keeping
+        // fit would need >= 3 points; SIMPLE keeps ONE segment.
+        for (dx, dy) in [(80.0, -10.0), (112.0, 8.0), (144.0, -6.0)] {
+            let q = egui::pos2(grid_x0 + dx, row60 + dy);
+            frame(&mut app, &ctx, vec![moved(q)]);
+        }
+        let rel = egui::pos2(grid_x0 + 160.0, row60 + 20.0);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(rel), btn(rel, egui::PointerButton::Primary, false), z(false)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        let want_y = {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.expect("curve committed");
+            let nb = &r.pat.note_bends[ci as usize];
+            assert_eq!(
+                nb.pts.len(),
+                2,
+                "SIMPLE = exactly one curve point (single segment), got {}: {:?}",
+                nb.pts.len(),
+                nb.pts
+            );
+            assert_eq!(nb.pts[0].t, 0.0, "starts at the note head");
+            assert_eq!(nb.pts[1].t, 1.0, "ends at the note tail");
+            let end = nb.pts[1].cents;
+            // synth eval: the shaped curve IS the warp law between ends
+            let mid = nb.cents_at(0.5);
+            let expect = nb.pts[0].cents
+                + (end - nb.pts[0].cents) * crate::automation::warp(nb.pts[1].c.unwrap_or(0.0), 0.5);
+            assert!(
+                (mid - expect).abs() < 0.01,
+                "synth eval = warp law: {mid:.2} vs {expect:.2}"
+            );
+            // release cents follow the v267 paint law: dy=+20 px at
+            // row_h=11 -> -20*100/11 cents (one row = 100 c).
+            assert!(
+                (end - (-20.0 * 100.0 / 11.0)).abs() < 1.0,
+                "endpoint = the drawn cents: {end}"
+            );
+            row60 - end * 11.0 / 100.0
+        };
+        // paint: the endpoint dot lands at the v267 law position
+        let dots: Vec<egui::Pos2> = app
+            .piano_roll
+            .as_ref()
+            .unwrap()
+            .nb_pts
+            .iter()
+            .filter(|(ni, pi, _)| *ni == 0 && *pi == 1)
+            .map(|(_, _, p)| *p)
+            .collect();
+        assert!(
+            dots.iter().any(|p| (p.y - want_y).abs() <= 1.5),
+            "endpoint dot paints at the audio law y={want_y:.1}: {dots:?}"
+        );
+        assert!(app.status.contains("pitch curve"), "status: {}", app.status);
+    }
+
+    #[test]
+    fn v268_continuous_fit_end_to_end() {
+        // Default (CONTINUOUS) mode: a dome stroke commits as the SMART
+        // FIT — fewer nodes than plain RDP on the SAME samples, inside
+        // the eps band, curvature assigned where it earns its keep.
+        let mut app = headless_app("v268cont");
+        let ctx = egui::Context::default();
+        let c = v105_two_note_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        let z = |down: bool| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let press = egui::pos2(grid_x0 + 50.0, row60);
+        frame(
+            &mut app,
+            &ctx,
+            vec![z(true), moved(press), btn(press, egui::PointerButton::Primary, true)],
+        );
+        // a smooth pixel dome: up over the note, back down to the row
+        for (dx, dy) in [
+            (64.0, -4.0),
+            (80.0, -8.0),
+            (96.0, -14.0),
+            (112.0, -18.0),
+            (128.0, -14.0),
+            (144.0, -8.0),
+        ] {
+            let q = egui::pos2(grid_x0 + dx, row60 + dy);
+            frame(&mut app, &ctx, vec![moved(q)]);
+        }
+        // the stroke samples BEFORE release (commit takes nb_live)
+        let live = app.piano_roll.as_ref().unwrap().nb_live.clone();
+        let rel = egui::pos2(grid_x0 + 160.0, row60);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(rel), btn(rel, egui::PointerButton::Primary, false), z(false)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.expect("curve committed");
+            let nb = r.pat.note_bends[ci as usize].clone();
+            // rebuild the commit input EXACTLY like the commit path
+            let mut pts: Vec<(f32, f32)> = live.into_iter().filter(|p| p.0 < 0.995).collect();
+            pts.push((1.0, nb.pts.last().unwrap().cents));
+            let rdp = rdp_simplify(&pts, NB_FIT_EPS);
+            let max_dev = pts
+                .iter()
+                .map(|(t, cc)| (nb.cents_at(*t) - cc).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                nb.pts.len() < rdp.len(),
+                "SMART FIT beats plain RDP: {} vs {}",
+                nb.pts.len(),
+                rdp.len()
+            );
+            assert!(
+                max_dev <= NB_FIT_EPS + 0.5,
+                "fit stays inside the eps band: {max_dev:.2} c"
+            );
+            assert!(
+                nb.pts.iter().any(|p| p.c.is_some()),
+                "curvature assigned where it earns its keep: {:?}",
+                nb.pts
+            );
+            assert!(app.status.contains("pitch curve"), "status: {}", app.status);
+        }
+    }
+
+    #[test]
+    fn v268_mode_switch_never_corrupts_curves() {
+        // The mode is DRAW-TIME state: switching never touches stored
+        // curves, and the mode rides the config round-trip (an old
+        // config loads CONTINUOUS — the pre-v268 behaviour).
+        let mut app = headless_app("v268switch");
+        let ctx = egui::Context::default();
+        v105_curve_rig(&mut app, &ctx);
+        let before = app.piano_roll.as_ref().unwrap().pat.note_bends[0].pts.clone();
+        app.nb_draw_mode = 1;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let after = app.piano_roll.as_ref().unwrap().pat.note_bends[0].pts.clone();
+        assert_eq!(before, after, "mode switch left the stored curve byte-identical");
+        let snap = app.config_snapshot();
+        assert_eq!(snap.nb_draw_mode, 1, "snapshot carries the mode");
+        let json = serde_json::to_string(&snap).unwrap();
+        let back: crate::config::Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.nb_draw_mode, 1, "mode survives the config round-trip");
+        let old: crate::config::Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.nb_draw_mode, 0, "old config = continuous");
+    }
+
+    #[test]
+    fn v268_fit_contract_doc_is_the_spec() {
+        // docs/SAMPLER-PITCH.md § 4 is law (card t_91a42416): the modes,
+        // the fit contract and the tolerance must be IN the doc, and the
+        // retired plain-RDP law must be GONE.
+        let doc = include_str!("../docs/SAMPLER-PITCH.md");
+        assert!(doc.contains("SMART FIT"), "§ 4 carries the fit contract");
+        assert!(doc.contains("ε = 4 ¢"), "§ 4 carries the fit tolerance");
+        assert!(doc.contains("NB_MAX_PTS"), "§ 4 carries the node cap");
+        assert!(
+            doc.contains("**simple** = exactly ONE curve point"),
+            "§ 4 carries the SIMPLE mode"
+        );
+        assert!(
+            doc.contains("**continuous** = the smart-fit"),
+            "§ 4 carries the CONTINUOUS mode"
+        );
+        assert!(doc.contains("nb_draw_mode"), "§ 4 carries the persisted mode");
+        assert!(
+            !doc.contains("Ramer"),
+            "the retired plain-RDP law must not survive the re-amend"
+        );
     }
 
     // ================= v55: piano-roll RMB length menu (S2) =================
