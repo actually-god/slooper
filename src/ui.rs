@@ -11904,28 +11904,33 @@ impl App {
                 // master sum (every track routed to MASTER, post-FX)
                 // passes through this chain before the master fader
                 // (docs/MIXER-ROUTING.md § 13); script-only in v271.
+                // v49 fold law: the entry folds at the minimum footprint
+                // (240×130 — the essential set owns that room), so it is
+                // guarded on the panel's pre-row height.
                 let nfx = self.master_fx_rows.len();
-                let fx_lbl = if nfx == 0 {
-                    "FX".to_string()
-                } else {
-                    format!("FX \u{b7} {nfx}")
-                };
-                if ui
-                    .add_sized(
-                        egui::vec2(74.0, 18.0),
-                        egui::Button::new(RichText::new(fx_lbl).small()),
-                    )
-                    .on_hover_text(
-                        "The MASTER channel's chain: the sum of every track \
-                         routed to MASTER passes through these effects \
-                         before the master fader \u{b7} click to open the \
-                         chain window (script effects only in v271)",
-                    )
-                    .clicked()
-                {
-                    self.fx_window = Some(FX_MASTER);
+                if body_h >= 140.0 {
+                    let fx_lbl = if nfx == 0 {
+                        "FX".to_string()
+                    } else {
+                        format!("FX \u{b7} {nfx}")
+                    };
+                    if ui
+                        .add_sized(
+                            egui::vec2(74.0, 18.0),
+                            egui::Button::new(RichText::new(fx_lbl).small()),
+                        )
+                        .on_hover_text(
+                            "The MASTER channel's chain: the sum of every track \
+                             routed to MASTER passes through these effects \
+                             before the master fader \u{b7} click to open the \
+                             chain window (script effects only in v271)",
+                        )
+                        .clicked()
+                    {
+                        self.fx_window = Some(FX_MASTER);
+                    }
+                    ui.add_space(4.0);
                 }
-                ui.add_space(4.0);
                 if ui
                     .small_button("reset I")
                     .on_hover_text(
@@ -22123,8 +22128,8 @@ impl App {
         if sel.fx {
             let mut rows: Vec<ChainRow> = Vec::new();
             let mut skipped = 0usize;
-            for s in pr.master_chain.iter().cloned() {
-                match chain_row_from_save(&s) {
+            for s in pr.master_chain.iter() {
+                match chain_row_from_save(s) {
                     Some(r) if matches!(r, ChainRow::Script { .. }) => rows.push(r),
                     Some(_) => skipped += 1,
                     None => {}
@@ -69586,10 +69591,24 @@ mod tests {
         if !body.contains(concat!("min_size(egui::vec2(38.0", ", 0.0))")) {
             offenders.push("bypass button lost its reserved 38 px slot".into());
         }
-        // Row flag rides every slot build.
+        // Row flag rides every slot build — v271 re-target: the master
+        // builder (rebuild_master_fx) is the third legit site, so a bare
+        // global count under-constrains (a dropped track ride could be
+        // masked by a master one). Per-function span scan instead.
         let ride = concat!(".with_bypass(", "*bypass)");
-        if prod.matches(ride).count() != 2 {
-            offenders.push("rebuild_fx must carry bypass for BOTH row kinds".into());
+        for (anchor, want) in [
+            ("fn rebuild_fx_inner(", 2),
+            ("fn rebuild_master_fx(", 1),
+        ] {
+            let a = prod.find(anchor).unwrap_or_else(|| panic!("anchor {anchor} gone"));
+            let b = prod[a + 1..]
+                .find("\n    fn ")
+                .map(|o| a + 1 + o)
+                .unwrap_or(prod.len());
+            let n = prod[a..b].matches(ride).count();
+            if n != want {
+                offenders.push(format!("{anchor} carries {n} bypass rides, want {want}"));
+            }
         }
         // Refusals and settles echo (fn-region needles, prod-only scan).
         for (anchor, needle, span) in [

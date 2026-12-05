@@ -6238,6 +6238,7 @@ fn seed_fx_rt(table: &[TrackFx]) -> Vec<Vec<FxRt>> {
 /// scripted slots run the pair path; a plugin slot processes the LEFT
 /// buffer and copies its mono output to both sides. The dry input is
 /// already trim-scaled; pan/master are folded by the caller.
+#[allow(clippy::too_many_arguments)] // the ONE chain-walk body: track pass + master stage share it; every arg is a distinct buffer/row table (single-home law beats a wrapper struct)
 fn run_chain_refs(
     chain: &TrackFx,
     fx_rt: &mut [FxRt],
