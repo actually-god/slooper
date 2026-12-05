@@ -2528,4 +2528,19 @@ mod tests {
         let tree = serde_json::to_value(Config::default()).unwrap();
         assert_eq!(tree["nb_draw_mode"], 0, "Default writes continuous");
     }
+
+    #[test]
+    fn v271_config_vel_lane_h_serde_defaults() {
+        // v271 (t_e1e33b3c): an OLD config without the lane-height key
+        // loads the pre-v271 lane height (the byte-identical-default
+        // promise at the storage layer — the v127 law is untouched until
+        // the user resizes); the EXACT user geometry round-trips through
+        // serde (the t_66272336 dock-geometry lesson).
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.vel_lane_h, 30.0, "missing key = the pre-v271 lane height");
+        let c2: Config = serde_json::from_str(r#"{"vel_lane_h":47.5}"#).unwrap();
+        assert_eq!(c2.vel_lane_h, 47.5, "user height round-trips exactly");
+        let tree = serde_json::to_value(Config::default()).unwrap();
+        assert_eq!(tree["vel_lane_h"], 30.0, "Default writes the lane home");
+    }
 }
