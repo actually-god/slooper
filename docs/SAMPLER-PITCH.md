@@ -141,12 +141,21 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   `slooper-npbc` meta — readers before v264 ignore it wholesale, so old
   projects load bit-identically and old builds simply play unshaped.
 - **Visual**: note body grows a curve trail (cents ↕, note row = 0).
-  v168 (pbc-2): the axis is LINEAR — ±1200 ¢ = trail_half px
-  (= max(2·row_h, 24)), px-per-cent CONSTANT, and the trail EXTENDS
-  with the curve up to the model cap ±2400 ¢ (no compressing
-  auto-scale); "zoom rows" (Alt+wheel / slider) doubles as the
-  curve-zoom knob. Trail painted per note, follows the note on
-  move/clone/resize.
+  v267 (card t_f6379199): ONE mapping law — the painted curve IS the
+  audio. The keyboard grid IS the curve axis: px-per-cent = row_h / 100
+  (one keyboard row of vertical displacement = one row of pitch =
+  100 ¢), inverse `cents = (row_center_y - y) * 100 / row_h`; a dot
+  painted over row R SOUNDS at row R — matching the `label_pitch*`
+  echo and the land-on-target commit law `(pitch(B) − pitch(A))·100¢`.
+  Range: bounded by ONLY the musical domain (±`NB_MAX_CENTS` = ±2400 ¢),
+  i.e. ±24 rows at EVERY zoom — no px-band law and no draw clamp. The
+  retired v168 trail band (max(2·row_h, 24) px = ±1200 ¢) painted the
+  audio 5.5x deeper than the screen claimed: a curve maxed down from
+  C5 looked capped near a minor third while sounding 2 octaves down.
+  No compressing auto-scale (that retirement, v168, survives).
+  "Zoom rows" (Alt+wheel / slider) remains the curve-zoom knob — now
+  literally: 1 row = 1 semitone at every zoom. Trail painted per note,
+  follows the note on move/clone/resize.
 - **Echo** (v168, pbc-2): every aim reads back — drag (draw/dot/warp)
   echoes the live pitch as the tune.rs EDO-aware label + cents in the
   status line, hovering a control dot reads that point's pitch on the
