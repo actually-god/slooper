@@ -1132,52 +1132,30 @@ const COL_VEL_GUIDE: Color32 = Color32::from_rgba_premultiplied(101, 92, 52, 110
 const COL_VEL_HOVER_TXT: Color32 = Color32::from_rgb(230, 230, 170);
 // v271 (t_e1e33b3c): velocity-lane geometry homes. The lane IS the
 // velocity view window; its height is USER geometry (Config vel_lane_h,
-// raw storage + clamp-at-use like vel_view_pair) — drag the lane seam to
-// resize it, the arrangement track-separator idiom. VEL_LANE_H is the
-// pre-v271 height (the serde default's mirror in config.rs and the v127
-// law's byte-identity anchor); MIN/MAX are the setter's sane clamps.
+// raw storage + clamp-at-use) — drag the lane seam to resize it, the
+// arrangement track-separator idiom. v273 (t_001da578): the height is
+// now the ONLY velocity-view configuration (the view law is always
+// 0..127). VEL_LANE_H is the pre-v271 height (the serde default's
+// mirror in config.rs and the v127 law's byte-identity anchor);
+// MIN/MAX are the setter's sane clamps.
 const VEL_LANE_H: f32 = 30.0;
 const VEL_LANE_MIN_H: f32 = 12.0;
 const VEL_LANE_MAX_H: f32 = 240.0;
 
-// v266 (t_64ca107e): the velocity-lane VIEW LAW. The lane can map a
-// chosen velocity window [lo..hi] onto its full height (fine editing near
-// a region); the window is a GLOBAL view setting (Config vel_view_lo/hi,
-// default 0..127) — an editing zoom, not musical data. The v127
-// one-geometry law EXTENDS, unchanged, in scaled space: `vel_view_norm`
-// is THE forward transform (paint) and `vel_view_denorm` ITS EXACT
-// inverse (drag) — the lane's `vel_bar_top`/`vel_at_y` closures are thin
-// wrappers over them, so paint and drag can never disagree about WHICH
-// velocity a lane pixel means. At the default pair both reduce
-// algebraically to the v127 math (`v / 127`, inverse `t * 127`), byte-
-// identical to the pre-v266 lane (the v127/v232 pins stay green).
-/// Normalize a stored view pair into the pair the lane law USES:
-/// `lo <= 126`, `hi >= lo + 1`, `hi <= 127`. Storage keeps raw values;
-/// every consumer normalizes through here (idempotent, deterministic).
-pub(crate) fn vel_view_pair(lo: u8, hi: u8) -> (u8, u8) {
-    let lo = lo.min(126);
-    (lo, hi.max(lo + 1).min(127))
-}
-/// v266 forward law: normalized [0..=1] lane position of velocity `v`
-/// (0 = the v=lo floor, 1 = the v=hi ceiling; values outside the view
-/// clamp — a below-window bar stands flat on the floor).
-#[inline]
-pub(crate) fn vel_view_norm(v: f32, lo: u8, hi: u8) -> f32 {
-    let (lo, hi) = vel_view_pair(lo, hi);
-    ((v - lo as f32) / (hi - lo) as f32).clamp(0.0, 1.0)
-}
-/// v266 inverse law: EXACT algebraic inverse of [`vel_view_norm`] —
-/// the velocity a normalized lane position `t` (0 = floor, 1 = ceiling)
-/// means. Rounding mirrors v127 (`.round().max(1)`): a press on a bar's
-/// painted top re-reads that bar's own velocity, in scaled space.
-#[inline]
-pub(crate) fn vel_view_denorm(t: f32, lo: u8, hi: u8) -> u8 {
-    let (lo, hi) = vel_view_pair(lo, hi);
-    (lo as f32 + t.clamp(0.0, 1.0) * (hi - lo) as f32)
-        .round()
-        .max(lo as f32)
-        .max(1.0) as u8
-}
+// v273 (t_001da578): the velocity-lane VIEW LAW is ALWAYS 0..127. The
+// user's 2026-12-05 instruction OVERRULED the v266 scaled-window design
+// (a pickable velocity range mapped onto the lane): the lane ALWAYS maps
+// the full velocity range onto its full height, and the ONLY
+// velocity-view configuration is the lane's HEIGHT — the v271 seam
+// resize (Config vel_lane_h), "just like resizing a track". The v127
+// one-geometry law is therefore THE whole law again: the frame's
+// `vel_bar_top`/`vel_at_y` closures ARE the direct v127 math (forward
+// `v / 127` clamped, inverse `t * 127` rounded with `.max(1)`), so
+// paint and drag can never disagree about WHICH velocity a lane pixel
+// means. The v266 law fns and its view-pair config fields are RETIRED —
+// the retirement manifest lives at the v266 pin section, and the
+// migration pin (config.rs, legacy keys ignored) covers old configs.
+
 /// The legacy-glide curve-shape midpoint dot — orange = "bend the shape",
 /// distinct from the endpoint dots' COL_NOTE_CURVE.
 const COL_GLIDE_MID: Color32 = Color32::from_rgb(240, 150, 80);
@@ -2213,10 +2191,6 @@ pub struct App {
     q_sub: usize,
     /// v52 R6: wheel-tick velocity trim step for the piano roll.
     roll_vel_step: u8,
-    /// v266 (t_64ca107e): velocity-lane view window (global, persisted;
-    /// normalized through `vel_view_pair` at use). (0,127) = full lane.
-    vel_view_lo: u8,
-    vel_view_hi: u8,
     /// v271 (t_e1e33b3c): velocity-lane view-window height (px) — user
     /// geometry, drag the lane seam to resize (Config mirror, raw storage;
     /// the frame read + setter clamp to VEL_LANE_MIN_H..=VEL_LANE_MAX_H).
@@ -3366,8 +3340,6 @@ impl App {
             q_sub: sub_idx(cfg.q_sub),
             snap_sub: sub_idx(cfg.snap_sub),
             roll_vel_step: cfg.roll_vel_step.clamp(1, 32),
-            vel_view_lo: cfg.vel_view_lo,
-            vel_view_hi: cfg.vel_view_hi,
             // v271: raw storage — the frame read clamps to the lane bounds.
             vel_lane_h: cfg.vel_lane_h,
             nb_draw_mode: cfg.nb_draw_mode,
@@ -7122,8 +7094,9 @@ impl App {
     /// v271 (t_e1e33b3c): user height of the velocity-lane view window —
     /// the set_track_h idiom for the lane: ONE setter, the sane clamps
     /// live here, and the frame read re-clamps defensively (raw storage,
-    /// the vel_view_pair pattern). The seam drag calls this per frame;
-    /// the commit persists the result.
+    /// clamp-at-use). The seam drag calls this per frame; the commit
+    /// persists the result. v273 (t_001da578): the height is now the
+    /// ONLY velocity-view configuration (the view law is always 0..127).
     fn set_vel_lane_h(&mut self, h: f32) {
         self.vel_lane_h = h.clamp(VEL_LANE_MIN_H, VEL_LANE_MAX_H);
     }
@@ -8318,8 +8291,6 @@ impl App {
             auto_snap_on: self.auto_snap_on,
             auto_snap_sub: SUBDIVISIONS[self.auto_snap_sub].0,
             roll_vel_step: self.roll_vel_step.clamp(1, 32),
-            vel_view_lo: self.vel_view_lo,
-            vel_view_hi: self.vel_view_hi,
             // v271: exact user geometry survives reload (t_66272336 lesson).
             vel_lane_h: self.vel_lane_h,
             nb_draw_mode: self.nb_draw_mode,
@@ -8519,9 +8490,6 @@ impl App {
             "snap_on" => self.snap_on = cfg.snap_on,
             "auto_snap_on" => self.auto_snap_on = cfg.auto_snap_on,
             "roll_vel_step" => self.roll_vel_step = cfg.roll_vel_step,
-            // v266: raw storage; every consumer normalizes via vel_view_pair.
-            "vel_view_lo" => self.vel_view_lo = cfg.vel_view_lo,
-            "vel_view_hi" => self.vel_view_hi = cfg.vel_view_hi,
             // v271: raw storage; the frame read clamps to the lane bounds.
             "vel_lane_h" => self.vel_lane_h = cfg.vel_lane_h,
             // v268: pitch-curve draw mode (0 continuous / 1 simple).
@@ -15060,96 +15028,42 @@ impl App {
                             self.roll_vel_step
                         );
                     }
-                    // v266 (t_64ca107e): velocity-lane VIEW zoom — pick the
-                    // velocity range that fills the lane's full height for
-                    // fine editing near a region. Global view setting,
-                    // persisted with config (like the wheel step above).
-                    // Paint and drag share vel_view_norm/vel_view_denorm,
-                    // so the v127 coupling law holds in scaled space.
-                    let (cur_lo, cur_hi) =
-                        vel_view_pair(self.vel_view_lo, self.vel_view_hi);
-                    let view_label = if (cur_lo, cur_hi) == (0, 127) {
-                        "vel view: full".to_string()
-                    } else {
-                        format!("vel view: {cur_lo}-{cur_hi}")
-                    };
-                    let mut view_set: Option<(u8, u8)> = None;
-                    // show_ui returns InnerResponse; the hover text lands on
-                    // its .response (the anchor button).
-                    let view_inner = egui::ComboBox::from_id_salt("roll_vel_view")
-                        // CloseOnClickOutside (v47 law): the lo/hi
-                        // DragValues inside must survive focus clicks.
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .selected_text(RichText::new(view_label).small())
-                        .show_ui(ui, |ui| {
-                            for (pl, ph, ptxt) in [
-                                (0u8, 127u8, "full (0-127)"),
-                                (0, 63, "soft (0-63)"),
-                                (64, 127, "loud (64-127)"),
-                                (96, 127, "fff zoom (96-127)"),
-                            ] {
-                                if ui
-                                    .selectable_label((cur_lo, cur_hi) == (pl, ph), ptxt)
-                                    .on_hover_text(
-                                        "Map this velocity range onto the lane's full height",
-                                    )
-                                    .clicked()
-                                {
-                                    view_set = Some((pl, ph));
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                let mut l = cur_lo;
-                                let mut h = cur_hi;
-                                let lr = ui.add(
-                                    egui::DragValue::new(&mut l)
-                                        .range(0..=126)
-                                        .speed(2)
-                                        .suffix(" lo"),
-                                );
-                                let hr = ui.add(
-                                    egui::DragValue::new(&mut h)
-                                        .range(1..=127)
-                                        .speed(2)
-                                        .suffix(" hi"),
-                                );
-                                if lr.changed() || hr.changed() {
-                                    view_set = Some(vel_view_pair(l, h));
-                                }
-                            });
-                            if ui
-                                .small_button("reset (0-127)")
-                                .on_hover_text("Back to the full velocity range")
-                                .clicked()
-                            {
-                                view_set = Some((0, 127));
-                                ui.close();
-                            }
-                        });
-                    view_inner.response.on_hover_text(
-                        "Velocity-lane zoom: choose the velocity range the lane maps \
-                         onto its FULL height \u{b7} fine editing near a region \
-                         \u{b7} bars and drag follow the same window (wheel trims \
-                         stay in real velocity units)"
-                    );
-                    if let Some((nl, nh)) = view_set {
-                        if (nl, nh) != (self.vel_view_lo, self.vel_view_hi) {
-                            self.vel_view_lo = nl;
-                            self.vel_view_hi = nh;
+                    // v273 (t_001da578): the pitch-curve DRAW-MODE selector
+                    // — MOVED here from the canvas-bottom band (v268): that
+                    // band overlapped the velocity lane (the user report:
+                    // "the curve draw mode selector currently overlaps the
+                    // velocity selector"). This is the top config row — the
+                    // same header area where the v266 velocity-view
+                    // configuration used to live — and the flow layout keeps
+                    // it ABOVE the canvas, so overlap with the lane is
+                    // impossible by construction at any window size.
+                    // Semantics + persistence untouched (Config nb_draw_mode,
+                    // v268); the widget family + echo strings are verbatim
+                    // the v268 band's.
+                    ui.label(RichText::new("draw mode:").weak().small())
+                        .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
+                    for (m, name, tip) in [
+                        (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 4 cents, each node carrying its best curvature"),
+                        (1u8, "simple", "exactly ONE curve point: the stroke becomes a single segment from start to one bend endpoint"),
+                    ] {
+                        let active = self.nb_draw_mode == m;
+                        if ui
+                            .selectable_label(active, name)
+                            .on_hover_text(tip)
+                            .clicked()
+                            && !active
+                        {
+                            self.nb_draw_mode = m;
                             self.save_config();
                             // The state change answers itself (v177 law).
-                            self.status = if (nl, nh) == (0, 127) {
-                                "velocity view \u{b7} full (0-127)".into()
+                            self.status = if m == 1 {
+                                "pitch-curve draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
                             } else {
-                                format!(
-                                    "velocity view \u{b7} {nl}-{nh} \u{b7} this range now \
-                                     fills the lane"
-                                )
+                                "pitch-curve draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
                             };
                         }
                     }
+
                     // v38 R4: the preview button SHOWS the audition
                     // state — while anything is playing it reads STOP in
                     // red (was: a static green label whether or not audio
@@ -15854,20 +15768,25 @@ impl App {
         // wrong) — a press on a vel-127 bar's painted top read 119 (~8 %).
         const VEL_PAD: f32 = 2.0;
         let vel_travel = vel_lane_h - 2.0 * VEL_PAD;
-        // v266 (t_64ca107e): the frame's view-window pair, snapshotted ONCE
-        // so paint, hover echo, drag AND every readout agree. Both sides of
-        // the v127 coupling now call the SHARED law fns — paint through
-        // vel_view_norm, the drag inverse through vel_view_denorm — so the
-        // coupling law holds IN SCALED SPACE by construction (at the
-        // default (0,127) these reduce to the exact v127 math).
-        let (vel_lo, vel_hi) = vel_view_pair(self.vel_view_lo, self.vel_view_hi);
-        let vel_scaled = (vel_lo, vel_hi) != (0, 127);
+        // v273 (t_001da578): the view law is ALWAYS 0..127 — the user's
+        // 2026-12-05 instruction overruled the v266 scaled window (a
+        // pickable range mapped onto the lane). The lane maps the FULL
+        // velocity range onto its full height, and the only
+        // velocity-view configuration is the lane HEIGHT (v271 seam
+        // resize). The v127 ONE-geometry law is the whole law again:
+        // paint and drag are EXACT algebraic inverses (the same clamps
+        // the v266 default window reduced to — byte-identical behavior).
         let vel_bar_top = |v: f32| {
-            vel_lane.max.y - VEL_PAD - vel_view_norm(v, vel_lo, vel_hi) * vel_travel
+            vel_lane.max.y - VEL_PAD - (v / 127.0).clamp(0.0, 1.0) * vel_travel
         };
         let vel_at_y = |y: f32| {
-            vel_view_denorm((vel_lane.max.y - VEL_PAD - y) / vel_travel, vel_lo, vel_hi)
+            (((vel_lane.max.y - VEL_PAD - y) / vel_travel)
+                .clamp(0.0, 1.0)
+                * 127.0)
+                .round()
+                .max(1.0) as u8
         };
+
         // v=0 floor the bars stand on (== the fill rect's bottom:
         // the law's anchor, now visible).
         let base_y = vel_lane.max.y - VEL_PAD;
@@ -15950,14 +15869,11 @@ impl App {
             }
             // Dynamic reference lines (GM velocity landmarks) + labels:
             // the lane now shows WHERE 20 or 110 is, not just how far.
-            // v266: a line OUTSIDE the view window is meaningless (its
-            // law y would clamp onto the lane edge and LIE), so scaled
-            // views draw only the in-window lines; the default window
-            // keeps all three, byte-identical to v232.
+            // v273 (t_001da578): the view law is ALWAYS 0..127, so all
+            // three landmarks are always in-window — the v232 furniture
+            // paints unconditionally (the v266 in-window gating died
+            // with the scaled window).
             for (rv, tag) in [(21.0f32, "ppp"), (85.0, "mf"), (121.0, "fff")] {
-                if !(rv >= vel_lo as f32 && rv <= vel_hi as f32) {
-                    continue;
-                }
                 let y = vel_bar_top(rv);
                 painter.line_segment(
                     [
@@ -15975,18 +15891,13 @@ impl App {
                 );
             }
             // Lane name (the legacy-glide strip's label language).
-            // v266: a scaled view names its window right in the header —
-            // the active scale is legible without opening any control.
+            // v273 (t_001da578): the view law is ALWAYS 0..127 — the
+            // v266 window suffix died with the scaled window; the v232
+            // string is the only one.
             painter.text(
                 egui::pos2(vel_lane.min.x + 3.0, vel_lane.min.y + 3.0),
                 egui::Align2::LEFT_TOP,
-                if vel_scaled {
-                    format!(
-                        "velocity {vel_lo}-{vel_hi} \u{b7} drag a bar \u{b7} wheel over note or bar"
-                    )
-                } else {
-                    "velocity \u{b7} drag a bar \u{b7} wheel over note or bar".to_string()
-                },
+                "velocity \u{b7} drag a bar \u{b7} wheel over note or bar",
                 egui::FontId::proportional(8.0),
                 COL_VEL_LABEL,
             );
@@ -16343,17 +16254,10 @@ impl App {
                     painter.text(
                         hp + egui::vec2(12.0, -16.0),
                         egui::Align2::LEFT_TOP,
-                        // v266: while a view window is active the echo also
-                        // names it — the value stays honest about the space
-                        // it lives in. Default view = the v232 string as-is.
-                        if vel_scaled {
-                            format!(
-                                "vel {} \u{b7} drag to set \u{b7} view {vel_lo}-{vel_hi}",
-                                n.vel
-                            )
-                        } else {
-                            format!("vel {} \u{b7} drag to set", n.vel)
-                        },
+                        // v273 (t_001da578): the view law is ALWAYS 0..127
+                        // — the v266 window suffix died with the scaled
+                        // window; the v232 echo string is the only one.
+                        format!("vel {} \u{b7} drag to set", n.vel),
                         egui::FontId::proportional(9.0),
                         COL_VEL_HOVER_TXT,
                     );
@@ -16364,13 +16268,15 @@ impl App {
         // says what it does (the feedback law), and names the view window's
         // current height in px (the drag + commit echoes carry the same
         // number). Same family as the lane echo above: same anchor, hue,
-        // and size — one component language on the lane.
+        // and size — one component language on the lane. v273 (t_001da578):
+        // the window SPAN died with the scaled view (the law is always
+        // 0-127) — the height is the only variable the echo names.
         if let Some(hp) = hover.filter(|p| in_vel_handle(*p)) {
             painter.text(
                 hp + egui::vec2(12.0, -16.0),
                 egui::Align2::LEFT_BOTTOM,
                 format!(
-                    "velocity view {vel_lo}-{vel_hi} \u{b7} {} px \u{b7} drag to resize",
+                    "velocity view \u{b7} {} px \u{b7} drag to resize",
                     vel_lane_h as i32
                 ),
                 egui::FontId::proportional(9.0),
@@ -17505,49 +17411,13 @@ impl App {
             }
         }
 
-        // ---- v268 (card t_91a42416): draw-MODE band -------------------------
-        // Same canvas-bottom family as the type strip above (same bed, same
-        // row, right of it): SIMPLE / CONTINUOUS for the Z+drag commit. A
-        // mode is persistent tool state (Config nb_draw_mode), not a
-        // selection edit, so the band paints whenever the roll canvas does.
-        if rect.height() > 90.0 {
-            let bx0 = rect.min.x + 626.0;
-            let bx1 = (rect.min.x + 626.0 + 234.0).min(rect.max.x - 4.0);
-            if bx1 - bx0 > 120.0 {
-                let band = egui::Rect::from_min_max(
-                    egui::pos2(bx0, rect.max.y - SB - 30.0),
-                    egui::pos2(bx1, rect.max.y - SB - 6.0),
-                );
-                ui.painter().rect_filled(band, 4.0, crate::kit::SB_STRIP_BED);
-                let mut picked_mode: Option<u8> = None;
-                ui.scope_builder(egui::UiBuilder::new().max_rect(band), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("draw mode:").weak().small())
-                            .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
-                        for (m, name, tip) in [
-                            (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 4 cents, each node carrying its best curvature"),
-                            (1u8, "simple", "exactly ONE curve point: the stroke becomes a single segment from start to one bend endpoint"),
-                        ] {
-                            let active = self.nb_draw_mode == m;
-                            if ui.selectable_label(active, name).on_hover_text(tip).clicked() && !active {
-                                picked_mode = Some(m);
-                            }
-                        }
-                    });
-                });
-                if let Some(m) = picked_mode {
-                    self.nb_draw_mode = m;
-                    self.save_config();
-                    // The state change answers itself (v177 law).
-                    self.status = if m == 1 {
-                        "pitch-curve draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
-                    } else {
-                        "pitch-curve draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
-                    };
-                }
-            }
-        }
+        // v273 (t_001da578): the draw-MODE band that lived here is MOVED
+        // to the roll's TOP config row (the v266 picker's old toolbar
+        // slot): the canvas-bottom band overlapped the velocity lane —
+        // the user report this card fixes. Semantics, widget family and
+        // echo strings are untouched (see the toolbar block).
     }
+
 
     /// In-place edit-save: overwrite the MIDI asset the roll was opened
     /// from (file + in-memory pattern), refresh the engine. No new asset,
@@ -61361,21 +61231,22 @@ mod tests {
 
     #[test]
     fn v268_mode_band_toggles_and_echoes() {
-        // The draw-MODE band rides the SAME canvas-bottom family as the
-        // v264 type strip (SB_STRIP_BED bed + selectable labels): both
-        // modes paint whenever the roll canvas paints (a mode is a
-        // persistent tool state, not a selection edit), and a click sets
-        // the persisted mode + echoes (v177 law).
+        // v273 amendment (t_001da578): the draw-MODE selector MOVED from
+        // the canvas-bottom band to the roll's TOP config row (the band
+        // overlapped the velocity lane — the user report this card
+        // fixes). The interaction law is UNCHANGED (selectable labels,
+        // persistent mode, click echoes — v177 law); only the position
+        // moved, and the galley needles are identical.
         let mut app = headless_app("v268band");
         let ctx = egui::Context::default();
         v105_curve_rig(&mut app, &ctx);
         assert!(
             galley_at(&mut app, &ctx, "simple").is_some(),
-            "SIMPLE toggle painted on the bottom band"
+            "SIMPLE toggle painted in the top config row"
         );
         assert!(
             galley_at(&mut app, &ctx, "continuous").is_some(),
-            "CONTINUOUS toggle painted on the bottom band"
+            "CONTINUOUS toggle painted in the top config row"
         );
         let sr = galley_at_last(&mut app, &ctx, "simple").expect("simple toggle painted");
         click_pt(&mut app, &ctx, sr.center());
@@ -61401,8 +61272,10 @@ mod tests {
 
     #[test]
     fn v268_simple_mode_single_segment_end_to_end() {
-        // SIMPLE end-to-end (the card's acceptance): mode via the band
-        // (real UI click), a WAVY stroke commits as EXACTLY ONE curve
+        // SIMPLE end-to-end (the card's acceptance; v273 amended: the
+        // mode toggles from the TOP config row, the selector's v273
+        // home): mode via a real UI click, a WAVY stroke commits as
+        // EXACTLY ONE curve
         // point (single segment: start -> one bend endpoint), the synth
         // evaluates it with the warp law, and the endpoint dot paints at
         // the v267 paint=audio position (row_h/100 law).
@@ -61411,7 +61284,11 @@ mod tests {
         let c = v105_two_note_rig(&mut app, &ctx);
         let sr = galley_at_last(&mut app, &ctx, "simple").expect("simple toggle painted");
         click_pt(&mut app, &ctx, sr.center());
-        assert_eq!(app.nb_draw_mode, 1, "mode via the band (status {})", app.status);
+        assert_eq!(
+            app.nb_draw_mode, 1,
+            "mode via the top config row (status {})",
+            app.status
+        );
         let grid_x0 = c.min.x + 58.0;
         let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
         let z = |down: bool| egui::Event::Key {
@@ -62308,424 +62185,65 @@ mod tests {
             "empty lane paints no hover guide");
     }
 
-    // ================= v266 (t_64ca107e): velocity-lane view window ====
-    // The user can map a chosen velocity range [lo..hi] onto the lane's
-    // FULL height. These pins extend the v127 law INTO scaled space:
-    // paint and drag must stay the exact inverse of EACH OTHER under a
-    // non-default window (the coupling probe reads the ACTUAL painted
-    // bar, the roundtrip sweep stays EXACT), the active scale must be
-    // legible everywhere it matters, and the default (0,127) must stay
-    // byte-identical (the untouched v127/v232 family is the rest of
-    // that proof).
-
-    #[test]
-    fn v266_vel_view_law_units() {
-        // The pure law: pair normalization, exact roundtrip for EVERY
-        // velocity inside several windows, out-of-window clamps, and
-        // BYTE-IDENTITY of the default window against the v127 math the
-        // lane used before this feature (the byte-identity acceptance
-        // criterion, stated on the law itself).
-        assert_eq!(vel_view_pair(0, 127), (0, 127));
-        assert_eq!(vel_view_pair(40, 10), (40, 41), "hi >= lo+1");
-        assert_eq!(vel_view_pair(200, 255), (126, 127), "lo <= 126, hi <= 127");
-        for (lo, hi) in [
-            (0u8, 127u8),
-            (40, 110),
-            (64, 127),
-            (0, 63),
-            (120, 127),
-            (126, 127),
-        ] {
-            for v in lo..=hi {
-                if v == 0 {
-                    // v127 min-velocity law, kept: velocity 0 is NOT
-                    // reachable by a lane drag (a press at/below the
-                    // floor reads 1) — the lane never silenced notes.
-                    assert_eq!(vel_view_norm(0.0, lo, hi), 0.0);
-                    assert_eq!(vel_view_denorm(0.0, lo, hi), 1);
-                    continue;
-                }
-                let t = vel_view_norm(v as f32, lo, hi);
-                assert_eq!(
-                    vel_view_denorm(t, lo, hi),
-                    v,
-                    "denorm(norm({v})) in view {lo}-{hi}"
-                );
-            }
-            assert_eq!(vel_view_norm(-1.0, lo, hi), 0.0, "below-window clamps");
-            assert_eq!(vel_view_norm(128.0, lo, hi), 1.0, "above-window clamps");
-            assert_eq!(vel_view_denorm(1.0, lo, hi), hi, "ceiling reads hi");
-            assert_eq!(
-                vel_view_denorm(-0.5, lo, hi),
-                lo.max(1),
-                "floor read (v127 min-velocity law at the floor)"
-            );
-        }
-        // Default window = EXACTLY the v127 pair of formulas (bytes).
-        for v in 0u8..=127 {
-            assert_eq!(vel_view_norm(v as f32, 0, 127), (v as f32) / 127.0);
-            let old = ((((700.0f32 - 2.0)
-                - (700.0f32 - 2.0 - (v as f32) / 127.0 * 26.0))
-                / 26.0)
-                .clamp(0.0, 1.0)
-                * 127.0)
-                .round()
-                .max(1.0) as u8;
-            let y = 700.0f32 - 2.0 - vel_view_norm(v as f32, 0, 127) * 26.0;
-            assert_eq!(
-                vel_view_denorm((700.0f32 - 2.0 - y) / 26.0, 0, 127),
-                old,
-                "default-window inverse must equal the v127 formula for v={v}"
-            );
-        }
-    }
-
-    #[test]
-    fn v266_vel_view_paint_matches_scaled_law() {
-        // SCALED paint law: bar tops land on (v-lo)/(hi-lo) of the
-        // lane travel (REDDENING pre-fix: the unscaled lane paints
-        // these bars at different y's and the below-window bar gets a
-        // visible fill). Below-window bars stand FLAT on the floor (no
-        // fill above it, cap line on the baseline); reference lines
-        // draw ONLY for landmarks inside the window. The default view
-        // keeps the three v232 reference lines.
-        let mut app = headless_app("v266vewpaint");
-        let ctx = egui::Context::default();
-        let c = v52_roll_rig(&mut app, &ctx);
-        let bot = c.max.y - 10.0;
-        let (lo, hi) = (30u8, 110u8);
-        app.vel_view_lo = lo;
-        app.vel_view_hi = hi;
-        {
-            let r = app.piano_roll.as_mut().unwrap();
-            for (k, v) in [45u8, 70, 110, 5].iter().enumerate() {
-                r.pat.notes.push(crate::midipat::Note {
-                    ch: 0,
-                    note: 60,
-                    vel: *v,
-                    press: 0,
-                    start: (k as u32) * 480,
-                    len: 400,
-                    bend: None,
-                });
-            }
-        }
-        // Park the pointer away from the lane (no hover echo), then probe.
-        frame(&mut app, &ctx, vec![moved(egui::pos2(20.0, 18.0))]);
-        let shapes = v168_probe(&mut app, &ctx, vec![]);
-        let mut fills: Vec<(f32, f32)> = Vec::new();
-        let mut edges: Vec<(f32, f32)> = Vec::new();
-        for cs in &shapes {
-            match &cs.shape {
-                egui::epaint::Shape::Rect(r) => {
-                    let (r0, g0, b0, a0) = r.fill.to_tuple();
-                    if (90..=255).contains(&a0)
-                        && (r0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.r() as u32) <= 4
-                        && (g0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.g() as u32) <= 4
-                        && (b0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.b() as u32) <= 4
-                        && (r.rect.max.y - (bot - 2.0)).abs() < 0.6
-                        && r.rect.height() > 0.5
-                        && r.rect.width() > 1.0
-                    {
-                        fills.push((r.rect.min.x, r.rect.min.y));
-                    }
-                }
-                egui::epaint::Shape::LineSegment { points, stroke }
-                    if stroke.width == 1.5
-                        && stroke.color == COL_VEL_EDGE
-                        && (points[0].y - points[1].y).abs() < 0.01 =>
-                {
-                    edges.push((points[0].x, points[0].y));
-                }
-                _ => {}
-            }
-        }
-        fills.sort_by(|a, b| a.0.total_cmp(&b.0));
-        edges.sort_by(|a, b| a.0.total_cmp(&b.0));
-        assert_eq!(fills.len(), 3, "only IN-WINDOW bars rise above the floor");
-        assert_eq!(edges.len(), 4, "every bar keeps its cap line");
-        let law_top = |v: u8| bot - 2.0 - (v as f32 - lo as f32) / (hi - lo) as f32 * 26.0;
-        for (k, v) in [45u8, 70, 110].iter().enumerate() {
-            assert!(
-                (fills[k].1 - law_top(*v)).abs() <= 0.75,
-                "bar v={v}: painted top {} vs scaled law {}",
-                fills[k].1,
-                law_top(*v)
-            );
-            assert!(
-                (edges[k].1 - (law_top(*v) + 0.5)).abs() <= 0.75,
-                "bar v={v}: cap {} vs scaled law pixel {}",
-                edges[k].1,
-                law_top(*v) + 0.5
-            );
-        }
-        // Below-window bar: cap sits ON the baseline rail (stands flat).
-        assert!(
-            (edges[3].1 - (bot - 1.5)).abs() < 0.6,
-            "below-window bar clamps to the floor, cap at {bot}-1.5, got {}",
-            edges[3].1
-        );
-        assert!(edges[..3].iter().all(|e| e.1 > bot - 28.0), "no cap escapes the lane");
-        // Reference lines: for THIS window only mf (85) is inside.
-        let refs: Vec<f32> = shapes
-            .iter()
-            .filter_map(|cs| match &cs.shape {
-                egui::epaint::Shape::LineSegment { points, stroke }
-                    if stroke.color == COL_VEL_REF_LINE
-                        && (points[0].y - points[1].y).abs() < 0.01 =>
-                {
-                    Some(points[0].y)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(refs.len(), 1, "only in-window landmarks draw, got {refs:?}");
-        assert!(
-            (refs[0] - law_top(85)).abs() < 0.6,
-            "mf line on the scaled law y, got {}",
-            refs[0]
-        );
-        // Default view: all three reference lines again (v232 furniture).
-        app.vel_view_lo = 0;
-        app.vel_view_hi = 127;
-        let shapes = v168_probe(&mut app, &ctx, vec![moved(egui::pos2(20.0, 18.0))]);
-        let refs: Vec<f32> = shapes
-            .iter()
-            .filter_map(|cs| match &cs.shape {
-                egui::epaint::Shape::LineSegment { points, stroke }
-                    if stroke.color == COL_VEL_REF_LINE
-                        && (points[0].y - points[1].y).abs() < 0.01 =>
-                {
-                    Some(points[0].y)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(refs.len(), 3, "full window keeps ppp/mf/fff, got {refs:?}");
-    }
-
-    #[test]
-    fn v266_vel_view_scaled_roundtrip_exact() {
-        // v127 roundtrip sweep IN SCALED SPACE: pressing the (scaled)
-        // painted top of a bar must read back EXACTLY that velocity,
-        // endpoints included (REDDENING pre-fix: the unscaled inverse
-        // reads a different value at every scaled-law y).
-        let (lo, hi) = (40u8, 110u8);
-        for want in [40u8, 55, 75, 96, 110] {
-            let mut app = headless_app(&format!("v266vewsweep{want}"));
-            let ctx = egui::Context::default();
-            let c = v52_roll_rig(&mut app, &ctx);
-            let grid_x0 = c.min.x + 58.0;
-            let bot = c.max.y - 10.0;
-            app.vel_view_lo = lo;
-            app.vel_view_hi = hi;
-            {
-                let r = app.piano_roll.as_mut().unwrap();
-                r.pat.notes.push(crate::midipat::Note {
-                    ch: 0,
-                    note: 60,
-                    vel: 100,
-                    press: 0,
-                    start: 0,
-                    len: 480,
-                    bend: None,
-                });
-            }
-            frame(&mut app, &ctx, vec![]);
-            let p = egui::pos2(
-                grid_x0 + 80.0,
-                bot - 2.0 - (want - lo) as f32 / (hi - lo) as f32 * 26.0,
-            );
-            frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
-            frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, false)]);
-            frame(&mut app, &ctx, vec![]);
-            let v = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
-            assert_eq!(v, want, "scaled roundtrip at painted top of a {want} bar ({lo}-{hi})");
-        }
-    }
-
-    #[test]
-    fn v266_vel_view_coupling_in_scaled_space() {
-        // v127 coupling law in a SCALED window (the strongest pin, now
-        // view-agnostic): read a bar's ACTUAL painted top out of the
-        // shapes, move the value away, press the remembered pixel — it
-        // must re-read the ORIGINAL velocity. If paint and the drag
-        // inverse ever stop being one transform, this reddens.
-        let mut app = headless_app("v266vewcouple");
-        let ctx = egui::Context::default();
-        let c = v52_roll_rig(&mut app, &ctx);
-        let grid_x0 = c.min.x + 58.0;
-        let bot = c.max.y - 10.0;
-        app.vel_view_lo = 40;
-        app.vel_view_hi = 110;
-        {
-            let r = app.piano_roll.as_mut().unwrap();
-            r.pat.notes.push(crate::midipat::Note {
-                ch: 0,
-                note: 60,
-                vel: 75,
-                press: 0,
-                start: 0,
-                len: 480,
-                bend: None,
-            });
-        }
-        frame(&mut app, &ctx, vec![moved(egui::pos2(20.0, 18.0))]);
-        let shapes = v168_probe(&mut app, &ctx, vec![]);
-        let top_y = shapes
-            .iter()
-            .find_map(|cs| match &cs.shape {
-                egui::epaint::Shape::Rect(r) => {
-                    let (r0, g0, b0, a0) = r.fill.to_tuple();
-                    if (90..=255).contains(&a0)
-                        && (r0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.r() as u32) <= 4
-                        && (g0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.g() as u32) <= 4
-                        && (b0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.b() as u32) <= 4
-                        && (r.rect.max.y - (bot - 2.0)).abs() < 0.6
-                        && r.rect.height() > 0.5
-                    {
-                        Some(r.rect.min.y)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            })
-            .expect("scaled bar painted");
-        // Move the value away: press the window CEILING -> hi (110).
-        let p_hi = egui::pos2(grid_x0 + 80.0, bot - 28.0);
-        frame(&mut app, &ctx, vec![moved(p_hi), btn(p_hi, egui::PointerButton::Primary, true)]);
-        frame(&mut app, &ctx, vec![moved(p_hi), btn(p_hi, egui::PointerButton::Primary, false)]);
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].vel, 110, "sanity: ceiling press");
-        // Press the remembered ACTUAL top: the original 75 returns.
-        let p = egui::pos2(grid_x0 + 80.0, top_y);
-        frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
-        frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, false)]);
-        frame(&mut app, &ctx, vec![]);
-        let v = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
-        assert_eq!(v, 75, "press at the ACTUAL painted top of a 75 bar re-reads 75 in the 40-110 window");
-    }
-
-    #[test]
-    fn v266_vel_view_readouts_and_label() {
-        // AC: the active scale is VISIBLE — toolbar readout, lane header,
-        // and the hover echo — and every string reverts EXACTLY at the
-        // default window.
-        let mut app = headless_app("v266vewlabel");
-        let ctx = egui::Context::default();
-        let c = v52_roll_rig(&mut app, &ctx);
-        let grid_x0 = c.min.x + 58.0;
-        let bot = c.max.y - 10.0;
-        app.vel_view_lo = 40;
-        app.vel_view_hi = 110;
-        {
-            let r = app.piano_roll.as_mut().unwrap();
-            r.pat.notes.push(crate::midipat::Note {
-                ch: 0,
-                note: 60,
-                vel: 70,
-                press: 0,
-                start: 0,
-                len: 480,
-                bend: None,
-            });
-        }
-        let texts_of = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
-            shapes
-                .iter()
-                .filter_map(|cs| match &cs.shape {
-                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
-                    _ => None,
-                })
-                .collect()
-        };
-        let hp = egui::pos2(grid_x0 + 60.0, bot - 15.0);
-        frame(&mut app, &ctx, vec![moved(hp)]);
-        let texts = texts_of(&v168_probe(&mut app, &ctx, vec![]));
-        assert!(
-            texts.iter().any(|s| s.contains("vel view: 40-110")),
-            "toolbar names the active window, got {texts:?}"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|s| s.contains("velocity 40-110 \u{b7} drag a bar")),
-            "lane header names the window"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|s| s == "vel 70 \u{b7} drag to set \u{b7} view 40-110"),
-            "hover echo names the window (got {texts:?})"
-        );
-        // Back to default: EVERY readout reverts to its pre-v266 string.
-        app.vel_view_lo = 0;
-        app.vel_view_hi = 127;
-        frame(&mut app, &ctx, vec![moved(hp)]);
-        let texts = texts_of(&v168_probe(&mut app, &ctx, vec![]));
-        assert!(
-            texts.iter().any(|s| s.contains("vel view: full")),
-            "toolbar reads full at the default"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|s| s.contains("velocity \u{b7} drag a bar")),
-            "lane header reverts byte-exact"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|s| s == "vel 70 \u{b7} drag to set"),
-            "hover echo reverts byte-exact (got {texts:?})"
-        );
-        assert!(
-            !texts.iter().any(|s| s.contains("40-110")),
-            "no stale window string survives the reset"
-        );
-    }
-
-    #[test]
-    fn v266_vel_view_reset_restores_full() {
-        // Real-click walk of the control: open the ComboBox, the popup
-        // lists the presets + reset, clicking RESET restores (0,127),
-        // the toolbar label flips back, and the echo answers (v177 law).
-        let mut app = headless_app("v266vewreset");
-        let ctx = egui::Context::default();
-        let _c = v52_roll_rig(&mut app, &ctx);
-        app.vel_view_lo = 64;
-        app.vel_view_hi = 127;
-        frame(&mut app, &ctx, vec![]);
-        let btn_pt = label_center(&mut app, &ctx, "vel view: 64-127")
-            .expect("toolbar shows the active window");
-        click_pt(&mut app, &ctx, btn_pt);
-        frame(&mut app, &ctx, vec![]); // popup opens
-        let reset_pt = label_center(&mut app, &ctx, "reset (0-127)")
-            .expect("popup offers a reset");
-        assert!(
-            label_center(&mut app, &ctx, "fff zoom (96-127)").is_some(),
-            "popup lists the presets"
-        );
-        click_pt(&mut app, &ctx, reset_pt);
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(
-            (app.vel_view_lo, app.vel_view_hi),
-            (0, 127),
-            "reset restores the full window"
-        );
-        assert!(app.status.contains("velocity view"), "status echo: {}", app.status);
-        assert!(
-            label_center(&mut app, &ctx, "vel view: full").is_some(),
-            "toolbar label follows the reset"
-        );
-    }
+    // ================= v266 RETIRED by v273 (t_001da578) ==============
+    // The user's 2026-12-05 instruction OVERRULED the v266 scaled-window
+    // design: the velocity view is ALWAYS 0-127, and the ONLY
+    // velocity-view configuration is the lane-height resize (v271,
+    // t_e1e33b3c — Config vel_lane_h + the seam drag). Every v266 pin
+    // asserted scaled-range behavior; this manifest records each one's
+    // fate (no silent deletion — the card demands the amendment cited):
+    //   v266_vel_view_law_units              RETIRED — the pair/norm/denorm
+    //                                        law fns are gone; the
+    //                                        always-full law IS the v127
+    //                                        math, pinned by
+    //                                        v127_vel_lane_* (4/4) and by
+    //                                        the inlined closures'
+    //                                        byte-identity with the v266
+    //                                        default-window reduction.
+    //   v266_vel_view_paint_matches_scaled_law RETIRED — scaled paint is
+    //                                        gone; full-range paint at any
+    //                                        height: v271_law_scales_with_height
+    //                                        (the [bot-58, bot-2] wall at
+    //                                        H=60) + v273_vel_view_always_full_readouts.
+    //   v266_vel_view_scaled_roundtrip_exact RETIRED — the roundtrip
+    //                                        sweep in the only law left
+    //                                        is v127_vel_lane_roundtrip_sweep_exact.
+    //   v266_vel_view_coupling_in_scaled_space RETIRED — the v127
+    //                                        coupling pins (press_at_bar_top /
+    //                                        release_at_painted_top /
+    //                                        press_at_actual_painted_top)
+    //                                        cover the always-full law.
+    //   v266_vel_view_readouts_and_label     AMENDED -> successor
+    //                                        v273_vel_view_always_full_readouts
+    //                                        (the one polarity that
+    //                                        survives: the full-view
+    //                                        strings, never a window
+    //                                        suffix).
+    //   v266_vel_view_reset_restores_full    RETIRED — the picker (and
+    //                                        its reset) is gone with the
+    //                                        scaled window; the picker's
+    //                                        absence is pinned by
+    //                                        v273_vel_view_scaled_law_retired.
+    //   v266_vel_view_wheel_stays_raw        KEPT + amended below — the
+    //                                        raw wheel law is unchanged;
+    //                                        the view setup lines are
+    //                                        deleted and the pin now
+    //                                        guards the always-full lane
+    //                                        against any future scaling
+    //                                        regression.
+    //   v266_vel_view_config_persists        RETIRED — the fields are
+    //                                        gone; the migration (old
+    //                                        configs keep the keys,
+    //                                        ignored) is pinned by
+    //                                        config.rs v273_config_legacy_vel_view_keys_ignored.
 
     #[test]
     fn v266_vel_view_wheel_stays_raw() {
-        // The wheel trims velocity in REAL units (delta law) regardless
-        // of the view window — scaling it too would make the configured
-        // "vel" step lie.
+        // v273 amendment (t_001da578): the scaled view window is RETIRED —
+        // the wheel law stays RAW (real velocity units) on the always-full
+        // lane. The pin keeps guarding the delta law against any future
+        // scaling regression (the v266 comment: scaling the wheel too
+        // would make the configured "vel" step lie).
         let mut app = headless_app("v266vewwheel");
         let ctx = egui::Context::default();
         let c = v52_roll_rig(&mut app, &ctx);
@@ -62743,8 +62261,6 @@ mod tests {
                 bend: None,
             });
         }
-        app.vel_view_lo = 40;
-        app.vel_view_hi = 110;
         app.roll_vel_step = 17;
         frame(&mut app, &ctx, vec![]);
         let p = egui::pos2(grid_x0 + 80.0, row_y(60));
@@ -62766,17 +62282,158 @@ mod tests {
         );
     }
 
+    // ============ v273 (t_001da578): draw mode TOP + always-full law ====
+    // The card's two laws, pinned: (1) the draw-mode selector lives in
+    // the TOP config row and never overlaps the velocity lane or its
+    // resize seam at any lane height; (2) the velocity view is ALWAYS
+    // 0-127 — the readouts never name a window, and the scaled machinery
+    // stays retired (source-scan law).
+
     #[test]
-    fn v266_vel_view_config_persists() {
-        // save_config captures the window and a fresh Config::load
-        // restores it (the v62synth persistence idiom).
-        let mut app = headless_app("v266vewsave");
-        app.vel_view_lo = 40;
-        app.vel_view_hi = 110;
-        app.save_config();
-        let cfg = crate::config::Config::load();
-        assert_eq!((cfg.vel_view_lo, cfg.vel_view_hi), (40, 110));
+    fn v273_draw_mode_top_config_no_overlap() {
+        // AC-1 (card t_001da578): the draw-mode selector sits in the TOP
+        // config area — above the canvas — and never overlaps the velocity
+        // lane or its resize seam. Measured at every lane height the v271
+        // clamp allows (12 / default 30 / 60 / 240): the galleys must stay
+        // above the canvas top while the lane rect (and the seam-handle
+        // band above it) span the canvas bottom — no intersection at any
+        // height. (The v268 band's old canvas-bottom position WAS the
+        // overlap the user reported.)
+        let mut app = headless_app("v273dmtop");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        for h in [12.0f32, 30.0, 60.0, 240.0] {
+            app.vel_lane_h = h;
+            frame(&mut app, &ctx, vec![]);
+            let lane_top = bot - h.clamp(VEL_LANE_MIN_H, VEL_LANE_MAX_H);
+            let lane = egui::Rect::from_min_max(
+                egui::pos2(grid_x0, lane_top),
+                egui::pos2(c.max.x - 10.0, bot),
+            );
+            let handle = egui::Rect::from_min_max(
+                egui::pos2(grid_x0, lane_top - TRACK_SEP_HIT),
+                egui::pos2(c.max.x - 10.0, lane_top),
+            );
+            for needle in ["draw mode:", "continuous", "simple"] {
+                let r = galley_at(&mut app, &ctx, needle)
+                    .unwrap_or_else(|| panic!("{needle} galley painted at lane height {h}"));
+                assert!(
+                    r.max.y <= c.min.y + 0.5,
+                    "draw-mode '{needle}' galley {r:?} must sit in the TOP config row \
+                     (above the canvas top {}), lane height {h}",
+                    c.min.y
+                );
+                assert!(
+                    !r.intersects(lane),
+                    "draw-mode '{needle}' {r:?} overlaps the velocity lane {lane:?} at height {h}"
+                );
+                assert!(
+                    !r.intersects(handle),
+                    "draw-mode '{needle}' {r:?} overlaps the seam handle {handle:?} at height {h}"
+                );
+            }
+        }
     }
+
+    #[test]
+    fn v273_vel_view_always_full_readouts() {
+        // AC-2 successor (the surviving polarity of the v266 readouts
+        // pin): the velocity view is ALWAYS 0-127 — the hover echo and
+        // lane header are the v232 full-view strings (no window suffix,
+        // ever), and NO frame text names a view window (the picker is
+        // gone). Verified at the default height AND a resized one (60 px):
+        // the readouts never depend on geometry — height is the only
+        // configuration (v271).
+        let mut app = headless_app("v273velread");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 70,
+                press: 0,
+                start: 0,
+                len: 480,
+                bend: None,
+            });
+        }
+        let texts_of = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for h in [30.0f32, 60.0] {
+            app.vel_lane_h = h;
+            // Hover mid-lane: inside the 70-bar at BOTH heights (the bar
+            // spans [bot-2-travel, bot-2], travel = h - 2*VEL_PAD).
+            let hp = egui::pos2(grid_x0 + 60.0, bot - 15.0);
+            frame(&mut app, &ctx, vec![moved(hp)]);
+            let texts = texts_of(&v168_probe(&mut app, &ctx, vec![]));
+            assert!(
+                texts.iter().any(|s| s == "vel 70 \u{b7} drag to set"),
+                "hover echo = the v232 full-view string at h={h} (got {texts:?})"
+            );
+            assert!(
+                texts.iter().any(|s| s
+                    .contains("velocity \u{b7} drag a bar \u{b7} wheel over note or bar")),
+                "lane header names the lane at h={h} (got {texts:?})"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|s| s.contains("vel view") || s.contains("\u{b7} view")),
+                "no frame text names a view window at h={h} (got {texts:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn v273_vel_view_scaled_law_retired() {
+        // AC-3 retirement law (card t_001da578): the v266 scaled-window
+        // machinery must STAY GONE. Needles are concat-split so this
+        // pin's own literals can never satisfy them (the vacuous-pin law:
+        // a needle living in the same file it include_str!s). The
+        // positive needles prove the always-full law is inlined.
+        let src = include_str!("ui.rs");
+        for forbidden in [
+            concat!("vel_view_", "pair"),
+            concat!("vel_view_", "norm"),
+            concat!("vel_view_", "denorm"),
+            concat!("vel_view_", "lo"),
+            concat!("vel_view_", "hi"),
+            concat!("roll_", "vel_view"),
+            concat!("vel ", "view: "),
+        ] {
+            assert!(
+                !src.contains(forbidden),
+                "the retired v266 scaled-window token {forbidden:?} must not survive \
+                 (card t_001da578: the view law is ALWAYS 0-127)"
+            );
+        }
+        // The always-full law lives inlined (byte-identity with the v266
+        // default-window reduction): forward + the two law closures.
+        // (Needles concat-split: the pin's own literals must never
+        // satisfy the scan — the vacuous-pin law.)
+        assert!(
+            src.contains(concat!("(v / 127.0).clamp(0.0, ", "1.0)")),
+            "the inlined forward law (v / 127 clamped) must be present"
+        );
+        assert!(
+            src.contains(concat!("vel_", "bar_top")) && src.contains(concat!("vel_", "at_y")),
+            "the v127 law closures must be present"
+        );
+    }
+
 
     // ============ v271 (t_e1e33b3c): velocity-lane view-window resize ====
     // The lane IS the velocity view window: drag its seam — the

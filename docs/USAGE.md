@@ -456,10 +456,11 @@ new asset:
   sample).
 - **Velocity lane** — along the bottom of the note grid every note is
   mirrored as a bar (height = velocity): drag a bar to set that note's
-  velocity; selected notes highlight gold. The lane's height is user
-  geometry: drag the seam at its top edge (the resize handle) to give the
-  velocity bars more — or less — room; the height persists with your
-  settings.
+  velocity; selected notes highlight gold. The bars always map the FULL
+  0–127 velocity range onto the lane — resizing is the only velocity-view
+  configuration. The lane's height is user geometry: drag the seam at its
+  top edge (the resize handle) to give the velocity bars more — or less —
+  room; the height persists with your settings.
 - **Preview** routes through a picked **track** — its synth *and* its
   effects chain — and fires as soon as a new note lands. Hold the note
   (mouse down) for as long as you want: the preview is an independent
