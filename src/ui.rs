@@ -15238,18 +15238,25 @@ impl App {
         // resize handles, same language as the loop-area handles)
         const EDGE_PX: f32 = GRAB_EDGE_NOTE;
         // v105 (pb-3, spec docs/SAMPLER-PITCH.md § 4 VISUAL): per-note
-        // pitch-curve trail geometry. The trail rides the note's ROW:
-        // ±trail_half px around the row center = ±1200 ¢.
+        // pitch-curve trail geometry. The trail rides the note's ROW.
         // v168 (pbc-2-gui): the 600¢-step compressing auto-scale is
-        // RETIRED — px-per-cent is CONSTANT (1200 ¢ = trail_half =
-        // max(2·row_h,24) px, v105-identical for any curve within ±1200 ¢)
-        // and beyond that the trail EXTENDS with the curve: a ±2400 ¢ swing
-        // paints ±2·trail_half and drags with the same sensitivity, up to
-        // the model cap NB_MAX_CENTS. Unlimited range, constant aiming
-        // precision, and "zoom rows" (Alt+wheel) doubles as the curve-zoom
-        // knob (row_h grows → trail_half grows → cents-per-pixel shrink).
-        let trail_half = (2.0 * roll.row_h).max(24.0);
-        let px_per_cent = trail_half / 1200.0;
+        // RETIRED (constant px-per-cent, extends to the model cap).
+        // v267 (card t_f6379199): ONE mapping law — the PAINT IS THE
+        // AUDIO. The keyboard grid IS the curve axis:
+        //     px_per_cent = row_h / 100
+        //     inverse:    cents = (row_center_y − y) · 100 / row_h
+        // One keyboard row of vertical displacement is exactly one row
+        // of pitch (100 ¢) on the stored/audio scale (cents_at →
+        // kind-7 curve events → 2^(¢/1200)), so a dot painted over row
+        // R SOUNDS at row R. The retired trail-band law (±1200 ¢ =
+        // max(2·row_h,24) px) drew the audio 5.5x deeper than the
+        // screen claimed: maxing a curve down from C5 looked capped at
+        // ~4 rows (≈ a minor third to the eye — the "±2400 model cap
+        // painted at 48 px") while sounding 2 octaves down. Range is
+        // bounded ONLY by the musical domain (±NB_MAX_CENTS = ±2400 ¢
+        // = ±24 rows at EVERY zoom); "zoom rows" (Alt+wheel) stays the
+        // curve-zoom knob, now literally: 1 row = 1 semitone.
+        let px_per_cent = roll.row_h / 100.0;
         let row_h_px = roll.row_h; // v228: captured for the bent-band hit test
         let nb_of = |n: &crate::midipat::Note| -> Option<&crate::midipat::NoteBend> {
             n.bend
@@ -59455,13 +59462,14 @@ mod tests {
             &ctx,
             vec![z(true), moved(egui::pos2(grid_x0 + 50.0, row60)), btn(egui::pos2(grid_x0 + 50.0, row60), egui::PointerButton::Primary, true)],
         );
-        // 3 drag steps ON the line c = 300*t (dy = -c/27.27 px): exact
-        // collinearity in t — RDP must collapse the whole stroke to 2 pts.
-        for (dx, dy) in [(80.0, -3.0), (112.0, -4.2), (144.0, -5.4)] {
+        // 3 drag steps ON the line c = 300*t (dy = −c·row_h/100 px: one
+        // row = 100 ¢ — v267 law): exact collinearity in t — RDP must
+        // collapse the whole stroke to 2 pts.
+        for (dx, dy) in [(80.0, -16.5), (112.0, -23.1), (144.0, -29.7)] {
             let q = egui::pos2(grid_x0 + dx, row60 + dy);
             frame(&mut app, &ctx, vec![moved(q)]);
         }
-        let rel = egui::pos2(grid_x0 + 160.0, row60 - 6.0);
+        let rel = egui::pos2(grid_x0 + 160.0, row60 - 33.0);
         frame(
             &mut app,
             &ctx,
@@ -59506,10 +59514,10 @@ mod tests {
         let c = v105_curve_rig(&mut app, &ctx);
         let grid_x0 = c.min.x + 58.0;
         let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
-        let th = 24.0f32; // (2 * row_h 11).max(24) at default zoom
-        // t=1 endpoint: x at the note END, y = row center MINUS 300/1200*th
-        // (6 px up).
-        let dot = egui::pos2(grid_x0 + 160.0 - 2.0, row60 - 300.0 / 1200.0 * th);
+        // v267 law: 1 row = 100 cents at any zoom (row_h/100 px per ¢).
+        // t=1 endpoint: x at the note END, y = row center MINUS
+        // 300·row_h/100 = 33 px up (3 rows).
+        let dot = egui::pos2(grid_x0 + 160.0 - 2.0, row60 - 33.0);
         let up = egui::pos2(dot.x + 30.0, dot.y - 60.0);
         frame(&mut app, &ctx, vec![moved(dot), btn(dot, egui::PointerButton::Primary, true)]);
         frame(&mut app, &ctx, vec![moved(up)]);
@@ -59532,8 +59540,9 @@ mod tests {
     #[test]
     fn v105_alt_z_warps_whole_curve() {
         // Alt+Z on a note that HAS a curve scales the WHOLE curve from the
-        // grab point. Grab at +~218 cents, drag to the mirrored −~218 line:
-        // ratio −1 flips the curve (last point 300 -> −300).
+        // grab point. Grab at +36 cents (4 px at the v267 row law), drag
+        // to the mirrored −36 line: ratio −1 flips the curve (last point
+        // 300 -> −300).
         let mut app = headless_app("v105warp");
         let ctx = egui::Context::default();
         let c = v105_curve_rig(&mut app, &ctx);
@@ -74735,10 +74744,10 @@ mod tests {
     #[test]
     fn v168_axis_2oct_trail_paints_full_height() {
         // A ±2-octave curve is FULLY VISIBLE: px-per-cent is constant
-        // (trail_half = 24 px = ±1200¢ at default zoom), so the trail
-        // EXTENDS to ±2·trail_half = ±48 px. The retired auto-scale
-        // compressed everything into the fixed ±24 px box — a capped
-        // trail could never paint 44+ px from the row center.
+        // (v267 row law: row_h/100 = 0.11 px/¢ at default zoom, so the
+        // ±2400¢ domain spans ±24 rows = ±264 px). The retired auto-scale
+        // compressed everything into a fixed ±24 px box — a capped
+        // trail could never paint 260+ px from the row center.
         let mut app = headless_app("v168wide");
         let ctx = egui::Context::default();
         crate::tune::set(12, 60);
@@ -74779,12 +74788,12 @@ mod tests {
             }
         }
         assert!(
-            row_c - top >= 45.0,
-            "trail paints the +2-oct extreme ({} px above center; the retired auto-scale capped at 24)",
+            row_c - top >= 240.0,
+            "trail paints the +2-oct extreme ({} px above center; the retired laws capped at 24/48)",
             row_c - top
         );
         assert!(
-            bot - row_c >= 44.0,
+            bot - row_c >= 240.0,
             "trail paints the -2-oct extreme ({} px below center)",
             bot - row_c
         );
@@ -74793,12 +74802,12 @@ mod tests {
 
     #[test]
     fn v168_axis_linear_sensitivity() {
-        // LINEAR LAW + EDITABILITY: the +1200¢ endpoint dot sits EXACTLY
-        // trail_half (24 px) above the row center — the old auto-scale
-        // drew it at 12 px, so this press only grabs a dot under the
-        // linear map. One pixel = 50¢ everywhere: +24 px lands the
-        // NB_MAX_CENTS cap. Then the ROW-ZOOM knob (row_h 22) doubles the
-        // px-per-cent: the same 11 px moves HALF the cents.
+        // LINEAR LAW + EDITABILITY (v267 row law: 1 row = 100 cents):
+        // the +1200¢ endpoint dot sits EXACTLY 12 rows (132 px at
+        // row_h 11) above the row center, and dragging it 12 more rows
+        // (+264 px total) lands the NB_MAX_CENTS cap. Then the ROW-ZOOM
+        // knob (row_h 22) doubles the px-per-cent: the SAME +100 ¢ per
+        // row, so one row of drag moves EXACTLY 100 cents at any zoom.
         let mut app = headless_app("v168lin");
         let ctx = egui::Context::default();
         crate::tune::set(12, 60);
@@ -74811,8 +74820,8 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let grid_x0 = c.min.x + 58.0;
         let row_c = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
-        let dot = egui::pos2(grid_x0 + 160.0 - 2.0, row_c - 24.0);
-        let up = egui::pos2(dot.x, dot.y - 24.0);
+        let dot = egui::pos2(grid_x0 + 160.0 - 2.0, row_c - 132.0);
+        let up = egui::pos2(dot.x, dot.y - 132.0);
         frame(&mut app, &ctx, vec![moved(dot), btn(dot, egui::PointerButton::Primary, true)]);
         frame(&mut app, &ctx, vec![moved(up)]);
         // Mid-drag the status reads the dragged point's LIVE pitch.
@@ -74828,14 +74837,14 @@ mod tests {
         {
             let r = app.piano_roll.as_ref().unwrap();
             let end = r.pat.note_bends[0].pts[1].cents;
-            assert!((end - 2400.0).abs() < 60.0, "+48 px = the model cap: {end}");
+            assert!((end - 2400.0).abs() < 60.0, "+264 px (24 rows) = the model cap: {end}");
         }
         assert!(
             app.status.contains("curve point") && app.status.contains("(C6)"),
             "release echo carries the label: {}",
             app.status
         );
-        // Zoom knob: row_h 22 → trail_half 44 px → 11 px = 300¢ (not 550¢).
+        // Zoom knob: row_h 22 → 11 px = 50¢, ONE ROW = 100¢ at any zoom.
         // The row law is row_c = max.y − 10 + vscroll_px − 60.5·row_h, so
         // doubling the row height would scroll row 60 ABOVE the canvas at
         // the old vscroll — compensate it (60.5·(22−11) = 665.5 px) to keep
@@ -74849,8 +74858,8 @@ mod tests {
         }
         frame(&mut app, &ctx, vec![]);
         let row_c = c.max.y - 10.0 + 1165.5 - 22.0 * 60.5;
-        let dot = egui::pos2(grid_x0 + 160.0 - 2.0, row_c - 44.0);
-        let up = egui::pos2(dot.x, dot.y - 11.0);
+        let dot = egui::pos2(grid_x0 + 160.0 - 2.0, row_c - 264.0);
+        let up = egui::pos2(dot.x, dot.y - 22.0);
         frame(&mut app, &ctx, vec![moved(dot), btn(dot, egui::PointerButton::Primary, true)]);
         frame(&mut app, &ctx, vec![moved(up)]);
         frame(&mut app, &ctx, vec![moved(up), btn(up, egui::PointerButton::Primary, false)]);
@@ -74859,8 +74868,8 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             let end = r.pat.note_bends[0].pts[1].cents;
             assert!(
-                (end - 1500.0).abs() < 30.0,
-                "zoomed: 55 px at 44px/1200¢ = 1500¢, got {end}"
+                (end - 1300.0).abs() < 30.0,
+                "zoomed: one row (22 px) of drag = +100 ¢ -> 1300, got {end}"
             );
         }
         crate::tune::set(crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT);
@@ -74887,7 +74896,7 @@ mod tests {
         };
         let a = egui::pos2(grid_x0 + 80.0, row_c);
         frame(&mut app, &ctx, vec![z(true), moved(a), btn(a, egui::PointerButton::Primary, true)]);
-        let b = egui::pos2(grid_x0 + 150.0, row_c - 8.0); // 8 px = 400 cents
+        let b = egui::pos2(grid_x0 + 150.0, row_c - 44.0); // 4 rows = 400 cents
         frame(&mut app, &ctx, vec![moved(b)]);
         assert!(
             app.status.contains("E4") && app.status.contains("+400"),
@@ -74908,8 +74917,9 @@ mod tests {
         crate::tune::set(crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT);
     }
 
-    /// Draw a 6px-up (300¢) Z-stroke on row 61 of a fresh rig at `tune`,
-    /// and return the committed app's status line.
+    /// Draw a 33px-up (300¢ = 3 rows at the v267 row law) Z-stroke on row
+    /// 61 of a fresh rig at `tune`, and return the committed app's status
+    /// line.
     fn v168_draw_300(tune: (u32, u8)) -> String {
         let mut app = headless_app("v168edo");
         let ctx = egui::Context::default();
@@ -74938,7 +74948,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let a = egui::pos2(grid_x0 + 80.0, row_c);
-        let b = egui::pos2(grid_x0 + 150.0, row_c - 6.0);
+        let b = egui::pos2(grid_x0 + 150.0, row_c - 33.0);
         frame(&mut app, &ctx, vec![z(true), moved(a), btn(a, egui::PointerButton::Primary, true)]);
         frame(&mut app, &ctx, vec![moved(b)]);
         frame(
@@ -74974,7 +74984,7 @@ mod tests {
         let c = v105_curve_rig(&mut app, &ctx);
         let grid_x0 = c.min.x + 58.0;
         let row_c = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
-        let dot = egui::pos2(grid_x0 + 160.0 - 2.0, row_c - 6.0); // +300¢ / 50¢px
+        let dot = egui::pos2(grid_x0 + 160.0 - 2.0, row_c - 33.0); // +300¢ = 3 rows (v267 law)
         let shapes = v168_probe(&mut app, &ctx, vec![egui::Event::PointerMoved(dot)]);
         let found = shapes.iter().any(|cs| {
             matches!(&cs.shape, egui::epaint::Shape::Text(t)
@@ -75112,6 +75122,23 @@ mod tests {
         out
     }
 
+    /// Bright selected ENDPOINT dot centers (radius-4 filled circles in
+    /// COL_ROLL_SEL) — the painted position of a curve control point.
+    fn v267_endpoint_dots(shapes: &[egui::epaint::ClippedShape]) -> Vec<f32> {
+        let mut out = Vec::new();
+        for cs in shapes {
+            if let egui::epaint::Shape::Circle(c) = &cs.shape {
+                let (r0, g0, b0, a0) = c.fill.to_tuple();
+                if a0 == 255 && r0 == 250 && g0 == 200 && b0 == 50
+                    && (c.radius - 4.0).abs() < 1.0
+                {
+                    out.push(c.center.y);
+                }
+            }
+        }
+        out
+    }
+
     #[test]
     fn v267_range_20rows_paint_equals_audio_and_domain_cap() {
         // AC2+AC3: drag 20 keyboard rows UP from row 60: the committed
@@ -75141,12 +75168,12 @@ mod tests {
             app.status
         );
         let shapes = v168_probe(&mut app, &ctx, vec![]);
-        let pts = v267_trail_points(&shapes);
-        let top = pts.iter().map(|(_, y)| *y).fold(f32::MAX, f32::min);
+        let dots = v267_endpoint_dots(&shapes);
+        let top = dots.iter().copied().fold(f32::MAX, f32::min);
         assert!(
             (row_c - top - 20.0 * 11.0).abs() <= 1.0,
-            "trail endpoint sits ON row 80 (C4+20st = G#5): {} px above row-60 center, expected 220",
-            row_c - top
+            "ENDPOINT DOT sits ON row 80 (C4+20st = G#5): {} px above row-60 center, expected 220 (dots: {:?})",
+            row_c - top, dots
         );
         crate::tune::set(crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT);
     }
@@ -75185,12 +75212,12 @@ mod tests {
             app.status
         );
         let shapes = v168_probe(&mut app, &ctx, vec![]);
-        let pts = v267_trail_points(&shapes);
-        let bot = pts.iter().map(|(_, y)| *y).fold(f32::MIN, f32::max);
+        let dots = v267_endpoint_dots(&shapes);
+        let bot = dots.iter().copied().fold(f32::MIN, f32::max);
         assert!(
             (bot - row_c - 24.0 * 11.0).abs() <= 1.0,
-            "trail endpoint lands ON the C3 row: {} px below center, expected 264",
-            bot - row_c
+            "ENDPOINT DOT lands ON the C2 row: {} px below center, expected 264 (dots: {:?})",
+            bot - row_c, dots
         );
         crate::tune::set(crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT);
     }
@@ -84992,7 +85019,8 @@ mod tests {
     }
 
     /// Z+drag a curve across the one-note rig, ending `up_px` above the
-    /// row center (1 px = 50 cents at the default 11 px row).
+    /// row center (v267 row law: 1 row = 100 cents, px = cents·row_h/100;
+    /// at row_h 11 one px is ~9.1 cents).
     fn v228_zdraw(app: &mut App, ctx: &egui::Context, grid_x0: f32, row60: f32, up_px: f32) {
         let z = |down: bool| egui::Event::Key {
             key: egui::Key::Z,
@@ -85023,10 +85051,10 @@ mod tests {
     #[test]
     fn v228_bent_bar_paints_displaced_body() {
         // AC2: the bar ITSELF bends — sampled columns of the note fill
-        // deviate off the flat row along the curve (up to +24 px at 1200¢
-        // default zoom), while an unbent neighbour paints only its flat
-        // rect. Bent-vs-unbent silhouettes are distinguishable at default
-        // zoom from the shape stream alone.
+        // deviate off the flat row along the curve (up to +132 px = 12
+        // rows at 1200¢, v267 row law), while an unbent neighbour paints
+        // only its flat rect. Bent-vs-unbent silhouettes are
+        // distinguishable at default zoom from the shape stream alone.
         let mut app = headless_app("v228bent");
         let ctx = egui::Context::default();
         let c = v52_roll_rig(&mut app, &ctx);
@@ -85060,8 +85088,10 @@ mod tests {
                 let cy = (rs.rect.min.y + rs.rect.max.y) * 0.5;
                 if cx > grid_x0 - 2.0 && cx < grid_x0 + 162.0 {
                     // bent note's x span: deviate from ITS row center
+                    // (v267 row law: the 1200c dome carries the bar up to
+                    // 132 px = 12 rows off the flat row)
                     let dev = (row60 - cy).abs();
-                    if dev > 8.0 && dev < 30.0 {
+                    if dev > 8.0 && dev < 140.0 {
                         bent_cols += 1;
                     }
                 } else if cx > grid_x0 + 318.0 && cx < grid_x0 + 482.0 {
@@ -85101,7 +85131,8 @@ mod tests {
     fn v228_dot_grab_selects_and_drags() {
         // AC3: from COLD (note not selected) grabbing a control dot takes
         // two gestures total — press grabs AND selects, drag edits. The
-        // endpoint rides from +300 to ~+1500 cents (+24 px at 50 ¢/px).
+        // endpoint rides from +300 to ~+1500 cents (+12 rows at the v267
+        // row law: 1 row = 100 cents, dot at 3 rows up).
         let mut app = headless_app("v228grab");
         let ctx = egui::Context::default();
         let c = v52_roll_rig(&mut app, &ctx);
@@ -85109,8 +85140,8 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let grid_x0 = c.min.x + 58.0;
         let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
-        let dot = egui::pos2(grid_x0 + 160.0, row60 - 6.0); // (1.0, +300 cents)
-        let up = egui::pos2(dot.x, dot.y - 24.0);
+        let dot = egui::pos2(grid_x0 + 160.0, row60 - 33.0); // (1.0, +300 cents)
+        let up = egui::pos2(dot.x, dot.y - 132.0);
         frame(&mut app, &ctx, vec![moved(dot), btn(dot, egui::PointerButton::Primary, true)]);
         frame(&mut app, &ctx, vec![moved(up)]);
         assert!(
@@ -85146,9 +85177,10 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let grid_x0 = c.min.x + 58.0;
         let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
-        // Mid-note the +1200c curve carries the bar ~24 px above the row;
-        // press at t~0.31 (dev ~ +18 px) — clear of the mid control dot.
-        let on_bar = egui::pos2(grid_x0 + 100.0, row60 - 18.0);
+        // Mid-note the +1200c curve carries the bar ~132 px (12 rows)
+        // above the row; press at t~0.31 (dev ~ +99 px) — clear of the
+        // mid control dot.
+        let on_bar = egui::pos2(grid_x0 + 100.0, row60 - 99.0);
         frame(
             &mut app,
             &ctx,
@@ -85169,12 +85201,13 @@ mod tests {
                 app.status
             );
         }
-        // Miss both bands: 42 px above the bar centerline at that x.
+        // Miss both bands: 42 px above the bar centerline at that x
+        // (bar centerline sits 99 px up under the row law).
         // Empty-grid press with Cmd = rubber-band (a bare tap PLACES a
         // note), so the box drags with COMMAND held and must land on the
         // "by box" echo with the selection unchanged.
-        let miss = egui::pos2(grid_x0 + 100.0, row60 - 60.0);
-        let miss2 = miss + egui::vec2(26.0, 16.0);
+        let miss = egui::pos2(grid_x0 + 100.0, row60 - 141.0);
+        let miss2 = miss + egui::vec2(26.0, -16.0);
         frame(
             &mut app,
             &ctx,
@@ -85226,7 +85259,7 @@ mod tests {
         assert_eq!(app.bend_range_for(0), 2, "fresh app defaults to ±2 st");
         let grid_x0 = c.min.x + 58.0;
         let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
-        v228_zdraw(&mut app, &ctx, grid_x0, row60, 14.0); // +700 cents -> demand 7 st
+        v228_zdraw(&mut app, &ctx, grid_x0, row60, 76.0); // ~691 cents -> demand 7 st
         assert_eq!(
             app.track_bend_range[0], 7,
             "the drawn curve auto-raised the track bend range: {}",
