@@ -27,7 +27,7 @@ destinations as it likes, and sidechain listening decoupled from routing."*
 > § 10's refusal language follow. §§ 1–6 and 9–12 stand: a nowhere node
 > contributes no edges, so no edge math changes anywhere.
 >
-> **AMENDED 2026-12-05 (v271, card t_caf1b643)** — user request: *"Add a
+> **AMENDED 2026-12-05 (v272, card t_caf1b643)** — user request: *"Add a
 > new master channel to the mixer. It should be equivalent to all the other
 > tracks, just no need for any kind of MIDI instrument (since it's not a
 > track). Routing functions like this: when a track is routed to master,
@@ -37,7 +37,7 @@ destinations as it likes, and sidechain listening decoupled from routing."*
 > get rid of a universal noise floor or easily tune the entire mix for a
 > certain venue (useful especially in live mixing)."* § 13 is ADDED —
 > MASTER becomes a first-class processing channel with its own effect
-> chain (script-only in v271). §§ 1–12 stand unchanged: the master chain
+> chain (script-only in v272). §§ 1–12 stand unchanged: the master chain
 > is an additive stage downstream of every destination law (the 255
 > semantics, the § 4 tap law, the § 7 default route).
 
@@ -395,7 +395,7 @@ that stood here is revoked. The clauses below are the current law.)*
   wrong for a parallel audio path (comb vs none); § 4.5 pins the
   latency law instead.
 
-## 13. The master channel — a post-FX processing bus (v271)
+## 13. The master channel — a post-FX processing bus (v272)
 
 *Added 2026-12-05 by feature-creator, card **t_caf1b643** (user report
 2026-12-05, quoted in the banner above). The user request overrules this
@@ -409,7 +409,7 @@ its wording — the master chain is strictly additive downstream of them.*
   includes MASTER (the 255 semantics of § 3) contributes its **post-chain,
   post-fader** output — the § 4 v253 pre-chain tap governs CROSS-TRACK
   edges only; the contribution the master carries has always been the
-  full post-chain fold (that fold *is* the mix), and v271 makes it an
+  full post-chain fold (that fold *is* the mix), and v272 makes it an
   explicit processing input rather than an implicit output.
 * The sum enters the MASTER chain **before the master fader**: the stage
   walks the stereo mix with the ONE chain body the track pass uses
@@ -419,11 +419,11 @@ its wording — the master chain is strictly additive downstream of them.*
   the default project runs today's code path, bit-exact (§ 13.4).
 * Per-row bypass works exactly like a track row (the row mutators mirror
   the track family one-for-one: add / remove / move / bypass).
-* **No sidechain on the master bus in v271** — the master slots read
-  silence (the chain window says so). A documented v271 limit, not an
+* **No sidechain on the master bus in v272** — the master slots read
+  silence (the chain window says so). A documented v272 limit, not an
   oversight: SC sources are track-keyed (§ 4 SC graph) and the master has
   no track slot to key on.
-* **No automation targets on the master bus in v271** — the gesture guard
+* **No automation targets on the master bus in v272** — the gesture guard
   keeps slider edits UI-only. Same class of limit.
 
 ### 13.2 UI contract
@@ -433,7 +433,7 @@ its wording — the master chain is strictly additive downstream of them.*
   the EXISTING chain window: the master rides the `FX_MASTER` sentinel
   (the 128th index) through the row lists, dock, and editor homes — no
   parallel widget family.
-* **Script-only in v271**: the master window offers `+ effect` and NEVER
+* **Script-only in v272**: the master window offers `+ effect` and NEVER
   `+ VST plugin` (plugin hosting on the master bus is future work; the
   honest limit is painted, not hidden).
 * **No instrument slot**: the master channel carries no MIDI/instrument
@@ -441,7 +441,7 @@ its wording — the master chain is strictly additive downstream of them.*
   no instrument" read literally. Fader + metering are the existing
   MASTER OUT surfaces (TS-020), unchanged.
 * The routing editor lists MASTER exactly as before (the 255 destination
-  semantics of § 3) — v271 changes what MASTER *does* with the signal,
+  semantics of § 3) — v272 changes what MASTER *does* with the signal,
   not how it is addressed.
 
 ### 13.3 The tap decision (design call, AC #6)
@@ -457,7 +457,7 @@ its wording — the master chain is strictly additive downstream of them.*
   selection exports (`render_tracks(Some(t))`) do NOT run it — stems are
   per-track/clip contributions and the master bus is not part of a stem
   (consistent with the v215 stem law).
-* With an empty chain the tap is bit-identical to pre-v271, so every
+* With an empty chain the tap is bit-identical to pre-v272, so every
   existing meter pin stands (§ 13.4).
 
 ### 13.4 Serialization + migration
@@ -466,10 +466,10 @@ its wording — the master chain is strictly additive downstream of them.*
   session config — the § 8 back-compat law (the `track_routes` precedent):
   serde `default`, never a version gate. VERSION stays 3.
 * A legacy file (no key) loads with the EMPTY chain → the stage skips →
-  output is **bit-exact** vs pre-v271. Pinned:
-  `v271_master_chain_roundtrip_and_legacy_default`,
-  `v271_default_master_chain_bit_exact`,
-  `v271_export_master_chain_full_only`.
+  output is **bit-exact** vs pre-v272. Pinned:
+  `v272_master_chain_roundtrip_and_legacy_default`,
+  `v272_default_master_chain_bit_exact`,
+  `v272_export_master_chain_full_only`.
 
 ### 13.5 RT law
 
@@ -483,15 +483,15 @@ its wording — the master chain is strictly additive downstream of them.*
   SC-edge precedent); no RT allocation; block-constant parameter reads
   (the track-chain law).
 
-### 13.6 Pins (v271_)
+### 13.6 Pins (v272_)
 
 | pin | law |
 | --- | --- |
-| `v271_master_chain_processes_the_sum` | § 13.1 (AC a, incl. the fan-out sum leg) |
-| `v271_master_excluded_track_absent_from_master` | § 13.1 / § 7 (AC b) |
-| `v271_default_master_chain_bit_exact` | § 13.4 (AC c) |
-| `v271_export_master_chain_full_only` | § 13.3 |
-| `v271_master_chain_roundtrip_and_legacy_default` | § 13.4 |
-| `v271_master_fx_entry_opens_chain_window` | § 13.2 |
-| `v271_master_chain_window_adds_and_removes` | § 13.2 (real clicks) |
-| `v271_master_row_opens_editor` | § 13.2 |
+| `v272_master_chain_processes_the_sum` | § 13.1 (AC a, incl. the fan-out sum leg) |
+| `v272_master_excluded_track_absent_from_master` | § 13.1 / § 7 (AC b) |
+| `v272_default_master_chain_bit_exact` | § 13.4 (AC c) |
+| `v272_export_master_chain_full_only` | § 13.3 |
+| `v272_master_chain_roundtrip_and_legacy_default` | § 13.4 |
+| `v272_master_fx_entry_opens_chain_window` | § 13.2 |
+| `v272_master_chain_window_adds_and_removes` | § 13.2 (real clicks) |
+| `v272_master_row_opens_editor` | § 13.2 |
