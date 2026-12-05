@@ -15642,7 +15642,7 @@ impl App {
             // press pixels stay the lane's.
             {
                 let vel_resize_hot = matches!(roll.gesture, RollGesture::VelLaneResize { .. });
-                let hot = vel_resize_hot || hover.is_some_and(|hp| in_vel_handle(hp));
+                let hot = vel_resize_hot || hover.is_some_and(in_vel_handle);
                 painter.rect_filled(
                     egui::Rect::from_min_size(
                         egui::pos2(vel_lane.min.x, vel_lane.min.y - TRACK_SEP / 2.0),
