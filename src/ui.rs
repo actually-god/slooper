@@ -35123,6 +35123,14 @@ fn lane_row(
 /// simplification of a drawn curve stroke. Distance is VERTICAL (cents) —
 /// strokes are strictly time-increasing, so vertical deviation is the
 /// shape-faithful metric and ε reads directly in cents (spec: 4 ¢ detail).
+///
+/// v268 (card t_91a42416): RETIRED from the stroke commit path — the
+/// commit now runs the curvature-aware SMART FIT (`fit_pitch_stroke`).
+/// The function survives as the pins' comparison baseline: the card's
+/// acceptance law is "≤ current RDP count" (v268_fit_*_rdp pins) and
+/// `v105_rdp_simplify_contract` pins the reference itself. Test-only by
+/// then — production never calls it.
+#[cfg(test)]
 fn rdp_simplify(pts: &[(f32, f32)], eps: f32) -> Vec<(f32, f32)> {
     if pts.len() < 3 {
         return pts.to_vec();
@@ -35192,14 +35200,13 @@ fn fit_best_segment(pts: &[(f32, f32)], i: usize, j: usize) -> (f32, f32, usize)
     for &c in NB_FIT_LADDER.iter() {
         let mut err = 0.0f32;
         let mut wi = i;
-        for k in i..=j {
-            let (tk, ck) = pts[k];
+        for (off, &(tk, ck)) in pts[i..=j].iter().enumerate() {
             let s = ((tk - ta) / span).clamp(0.0, 1.0);
             let val = ca + (cb - ca) * crate::automation::warp(c, s);
             let d = (ck - val).abs();
             if d > err {
                 err = d;
-                wi = k;
+                wi = i + off;
             }
         }
         if err < best_err {
