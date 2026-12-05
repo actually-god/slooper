@@ -961,6 +961,7 @@ Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, w
     Ex { kind: "blk", site: "ui.rs\tsmap_body\tself.smap_sel = Some(i);", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tfile_buttons\tapp.show_load = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_fx_row\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
+    Ex { kind: "blk", site: "ui.rs\tmaster_out_body\tself.fx_window = Some(FX_MASTER);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*) (v272 card t_caf1b643: the master channel's FX · N entry — the strip FX chip's master twin)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_synth_row\tapp.params_win = Some(GuiTarget::Synth(t));", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_synth_row\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tview_buttons\tapp.show_drums = !app.show_drums;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },

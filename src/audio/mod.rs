@@ -530,6 +530,16 @@ pub enum Cmd {
         i: usize,
         chain: TrackFx,
     },
+    /// v272 (card t_caf1b643): the GUI replaced the MASTER channel's
+    /// effect chain (docs/MIXER-ROUTING.md § 13). Same lifecycle law as
+    /// `SetTrackEffects`: slots hold refcounted instances created on the
+    /// GUI thread; the audio thread picks the new table up on the next
+    /// cycle. `set_master_fx` bumps the engine's shared `fx_gen`, so the
+    /// RT refresh guard picks up the master table together with the
+    /// track table.
+    SetMasterEffects {
+        chain: TrackFx,
+    },
     /// The GUI selection moved to track `i` (0-based). Input monitoring
     /// follows the selected track: its gain, volume, effect chain and pan
     /// shape the live pass-through.
@@ -1255,6 +1265,16 @@ pub struct Engine {
     /// clone when `fx_gen` changes (try_lock — never blocks).
     fx: std::sync::Mutex<Arc<[TrackFx; MAX_LOOPS]>>,
     fx_gen: AtomicU64,
+    /// v272 (card t_caf1b643): the MASTER channel's own chain — a
+    /// DEDICATED owner, not a 129th track slot (docs/MIXER-ROUTING.md
+    /// § 13): the master sum (every track routed to MASTER, post-FX)
+    /// passes through this chain before the master fader and the ports.
+    /// SCRIPT slots only in v272 — plugin hosting on the master bus is a
+    /// documented follow-up (the project loader skips plugin rows in
+    /// `master_chain` with an honest echo; no UI path builds one). Same
+    /// refresh discipline as `fx`: the RT caches it when `fx_gen` moves
+    /// (try_lock — never blocks); `set_master_fx` bumps the SAME gen.
+    master_fx: std::sync::Mutex<TrackFx>,
 
     // ---- project snapshots -----------------------------------------------
     assets: std::sync::Mutex<Arc<AssetTable>>,
@@ -1481,6 +1501,7 @@ impl Engine {
             midi_bound_gen: AtomicU64::new(0),
             fx: std::sync::Mutex::new(Arc::new(core::array::from_fn(|_| TrackFx::default()))),
             fx_gen: AtomicU64::new(0),
+            master_fx: std::sync::Mutex::new(TrackFx::default()),
             assets: std::sync::Mutex::new(Arc::new(Vec::new())),
             assets_gen: AtomicU64::new(0),
             arr: std::sync::Mutex::new(Arc::new(Arrangement::new())),
@@ -2258,6 +2279,23 @@ impl Engine {
 
     pub fn fx_gen(&self) -> u64 {
         self.fx_gen.load(Ordering::Relaxed)
+    }
+
+    /// v272 (card t_caf1b643): replace the MASTER channel's chain
+    /// (manager thread; the master strip's chain window is the only
+    /// writer). Bumps the SAME `fx_gen` as the track table — one RT
+    /// refresh guard picks up both. v272 law: the master chain carries
+    /// SCRIPT slots only; no publish path builds a plugin slot (the
+    /// project loader skips plugin rows in `master_chain` with an echo).
+    pub fn set_master_fx(&self, chain: TrackFx) {
+        *self.master_fx.lock().unwrap() = chain;
+        self.fx_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// v272: current master chain (GUI snapshots; the RT handler picks it
+    /// up when `fx_gen` moves — same guard as `fx_table`).
+    pub fn master_fx_table(&self) -> TrackFx {
+        self.master_fx.lock().unwrap().clone()
     }
 
     // ---- project snapshots ----------------------------------------------------
@@ -3169,6 +3207,20 @@ impl Engine {
                 }
             }
         }
+        // v272 (card t_caf1b643): the master channel processes the FULL
+        // export sum (export-speakers-agreement law): the master chain
+        // runs over the folded mix with the SAME offline chain law as the
+        // track passes above (mono fold — a v3 stereo slot keeps its LEFT
+        // output, the documented law). Stems and selection exports stay
+        // per-track/clip contributions: the master bus is not part of a
+        // stem (docs/MIXER-ROUTING.md § 13.3). An empty master chain
+        // skips the stage — the default export stays bit-exact (§ 13.4).
+        if any && only.is_none() {
+            let mch = self.master_fx.lock().unwrap().clone();
+            if !mch.is_empty() {
+                run_chain_over(&mch, sr, &mut out, &offline_sync(self, sr, 0), &[], &[]);
+            }
+        }
         if any {
             Some(out)
         } else {
@@ -3743,6 +3795,9 @@ fn manager_loop(
             }
             Ok(Cmd::SetTrackEffects { i, chain }) => {
                 engine.set_track_fx(i.min(MAX_LOOPS - 1), chain);
+            }
+            Ok(Cmd::SetMasterEffects { chain }) => {
+                engine.set_master_fx(chain);
             }
             Ok(Cmd::SetSelected(i)) => {
                 engine
@@ -5692,6 +5747,14 @@ struct Proc {
     /// moves (rare, user-driven — the only allocation left on this thread).
     fx_cache: Arc<[TrackFx; MAX_LOOPS]>,
     fx_cache_gen: u64,
+    /// v272 (card t_caf1b643): the master chain cache + its per-slot RT
+    /// rows (seeded like the track rows), refreshed off the SAME fx_gen
+    /// guard. `master_active` = the chain is non-empty: an empty master
+    /// chain skips the output stage entirely, so the default project
+    /// runs today's code path bit-exactly (§ 13.4).
+    master_fx_cache: Arc<TrackFx>,
+    master_fx_rt: Vec<FxRt>,
+    master_active: bool,
     /// Tier-6 ABI v4: block-start transport snapshot (refreshed once per
     /// RT block after the automation pass — the automation tempo rides
     /// `metro_bpm`, so read it AFTER that pass baked the value in).
@@ -5972,6 +6035,11 @@ fn new_proc(
     engine: Arc<Engine>,
     sr: u32,
 ) -> Proc {
+    // v272: seed the master chain cache + RT rows from the engine's
+    // current chain (the same launch-restore law as `fx_rt` below: a
+    // config restore never bumps fx_gen, so waiting for a refresh would
+    // leave the RT stage blind to a restored master chain).
+    let mfx0 = engine.master_fx_table();
     Proc {
         mask_in: mask_in.clone(),
         mask_out_l: mask_out_l.clone(),
@@ -6000,6 +6068,13 @@ fn new_proc(
         sample_no: 0,
         fx_cache: engine.fx_table(),
         fx_cache_gen: engine.fx_gen(),
+        master_fx_cache: Arc::new(mfx0.clone()),
+        // seed_fx_rt yields one row per chain; the master has exactly one.
+        master_fx_rt: seed_fx_rt(std::slice::from_ref(&mfx0))
+            .into_iter()
+            .next()
+            .unwrap_or_default(),
+        master_active: !mfx0.is_empty(),
         sync: crate::fx::SyncInfoV1::idle(),
         sync_gen: 0,
         // Seed from the engine's current chains: a launch that restores
@@ -6154,6 +6229,84 @@ fn seed_fx_rt(table: &[TrackFx]) -> Vec<Vec<FxRt>> {
         .collect()
 }
 
+/// v272 (card t_caf1b643): the ONE chain-walk body — the track block pass
+/// (`run_chain_block`) and the v272 master channel stage both run through
+/// it, so the two owners cannot drift (single-home law). Stereo pair in/out
+/// (`tmp` is scratch for plugin slots); `fx_rt` is aligned to the chain's
+/// slots (seeded by `seed_fx_rt`). Scripted slots keep their per-slot
+/// slider snapshots; plugins consume/replenish their rings. Tier-3:
+/// scripted slots run the pair path; a plugin slot processes the LEFT
+/// buffer and copies its mono output to both sides. The dry input is
+/// already trim-scaled; pan/master are folded by the caller.
+#[allow(clippy::too_many_arguments)] // the ONE chain-walk body: track pass + master stage share it; every arg is a distinct buffer/row table (single-home law beats a wrapper struct)
+fn run_chain_refs(
+    chain: &TrackFx,
+    fx_rt: &mut [FxRt],
+    sync: &crate::fx::SyncInfoV1,
+    sync_gen: u64,
+    buf: &mut [f32],
+    buf2: &mut [f32],
+    tmp: &mut [f32],
+    sc: &[f32],
+    srows: &[Vec<f32>],
+) {
+    let n = buf.len().min(tmp.len()).min(buf2.len());
+    for (k, slot) in chain.slots().iter().enumerate() {
+        // v80: muted slot = pass-through (same skip fx_mix applies).
+        if slot.bypass {
+            continue;
+        }
+        match &slot.kind {
+            FxKind::Scripted { inst, .. } => {
+                let rt = &mut fx_rt[k];
+                let g = inst.param_gen();
+                if g != rt.gen {
+                    inst.read_params(&mut rt.p);
+                    rt.gen = g;
+                }
+                // Tier-6: once-per-block transport push (this whole
+                // call is one block).
+                if rt.sync_seen != sync_gen {
+                    inst.push_sync(sync);
+                    rt.sync_seen = sync_gen;
+                }
+                // SAFETY: audio thread owns the live chain (as fx_mix).
+                // v189: per-consumer slots read their OWN row (empty
+                // row = silence for this block, never the shared row).
+                let scol: &[f32] = if slot.sc_srcs != 0 {
+                    srows.get(k).map_or(&[][..], |r| r.as_slice())
+                } else {
+                    sc
+                };
+                for j in 0..n {
+                    let (l, r) = unsafe {
+                        inst.call_sample_st(buf[j], buf2[j], &rt.p, *scol.get(j).unwrap_or(&0.0))
+                    };
+                    buf[j] = l;
+                    buf2[j] = r;
+                }
+            }
+            FxKind::Vst(e) => {
+                // v261 (card t_4f016777, docs/SIDECHAIN.md § HOST SC
+                // BUS): the LISTEN selection drives the plugin's own
+                // side-chain input bus — same row law as the scripted
+                // arm above (own mask -> own row, empty mask -> the
+                // track-level row). Entries without an SC bus ignore
+                // the feed (trait default), so this is behavior-
+                // preserving for everything else.
+                let scol: &[f32] = if slot.sc_srcs != 0 {
+                    srows.get(k).map_or(&[][..], |r| r.as_slice())
+                } else {
+                    sc
+                };
+                e.process_with_sc(&buf[..n], scol, &mut tmp[..n]);
+                buf[..n].copy_from_slice(&tmp[..n]);
+                buf2[..n].copy_from_slice(&tmp[..n]);
+            }
+        }
+    }
+}
+
 /// v115: how a plugin-parameter automation target parsed. ONE grammar
 /// shared by the RT router and the GUI dead-target scan (ui.rs) so both
 /// sides agree on what "well-formed" means. `fx:<row>:<idx>` / `synth:<idx>`.
@@ -6267,7 +6420,6 @@ impl Proc {
         sc: &[f32],
         srows: &[Vec<f32>],
     ) {
-        let n = buf.len().min(tmp.len()).min(buf2.len());
         let Self {
             fx_cache,
             fx_rt,
@@ -6275,60 +6427,21 @@ impl Proc {
             sync_gen,
             ..
         } = self;
-        for (k, slot) in fx_cache[t].slots().iter().enumerate() {
-            // v80: muted slot = pass-through (same skip fx_mix applies).
-            if slot.bypass {
-                continue;
-            }
-            match &slot.kind {
-                FxKind::Scripted { inst, .. } => {
-                    let rt = &mut fx_rt[t][k];
-                    let g = inst.param_gen();
-                    if g != rt.gen {
-                        inst.read_params(&mut rt.p);
-                        rt.gen = g;
-                    }
-                    // Tier-6: once-per-block transport push (this whole
-                    // call is one block).
-                    if rt.sync_seen != *sync_gen {
-                        inst.push_sync(sync);
-                        rt.sync_seen = *sync_gen;
-                    }
-                    // SAFETY: audio thread owns the live chain (as fx_mix).
-                    // v189: per-consumer slots read their OWN row (empty
-                    // row = silence for this block, never the shared row).
-                    let scol: &[f32] = if slot.sc_srcs != 0 {
-                        srows.get(k).map_or(&[][..], |r| r.as_slice())
-                    } else {
-                        sc
-                    };
-                    for j in 0..n {
-                        let (l, r) = unsafe {
-                            inst.call_sample_st(buf[j], buf2[j], &rt.p, *scol.get(j).unwrap_or(&0.0))
-                        };
-                        buf[j] = l;
-                        buf2[j] = r;
-                    }
-                }
-                FxKind::Vst(e) => {
-                    // v261 (card t_4f016777, docs/SIDECHAIN.md § HOST SC
-                    // BUS): the LISTEN selection drives the plugin's own
-                    // side-chain input bus — same row law as the scripted
-                    // arm above (own mask -> own row, empty mask -> the
-                    // track-level row). Entries without an SC bus ignore
-                    // the feed (trait default), so this is behavior-
-                    // preserving for everything else.
-                    let scol: &[f32] = if slot.sc_srcs != 0 {
-                        srows.get(k).map_or(&[][..], |r| r.as_slice())
-                    } else {
-                        sc
-                    };
-                    e.process_with_sc(&buf[..n], scol, &mut tmp[..n]);
-                    buf[..n].copy_from_slice(&tmp[..n]);
-                    buf2[..n].copy_from_slice(&tmp[..n]);
-                }
-            }
-        }
+        // v272: the body moved to `run_chain_refs` — the ONE chain-walk
+        // the track block pass and the master channel stage share (the
+        // two owners cannot drift). The wrapper keeps the track call
+        // sites bit-identical.
+        run_chain_refs(
+            &fx_cache[t],
+            &mut fx_rt[t],
+            sync,
+            *sync_gen,
+            buf,
+            buf2,
+            tmp,
+            sc,
+            srows,
+        );
     }
 
     /// Build this block's clip windows for the timeline span `[p0, p0 + n)`.
@@ -6792,10 +6905,23 @@ impl Proc {
         // audio path can never block on the manager thread).
         let fxg = self.engine.fx_gen();
         if fxg != self.fx_cache_gen {
-            if let Ok(tb) = self.engine.fx.try_lock() {
+            // v272: the master chain rides the SAME generation — one
+            // refresh guard picks up both tables. Both locks are only
+            // ever held for a clone by the manager thread (set_track_fx /
+            // set_master_fx), so a lost try_lock simply defers the pair
+            // to the next block — never a stale combination.
+            if let (Ok(tb), Ok(m)) =
+                (self.engine.fx.try_lock(), self.engine.master_fx.try_lock())
+            {
                 self.fx_cache = tb.clone();
                 self.fx_cache_gen = fxg;
                 self.fx_rt = seed_fx_rt(&self.fx_cache[..]);
+                self.master_fx_cache = Arc::new(m.clone());
+                self.master_fx_rt = seed_fx_rt(std::slice::from_ref(&*self.master_fx_cache))
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                self.master_active = !self.master_fx_cache.is_empty();
                 // Stamp the chain reaper (see `Engine::drain_vst_held`): the
                 // displaced chain died right here, but every VST entry it
                 // held also lives in `vst_held`, so no plugin destructor ran
@@ -7050,6 +7176,14 @@ impl Proc {
                     if let FxKind::Vst(e) = &s.kind {
                         e.flush();
                     }
+                }
+            }
+            // v272: the master chain joins the flush (structurally
+            // script-only in v272 — the arm is cheap insurance for the
+            // follow-up that hosts plugins on the master bus).
+            for s in self.master_fx_cache.slots() {
+                if let FxKind::Vst(e) = &s.kind {
+                    e.flush();
                 }
             }
         }
@@ -8279,6 +8413,39 @@ impl Proc {
                     mix_r[i] += buf2[i] * mon_r;
                 }
             }
+        }
+
+        // v272 (card t_caf1b643): the MASTER channel stage — the sum of
+        // everything routed to MASTER (scripted folds inside the sample
+        // loop + plugin folds above, each post its own chain) passes
+        // through the master chain HERE, before the ramped master fader
+        // below: FX -> level -> physical output (docs/MIXER-ROUTING.md
+        // § 13). The chain walks the stereo mix in place with the ONE
+        // chain body the track pass uses (run_chain_refs — the two
+        // owners cannot drift). An empty master chain skips the stage
+        // entirely: the default project is today's code path, bit-exact
+        // (§ 13.4). No sidechain rides the master chain in v272 (the
+        // slots read silence — D5); the meter tap below therefore sits
+        // POST-chain by construction (D3).
+        if self.master_active {
+            let Self {
+                master_fx_cache,
+                master_fx_rt,
+                sync,
+                sync_gen,
+                ..
+            } = self;
+            run_chain_refs(
+                master_fx_cache,
+                &mut master_fx_rt[..],
+                sync,
+                *sync_gen,
+                &mut mix_l,
+                &mut mix_r,
+                &mut vst_tmp,
+                &sc_empty,
+                &[],
+            );
         }
 
         // v186 (MIX-RT-1): topological fan-out summing — RETIRED by v253.
@@ -11475,6 +11642,185 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         e.set_track_route(1, 0, true);
         let back = e.render_tracks(None, n).expect("restored export");
         assert_eq!(v186_bits(&base), v186_bits(&back), "restored export bit-exact (§ 4.5)");
+    }
+
+    // ---- v272 (card t_caf1b643): the MASTER channel — a routable -------
+    // post-FX processing bus (docs/MIXER-ROUTING.md § 13): every track
+    // routed to MASTER contributes its POST-chain output; the sum passes
+    // through the master's OWN chain before the master fader and the
+    // ports. Harness = v186/v253's (real Proc, compiled ×2 script, rustc
+    // guard): one ×2 slot doubles a signal, so the master table is
+    // observable as a 2× on the captured physical output.
+
+    /// Publish the master chain as `n` ×2 script slots.
+    fn v272_gain_master(e: &Engine, reg: &crate::fx::Registry, n: usize) {
+        let desc = reg.desc("v253x2").unwrap().clone();
+        let slots: Vec<FxSlot> = (0..n)
+            .map(|_| {
+                FxSlot::scripted(
+                    reg.create_instance("v253x2", 48000.0, &[0.0]).unwrap(),
+                    desc.clone(),
+                )
+            })
+            .collect();
+        e.set_master_fx(TrackFx { slots: Arc::new(slots) });
+    }
+
+    #[test]
+    fn v272_master_chain_processes_the_sum() {
+        // AC pin (a): tracks whose destination set includes MASTER
+        // contribute their post-chain output, and the master chain
+        // processes the SUM. Single sender: base ~0.125, the ×2 master
+        // chain doubles the physical output. Fan-out leg: 0 -> {MASTER, 1}
+        // makes the master carry the sender TWICE (the v186 fan-out law —
+        // own copy + the copy through the neutral bus); the ×2 master
+        // chain doubles THAT sum — proving the chain processes the sum,
+        // not just the direct copy.
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v272master", "v253x2", V253_X2_SRC);
+        let (e, n) = v186_engine();
+        let base = v186_capture(&e, n);
+        assert!(
+            base[700].abs() > 0.05,
+            "tone must ride the master (got {})",
+            base[700]
+        );
+        v272_gain_master(&e, &reg, 1);
+        let doubled = v186_capture(&e, n);
+        assert!(
+            (doubled[700] - 2.0 * base[700]).abs() < 0.02,
+            "master chain must process the master sum: base {} doubled want \
+             ~{}, got {}",
+            base[700],
+            2.0 * base[700],
+            doubled[700]
+        );
+        // Fan-out sum leg: 0 -> {MASTER, 1} (master = 2x0.125 = 0.25 in,
+        // ×2 chain out = 0.5 = 4x base).
+        e.set_track_route(0, 1 << 1, true);
+        let fan = v186_capture(&e, n);
+        assert!(
+            (fan[700] - 4.0 * base[700]).abs() < 0.03,
+            "master chain processes the FAN-OUT sum: 0.25 into ×2 = 0.5 \
+             (want ~{}, got {})",
+            4.0 * base[700],
+            fan[700]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v272_master_excluded_track_absent_from_master() {
+        // AC pin (b): a track whose destinations EXCLUDE master does not
+        // appear at the master output — even with an active master chain
+        // (the chain processes silence; it never fabricates signal). The
+        // nowhere route (v254 § 7) is the exclusion law; restoring
+        // {MASTER} brings the doubled signal back (discrimination leg).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v272excl", "v253x2", V253_X2_SRC);
+        let (e, n) = v186_engine();
+        v272_gain_master(&e, &reg, 1); // the ×2 master chain stays live
+        e.set_track_route(0, 0, false); // nowhere: excludes MASTER
+        let off = v186_capture(&e, n);
+        assert!(
+            off[700] == 0.0 && off[900] == 0.0,
+            "an excluded (nowhere) track must not appear at the master \
+             output (got {} {})",
+            off[700],
+            off[900]
+        );
+        e.set_track_route(0, 0, true); // {MASTER} again
+        let back = v186_capture(&e, n);
+        assert!(
+            (back[700] - 0.25).abs() < 0.02,
+            "restoring {{MASTER}} must carry the doubled tone (~0.25, got {})",
+            back[700]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v272_default_master_chain_bit_exact() {
+        // AC pin (c) / § 13.4: the default project (every track -> MASTER,
+        // EMPTY master chain) is bit-exact vs today — the MIX-RT-1
+        // default-route law extended over the master chain: an explicit
+        // empty set_master_fx (bumping fx_gen, forcing the RT refresh)
+        // must not change one sample. The discrimination leg (a real ×2
+        // chain differs) proves the harness actually reads the master
+        // table — anti-vacuity, the v186 law.
+        let (e, n) = v186_engine();
+        let base = v186_capture(&e, n);
+        assert!(
+            base[700].abs() > 0.05,
+            "tone must ride the bus (got {})",
+            base[700]
+        );
+        e.set_master_fx(TrackFx::default());
+        let empty = v186_capture(&e, n);
+        assert_eq!(
+            v186_bits(&base),
+            v186_bits(&empty),
+            "an EMPTY master chain must be BIT-exact vs the untouched \
+             project (§ 13.4)"
+        );
+        if crate::fx::rustc_available() {
+            let (reg, dir) = v48_reg("v272bitex", "v253x2", V253_X2_SRC);
+            v272_gain_master(&e, &reg, 1);
+            let doubled = v186_capture(&e, n);
+            assert!(
+                (doubled[700] - 2.0 * base[700]).abs() < 0.02,
+                "the ×2 master chain must differ from the empty one (got {})",
+                doubled[700]
+            );
+            assert_ne!(
+                v186_bits(&base),
+                v186_bits(&doubled),
+                "the harness must DISCRIMINATE the master table"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn v272_export_master_chain_full_only() {
+        // § 13.3 export-speakers-agreement: the master chain rides the
+        // FULL export (the folded mix = what the speakers get); STEMS stay
+        // per-track/clip contributions — the master bus is not part of a
+        // stem. Empty master chain: the full export stays BIT-exact
+        // (§ 13.4 legacy law).
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v272export", "v253x2", V253_X2_SRC);
+        let (e, n) = v186_engine();
+        let base_full = e.render_tracks(None, n).expect("export audible");
+        let base_stem = e.render_tracks(Some(0), n).expect("stem audible");
+        e.set_master_fx(TrackFx::default()); // explicit empty: § 13.4 law
+        let empty_full = e.render_tracks(None, n).expect("export audible");
+        assert_eq!(
+            v186_bits(&base_full),
+            v186_bits(&empty_full),
+            "empty master chain must leave the full export BIT-exact (§ 13.4)"
+        );
+        v272_gain_master(&e, &reg, 1);
+        let full = e.render_tracks(None, n).expect("export audible");
+        assert!(
+            (full[n / 2] - 2.0 * base_full[n / 2]).abs() < 0.02,
+            "the master chain must process the full export: {} want ~{}",
+            full[n / 2],
+            2.0 * base_full[n / 2]
+        );
+        let stem = e.render_tracks(Some(0), n).expect("stem audible");
+        assert_eq!(
+            v186_bits(&base_stem),
+            v186_bits(&stem),
+            "stems ignore the master bus (§ 13.3 — per-track contributions)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

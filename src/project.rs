@@ -220,6 +220,15 @@ pub struct Project {
     /// Save writes every track explicitly, so round-trip is byte-stable.
     #[serde(default)]
     pub track_routes: Vec<Vec<u8>>,
+    /// v272 (card t_caf1b643, docs/MIXER-ROUTING.md § 13): the MASTER
+    /// channel's own chain — the bus every track routed to MASTER feeds
+    /// post-FX (§ 13.1). Absent (every pre-v272 file) = empty chain =
+    /// bit-exact legacy migration (§ 13.4). v272 law: SCRIPT slots
+    /// only; a Vst row (a future format) is skipped on load with an
+    /// honest status echo. Save writes the field always, so the
+    /// round-trip is byte-stable.
+    #[serde(default)]
+    pub master_chain: Vec<crate::config::ChainSave>,
 }
 
 impl Project {
@@ -347,6 +356,7 @@ mod tests {
     fn sample() -> Project {
         Project {
             n_tracks: Some(16),
+            master_chain: Vec::new(),
             format: FORMAT.into(),
             version: VERSION,
             name: "demo".into(),
@@ -622,6 +632,7 @@ mod tests {
             format: FORMAT.into(),
             version: VERSION,
             name: "colors".into(),
+            master_chain: Vec::new(),
             metro: ProjMetro {
                 bpm: 120,
                 num: 4,
@@ -705,6 +716,7 @@ mod tests {
             format: FORMAT.into(),
             version: VERSION,
             name: "programs".into(),
+            master_chain: Vec::new(),
             metro: ProjMetro {
                 bpm: 120,
                 num: 4,
@@ -917,5 +929,47 @@ mod tests {
         assert!(serde_json::to_string(&sample())
             .unwrap()
             .contains("\"clip_xf\":1"));
+    }
+
+    /// v272 (card t_caf1b643, docs/MIXER-ROUTING.md § 13.4): the master
+    /// channel's chain is an ADDITIVE key — a pre-v272 file (no
+    /// `master_chain`) loads with the EMPTY chain (the bit-exact legacy
+    /// migration: the engine's master stage skips on empty, so the audio
+    /// is untouched); an explicit chain round-trips through the file
+    /// bytes. VERSION stays 3 — field defaults, not version gates, are
+    /// this repo's compatibility law (the track_routes precedent).
+    #[test]
+    fn v272_master_chain_roundtrip_and_legacy_default() {
+        // Legacy file: drop the field from the JSON tree (the v219
+        // precedent — string surgery would dangle a comma).
+        let pr = sample();
+        let txt = serde_json::to_string(&pr).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+        v.as_object_mut().unwrap().remove("master_chain");
+        let legacy = v.to_string();
+        assert!(!legacy.contains("master_chain"), "key gone");
+        let back: Project = serde_json::from_str(&legacy).unwrap();
+        assert!(
+            back.master_chain.is_empty(),
+            "a pre-v272 file loads with the EMPTY master chain (§ 13.4)"
+        );
+        // Explicit rows round-trip (script form — the v272 master law).
+        let mut pr2 = sample();
+        pr2.master_chain = vec![crate::config::ChainSave::Fx {
+            stem: "parametric_eq".into(),
+            params: vec![0.0, -3.0],
+            bypass: false,
+            sc_srcs: Vec::new(),
+        }];
+        let txt2 = serde_json::to_string(&pr2).unwrap();
+        let back2: Project = serde_json::from_str(&txt2).unwrap();
+        assert_eq!(back2.master_chain.len(), 1, "the master chain rides the file");
+        match &back2.master_chain[0] {
+            crate::config::ChainSave::Fx { stem, params, .. } => {
+                assert_eq!(stem, "parametric_eq");
+                assert_eq!(params, &vec![0.0, -3.0]);
+            }
+            other => panic!("expected a scripted master row, got {other:?}"),
+        }
     }
 }
