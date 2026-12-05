@@ -116,7 +116,23 @@ src/            application source (Rust 2021 edition)
                   (feeds the MASTER OUT window)
   wake.rs         v251: the ONE seam background threads use to wake the egui
                   frame loop (replaced the unconditional 10 Hz repaint
-                  heartbeat; the paint-tier decisions read its pings)
+                  heartbeat; the paint-tier decisions read its pings).
+                  v269 (card t_b00ed840, user directive 2026-12-04): the
+                  FOCUSED window OVERRULES the v251 idle backstop — the GUI
+                  framerate must NOT depend on how many pixels are actually
+                  changing. The quiet focused UI crawled at ~1 fps (the 1 s
+                  pacer); mouse movement only masked it — winit input events
+                  wake the loop regardless of the tier. Paint-tier law (`paint_tier_ms`, src/ui.rs; the v269_ pins hold this table; docs are law):
+                    focused Some(true), any scene -> PAINT_MS_ACTIVE 20 ms (~50 fps) ALWAYS
+                    focused Some(false) + alive -> PAINT_MS_BG 50 ms (~20 fps)
+                    focused Some(false) + quiet -> PAINT_MS_IDLE 1000 ms (v251 CPU goal)
+                    focus None (not yet plumbed) -> v251 semantics: active -> 20 ms, else 1000 ms
+                  "alive" = transport/preview/audition/rec, RT audio-activity
+                  bumps, open plugin editors, or the 1500 ms post-activity
+                  tail; "scene_live" = master peak > 1e-4. The unfocused
+                  tiers are byte-identical to v257 (card t_554e161c); the
+                  v251 CPU goal survives for the unfocused/unknown-focus
+                  tiers.
   frametime.rs    v258: opt-in inter-frame time recorder (SLOOPER_FRAMELOG)
                   — the GUI stutter measurement seam
   crash.rs        Windows crash reporting: minidump + in-app report window
