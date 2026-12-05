@@ -931,6 +931,11 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
 Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, why: "skip:continuous-scroll — v254 (card t_2408681d) scrollbar drag sets a continuous view offset; the strips+viewport moving IS the feedback, and a per-frame status echo would spam (the v34 R6 / v184 wheel paths to the same offset never echo)" },
+    // v271 (t_e1e33b3c): the lane-seam resize setter — the seam drag writes
+    // the height per frame; the lane growing under the pointer IS the
+    // feedback (v254 continuous-scroll class), the hover echo names the
+    // affordance, and the release commit echoes the final number.
+    Ex { kind: "fn", site: "ui.rs\tset_vel_lane_h\tset_vel_lane_h", n: 1, why: "skip:continuous-scroll — v271 (card t_e1e33b3c) seam-drag resize setter; the lane growing under the pointer IS the feedback (v254 class), hover echo names it, commit echoes the number" },
     // v181 (TS-025 R2): the old track_body arm into the retired
     // proj_confirm twin is GONE (gate migrated onto the standard seam);
     // the new seam fn echoes every verdict itself (v181 pins).
