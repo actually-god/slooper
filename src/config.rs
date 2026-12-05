@@ -871,9 +871,9 @@ pub struct Config {
     /// a plugin can sit anywhere in the chain (the mixer-chain model).
     #[serde(default)]
     pub track_chain: Vec<Vec<ChainSave>>,
-    /// v271 (card t_caf1b643): the MASTER channel's session chain
+    /// v272 (card t_caf1b643): the MASTER channel's session chain
     /// (docs/MIXER-ROUTING.md § 13) — the bus every track routed to
-    /// MASTER feeds post-FX. Script rows only (v271 law); absent =
+    /// MASTER feeds post-FX. Script rows only (v272 law); absent =
     /// empty = the bit-exact legacy migration (§ 13.4).
     #[serde(default)]
     pub master_chain: Vec<ChainSave>,

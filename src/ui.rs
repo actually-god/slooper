@@ -1965,12 +1965,12 @@ impl LoadSel {
     }
 }
 
-/// v271 (card t_caf1b643): the MASTER channel's row-table sentinel —
+/// v272 (card t_caf1b643): the MASTER channel's row-table sentinel —
 /// `fx_window`/`open_fx_editor`/the chain-window mutators take this in
 /// place of a track index to address the master bus (docs/
 /// MIXER-ROUTING.md § 13). It is NEVER a track index: the track tables
 /// stop at MAX_LOOPS, and every sentinel branch keeps the master bus
-/// script-only (v271 law — no plugin hosting on the master bus yet).
+/// script-only (v272 law — no plugin hosting on the master bus yet).
 pub const FX_MASTER: usize = MAX_LOOPS;
 
 pub struct App {
@@ -2743,9 +2743,9 @@ pub struct App {
     /// Per-track mixer chains (ordered): scripted effects and VST plugins
     /// as one slot list — plugins sit anywhere in the chain.
     fx_rows: Vec<Vec<ChainRow>>,
-    /// v271 (card t_caf1b643): the MASTER channel's chain rows — the
+    /// v272 (card t_caf1b643): the MASTER channel's chain rows — the
     /// bus every track routed to MASTER feeds post-FX (docs/
-    /// MIXER-ROUTING.md § 13). Script slots only (v271 law: no plugin
+    /// MIXER-ROUTING.md § 13). Script slots only (v272 law: no plugin
     /// hosting on the master bus yet — a Vst row is skipped with an
     /// honest echo on every load path). The master strip's chain window
     /// edits this table; `rebuild_master_fx` publishes it.
@@ -3570,7 +3570,7 @@ impl App {
             piano_roll: None,
             fx_registry,
             fx_rows,
-            // v271: the master session chain (script-only law; a Vst row
+            // v272: the master session chain (script-only law; a Vst row
             // from a future format is skipped here — the project loader
             // echoes, the session file is machine-written).
             master_fx_rows: cfg
@@ -3580,7 +3580,7 @@ impl App {
                 .filter(|r| matches!(r, ChainRow::Script { .. }))
                 .collect(),
             dead_reported: Vec::new(),
-            // v271: row MAX_LOOPS is the MASTER channel's live-instance
+            // v272: row MAX_LOOPS is the MASTER channel's live-instance
             // row (FX_MASTER sentinel) — rebuild_master_fx fills it with
             // the same row/instance alignment law as the tracks.
             fx_live: vec![Vec::new(); MAX_LOOPS + 1],
@@ -4724,13 +4724,13 @@ impl App {
         });
     }
 
-    /// v271 (card t_caf1b643): publish the MASTER channel's chain — the
+    /// v272 (card t_caf1b643): publish the MASTER channel's chain — the
     /// master-strip twin of `rebuild_fx_inner`. Script rows compile like
     /// any track's (same registry, same seed law); the chain goes out
     /// through the ONE command home (`Cmd::SetMasterEffects`), whose
     /// handler bumps the engine's shared `fx_gen` so the RT refresh
     /// guard picks up the master table together with the track table.
-    /// v271 law: no plugin rows — a Vst row (only reachable from a
+    /// v272 law: no plugin rows — a Vst row (only reachable from a
     /// future format) is skipped with an honest echo, never queued.
     fn rebuild_master_fx(&mut self) {
         // v33 instance-swap rule (the track twin at rebuild_fx_inner's
@@ -4782,10 +4782,10 @@ impl App {
         if skipped > 0 {
             self.status = format!(
                 "master chain: {skipped} plugin row(s) skipped \u{2014} \
-                 the master bus is script-only in v271"
+                 the master bus is script-only in v272"
             );
         }
-        // v271: the master live row keeps the track law — row/instance
+        // v272: the master live row keeps the track law — row/instance
         // alignment (dead rows are pruned before this runs).
         self.fx_live[FX_MASTER] = live;
         self.backend.cmd(Cmd::SetMasterEffects {
@@ -4798,8 +4798,8 @@ impl App {
     /// Append a script effect to track `i`'s chain (duplicates allowed —
     /// the host lets the same effect sit in two slots).
     fn add_fx_script(&mut self, i: usize, stem: &str) {
-        // v271 (card t_caf1b643): FX_MASTER rides the same seam — the
-        // master chain is script-only (v271 law), so this is its ONLY
+        // v272 (card t_caf1b643): FX_MASTER rides the same seam — the
+        // master chain is script-only (v272 law), so this is its ONLY
         // append path.
         if i == FX_MASTER {
             self.master_fx_rows.push(ChainRow::Script {
@@ -6267,7 +6267,7 @@ impl App {
     }
 
     fn remove_fx_row(&mut self, i: usize, k: usize) {
-        // v271: the master row table has its own seam (same v80 echo law).
+        // v272: the master row table has its own seam (same v80 echo law).
         if i == FX_MASTER {
             if k < self.master_fx_rows.len() {
                 let label = chain_row_label(&self.master_fx_rows[k]);
@@ -6307,7 +6307,7 @@ impl App {
 
     /// Swap chain slot `k` with its neighbour (rebuild re-pushes the order).
     fn move_fx_row(&mut self, i: usize, k: usize, dir: i32) {
-        // v271: the master row table swaps under its own seam.
+        // v272: the master row table swaps under its own seam.
         if i == FX_MASTER {
             let n = self.master_fx_rows.len();
             if k >= n {
@@ -6376,7 +6376,7 @@ impl App {
     /// its state persist, the editor still opens); the RT and offline
     /// passes simply skip it. Echoes both directions (v72/v76 doctrine).
     fn toggle_fx_bypass(&mut self, i: usize, k: usize) {
-        // v271: the master row table mutes under its own seam.
+        // v272: the master row table mutes under its own seam.
         if i == FX_MASTER {
             let Some(row) = self.master_fx_rows.get_mut(k) else {
                 return;
@@ -6427,7 +6427,7 @@ impl App {
     /// plugins never receive an auto slider window.)
     fn open_fx_editor(&mut self, i: usize, row: usize) {
         self.fx_editor = None; // closing an old window frees its GUI state
-        // v271: FX_MASTER reads the master row table (script-only bus);
+        // v272: FX_MASTER reads the master row table (script-only bus);
         // its live instances ride fx_live[FX_MASTER] (same alignment
         // law as the tracks).
         let stem = if i == FX_MASTER {
@@ -6479,7 +6479,7 @@ impl App {
             return;
         };
         let (t, r) = (ed.loop_i, ed.slot);
-        // v271: the master editor titles as MASTER (FX_MASTER sentinel).
+        // v272: the master editor titles as MASTER (FX_MASTER sentinel).
         let title = if t == FX_MASTER {
             format!("{} \u{2014} MASTER", ed.name)
         } else {
@@ -6534,9 +6534,9 @@ impl App {
                 return;
             }
             crate::fxgui::body(ui, ed);
-            // v271: the master bus carries NO automation targets in v271
+            // v272: the master bus carries NO automation targets in v272
             // (the value menu / Set-value dialog index the track tables);
-            // master slots stay slider-only — an honest v271 limit. The
+            // master slots stay slider-only — an honest v272 limit. The
             // requests are still DROPPED so a stale one cannot fire.
             if ed.loop_i != FX_MASTER {
                 ctx_req = ed
@@ -6553,7 +6553,7 @@ impl App {
             }
             let pend = std::mem::take(&mut ed.pending);
             if !pend.is_empty() {
-                // v271: the master editor flushes into the master row
+                // v272: the master editor flushes into the master row
                 // table (FX_MASTER sentinel).
                 let rows = if ed.loop_i == FX_MASTER {
                     &mut self.master_fx_rows
@@ -6635,9 +6635,9 @@ impl App {
             self.rebuild_fx(i);
             self.remap_fx_rows(i, &|r| map.get(r).copied().flatten());
         }
-        // v271 (card t_caf1b643): master rows follow the same liveness
+        // v272 (card t_caf1b643): master rows follow the same liveness
         // law (script rows only — the master bus carries no plugin rows;
-        // no remap table rides the master bus in v271).
+        // no remap table rides the master bus in v272).
         let before = self.master_fx_rows.len();
         self.master_fx_rows.retain(|r| match r {
             ChainRow::Script { stem, .. } => self.fx_registry.desc(stem).is_some(),
@@ -8371,7 +8371,7 @@ impl App {
                 .iter()
                 .map(|rows| rows.iter().map(chain_row_to_save).collect())
                 .collect(),
-            // v271: the master session chain (script-only law — a Vst
+            // v272: the master session chain (script-only law — a Vst
             // row can only come from a future format; skipped, never
             // published).
             master_chain: self
@@ -11899,11 +11899,11 @@ impl App {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 master_volume_controls(ui, self);
-                // v271 (card t_caf1b643): the master channel's FX rack
+                // v272 (card t_caf1b643): the master channel's FX rack
                 // entry — the strip-family FX chip's master twin. The
                 // master sum (every track routed to MASTER, post-FX)
                 // passes through this chain before the master fader
-                // (docs/MIXER-ROUTING.md § 13); script-only in v271.
+                // (docs/MIXER-ROUTING.md § 13); script-only in v272.
                 // v49 fold law: the entry folds at the minimum footprint
                 // (240×130 — the essential set owns that room), so it is
                 // guarded on the panel's pre-row height.
@@ -11923,7 +11923,7 @@ impl App {
                             "The MASTER channel's chain: the sum of every track \
                              routed to MASTER passes through these effects \
                              before the master fader \u{b7} click to open the \
-                             chain window (script effects only in v271)",
+                             chain window (script effects only in v272)",
                         )
                         .clicked()
                     {
@@ -21712,7 +21712,7 @@ impl App {
                     )
                 })
                 .collect(),
-            // v271 (card t_caf1b643): the master channel's chain travels
+            // v272 (card t_caf1b643): the master channel's chain travels
             // with the project (script-only law — a Vst row can only
             // come from a future format; skipped, never published).
             master_chain: self
@@ -22121,7 +22121,7 @@ impl App {
                 .collect();
             self.rebuild_fx(t);
         }
-        // v271 (card t_caf1b643): the master channel's chain restore —
+        // v272 (card t_caf1b643): the master channel's chain restore —
         // script-only law: a Vst row (only reachable from a future
         // format) is skipped with an honest echo. Absent/empty = the
         // bit-exact legacy migration (§ 13.4).
@@ -22139,7 +22139,7 @@ impl App {
             if skipped > 0 {
                 self.status = format!(
                     "project: {skipped} master-chain plugin row(s) skipped \u{2014} \
-                     the master bus is script-only in v271"
+                     the master bus is script-only in v272"
                 );
             }
             self.rebuild_master_fx();
@@ -23039,7 +23039,7 @@ impl App {
                         self.rebuild_fx(t);
                     }
                 }
-                // v271: the master chain publishes beside the track
+                // v272: the master chain publishes beside the track
                 // chains at the real rate (the session restore path).
                 if !self.master_fx_rows.is_empty() {
                     self.rebuild_master_fx();
@@ -37420,7 +37420,7 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App) {
     }
     // v35 R5: the chain window is a first-class DOCKABLE: registry slot,
     // one shared body, floating only when not held by a dock edge.
-    // v271: FX_MASTER titles the window as the MASTER bus.
+    // v272: FX_MASTER titles the window as the MASTER bus.
     let title = if loop_i == FX_MASTER {
         "MIXER CHAIN — MASTER".to_string()
     } else {
@@ -37484,7 +37484,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     // --- chain (audio order, top first) ---------------------------
     ui.label(RichText::new("Chain (top = first):").strong());
     let mut act: Option<(u8, usize)> = None; // 0 open, 1 up, 2 down, 3 remove, 4 bypass
-    // v271: FX_MASTER reads the master row table (script-only bus).
+    // v272: FX_MASTER reads the master row table (script-only bus).
     let rows = if loop_i == FX_MASTER {
         app.master_fx_rows.clone()
     } else {
@@ -37607,7 +37607,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                     // with the ABI-v2 sidechain flag (plugin slots are
                     // future work — a live-looking control on a deaf slot
                     // would be dishonest, v80 honesty doctrine).
-                    // v271 (D5): the master chain reads NO sidechain —
+                    // v272 (D5): the master chain reads NO sidechain —
                     // its slots hear silence, so the picker never shows
                     // (v80 honesty doctrine: no live-looking control on
                     // a deaf slot).
@@ -37729,7 +37729,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         });
     match act {
         Some((0, k)) => {
-            // v271 (D5): the FX_MASTER sentinel rides the MASTER row
+            // v272 (D5): the FX_MASTER sentinel rides the MASTER row
             // table — a master row is script-only, so only the Script
             // arm can fire there. (The track arm keeps the v0.10
             // plugin-window behavior.)
@@ -37765,12 +37765,12 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     // that removed the effects-window editor (MIX-SC-2 removal list,
     // card t_fa57df56).
     if loop_i == FX_MASTER {
-        // v271 (D5): no SC on the master bus — say so instead of
+        // v272 (D5): no SC on the master bus — say so instead of
         // reading a track table slot that does not exist.
         ui.label(
             RichText::new(
                 "Sidechain in \u{2014} the master chain reads silence (no SC on \
-                 the master bus in v271)",
+                 the master bus in v272)",
             )
             .weak()
             .small(),
@@ -37836,8 +37836,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             // joined their hovers onto the combo statement: false green).
             .response
             .on_hover_text("pick an effect script to append to this track's chain");
-        // v271: the master bus carries SCRIPT slots only — the plugin
-        // picker never shows there (honest v271 limit, § 13).
+        // v272: the master bus carries SCRIPT slots only — the plugin
+        // picker never shows there (honest v272 limit, § 13).
         if loop_i != FX_MASTER {
         egui::ComboBox::from_id_salt(("addvst", loop_i))
             .selected_text("+ VST plugin")
@@ -43789,15 +43789,15 @@ mod tests {
         assert!(peak2 > 1e-3, "repeat preview peak, got {peak2}");
     }
 
-    /// v271 (card t_caf1b643): the MASTER channel's FX-rack entry. The
+    /// v272 (card t_caf1b643): the MASTER channel's FX-rack entry. The
     /// MASTER OUT panel's “FX · N” button opens the MIXER CHAIN window for
     /// the MASTER bus (the FX_MASTER sentinel — every chain-window
     /// consumer already reads the row lists through it). Script-only law:
     /// the master window offers “+ effect” but NEVER the “+ VST plugin”
-    /// picker (the v271 master bus is scripted effects only).
+    /// picker (the v272 master bus is scripted effects only).
     #[test]
-    fn v271_master_fx_entry_opens_chain_window() {
-        let mut app = headless_app("v271master");
+    fn v272_master_fx_entry_opens_chain_window() {
+        let mut app = headless_app("v272master");
         let ctx = egui::Context::default();
         // Seed ONE master row so the entry carries the unique “FX · 1”
         // label (the strip chips paint a bare “FX”).
@@ -43840,16 +43840,16 @@ mod tests {
         );
         assert!(
             label_center(&mut app, &ctx, "+ VST plugin").is_none(),
-            "the master bus is script-only in v271 — no plugin picker"
+            "the master bus is script-only in v272 — no plugin picker"
         );
     }
 
-    /// v271: the master chain window is a LIVE rack — a real popup click
+    /// v272: the master chain window is a LIVE rack — a real popup click
     /// appends a master row (the status echoes the MASTER bus), and the
     /// row’s × removes it again. Same click grammar as the track chain
-    /// window (the v271 mutators mirror the track family one-for-one).
+    /// window (the v272 mutators mirror the track family one-for-one).
     #[test]
-    fn v271_master_chain_window_adds_and_removes() {
+    fn v272_master_chain_window_adds_and_removes() {
         // All exact-match galley centers for a label (the × filter needs
         // every instance, not label_center’s first hit). Same fresh-pass
         // pattern as label_center (t.pos + galley center).
@@ -43876,7 +43876,7 @@ mod tests {
             out.textures_delta.clear();
             v
         }
-        let mut app = headless_app("v271master2");
+        let mut app = headless_app("v272master2");
         let ctx = egui::Context::default();
         assert!(
             app.fx_registry.desc("parametric_eq").is_some(),
@@ -43991,14 +43991,14 @@ mod tests {
         );
     }
 
-    /// v271: a master script row opens its editor through the SAME editor
+    /// v272: a master script row opens its editor through the SAME editor
     /// home (the FX_MASTER sentinel rides `fx_live[FX_MASTER]`), and the
     /// editor window titles as MASTER — never as “track 129”. The
-    /// master bus carries no automation targets in v271 (the gesture
+    /// master bus carries no automation targets in v272 (the gesture
     /// guard), so slider edits are UI-only.
     #[test]
-    fn v271_master_row_opens_editor() {
-        let mut app = headless_app("v271mastered");
+    fn v272_master_row_opens_editor() {
+        let mut app = headless_app("v272mastered");
         let ctx = egui::Context::default();
         assert!(
             app.fx_registry.desc("parametric_eq").is_some(),
@@ -69591,7 +69591,7 @@ mod tests {
         if !body.contains(concat!("min_size(egui::vec2(38.0", ", 0.0))")) {
             offenders.push("bypass button lost its reserved 38 px slot".into());
         }
-        // Row flag rides every slot build — v271 re-target: the master
+        // Row flag rides every slot build — v272 re-target: the master
         // builder (rebuild_master_fx) is the third legit site, so a bare
         // global count under-constrains (a dropped track ride could be
         // masked by a master one). Per-function span scan instead.
