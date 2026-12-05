@@ -86313,9 +86313,18 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: real bridge/CLAP loads (v266 repro)"]
     fn v266_repro_remove_mid_open() {
-        let dir = std::path::PathBuf::from(
-            std::env::var("V266_PLUGIN").expect("V266_PLUGIN path env required"),
-        );
+        // Fixture convention (v259 evidence-pin doctrine): explicit
+        // V266_PLUGIN, else the CI-installed real CLAP, else SKIP loudly
+        // — the CI evidence steps grep for a run marker so a silent skip
+        // there is impossible; locally this is the slow-tier manual lane.
+        let Some(dirs) = std::env::var("V266_PLUGIN")
+            .or_else(|_| std::env::var("SLOOPER_CLAP_REAL_TEST"))
+            .ok()
+        else {
+            eprintln!("V266REPRO SKIP no plugin fixture env (set V266_PLUGIN)");
+            return;
+        };
+        let dir = std::path::PathBuf::from(dirs);
         std::env::set_var("WINELOADER", std::env::var("HOME").unwrap() + "/Tools/winege/bin/wine64");
         let kind = match dir.extension().and_then(|s| s.to_str()).unwrap_or("") {
             "clap" => crate::vsthost::VstKind::Clap,
