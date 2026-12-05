@@ -246,7 +246,13 @@ this project (v10.2):
   through shared flags the frame loop polls (`poll_vst_opens` +
   `wake::ping`). A chain row mid-load shows its loading state and
   publishes a passthrough slot, so the engine never sees a half-built
-  plugin. A blocking `recv()`/join on the GUI lane in ANY add,
+  plugin. A load that FAILS lands exactly once: the completion
+  republish must not re-arm the lazy open on an entry-less row
+  (`republish_fx`, queue=false) — otherwise the loader spins at frame
+  rate on a permanently failing file (790 dlopen attempts measured in
+  a 15 s pump; spin-wall pin
+  `v270_failed_load_lands_once_no_retry_spin`). A blocking `recv()`/join
+  on the GUI lane in ANY add,
   restore, or editor-open path is a freeze bug by definition — the
   v270 pins (`v270_restore_row_loads_async_*`,
   `v270_no_blocking_open_on_gui_lane`) hold the line.
