@@ -3213,7 +3213,34 @@ pub fn open_with_state(
 /// [`open`]'s body. Runs ON the VST GUI thread (the proxy above, or a
 /// GUI-thread job). NEVER call the proxying [`open`] from a GUI job —
 /// it would wait for a result posted to the blocked thread itself.
+/// v270 (card t_36d000e8 AC-5): the per-plugin open-time stamp seam —
+/// every VST2/VST3 load funnels through here (the CLAP backend stamps
+/// its own handshakes in `claphost::open_unlocked`). The log line is
+/// the measurement for slooper-side load latency: anything on top of
+/// the plugin's own init cost is ours to shrink.
 fn open_inner(
+    path: &Path,
+    kind: VstKind,
+    plugin_id: Option<&str>,
+    sample_rate: u32,
+    saved: Option<&[f32]>,
+    patch: Option<&VstPatch>,
+) -> Result<VstLoad, String> {
+    let t0 = std::time::Instant::now();
+    let out = open_inner_raw(path, kind, plugin_id, sample_rate, saved, patch);
+    let name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let ms = t0.elapsed().as_millis();
+    match &out {
+        Ok(_) => eprintln!("[slooper:load] {name} ({kind:?}) opened in {ms} ms"),
+        Err(e) => eprintln!("[slooper:load] {name} ({kind:?}) FAILED after {ms} ms: {e}"),
+    }
+    out
+}
+
+fn open_inner_raw(
     path: &Path,
     kind: VstKind,
     plugin_id: Option<&str>,
