@@ -75015,6 +75015,298 @@ mod tests {
         );
     }
 
+    // ============ v267 (card t_f6379199): ONE pitch-curve mapping law ============
+    //
+    // The paint geometry MUST equal the audio law: px_per_cent = row_h/100, so
+    // one keyboard row of vertical displacement is exactly one row of pitch
+    // (100 ¢) and a curve dot painted over row R SOUNDS at row R. The retired
+    // v168 law (px_per_cent = max(2*row_h,24)/1200) drew the same curve
+    // 5.5x flatter than the keyboard grid at default zoom: maxing a curve down
+    // from C5 looked capped near a minor third (the +/-2400 model cap painted
+    // only ~4.4 rows) while the audio dropped a full 2 octaves. These pins
+    // assert PAINTED GEOMETRY == SYNTH-EVALUATED CENTS within +/-1 cent
+    // (v127-style roundtrip) and that the ONLY range bound is the musical
+    // domain +/-NB_MAX_CENTS.
+
+    /// One-note rig on `row` with a straight flat curve attached (the canvas
+    /// law of v228/v105 rigs: 480 ticks = 160 px; row center formula below).
+    fn v267_note_rig(app: &mut App, ctx: &egui::Context, row_h: f32, vscroll: f32) -> egui::Rect {
+        let c = v52_roll_rig(app, ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.clear();
+            r.pat.note_bends.clear();
+            r.sel_notes.clear();
+            r.row_h = row_h;
+            r.vscroll_px = vscroll;
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 100,
+                press: 0,
+                start: 0,
+                len: 480,
+                bend: None,
+            });
+        }
+        frame(app, ctx, vec![]);
+        c
+    }
+
+    /// Row-60 center for the v267 rigs (the established roll-row law:
+    /// row_c = canvas.max.y - 10 + vscroll_px - 60.5 * row_h).
+    fn v267_row60_c(c: &egui::Rect, row_h: f32, vscroll: f32) -> f32 {
+        c.max.y - 10.0 + vscroll - 60.5 * row_h
+    }
+
+    /// Z+drag a stroke from the row-60 body to `end` (one-point-per-dy line);
+    /// release commits. `end` is expressed as (dx, dy) from grid_x0 / row_c.
+    fn v267_zdrag(app: &mut App, ctx: &egui::Context, grid_x0: f32, row_c: f32, end: (f32, f32)) {
+        let z = |down: bool| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = egui::pos2(grid_x0 + 50.0, row_c);
+        frame(
+            app,
+            ctx,
+            vec![z(true), moved(start), btn(start, egui::PointerButton::Primary, true)],
+        );
+        let steps = [0.35f32, 0.65, 0.85];
+        for f in steps {
+            let q = egui::pos2(
+                grid_x0 + 50.0 + (end.0 - 50.0) * f,
+                row_c + end.1 * f,
+            );
+            frame(app, ctx, vec![moved(q)]);
+        }
+        let rel = egui::pos2(grid_x0 + end.0, row_c + end.1);
+        frame(
+            app,
+            ctx,
+            vec![moved(rel), btn(rel, egui::PointerButton::Primary, false), z(false)],
+        );
+        frame(app, ctx, vec![]);
+    }
+
+    /// Teal curve-trail + selection-trail line segments painted this frame.
+    fn v267_trail_points(shapes: &[egui::epaint::ClippedShape]) -> Vec<(f32, f32)> {
+        let mut out = Vec::new();
+        for cs in shapes {
+            if let egui::epaint::Shape::LineSegment { points, stroke } = &cs.shape {
+                let (r0, g0, b0, a0) = stroke.color.to_tuple();
+                let teal = a0 == 255 && r0 == 90 && g0 == 220 && b0 == 170;
+                let sel = a0 == 255 && r0 == 250 && g0 == 200 && b0 == 50;
+                if teal || sel {
+                    for p in points {
+                        if !out.iter().any(|(x, y): &(f32, f32)| (x - p.x).abs() < 0.5 && (y - p.y).abs() < 0.5) {
+                            out.push((p.x, p.y));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn v267_range_20rows_paint_equals_audio_and_domain_cap() {
+        // AC2+AC3: drag 20 keyboard rows UP from row 60: the committed
+        // endpoint is +2000 cents (NOT clamped near a minor third, NOT
+        // stretched to the +/-2400 model cap), the echo names G#5, and the
+        // painted trail endpoint lands 20 rows above the row-60 center
+        // within 1 px — a pixel per row-grid, a cent per cent.
+        let mut app = headless_app("v267deep");
+        let ctx = egui::Context::default();
+        crate::tune::set(12, 60);
+        let c = v267_note_rig(&mut app, &ctx, 11.0, 500.0);
+        let grid_x0 = c.min.x + 58.0;
+        let row_c = v267_row60_c(&c, 11.0, 500.0);
+        v267_zdrag(&mut app, &ctx, grid_x0, row_c, (160.0, -220.0));
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.expect("stroke committed a curve");
+            let end = *r.pat.note_bends[ci as usize].pts.last().unwrap(); let end = end.cents;
+            assert!(
+                (end - 2000.0).abs() < 60.0,
+                "20 rows of drag = +2000 cents of audio (got {end}; the retired 50c/px law read 220 px as the model cap 2400): {end}"
+            );
+        }
+        assert!(
+            app.status.contains("(G#5)") && app.status.contains("+2000"),
+            "release echo carries the pitch the drag LOOKS like: {}",
+            app.status
+        );
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let pts = v267_trail_points(&shapes);
+        let top = pts.iter().map(|(_, y)| *y).fold(f32::MAX, f32::min);
+        assert!(
+            (row_c - top - 20.0 * 11.0).abs() <= 1.0,
+            "trail endpoint sits ON row 80 (C4+20st = G#5): {} px above row-60 center, expected 220",
+            row_c - top
+        );
+        crate::tune::set(crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT);
+    }
+
+    #[test]
+    fn v267_range_down_max_lands_on_the_musical_domain() {
+        // The user's exact gesture: MAX the curve DOWN from C5. Visual max =
+        // musical max: 24 rows down is EXACTLY the +/-2400 domain cap (clamp
+        // keeps the stored value at the domain edge), and the painted body
+        // carries the bar 24 rows down — over the row its audio sounds at.
+        let mut app = headless_app("v267down");
+        let ctx = egui::Context::default();
+        crate::tune::set(12, 60);
+        let c = v267_note_rig(&mut app, &ctx, 11.0, 300.0);
+        let grid_x0 = c.min.x + 58.0;
+        let row_c = v267_row60_c(&c, 11.0, 300.0);
+        v267_zdrag(&mut app, &ctx, grid_x0, row_c, (160.0, 264.0)); // 24 rows down
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let ci = r.pat.notes[0].bend.expect("stroke committed a curve");
+            let nb = &r.pat.note_bends[ci as usize];
+            let endp = nb.pts.last().unwrap().cents;
+            assert!(
+                (endp + 2400.0).abs() < 1e-3,
+                "24 rows down = EXACTLY the -2400 musical domain edge (got {endp})"
+            );
+            assert!(
+                (nb.cents_at(1.0) + 2400.0).abs() < 1e-3,
+                "synth-evaluated endpoint == painted endpoint: {}",
+                nb.cents_at(1.0)
+            );
+        }
+        assert!(
+            app.status.contains("C2") && app.status.contains("-2400"),
+            "a 24-row-down curve SOUNDS and READS two octaves down: {}",
+            app.status
+        );
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let pts = v267_trail_points(&shapes);
+        let bot = pts.iter().map(|(_, y)| *y).fold(f32::MIN, f32::max);
+        assert!(
+            (bot - row_c - 24.0 * 11.0).abs() <= 1.0,
+            "trail endpoint lands ON the C3 row: {} px below center, expected 264",
+            bot - row_c
+        );
+        crate::tune::set(crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT);
+    }
+
+    #[test]
+    fn v267_trail_roundtrip_every_sample_within_one_cent() {
+        // v127-style roundtrip: EVERY sampled trail point, mapped back
+        // through the paint geometry ((row_c - y) * 100 / row_h), equals the
+        // synth-evaluated curve value at that time within +/-1 cent.
+        let mut app = headless_app("v267rt");
+        let ctx = egui::Context::default();
+        let c = v267_note_rig(&mut app, &ctx, 11.0, 300.0);
+        let grid_x0 = c.min.x + 58.0;
+        let row_c = v267_row60_c(&c, 11.0, 300.0);
+        let nb = {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.note_bends.push(crate::midipat::NoteBend::new(vec![
+                (0.0, 0.0),
+                (0.5, -1800.0),
+                (1.0, -900.0),
+            ]));
+            r.pat.notes[0].bend = Some(0);
+            r.pat.bake_bends();
+            r.pat.note_bends[0].clone()
+        };
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let pts = v267_trail_points(&shapes);
+        assert!(pts.len() >= 40, "trail sampled the note ({})", pts.len());
+        for (x, y) in &pts {
+            let t = ((x - grid_x0) / 160.0).clamp(0.0, 1.0);
+            let c_paint = (row_c - y) * 100.0 / 11.0;
+            let c_audio = nb.cents_at(t as f32);
+            assert!(
+                (c_paint - c_audio).abs() <= 1.0,
+                "painted sample at t={t:.3}: paint says {c_paint:+.1} c, audio says {c_audio:+.1} c (gap {} c — the retired law sat 5.5x off)",
+                (c_paint - c_audio).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn v267_row_identity_at_zoom22() {
+        // The law is zoom-INVARIANT: at row_h 22 the +/-2400 cap spans
+        // 24*22 = 528 px (not 2x-trail_half's 264), the dot for +100 c sits
+        // EXACTLY one row (22 px) up, and one row of Ctrl-snapped drag is
+        // EXACTLY +100 cents.
+        let mut app = headless_app("v267zoom");
+        let ctx = egui::Context::default();
+        let c = v267_note_rig(&mut app, &ctx, 22.0, 1165.5);
+        let grid_x0 = c.min.x + 58.0;
+        let row_c = v267_row60_c(&c, 22.0, 1165.5);
+        // Attach pts (0,0) -> (1,+100): the endpoint dot must paint exactly
+        // one row (22 px) above the row-60 center — the retired law drew it
+        // at 4.4 px, so this press would MIS-grab the dot and prove RED.
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.note_bends.push(crate::midipat::NoteBend::new(vec![
+                (0.0, 0.0),
+                (1.0, 100.0),
+            ]));
+            r.pat.notes[0].bend = Some(0);
+            r.pat.bake_bends();
+        }
+        frame(&mut app, &ctx, vec![]);
+        let dot = egui::pos2(grid_x0 + 160.0 - 2.0, row_c - 22.0);
+        let up = egui::pos2(dot.x, dot.y - 22.0); // one more row up
+        let ctrl = |on: bool| {
+            egui::Event::ModifiersChanged(if on {
+                egui::Modifiers::CTRL
+            } else {
+                egui::Modifiers::NONE
+            })
+        };
+        frame(&mut app, &ctx, vec![ctrl(true), moved(dot), btn(dot, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(up)]);
+        assert!(
+            app.status.contains("curve point") && app.status.contains("+200"),
+            "grab on the painted dot + one row of drag = +200 cents: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![moved(up), btn(up, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![ctrl(false)]);
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            let end = r.pat.note_bends[0].pts[1].cents;
+            assert!(
+                (end - 200.0).abs() < 1e-3,
+                "one row (22 px) of Ctrl-snapped drag = EXACTLY +200 c (1 row = 1 st at any zoom): got {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn v267_units_law_doc_is_the_amended_spec() {
+        // docs/SAMPLER-PITCH.md § 4 is law (card t_f6379199): the units law
+        // (row-grid identity, constant, range, inverse) must be IN the doc,
+        // and the retired trail_half constant must be GONE.
+        let doc = include_str!("../docs/SAMPLER-PITCH.md");
+        assert!(
+            doc.contains("px-per-cent = row_h / 100"),
+            "§ 4 carries the ONE-law constant"
+        );
+        assert!(
+            doc.contains("inverse `cents = (row_center_y - y) * 100 / row_h`"),
+            "§ 4 carries the inverse mapping"
+        );
+        assert!(
+            doc.contains("ONLY the musical domain (±`NB_MAX_CENTS` = ±2400 ¢)"),
+            "§ 4 carries the range bound"
+        );
+        assert!(
+            !doc.contains("trail_half = max(2·row_h, 24)"),
+            "the retired trail-band law must not survive in the doc"
+        );
+    }
+
     // ---- v170 (card t_3d0dfae8): child-track removal confirmation ----
     //
     // Full-stack pins drive the REAL mixer strip through frame(): the
