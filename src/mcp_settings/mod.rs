@@ -85,6 +85,8 @@ pub const LIVE: &[&str] = &[
     "auto_snap_on",
     "auto_snap_sub",
     "roll_vel_step",
+    "vel_view_lo",
+    "vel_view_hi",
     "project_dir",
     "dir_memo",
     "rack_collapsed",
@@ -201,6 +203,9 @@ fn meta(name: &str) -> Value {
         "gui_scale" => meta(Some("x UI zoom"), None, None, None), // float clamp 0.7..1.6 in domain_check
         "latency_ms" => meta(Some("ms"), Some(0), Some(1000), None), // save_config clamp
         "roll_vel_step" => meta(Some("velocity pts/tick"), Some(1), Some(32), None), // save clamp
+        // v266: lane view window; the pair normalizes at use (hi >= lo+1).
+        "vel_view_lo" => meta(Some("velocity lo"), Some(0), Some(126), None),
+        "vel_view_hi" => meta(Some("velocity hi"), Some(1), Some(127), None),
         "n_tracks" => meta(Some("tracks"), Some(1), Some(16), None), // Config doc
         "q_sub" | "snap_sub" | "auto_snap_sub" | "metro_sub" => {
             meta(Some("steps/beat"), None, None, Some(json!(subs)))
