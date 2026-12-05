@@ -538,28 +538,46 @@ extern "C" fn gui_draw(
     if gs.show_spec && !state.is_null() {
         let st = unsafe { &*(state as *mut ParametricEq) };
         let freq = |i: usize| F_LO * (F_HI / F_LO).powf(i as f32 / (NANALY - 1) as f32);
+        // v274 (card t_eeed80df): THE one bar-width law — a FIXED pixel
+        // pitch mirrored from the master spectrum (src/meter.rs
+        // SPEC_BAR_PITCH_PX / spec_bar_geometry; script effects are
+        // standalone so the law is mirrored here, and the app-side pin
+        // v274_eq_bars_mirror_width_law keeps the two in sync). Every
+        // bar is the same width at any graph size: n_bars =
+        // max(1, floor(gw / PITCH)), pitch = gw / n_bars; each band
+        // max-holds into the bar its center falls in (linear max = dB
+        // max — log10 is monotone). Bar = pitch − 1 px (1 px gap) —
+        // the master's language. The 240-band constant-Q MEASUREMENT
+        // is untouched (display-side aggregation only).
+        const BAR_PITCH: f32 = 3.0;
+        let n_bars = ((gw / BAR_PITCH).floor() as usize).max(1).min(1024);
+        let pitch = gw / n_bars as f32;
+        let bar_w = (pitch - 1.0).max(1.0);
         let layers: [(&[AtomicU32], f32, f32, f32); 2] = [
             (st.levels.as_slice(), 0.30f32, 0.85f32, 0.55f32),
             (st.levels_post.as_slice(), 1.00f32, 0.66f32, 0.25f32),
         ];
         for (levels, r, g, b) in layers {
+            let mut bar_max = [0.0f32; 1024];
             for i in 0..NANALY {
-                let lin = f32::from_bits(levels[i].load(Relaxed)) as f64;
-                let db = 20.0 * lin.max(1e-7).log10(); // −∞..0 dBFS-ish
+                let lin = f32::from_bits(levels[i].load(Relaxed));
+                let xc = f2x(freq(i), gw);
+                let j = ((xc / pitch).floor() as usize).min(n_bars - 1);
+                if lin > bar_max[j] {
+                    bar_max[j] = lin;
+                }
+            }
+            for j in 0..n_bars {
+                let db = 20.0 * (bar_max[j] as f64).max(1e-7).log10(); // −∞..0 dBFS-ish
                 // −90 dB -> 0 (no bar), 0 dB -> 1 (full height).
                 let up = ((db + 90.0) / 90.0).clamp(0.0, 1.0) as f32;
                 if up <= 0.004 {
                     continue;
                 }
-                // Bar spans from the midpoint to the previous band to the
-                // midpoint to the next band (edge bands clamp to the graph).
-                let f_lo = if i == 0 { F_LO } else { (freq(i - 1) * freq(i)).sqrt() };
-                let f_hi = if i + 1 == NANALY { F_HI } else { (freq(i) * freq(i + 1)).sqrt() };
-                let x0 = gx + f2x(f_lo, gw);
-                let x1 = gx + f2x(f_hi, gw);
+                let x0 = gx + j as f32 * pitch + 0.5;
                 let h = up * gph;
                 unsafe {
-                    (api.rect_filled)(c, x0 + 0.5, gy + gph - h, (x1 - x0 - 1.0).max(1.0), h, r, g, b, 0.45);
+                    (api.rect_filled)(c, x0, gy + gph - h, bar_w, h, r, g, b, 0.45);
                 }
             }
         }
