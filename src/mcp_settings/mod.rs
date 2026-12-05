@@ -87,6 +87,10 @@ pub const LIVE: &[&str] = &[
     "roll_vel_step",
     "vel_view_lo",
     "vel_view_hi",
+    // v268 (card t_91a42416): pitch-curve draw mode (0=continuous,
+    // 1=simple) — pure UI gate read at the next stroke commit, live is
+    // correct.
+    "nb_draw_mode",
     "project_dir",
     "dir_memo",
     "rack_collapsed",
@@ -206,6 +210,9 @@ fn meta(name: &str) -> Value {
         // v266: lane view window; the pair normalizes at use (hi >= lo+1).
         "vel_view_lo" => meta(Some("velocity lo"), Some(0), Some(126), None),
         "vel_view_hi" => meta(Some("velocity hi"), Some(1), Some(127), None),
+        // v268: pitch-curve draw mode — u8 enum (0=continuous, 1=simple);
+        // the int bounds ARE the domain (docs/SAMPLER-PITCH.md § 4).
+        "nb_draw_mode" => meta(Some("draw mode 0=cont 1=simple"), Some(0), Some(1), None),
         "n_tracks" => meta(Some("tracks"), Some(1), Some(16), None), // Config doc
         "q_sub" | "snap_sub" | "auto_snap_sub" | "metro_sub" => {
             meta(Some("steps/beat"), None, None, Some(json!(subs)))
