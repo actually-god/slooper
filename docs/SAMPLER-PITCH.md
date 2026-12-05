@@ -114,8 +114,26 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
 - **Draw**: hover/hold a note → `Z + drag` outward from the note body.
   The stroke starts at (note start, 0 ¢) and follows the pointer:
   x maps to time within the note (clamped to note length), y maps to
-  cents (note's row = 0 ¢). Release commits; the freehand stroke is
-  simplified to ≤16 control points (Ramer–Douglas–Peucker, ε ≈ 4 ¢).
+  cents (note's row = 0 ¢). Release commits through the deterministic
+  SMART FIT (v268, card t_91a42416): the FEWEST nodes such that the
+  curve reconstructed WITH per-node curvature stays within ε = 4 ¢ of
+  the drawn stroke, each node carrying the best curvature from the fit
+  ladder (0, ±0.25, ±0.5, ±0.75, ±1 — a superset of the `CURVE_TYPES`
+  presets; ties prefer the simplest shape). The error metric IS the
+  engine's shaped `cents_at` law, not a straight-line proxy, so the fit
+  optimizes the curve the synth actually plays. A node whose best
+  curvature is ≈0 stays UNSHAPED (straight strokes keep the v264
+  zero-extra-bytes wire), and the node count never exceeds
+  `NB_MAX_PTS` (16), so the engine's decimation never fires on a fitted
+  curve.
+- **Draw modes** (v268): the bottom strip family beside the type
+  selector toggles how a stroke commits — **continuous** = the smart-fit
+  multi-point curve above (the default; the pre-v268 commit behaviour
+  modulo the fit); **simple** = exactly ONE curve point: the stroke
+  becomes a single segment (start → one bend endpoint) carrying the
+  best-fit curvature, regardless of tolerance. The mode persists in the
+  app config (`nb_draw_mode`; old configs load continuous) and
+  switching modes NEVER touches stored curves.
 - **Land-on-target preserved**: the v52 "Z-drag from note A, release
   over note B" gesture survives as sugar — on release over B, the curve
   on A ends at `pitch(B) − pitch(A)` cents at A's end. (This makes
