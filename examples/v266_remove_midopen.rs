@@ -1,4 +1,4 @@
-// v265 (card t_f7c0d075) REPRO RIG — remove-while-opening at the loader seam.
+// v266 (card t_f7c0d075) REPRO RIG — remove-while-opening at the loader seam.
 //
 // Simulates the exact UI-thread sequence the user reported, in a small
 // dedicated process (vendor teardown can take the process down; the exit

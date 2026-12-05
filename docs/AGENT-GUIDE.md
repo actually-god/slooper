@@ -283,8 +283,8 @@ examples/       live dev probes run via `cargo run --example <name>`.
                   examples/edo_bend_spike  v164 hosted-plugin pitch-bend
                                   physics probe (EDO onset behavior)
                   examples/plugin_audit    all plugins audibly alive
-                  examples/v265_remove_midopen
-                                  v265 loader-seam repro rig: remove an FX
+                  examples/v266_remove_midopen
+                                  v266 loader-seam repro rig: remove an FX
                                   row while its plugin is still opening
                   examples/plugin_one      one plugin per child process
                   examples/plugin_sustain  long-note sustain host path
