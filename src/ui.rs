@@ -88001,12 +88001,12 @@ mod tests {
         let doc = include_str!("../docs/AGENT-GUIDE.md");
         let needles = [
             concat!("Paint-tier law", " (`paint_tier_ms`"),
-            concat!("PAINT_MS_ACTIVE 20 ms (~50 fps) ALWAYS"),
-            concat!("PAINT_MS_BG 50 ms (~20 fps)"),
-            concat!("PAINT_MS_IDLE 1000 ms (v251 CPU goal)"),
-            concat!("v251 semantics: active -> 20 ms, else 1000 ms"),
-            concat!("card t_b00ed840"),
-            concat!("byte-identical to v257"),
+            "PAINT_MS_ACTIVE 20 ms (~50 fps) ALWAYS",
+            "PAINT_MS_BG 50 ms (~20 fps)",
+            "PAINT_MS_IDLE 1000 ms (v251 CPU goal)",
+            "v251 semantics: active -> 20 ms, else 1000 ms",
+            "card t_b00ed840",
+            "byte-identical to v257",
         ];
         for needle in needles {
             assert!(
