@@ -549,6 +549,9 @@ fn container_style(embedded: bool, probe: bool) -> WINDOW_STYLE {
 /// `WS_CHILD` at the parent's client origin — slooper's egui chrome is its
 /// title bar — otherwise it is the W8a top-level. Probe mode never adds
 /// `WS_VISIBLE` in either mode (the never-shown probe container).
+/// v270: test/probe-only now — the production open paths call
+/// [`create_container_at`] with the parent captured at open time.
+#[cfg(test)]
 unsafe fn create_container(title: &str, size: (i32, i32)) -> Result<HWND, String> {
     create_container_at(title, size, embed_parent())
 }
@@ -1221,12 +1224,13 @@ pub fn open_editor(
     let s2 = shared.clone();
     // v270 (card t_36d000e8): the embed parent is read ON the GUI lane
     // at open time — the caller's `set_embed_parent` wrap is strictly
-    // ordered around this call — and CAPTURED into the job: with the
-    // blocking wait gone, that wait WAS the W8b happens-before edge.
-    // Creation (container window + effEditOpen) is queued on the GUI
-    // thread and never awaited; the shared flags carry the verdict
-    // (same shape as the CLAP async twin).
-    let parent = embed_parent();
+    // ordered around this call — and CAPTURED into the job as a raw
+    // handle value (HWND is not Send; the job rebuilds it on the GUI
+    // thread). With the blocking wait gone, that wait WAS the W8b
+    // happens-before edge. Creation (container window + effEditOpen) is
+    // queued on the GUI thread and never awaited; the shared flags carry
+    // the verdict (same shape as the CLAP async twin).
+    let parent = embed_parent().map(|h| h.0 as usize);
     crate::vsthost::post(move || {
         REG.with(|reg| {
             // SAFETY: runs on the GUI thread, the sole owner of all
@@ -1327,8 +1331,13 @@ unsafe fn make_editor(
     shared: Shared,
     cells: Arc<crate::vsthost::VstParams>,
     ncell: usize,
-    parent: Option<HWND>,
+    parent: Option<usize>,
 ) -> Option<Editor> {
+    // v270: the embed parent crosses the thread boundary as a raw
+    // handle value (HWND is not Send — the EMBED_PARENT global and
+    // `shared.hwnd` use the same usize representation) and is rebuilt
+    // here, on the GUI thread, inside the job.
+    let parent = parent.map(|h| HWND(h as *mut c_void));
     let dbg = std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some();
     // (bisect) fixed seed size, same constant as the X twin.
     let (w0, h0) = (640i32, 420i32);
@@ -1682,10 +1691,10 @@ pub fn open_vst3_editor(
     let path_h = path.to_string();
     let path_j = path.to_string();
     let s2 = shared.clone();
-    // v270 (card t_36d000e8): embed parent captured at open time (see
-    // `open_editor`); the shadow instantiation + creation is queued,
-    // never awaited.
-    let parent = embed_parent();
+    // v270 (card t_36d000e8): embed parent captured at open time as a
+    // raw handle value (see `open_editor`); the shadow instantiation +
+    // creation is queued, never awaited.
+    let parent = embed_parent().map(|h| h.0 as usize);
     crate::vsthost::post(move || {
         REG3.with(|reg| {
             // SAFETY: runs on the GUI thread, the sole owner of all
@@ -1819,8 +1828,11 @@ unsafe fn make_editor3(
     writable: Vec<bool>,
     params: Arc<crate::vsthost::VstParams>,
     shared: Shared,
-    parent: Option<HWND>,
+    parent: Option<usize>,
 ) -> Option<Editor3> {
+    // v270: usize-carried embed parent, rebuilt on the GUI thread (see
+    // `make_editor` — HWND is not Send).
+    let parent = parent.map(|h| HWND(h as *mut c_void));
     let dbg = std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some();
     // Shadow instantiation runs under the process-wide loader lock, on
     // the GUI thread — the same discipline as every other plugin load.
@@ -2362,8 +2374,11 @@ struct EditorClap {
 unsafe fn make_editor_clap(
     req: crate::vstedit::ClapEditorReq,
     shared: Shared,
-    parent: Option<HWND>,
+    parent: Option<usize>,
 ) -> Option<EditorClap> {
+    // v270: usize-carried embed parent, rebuilt on the owner thread (see
+    // `make_editor` — HWND is not Send).
+    let parent = parent.map(|h| HWND(h as *mut c_void));
     let dbg = std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some();
     let title = req.title.clone();
     // v270: the parent was captured at open time (same race class as the
@@ -2684,10 +2699,11 @@ pub(crate) fn open_clap_editor(req: crate::vstedit::ClapEditorReq) -> Result<Edi
     let path_h = req.path.clone();
     let shared_b = shared.clone();
     // v270 (card t_36d000e8): the embed parent is captured HERE, on the
-    // GUI lane inside the caller's wrap — the v266 job used to read the
-    // global at job-run time, which races the `set_embed_parent(0)`
-    // clear now that the wait is gone.
-    let parent = embed_parent();
+    // GUI lane inside the caller's wrap — as a raw handle value (HWND is
+    // not Send). The v266 job used to read the global at job-run time,
+    // which races the `set_embed_parent(0)` clear now that the wait
+    // is gone.
+    let parent = embed_parent().map(|h| h.0 as usize);
     // v266 twin: the plugin-side handshake runs as a job on the clap-gui
     // owner thread; failures land in the shared flags, handle unchanged.
     crate::claphost::clap_post(move || {
