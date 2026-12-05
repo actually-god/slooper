@@ -4531,6 +4531,20 @@ impl App {
     /// to the audio engine. Also seeds each row's slider values from the
     /// descriptors (stored values win, clamped to range).
     fn rebuild_fx(&mut self, i: usize) {
+        self.rebuild_fx_inner(i, true);
+    }
+
+    /// v270 (card t_36d000e8): republish a track's chain after an async
+    /// open landed WITHOUT re-arming the lazy open. A row whose load
+    /// FAILED (entry still None, open_rx consumed) must not be re-queued
+    /// by the republish — the pre-fix shape spun the loader at frame
+    /// rate: fail -> republish -> re-queue -> fail ... (790 dlopen
+    /// attempts in a 15 s pump on the Windows CI fixture failure).
+    fn republish_fx(&mut self, i: usize) {
+        self.rebuild_fx_inner(i, false);
+    }
+
+    fn rebuild_fx_inner(&mut self, i: usize, queue_lazy_opens: bool) {
         // The editor window edits one specific live instance; a chain
         // rebuild replaces that instance, so the window must not outlive it.
         if self.fx_editor.as_ref().is_some_and(|ed| ed.loop_i == i) {
@@ -4577,7 +4591,7 @@ impl App {
                     path,
                     kind,
                     plugin_id,
-                    name,
+                    name: _, // v270: the error echo moved to poll_vst_opens
                     params,
                     entry,
                     open_rx,
@@ -4590,7 +4604,7 @@ impl App {
                     // folder rescan dropped a failed load). v16: rows with
                     // a live `open_rx` are loading on the plugin thread —
                     // never block the UI thread on them.
-                    if entry.is_none() && open_rx.is_none() {
+                    if queue_lazy_opens && entry.is_none() && open_rx.is_none() {
                         let p = std::path::Path::new(path);
                         if p.is_file() || p.is_dir() {
                             // v23: the row's persisted chunk travels as a
@@ -4615,19 +4629,26 @@ impl App {
                                 }),
                                 _ => None,
                             };
-                            match crate::vsthost::open_pid(
+                            // v270 (card t_36d000e8): the lazy open NEVER
+                            // blocks the GUI lane. This used to run the sync
+                            // `open_pid` right here — Evt::Ready's restore
+                            // rebuild opened EVERY restored row on the GUI
+                            // lane (the reported 5-10 s dead app: CLAP
+                            // handshake or VST3 dlopen+initialize per row).
+                            // Queue it on the plugin thread exactly like
+                            // `add_fx_plugin`; `poll_vst_opens` lands the
+                            // entry (or the honest error into `vst_note`)
+                            // and republishes. The row paints the loading
+                            // state meanwhile; a file that vanished keeps
+                            // the "× not loaded" paint (no channel).
+                            *open_rx = Some(crate::vsthost::open_async_pid(
                                 p,
                                 *kind,
                                 plugin_id.as_deref(),
                                 sr,
                                 Some(params),
                                 patch.as_ref(),
-                            ) {
-                                Ok(load) => *entry = Some(load.entry),
-                                Err(err) => {
-                                    self.vst_note = format!("{name}: {err}");
-                                }
-                            }
+                            ));
                         }
                     }
                     match entry {
@@ -4874,9 +4895,11 @@ impl App {
     ) -> Result<crate::vstedit::EditorWindow, String> {
         // W8b: in embed mode (Windows only — `embed_hwnd` never becomes
         // Some anywhere else) the container is born as a child of the main
-        // window, BOTH generations alike. The seam is ordered: the GUI
-        // thread reads the parent inside `on_gui_thread`, which this
-        // caller blocks on, so the wrap can only ever cover THIS open.
+        // window, BOTH generations alike. The seam is ordered: v270 — the
+        // open paths CAPTURE the parent on this lane at call time (the
+        // wrap is strictly ordered around the call) and carry it into the
+        // queued creation job, so the wrap can only ever cover THIS open
+        // (the blocking wait that used to provide the edge is gone).
         let parent = if self.embed_wanted() {
             self.embed_hwnd
         } else {
@@ -6024,7 +6047,9 @@ impl App {
             }
         }
         for i in finished {
-            self.rebuild_fx(i);
+            // v270: republish WITHOUT re-arming the lazy open — a failed
+            // row must stay failed (the spin wall), a landed row republishes.
+            self.republish_fx(i);
             self.save_config();
             changed = true;
             // v0.10 standard, now applied on completion: a freshly added
@@ -43947,6 +43972,427 @@ mod tests {
         drop(editors);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // =============== v270 headless-load pins (UI) ===================
+    // (card t_36d000e8: the initial VST/CLAP load must NEVER freeze the
+    // GUI. The add path already returned immediately (v16 pin above);
+    // what still blocked the GUI lane was (a) the RESTORE / lazy-open
+    // path — Evt::Ready -> rebuild_fx opened every restored row through
+    // the SYNCHRONOUS open_pid — and (b) the VST2/VST3 editor-open tail
+    // (the blocking on_gui_thread wait). The law: every instantiation and
+    // editor creation is QUEUED on the plugin thread; the GUI lane only
+    // polls the verdict (wake::ping + poll_vst_opens).)
+
+    /// v270 helper: the committed slow-init fixture (always present —
+    /// unlike the v16 env pins there is no skip path).
+    fn v270_fixture(rel: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v270")
+            .join(rel)
+    }
+
+    /// v270: the CLAP slow fixture is platform-shaped — the ELF `.clap`
+    /// on the unix lane, the PE `.clap` twin on Windows (libloading wraps
+    /// LoadLibraryExW there; both are committed binaries, CI never
+    /// rebuilds — v66/w6 doctrine). Same C source, same `clap_entry`
+    /// export, same `SLOOPER_V270_DELAY_MS` gate.
+    fn v270_fixture_clap() -> std::path::PathBuf {
+        if cfg!(windows) {
+            v270_fixture("v270-slow-win.clap")
+        } else {
+            v270_fixture("v270-slow.clap")
+        }
+    }
+
+    /// v270 helper: pump frame()+logic() until `done` (or the budget
+    /// expires) and report the WORST single frame duration — the
+    /// "the GUI lane stayed live during the load" measurement.
+    fn v270_pump_until(
+        app: &mut App,
+        ctx: &egui::Context,
+        budget: std::time::Duration,
+        done: impl Fn(&App) -> bool,
+    ) -> (bool, std::time::Duration) {
+        let t0 = std::time::Instant::now();
+        let mut worst = std::time::Duration::ZERO;
+        loop {
+            if done(app) {
+                return (true, worst);
+            }
+            if t0.elapsed() >= budget {
+                return (false, worst);
+            }
+            let ft = std::time::Instant::now();
+            frame(app, ctx, vec![]);
+            logic_tick(app);
+            worst = worst.max(ft.elapsed());
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+
+    /// v270 AC-1/AC-2 (CLAP): a RESTORED chain row — the exact shape
+    /// `chain_row_from_save` produces (entry AND open_rx both None; the
+    /// config never persists the channel) — must load ASYNC. Pre-fix this
+    /// was the reported freeze: Evt::Ready -> rebuild_fx ran the blocking
+    /// `open_pid` ON the GUI lane (CLAP: the whole handshake under
+    /// clap_call), seconds of dead app per plugin. The law: rebuild_fx
+    /// returns in <100 ms, the row shows the loading state, and the entry
+    /// lands via poll_vst_opens with the frame loop never stalling.
+    #[test]
+    fn v270_restore_row_loads_async_clap() {
+        std::env::set_var("SLOOPER_V270_DELAY_MS", "600");
+        let fixture = v270_fixture_clap();
+        let mut app = headless_app("v270restclap");
+        app.fx_rows[0].push(ChainRow::Vst {
+            path: fixture.display().to_string(),
+            kind: crate::vsthost::VstKind::Clap,
+            plugin_id: Some("com.slooper.fixture-slow-v270".into()),
+            name: "V270 Slow CLAP".into(),
+            params: Vec::new(),
+            entry: None,
+            open_rx: None,
+            state: None,
+            program: None,
+            bypass: false,
+            sc_srcs: 0,
+        });
+        let t0 = std::time::Instant::now();
+        app.rebuild_fx(0);
+        let dt = t0.elapsed();
+        assert!(
+            dt < std::time::Duration::from_millis(100),
+            "rebuild_fx blocked the GUI lane for {dt:?} on a restored slow row — \
+             the lazy open must queue on the plugin thread (v270 law, card t_36d000e8)"
+        );
+        match &app.fx_rows[0][0] {
+            ChainRow::Vst {
+                entry: None,
+                open_rx: Some(_),
+                ..
+            } => {}
+            _ => panic!("the row must be in the loading state right after rebuild_fx"),
+        }
+        let ctx = egui::Context::default();
+        let (landed, worst) = v270_pump_until(
+            &mut app,
+            &ctx,
+            std::time::Duration::from_secs(15),
+            |a| {
+                matches!(
+                    &a.fx_rows[0][0],
+                    ChainRow::Vst {
+                        entry: Some(_),
+                        ..
+                    }
+                )
+            },
+        );
+        assert!(landed, "the async restore load must land via poll_vst_opens");
+        assert!(
+            worst < std::time::Duration::from_millis(100),
+            "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
+        );
+        std::env::remove_var("SLOOPER_V270_DELAY_MS");
+        drop(app);
+    }
+
+    /// v270 AC-1/AC-2 (VST3 twin): the same law on the VST backend —
+    /// pre-fix the restore path blocked the GUI lane on `on_gui_thread`
+    /// for the whole dlopen+initialize (the fixture sleeps in
+    /// IComponent::initialize).
+    #[test]
+    fn v270_restore_row_loads_async_vst3() {
+        std::env::set_var("SLOOPER_V270_DELAY_MS", "600");
+        let file = if cfg!(windows) {
+            "v270-slow-vst3.dll"
+        } else {
+            "v270-slow-vst3.so"
+        };
+        let fixture = v270_fixture(file);
+        let mut app = headless_app("v270restvst3");
+        app.fx_rows[0].push(ChainRow::Vst {
+            path: fixture.display().to_string(),
+            kind: crate::vsthost::VstKind::V3,
+            plugin_id: None,
+            name: "V270Slow".into(),
+            params: Vec::new(),
+            entry: None,
+            open_rx: None,
+            state: None,
+            program: None,
+            bypass: false,
+            sc_srcs: 0,
+        });
+        let t0 = std::time::Instant::now();
+        app.rebuild_fx(0);
+        let dt = t0.elapsed();
+        assert!(
+            dt < std::time::Duration::from_millis(100),
+            "rebuild_fx blocked the GUI lane for {dt:?} on a restored slow VST3 row — \
+             the lazy open must queue on the plugin thread (v270 law, card t_36d000e8)"
+        );
+        match &app.fx_rows[0][0] {
+            ChainRow::Vst {
+                entry: None,
+                open_rx: Some(_),
+                ..
+            } => {}
+            _ => panic!("the row must be in the loading state right after rebuild_fx"),
+        }
+        let ctx = egui::Context::default();
+        let (landed, worst) = v270_pump_until(
+            &mut app,
+            &ctx,
+            std::time::Duration::from_secs(15),
+            |a| {
+                matches!(
+                    &a.fx_rows[0][0],
+                    ChainRow::Vst {
+                        entry: Some(_),
+                        ..
+                    }
+                )
+            },
+        );
+        assert!(landed, "the async restore load must land via poll_vst_opens");
+        assert!(
+            worst < std::time::Duration::from_millis(100),
+            "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
+        );
+        std::env::remove_var("SLOOPER_V270_DELAY_MS");
+        drop(app);
+    }
+
+    /// v270 AC-1 (add path, strengthened): chain-adding the SLOW fixture
+    /// returns control to the GUI lane in <100 ms, the window KEEPS
+    /// PAINTING while dlopen/init proceeds on the plugin thread (worst
+    /// frame bounded), and the verdict lands through the wake-ping frame
+    /// loop with the row transitioning loading -> ready.
+    #[test]
+    fn v270_add_slow_returns_immediately_keeps_painting() {
+        std::env::set_var("SLOOPER_V270_DELAY_MS", "600");
+        let fixture = v270_fixture_clap();
+        let mut app = headless_app("v270addslow");
+        let e = crate::vsthost::VstEntry {
+            path: fixture,
+            kind: crate::vsthost::VstKind::Clap,
+            name: "V270 Slow CLAP".into(),
+            vendor: "slooper".into(),
+            instrument: false,
+            plugin_id: Some("com.slooper.fixture-slow-v270".into()),
+            error: None,
+        };
+        let t0 = std::time::Instant::now();
+        app.add_fx_plugin(0, &e);
+        let dt = t0.elapsed();
+        assert!(
+            dt < std::time::Duration::from_millis(100),
+            "add_fx_plugin blocked the GUI lane for {dt:?}"
+        );
+        assert!(
+            matches!(
+                &app.fx_rows[0][0],
+                ChainRow::Vst {
+                    entry: None,
+                    open_rx: Some(_),
+                    ..
+                }
+            ),
+            "the added row must be loading right after the click"
+        );
+        let ctx = egui::Context::default();
+        let (landed, worst) = v270_pump_until(
+            &mut app,
+            &ctx,
+            std::time::Duration::from_secs(15),
+            |a| {
+                matches!(
+                    &a.fx_rows[0][0],
+                    ChainRow::Vst {
+                        entry: Some(_),
+                        ..
+                    }
+                )
+            },
+        );
+        assert!(landed, "the add must land via poll_vst_opens + wake::ping");
+        assert!(
+            worst < std::time::Duration::from_millis(100),
+            "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
+        );
+        std::env::remove_var("SLOOPER_V270_DELAY_MS");
+        drop(app);
+    }
+
+    /// v270 spin wall (card t_36d000e8 — found by the Windows CI fixture
+    /// failure): a load that FAILS must land ONCE and stay failed. The
+    /// pre-fix completion republish re-armed the lazy open for the
+    /// entry=None/open_rx=None row, spinning the loader at frame rate
+    /// (fail -> republish -> re-queue -> fail; 790 dlopen attempts in a
+    /// 15 s pump). Junk bytes are a file that EXISTS but never loads:
+    /// the honest "× not loaded" row, zero retries.
+    #[test]
+    fn v270_failed_load_lands_once_no_retry_spin() {
+        let dir = std::env::temp_dir().join(format!("slooper-v270-spin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let junk = dir.join("junk.clap");
+        std::fs::write(&junk, b"definitely not a plugin library").unwrap();
+        let mut app = headless_app("v270spin");
+        app.fx_rows[0].push(ChainRow::Vst {
+            path: junk.display().to_string(),
+            kind: crate::vsthost::VstKind::Clap,
+            plugin_id: None,
+            name: "V270 Junk".into(),
+            params: Vec::new(),
+            entry: None,
+            open_rx: None,
+            state: None,
+            program: None,
+            bypass: false,
+            sc_srcs: 0,
+        });
+        app.rebuild_fx(0);
+        let ctx = egui::Context::default();
+        // The failure lands when the row is back at entry=None/open_rx=None
+        // (the loading state carries open_rx=Some). With the spin bug the
+        // republish re-arms inside the SAME poll, so this state never
+        // stabilizes and the budget expires red.
+        let (landed, _) = v270_pump_until(
+            &mut app,
+            &ctx,
+            std::time::Duration::from_secs(10),
+            |a| {
+                matches!(
+                    &a.fx_rows[0][0],
+                    ChainRow::Vst {
+                        entry: None,
+                        open_rx: None,
+                        ..
+                    }
+                )
+            },
+        );
+        assert!(
+            landed,
+            "the failed load must land once and stay landed — the \
+             completion republish re-armed the lazy open (spin wall)"
+        );
+        // 30 more frames: no late retry may re-arm the row.
+        for _ in 0..30 {
+            frame(&mut app, &ctx, vec![]);
+            logic_tick(&mut app);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        match &app.fx_rows[0][0] {
+            ChainRow::Vst {
+                entry: None,
+                open_rx: None,
+                ..
+            } => {}
+            _ => panic!("the failed row must STAY failed — no retry spin"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        drop(app);
+    }
+
+    /// v270 AC-3 (source law): the GUI-lane paths must not carry a
+    /// BLOCKING plugin open. rebuild_fx: `open_async_pid` only, never the
+    /// sync `open_pid`. vstedit x11+win32 `open_editor`/`open_vst3_editor`:
+    /// `post` to the plugin GUI thread, never the blocking `on_gui_thread`
+    /// wait (the CLAP twins already ship the async `clap_post` shape).
+    /// Comment-skipping active-call scan (v12e trap: a needle inside a
+    /// comment passes a plain contains-pin vacuously).
+    #[test]
+    fn v270_no_blocking_open_on_gui_lane() {
+        fn active(src: &str, needle: &str) -> bool {
+            src.lines().any(|l| {
+                let t = l.trim_start();
+                l.contains(needle) && !t.starts_with("//") && !t.starts_with("///")
+            })
+        }
+        fn body<'a>(src: &'a str, from: &str, to: &str) -> &'a str {
+            let s = src
+                .find(from)
+                .unwrap_or_else(|| panic!("anchor {from:?} missing"));
+            let e = src[s..].find(to).map(|i| s + i).unwrap_or(src.len());
+            &src[s..e]
+        }
+        let ui = std::fs::read_to_string("src/ui.rs").expect("src/ui.rs readable");
+        let rebuild = body(&ui, "fn rebuild_fx(&mut self, i: usize)", "fn add_fx_script");
+        assert!(
+            !active(rebuild, "crate::vsthost::open_pid("),
+            "rebuild_fx still calls the BLOCKING open_pid — the restore freeze (card t_36d000e8)"
+        );
+        assert!(
+            active(rebuild, "crate::vsthost::open_async_pid("),
+            "rebuild_fx must queue lazy opens through open_async_pid"
+        );
+        for twin in ["src/vstedit/x11.rs", "src/vstedit/win32.rs"] {
+            let src = std::fs::read_to_string(twin).expect("vstedit twin readable");
+            for open_fn in ["pub fn open_editor(", "pub fn open_vst3_editor("] {
+                let b = body(&src, open_fn, "\nthread_local!");
+                assert!(
+                    !active(b, "crate::vsthost::on_gui_thread("),
+                    "{twin} {open_fn} still BLOCKS the caller on on_gui_thread — \
+                     the editor-open tail must be queued (v270 law)"
+                );
+                assert!(
+                    active(b, "crate::vsthost::post("),
+                    "{twin} {open_fn} must post the creation job to the plugin GUI thread"
+                );
+            }
+        }
+    }
+
+    /// v270 AC-2 (engine-side law wall): a loading row publishes a
+    /// PASSTHROUGH slot — the RT/sounder lane never sees a half-built
+    /// plugin (headless-first ordering is legal in the chain-row state
+    /// machine: the entry lands, THEN the slot republishes). Green by
+    /// design pre-fix (a regression wall, not a reddener).
+    #[test]
+    fn v270_loading_row_publishes_passthrough() {
+        let mut app = headless_app("v270passthru");
+        let (tx, rx) = std::sync::mpsc::channel::<
+            Result<std::sync::Arc<dyn crate::vsthost::StageEntry>, String>,
+        >();
+        app.fx_rows[0].push(ChainRow::Vst {
+            path: "/nonexistent/v270.clap".into(),
+            kind: crate::vsthost::VstKind::Clap,
+            plugin_id: None,
+            name: "v270 passthrough".into(),
+            params: Vec::new(),
+            entry: None,
+            open_rx: Some(rx),
+            state: None,
+            program: None,
+            bypass: false,
+            sc_srcs: 0,
+        });
+        app.rebuild_fx(0);
+        assert_eq!(app.fx_live[0].len(), 1, "row/instance alignment is kept");
+        assert!(
+            app.fx_live[0][0].is_none(),
+            "a loading row must publish a passthrough slot — the engine never sees a half-built plugin"
+        );
+        drop(tx);
+        drop(app);
+    }
+
+    /// v270 AC (docs law): the PLUGINS.md host rules carry the
+    /// no-blocking-wait law — the design doc and the pins must not
+    /// drift apart.
+    #[test]
+    fn v270_docs_law_gui_lane_never_waits() {
+        let docs = include_str!("../docs/PLUGINS.md");
+        assert!(
+            docs.contains("The GUI lane never WAITS on a plugin open"),
+            "docs/PLUGINS.md lost the v270 no-blocking-wait law"
+        );
+        assert!(
+            docs.contains("poll_vst_opens"),
+            "the law must name the landing mechanism (poll_vst_opens + wake::ping)"
+        );
     }
 
     // ================= v0.7 acceptance-criteria pins ======================
