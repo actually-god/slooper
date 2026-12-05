@@ -220,10 +220,10 @@ pub struct Project {
     /// Save writes every track explicitly, so round-trip is byte-stable.
     #[serde(default)]
     pub track_routes: Vec<Vec<u8>>,
-    /// v271 (card t_caf1b643, docs/MIXER-ROUTING.md § 13): the MASTER
+    /// v272 (card t_caf1b643, docs/MIXER-ROUTING.md § 13): the MASTER
     /// channel's own chain — the bus every track routed to MASTER feeds
-    /// post-FX (§ 13.1). Absent (every pre-v271 file) = empty chain =
-    /// bit-exact legacy migration (§ 13.4). v271 law: SCRIPT slots
+    /// post-FX (§ 13.1). Absent (every pre-v272 file) = empty chain =
+    /// bit-exact legacy migration (§ 13.4). v272 law: SCRIPT slots
     /// only; a Vst row (a future format) is skipped on load with an
     /// honest status echo. Save writes the field always, so the
     /// round-trip is byte-stable.
@@ -931,15 +931,15 @@ mod tests {
             .contains("\"clip_xf\":1"));
     }
 
-    /// v271 (card t_caf1b643, docs/MIXER-ROUTING.md § 13.4): the master
-    /// channel's chain is an ADDITIVE key — a pre-v271 file (no
+    /// v272 (card t_caf1b643, docs/MIXER-ROUTING.md § 13.4): the master
+    /// channel's chain is an ADDITIVE key — a pre-v272 file (no
     /// `master_chain`) loads with the EMPTY chain (the bit-exact legacy
     /// migration: the engine's master stage skips on empty, so the audio
     /// is untouched); an explicit chain round-trips through the file
     /// bytes. VERSION stays 3 — field defaults, not version gates, are
     /// this repo's compatibility law (the track_routes precedent).
     #[test]
-    fn v271_master_chain_roundtrip_and_legacy_default() {
+    fn v272_master_chain_roundtrip_and_legacy_default() {
         // Legacy file: drop the field from the JSON tree (the v219
         // precedent — string surgery would dangle a comma).
         let pr = sample();
@@ -951,9 +951,9 @@ mod tests {
         let back: Project = serde_json::from_str(&legacy).unwrap();
         assert!(
             back.master_chain.is_empty(),
-            "a pre-v271 file loads with the EMPTY master chain (§ 13.4)"
+            "a pre-v272 file loads with the EMPTY master chain (§ 13.4)"
         );
-        // Explicit rows round-trip (script form — the v271 master law).
+        // Explicit rows round-trip (script form — the v272 master law).
         let mut pr2 = sample();
         pr2.master_chain = vec![crate::config::ChainSave::Fx {
             stem: "parametric_eq".into(),
