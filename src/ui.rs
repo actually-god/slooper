@@ -4531,6 +4531,20 @@ impl App {
     /// to the audio engine. Also seeds each row's slider values from the
     /// descriptors (stored values win, clamped to range).
     fn rebuild_fx(&mut self, i: usize) {
+        self.rebuild_fx_inner(i, true);
+    }
+
+    /// v270 (card t_36d000e8): republish a track's chain after an async
+    /// open landed WITHOUT re-arming the lazy open. A row whose load
+    /// FAILED (entry still None, open_rx consumed) must not be re-queued
+    /// by the republish — the pre-fix shape spun the loader at frame
+    /// rate: fail -> republish -> re-queue -> fail ... (790 dlopen
+    /// attempts in a 15 s pump on the Windows CI fixture failure).
+    fn republish_fx(&mut self, i: usize) {
+        self.rebuild_fx_inner(i, false);
+    }
+
+    fn rebuild_fx_inner(&mut self, i: usize, queue_lazy_opens: bool) {
         // The editor window edits one specific live instance; a chain
         // rebuild replaces that instance, so the window must not outlive it.
         if self.fx_editor.as_ref().is_some_and(|ed| ed.loop_i == i) {
@@ -4590,7 +4604,7 @@ impl App {
                     // folder rescan dropped a failed load). v16: rows with
                     // a live `open_rx` are loading on the plugin thread —
                     // never block the UI thread on them.
-                    if entry.is_none() && open_rx.is_none() {
+                    if queue_lazy_opens && entry.is_none() && open_rx.is_none() {
                         let p = std::path::Path::new(path);
                         if p.is_file() || p.is_dir() {
                             // v23: the row's persisted chunk travels as a
@@ -6033,7 +6047,9 @@ impl App {
             }
         }
         for i in finished {
-            self.rebuild_fx(i);
+            // v270: republish WITHOUT re-arming the lazy open — a failed
+            // row must stay failed (the spin wall), a landed row republishes.
+            self.republish_fx(i);
             self.save_config();
             changed = true;
             // v0.10 standard, now applied on completion: a freshly added
@@ -43976,6 +43992,19 @@ mod tests {
             .join(rel)
     }
 
+    /// v270: the CLAP slow fixture is platform-shaped — the ELF `.clap`
+    /// on the unix lane, the PE `.clap` twin on Windows (libloading wraps
+    /// LoadLibraryExW there; both are committed binaries, CI never
+    /// rebuilds — v66/w6 doctrine). Same C source, same `clap_entry`
+    /// export, same `SLOOPER_V270_DELAY_MS` gate.
+    fn v270_fixture_clap() -> std::path::PathBuf {
+        if cfg!(windows) {
+            v270_fixture("v270-slow-win.clap")
+        } else {
+            v270_fixture("v270-slow.clap")
+        }
+    }
+
     /// v270 helper: pump frame()+logic() until `done` (or the budget
     /// expires) and report the WORST single frame duration — the
     /// "the GUI lane stayed live during the load" measurement.
@@ -44013,7 +44042,7 @@ mod tests {
     #[test]
     fn v270_restore_row_loads_async_clap() {
         std::env::set_var("SLOOPER_V270_DELAY_MS", "600");
-        let fixture = v270_fixture("v270-slow.clap");
+        let fixture = v270_fixture_clap();
         let mut app = headless_app("v270restclap");
         app.fx_rows[0].push(ChainRow::Vst {
             path: fixture.display().to_string(),
@@ -44143,7 +44172,7 @@ mod tests {
     #[test]
     fn v270_add_slow_returns_immediately_keeps_painting() {
         std::env::set_var("SLOOPER_V270_DELAY_MS", "600");
-        let fixture = v270_fixture("v270-slow.clap");
+        let fixture = v270_fixture_clap();
         let mut app = headless_app("v270addslow");
         let e = crate::vsthost::VstEntry {
             path: fixture,
@@ -44193,6 +44222,77 @@ mod tests {
             "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
         );
         std::env::remove_var("SLOOPER_V270_DELAY_MS");
+        drop(app);
+    }
+
+    /// v270 spin wall (card t_36d000e8 — found by the Windows CI fixture
+    /// failure): a load that FAILS must land ONCE and stay failed. The
+    /// pre-fix completion republish re-armed the lazy open for the
+    /// entry=None/open_rx=None row, spinning the loader at frame rate
+    /// (fail -> republish -> re-queue -> fail; 790 dlopen attempts in a
+    /// 15 s pump). Junk bytes are a file that EXISTS but never loads:
+    /// the honest "× not loaded" row, zero retries.
+    #[test]
+    fn v270_failed_load_lands_once_no_retry_spin() {
+        let dir = std::env::temp_dir().join(format!("slooper-v270-spin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let junk = dir.join("junk.clap");
+        std::fs::write(&junk, b"definitely not a plugin library").unwrap();
+        let mut app = headless_app("v270spin");
+        app.fx_rows[0].push(ChainRow::Vst {
+            path: junk.display().to_string(),
+            kind: crate::vsthost::VstKind::Clap,
+            plugin_id: None,
+            name: "V270 Junk".into(),
+            params: Vec::new(),
+            entry: None,
+            open_rx: None,
+            state: None,
+            program: None,
+            bypass: false,
+            sc_srcs: 0,
+        });
+        app.rebuild_fx(0);
+        let ctx = egui::Context::default();
+        // The failure lands when the row is back at entry=None/open_rx=None
+        // (the loading state carries open_rx=Some). With the spin bug the
+        // republish re-arms inside the SAME poll, so this state never
+        // stabilizes and the budget expires red.
+        let (landed, _) = v270_pump_until(
+            &mut app,
+            &ctx,
+            std::time::Duration::from_secs(10),
+            |a| {
+                matches!(
+                    &a.fx_rows[0][0],
+                    ChainRow::Vst {
+                        entry: None,
+                        open_rx: None,
+                        ..
+                    }
+                )
+            },
+        );
+        assert!(
+            landed,
+            "the failed load must land once and stay landed — the \
+             completion republish re-armed the lazy open (spin wall)"
+        );
+        // 30 more frames: no late retry may re-arm the row.
+        for _ in 0..30 {
+            frame(&mut app, &ctx, vec![]);
+            logic_tick(&mut app);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        match &app.fx_rows[0][0] {
+            ChainRow::Vst {
+                entry: None,
+                open_rx: None,
+                ..
+            } => {}
+            _ => panic!("the failed row must STAY failed — no retry spin"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
         drop(app);
     }
 
