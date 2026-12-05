@@ -60491,6 +60491,476 @@ mod tests {
             "empty lane paints no hover guide");
     }
 
+    // ================= v266 (t_64ca107e): velocity-lane view window ====
+    // The user can map a chosen velocity range [lo..hi] onto the lane's
+    // FULL height. These pins extend the v127 law INTO scaled space:
+    // paint and drag must stay the exact inverse of EACH OTHER under a
+    // non-default window (the coupling probe reads the ACTUAL painted
+    // bar, the roundtrip sweep stays EXACT), the active scale must be
+    // legible everywhere it matters, and the default (0,127) must stay
+    // byte-identical (the untouched v127/v232 family is the rest of
+    // that proof).
+
+    #[test]
+    fn v266_vel_view_law_units() {
+        // The pure law: pair normalization, exact roundtrip for EVERY
+        // velocity inside several windows, out-of-window clamps, and
+        // BYTE-IDENTITY of the default window against the v127 math the
+        // lane used before this feature (the byte-identity acceptance
+        // criterion, stated on the law itself).
+        assert_eq!(vel_view_pair(0, 127), (0, 127));
+        assert_eq!(vel_view_pair(40, 10), (40, 41), "hi >= lo+1");
+        assert_eq!(vel_view_pair(200, 255), (126, 127), "lo <= 126, hi <= 127");
+        for (lo, hi) in [
+            (0u8, 127u8),
+            (40, 110),
+            (64, 127),
+            (0, 63),
+            (120, 127),
+            (126, 127),
+        ] {
+            for v in lo..=hi {
+                if v == 0 {
+                    // v127 min-velocity law, kept: velocity 0 is NOT
+                    // reachable by a lane drag (a press at/below the
+                    // floor reads 1) — the lane never silenced notes.
+                    assert_eq!(vel_view_norm(0.0, lo, hi), 0.0);
+                    assert_eq!(vel_view_denorm(0.0, lo, hi), 1);
+                    continue;
+                }
+                let t = vel_view_norm(v as f32, lo, hi);
+                assert_eq!(
+                    vel_view_denorm(t, lo, hi),
+                    v,
+                    "denorm(norm({v})) in view {lo}-{hi}"
+                );
+            }
+            assert_eq!(vel_view_norm(-1.0, lo, hi), 0.0, "below-window clamps");
+            assert_eq!(vel_view_norm(128.0, lo, hi), 1.0, "above-window clamps");
+            assert_eq!(vel_view_denorm(1.0, lo, hi), hi, "ceiling reads hi");
+            assert_eq!(
+                vel_view_denorm(-0.5, lo, hi),
+                lo.max(1),
+                "floor read (v127 min-velocity law at the floor)"
+            );
+        }
+        // Default window = EXACTLY the v127 pair of formulas (bytes).
+        for v in 0u8..=127 {
+            assert_eq!(vel_view_norm(v as f32, 0, 127), (v as f32) / 127.0);
+            let old = ((((700.0f32 - 2.0)
+                - (700.0f32 - 2.0 - (v as f32) / 127.0 * 26.0))
+                / 26.0)
+                .clamp(0.0, 1.0)
+                * 127.0)
+                .round()
+                .max(1.0) as u8;
+            let y = 700.0f32 - 2.0 - vel_view_norm(v as f32, 0, 127) * 26.0;
+            assert_eq!(
+                vel_view_denorm((700.0f32 - 2.0 - y) / 26.0, 0, 127),
+                old,
+                "default-window inverse must equal the v127 formula for v={v}"
+            );
+        }
+    }
+
+    #[test]
+    fn v266_vel_view_paint_matches_scaled_law() {
+        // SCALED paint law: bar tops land on (v-lo)/(hi-lo) of the
+        // lane travel (REDDENING pre-fix: the unscaled lane paints
+        // these bars at different y's and the below-window bar gets a
+        // visible fill). Below-window bars stand FLAT on the floor (no
+        // fill above it, cap line on the baseline); reference lines
+        // draw ONLY for landmarks inside the window. The default view
+        // keeps the three v232 reference lines.
+        let mut app = headless_app("v266vewpaint");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let bot = c.max.y - 10.0;
+        let (lo, hi) = (30u8, 110u8);
+        app.vel_view_lo = lo;
+        app.vel_view_hi = hi;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            for (k, v) in [45u8, 70, 110, 5].iter().enumerate() {
+                r.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note: 60,
+                    vel: *v,
+                    press: 0,
+                    start: (k as u32) * 480,
+                    len: 400,
+                    bend: None,
+                });
+            }
+        }
+        // Park the pointer away from the lane (no hover echo), then probe.
+        frame(&mut app, &ctx, vec![moved(egui::pos2(20.0, 18.0))]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let mut fills: Vec<(f32, f32)> = Vec::new();
+        let mut edges: Vec<(f32, f32)> = Vec::new();
+        for cs in &shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    let (r0, g0, b0, a0) = r.fill.to_tuple();
+                    if (90..=255).contains(&a0)
+                        && (r0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.r() as u32) <= 4
+                        && (g0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.g() as u32) <= 4
+                        && (b0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.b() as u32) <= 4
+                        && (r.rect.max.y - (bot - 2.0)).abs() < 0.6
+                        && r.rect.height() > 0.5
+                        && r.rect.width() > 1.0
+                    {
+                        fills.push((r.rect.min.x, r.rect.min.y));
+                    }
+                }
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.width == 1.5
+                        && stroke.color == COL_VEL_EDGE
+                        && (points[0].y - points[1].y).abs() < 0.01 =>
+                {
+                    edges.push((points[0].x, points[0].y));
+                }
+                _ => {}
+            }
+        }
+        fills.sort_by(|a, b| a.0.total_cmp(&b.0));
+        edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(fills.len(), 3, "only IN-WINDOW bars rise above the floor");
+        assert_eq!(edges.len(), 4, "every bar keeps its cap line");
+        let law_top = |v: u8| bot - 2.0 - (v as f32 - lo as f32) / (hi - lo) as f32 * 26.0;
+        for (k, v) in [45u8, 70, 110].iter().enumerate() {
+            assert!(
+                (fills[k].1 - law_top(*v)).abs() <= 0.75,
+                "bar v={v}: painted top {} vs scaled law {}",
+                fills[k].1,
+                law_top(*v)
+            );
+            assert!(
+                (edges[k].1 - (law_top(*v) + 0.5)).abs() <= 0.75,
+                "bar v={v}: cap {} vs scaled law pixel {}",
+                edges[k].1,
+                law_top(*v) + 0.5
+            );
+        }
+        // Below-window bar: cap sits ON the baseline rail (stands flat).
+        assert!(
+            (edges[3].1 - (bot - 1.5)).abs() < 0.6,
+            "below-window bar clamps to the floor, cap at {bot}-1.5, got {}",
+            edges[3].1
+        );
+        assert!(edges[..3].iter().all(|e| e.1 > bot - 28.0), "no cap escapes the lane");
+        // Reference lines: for THIS window only mf (85) is inside.
+        let refs: Vec<f32> = shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.color == COL_VEL_REF_LINE
+                        && (points[0].y - points[1].y).abs() < 0.01 =>
+                {
+                    Some(points[0].y)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refs.len(), 1, "only in-window landmarks draw, got {refs:?}");
+        assert!(
+            (refs[0] - law_top(85)).abs() < 0.6,
+            "mf line on the scaled law y, got {}",
+            refs[0]
+        );
+        // Default view: all three reference lines again (v232 furniture).
+        app.vel_view_lo = 0;
+        app.vel_view_hi = 127;
+        let shapes = v168_probe(&mut app, &ctx, vec![moved(egui::pos2(20.0, 18.0))]);
+        let refs: Vec<f32> = shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.color == COL_VEL_REF_LINE
+                        && (points[0].y - points[1].y).abs() < 0.01 =>
+                {
+                    Some(points[0].y)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refs.len(), 3, "full window keeps ppp/mf/fff, got {refs:?}");
+    }
+
+    #[test]
+    fn v266_vel_view_scaled_roundtrip_exact() {
+        // v127 roundtrip sweep IN SCALED SPACE: pressing the (scaled)
+        // painted top of a bar must read back EXACTLY that velocity,
+        // endpoints included (REDDENING pre-fix: the unscaled inverse
+        // reads a different value at every scaled-law y).
+        let (lo, hi) = (40u8, 110u8);
+        for want in [40u8, 55, 75, 96, 110] {
+            let mut app = headless_app(&format!("v266vewsweep{want}"));
+            let ctx = egui::Context::default();
+            let c = v52_roll_rig(&mut app, &ctx);
+            let grid_x0 = c.min.x + 58.0;
+            let bot = c.max.y - 10.0;
+            app.vel_view_lo = lo;
+            app.vel_view_hi = hi;
+            {
+                let r = app.piano_roll.as_mut().unwrap();
+                r.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note: 60,
+                    vel: 100,
+                    press: 0,
+                    start: 0,
+                    len: 480,
+                    bend: None,
+                });
+            }
+            frame(&mut app, &ctx, vec![]);
+            let p = egui::pos2(
+                grid_x0 + 80.0,
+                bot - 2.0 - (want - lo) as f32 / (hi - lo) as f32 * 26.0,
+            );
+            frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
+            frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, false)]);
+            frame(&mut app, &ctx, vec![]);
+            let v = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
+            assert_eq!(v, want, "scaled roundtrip at painted top of a {want} bar ({lo}-{hi})");
+        }
+    }
+
+    #[test]
+    fn v266_vel_view_coupling_in_scaled_space() {
+        // v127 coupling law in a SCALED window (the strongest pin, now
+        // view-agnostic): read a bar's ACTUAL painted top out of the
+        // shapes, move the value away, press the remembered pixel — it
+        // must re-read the ORIGINAL velocity. If paint and the drag
+        // inverse ever stop being one transform, this reddens.
+        let mut app = headless_app("v266vewcouple");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        app.vel_view_lo = 40;
+        app.vel_view_hi = 110;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 75,
+                press: 0,
+                start: 0,
+                len: 480,
+                bend: None,
+            });
+        }
+        frame(&mut app, &ctx, vec![moved(egui::pos2(20.0, 18.0))]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let top_y = shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    let (r0, g0, b0, a0) = r.fill.to_tuple();
+                    if (90..=255).contains(&a0)
+                        && (r0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.r() as u32) <= 4
+                        && (g0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.g() as u32) <= 4
+                        && (b0 as u32 * 255 / a0 as u32).abs_diff(COL_VEL_BAR.b() as u32) <= 4
+                        && (r.rect.max.y - (bot - 2.0)).abs() < 0.6
+                        && r.rect.height() > 0.5
+                    {
+                        Some(r.rect.min.y)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+            .expect("scaled bar painted");
+        // Move the value away: press the window CEILING -> hi (110).
+        let p_hi = egui::pos2(grid_x0 + 80.0, bot - 28.0);
+        frame(&mut app, &ctx, vec![moved(p_hi), btn(p_hi, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(p_hi), btn(p_hi, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].vel, 110, "sanity: ceiling press");
+        // Press the remembered ACTUAL top: the original 75 returns.
+        let p = egui::pos2(grid_x0 + 80.0, top_y);
+        frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let v = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
+        assert_eq!(v, 75, "press at the ACTUAL painted top of a 75 bar re-reads 75 in the 40-110 window");
+    }
+
+    #[test]
+    fn v266_vel_view_readouts_and_label() {
+        // AC: the active scale is VISIBLE — toolbar readout, lane header,
+        // and the hover echo — and every string reverts EXACTLY at the
+        // default window.
+        let mut app = headless_app("v266vewlabel");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        app.vel_view_lo = 40;
+        app.vel_view_hi = 110;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 70,
+                press: 0,
+                start: 0,
+                len: 480,
+                bend: None,
+            });
+        }
+        let texts_of = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let hp = egui::pos2(grid_x0 + 60.0, bot - 15.0);
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        let texts = texts_of(&v168_probe(&mut app, &ctx, vec![]));
+        assert!(
+            texts.iter().any(|s| s.contains("vel view: 40-110")),
+            "toolbar names the active window, got {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|s| s.contains("velocity 40-110 \u{b7} drag a bar")),
+            "lane header names the window"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|s| s == "vel 70 \u{b7} drag to set \u{b7} view 40-110"),
+            "hover echo names the window (got {texts:?})"
+        );
+        // Back to default: EVERY readout reverts to its pre-v266 string.
+        app.vel_view_lo = 0;
+        app.vel_view_hi = 127;
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        let texts = texts_of(&v168_probe(&mut app, &ctx, vec![]));
+        assert!(
+            texts.iter().any(|s| s.contains("vel view: full")),
+            "toolbar reads full at the default"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|s| s.contains("velocity \u{b7} drag a bar")),
+            "lane header reverts byte-exact"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|s| s == "vel 70 \u{b7} drag to set"),
+            "hover echo reverts byte-exact (got {texts:?})"
+        );
+        assert!(
+            !texts.iter().any(|s| s.contains("40-110")),
+            "no stale window string survives the reset"
+        );
+    }
+
+    #[test]
+    fn v266_vel_view_reset_restores_full() {
+        // Real-click walk of the control: open the ComboBox, the popup
+        // lists the presets + reset, clicking RESET restores (0,127),
+        // the toolbar label flips back, and the echo answers (v177 law).
+        let mut app = headless_app("v266vewreset");
+        let ctx = egui::Context::default();
+        let _c = v52_roll_rig(&mut app, &ctx);
+        app.vel_view_lo = 64;
+        app.vel_view_hi = 127;
+        frame(&mut app, &ctx, vec![]);
+        let btn_pt = label_center(&mut app, &ctx, "vel view: 64-127")
+            .expect("toolbar shows the active window");
+        click_pt(&mut app, &ctx, btn_pt);
+        frame(&mut app, &ctx, vec![]); // popup opens
+        let reset_pt = label_center(&mut app, &ctx, "reset (0-127)")
+            .expect("popup offers a reset");
+        assert!(
+            label_center(&mut app, &ctx, "fff zoom (96-127)").is_some(),
+            "popup lists the presets"
+        );
+        click_pt(&mut app, &ctx, reset_pt);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            (app.vel_view_lo, app.vel_view_hi),
+            (0, 127),
+            "reset restores the full window"
+        );
+        assert!(app.status.contains("velocity view"), "status echo: {}", app.status);
+        assert!(
+            label_center(&mut app, &ctx, "vel view: full").is_some(),
+            "toolbar label follows the reset"
+        );
+    }
+
+    #[test]
+    fn v266_vel_view_wheel_stays_raw() {
+        // The wheel trims velocity in REAL units (delta law) regardless
+        // of the view window — scaling it too would make the configured
+        // "vel" step lie.
+        let mut app = headless_app("v266vewwheel");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let row_y = |row: i32| c.max.y - 10.0 + 500.0 - 11.0 * (row as f32 + 0.5);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 80,
+                press: 0,
+                start: 0,
+                len: 480,
+                bend: None,
+            });
+        }
+        app.vel_view_lo = 40;
+        app.vel_view_hi = 110;
+        app.roll_vel_step = 17;
+        frame(&mut app, &ctx, vec![]);
+        let p = egui::pos2(grid_x0 + 80.0, row_y(60));
+        let wheel = |dy: f32| {
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }
+        };
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame(&mut app, &ctx, vec![moved(p), wheel(1.0)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().pat.notes[0].vel,
+            97,
+            "one tick = the raw configured step, never the view-scaled one"
+        );
+    }
+
+    #[test]
+    fn v266_vel_view_config_persists() {
+        // save_config captures the window and a fresh Config::load
+        // restores it (the v62synth persistence idiom).
+        let mut app = headless_app("v266vewsave");
+        app.vel_view_lo = 40;
+        app.vel_view_hi = 110;
+        app.save_config();
+        let cfg = crate::config::Config::load();
+        assert_eq!((cfg.vel_view_lo, cfg.vel_view_hi), (40, 110));
+    }
+
     #[test]
     fn v52_roll_wheel_step_is_configurable() {
         let mut app = headless_app("v52velstep");
