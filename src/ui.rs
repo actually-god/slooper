@@ -2735,6 +2735,13 @@ pub struct App {
     /// Per-track mixer chains (ordered): scripted effects and VST plugins
     /// as one slot list — plugins sit anywhere in the chain.
     fx_rows: Vec<Vec<ChainRow>>,
+    /// v271 (card t_caf1b643): the MASTER channel's chain rows — the
+    /// bus every track routed to MASTER feeds post-FX (docs/
+    /// MIXER-ROUTING.md § 13). Script slots only (v271 law: no plugin
+    /// hosting on the master bus yet — a Vst row is skipped with an
+    /// honest echo on every load path). The master strip's chain window
+    /// edits this table; `rebuild_master_fx` publishes it.
+    master_fx_rows: Vec<ChainRow>,
     /// v42: plugin names whose "bridge lost" parking has already been
     /// surfaced in the status line (notify once, not every frame).
     dead_reported: Vec<String>,
@@ -3555,6 +3562,15 @@ impl App {
             piano_roll: None,
             fx_registry,
             fx_rows,
+            // v271: the master session chain (script-only law; a Vst row
+            // from a future format is skipped here — the project loader
+            // echoes, the session file is machine-written).
+            master_fx_rows: cfg
+                .master_chain
+                .iter()
+                .filter_map(chain_row_from_save)
+                .filter(|r| matches!(r, ChainRow::Script { .. }))
+                .collect(),
             dead_reported: Vec::new(),
             fx_live: vec![Vec::new(); MAX_LOOPS],
             fx_window: None,
@@ -4691,6 +4707,60 @@ impl App {
         self.fx_live[i] = live;
         self.backend.cmd(Cmd::SetTrackEffects {
             i,
+            chain: TrackFx {
+                slots: std::sync::Arc::new(slots),
+            },
+        });
+    }
+
+    /// v271 (card t_caf1b643): publish the MASTER channel's chain — the
+    /// master-strip twin of `rebuild_fx_inner`. Script rows compile like
+    /// any track's (same registry, same seed law); the chain goes out
+    /// through the ONE command home (`Cmd::SetMasterEffects`), whose
+    /// handler bumps the engine's shared `fx_gen` so the RT refresh
+    /// guard picks up the master table together with the track table.
+    /// v271 law: no plugin rows — a Vst row (only reachable from a
+    /// future format) is skipped with an honest echo, never queued.
+    fn rebuild_master_fx(&mut self) {
+        let mut slots: Vec<FxSlot> = Vec::new();
+        let mut skipped = 0usize;
+        for row in self.master_fx_rows.iter_mut() {
+            match row {
+                ChainRow::Script {
+                    stem,
+                    params,
+                    bypass,
+                    sc_srcs,
+                } => {
+                    if slots.len() >= fx::MAX_FX_PER_TRACK {
+                        continue;
+                    }
+                    let Some(desc) = self.fx_registry.desc(stem).cloned() else {
+                        continue;
+                    };
+                    let vals = fx::seed_values(params, &desc);
+                    *params = vals.clone();
+                    if let Some(inst) =
+                        self.fx_registry
+                            .create_instance(stem, self.sample_rate as f64, &vals)
+                    {
+                        slots.push(
+                            FxSlot::scripted(inst.clone(), desc)
+                                .with_bypass(*bypass)
+                                .with_sc_srcs(*sc_srcs),
+                        );
+                    }
+                }
+                ChainRow::Vst { .. } => skipped += 1,
+            }
+        }
+        if skipped > 0 {
+            self.status = format!(
+                "master chain: {skipped} plugin row(s) skipped \u{2014} \
+                 the master bus is script-only in v271"
+            );
+        }
+        self.backend.cmd(Cmd::SetMasterEffects {
             chain: TrackFx {
                 slots: std::sync::Arc::new(slots),
             },
@@ -8148,6 +8218,15 @@ impl App {
                 .fx_rows
                 .iter()
                 .map(|rows| rows.iter().map(chain_row_to_save).collect())
+                .collect(),
+            // v271: the master session chain (script-only law — a Vst
+            // row can only come from a future format; skipped, never
+            // published).
+            master_chain: self
+                .master_fx_rows
+                .iter()
+                .filter(|r| matches!(r, ChainRow::Script { .. }))
+                .map(chain_row_to_save)
                 .collect(),
             track_fx: Vec::new(),
             track_synth: self.track_synth.clone(),
@@ -21450,6 +21529,15 @@ impl App {
                     )
                 })
                 .collect(),
+            // v271 (card t_caf1b643): the master channel's chain travels
+            // with the project (script-only law — a Vst row can only
+            // come from a future format; skipped, never published).
+            master_chain: self
+                .master_fx_rows
+                .iter()
+                .filter(|r| matches!(r, ChainRow::Script { .. }))
+                .map(chain_row_to_save)
+                .collect(),
             track_synth_params: self.track_synth_params.clone(),
             track_synth_states: self
                 .track_synth_state
@@ -21849,6 +21937,29 @@ impl App {
                 })
                 .collect();
             self.rebuild_fx(t);
+        }
+        // v271 (card t_caf1b643): the master channel's chain restore —
+        // script-only law: a Vst row (only reachable from a future
+        // format) is skipped with an honest echo. Absent/empty = the
+        // bit-exact legacy migration (§ 13.4).
+        if sel.fx {
+            let mut rows: Vec<ChainRow> = Vec::new();
+            let mut skipped = 0usize;
+            for s in pr.master_chain.iter().cloned() {
+                match chain_row_from_save(&s) {
+                    Some(r) if matches!(r, ChainRow::Script { .. }) => rows.push(r),
+                    Some(_) => skipped += 1,
+                    None => {}
+                }
+            }
+            self.master_fx_rows = rows;
+            if skipped > 0 {
+                self.status = format!(
+                    "project: {skipped} master-chain plugin row(s) skipped \u{2014} \
+                     the master bus is script-only in v271"
+                );
+            }
+            self.rebuild_master_fx();
         }
         self.assets = assets;
         // v50 R1: re-apply this project's per-sample edit settings.
@@ -22744,6 +22855,11 @@ impl App {
                     if !self.fx_rows[t].is_empty() {
                         self.rebuild_fx(t);
                     }
+                }
+                // v271: the master chain publishes beside the track
+                // chains at the real rate (the session restore path).
+                if !self.master_fx_rows.is_empty() {
+                    self.rebuild_master_fx();
                 }
                 // Re-apply the port bindings persisted from the previous
                 // session so audio flows on launch without re-clicking.
