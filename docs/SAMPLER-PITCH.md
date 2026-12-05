@@ -126,8 +126,9 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   zero-extra-bytes wire), and the node count never exceeds
   `NB_MAX_PTS` (16), so the engine's decimation never fires on a fitted
   curve.
-- **Draw modes** (v268): the bottom strip family beside the type
-  selector toggles how a stroke commits — **continuous** = the smart-fit
+- **Draw modes** (v268; MOVED to the roll's TOP config row by v273, card
+  t_001da578 — the bottom band overlapped the velocity lane): toggles how
+  a stroke commits — **continuous** = the smart-fit
   multi-point curve above (the default; the pre-v268 commit behaviour
   modulo the fit); **simple** = exactly ONE curve point: the stroke
   becomes a single segment (start → one bend endpoint) carrying the
