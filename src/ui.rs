@@ -26502,6 +26502,21 @@ fn win_dock_btn_rect(r: &[f32; 4]) -> egui::Rect {
     )
 }
 
+/// v277 (card t_e780ec9c): the mixer's link-toggle chip rect in a FREE
+/// window's title bar — immediately LEFT of the v44 dock button, the
+/// same Foreground-layer mechanism ("egui 0.36 windows cannot host
+/// widgets in their title bar"). One function so the paint pass and the
+/// press hit-test can never disagree (the `win_dock_btn_rect` law).
+/// Mixer (idx 3) only — the caller gates.
+fn win_link_chip_rect(r: &[f32; 4]) -> egui::Rect {
+    let dock = win_dock_btn_rect(r);
+    let x1 = dock.min.x - 6.0;
+    egui::Rect::from_min_max(
+        egui::pos2(x1 - MIX_LINK_CHIP_W, r[1] + 4.0),
+        egui::pos2(x1, r[1] + WIN_HEAD_H - 5.0),
+    )
+}
+
 /// v47 R1: a slot identity (edge, order) may hold only ONE group — if
 /// another window already lives at `idx`'s new slot (e.g. a re-dock into
 /// a "last used" spot that got occupied meanwhile), bump `idx` to the
@@ -27460,9 +27475,23 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             }
             let mut head =
                 egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], WIN_HEAD_H));
-            if floats_only {
+            // v277 (card t_e780ec9c): the FLOAT window buttons are never
+            // stealable, and the mixer's header (idx 3) gets the SAME band
+            // exclusion even when DOCKED — its link toggle sits LEFT of the
+            // x/–/float group, so the exclusion must span the button group
+            // AND the toggle; without this the double-click→float handler
+            // would steal the toggle's clicks (a quick double-click would
+            // float the window instead of re-linking — bit v253 pin). The
+            // carry pass below excludes the same band.
+            if floats_only || idx == 3 {
                 // never steal collapse/close or the v44 dock button
                 head.max.x -= WIN_BTN_STRIP + WIN_DOCK_BTN_W + 6.0;
+            }
+            // v277 (card t_e780ec9c): the toggle's own reserved slot —
+            // never stealable for the carry/menu/double-click in EITHER
+            // placement (docked widget + floating chip).
+            if idx == 3 {
+                head.max.x -= MIX_LINK_CHIP_W + 6.0;
             }
             if head.contains(pt) {
                 return Some(idx);
@@ -27532,7 +27561,20 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                     continue;
                 }
                 let r = win_rect(app, idx);
-                if r[2] > 8.0 && win_dock_btn_rect(&r).expand(2.0).contains(p) {
+                if r[2] <= 8.0 {
+                    continue;
+                }
+                // v277 (card t_e780ec9c): a press on the mixer float's link
+                // chip flips the bit and is consumed here (the carry never
+                // sees it) — the same consume-before-carry law as the dock
+                // button below, the same rect fn the paint pass uses.
+                if idx == 3 && win_link_chip_rect(&r).expand(2.0).contains(p) {
+                    mixer_link_flip(app);
+                    app.win_menu = None;
+                    btn_hit = true;
+                    break;
+                }
+                if win_dock_btn_rect(&r).expand(2.0).contains(p) {
                     dock_last(app, idx);
                     app.win_menu = None;
                     btn_hit = true;
@@ -27573,6 +27615,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 let mut head =
                     egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], WIN_HEAD_H));
                 head.max.x -= WIN_BTN_STRIP + WIN_DOCK_BTN_W + 6.0; // buttons
+                // v277 (card t_e780ec9c): the mixer's link toggle rides the
+                // header strip — a press on it must never grab the window
+                // (the :2013 tap-vs-drag law, BOTH placements).
+                if idx == 3 {
+                    head.max.x -= MIX_LINK_CHIP_W + 6.0;
+                }
                 if head.contains(press_pos) {
                     app.free_drag = Some((idx, [press_pos.x - r[0], press_pos.y - r[1]]));
                     app.drag_pos = [r[0], r[1]];
@@ -27928,6 +27976,13 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 .clicked()
             {
                 float_out(app, idx);
+            }
+            // v277 (card t_e780ec9c): the mixer's link/unlink toggle rides
+            // next to the float button (right_to_left: added last = LEFT of
+            // the window buttons). Mixer (idx 3) only; the FLOATING
+            // placement renders the chip twin in the title bar.
+            if idx == 3 {
+                mixer_link_toggle(ui, app);
             }
         });
     });
@@ -28856,6 +28911,91 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     fid.clone(),
                     Color32::from_gray(210),
                 );
+            }
+            // v277 (card t_e780ec9c): the mixer's link/unlink chip —
+            // immediately LEFT of the dock button, same Foreground-layer
+            // mechanism. Selected (OWN LAYOUT, the non-default mode) = the
+            // dock family's hot face + accent ring; hover rides a tooltip
+            // like the dock button's. Label + copy are the ONE homes shared
+            // with the docked widget (`mixer_link_label` / `MIX_LINK_HOVER`),
+            // the hit-test rides `win_link_chip_rect` (the same fn).
+            if idx == 3 {
+                let cr = win_link_chip_rect(&r);
+                let chip_hot = hover.map(|h| cr.expand(2.0).contains(h)).unwrap_or(false);
+                let follow = app.mixer_follow_tracks;
+                let selected = !follow;
+                let (fill, stroke) = if selected || chip_hot {
+                    (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::ACCENT))
+                } else {
+                    (COL_DOCK_BTN, egui::Stroke::new(1.0, crate::kit::MUTED))
+                };
+                p.rect_filled(cr, 3.0, fill);
+                p.rect_stroke(cr, 3.0, stroke, egui::StrokeKind::Inside);
+                p.text(
+                    cr.center() + egui::vec2(0.0, 1.0),
+                    egui::Align2::CENTER_CENTER,
+                    mixer_link_label(follow),
+                    fid.clone(),
+                    crate::kit::TEXT,
+                );
+                if chip_hot {
+                    // The manual tooltip has no egui layout to wrap it —
+                    // word-wrap the copy at a readable width (one 300-char
+                    // line would run off the screen).
+                    let max_w = 280.0;
+                    let mut lines: Vec<String> = Vec::new();
+                    let mut cur = String::new();
+                    for w in MIX_LINK_HOVER.split_whitespace() {
+                        let cand = if cur.is_empty() {
+                            w.to_string()
+                        } else {
+                            format!("{cur} {w}")
+                        };
+                        let cw = p.fonts_mut(|f| {
+                            let f2 = fid.clone();
+                            cand.chars().map(|c| f.glyph_width(&f2, c)).sum::<f32>()
+                        });
+                        if cw > max_w && !cur.is_empty() {
+                            lines.push(std::mem::take(&mut cur));
+                            cur = w.to_string();
+                        } else {
+                            cur = cand;
+                        }
+                    }
+                    if !cur.is_empty() {
+                        lines.push(cur);
+                    }
+                    let lh = fid.size.max(10.0) + 4.0;
+                    let tw = lines
+                        .iter()
+                        .map(|ln| {
+                            p.fonts_mut(|f| {
+                                let f2 = fid.clone();
+                                ln.chars().map(|c| f.glyph_width(&f2, c)).sum::<f32>()
+                            })
+                        })
+                        .fold(0.0, f32::max);
+                    let tr = egui::Rect::from_min_size(
+                        egui::pos2(cr.min.x - 2.0, cr.max.y + 6.0),
+                        egui::vec2(tw + 10.0, lh * lines.len() as f32 + 8.0),
+                    );
+                    p.rect_filled(tr, 3.0, COL_DOCK_TAB_BG);
+                    p.rect_stroke(
+                        tr,
+                        3.0,
+                        egui::Stroke::new(1.0, crate::kit::MUTED),
+                        egui::StrokeKind::Inside,
+                    );
+                    for (i, ln) in lines.iter().enumerate() {
+                        p.text(
+                            egui::pos2(tr.min.x + 5.0, tr.min.y + 4.0 + lh * (i as f32 + 0.5)),
+                            egui::Align2::LEFT_CENTER,
+                            ln,
+                            fid.clone(),
+                            crate::kit::TEXT,
+                        );
+                    }
+                }
             }
         }
     }
@@ -31491,32 +31631,65 @@ fn mix_scroll_mode_toggle(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-/// v253 (card t_edb64678): the mixer's link-to-main-GUI toggle — first
-/// row of `mixer_body` (docked AND floating share that body, v35 R5).
-/// It drives the SAME persisted bit as the SETTINGS checkbox
-/// (`mixer_follow_tracks`) through the ONE `set_mixer_follow_tracks`
-/// seam; selected highlight = OWN LAYOUT (the non-default mode), the
-/// v184 house idiom. add_sized holds the RESERVED slot (the wider of
-/// the two labels) so a flip never reflows anything (the v32 law).
+/// v277 (card t_e780ec9c): the reserved slot width of the mixer's link
+/// toggle — the wider of the two labels. ONE home read by the docked
+/// header widget's `add_sized`, the floating title-bar chip's rect
+/// (`win_link_chip_rect`) and both header-strip carry exclusions, so a
+/// flip never reflows neighbours (the v32 law) and paint/hit can never
+/// disagree.
+const MIX_LINK_CHIP_W: f32 = 110.0;
+
+/// v277 (card t_e780ec9c): the toggle's hover copy — ONE home for BOTH
+/// placements (the docked widget's tooltip + the floating chip's manual
+/// tooltip). Verbatim v253 copy.
+const MIX_LINK_HOVER: &str = "Link this mixer to the main GUI (default: linked). LINKED \u{b7} \
+     while docked left/right the strips mirror the main GUI's \
+     track heights and vertical scroll. OWN LAYOUT \u{b7} uniform \
+     strip height and its own scroll \u{2014} the mixer becomes its \
+     own view. Floating and bottom-docked mixers are always \
+     independent. Same setting as Settings \u{203a} visible panels \u{203a} \
+     mixer follows tracks.";
+
+/// v277 (card t_e780ec9c): the toggle's two labels — ONE home for both
+/// placements (the docked widget + the floating chip). Selected
+/// highlight = OWN LAYOUT (the non-default mode), the v184 house idiom.
+fn mixer_link_label(follow: bool) -> &'static str {
+    if follow {
+        "link: main GUI"
+    } else {
+        "link: own layout"
+    }
+}
+
+/// v277 (card t_e780ec9c): the ONE flip — the docked widget's click and
+/// the floating chip's geometric hit both ride it into the v253
+/// `set_mixer_follow_tracks` seam (state + save + echo), so the two
+/// placements can never diverge from the SETTINGS mirrors.
+fn mixer_link_flip(app: &mut App) {
+    let follow = app.mixer_follow_tracks;
+    app.set_mixer_follow_tracks(!follow);
+}
+
+/// v253 (card t_edb64678), v277 (card t_e780ec9c) placement: the mixer's
+/// link-to-main-GUI toggle — it lives in the DOCKED window's header row
+/// next to the "float" button (`docked_head`, idx 3 only); the FLOATING
+/// placement renders its chip twin in the title bar (`win_link_chip_rect`
+/// beside the v44 R3 dock button). It drives the SAME persisted bit as the
+/// SETTINGS checkbox (`mixer_follow_tracks`) through the ONE
+/// `mixer_link_flip` seam; selected highlight = OWN LAYOUT (the
+/// non-default mode), the v184 house idiom. add_sized holds the RESERVED
+/// slot (MIX_LINK_CHIP_W, the wider of the two labels) so a flip never
+/// reflows anything (the v32 law).
 fn mixer_link_toggle(ui: &mut egui::Ui, app: &mut App) {
     let follow = app.mixer_follow_tracks;
-    let lbl = if follow { "link: main GUI" } else { "link: own layout" };
     let r = ui
         .add_sized(
-            [110.0, 18.0],
-            egui::Button::selectable(!follow, RichText::new(lbl).small()),
+            [MIX_LINK_CHIP_W, 18.0],
+            egui::Button::selectable(!follow, RichText::new(mixer_link_label(follow)).small()),
         )
-        .on_hover_text(
-            "Link this mixer to the main GUI (default: linked). LINKED \u{b7} \
-             while docked left/right the strips mirror the main GUI's \
-             track heights and vertical scroll. OWN LAYOUT \u{b7} uniform \
-             strip height and its own scroll \u{2014} the mixer becomes its \
-             own view. Floating and bottom-docked mixers are always \
-             independent. Same setting as Settings \u{203a} visible panels \
-             \u{203a} mixer follows tracks.",
-        );
+        .on_hover_text(MIX_LINK_HOVER);
     if r.clicked() {
-        app.set_mixer_follow_tracks(!follow);
+        mixer_link_flip(app);
     }
 }
 
@@ -31989,11 +32162,11 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // v260 (SC-LISTEN): send_gain/send_pan geometry retired with the rows.
 }
 
-/// v253 (card t_edb64678): height of the mixer's header row — the link
-/// toggle's reserved band at the panel top. It reuses the v34 header
-/// band (opaque fill + SEP hairline) in BOTH placements, so strips clip
-/// below it whether tied or independent.
-const MIX_LINK_HDR: f32 = 26.0;
+// v277 (card t_e780ec9c): v253's 26 px header-band constant is RETIRED —
+// the link toggle moved to the window header (docked: the docked_head
+// widget beside "float"; floating: the title-bar chip beside the v44 dock
+// button), so the body reserves no band. The tied-mode band below stays as
+// the grid-anchored hiding backdrop; independent strips use the full panel.
 
 /// v254 (card t_2408681d): thickness of the mixer's vertical scrollbar —
 /// SOLID chrome (the v89 law: a 2-px dormant bar reads as "no bar" at
@@ -32087,10 +32260,11 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
             base.min.y
         }
     } else {
-        // Independent mode: strips start below the header row (v44 R4:
-        // the master band that used to occupy this space is gone; v253:
-        // the band is the always-present link-toggle header).
-        base.min.y + MIX_LINK_HDR
+        // Independent mode (v277, card t_e780ec9c): the link toggle left
+        // the body for the window header — strips use the FULL panel
+        // height; no reserved band (v44 R4's master band and v253's
+        // toggle band are both gone).
+        base.min.y
     };
     let scroll_y = if tied { app.vscroll } else { free_scroll };
     let mut y = top - scroll_y;
@@ -32100,10 +32274,11 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // embedded master strip duplicated the MASTER OUT window (volume,
     // meter, loudness twice). The band keeps its opaque backdrop: it
     // hides track strips scrolling up through the header area.
-    // v253: the header band exists in BOTH modes — at least
-    // MIX_LINK_HDR tall, so its opaque fill (drawn below, and the strip
-    // clip shrink after this block) always backs the link toggle.
-    let band_bottom = top.max(base.min.y).max(base.min.y + MIX_LINK_HDR);
+    // v277 (card t_e780ec9c): the band's v253 toggle floor is GONE — in
+    // tied mode it stays the grid-anchored hiding backdrop; independent
+    // mode has no band at all (strips start at the panel top), so the
+    // clip shrink below backs the strips themselves.
+    let band_bottom = top.max(base.min.y);
     if band_bottom - base.min.y > 24.0 {
         let band = egui::Rect::from_min_max(
             egui::pos2(base.min.x, base.min.y),
@@ -32195,28 +32370,12 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     let _ = ui.allocate_exact_size(base.size(), Sense::hover());
         },
     );
-    // v253: the link toggle rides the header band, drawn LAST on purpose:
-    // strip RESPONSE rects scroll under the band (their paint is clipped,
-    // their hits are not), so the toggle must hit-test after them to win
-    // its own clicks. The opaque band fill + hairline are painted first.
-    let hdr = egui::Rect::from_min_max(
-        egui::pos2(base.min.x + 6.0, base.min.y + (MIX_LINK_HDR - 18.0) * 0.5),
-        egui::pos2(base.max.x, band_bottom),
-    );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .id_salt("mixlink")
-            .max_rect(hdr),
-        |ui| {
-            // The strip loop's `shrink_clip_rect` left the ui clipped
-            // BELOW the band — widen back to the panel so the band
-            // itself paints. The id_salt matters: this body can run
-            // twice per frame (v34) and an unsalted child gets
-            // sequence ids that never match the press (v50 c).
-            ui.set_clip_rect(base);
-            mixer_link_toggle(ui, app);
-        },
-    );
+    // v277 (card t_e780ec9c): the link toggle's body scope is GONE — the
+    // toggle moved to the window header (docked: the docked_head widget
+    // next to "float"; floating: the title-bar chip beside the v44 dock
+    // button). The old header band left NO placeholder behind:
+    // independent strips start at the panel top, tied strips at the grid
+    // anchor.
     // v254 (card t_2408681d): the mixer's OWN vertical scrollbar, drawn
     // LAST (owns its pixels over the scrolling strips, the v253/v89 house
     // law). Until now the shared scroll position was reachable only by
@@ -57145,7 +57304,14 @@ mod tests {
 
         // Carry the MIXER header and drop it between BINDINGS and the
         // MONITOR (inside the bottom snap zone).
-        let from = egui::pos2(r3[0] + r3[2] * 0.5, r3[1] + 13.0);
+        // v277 (card t_e780ec9c): press the TITLE side of the header, not
+        // the center — the mixer's link toggle now reserves the header's
+        // right-side slot beside "float" (add_sized law), so on a narrow
+        // bottom-docked mixer the center IS the toggle (measured: the
+        // 382 px panel's toggle paints at 184-294 px, the center at 191).
+        // The title is the header's canonical drag handle ("drag to
+        // re-dock"); the re-order drop target below is unaffected.
+        let from = egui::pos2(r3[0] + 30.0, r3[1] + 13.0);
         frame(&mut app, &ctx, vec![moved(from)]);
         frame(
             &mut app,
@@ -89366,37 +89532,38 @@ mod tests {
         }
     }
 
-    /// R1: the toggle sits in the docked mixer's TOP ROW, and the shared
-    /// body keeps painting it in the floating placement too (v35 R5).
+    /// R1 (RE-TARGETED v277, card t_e780ec9c): the toggle rides the
+    /// WINDOW header next to the float button — docked: the `docked_head`
+    /// widget, floating: the title-bar chip twin — and has LEFT the body
+    /// band for good. The floating placement still paints the same label.
     #[test]
     fn v253_link_toggle_paints_both_placements() {
         let mut app = headless_app("v253pos");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         v253_mixer_docked(&mut app, &ctx);
-        // DIAG (temporary): is the mixer body painting at all?
-        {
-            let texts = painted_texts(&mut app, &ctx);
-            let link: Vec<&String> = texts.iter().filter(|t| t.contains("link")).collect();
-            let track: Vec<&String> = texts.iter().filter(|t| t.contains("Track")).take(4).collect();
-            eprintln!("DIAG link-galleys={link:?} track-galleys={track:?} panel={:?}", app.mix_panel_rect);
-        }
         let g = galley_centers(&mut app, &ctx, "link: main GUI", true)
             .into_iter()
             .next()
-            .expect("docked mixer header row paints the link toggle");
+            .expect("the docked mixer header paints the link toggle");
+        let pr = app.dock_rects[3];
         let panel = app.mix_panel_rect;
         assert!(!panel.is_negative(), "mixer panel rect published");
         assert!(
-            g.y > panel.min.y && g.y < panel.min.y + 28.0,
-            "the toggle rides the header band, not the strip pile: galley {g:?} panel {panel:?}"
+            g.y >= pr[1] && g.y <= pr[1] + WIN_HEAD_H + 2.0,
+            "v277: the toggle rides the WINDOW header band, not the body: galley {g:?} dock_rect {pr:?}"
+        );
+        assert!(
+            g.y < panel.min.y,
+            "v277: the toggle left the body (it paints ABOVE the panel rect): {g:?} vs {panel:?}"
         );
         assert!(
             g.x > panel.min.x && g.x < panel.max.x,
             "the toggle stays inside the panel's x range: {g:?} vs {panel:?}"
         );
-        // Floating placement: the SAME body draws the toggle (independent
-        // mode — floating is always independent, the hover copy says so).
+        // Floating placement: the title-bar chip twin paints the SAME
+        // label (floating is always independent — the hover copy says so;
+        // v277: the chip sits beside the v44 dock button).
         app.side_wins.dock[3] = [0, 0, 0];
         assert!(!is_docked(&app, 3), "mixer floated");
         for _ in 0..3 {
@@ -89404,7 +89571,7 @@ mod tests {
         }
         assert!(
             !galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
-            "the floating mixer's header row paints the link toggle too"
+            "the floating mixer's title bar paints the link toggle too"
         );
     }
 
@@ -89603,6 +89770,244 @@ mod tests {
             active(concat!("(default: lin", "ked)")),
             1,
             "the hover copy states the default from exactly one home"
+        );
+    }
+
+    // ═════════ v277 (card t_e780ec9c): the link toggle MOVED to the
+    // window header — docked: next to "float" in `docked_head`; floating:
+    // the title-bar chip beside the v44 dock button. The v253 family owns
+    // the bit contract (seam, persistence, SETTINGS mirror); these pins
+    // own PLACEMENT + adjacency, the chip's paint + flip, the no-reflow
+    // law, the tap-vs-drag separation, and the band retirement.
+
+    /// AC-1 (docked): the toggle paints in the header band, immediately
+    /// LEFT of the "float" button (adjacent — the reserved slot between
+    /// them is the v32 law), and out of the body panel for good.
+    #[test]
+    fn v277_link_toggle_in_header_next_to_float() {
+        let mut app = headless_app("v277pos");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        v253_mixer_docked(&mut app, &ctx);
+        let g = galley_centers(&mut app, &ctx, "link: main GUI", true)
+            .into_iter()
+            .next()
+            .expect("the toggle paints in the header");
+        let f = galley_centers(&mut app, &ctx, "float", true)
+            .into_iter()
+            .next()
+            .expect("the float button paints in the header");
+        let pr = app.dock_rects[3];
+        assert!(
+            g.y >= pr[1] && g.y <= pr[1] + WIN_HEAD_H + 2.0,
+            "the toggle rides the header band: {g:?} dock_rect {pr:?}"
+        );
+        assert!(
+            g.x < f.x && (f.x - g.x) < 160.0,
+            "the toggle sits immediately LEFT of float: toggle {g:?} float {f:?}"
+        );
+        let panel = app.mix_panel_rect;
+        assert!(
+            g.y < panel.min.y,
+            "the toggle left the body panel (paints ABOVE it): {g:?} vs {panel:?}"
+        );
+    }
+
+    /// AC-1+AC-2 (floating): the chip twin paints inside the title band,
+    /// inside `win_link_chip_rect` (the ONE home the paint pass and the
+    /// hit-test share), and a real click flips the SAME persisted bit
+    /// with the seam echo + the label swap (the v253 contract, new home).
+    #[test]
+    fn v277_link_chip_paints_and_flips_on_float() {
+        let mut app = headless_app("v277chip");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.side_wins.dock[3] = [0, 0, 0];
+        assert!(!is_docked(&app, 3), "mixer floated");
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let wr = win_rect(&app, 3);
+        let g = galley_centers(&mut app, &ctx, "link: main GUI", true)
+            .into_iter()
+            .next()
+            .expect("the floating chip paints the link label");
+        assert!(
+            g.y >= wr[1] && g.y <= wr[1] + WIN_HEAD_H + 2.0,
+            "the chip rides the title-bar band: {g:?} win_rect {wr:?}"
+        );
+        let cr = win_link_chip_rect(&wr);
+        assert!(
+            cr.contains(g),
+            "the painted label sits inside the shared chip rect: {g:?} vs {cr:?}"
+        );
+        let dock = win_dock_btn_rect(&wr);
+        assert!(
+            cr.max.x <= dock.min.x,
+            "the chip sits LEFT of the dock button: chip {cr:?} dock {dock:?}"
+        );
+        assert!(app.mixer_follow_tracks, "default: linked");
+        click_pt(&mut app, &ctx, g);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.mixer_follow_tracks, "the chip click unlinked");
+        assert!(
+            app.status.contains("own layout"),
+            "the seam echoes into the status line: {:?}",
+            app.status
+        );
+        assert!(
+            galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
+            "the linked label is gone after the flip"
+        );
+        assert!(
+            !galley_centers(&mut app, &ctx, "link: own layout", true).is_empty(),
+            "the chip label swaps to own layout (selected state)"
+        );
+    }
+
+    /// AC-3 (the v32/add_sized reserved-slot law): the toggle's label
+    /// swaps on the flip but the header NEVER reflows — the toggle and
+    /// float galleys hold their centers across the flip (both labels fit
+    /// the MIX_LINK_CHIP_W slot; the row is right_to_left, so a reflow
+    /// would shift every neighbor).
+    #[test]
+    fn v277_link_header_no_reflow() {
+        let mut app = headless_app("v277reflow");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        v253_mixer_docked(&mut app, &ctx);
+        let g0 = galley_centers(&mut app, &ctx, "link: main GUI", true)
+            .first()
+            .copied()
+            .expect("toggle paints");
+        let f0 = galley_centers(&mut app, &ctx, "float", true)
+            .first()
+            .copied()
+            .expect("float paints");
+        click_pt(&mut app, &ctx, g0);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.mixer_follow_tracks, "unlinked");
+        let g1 = galley_centers(&mut app, &ctx, "link: own layout", true)
+            .first()
+            .copied()
+            .expect("toggle paints after the flip");
+        let f1 = galley_centers(&mut app, &ctx, "float", true)
+            .first()
+            .copied()
+            .expect("float paints after the flip");
+        assert!(
+            (g0.x - g1.x).abs() < 0.5 && (f0.x - f1.x).abs() < 0.5 && (g0.y - g1.y).abs() < 0.5,
+            "no reflow across the flip: toggle {g0:?}->{g1:?} float {f0:?}->{f1:?}"
+        );
+    }
+
+    /// AC-2+AC-3 (the :2013 tap-vs-drag law): a TAP on the docked toggle
+    /// flips the bit — `mixer_independent()` reflects it while docked —
+    /// but never docks/floats/moves the window; a DRAG starting on the
+    /// toggle never carries the window (the header-strip exclusion owns
+    /// the press) and never flips (the widget click is suppressed).
+    #[test]
+    fn v277_link_tap_flips_and_drag_never_carries() {
+        let mut app = headless_app("v277tap");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        v253_mixer_docked(&mut app, &ctx);
+        let dock0 = app.dock_rects[3];
+        assert!(!mixer_independent(&app), "docked + linked = mirrored");
+        let g = galley_centers(&mut app, &ctx, "link: main GUI", true)
+            .first()
+            .copied()
+            .expect("toggle paints");
+        // TAP: press+release at the same point — flips, window stays.
+        click_pt(&mut app, &ctx, g);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.mixer_follow_tracks, "the tap flipped the bit");
+        assert!(
+            mixer_independent(&app),
+            "mixer_independent() reflects the flip while docked"
+        );
+        assert!(is_docked(&app, 3), "the tap never floats the window");
+        assert!(
+            (app.dock_rects[3][0] - dock0[0]).abs() < 0.5
+                && (app.dock_rects[3][1] - dock0[1]).abs() < 0.5,
+            "the tap never moves the window: {:?} vs {dock0:?}",
+            app.dock_rects[3]
+        );
+        // DRAG from the toggle: no carry, no flip-back.
+        let g2 = galley_centers(&mut app, &ctx, "link: own layout", true)
+            .first()
+            .copied()
+            .expect("toggle paints after the flip");
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(g2), btn(g2, egui::PointerButton::Primary, true)],
+        );
+        for s in 1..=4 {
+            frame(
+                &mut app,
+                &ctx,
+                vec![moved(egui::pos2(g2.x + 20.0 * s as f32, g2.y))],
+            );
+        }
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(
+                egui::pos2(g2.x + 80.0, g2.y),
+                egui::PointerButton::Primary,
+                false,
+            )],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            !app.mixer_follow_tracks,
+            "the drag never flipped back (the widget click was suppressed)"
+        );
+        assert!(app.free_drag.is_none(), "the drag never carried the window");
+        assert!(is_docked(&app, 3), "the window stayed docked");
+        assert!(
+            (app.dock_rects[3][0] - dock0[0]).abs() < 0.5,
+            "the window never moved: {:?} vs {dock0:?}",
+            app.dock_rects[3]
+        );
+    }
+
+    /// AC-1 retirement law (card t_e780ec9c): the v253 body band must
+    /// STAY GONE — whole-file scan (the v273 law: comments included),
+    /// needles concat-split so this pin's own literals can never satisfy
+    /// them (the vacuous-pin law). The chip geometry has ONE home read by
+    /// exactly its two consumers (paint + press-loop hit) — the
+    /// `win_dock_btn_rect` law — and the docked widget rides the reserved
+    /// add_sized slot.
+    #[test]
+    fn v277_band_retired_and_chip_geometry_single_source() {
+        let src = include_str!("ui.rs");
+        for forbidden in [
+            concat!("MIX_LINK_", "HDR"),
+            concat!("id_salt(", "\"mixlink\")"),
+        ] {
+            assert!(
+                !src.contains(forbidden),
+                "the retired v253 body-band token {forbidden:?} must not survive \
+                 (card t_e780ec9c: the toggle moved to the window header)"
+            );
+        }
+        assert_eq!(
+            src.matches(concat!("fn wi", "n_link_chip_rect(")).count(),
+            1,
+            "win_link_chip_rect has exactly one definition (no floating twin)"
+        );
+        assert_eq!(
+            src.matches(concat!("win_li", "nk_chip_rect(&r)")).count(),
+            2,
+            "the chip rect is read by exactly its paint + press-loop consumers"
+        );
+        assert!(
+            src.contains(concat!("[MIX_LINK_CHIP_W, 18.", "0],")),
+            "the docked widget rides the add_sized reserved slot (v32 law)"
         );
     }
 
@@ -89898,11 +90303,14 @@ mod tests {
             thumbs.iter().any(|t| bar.contains(t.center()) && t.height() >= 24.0),
             "thumb painted inside the bar: {thumbs:?}"
         );
-        // The bar never covers the header band: it starts at/after the
-        // panel top + the link-header band.
+        // The bar never covers the header band: post-v277 (card
+        // t_e780ec9c) the band is the grid-anchored hiding backdrop —
+        // the bar starts at/after it (v253's forced 26 px toggle-band
+        // floor is retired; the toggle lives in the window header now).
         assert!(
-            bar.min.y >= app.mix_panel_rect.min.y + MIX_LINK_HDR - 1.0,
-            "bar starts below the header band: bar {bar:?} panel {:?}",
+            bar.min.y >= app.grid_anchor.min(app.mix_panel_rect.max.y) - 1.0,
+            "bar starts below the header band: bar {bar:?} anchor {} panel {:?}",
+            app.grid_anchor,
             app.mix_panel_rect
         );
         // -- fit (2 tracks): no bar, no chrome shapes at all.
