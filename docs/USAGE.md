@@ -691,8 +691,8 @@ dock deliberately carries no master controls of its own:
 - **BS.1770-4 loudness** readouts — momentary, short-term, integrated
   **LUFS** plus **LRA** — the same measurement basis as dedicated loudness
   meters, so you can check a mix against a streaming target before export;
-- a **real-time spectrum viewer** (log-frequency, post-master-gain) for
-  spotting build-up and holey EQ at a glance.
+- a **real-time spectrum viewer** (log-frequency, equal-width bars,
+  post-master-gain) for spotting build-up and holey EQ at a glance.
 
 The window docks (right edge by default), floats, and tabs like every
 other window, and it folds its meter column gracefully when shrunk.
