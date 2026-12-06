@@ -100,6 +100,12 @@ pub(crate) const SPEC_TXT: Color32 = Color32::from_rgb(120, 120, 128);
 /// spectrum panel (paint_trace_points / paint_trace_line). v174 swept
 /// this painter's chrome but missed the trace color itself.
 pub(crate) const SPEC_TRACE: Color32 = Color32::from_rgb(220, 220, 220);
+/// v276 (card t_b79d33a3): the persistent peak-hold ("keep peaks")
+/// trace in the MASTER OUT spectrum panel — amber, deliberately distinct
+/// from the decaying SPEC_TRACE peak caps so the hold mode reads as its
+/// own diagnostic layer. Palette home per TS-028 (kit.rs is the audit-
+/// exempt color home; the design-audit tripwire never scans this file).
+pub(crate) const SPEC_PK_HOLD: Color32 = Color32::from_rgb(255, 190, 80);
 
 /// Theme-resolved kit chrome for the bridge widgets. Dark mode returns
 /// the historical constants byte-for-byte (pins freeze them); light mode
@@ -619,6 +625,9 @@ mod tests {
         assert_eq!(SPEC_BG, Color32::from_rgb(24, 24, 29));
         assert_eq!(SPEC_GRID, Color32::from_rgb(58, 58, 66));
         assert_eq!(SPEC_TXT, Color32::from_rgb(120, 120, 128));
+        // v276 (card t_b79d33a3): the peak-hold trace token frozen at
+        // its birth literal (the family law: tokens never drift silently).
+        assert_eq!(SPEC_PK_HOLD, Color32::from_rgb(255, 190, 80));
     }
 
     #[test]
