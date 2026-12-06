@@ -59,8 +59,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   (or any bus) and the audio returns bit-for-bit — the silent state is a
   routing choice, never a mute.
 - **The mixer carries its own link switch.** A compact `link: main GUI /
-  link: own layout` toggle now sits in the mixer panel's header row —
-  docked or floating, the same button. Linked (the default) keeps the
+  link: own layout` toggle now sits in the mixer's window header right
+  beside the float/dock buttons — the same switch whether docked or
+  floating. Linked (the default) keeps the
   historic contract: while docked left/right the strips mirror the main
   GUI's track heights and scroll. Click to own layout and the mixer
   instantly becomes its own view — uniform strips, its own scroll — and
