@@ -627,7 +627,7 @@ fn build_bands(sr: f32) -> Vec<SpecBand> {
         let f_hi = (f_lo * 2.0).min(nyq);
         // Cell-matched window for this band: spacing == cell width at f_lo.
         let want = (sr / (f_lo * cell_factor)).ceil() as usize;
-        let n = want.next_power_of_two().min(SPEC_WINDOW_CAP).max(4);
+        let n = want.next_power_of_two().clamp(4, SPEC_WINDOW_CAP);
         raw.push((f_lo, f_hi, n));
         f_lo *= 2.0;
     }
@@ -1867,11 +1867,11 @@ mod tests {
         // (b) no exact-equal adjacent cells (nearest-bin duplication).
         let mut dup_pairs = 0usize;
         let mut first_dup = usize::MAX;
-        for i in floor_cell..DISPLAY_POINTS - 1 {
-            if db[i] == db[i + 1] {
+        for (j, w) in db[floor_cell..DISPLAY_POINTS - 1].windows(2).enumerate() {
+            if w[0] == w[1] {
                 dup_pairs += 1;
                 if first_dup == usize::MAX {
-                    first_dup = i;
+                    first_dup = floor_cell + j;
                 }
             }
         }

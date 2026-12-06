@@ -76000,19 +76000,27 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        kit_clear();
-        let (_texts, _amber) = v276_paint(&mut app, &ctx, vec![]);
-        let rects = kit_probe("spectrum");
-        assert_eq!(rects.len(), 1, "the panel registers its rect once: {rects:?}");
-        let rect = rects[0];
         // The tone + the pump's display seam (hand-driven: frame() does
-        // not run eframe logic()).
+        // not run eframe logic()).  v278 (card t_bf67b2af): fed BEFORE
+        // the probe paint on purpose — FFT_WINDOW now covers a full deep
+        // band window (65536 > the 400 ms LUFS window), so ONE feed
+        // completes the momentary integral and flips that row from
+        // "   —" (4 chars) to a 6-wide value, reflowing the
+        // content-sized window's spectrum column by the same 2 chars.
+        // A probe taken before the feed would hand the click a stale
+        // rect — the old green depended on the feed staying under the
+        // LUFS window, a constants coincidence v278 ends.
         let freq = v276_tone_freq();
         {
             let ms = app.meter_state.as_mut().expect("meter");
             v276_feed_tone(ms, freq, 0.5);
             ms.refresh_display(0.0);
         }
+        kit_clear();
+        let (_texts, _amber) = v276_paint(&mut app, &ctx, vec![]);
+        let rects = kit_probe("spectrum");
+        assert_eq!(rects.len(), 1, "the panel registers its rect once: {rects:?}");
+        let rect = rects[0];
         // The cell under the tone, with the INDEPENDENT physical anchor:
         // the cell center must be within 1% of the tone (a second
         // transform or a linear axis lands far outside).
