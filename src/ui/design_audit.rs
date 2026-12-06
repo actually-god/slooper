@@ -599,7 +599,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/rt_recovery.rs", "pub const FAULT_DEVICE: u32 = 2;", 1), // non-UI file audio/rt_recovery.rs: ABI/plumbing const
     ("audio/rt_recovery.rs", "pub const FAULT_NONE: u32 = 0;", 1), // non-UI file audio/rt_recovery.rs: ABI/plumbing const
     ("audio/rt_recovery.rs", "pub const FAULT_STREAM: u32 = 1;", 1), // non-UI file audio/rt_recovery.rs: ABI/plumbing const
-    ("meter.rs", "pub const FFT_WINDOW: usize = 16384;", 1), // non-UI file meter.rs: ABI/plumbing const
+    ("meter.rs", "pub const SPEC_WINDOW_CAP: usize = 65536;", 1), // non-UI file meter.rs: DSP plumbing const — v278 (card t_bf67b2af): deepest capture window (65536 = 1.37 s @48 kHz), zero geometry; single home feeding FFT_WINDOW (now an alias of this cap — the old `= 16384` numeric row is retired, the alias is not a scanned geom decl) + the deep band's npo2 clamp; the spike-chosen cap that keeps the band bank at 2354 us/frame (citest, 14 % of the 16.6 ms budget)
     ("audio/mod.rs", "pub const GAIN_MAX_DB: f32 = 12.0;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("audio/rt_recovery.rs", "pub const JACK_REBUILD_BUDGET: u32 = 3;", 1), // non-UI file audio/rt_recovery.rs: ABI/plumbing const
     ("presetbar.rs", "pub const LABEL_COL: f32 = 72.0;", 1), // non-UI file presetbar.rs: ABI/plumbing const
