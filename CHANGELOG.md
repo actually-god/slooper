@@ -8,6 +8,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **The master spectrum can be inspected.** Hold **left click** anywhere
+  on the spectrum and the panel reads out the **frequency** at the cursor
+  and the **current level** (dBFS) at that reading, with the
+  **dominant frequency** of the current frame in the panel corner; the
+  new **pk** button (beside **reset I**) arms **peak hold** — an amber
+  trace that keeps the loudest reading at every frequency until you
+  toggle it off (which clears it).
+
 - **The master channel has an effect chain of its own.** Every track
   routed to MASTER contributes its post-fader output, and that sum now
   passes through a master FX chain before the master fader — the **FX · N**
