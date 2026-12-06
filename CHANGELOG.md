@@ -59,8 +59,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   (or any bus) and the audio returns bit-for-bit — the silent state is a
   routing choice, never a mute.
 - **The mixer carries its own link switch.** A compact `link: main GUI /
-  link: own layout` toggle now sits in the mixer panel's header row —
-  docked or floating, the same button. Linked (the default) keeps the
+  link: own layout` toggle now sits in the mixer's window header right
+  beside the float/dock buttons — the same switch whether docked or
+  floating. Linked (the default) keeps the
   historic contract: while docked left/right the strips mirror the main
   GUI's track heights and scroll. Click to own layout and the mixer
   instantly becomes its own view — uniform strips, its own scroll — and
@@ -217,6 +218,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   restarts, and points stay the default.
 
 ### Changed
+
+- **The mixer's scrollbar now matches the main GUI's.** The mixer's
+  vertical scrollbar was a solid 12 px bar; it is now the same thin
+  floating bar the timeline's track stack uses: invisible until the
+  pointer comes near the mixer, faint and thin while the pointer is over
+  the panel, and expanding to a full grabbable bar when the pointer
+  hovers its edge — still fully draggable in both linked and independent
+  modes, and overflow stays one wheel-scroll away.
 
 - **The master spectrum reads as discrete equal-width bars.** The points
   trace now aggregates the log-frequency projection into bars at a fixed
@@ -468,6 +477,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   All share the standard look, the safe-default Cancel, and `Esc`.
 
 ### Fixed
+
+- **The mouse wheel works over the mixer again.** With the mixer docked
+  and linked to the timeline (the default), the plain wheel over the
+  mixer panel did nothing — the scroll gesture was only wired for the
+  independent placements. It now scrolls the mixer in every placement,
+  and while linked it drives the same shared scroll as the scrollbar
+  drag, so the strips stay perfectly aligned with their tracks.
 
 - **The Settings window states the real version.** Its footer used to lead
   with the internal development-chain stamp ("internal version: v130"),
