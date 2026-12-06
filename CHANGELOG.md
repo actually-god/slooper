@@ -210,6 +210,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The master spectrum reads as discrete equal-width bars.** The points
+  trace now aggregates the log-frequency projection into bars at a fixed
+  3 px pitch (2 px bar + 1 px gap), so every bar is the same width at any
+  panel size — instead of sub-pixel per-cell columns that blurred into a
+  continuous haze. The smooth-line mode draws through the same data, and
+  the parametric EQ analyser follows the same bar language; the
+  measurement itself is unchanged (equal-per-octave log cells,
+  30 Hz…20 kHz, −120…0 dBFS).
+
 - **Tabbed out, but still watching — the UI now breathes at ~20 fps.** With
   another window focused and the transport or audio running, slooper crawled
   at about 1 fps: v251's idle safety net (one repaint a second) fired
