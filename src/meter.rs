@@ -449,6 +449,37 @@ pub fn spec_bar_first_cell(j: usize, n_cells: usize, n_bars: usize) -> usize {
     (q as usize).clamp(0, n_cells)
 }
 
+/// v276 (card t_b79d33a3): the ONE cursor→display-cell mapping for the
+/// inspect readout. `x` is PANEL-RELATIVE (0..=width). The v162 cell
+/// grid is uniform on screen (equal-per-octave
+/// [`cell_lo`](Spectrum::cell_lo) cells are exactly `width / n_cells` px
+/// each — the v162 R2 doc's own claim), so the exact inverse of the ln
+/// frequency mapping is the uniform-cell inverse
+/// `floor(x / width · n_cells)` — the ln terms
+/// cancel, which is WHY this is still "the sibling's one mapping" and
+/// not a second transform. Clamped to [0, n_cells−1]; NaN/negative x
+/// lands on cell 0.
+pub fn spec_cell_of_x(x: f32, width: f32, n_cells: usize) -> usize {
+    if width <= 0.0 || n_cells == 0 {
+        return 0;
+    }
+    let c = (x / width * n_cells as f32).floor();
+    if c.is_nan() || c < 0.0 {
+        return 0; // negative or NaN (the saturating cast would too)
+    }
+    (c as usize).min(n_cells - 1) // float→int cast saturates; clamp after
+}
+
+/// v276 (card t_b79d33a3): the frequency of display cell `i` — the
+/// geometric center of its [`cell_lo`](Spectrum::cell_lo) band (the ONE
+/// grid function). The inspect readout derives its frequency ONLY
+/// through this + [`spec_cell_of_x`] (card law: no second transform).
+pub fn spec_cell_freq(i: usize, n_cells: usize) -> f32 {
+    let lo = Spectrum::cell_lo(SPEC_F_MIN, SPEC_F_MAX, i, n_cells);
+    let hi = Spectrum::cell_lo(SPEC_F_MIN, SPEC_F_MAX, i + 1, n_cells);
+    (lo * hi).sqrt()
+}
+
 /// Real-time spectrum analyzer: keeps the last `n` mono-summed samples,
 /// applies Hann, and runs an in-place iterative radix-2 FFT on demand
 /// (GUI thread, once per paint). Bin magnitudes are dBFS-referenced: a
@@ -854,6 +885,14 @@ pub struct MasterMeter {
     pub line_db: Vec<f32>,
     /// v185: smoothed peak-hold companion of [`line_db`](Self::line_db).
     pub line_pk: Vec<f32>,
+    /// v276 (card t_b79d33a3): the PEAK-HOLD ("keep peaks") table — a
+    /// persistent max-hold of [`disp_db`](Self::disp_db) with NO decay
+    /// while the mode is on (the decaying `disp_pk`/`peak_db` caps stay
+    /// the meter-ballistics layer; this is the diagnostic "what has the
+    /// loudest energy been" layer). Filled by [`update_pk_hold`](Self::
+    /// update_pk_hold) from the UI pump, beside `refresh_display`; EMPTY
+    /// until the first call — the same cold-start contract as `disp_db`.
+    pub pk_hold_db: Vec<f32>,
 }
 
 impl MasterMeter {
@@ -872,6 +911,7 @@ impl MasterMeter {
             disp_pk: Vec::new(),
             line_db: Vec::new(),
             line_pk: Vec::new(),
+            pk_hold_db: Vec::new(),
         }
     }
 
@@ -894,6 +934,35 @@ impl MasterMeter {
         );
         self.spectrum.smooth_log(&self.disp_db, &mut self.line_db);
         self.spectrum.smooth_log(&self.disp_pk, &mut self.line_pk);
+    }
+
+    /// v276 (card t_b79d33a3): the ONE writer of
+    /// [`pk_hold_db`](Self::pk_hold_db). `on` = max-hold this frame's
+    /// [`disp_db`](Self::disp_db) into the table and KEEP it (no decay —
+    /// the "keep peaks" law: a transient stays visible until the user
+    /// clears); `off` = clear to the floor. The table survives between
+    /// calls on the warm path: capacity-keeping resizes only (the same
+    /// discipline as [`Spectrum::smooth_log`]; region-pinned by
+    /// v162_rt_facing_code_never_allocates).
+    pub fn update_pk_hold(&mut self, on: bool) {
+        let n = self.disp_db.len();
+        if n == 0 {
+            return;
+        }
+        if !on {
+            self.pk_hold_db.clear();
+            self.pk_hold_db.resize(n, -240.0);
+            return;
+        }
+        if self.pk_hold_db.len() != n {
+            self.pk_hold_db.clear();
+            self.pk_hold_db.resize(n, -240.0);
+        }
+        for (h, &d) in self.pk_hold_db.iter_mut().zip(self.disp_db.iter()) {
+            if d > *h {
+                *h = d;
+            }
+        }
     }
 
     /// Feed a drained interleaved stereo chunk (any length): the FULL
@@ -1396,6 +1465,132 @@ mod tests {
             sm.matches("resize").count(),
             2,
             "smooth_log must keep exactly the two warm-reuse resizes"
+        );
+        // v276 (card t_b79d33a3): the peak-hold table update joined the
+        // per-frame pump with the SAME discipline — the two
+        // capacity-keeping resizes (off-clear + first-fill) and nothing
+        // else; the max-hold scan is pure f32 compares.
+        let pk = grab(
+            "pub fn update_pk_hold(&mut self, on: bool) {",
+            "    /// Feed a drained",
+        );
+        for needle in ["vec![", "Vec::new", "to_vec", "collect"] {
+            assert!(!pk.contains(needle), "update_pk_hold allocates: {needle}");
+        }
+        assert_eq!(
+            pk.matches("resize").count(),
+            2,
+            "update_pk_hold must keep exactly the two warm-reuse resizes"
+        );
+    }
+
+    /// v276 (card t_b79d33a3): the ONE cursor<->cell mapping law —
+    /// round-trip through the cell_lo grid (freq -> x -> cell -> freq
+    /// within half a cell band AND within 1 % of the true frequency),
+    /// the uniform-grid identity at every cell center, the edge clamps,
+    /// and monotonicity. Both homes derive from `cell_lo` alone — the
+    /// pin fails if a second transform ever creeps in (a linear-axis
+    /// mapping misses the band containment at the low/mid/high anchors).
+    #[test]
+    fn v276_cell_mapping_roundtrip() {
+        use crate::meter::{
+            spec_cell_freq, spec_cell_of_x, DISPLAY_POINTS, FFT_WINDOW, SPEC_F_MAX, SPEC_F_MIN,
+        };
+        let n = DISPLAY_POINTS;
+        let width = 450.0f32;
+        let ln_span = (SPEC_F_MAX / SPEC_F_MIN).ln();
+        // The painter's x_of (the decade grid lines) — the ln mapping the
+        // bars/splines tile; the round-trip must agree with it.
+        let x_want = |f: f32| width * (f / SPEC_F_MIN).ln() / ln_span;
+        // Bin-exact 48 kHz tone (342 · 48000/16384) — computed, not a
+        // long decimal literal (the clippy float-precision law).
+        let f_mid = 342.0 * 48_000.0 / FFT_WINDOW as f32;
+        for f in [100.0f32, f_mid, 10_000.0] {
+            let cell = spec_cell_of_x(x_want(f), width, n);
+            let back = spec_cell_freq(cell, n);
+            let lo = Spectrum::cell_lo(SPEC_F_MIN, SPEC_F_MAX, cell, n);
+            let hi = Spectrum::cell_lo(SPEC_F_MIN, SPEC_F_MAX, cell + 1, n);
+            assert!(
+                back > lo && back < hi,
+                "cell {cell} center {back} outside its band [{lo}, {hi})"
+            );
+            assert!(
+                (back - f).abs() / f < 0.01,
+                "round-trip {f} Hz -> cell {cell} -> {back} Hz drifted >1%"
+            );
+        }
+        // Uniform-grid identity at every cell CENTER (the law the
+        // painter's spline grid and the overlay both ride).
+        let sw = width / n as f32;
+        for i in 0..n {
+            assert_eq!(
+                spec_cell_of_x((i as f32 + 0.5) * sw, width, n),
+                i,
+                "cell {i} center x"
+            );
+        }
+        // Edge clamps + degenerate inputs.
+        assert_eq!(spec_cell_of_x(-5.0, width, n), 0);
+        assert_eq!(spec_cell_of_x(f32::NAN, width, n), 0);
+        assert_eq!(spec_cell_of_x(width, width, n), n - 1);
+        assert_eq!(spec_cell_of_x(width * 3.0, width, n), n - 1);
+        assert_eq!(spec_cell_of_x(10.0, 0.0, n), 0);
+        // Monotone across the sweep; the first cell starts at f_min.
+        let mut prev = 0.0f32;
+        for i in 0..n {
+            let f = spec_cell_freq(i, n);
+            assert!(f > prev, "cell freq not monotone at {i}");
+            prev = f;
+        }
+        assert!((spec_cell_freq(0, n) - SPEC_F_MIN).abs() / SPEC_F_MIN < 0.01);
+    }
+
+    /// v276 (card t_b79d33a3): the peak-hold table law — a loud frame's
+    /// reading is KEPT with no decay while the mode is on (the decaying
+    /// `disp_pk` ballistics are the contrast), the warm path keeps its
+    /// capacity (allocation-flat, the v162 discipline), and off/re-on
+    /// clears to a fresh floor.
+    #[test]
+    fn v276_pk_hold_table_law() {
+        let sr = 48_000;
+        let mut mm = MasterMeter::new(sr);
+        // One full window of a -6 dBFS bin-exact sine (342 · sr/FFT_WINDOW
+        // — computed, not a long decimal literal: the clippy precision law).
+        let f_tone = 342.0 * sr as f32 / FFT_WINDOW as f32;
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        for i in 0..FFT_WINDOW {
+            let v = 0.5 * (2.0 * std::f32::consts::PI * f_tone * i as f32 / sr as f32).sin();
+            buf.push(v);
+            buf.push(v);
+        }
+        mm.feed(&buf);
+        mm.refresh_display(0.0);
+        assert_eq!(mm.pk_hold_db.len(), 0, "empty until the first update");
+        mm.update_pk_hold(true);
+        let loud = mm.pk_hold_db.iter().cloned().fold(f32::MIN, f32::max);
+        assert!(loud < -3.0 && loud > -9.0, "sine cell held {loud} dB");
+        let cap = mm.pk_hold_db.capacity();
+        // Silence: disp_db falls, the hold table does NOT.
+        let silent = vec![0.0f32; FFT_WINDOW * 2];
+        mm.feed(&silent);
+        mm.refresh_display(0.0);
+        mm.update_pk_hold(true);
+        let quiet = mm.disp_db.iter().cloned().fold(f32::MIN, f32::max);
+        let held = mm.pk_hold_db.iter().cloned().fold(f32::MIN, f32::max);
+        assert!(quiet < loud - 30.0, "silence dropped the trace to {quiet}");
+        assert!(held > loud - 0.5, "the hold kept {held} vs {loud}");
+        assert_eq!(mm.pk_hold_db.capacity(), cap, "warm path kept capacity");
+        // Off clears to the floor.
+        mm.update_pk_hold(false);
+        assert!(
+            mm.pk_hold_db.iter().all(|&d| d <= -239.0),
+            "off cleared the table"
+        );
+        // Back on: a fresh hold of the current (silent) frame.
+        mm.update_pk_hold(true);
+        assert!(
+            mm.pk_hold_db.iter().all(|&d| d <= -239.0),
+            "re-on starts fresh"
         );
     }
 
