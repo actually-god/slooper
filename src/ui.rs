@@ -15,7 +15,7 @@
 //!   quantize/snap subdivisions, zoom — also Ctrl+wheel; Shift+wheel pans
 //!   horizontally) above the timeline: a ruler pinned above the track
 //!   scroll (scrub + draggable loop handles) and one seamless block per
-//!   track (flush lane strips, hairline separators, one continuous playhead
+//!   track (flush lane strips, visible separator bars, one continuous playhead
 //!   line). Track geometry is shared with the mixer via [`App::track_rows`].
 //! - right panel: MIXER dock — one strip per track, vertically aligned with
 //!   its timeline block: name/REC/play-gate/child buttons, vol/gain/pan
@@ -1065,9 +1065,21 @@ const COL_CLIP_NOTES_SEL: Color32 = Color32::from_rgb(180, 235, 255);
 /// The automation curve drawn over automation-asset clips.
 const COL_AUTO_CURVE: Color32 = Color32::from_rgb(255, 130, 130);
 const COL_AUTO_CURVE_SEL: Color32 = Color32::from_rgb(255, 190, 190);
-/// Track separation bar: resting / hot-under-the-grab.
-const COL_SEP_BAR: Color32 = Color32::from_rgb(56, 56, 64);
-const COL_SEP_BAR_HOT: Color32 = Color32::from_rgb(96, 96, 116);
+/// Track separation bar: resting / hot-under-the-grab. v275 (card
+/// t_64324ed2, user report 2026-12-05): the resting tone was (56,56,64) —
+/// ~1.5:1 against BOTH the lane bg it divides (kit::SPEC_BG 24,24,29) and
+/// the dark panel fill: "the exact same color as the rest of the UI". The
+/// new tone clears the 3:1 readability floor against both (pinned by
+/// v275_separator_bar_paints_visible) while staying BELOW the grid's
+/// bar-line gray(135) luma — a divider must never outshine the timeline's
+/// own structure. The kit hairline family (SEP/SEP_SOFT) was checked and
+/// does NOT fit: both tones are darker than the fix needs (they are 1-px
+/// row rules, not a 5-px band divider), so the arrangement bar keeps its
+/// v175 data-palette home with retargeted values. The hover tone keeps
+/// the historical +40/+40/+52 step over resting — the grab feedback reads
+/// exactly as it always did.
+const COL_SEP_BAR: Color32 = Color32::from_rgb(106, 106, 124);
+const COL_SEP_BAR_HOT: Color32 = Color32::from_rgb(146, 146, 176);
 /// Skip-to-start/-end button glyphs: resting / hover. Kept in the palette
 /// (not kit): transport chrome with a single use site — an exemption with
 /// its reason, per the ts-028 "token or exempt-with-reason" rule.
@@ -1509,8 +1521,16 @@ const TRACK_MIN_H: f32 = 96.0;
 /// Smallest height a lane may be squeezed to when the user resizes a track.
 const LANE_MIN_H: f32 = 36.0;
 /// Separation bar painted between adjacent tracks (the only gap left).
-const TRACK_SEP: f32 = 3.0;
+/// v275 (card t_64324ed2, user report 2026-12-05): 3 -> 5 px — the bar was
+/// "extremely thin" at 3 px. PAINT-ONLY thickness inside the fixed
+/// TRACK_SEP_HIT band below: layout, the shared mixer pitch and every
+/// stack walk are byte-unchanged (track_h never included the band), and
+/// the v271 velocity-seam twin centers on the seam, so its pins (color +
+/// center-y + width filters) ride the new thickness untouched.
+const TRACK_SEP: f32 = 5.0;
 /// Hit height around the separation bar — it doubles as the resize handle.
+/// v275: UNCHANGED by the visibility pass — the grab target is exactly
+/// what it was ("visible must not mean a smaller grab target").
 const TRACK_SEP_HIT: f32 = 7.0;
 
 /// v35 R2: empty measures of grid painted PAST the project end — the
@@ -15996,7 +16016,8 @@ impl App {
         // shallowest v127 press is the painted top of a 127 bar at
         // min.y + VEL_PAD, so a seam-straddling hit band would steal that
         // press and break the ONE-geometry law; the grid side keeps its
-        // exact pixels (the painted 3px bar still straddles for the look).
+        // exact pixels (the painted 5px bar still straddles for the look;
+        // v275 thickened the family bar 3 -> 5 px, paint-only).
         let vel_handle = egui::Rect::from_min_max(
             egui::pos2(grid_x0, vel_lane.min.y - TRACK_SEP_HIT),
             egui::pos2(rect.max.x - SB, vel_lane.min.y),
@@ -34477,7 +34498,9 @@ fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
 }
 
 /// One track's grid block: every lane strip, edge to edge with zero spacing,
-/// closed by a thin separation bar. All controls live in the mixer panel —
+/// closed by a visible separation bar (v275: 5 px paint-only inside the
+/// unchanged 7 px grab band — the flush-lane law and the playhead
+/// continuity are untouched). All controls live in the mixer panel —
 /// this block's height is exactly [`App::track_h`], which the mixer shares.
 #[allow(clippy::too_many_arguments)] // +cull_ok (v240): gesture gate computed once per frame by the caller
 fn track_block(
@@ -72179,6 +72202,18 @@ mod tests {
                 if rs.fill.a() == 0 || rs.rect.is_negative() {
                     continue;
                 }
+                // v275 (card t_64324ed2): the arrangement's separator bars
+                // (COL_SEP_BAR family) render BEHIND the floating sampler-map
+                // window and now paint 5 px — inside this scan's 4-18 px
+                // scrollbar band — spanning the full grid content width, so
+                // they out-width the map's own scrollbar (~1136 px) and win
+                // the max_by_key pick. They are not map scroll chrome; exclude
+                // them by fill so the scan sees the map's real bars only.
+                // (They were 3 px pre-v275 — below the band — which is why
+                // this never triggered before.)
+                if rs.fill == COL_SEP_BAR || rs.fill == COL_SEP_BAR_HOT {
+                    continue;
+                }
                 if (4.0..=18.0).contains(&w) && h >= 60.0 {
                     vbars.push(rs.rect);
                 } else if (4.0..=18.0).contains(&h) && w >= 60.0 {
@@ -79714,6 +79749,9 @@ mod tests {
     /// corridor's data tints are bound to the ONE COL_* palette (kit tokens
     /// where kit owns the value), the palette holds the historical values
     /// verbatim, and the two grab-edge tolerances live in one home.
+    /// v275 (card t_64324ed2): COL_SEP_BAR / COL_SEP_BAR_HOT retargeted to
+    /// the separator-visibility pass (the single-home law is unchanged —
+    /// the values moved, the pins follow in the same commit).
     #[test]
     fn v175_arrangement_tints_single_home() {
         let srcs = include_str!("ui.rs");
@@ -79729,8 +79767,8 @@ mod tests {
             ("COL_CLIP_NOTES_SEL", "Color32::from_rgb(180, 235, 255)"),
             ("COL_AUTO_CURVE", "Color32::from_rgb(255, 130, 130)"),
             ("COL_AUTO_CURVE_SEL", "Color32::from_rgb(255, 190, 190)"),
-            ("COL_SEP_BAR", "Color32::from_rgb(56, 56, 64)"),
-            ("COL_SEP_BAR_HOT", "Color32::from_rgb(96, 96, 116)"),
+            ("COL_SEP_BAR", "Color32::from_rgb(106, 106, 124)"),
+            ("COL_SEP_BAR_HOT", "Color32::from_rgb(146, 146, 176)"),
             ("COL_SKIP_FG", "Color32::from_rgb(205, 210, 226)"),
             ("COL_SKIP_FG_HOVER", "Color32::from_rgb(240, 244, 255)"),
         ];
@@ -79751,8 +79789,8 @@ mod tests {
             "from_rgb(180, 235, 255)",
             "from_rgb(255, 130, 130)",
             "from_rgb(255, 190, 190)",
-            "from_rgb(56, 56, 64)",
-            "from_rgb(96, 96, 116)",
+            "from_rgb(106, 106, 124)",
+            "from_rgb(146, 146, 176)",
             "from_rgb(205, 210, 226)",
             "from_rgb(240, 244, 255)",
         ];
@@ -90979,5 +91017,165 @@ mod tests {
             }
         }
         println!("V266REPRO ALIVE {}", dir.display());
+    }
+
+    // ============ v275 (t_64324ed2): child-track separator visibility ====
+    // User report 2026-12-05: "Child tracks' separator bar (the divider
+    // between each child) is extremely thin and is the exact same color as
+    // the rest of the UI; it should be a bit more visible." The fix rides
+    // the arrangement's EXISTING separator family (the track_block bar —
+    // the SAME component family as the v271 velocity seam): paint-only
+    // thickness 3 -> 5 px inside the UNCHANGED 7 px grab band, and a
+    // resting tone that clears the 3:1 readability floor against BOTH
+    // backgrounds it divides while staying below the grid bar-line. The
+    // hover step keeps the historical +40/+40/+52 delta.
+
+    /// WCAG contrast ratio between two opaque colors — the measurable
+    /// "visibly distinct" law of the user report ((L1+0.05)/(L2+0.05),
+    /// sRGB-linearized).
+    fn v275_contrast(a: Color32, b: Color32) -> f32 {
+        let lin = |c: u8| {
+            let c = c as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum = |c: Color32| 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
+        let (l1, l2) = (lum(a), lum(b));
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn v275_separator_bar_paints_visible() {
+        let mut app = headless_app("v275sepvis");
+        let ctx = egui::Context::default();
+        // The user's scenario: track 1 with two child lanes.
+        app.arr.add_lane(0);
+        app.arr.add_lane(0);
+        frame(&mut app, &ctx, vec![]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        // Track 0's separator-band center, in screen coords (the stack
+        // walk's own pitch: track_h + the grab band).
+        let band_c = |app: &App| app.grid_anchor - app.vscroll + app.track_h(0) + TRACK_SEP_HIT * 0.5;
+        let bars_at = |shapes: &[egui::epaint::ClippedShape], col: Color32, c: f32| -> Vec<egui::Rect> {
+            shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(r) if r.fill == col => Some(r.rect),
+                    _ => None,
+                })
+                .filter(|r| (r.center().y - c).abs() < 1.0 && r.width() > 400.0)
+                .collect()
+        };
+        // --- AC-1a: the bar PAINTS: exactly one rest bar under track 1,
+        // grid-wide, TRACK_SEP thick, centered on the grab band.
+        let c0 = band_c(&app);
+        let bars = bars_at(&shapes, COL_SEP_BAR, c0);
+        assert_eq!(
+            bars.len(),
+            1,
+            "exactly one rest separator bar under track 1 (got {})",
+            bars.len()
+        );
+        let bar = bars[0];
+        assert!(
+            (bar.height() - TRACK_SEP).abs() < 0.01,
+            "the bar IS the visible band: {:?} vs TRACK_SEP {TRACK_SEP}",
+            bar
+        );
+        // --- AC-1b: the contrast laws — the tone reads against BOTH
+        // backgrounds it divides (>= 3:1) and never outshines the grid's
+        // bar lines (the divider stays below the timeline's structure).
+        let r_lane = v275_contrast(COL_SEP_BAR, crate::kit::SPEC_BG);
+        let r_panel = v275_contrast(COL_SEP_BAR, ctx.global_style().visuals.panel_fill);
+        assert!(r_lane >= 3.0, "separator vs lane bg: {r_lane:.2}:1");
+        assert!(r_panel >= 3.0, "separator vs panel fill: {r_panel:.2}:1");
+        let lum = |c: Color32| {
+            (c.r() as u32 * 299 + c.g() as u32 * 587 + c.b() as u32 * 114) / 1000
+        };
+        assert!(
+            lum(COL_SEP_BAR) < lum(COL_BAR_LINE),
+            "the divider must not outshine the grid bar lines"
+        );
+        // --- AC-2: the resize drag works on the new geometry. The band
+        // is a drag-ONLY widget (Sense::drag), and egui 0.36 arms
+        // drag-only widgets on the PRESS frame itself — the
+        // max_click_dist decision window exists ONLY for widgets that
+        // sense BOTH clicks and drags (egui interaction.rs: "This widget
+        // is just sensitive to drags, so we can mark it as dragged right
+        // away"). The production contract the pin drives: press on the
+        // band (arms immediately, anchored at the press position), move
+        // 20 px (the track grows by the pointer delta since the anchor =
+        // exactly 20), release (commits + saves). The drag is the ONLY
+        // explicit height gesture (v208).
+        let h0 = app.track_h(0);
+        // The grab point: the band's PAINTED rect spans the whole content
+        // width, but the VISIBLE segment is clip ∩ rect — the grid content
+        // is laid out wider than its viewport (the v30 phantom-width
+        // family), so the painted bar's center can land in the clipped
+        // (invisible) region where the widget's interact_rect — and the
+        // hit-test — do not reach. Grab 60 px inside the band's left edge
+        // (the same idiom as the v271 seam pin's grid_x0+80), which is
+        // always inside the visible segment at the 1440x853 test viewport.
+        let grab_x = bar.min.x + 60.0;
+        let press = egui::pos2(grab_x, c0);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(press), btn(press, egui::PointerButton::Primary, true)],
+        );
+        let (dt, dh0, dy0) = app.sep_drag.expect(
+            "pressing the band arms the resize (a drag-only sense arms on press)",
+        );
+        assert_eq!(dt, 0, "the band under track 1 is the resize target");
+        assert!(
+            (dh0 - h0).abs() < 0.01,
+            "the drag anchors at the CURRENT height: ({dh0} vs {h0})"
+        );
+        assert!(
+            (dy0 - c0).abs() < 0.5,
+            "the drag anchors at the press position, not a later move: {dy0}"
+        );
+        let down = egui::pos2(press.x, c0 + 20.0);
+        frame(&mut app, &ctx, vec![moved(down)]);
+        assert!(
+            (app.track_h(0) - (h0 + 20.0)).abs() < 0.5,
+            "the drag grows the track by the pointer delta since the anchor: {h0} -> {}",
+            app.track_h(0)
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(down), btn(down, egui::PointerButton::Primary, false)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.sep_drag.is_none(), "the release commits");
+        // --- AC-1c: the hover feedback rides the new geometry — the band
+        // lights the hot tone at the SAME shape, the step stays legible,
+        // and unhover cools it.
+        let c1 = band_c(&app);
+        let hp = egui::pos2(grab_x, c1);
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        let hot = bars_at(&shapes, COL_SEP_BAR_HOT, c1);
+        assert_eq!(hot.len(), 1, "hovering lights the separator bar");
+        assert!(
+            (hot[0].height() - TRACK_SEP).abs() < 0.01,
+            "the hot shape IS the rest shape: {:?}",
+            hot[0]
+        );
+        assert!(
+            v275_contrast(COL_SEP_BAR_HOT, COL_SEP_BAR) >= 1.5,
+            "the hover step stays legible over the new rest tone"
+        );
+        frame(&mut app, &ctx, vec![moved(egui::pos2(hp.x, c1 - 40.0))]);
+        let shapes = v168_probe(&mut app, &ctx, vec![]);
+        assert!(
+            bars_at(&shapes, COL_SEP_BAR_HOT, c1).is_empty(),
+            "the unhovered separator cools"
+        );
     }
 }
