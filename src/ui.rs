@@ -1989,7 +1989,9 @@ pub struct App {
     /// SETTINGS checkbox share that seam).
     mixer_scroll_linked: bool,
     /// v163 (card t_5cf0f288): master spectrum trace mode — false (default)
-    /// = points per display cell, true = one continuous smooth line.
+    /// = equal-width bars over the log grid (v274 retarget; was: points per
+    /// display cell), true = one continuous smooth line through the same
+    /// data.
     /// Persisted; flipped ONLY through [`App::set_spectrum_line`] (inline
     /// words above the panel + the SETTINGS checkbox share that seam).
     spectrum_line: bool,
@@ -31011,8 +31013,9 @@ fn paint_trace_points(
 
 /// v163 (card t_5cf0f288) LINE mode: the trace is ONE continuous smooth
 /// curve through the display projection — every display cell joins the
-/// curve (in silence it rides the floor), so it never reads as
-/// separate points. Peak hold rides the same rule as one pale continuous
+/// curve (in silence it rides the floor), so it never reads as discrete
+/// bars (the v274 POINTS mode). Peak hold rides the same rule as one
+/// pale continuous
 /// line. Catmull-Rom → cubic Bézier (see [`bezier_curve`]). v185 (card
 /// t_07b9213f): the caller passes the SMOOTHED vectors (`line_db`/
 /// `line_pk`) — the spline stays exactly this; only its input data got
@@ -75468,7 +75471,7 @@ mod tests {
             let band: Vec<f32> = xs
                 .iter()
                 .zip(ys.iter())
-                .filter(|(_, y)| *y < min_y + 0.5)
+                .filter(|(_, y)| **y < min_y + 0.5)
                 .map(|(x, _)| *x)
                 .collect();
             let lo = band.iter().cloned().fold(f32::MAX, f32::min);
@@ -75730,15 +75733,24 @@ mod tests {
     }
 
     /// R3: BOTH modes paint from the identical data pipeline: same
-    /// meter, same frame budget — the points bar top of every loud
-    /// cell rides the RAW `disp_db` projection and the line curve's
-    /// knot of that cell rides the smoothed `line_db` copy the SAME
-    /// `refresh_display` seam fills (v185 retarget, card t_07b9213f:
-    /// one source of record, two views — POINTS raw, LINE smoothed;
-    /// the bar color IS the shared spec_color rule, so neither mode
-    /// can quietly re-read a different meter).
+    /// meter, same frame budget — retargeted by v274 (card
+    /// t_eeed80df) to the bar law: the POINTS bar top of every loud
+    /// bar rides the RAW `disp_db` projection (a bar's top = y_of(max
+    /// of its cells)), and the line curve's knot of a cell rides the
+    /// smoothed `line_db` copy the SAME `refresh_display` seam fills
+    /// (v185 retarget, card t_07b9213f: one source of record, two
+    /// views — POINTS raw, LINE smoothed; the bar color IS the shared
+    /// spec_color rule, so neither mode can quietly re-read a
+    /// different meter). The old shared-edge per-cell rigor is retired
+    /// WITH the per-cell bars it pinned (v274 mirror rule) — the bar
+    /// version is stricter: every painted trace vertex must belong to
+    /// a drawn bar's top (no third source), and every loud bar's top
+    /// must be exactly the max of its cells' disp_db.
     #[test]
     fn v163_both_modes_same_data() {
+        use crate::meter::{
+            spec_bar_first_cell, spec_bar_geometry, SPEC_F_MAX, SPEC_F_MIN,
+        };
         let npts = crate::meter::DISPLAY_POINTS;
         let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(400.0, 140.0));
         let mm = v163_two_tone_meter();
@@ -75752,76 +75764,134 @@ mod tests {
             time: Some(test_time()),
             ..Default::default()
         };
-        // POINTS pass: collect bar TOP corner y's per shared cell edge
-        // (skip the txt-grey axis labels and the pale peak caps by
-        // colour; skip bottom corners by y). NOTE: bar edges are SHARED
-        // — cell c-1's right top corner sits at cell c's left edge to
-        // the exact bit (sw = 25/64 is binary-exact), so each edge
-        // legitimately carries TWO bar tops: cell c-1's and cell c's.
-        // Rigor = the recorded set must be exactly that pair (no third
-        // source) and must CONTAIN this cell's own top.
+        let yc = |db: f32| rect.max.y - (db.max(-120.0) - -120.0) / 120.0 * rect.height();
+        // ---- POINTS pass: the v274 bar law ---------------------------
         let mut out_p = ctx.run_ui(mk_raw(), |ui| paint_spectrum(ui, Some(&mm), rect, false));
-        let sw = rect.width() / npts as f32;
-        let mut bar_ys: Vec<Vec<f32>> = vec![Vec::new(); npts];
+        let (nbars_raw, pitch) = spec_bar_geometry(rect.width());
+        let n_bars = nbars_raw.min(npts);
+        let bar_w = pitch - 1.0;
+        // Expected top per bar straight from the RAW projection — the
+        // pin recomputes the painter's law independently.
+        let mut bar_top: Vec<Option<f32>> = vec![None; n_bars];
+        let mut bar_loud = vec![false; n_bars];
+        for j in 0..n_bars {
+            let c0 = spec_bar_first_cell(j, npts, n_bars);
+            let c1 = spec_bar_first_cell(j + 1, npts, n_bars);
+            let mut mx = f32::MIN;
+            for c in c0..c1 {
+                mx = mx.max(mm.disp_db[c]);
+            }
+            if mx >= -118.0 {
+                // the painter's draw threshold
+                bar_top[j] = Some(yc(mx));
+                bar_loud[j] = mx > -100.0;
+            }
+        }
+        // Painted trace vertices (skip the pale peak caps, axis-label
+        // text, panel bg and grid lines by colour; skip bottom corners
+        // by y).
+        let mut verts: Vec<(f32, f32)> = Vec::new();
         for cs in &out_p.shapes {
             if let egui::epaint::Shape::Mesh(m) = &cs.shape {
                 for v in &m.vertices {
                     let (r0, g0, b0, a0) = v.color.to_tuple();
-                    // Skip: pale peak caps, axis-label text, panel bg.
-                    // (Bar colors come from spec_color — never gray —
-                    // so these skips cannot eat the trace.)
                     let gray = (r0 as i16 - g0 as i16).abs() <= 6
                         && (g0 as i16 - b0 as i16).abs() <= 6
                         && r0 >= 200;
-                    if a0 <= 100 || gray || (r0 == 120 && g0 == 120 && b0 == 128) || (r0 == 24 && g0 == 24 && b0 == 29)
+                    let grid = (r0 as i16 - 58).abs() <= 8
+                        && (g0 as i16 - 58).abs() <= 8
+                        && (b0 as i16 - 66).abs() <= 8;
+                    if a0 <= 100
+                        || gray
+                        || grid
+                        || (r0 == 120 && g0 == 120 && b0 == 128)
+                        || (r0 == 24 && g0 == 24 && b0 == 29)
                         || v.pos.y > rect.max.y - 0.5
                     {
                         continue;
                     }
-                    let c = ((v.pos.x - rect.min.x) / sw).floor() as i64;
-                    if c < 0 || c >= npts as i64 {
-                        continue;
-                    }
-                    // Corner exactly on a cell boundary (left edge of c).
-                    let left_edge = rect.min.x + c as f32 * sw;
-                    if (v.pos.x - left_edge).abs() > 0.05 {
-                        continue;
-                    }
-                    bar_ys[c as usize].push(v.pos.y);
+                    verts.push((v.pos.x, v.pos.y));
                 }
             }
         }
         out_p.textures_delta.clear();
-        // LINE pass on the SAME mm (paint only READS — one pipeline).
+        // Rigor: every vertex sits on a DRAWN bar's span and rides that
+        // bar's top — a third source (stale/foreign mesh) fails. Owner
+        // lookup is a containment SCAN, never a division: a vertex
+        // exactly on a bar's left corner can land one ulp below the
+        // division's integer boundary and mis-attribute to the gap.
+        for &(x, y) in &verts {
+            let owner = (0..n_bars).find(|&j| {
+                let x0 = rect.min.x + j as f32 * pitch + 0.5;
+                x >= x0 - 0.01 && x <= x0 + bar_w + 0.01
+            });
+            let Some(j) = owner else {
+                panic!("trace vertex at x {x} falls in no bar (gap or outside the grid)");
+            };
+            let want = bar_top[j as usize].unwrap_or_else(|| {
+                panic!(
+                    "trace vertex at x {x} rides bar {j}, which the painter must skip (< -118 dB)"
+                )
+            });
+            assert!(
+                (y - want).abs() < 0.01,
+                "bar {j} top must be y_of(max disp_db of its cells): {y} vs {want}"
+            );
+        }
+        // Coverage: every LOUD bar actually paints its top-left corner,
+        // and both tones of the fixture are present in bar space.
+        let ln_span = (SPEC_F_MAX / SPEC_F_MIN).ln();
+        let f_at = |x: f32| SPEC_F_MIN * ((x - rect.min.x) / rect.width() * ln_span).exp();
+        let mut bars_probed = 0usize;
+        let mut low = 0usize;
+        let mut high = 0usize;
+        for j in 0..n_bars {
+            if !bar_loud[j] {
+                continue;
+            }
+            let want = bar_top[j].unwrap();
+            let x0 = rect.min.x + j as f32 * pitch + 0.5;
+            assert!(
+                verts
+                    .iter()
+                    .any(|&(x, y)| (y - want).abs() < 0.01 && (x - x0).abs() < 0.01),
+                "loud bar {j} must paint its top corner at ({x0:.2},{want:.2})"
+            );
+            bars_probed += 1;
+            let fc = f_at(x0 + bar_w * 0.5);
+            if fc < 300.0 {
+                low += 1;
+            }
+            if fc > 3_000.0 {
+                high += 1;
+            }
+        }
+        assert!(
+            bars_probed >= 2,
+            "two-tone fixture must light >= 2 bars: {bars_probed}"
+        );
+        assert!(low >= 1, "the 100 Hz tone must light a low bar");
+        assert!(high >= 1, "the 8 kHz tone must light a high bar");
+        // ---- LINE pass: UNCHANGED — knots ride line_db on the
+        // uniform cell grid (the equal-width law holds in both modes:
+        // bars aggregate the grid, the line connects it).
         let mut out_l = ctx.run_ui(mk_raw(), |ui| paint_spectrum(ui, Some(&mm), rect, true));
         let mut trace: Vec<[[f32; 2]; 4]> = Vec::new();
         for cs in &out_l.shapes {
             if let egui::epaint::Shape::CubicBezier(cb) = &cs.shape {
                 if (cb.stroke.width - 1.6).abs() < 1e-6 {
-                    trace.push(cb.points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>().try_into().unwrap());
+                    trace.push(
+                        cb.points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>().try_into().unwrap(),
+                    );
                 }
             }
         }
         out_l.textures_delta.clear();
-        let yc = |db: f32| rect.max.y - (db.max(-120.0) - -120.0) / 120.0 * rect.height();
-        let mut probed = 0usize;
+        let mut line_probed = 0usize;
         for c in 0..npts {
             if mm.disp_db[c] < -100.0 {
                 continue;
             }
-            let want = yc(mm.disp_db[c]);
-            let ys = &bar_ys[c];
-            assert!(
-                ys.iter().any(|y| (y - want).abs() < 0.01),
-                "points bar top must be y_of(disp_db[{c}]): {ys:?} must contain {want}"
-            );
-            // Rigor: every y on this edge is this cell's top or the left
-            // neighbour's — a third source (stale/foreign mesh) fails.
-            let prev = if c > 0 { yc(mm.disp_db[c - 1]) } else { want };
-            assert!(
-                ys.iter().all(|y| (y - want).abs() < 0.01 || (y - prev).abs() < 0.01),
-                "cell edge {c} carries only neighbour bar tops: {ys:?} vs {want}/{prev}"
-            );
             if c < npts - 1 {
                 let knot = trace[c][0];
                 assert!(
@@ -75831,12 +75901,10 @@ mod tests {
                     yc(mm.line_db[c])
                 );
             }
-            probed += 1;
+            line_probed += 1;
         }
-        assert!(probed >= 3, "two-tone fixture painted enough loud cells: {probed}");
-    }
-
-    /// R4 (source scan): the whole paint path — grid, both trace
+        assert!(line_probed >= 3, "two-tone fixture painted enough loud cells: {line_probed}");
+    }    /// R4 (source scan): the whole paint path — grid, both trace
     /// painters, and the shared Catmull-Rom core — stays allocation-free
     /// per frame (scratch lives in MasterMeter, labels are const strs).
     /// Plus the seams audit: set_spectrum_line has EXACTLY the inline
@@ -76006,9 +76074,9 @@ mod tests {
             tips.iter().any(|t| t.contains("continuous smooth curve")),
             "inline line word must hover-explain"
         );
-        let tips = hover_until_tip(&mut app, &ctx, p_pts, &["separate points"]);
+        let tips = hover_until_tip(&mut app, &ctx, p_pts, &["equal-width bars"]);
         assert!(
-            tips.iter().any(|t| t.contains("separate points")),
+            tips.iter().any(|t| t.contains("equal-width bars")),
             "inline points word must hover-explain"
         );
         // Flip ON inline.
