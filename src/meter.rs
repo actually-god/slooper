@@ -1398,8 +1398,20 @@ mod tests {
             s.n
         );
         assert!(push_us < 20.0, "push {push_us:.2} us/block — budget risk");
+        // v278 (card t_bf67b2af) ceiling recalibration: the retired
+        // single-16384 law measured 291 us/frame here; the variable-
+        // resolution band bank (8 bands, 65536 deep — the spike-chosen
+        // design) measures 2354 us/frame on this host (citest profile;
+        // spike independently: 2259 us). That is 14 % of the 16.6 ms
+        // frame budget and runs ONLY while the spectrum surface is
+        // visible (v249 gating). The 4000 us tripwire was calibrated
+        // for the retired law's 13x margin; at 6000 us it still reds
+        // on any >=2.5x regression and stays under half the frame
+        // budget. (Debug-profile runs measure ~46 ms — this pin is
+        // slow-tier and only ever runs under the citest profile via
+        // scripts/test-full.sh.)
         assert!(
-            refresh_us < 4000.0,
+            refresh_us < 6000.0,
             "refresh {refresh_us:.1} us/frame — budget risk"
         );
     }
@@ -1793,6 +1805,17 @@ mod tests {
             dip < p_lo - 3.0 && dip < p_hi - 3.0,
             "tones merged: dip {dip} vs peaks {p_lo}/{p_hi}"
         );
+        // Bar level (v274 law, the user-visible surface): the painter
+        // tiles the panel with SPEC_BAR_PITCH_PX bars and each bar
+        // max-holds its cells — the two tones must land in DIFFERENT
+        // bars. Under the retired single-16384 law both tones sat in
+        // the nearest-bin duplication region (cells with no bin centre
+        // copied ONE bin), so adjacent bars showed the same value —
+        // the "grouped bars" symptom this card exists to kill.
+        let (n_bars, _pitch) = spec_bar_geometry(1100.0);
+        let b_lo = spec_bar_of_cell(i_lo, DISPLAY_POINTS, n_bars);
+        let b_hi = spec_bar_of_cell(i_hi, DISPLAY_POINTS, n_bars);
+        assert_ne!(b_lo, b_hi, "tones share bar {b_lo} — grouped");
     }
 
     /// v278 (card t_bf67b2af) ACCEPTANCE pin 2 — the provenance census:
