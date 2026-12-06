@@ -75929,9 +75929,7 @@ mod tests {
                     ));
                 }
                 egui::epaint::Shape::Mesh(m) => {
-                    if m.vertices.iter().any(|v| v.color == crate::kit::SPEC_PK_HOLD) {
-                        amber = true;
-                    }
+                    amber |= m.vertices.iter().any(|v| v.color == crate::kit::SPEC_PK_HOLD);
                 }
                 _ => {}
             }

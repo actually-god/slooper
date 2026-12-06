@@ -107,6 +107,10 @@ pub const LIVE: &[&str] = &[
     "show_drums",
     "show_master",
     "spectrum_line",
+    // v276 (card t_b79d33a3): spectrum peak-hold ("keep peaks") mode —
+    // pure UI scoping, the inspect overlay reads the field every frame,
+    // live is correct (the spectrum_line class).
+    "spec_peak_hold",
     // v170 (card t_3d0dfae8): child-track removal never-warn flag —
     // pure UI gate, applying it live is correct.
     "lane_rm_never_warn",
