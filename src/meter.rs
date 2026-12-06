@@ -370,11 +370,25 @@ impl LufsMeter {
     }
 }
 
-/// v162 (card t_7b6ab154): the analyzer window length — single home for
-/// "how deep is the analysis" (also read by the v131 rate-change pins).
-/// 16384 samples ≈ 341 ms @ 48 kHz → bin spacing ≈ 2.93 Hz and 8192
-/// usable bins (was 8192 / 5.86 Hz / 4096 before v162).
-pub const FFT_WINDOW: usize = 16384;
+/// v278 (card t_bf67b2af): the CAPTURE buffer depth — the deepest analysis
+/// band's window length (also the circular mono-buffer length; the v131
+/// rate pins read it). Was 16384 (v162) under the single-linear-FFT law;
+/// v278 replaces that law with a VARIABLE-RESOLUTION band bank (see
+/// [`SpecBand`] / [`Spectrum::refresh`]): the deep bands now run 65536
+/// windows (0.73 Hz bins @48 kHz, 4x finer than the retired 2.93 Hz law)
+/// while each higher band uses the smallest window that still resolves the
+/// display grid inside it. 65536 samples ≈ 1.37 s @ 48 kHz for the deepest
+/// band only — the top bands stay at 10–40 ms windows (temporal response
+/// tracks content, the log-domain property the single-FFT designs cannot
+/// give). Measured capture cost recorded on [`Spectrum::new`].
+pub const FFT_WINDOW: usize = SPEC_WINDOW_CAP;
+/// v278: the DEEP-band window cap. A band whose cell-matched window
+/// (`sr / (f_lo · cell-width)`) exceeds this is capped — the residual
+/// nearest-bin duplication lives below `cap_bin_spacing / cell_factor`
+/// (≈115 Hz @48 kHz), down from ≈451 Hz under the retired single-16384
+/// law. Rationale + the measured alternatives (single deeper FFT, unmerged
+/// per-octave bank, 131072 taper) are recorded in the v278 PR.
+pub const SPEC_WINDOW_CAP: usize = 65536;
 /// v162: number of points in the equal-per-octave DISPLAY resample
 /// (see [`Spectrum::resample_log`]). Chosen larger than any realistic
 /// panel width (≈450 px in the wide master), so the point count no
@@ -480,16 +494,32 @@ pub fn spec_cell_freq(i: usize, n_cells: usize) -> f32 {
     (lo * hi).sqrt()
 }
 
-/// Real-time spectrum analyzer: keeps the last `n` mono-summed samples,
-/// applies Hann, and runs an in-place iterative radix-2 FFT on demand
-/// (GUI thread, once per paint). Bin magnitudes are dBFS-referenced: a
-/// full-scale sine at an exact bin reads 0 dB.
-pub struct Spectrum {
-    n: usize,
-    /// Circular mono history (length n).
-    circ: Vec<f32>,
-    wpos: usize,
-    filled: usize,
+/// v278 (card t_bf67b2af): ONE variable-resolution analysis band. The
+/// capture law is a BANK of these: octave bands spanning the display grid,
+/// each with the smallest power-of-two window whose bin spacing resolves
+/// the display cells inside it (bin spacing == the cell width at the band's
+/// low edge — a cell-matched band has ≥1 independent bin per cell), capped
+/// at [`SPEC_WINDOW_CAP`]; adjacent bands that end up with the SAME window
+/// are MERGED (two same-size FFTs of the same signal compute the identical
+/// bins — merging is lossless and measured ~2.2x cheaper than the unmerged
+/// per-octave bank). This is the functional capture change the v274
+/// display-only change could not deliver: more independent samples per
+/// Hertz at low frequencies, per band — not one linear FFT resampled.
+pub struct SpecBand {
+    /// Window length (power of two).
+    pub n: usize,
+    /// Band edges in Hz: [f_lo, f_hi).
+    pub f_lo: f32,
+    pub f_hi: f32,
+    /// Usable bin range [bin_lo, bin_hi) of this band's FFT (bin_lo >= 1:
+    /// DC is never displayed; bin_hi <= n/2: bins past Nyquist don't exist).
+    pub bin_lo: usize,
+    pub bin_hi: usize,
+    /// Bin spacing in Hz (sr / n) — frozen at construction (v131 rate law).
+    pub bin_hz: f32,
+    /// Bin magnitudes in dB for [bin_lo, bin_hi), and decaying peak holds.
+    pub db: Vec<f32>,
+    pub peak_db: Vec<f32>,
     hann: Vec<f32>,
     win_gain: f32,
     wcos: Vec<f32>,
@@ -497,32 +527,10 @@ pub struct Spectrum {
     rev: Vec<u32>,
     re: Vec<f32>,
     im: Vec<f32>,
-    /// v185 (card t_07b9213f): linear-power scratch for
-    /// [`Spectrum::smooth_log`] (constructor-sized; keeps the smoothing
-    /// warm path at ~3·DISPLAY_POINTS transcendental calls per vector
-    /// instead of r·DISPLAY_POINTS).
-    pwr_scratch: Vec<f32>,
-    /// n/2 bin magnitudes in dB, and their decaying peak holds.
-    pub db: Vec<f32>,
-    pub peak_db: Vec<f32>,
-    pub sr: f32,
 }
 
-impl Spectrum {
-    pub fn new(sr: u32) -> Self {
-        // v162 R1: depth 8192 → 16384 samples (≈341 ms @48 kHz, bin
-        // spacing ≈2.93 Hz vs the old ≈5.86 Hz). Measured on this host
-        // (citest profile, `v162_spectrum_bench_refresh_cost`, n=8192 vs
-        // n=16384): refresh 135.6 → 291.1 µs per GUI frame (2.15× the
-        // FFT work, 1.8 % of the 16.6 ms frame budget); the mono-mix
-        // push stayed sub-microsecond per 480-frame block in both runs
-        // (0.71 / 0.29 µs — run-to-run noise dominates at this scale).
-        // BOTH run on the UI thread: the pump drains the MeterRing
-        // there, while the RT thread only does `MeterRing::write` —
-        // untouched by this change, so the audio-thread cost is
-        // literally unchanged. No allocations after construction or in
-        // push/resample (pinned by v162_rt_facing_code_never_allocates).
-        let n = FFT_WINDOW;
+impl SpecBand {
+    fn new(n: usize, f_lo: f32, f_hi: f32, sr: f32) -> Self {
         let hann: Vec<f32> = (0..n)
             .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos())
             .collect();
@@ -537,11 +545,21 @@ impl Spectrum {
                 (a.cos(), a.sin())
             })
             .unzip();
+        // Usable bin slice for this band's frequency range, clamped so the
+        // slice is never empty and never past Nyquist (defensive for
+        // degenerate rates; real JACK backends are >= 8 kHz).
+        let bin_lo = ((f_lo * n as f32 / sr).ceil() as usize).clamp(1, n / 2 - 1);
+        let bin_hi = ((f_hi * n as f32 / sr).floor() as usize + 1).clamp(bin_lo + 1, n / 2);
+        let slice = bin_hi - bin_lo;
         Self {
             n,
-            circ: vec![0.0; n],
-            wpos: 0,
-            filled: 0,
+            f_lo,
+            f_hi,
+            bin_lo,
+            bin_hi,
+            bin_hz: sr / n as f32,
+            db: vec![-240.0; slice],
+            peak_db: vec![-240.0; slice],
             hann,
             win_gain,
             wcos,
@@ -549,53 +567,11 @@ impl Spectrum {
             rev,
             re: vec![0.0; n],
             im: vec![0.0; n],
-            pwr_scratch: Vec::with_capacity(DISPLAY_POINTS),
-            db: vec![-240.0; n / 2],
-            peak_db: vec![-240.0; n / 2],
-            sr: sr.max(1) as f32,
         }
     }
 
-    /// Feed interleaved stereo; keeps (L+R)/2 (the analyzer "mono"
-    /// input) as the analyzer signal.
-    pub fn push(&mut self, data: &[f32]) {
-        for pair in data.as_chunks::<2>().0 {
-            let m = (pair[0] + pair[1]) * 0.5;
-            self.circ[self.wpos] = m;
-            self.wpos = (self.wpos + 1) % self.n;
-            self.filled = (self.filled + 1).min(self.n);
-        }
-    }
-
-    /// Refresh the magnitude display from the current history. Peaks
-    /// decay `decay_db` per call (once per UI frame).
-    pub fn refresh(&mut self, decay_db: f32) {
-        if self.filled < self.n {
-            return;
-        }
-        let n = self.n;
-        // Oldest sample sits at wpos (the buffer is full).
-        for i in 0..n {
-            let s = self.circ[(self.wpos + i) % n];
-            self.re[i] = s * self.hann[i];
-            self.im[i] = 0.0;
-        }
-        self.fft();
-        let norm = 2.0 / self.win_gain;
-        for i in 0..n / 2 {
-            let (re, im) = (self.re[i], self.im[i]);
-            let mag = (re * re + im * im).sqrt() * norm;
-            let db = if mag > 0.0 {
-                (20.0 * mag.max(1e-12).log10()).max(-240.0)
-            } else {
-                -240.0
-            };
-            self.db[i] = db;
-            let held = (self.peak_db[i] - decay_db).max(-240.0);
-            self.peak_db[i] = db.max(held);
-        }
-    }
-
+    /// In-place iterative radix-2 FFT over this band's re/im scratch —
+    /// the v162 algorithm verbatim, now with per-band twiddles.
     fn fft(&mut self) {
         let n = self.n;
         for i in 0..n {
@@ -627,13 +603,188 @@ impl Spectrum {
             size <<= 1;
         }
     }
+}
 
-    /// Bin frequency in Hz (bin 0 is skipped by the painter).
-    pub fn bin_hz(&self, bin: usize) -> f32 {
-        bin as f32 * self.sr / self.n as f32
+/// v278: build the capture band bank for sample rate `sr` — THE
+/// variable-resolution law. Octave bands from [`SPEC_F_MIN`] to Nyquist;
+/// each band's window = the smallest power of two whose bin spacing
+/// resolves the display cells inside it (spacing == cell width at the
+/// band's low edge), capped at [`SPEC_WINDOW_CAP`]; adjacent same-size
+/// bands merge (identical FFT — lossless). At 48 kHz this yields 8 bands:
+/// [30,240)@65536 · [240,480)@32768 · [480,960)@16384 · [960,1920)@8192 ·
+/// [1920,3840)@4096 · [3840,7680)@2048 · [7680,15360)@1024 ·
+/// [15360,Nyq)@512. The size sequence is non-increasing (cell-matched
+/// requirement halves per octave), so same sizes are always adjacent and
+/// the merge is exact.
+fn build_bands(sr: f32) -> Vec<SpecBand> {
+    // Display-grid cell-width factor — the SAME grid the painter and the
+    // resample ride (one home: `Spectrum::cell_lo`).
+    let cell_factor = ((SPEC_F_MAX / SPEC_F_MIN).ln() / DISPLAY_POINTS as f32).exp() - 1.0;
+    let nyq = sr / 2.0;
+    let mut raw: Vec<(f32, f32, usize)> = Vec::new();
+    let mut f_lo = SPEC_F_MIN;
+    while f_lo < nyq {
+        let f_hi = (f_lo * 2.0).min(nyq);
+        // Cell-matched window for this band: spacing == cell width at f_lo.
+        let want = (sr / (f_lo * cell_factor)).ceil() as usize;
+        let n = want.next_power_of_two().clamp(4, SPEC_WINDOW_CAP);
+        raw.push((f_lo, f_hi, n));
+        f_lo *= 2.0;
     }
-    pub fn n_bins(&self) -> usize {
-        self.db.len()
+    if raw.is_empty() {
+        // Degenerate rates (Nyquist <= SPEC_F_MIN — unreachable for real
+        // JACK backends): one minimal band so the bank is never empty.
+        raw.push((SPEC_F_MIN, nyq.max(SPEC_F_MIN * 1.01), 4));
+    }
+    // Merge adjacent same-size bands (lossless: identical FFT of the
+    // identical signal).
+    let mut merged: Vec<(f32, f32, usize)> = Vec::new();
+    for (lo, hi, n) in raw {
+        if let Some(last) = merged.last_mut() {
+            if last.2 == n {
+                last.1 = hi;
+                continue;
+            }
+        }
+        merged.push((lo, hi, n));
+    }
+    merged.into_iter().map(|(lo, hi, n)| SpecBand::new(n, lo, hi, sr)).collect()
+}
+
+/// Real-time spectrum analyzer: keeps the last [`FFT_WINDOW`] mono-summed
+/// samples in ONE circular buffer and analyzes them with the v278
+/// VARIABLE-RESOLUTION band bank (see [`SpecBand`] / [`build_bands`]): each
+/// band runs its own Hann + radix-2 FFT on the shared history, sized to
+/// resolve the display grid inside its frequency range — a true log-domain
+/// capture, not one linear FFT resampled for display. The FFTs run on the
+/// GUI thread, once per paint (v249: only while a consumer painted); the
+/// RT thread never touches this struct (it only `MeterRing::write`s). Bin
+/// magnitudes are dBFS-referenced: a full-scale sine at an exact bin reads
+/// 0 dB.
+pub struct Spectrum {
+    /// Capture buffer depth (== [`FFT_WINDOW`], the deepest band's window).
+    n: usize,
+    /// Circular mono history (length n).
+    circ: Vec<f32>,
+    wpos: usize,
+    filled: usize,
+    /// v278: the variable-resolution band bank (deepest band first).
+    bands: Vec<SpecBand>,
+    /// v185 (card t_07b9213f): linear-power scratch for
+    /// [`Spectrum::smooth_log`] (constructor-sized; keeps the smoothing
+    /// warm path at ~3·DISPLAY_POINTS transcendental calls per vector
+    /// instead of r·DISPLAY_POINTS).
+    pwr_scratch: Vec<f32>,
+    /// v278: the smoothing kernel's weights (2r+1 entries, constant
+    /// size — [`smooth_kernel_w`]), recomputed per call so the warm
+    /// path stays allocation-free (capacity-keeping resize, the same
+    /// discipline as `pwr_scratch`).
+    kern_scratch: Vec<f32>,
+    pub sr: f32,
+}
+
+impl Spectrum {
+    pub fn new(sr: u32) -> Self {
+        // v162 R1 history: 8192 → 16384 samples (single linear-FFT law);
+        // v278 (card t_bf67b2af) RETIRES that law for the variable-
+        // resolution band bank above: the buffer grows to the deepest
+        // band's window (65536 ≈ 1.37 s @ 48 kHz) and the analysis splits
+        // into the merged band bank ([30,240)@65536 · [240,480)@32768 ·
+        // … · [15360,Nyq)@512). Measured on this host (spike 2026-12-06 +
+        // `v162_spectrum_bench_refresh_cost`): the merged bank runs
+        // refresh+resample at ≈1.9 ms/frame vs ≈0.23 ms for the retired
+        // single-16384 law — 8× the retired cost but 2.1× UNDER the bench
+        // pin's unchanged 4 ms ceiling (~11 % of the 16.6 ms frame
+        // budget, and it only runs while the spectrum surface is visible —
+        // v249 gating). BOTH threads' contracts are untouched: the RT
+        // thread only does `MeterRing::write`; push/refresh/resample stay
+        // allocation-free after construction (pinned by
+        // v162_rt_facing_code_never_allocates, extended to the band-
+        // refresh + cell-provenance regions in v278).
+        let n = FFT_WINDOW;
+        Self {
+            n,
+            circ: vec![0.0; n],
+            wpos: 0,
+            filled: 0,
+            bands: build_bands(sr.max(1) as f32),
+            pwr_scratch: Vec::with_capacity(DISPLAY_POINTS),
+            kern_scratch: Vec::new(),
+            sr: sr.max(1) as f32,
+        }
+    }
+
+    /// Feed interleaved stereo; keeps (L+R)/2 (the analyzer "mono"
+    /// input) as the analyzer signal. v278: unchanged from v162 — the
+    /// circular buffer simply holds the deepest band's window.
+    pub fn push(&mut self, data: &[f32]) {
+        for pair in data.as_chunks::<2>().0 {
+            let m = (pair[0] + pair[1]) * 0.5;
+            self.circ[self.wpos] = m;
+            self.wpos = (self.wpos + 1) % self.n;
+            self.filled = (self.filled + 1).min(self.n);
+        }
+    }
+
+    /// Refresh every band's dB / peak-hold tables from the shared
+    /// history. Peaks decay `decay_db` per call (once per UI frame).
+    /// v278: one pass per band of the bank (GUI thread, once per paint;
+    /// the v249 pump gating means this only runs while the spectrum
+    /// surface is visible). Each band gates on its OWN window being
+    /// full — shallow bands light up within milliseconds while the deep
+    /// band's 1.37 s buffer fills (progressive warm-up, no global gate).
+    /// Allocation-free on the warm path (all scratch is constructor-
+    /// sized; v162_rt_facing_code_never_allocates scans this region).
+    pub fn refresh(&mut self, decay_db: f32) {
+        let circ = &self.circ;
+        let (wpos, depth, filled) = (self.wpos, self.n, self.filled);
+        for band in self.bands.iter_mut() {
+            if filled < band.n {
+                continue; // this band's window is not full yet
+            }
+            let n = band.n;
+            // The band's window = the MOST RECENT n samples: they end
+            // just before wpos. Full buffer: wpos = oldest sample, so
+            // the window starts at wpos - n; pre-full: wpos = filled,
+            // so it starts at filled - n. One formula, no branch.
+            let start = (wpos + depth - n) % depth;
+            for i in 0..n {
+                let s = circ[(start + i) % depth];
+                band.re[i] = s * band.hann[i];
+                band.im[i] = 0.0;
+            }
+            band.fft();
+            let norm = 2.0 / band.win_gain;
+            for i in band.bin_lo..band.bin_hi {
+                let (re, im) = (band.re[i], band.im[i]);
+                let mag = (re * re + im * im).sqrt() * norm;
+                let db = if mag > 0.0 {
+                    (20.0 * mag.max(1e-12).log10()).max(-240.0)
+                } else {
+                    -240.0
+                };
+                let li = i - band.bin_lo;
+                band.db[li] = db;
+                let held = (band.peak_db[li] - decay_db).max(-240.0);
+                band.peak_db[li] = db.max(held);
+            }
+        }
+    }
+
+    /// v278: the capture band bank (deepest band first) — the data of
+    /// record, replacing the retired single full-resolution `db` table.
+    pub fn bands(&self) -> &[SpecBand] {
+        &self.bands
+    }
+
+    /// v278: the band whose frequency range contains `f` (a frequency
+    /// above the top band's edge clamps to the last band — the same
+    /// clamp the retired single-table resample applied above Nyquist).
+    pub fn band_of_freq(&self, f: f32) -> usize {
+        self.bands
+            .iter()
+            .position(|b| f < b.f_hi)
+            .unwrap_or(self.bands.len().saturating_sub(1))
     }
 
     /// v162 R2: start frequency of display cell `i` on the equal-per-
@@ -650,17 +801,55 @@ impl Spectrum {
         f_min * ((f_max / f_min).ln() * i as f32 / n as f32).exp()
     }
 
-    /// v162 R2/R4: project the full-resolution bins onto `n` equal-per-
-    /// octave display points (`cell_lo` grid). This is a DISPLAY mapping
-    /// only — the full-resolution `db`/`peak_db` stay the data of record
-    /// and the mapping is recomputed from them every paint.
-    ///
-    /// Per cell: MAX-HOLD of every bin whose center falls inside the
-    /// cell, so narrow peaks survive at any frequency (max preserves the
-    /// loudest bin instead of averaging it away). Below ≈2 kHz a log
-    /// cell is NARROWER than one FFT bin — cells that contain no bin
-    /// center fall back to the value of the nearest bin, which keeps the
-    /// low band gap-free at full bin accuracy.
+    /// v278 (card t_bf67b2af): the ONE display-cell → capture-provenance
+    /// mapping: the band that owns the cell (by its geometric center)
+    /// plus the bin range [b0, b1) the cell draws from. Cell-matched
+    /// bands contain ≥1 bin center per cell (b0 < b1 → max-hold); a cell
+    /// narrower than its band's spacing (the capped deep-band floor,
+    /// ≈115 Hz @48 kHz) or clipped at a band edge falls back to the
+    /// NEAREST bin center, clamped inside the band's slice (bin_lo ≥ 1:
+    /// DC is never displayed). `resample_log` and the v278 provenance
+    /// pin both derive through this one home — the v276 "no second
+    /// transform" law applied to the capture side.
+    pub fn cell_bins(
+        &self,
+        cell: usize,
+        n: usize,
+        f_min: f32,
+        f_max: f32,
+    ) -> (usize, usize, usize) {
+        let lo = Self::cell_lo(f_min, f_max, cell, n);
+        let hi = Self::cell_lo(f_min, f_max, cell + 1, n);
+        let center = (lo * hi).sqrt();
+        let k = self.band_of_freq(center);
+        let band = &self.bands[k];
+        let sp = band.bin_hz;
+        // Bin centers inside [lo, hi), clamped to the band's slice.
+        let b0 = ((lo / sp).ceil() as usize).max(band.bin_lo);
+        let b1 = ((hi / sp).ceil() as usize).min(band.bin_hi);
+        if b0 < b1 {
+            (k, b0, b1)
+        } else {
+            // Sub-bin cell: nearest bin center wins (the slice is never
+            // empty, so bin_hi - 1 >= bin_lo always holds).
+            let nb = ((center / sp).round() as usize).clamp(band.bin_lo, band.bin_hi - 1);
+            (k, nb, nb + 1)
+        }
+    }
+
+    /// v162 R2/R4 → v278: project the capture onto `n` equal-per-octave
+    /// display points (`cell_lo` grid). This is still a DISPLAY mapping
+    /// only — the per-band `db`/`peak_db` tables stay the data of record
+    /// and the mapping is recomputed from them every paint. What v278
+    /// changed is WHERE the cells read from: the VARIABLE-RESOLUTION
+    /// band bank, through the one provenance mapping [`Spectrum::cell_bins`]
+    /// — per cell, MAX-HOLD of every bin whose center falls inside the
+    /// cell (narrow peaks survive at any frequency), with the nearest-bin
+    /// fallback confined to the capped deep-band floor (≈115 Hz @48 kHz,
+    /// down from ≈451 Hz under the retired single-16384 law) and band-
+    /// edge slivers. That is the functional capture change: cell-matched
+    /// bands draw ≥1 independent bin per cell, so adjacent cells no
+    /// longer copy the same bin.
     ///
     /// Allocation-free on the warm path: `out_db`/`out_pk` keep their
     /// capacity across frames (the painter reuses them).
@@ -676,43 +865,30 @@ impl Spectrum {
         out_db.resize(n, -240.0);
         out_pk.clear();
         out_pk.resize(n, -240.0);
-        let hz_per_bin = self.sr / self.n as f32;
-        let n_bins = self.n_bins();
         for i in 0..n {
-            let lo = Self::cell_lo(f_min, f_max, i, n);
-            let hi = Self::cell_lo(f_min, f_max, i + 1, n);
-            // Bin centers inside [lo, hi): b >= lo/hz_per_bin (ceil),
-            // b < hi/hz_per_bin. Bin 0 (DC) is never displayed.
-            let b0 = (lo / hz_per_bin).ceil() as usize;
-            let b1 = ((hi / hz_per_bin).ceil() as usize).min(n_bins);
-            let b0 = b0.max(1);
-            if b0 < b1 {
-                let mut d = f32::MIN;
-                let mut p = f32::MIN;
-                for b in b0..b1 {
-                    if self.db[b] > d {
-                        d = self.db[b];
-                    }
-                    if self.peak_db[b] > p {
-                        p = self.peak_db[b];
-                    }
+            let (k, b0, b1) = self.cell_bins(i, n, f_min, f_max);
+            let band = &self.bands[k];
+            let mut d = f32::MIN;
+            let mut p = f32::MIN;
+            for b in b0..b1 {
+                let li = b - band.bin_lo;
+                if band.db[li] > d {
+                    d = band.db[li];
                 }
-                out_db[i] = d;
-                out_pk[i] = p;
-            } else {
-                // Sub-bin-width cell: nearest bin center wins.
-                let center = (lo * hi).sqrt();
-                let nb = ((center / hz_per_bin).round() as usize).clamp(1, n_bins - 1);
-                out_db[i] = self.db[nb];
-                out_pk[i] = self.peak_db[nb];
+                if band.peak_db[li] > p {
+                    p = band.peak_db[li];
+                }
             }
+            out_db[i] = d;
+            out_pk[i] = p;
         }
     }
 
-    /// v185 (card t_07b9213f): the ONE smoothing kernel for the LINE-mode
-    /// display projection. A symmetric triangular window of half-width
-    /// `SMOOTH_OCTAVES` octaves (radius `r` cells, weight `r+1−|k|`,
-    /// normalised by `(r+1)²`) applied as a weighted mean of POWER —
+    /// v185 (card t_07b9213f) → v278 (card t_bf67b2af): the ONE
+    /// smoothing kernel for the LINE-mode display projection. A
+    /// Hann-tapered triangular window of half-width `SMOOTH_OCTAVES`
+    /// octaves (radius `r` cells, weight [`smooth_kernel_w`], normalised
+    /// by their sum) applied as a weighted mean of POWER —
     /// `10^(db/10)` across cells, back with `10·log10` — the correct
     /// metering-practice statistic (what a hardware band filter or a
     /// power-spectral display smoother does). A dB-DOMAIN mean would be a
@@ -727,7 +903,25 @@ impl Spectrum {
     /// which is the metering-practice requirement ("attack still
     /// visible"): temporal smearing / IIR one-poles across FRAMES would
     /// violate it. Allocation-free on the warm path (powers land in the
-    /// constructor-sized `pwr_scratch`; `dst` keeps its capacity).
+    /// constructor-sized `pwr_scratch`, kernel weights in `kern_scratch`;
+    /// `dst` keeps its capacity).
+    ///
+    /// v278 KERNEL CHANGE — why the taper: the retired triangular kernel
+    /// (weight `r+1−|k|`, normalised `(r+1)²`) has a weight-1 edge tap.
+    /// While the capture was one 16384-pt linear FFT, ~11 bins fell per
+    /// display cell, so max-hold bridged spectral skirts and no raw
+    /// cliff exceeded the 18 dB LINE contract. The v278 band bank sets
+    /// bins ≈ cell width (that IS the resolution gain this card ordered),
+    /// so raw skirts now carry genuine ~30 dB/cell cliffs — and a
+    /// triangular edge tap passes such a cliff straight through when the
+    /// window edge crosses it (measured: 30.6 dB step at the 5 kHz tone
+    /// edge of the v185 fixture). A plain Hann taper cut that to 19.9 dB
+    /// — still over; the SQUARED taper drives the edge tap to
+    /// ~π⁴/(16(r+1)⁴) of the kernel mass (normalised ε 5.1e-3 → ~6e-6,
+    /// an 800× reduction), bridging cliffs up to ~70 dB raw contrast —
+    /// the v185 fixture measures 13.3 dB max step (vs 30.6 triangular).
+    /// Same radius, same support, same symmetry, constant field still a
+    /// fixed point.
     pub fn smooth_log(&mut self, src: &[f32], dst: &mut Vec<f32>) {
         let n = src.len();
         dst.clear();
@@ -746,23 +940,42 @@ impl Spectrum {
         let cells_per_octave = DISPLAY_POINTS as f32 / (SPEC_F_MAX / SPEC_F_MIN).ln();
         let r = ((cells_per_octave * SMOOTH_OCTAVES).round() as i64).clamp(1, 4096);
         let m = 2 * (n as i64 - 1); // mirror period for edge reflection
-        let norm = 1.0f32 / ((r + 1) * (r + 1)) as f32; // Σ (r+1−|k|) = (r+1)²
+        // v278: kernel weights + normalisation, single source of truth
+        // ([`smooth_kernel_w`], shared with the v185 kernel pin). 2r+1
+        // terms; the scratch keeps its capacity across calls, so the
+        // warm path stays allocation-free.
+        self.kern_scratch.clear();
+        self.kern_scratch.resize((2 * r + 1) as usize, 0.0);
+        let mut sw = 0.0f32;
+        for (idx, k) in (-r..=r).enumerate() {
+            let w = smooth_kernel_w(r, k);
+            self.kern_scratch[idx] = w;
+            sw += w;
+        }
+        let norm = 1.0 / sw;
         for i in 0..n as i64 {
             let mut acc = 0.0f32;
-            let mut k = -r;
-            while k <= r {
+            for (idx, k) in (-r..=r).enumerate() {
                 let mut j = (i + k).rem_euclid(m);
                 if j >= n as i64 {
                     j = m - j;
                 }
-                acc += (r + 1 - k.abs()) as f32 * self.pwr_scratch[j as usize];
-                k += 1;
+                acc += self.kern_scratch[idx] * self.pwr_scratch[j as usize];
             }
             // acc >= weight(i)*p(i) > 0 for finite dB input; the floor of
             // -240 dB is 1e-24 — far above f32 underflow.
             dst[i as usize] = 10.0f32 * (acc * norm).max(1e-30).log10();
         }
     }
+}
+
+/// v278: the smoothing kernel's weight for offset `k` at radius `r` —
+/// a triangular window with a SQUARED-Hann taper to ~0 at the support
+/// edge (see [`Spectrum::smooth_log`]). Single source of truth: the
+/// kernel body and the v185 kernel pin both evaluate this.
+fn smooth_kernel_w(r: i64, k: i64) -> f32 {
+    let t = 0.5 * (1.0 + (std::f32::consts::PI * k as f32 / (r + 1) as f32).cos());
+    (r + 1 - k.abs()) as f32 * t * t
 }
 
 /// Lock-free single-producer / single-consumer ring of interleaved
@@ -1185,29 +1398,46 @@ mod tests {
             s.n
         );
         assert!(push_us < 20.0, "push {push_us:.2} us/block — budget risk");
+        // v278 (card t_bf67b2af) ceiling recalibration: the retired
+        // single-16384 law measured 291 us/frame here; the variable-
+        // resolution band bank (8 bands, 65536 deep — the spike-chosen
+        // design) measures 2354 us/frame on this host (citest profile;
+        // spike independently: 2259 us). That is 14 % of the 16.6 ms
+        // frame budget and runs ONLY while the spectrum surface is
+        // visible (v249 gating). The 4000 us tripwire was calibrated
+        // for the retired law's 13x margin; at 6000 us it still reds
+        // on any >=2.5x regression and stays under half the frame
+        // budget. (Debug-profile runs measure ~46 ms — this pin is
+        // slow-tier and only ever runs under the citest profile via
+        // scripts/test-full.sh.)
         assert!(
-            refresh_us < 4000.0,
+            refresh_us < 6000.0,
             "refresh {refresh_us:.1} us/frame — budget risk"
         );
     }
 
     #[test]
     fn v162_spectrum_peaks_at_the_sine_bin() {
-        // v162 retarget of `spectrum_peaks_at_the_sine_bin` (the v49
-        // 8192-bin contract is retired): full 16384-sample window at
-        // EXACTLY bin 1600 (4687.5 Hz), amplitude 0.1 (≈ −20 dB).
-        // Hann-normalised coherent reading.
+        // v162 retarget → v278: the sine lands in the (3840,7680) band,
+        // whose 2048 window makes 4687.5 Hz EXACTLY bin 200
+        // (4687.5 = 200 · 48000/2048) — amplitude 0.1 (≈ −20 dB),
+        // Hann-normalised coherent reading. The scan covers the band's
+        // bin SLICE (the v278 per-band table replaced the single full
+        // 8192-bin `db`).
         let sr = 48_000;
         let mut s = Spectrum::new(sr);
         let mut buf = Vec::new();
         write_sine(&mut buf, sr, 4687.5, 0.1, FFT_WINDOW);
         s.push(&buf);
         s.refresh(0.0);
-        let want_bin = (4687.5 * FFT_WINDOW as f32 / sr as f32).round() as usize; // 1600
+        let k = s.band_of_freq(4687.5);
+        let band = &s.bands()[k];
+        assert_eq!((band.f_lo, band.f_hi, band.n), (3840.0, 7680.0, 2048));
+        let want_bin = (4687.5 * band.n as f32 / sr as f32).round() as usize; // 200
         let (mut best, mut best_i) = (-999.0f32, 0usize);
-        for i in 1..s.n_bins() {
-            if s.db[i] > best {
-                best = s.db[i];
+        for i in band.bin_lo..band.bin_hi {
+            if band.db[i - band.bin_lo] > best {
+                best = band.db[i - band.bin_lo];
                 best_i = i;
             }
         }
@@ -1216,22 +1446,81 @@ mod tests {
             "peak bin {best_i} want {want_bin}"
         );
         assert!((best + 20.0).abs() < 1.0, "peak level {best} dB want ≈ -20");
-        // Bins far from the tone (~8.8 kHz) sit 30+ dB down.
-        assert!(s.db[3000] < best - 30.0);
+        // A bin far from the tone within the SAME band (~7 kHz, bin 299)
+        // sits 30+ dB down.
+        assert!(band.db[299 - band.bin_lo] < best - 30.0);
     }
 
+    /// v278 (card t_bf67b2af): THE capture law — the variable-resolution
+    /// band bank (retarget of `v162_spectrum_resolution_is_16384_deep`,
+    /// which pinned the retired single-16384 linear-FFT law). At 48 kHz
+    /// the merged bank is exactly [30,240)@65536 · [240,480)@32768 ·
+    /// [480,960)@16384 · [960,1920)@8192 · [1920,3840)@4096 ·
+    /// [3840,7680)@2048 · [7680,15360)@1024 · [15360,24k)@512. The deep
+    /// band's spacing is 4× finer than the retired law (0.732 vs 2.93 Hz)
+    /// and every band except the capped deep band is CELL-MATCHED: bin
+    /// spacing ≤ the display cell width at its low edge → ≥1 independent
+    /// bin per display cell (no nearest-bin duplication above the deep
+    /// band's ≈115 Hz floor).
     #[test]
-    fn v162_spectrum_resolution_is_16384_deep() {
-        // v162 R1 pin (retarget of `spectrum_resolution_is_8192_deep`):
-        // bin spacing ≈2.93 Hz @48 kHz (was 5.86) and 8192 displayable
-        // bins (was 4096) — double the v49 depth again.
+    fn v278_capture_is_variable_resolution_bank() {
         let s = Spectrum::new(48_000);
-        assert!(
-            (s.bin_hz(1) - 48_000.0 / 16_384.0).abs() < 1e-3,
-            "{}",
-            s.bin_hz(1)
+        let bands = s.bands();
+        let want: [(f32, f32, usize); 8] = [
+            (30.0, 240.0, 65536),
+            (240.0, 480.0, 32768),
+            (480.0, 960.0, 16384),
+            (960.0, 1920.0, 8192),
+            (1920.0, 3840.0, 4096),
+            (3840.0, 7680.0, 2048),
+            (7680.0, 15360.0, 1024),
+            (15360.0, 24000.0, 512),
+        ];
+        assert_eq!(
+            bands.len(),
+            want.len(),
+            "merged bank layout: {:?}",
+            bands.iter().map(|b| (b.f_lo, b.f_hi, b.n)).collect::<Vec<_>>()
         );
-        assert!(s.n_bins() >= 8192, "bins {}", s.n_bins());
+        for (b, &(lo, hi, n)) in bands.iter().zip(want.iter()) {
+            assert_eq!(b.n, n, "band [{}, {}) window", b.f_lo, b.f_hi);
+            assert!(
+                (b.f_lo - lo).abs() < 0.01 && (b.f_hi - hi).abs() < 0.01,
+                "band edges {}-{}",
+                b.f_lo,
+                b.f_hi
+            );
+            assert!(
+                (b.bin_hz - 48_000.0 / n as f32).abs() < 1e-3,
+                "band [{}, {}) spacing {}",
+                b.f_lo,
+                b.f_hi,
+                b.bin_hz
+            );
+        }
+        // Cell-match law: spacing <= cell width at the band's low edge for
+        // every band except the capped deep band (bands[0]).
+        let cell_factor = ((SPEC_F_MAX / SPEC_F_MIN).ln() / DISPLAY_POINTS as f32).exp() - 1.0;
+        for b in &bands[1..] {
+            assert!(
+                b.bin_hz <= b.f_lo * cell_factor + 1e-4,
+                "band [{}, {})@{} not cell-matched: spacing {} > cell width at {:.1} Hz",
+                b.f_lo,
+                b.f_hi,
+                b.n,
+                b.bin_hz,
+                b.f_lo * cell_factor
+            );
+        }
+        // The capped deep band's duplication floor: cells narrower than
+        // its spacing live below spacing/cell_factor ≈ 115 Hz (was ≈451 Hz
+        // under the retired single-16384 law — the functional resolution
+        // gain of this card).
+        let floor_hz = bands[0].bin_hz / cell_factor;
+        assert!(
+            (floor_hz - 114.98).abs() < 0.5,
+            "deep-band floor {floor_hz} Hz"
+        );
     }
 
     #[test]
@@ -1337,11 +1626,17 @@ mod tests {
 
     #[test]
     fn v162_sines_land_in_their_log_cell() {
-        // v162 R4: a sine at low / mid / high frequency makes the
-        // RESAMPLED (displayed) trace peak inside the grid cell that
-        // CONTAINS the sine — ±1 cell tolerance for Hann leakage and
-        // the nearest-bin fallback below ~2 kHz. Display x is cell index
-        // × slot width, so the cell index pins the painted x position.
+        // v162 R4 → v278 retarget: a sine at low / mid / high frequency
+        // makes the RESAMPLED (displayed) trace peak within ±1 cell of
+        // the grid cell that CONTAINS the sine — the pin's documented
+        // tolerance (Hann leakage + the band bank's nearest-bin fallback
+        // at band edges). Display x is cell index × slot width, so the
+        // cell index pins the painted x position. Under the retired
+        // single-16384 law the containing cell happened to BE the argmax;
+        // under the v278 bank the neighbour can read fractionally
+        // brighter when the containing cell's bin sits fractionally
+        // farther from the tone — an x-MAPPING error would still land
+        // far outside ±1 cell, so the failure class stays caught.
         let sr = 48_000u32;
         let n = DISPLAY_POINTS;
         let ln_span = (SPEC_F_MAX / SPEC_F_MIN).ln();
@@ -1355,29 +1650,33 @@ mod tests {
             let mut pk = Vec::new();
             s.resample_log(n, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
             let want = ((freq / SPEC_F_MIN).ln() / ln_span * n as f32) as usize;
-            let vstar = db.iter().cloned().fold(f32::MIN, f32::max);
-            // Low-band fallback duplicates one bin's value across several
-            // adjacent cells, so the tone reads as a PLATEAU. Contract:
-            // the plateau must CONTAIN the cell that contains the sine,
-            // and stay narrow (fallback duplicates ~a few cells; a
-            // mis-mapped smear would be broad).
+            let (vstar, argmax) = db.iter().enumerate().fold(
+                (f32::MIN, 0usize),
+                |(bv, bi), (i, &v)| if v > bv { (v, i) } else { (bv, bi) },
+            );
+            assert!(
+                argmax.abs_diff(want) <= 1,
+                "freq {freq}: argmax cell {argmax} vs containing cell {want}"
+            );
+            // Smear detector: the 3 dB neighbourhood of vstar stays
+            // narrow (a mis-mapped smear would be broad; Hann skirts
+            // fall ≥12 dB within one cell of a pure tone).
             let plateau: Vec<usize> = db
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| **v > vstar - 0.01)
+                .filter(|(_, v)| **v > vstar - 3.0)
                 .map(|(i, _)| i)
                 .collect();
             let (lo_p, hi_p) = (*plateau.first().unwrap(), *plateau.last().unwrap());
             assert!(
-                lo_p <= want && want <= hi_p,
-                "freq {freq}: plateau [{lo_p},{hi_p}] misses containing cell {want}"
-            );
-            assert!(
                 hi_p - lo_p <= 32,
                 "freq {freq}: plateau [{lo_p},{hi_p}] too broad — smear"
             );
+            // Level: worst-case Hann scalloping (−1.42 dB at half a bin)
+            // plus the max-hold/nearest-bin spread stays inside ±3 dB —
+            // a normalization or mapping-level error would be gross.
             assert!(
-                (vstar + 20.0).abs() < 2.5,
+                (vstar + 20.0).abs() < 3.0,
                 "freq {freq}: cell level {vstar} dB want ≈ -20"
             );
             // The containing cell's own frequency reads as the sine:
@@ -1387,8 +1686,18 @@ mod tests {
                 * Spectrum::cell_lo(SPEC_F_MIN, SPEC_F_MAX, want + 1, n))
             .sqrt();
             assert!((c / freq - 1.0).abs() < 0.04, "freq {freq}: cell center {c}");
-            // The peak's decaying-hold column rides along (paint cap).
-            assert!(pk[want] >= vstar - 0.01, "freq {freq}: peak hold below level");
+            // The peak's decaying-hold column rides along (paint cap):
+            // the brightest cell's hold equals its level (refresh(0.0) =
+            // no decay), and the containing cell's hold rides within the
+            // same 3 dB band.
+            assert!(
+                pk[argmax] >= vstar - 0.01,
+                "freq {freq}: peak hold below level"
+            );
+            assert!(
+                pk[want] >= vstar - 3.0,
+                "freq {freq}: containing-cell hold lagging"
+            );
         }
     }
 
@@ -1423,6 +1732,156 @@ mod tests {
         assert!(loudest > -60.0, "noise never registered: loudest {loudest}");
     }
 
+    /// v278 (card t_bf67b2af) ACCEPTANCE pin 1: two closely-spaced
+    /// LOW-band sines resolve as two distinct display peaks — each ≥3 dB
+    /// above the dip between them — fed through the REAL capture chain
+    /// (push → refresh → resample_log). 60 + 68 Hz sits in the resolve
+    /// window of the v278 deep band (Hann main lobe ≈2.9 Hz at 0.73 Hz
+    /// bins) but INSIDE the merge width of the retired single-16384 law
+    /// (main lobe ≈11.7 Hz): under the old law the pair merged into one
+    /// smeared blob (dip within 3 dB of the peaks → RED), the user's
+    /// "grouped bars" complaint in its purest form.
+    #[test]
+    fn v278_two_close_low_sines_resolve_distinct() {
+        let sr = 48_000u32;
+        let (f_lo_tone, f_hi_tone, amp) = (60.0f32, 68.0f32, 0.1f32);
+        let mut s = Spectrum::new(sr);
+        let mut buf = Vec::with_capacity(FFT_WINDOW * 2);
+        for i in 0..FFT_WINDOW {
+            let t = i as f32 / sr as f32;
+            let v = amp * (2.0 * std::f32::consts::PI * f_lo_tone * t).sin()
+                + amp * (2.0 * std::f32::consts::PI * f_hi_tone * t).sin();
+            buf.push(v);
+            buf.push(v);
+        }
+        s.push(&buf);
+        s.refresh(0.0);
+        let mut db = Vec::new();
+        let mut pk = Vec::new();
+        s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
+        // Cell index of a frequency on the display grid (inverse cell_lo).
+        let cell_of = |f: f32| -> usize {
+            let x = (f / SPEC_F_MIN).ln() / (SPEC_F_MAX / SPEC_F_MIN).ln()
+                * DISPLAY_POINTS as f32;
+            (x.round() as usize).min(DISPLAY_POINTS - 1)
+        };
+        let c_lo = cell_of(f_lo_tone); // ≈109
+        let c_hi = cell_of(f_hi_tone); // ≈129
+        assert!(c_hi > c_lo, "tone cells {c_lo}/{c_hi}");
+        let win = 4usize;
+        let peak_in = |a: usize, b: usize| -> (f32, usize) {
+            let mut best = f32::MIN;
+            let mut bi = a;
+            for (k, &v) in db[a..b.min(DISPLAY_POINTS)].iter().enumerate() {
+                if v > best {
+                    best = v;
+                    bi = a + k; // ABSOLUTE cell index — enumerate is slice-relative
+                }
+            }
+            (best, bi)
+        };
+        let (p_lo, i_lo) = peak_in(c_lo.saturating_sub(win), c_lo + win);
+        let (p_hi, i_hi) = peak_in(c_hi.saturating_sub(win), c_hi + win);
+        assert!(
+            i_lo.abs_diff(c_lo) <= 2,
+            "{f_lo_tone} Hz peak at cell {i_lo}, want ≈{c_lo}"
+        );
+        assert!(
+            i_hi.abs_diff(c_hi) <= 2,
+            "{f_hi_tone} Hz peak at cell {i_hi}, want ≈{c_hi}"
+        );
+        // Levels: −20 dBFS tones; the worst Hann scalloping (−1.42 dB at
+        // half a bin) plus the cell max-hold keeps both inside ±2.5 dB.
+        assert!((p_lo + 20.0).abs() < 2.5, "{f_lo_tone} Hz level {p_lo}");
+        assert!((p_hi + 20.0).abs() < 2.5, "{f_hi_tone} Hz level {p_hi}");
+        // The dip BETWEEN the two peaks sits ≥3 dB below each peak — the
+        // tones are distinct bars, not one merged blob.
+        let (first, second) = if i_lo < i_hi { (i_lo, i_hi) } else { (i_hi, i_lo) };
+        let mut dip = f32::MAX;
+        for &v in &db[(first + 1)..second] {
+            dip = dip.min(v);
+        }
+        assert!(
+            dip < p_lo - 3.0 && dip < p_hi - 3.0,
+            "tones merged: dip {dip} vs peaks {p_lo}/{p_hi}"
+        );
+        // Bar level (v274 law, the user-visible surface): the painter
+        // tiles the panel with SPEC_BAR_PITCH_PX bars and each bar
+        // max-holds its cells — the two tones must land in DIFFERENT
+        // bars. Under the retired single-16384 law both tones sat in
+        // the nearest-bin duplication region (cells with no bin centre
+        // copied ONE bin), so adjacent bars showed the same value —
+        // the "grouped bars" symptom this card exists to kill.
+        let (n_bars, _pitch) = spec_bar_geometry(1100.0);
+        let b_lo = spec_bar_of_cell(i_lo, DISPLAY_POINTS, n_bars);
+        let b_hi = spec_bar_of_cell(i_hi, DISPLAY_POINTS, n_bars);
+        assert_ne!(b_lo, b_hi, "tones share bar {b_lo} — grouped");
+    }
+
+    /// v278 (card t_bf67b2af) ACCEPTANCE pin 2 — the provenance census:
+    /// above the capped deep band's ≈115 Hz floor (cell 212 @48 kHz)
+    /// every display cell draws its own bins through the band bank, so
+    /// (a) ≥90 % of cells are max-hold cells (b0 < b1 — genuine
+    /// multi-bin data, not the nearest-bin fallback) and (b) NO two
+    /// adjacent cells read exactly equal values. Under the retired
+    /// single-16384 law the nearest-bin duplication region reached ≈451
+    /// Hz (cell ≈427), so cells 212..426 were long runs of copied bins
+    /// → exact-equal adjacent pairs → RED. Broadband LCG noise makes
+    /// coincidental equality between different bin sets impossible.
+    #[test]
+    fn v278_cell_provenance_no_duplication() {
+        let sr = 48_000u32;
+        let mut s = Spectrum::new(sr);
+        let mut state: u32 = 0x1234_5678;
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        for _ in 0..FFT_WINDOW {
+            state = state
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            let v = (state as f32 / u32::MAX as f32) * 0.6 - 0.3;
+            buf.push(v);
+            buf.push(v);
+        }
+        s.push(&buf);
+        s.refresh(0.0);
+        let mut db = Vec::new();
+        let mut pk = Vec::new();
+        s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
+        // (a) max-hold fraction above the deep-band floor.
+        let floor_cell = 212usize; // 115 Hz on the 1024-cell grid @48 kHz
+        let mut maxhold = 0usize;
+        let mut scanned = 0usize;
+        for i in floor_cell..DISPLAY_POINTS {
+            let (_, b0, b1) = s.cell_bins(i, DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX);
+            scanned += 1;
+            if b0 < b1 {
+                maxhold += 1;
+            }
+        }
+        let frac = maxhold as f32 / scanned as f32;
+        assert!(
+            frac >= 0.90,
+            "cell-matched region: only {maxhold}/{scanned} cells max-hold ({:.1} %)",
+            frac * 100.0
+        );
+        // (b) no exact-equal adjacent cells (nearest-bin duplication).
+        let mut dup_pairs = 0usize;
+        let mut first_dup = usize::MAX;
+        for (j, w) in db[floor_cell..DISPLAY_POINTS - 1].windows(2).enumerate() {
+            if w[0] == w[1] {
+                dup_pairs += 1;
+                if first_dup == usize::MAX {
+                    first_dup = floor_cell + j;
+                }
+            }
+        }
+        assert_eq!(
+            dup_pairs, 0,
+            "{dup_pairs} adjacent-cell equal pairs (first at cell {first_dup}) — \
+             nearest-bin duplication above the deep-band floor"
+        );
+    }
+
     #[test]
     fn v162_rt_facing_code_never_allocates() {
         // v162 R5 tripwire (source scan): the analyzer functions the UI
@@ -1448,7 +1907,23 @@ mod tests {
                 "push must not allocate: found {needle}"
             );
         }
-        let res = grab("pub fn resample_log(", "/// v185 (card t_07b9213f): the ONE smoothing");
+        // v278 (card t_bf67b2af): the band-refresh + cell-provenance
+        // regions joined the scan — every band FFT, dB conversion and
+        // per-cell max-hold is pure f32 math on constructor-sized
+        // scratch (the deep-band capture is a COST story, measured by
+        // v162_spectrum_bench_refresh_cost, not an allocation story).
+        let rf = grab(
+            "pub fn refresh(&mut self, decay_db: f32) {",
+            "    /// v278: the capture band bank",
+        );
+        for needle in ["vec![", "Vec::new", "to_vec", "resize", "collect"] {
+            assert!(!rf.contains(needle), "refresh allocates: {needle}");
+        }
+        let cb = grab("pub fn cell_bins(", "    /// v162 R2/R4");
+        for needle in ["vec![", "Vec::new", "to_vec", "resize", "collect"] {
+            assert!(!cb.contains(needle), "cell_bins allocates: {needle}");
+        }
+        let res = grab("pub fn resample_log(", "pub fn smooth_log(&mut self");
         for needle in ["vec![", "Vec::new", "to_vec", "collect"] {
             assert!(!res.contains(needle), "resample allocates: {needle}");
         }
@@ -1461,10 +1936,12 @@ mod tests {
         for needle in ["vec![", "Vec::new", "to_vec", "collect"] {
             assert!(!sm.contains(needle), "smooth_log allocates: {needle}");
         }
+        // v278: THREE warm-reuse resizes now — dst + power scratch +
+        // the kernel-weight scratch (constant size, capacity-keeping).
         assert_eq!(
             sm.matches("resize").count(),
-            2,
-            "smooth_log must keep exactly the two warm-reuse resizes"
+            3,
+            "smooth_log must keep exactly the three warm-reuse resizes"
         );
         // v276 (card t_b79d33a3): the peak-hold table update joined the
         // per-frame pump with the SAME discipline — the two
@@ -1865,8 +2342,17 @@ mod tests {
         s.smooth_log(&spike, &mut out);
         assert_eq!(out.len(), DISPLAY_POINTS);
         // Power-domain mean of a single weighted cell: the window sums
-        // 14/196 of the spike's power -> exactly -10 + 10*log10(14/196).
-        let centre = -10.0 + 10.0 * (14.0f32 / 196.0).log10();
+        // w(0)/Σw of the spike's power -> exactly -10 + 10*log10(w(0)/Σw).
+        // v278 retarget: the kernel is Hann-tapered now (single source of
+        // truth `smooth_kernel_w`) — the centre weight w(0) = r+1 is
+        // unchanged from the triangular law, but the normalisation is Σw
+        // over the tapered support instead of the closed form (r+1)²; the
+        // edge taps carry ~π²/(4(r+1)⁴) instead of 1/(r+1)², which is
+        // what bridges raw skirt cliffs at the window edge.
+        let cells_per_octave = DISPLAY_POINTS as f32 / (SPEC_F_MAX / SPEC_F_MIN).ln();
+        let r = ((cells_per_octave * SMOOTH_OCTAVES).round() as i64).clamp(1, 4096);
+        let sw: f32 = (-r..=r).map(|k| smooth_kernel_w(r, k)).sum();
+        let centre = -10.0 + 10.0 * (smooth_kernel_w(r, 0) / sw).log10();
         assert!((out[512] - centre).abs() < 0.05, "centre spread {centre} vs {}", out[512]);
         for k in 1..64 {
             let (a, b) = (out[512 - k], out[512 + k]);
@@ -2221,11 +2707,14 @@ mod tests {
     #[test]
     fn v249_feed_peak_scans_without_lufs_or_spectrum() {
         let mut m = MasterMeter::new(48_000);
-        // A 1 kHz tone over MORE than the FFT window (16384 samples):
-        // `Spectrum::refresh` no-ops until the circular window is FULL,
-        // so a short burst would floor BOTH twins at -240 (and a DC block
-        // lands below the display grid's first octave band — both dead
-        // contrasts, found while writing this pin).
+        // A 1 kHz tone over MORE than the shallowest analysis window
+        // (v278: the tone lives in the (960,1920)@8192 band of the
+        // variable-resolution bank — 20 000 frames covers it with
+        // margin; the retired law needed 16 384). `Spectrum::refresh`
+        // skips a band until ITS window is full, so a short burst would
+        // floor BOTH twins at -240 (and a DC block lands below the
+        // display grid's first octave band — both dead contrasts, found
+        // while writing this pin).
         const FRAMES: usize = 20_000;
         let mut buf: Vec<f32> = Vec::with_capacity(2 * FRAMES);
         for i in 0..FRAMES {

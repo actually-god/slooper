@@ -75716,11 +75716,14 @@ mod tests {
 
     /// v131 (card t_84c57b60): a live backend rate change must REPLACE
     /// the master meter. The meter's LUFS 100 ms block size, K-weighting
-    /// and spectrum bin_hz all freeze at the CONSTRUCTION rate, while
-    /// `App::sample_rate` follows the backend through `Evt::Ready` — a
-    /// meter kept across a 48k→44.1k reconnect integrates wrong windows
-    /// and labels the wrong frequencies until restart. Drives the shared
-    /// seam the eframe pump calls every frame.
+    /// and spectrum bin spacing all freeze at the CONSTRUCTION rate,
+    /// while `App::sample_rate` follows the backend through `Evt::Ready`
+    /// — a meter kept across a 48k→44.1k reconnect integrates wrong
+    /// windows and labels the wrong frequencies until restart. Drives
+    /// the shared seam the eframe pump calls every frame. v278: the
+    /// spacing law now reads the DEEPEST band of the capture bank
+    /// (`bands()[0]` == the `FFT_WINDOW`-deep band); the law itself is
+    /// unchanged — spacing = construction rate / window, frozen.
     #[test]
     fn v131_master_meter_recreates_on_rate_change() {
         let mut app = headless_app("v131sr1");
@@ -75734,9 +75737,10 @@ mod tests {
                 .expect("first known rate creates the meter");
             assert_eq!(ms.sr, 48_000, "meter must record its construction rate");
             assert!(
-                (ms.spectrum.bin_hz(1) - 48_000.0 / crate::meter::FFT_WINDOW as f32).abs() < 1e-3,
+                (ms.spectrum.bands()[0].bin_hz - 48_000.0 / crate::meter::FFT_WINDOW as f32).abs()
+                    < 1e-3,
                 "spectrum axis must derive from the construction rate: {}",
-                ms.spectrum.bin_hz(1)
+                ms.spectrum.bands()[0].bin_hz
             );
             ms.frames_fed = 7;
             ms.clip = true;
@@ -75750,9 +75754,10 @@ mod tests {
         assert_eq!(ms.frames_fed, 0, "replaced meter is a FRESH instance");
         assert!(!ms.clip, "stale clip latch must not survive the replace");
         assert!(
-            (ms.spectrum.bin_hz(1) - 44_100.0 / crate::meter::FFT_WINDOW as f32).abs() < 1e-3,
+            (ms.spectrum.bands()[0].bin_hz - 44_100.0 / crate::meter::FFT_WINDOW as f32).abs()
+                < 1e-3,
             "spectrum axis must relabel at the new rate: {}",
-            ms.spectrum.bin_hz(1)
+            ms.spectrum.bands()[0].bin_hz
         );
     }
 
@@ -76257,19 +76262,27 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        kit_clear();
-        let (_texts, _amber) = v276_paint(&mut app, &ctx, vec![]);
-        let rects = kit_probe("spectrum");
-        assert_eq!(rects.len(), 1, "the panel registers its rect once: {rects:?}");
-        let rect = rects[0];
         // The tone + the pump's display seam (hand-driven: frame() does
-        // not run eframe logic()).
+        // not run eframe logic()).  v278 (card t_bf67b2af): fed BEFORE
+        // the probe paint on purpose — FFT_WINDOW now covers a full deep
+        // band window (65536 > the 400 ms LUFS window), so ONE feed
+        // completes the momentary integral and flips that row from
+        // "   —" (4 chars) to a 6-wide value, reflowing the
+        // content-sized window's spectrum column by the same 2 chars.
+        // A probe taken before the feed would hand the click a stale
+        // rect — the old green depended on the feed staying under the
+        // LUFS window, a constants coincidence v278 ends.
         let freq = v276_tone_freq();
         {
             let ms = app.meter_state.as_mut().expect("meter");
             v276_feed_tone(ms, freq, 0.5);
             ms.refresh_display(0.0);
         }
+        kit_clear();
+        let (_texts, _amber) = v276_paint(&mut app, &ctx, vec![]);
+        let rects = kit_probe("spectrum");
+        assert_eq!(rects.len(), 1, "the panel registers its rect once: {rects:?}");
+        let rect = rects[0];
         // The cell under the tone, with the INDEPENDENT physical anchor:
         // the cell center must be within 1% of the tone (a second
         // transform or a linear axis lands far outside).
