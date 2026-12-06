@@ -1772,9 +1772,9 @@ mod tests {
         let peak_in = |a: usize, b: usize| -> (f32, usize) {
             let mut best = f32::MIN;
             let mut bi = a;
-            for i in a..b.min(DISPLAY_POINTS) {
-                if db[i] > best {
-                    best = db[i];
+            for (i, &v) in db[a..b.min(DISPLAY_POINTS)].iter().enumerate() {
+                if v > best {
+                    best = v;
                     bi = i;
                 }
             }
@@ -1798,8 +1798,8 @@ mod tests {
         // tones are distinct bars, not one merged blob.
         let (first, second) = if i_lo < i_hi { (i_lo, i_hi) } else { (i_hi, i_lo) };
         let mut dip = f32::MAX;
-        for i in (first + 1)..second {
-            dip = dip.min(db[i]);
+        for &v in &db[(first + 1)..second] {
+            dip = dip.min(v);
         }
         assert!(
             dip < p_lo - 3.0 && dip < p_hi - 3.0,
