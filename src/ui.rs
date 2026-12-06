@@ -27233,19 +27233,18 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             // v277 (card t_e780ec9c): the FLOAT window buttons are never
             // stealable, and the mixer's header (idx 3) gets the SAME band
             // exclusion even when DOCKED — its link toggle sits LEFT of the
-            // x/–/float group, so without this the double-click→float handler
+            // x/–/float group, so the exclusion must span the button group
+            // AND the toggle; without this the double-click→float handler
             // would steal the toggle's clicks (a quick double-click would
-            // float the window instead of re-linking). The carry pass below
-            // excludes the same band.
+            // float the window instead of re-linking — bit v253 pin). The
+            // carry pass below excludes the same band.
             if floats_only || idx == 3 {
                 // never steal collapse/close or the v44 dock button
                 head.max.x -= WIN_BTN_STRIP + WIN_DOCK_BTN_W + 6.0;
             }
-            // v277 (card t_e780ec9c): the mixer's header strip carries the
-            // link toggle beside the window buttons — never steal it for
-            // the carry/menu/double-click (BOTH placements: docked widget
-            // + floating chip). This is the toggle's own reserved slot; the
-            // button band above covers the x/–/float group.
+            // v277 (card t_e780ec9c): the toggle's own reserved slot —
+            // never stealable for the carry/menu/double-click in EITHER
+            // placement (docked widget + floating chip).
             if idx == 3 {
                 head.max.x -= MIX_LINK_CHIP_W + 6.0;
             }
@@ -31409,7 +31408,7 @@ fn mixer_link_flip(app: &mut App) {
 /// link-to-main-GUI toggle — it lives in the DOCKED window's header row
 /// next to the "float" button (`docked_head`, idx 3 only); the FLOATING
 /// placement renders its chip twin in the title bar (`win_link_chip_rect`
-/// + the v44 R3 paint block). It drives the SAME persisted bit as the
+/// beside the v44 R3 dock button). It drives the SAME persisted bit as the
 /// SETTINGS checkbox (`mixer_follow_tracks`) through the ONE
 /// `mixer_link_flip` seam; selected highlight = OWN LAYOUT (the
 /// non-default mode), the v184 house idiom. add_sized holds the RESERVED
@@ -57039,7 +57038,14 @@ mod tests {
 
         // Carry the MIXER header and drop it between BINDINGS and the
         // MONITOR (inside the bottom snap zone).
-        let from = egui::pos2(r3[0] + r3[2] * 0.5, r3[1] + 13.0);
+        // v277 (card t_e780ec9c): press the TITLE side of the header, not
+        // the center — the mixer's link toggle now reserves the header's
+        // right-side slot beside "float" (add_sized law), so on a narrow
+        // bottom-docked mixer the center IS the toggle (measured: the
+        // 382 px panel's toggle paints at 184-294 px, the center at 191).
+        // The title is the header's canonical drag handle ("drag to
+        // re-dock"); the re-order drop target below is unaffected.
+        let from = egui::pos2(r3[0] + 30.0, r3[1] + 13.0);
         frame(&mut app, &ctx, vec![moved(from)]);
         frame(
             &mut app,
