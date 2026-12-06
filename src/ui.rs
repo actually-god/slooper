@@ -30952,9 +30952,9 @@ fn spec_color(db: f32) -> Color32 {
 /// aggregation over it, so the bin→x mapping law is unchanged). Bar =
 /// `pitch − 1` px with a 1 px gap — the parametric EQ analyser's visual
 /// language. Skips bars deeper than −118 dB; the pale peak cap rides
-/// >1.5 dB above the bar top, the same rule as pre-v274. Allocation-
-/// free: the nested scan visits every cell exactly once, no scratch
-/// (`v163_paint_path_never_allocates`).
+/// more than 1.5 dB above the bar top, the same rule as pre-v274.
+/// Allocation-free: the nested scan visits every cell exactly once, no
+/// scratch (`v163_paint_path_never_allocates`).
 fn paint_trace_points(
     p: &egui::Painter,
     rect: egui::Rect,
@@ -75378,7 +75378,7 @@ mod tests {
                 expect.len()
             );
             // pairs: (start, end) — every bar the SAME width at its law x
-            for (pair, &j) in bottom_xs.chunks_exact(2).zip(expect.iter()) {
+            for (pair, &j) in bottom_xs.as_chunks::<2>().0.iter().zip(expect.iter()) {
                 let (x0, x1) = (pair[0], pair[1]);
                 assert!(
                     (x1 - x0 - bar_w).abs() < 0.01,
@@ -75828,7 +75828,7 @@ mod tests {
             let Some(j) = owner else {
                 panic!("trace vertex at x {x} falls in no bar (gap or outside the grid)");
             };
-            let want = bar_top[j as usize].unwrap_or_else(|| {
+            let want = bar_top[j].unwrap_or_else(|| {
                 panic!(
                     "trace vertex at x {x} rides bar {j}, which the painter must skip (< -118 dB)"
                 )
@@ -75888,8 +75888,8 @@ mod tests {
         }
         out_l.textures_delta.clear();
         let mut line_probed = 0usize;
-        for c in 0..npts {
-            if mm.disp_db[c] < -100.0 {
+        for (c, &db) in mm.disp_db.iter().enumerate() {
+            if db < -100.0 {
                 continue;
             }
             if c < npts - 1 {
