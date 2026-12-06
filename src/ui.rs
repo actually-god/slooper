@@ -75848,6 +75848,324 @@ mod tests {
         );
     }
 
+    // ---- v276 (card t_b79d33a3): spectrum inspect tools ----------------
+    //
+    // Hold-left-click inspect (frequency + level readout through the ONE
+    // mapping home — spec_cell_of_x / spec_cell_freq, no second
+    // transform), the "keep peaks" peak-hold mode (persisted via the pk
+    // button family, cleared by the same seam), and the dominant-
+    // frequency diagnostic. The eframe pump does NOT run in headless
+    // frames (frame() drives ui_root only), so the pins drive the
+    // pump's two display-seam calls by hand — the SAME seam the pump
+    // drives in production.
+
+    /// Bin-exact tone feed: `freq = k · 48000 / FFT_WINDOW` lands the
+    /// tone on an exact bin, so the meter's own law ("a full-scale sine
+    /// at an exact bin reads 0 dB") makes the level assertable without
+    /// normalization lore.
+    fn v276_feed_tone(mm: &mut crate::meter::MasterMeter, freq: f32, amp: f32) {
+        use crate::meter::FFT_WINDOW;
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        for i in 0..FFT_WINDOW {
+            let t = i as f32 / 48_000.0;
+            let v = amp * (2.0 * std::f32::consts::PI * freq * t).sin();
+            buf.push(v);
+            buf.push(v);
+        }
+        mm.feed(&buf);
+    }
+
+    /// The tone the inspect pins read: bin 342 at 48 kHz = 1001.95 Hz,
+    /// amplitude 0.5 = -6.02 dBFS.
+    fn v276_tone_freq() -> f32 {
+        342.0 * 48_000.0 / crate::meter::FFT_WINDOW as f32
+    }
+
+    /// The display cell whose center is closest to `freq` (the mapping's
+    /// own frequency law) — the cell a cursor on that tone lands in.
+    fn v276_cell_near(freq: f32) -> usize {
+        let npts = crate::meter::DISPLAY_POINTS;
+        let mut cell = 0usize;
+        let mut best = f32::MAX;
+        for i in 0..npts {
+            let d = (crate::meter::spec_cell_freq(i, npts) - freq).abs();
+            if d < best {
+                best = d;
+                cell = i;
+            }
+        }
+        cell
+    }
+
+    /// One real UI frame (853 viewport) with the given events; returns
+    /// the painted text galleys (string, center) AND whether any mesh
+    /// vertex carries the peak-hold amber (the trace layer's
+    /// user-visible proof). The readout pins assert on THIS frame's
+    /// output — the readout only exists while the pointer is armed.
+    fn v276_paint(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(String, egui::Pos2)>, bool) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut texts = Vec::new();
+        let mut amber = false;
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let local = t.galley.rect;
+                    texts.push((
+                        t.galley.text().to_string(),
+                        t.pos + (local.center() - local.min),
+                    ));
+                }
+                egui::epaint::Shape::Mesh(m) => {
+                    if m.vertices.iter().any(|v| v.color == crate::kit::SPEC_PK_HOLD) {
+                        amber = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        (texts, amber)
+    }
+
+    /// AC1 (hold-click inspect): holding the left button over the
+    /// spectrum paints the cursor's frequency THROUGH the shared mapping
+    /// (spec_cell_of_x -> spec_cell_freq — the pin's expected string is
+    /// built through the SAME home, plus an independent 1% physical
+    /// anchor against the tone) + the current level at that reading
+    /// (disp_db[cell] — the projection both trace modes paint from) +
+    /// the dominant-frequency diagnostic. The readout dies with the
+    /// release (the reaper law).
+    #[test]
+    fn v276_hold_click_readout_shows_cursor_freq_and_level() {
+        let mut app = headless_app("v276hc");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_master = true;
+        app.sample_rate = 48_000;
+        app.ensure_meter_state();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        kit_clear();
+        let (_texts, _amber) = v276_paint(&mut app, &ctx, vec![]);
+        let rects = kit_probe("spectrum");
+        assert_eq!(rects.len(), 1, "the panel registers its rect once: {rects:?}");
+        let rect = rects[0];
+        // The tone + the pump's display seam (hand-driven: frame() does
+        // not run eframe logic()).
+        let freq = v276_tone_freq();
+        {
+            let ms = app.meter_state.as_mut().expect("meter");
+            v276_feed_tone(ms, freq, 0.5);
+            ms.refresh_display(0.0);
+        }
+        // The cell under the tone, with the INDEPENDENT physical anchor:
+        // the cell center must be within 1% of the tone (a second
+        // transform or a linear axis lands far outside).
+        let cell = v276_cell_near(freq);
+        let center_f = crate::meter::spec_cell_freq(cell, crate::meter::DISPLAY_POINTS);
+        assert!(
+            (center_f / freq - 1.0).abs() < 0.01,
+            "cell {cell} center {center_f:.2} Hz vs tone {freq:.2} Hz — the mapping drifted"
+        );
+        // Click x = the cell's center slot; spec_cell_of_x is the exact
+        // uniform inverse, so the overlay MUST map back to `cell`.
+        let npts = crate::meter::DISPLAY_POINTS;
+        let pt = egui::pos2(
+            rect.min.x + (cell as f32 + 0.5) * rect.width() / npts as f32,
+            rect.center().y,
+        );
+        let press = btn(pt, egui::PointerButton::Primary, true);
+        let (texts, _amber) = v276_paint(&mut app, &ctx, vec![moved(pt), press]);
+        // The expected readout, built through the SAME mapping home.
+        let lvl = app.meter_state.as_ref().expect("meter").disp_db[cell];
+        assert!(lvl > -40.0, "the tone cell reads floor ({lvl}) — feed failed");
+        let want = format!("{} \u{b7} {:.1} dB", spec_fmt_hz(center_f), lvl);
+        assert!(
+            texts.iter().any(|(t, _)| t == &want),
+            "hold readout {want:?} not painted; got {texts:?}"
+        );
+        // The dominant-frequency diagnostic: a single tone IS the
+        // dominant — same mapping law, same string home.
+        let dom = format!("dom {}", spec_fmt_hz(center_f));
+        assert!(
+            texts.iter().any(|(t, _)| t == &dom),
+            "dominant-frequency diagnostic {dom:?} missing; got {texts:?}"
+        );
+        // The reaper law: the readout dies with the release.
+        let release = btn(pt, egui::PointerButton::Primary, false);
+        let (texts2, _amber2) = v276_paint(&mut app, &ctx, vec![release]);
+        assert!(
+            !texts2.iter().any(|(t, _)| t == &want),
+            "the readout outlived the release — the reaper leaked"
+        );
+    }
+
+    /// AC2 (peak hold): the pk button (the reset-I family) arms the
+    /// "keep peaks" mode through the ONE seam (state + save + echo);
+    /// the held table max-holds the projection and PERSISTS while the
+    /// trace falls (a silence frame drops disp_db to the floor — the
+    /// hold keeps the loudest reading); the amber trace paints;
+    /// toggling off clears table AND trace.
+    #[test]
+    fn v276_pk_hold_persists_and_clears_via_family() {
+        let mut app = headless_app("v276pk");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_master = true;
+        app.sample_rate = 48_000;
+        app.ensure_meter_state();
+        app.status = String::new();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        kit_clear();
+        let (texts, amber0) = v276_paint(&mut app, &ctx, vec![]);
+        assert!(!amber0, "no amber before the mode arms");
+        let pk = texts
+            .iter()
+            .find(|(t, _)| t == "pk")
+            .map(|(_, p)| *p)
+            .expect("the pk button paints in the reset-I family");
+        // Arm through the family button (press + release frames).
+        click_pt(&mut app, &ctx, pk);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.spec_peak_hold, "the pk click arms the mode");
+        assert!(
+            app.status.contains("spectrum peak hold: on"),
+            "the seam echoes: {:?}",
+            app.status
+        );
+        // Persistence: the tone is held, then a SILENCE frame drops the
+        // trace to the floor while the hold keeps the loudest reading.
+        let freq = v276_tone_freq();
+        let cell = v276_cell_near(freq);
+        {
+            let ms = app.meter_state.as_mut().expect("meter");
+            v276_feed_tone(ms, freq, 0.5);
+            ms.refresh_display(0.0);
+            ms.update_pk_hold(true); // the mode's hold pass
+            let held = ms.pk_hold_db[cell];
+            let disp = ms.disp_db[cell];
+            assert!(
+                (held - disp).abs() < 0.01 && held > -40.0,
+                "the first hold must equal the tone projection: held {held} disp {disp}"
+            );
+            // Silence: the trace falls, the hold does not.
+            v276_feed_tone(ms, freq, 0.0);
+            ms.refresh_display(0.0);
+            ms.update_pk_hold(true);
+            let held2 = ms.pk_hold_db[cell];
+            let disp2 = ms.disp_db[cell];
+            assert!(
+                held2 > disp2 + 20.0,
+                "the hold must persist while the trace falls: held {held2} disp {disp2}"
+            );
+        }
+        // The amber trace paints (user-visible proof) with real data.
+        let (_texts, amber1) = v276_paint(&mut app, &ctx, vec![]);
+        assert!(
+            amber1,
+            "the peak-hold trace must paint amber while the mode is on"
+        );
+        // Disarm: the same button clears the table.
+        click_pt(&mut app, &ctx, pk);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!app.spec_peak_hold, "the second pk click disarms");
+        assert!(
+            app.status.contains("spectrum peak hold: off"),
+            "the seam echoes off: {:?}",
+            app.status
+        );
+        let ms = app.meter_state.as_ref().expect("meter");
+        assert!(
+            ms.pk_hold_db.iter().all(|&v| v <= -239.0),
+            "toggle off must clear the held table"
+        );
+        let (_texts2, amber2) = v276_paint(&mut app, &ctx, vec![]);
+        assert!(!amber2, "the amber trace must die with the mode");
+    }
+
+    /// AC3/AC4 (source law + persistence): the overlay reads through
+    /// the ONE mapping home (no second ln transform) and rides the ONE
+    /// y law; BOTH panel layouts draw it; the pk button routes through
+    /// the seam (no forked bookkeeping); the hover copy carries the
+    /// inspect tools; and the mode persists through the config snapshot
+    /// + serde round-trip.
+    #[test]
+    fn v276_overlay_laws_and_persistence() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let ov = v86_fn_region(prod, "fn spec_overlay(");
+        assert!(
+            ov.contains("spec_cell_of_x(") && ov.contains("spec_cell_freq("),
+            "the overlay must map the cursor through the shared mapping home"
+        );
+        assert!(
+            !ov.contains(".ln()"),
+            "the overlay grew a second frequency transform"
+        );
+        assert!(
+            ov.contains("spec_y_of("),
+            "the overlay must ride the ONE y law"
+        );
+        assert_eq!(
+            prod.matches("self.spec_overlay(ui, r2);").count(),
+            2,
+            "both spectrum placements must draw the overlay"
+        );
+        // The pk button routes through the ONE seam.
+        assert!(prod.contains("fn set_spec_peak_hold("), "the seam exists");
+        let master = v86_fn_region(prod, "fn master_out_body(");
+        assert!(
+            master.contains("set_spec_peak_hold("),
+            "the pk button must route through the seam (no forked bookkeeping)"
+        );
+        // The hover copy carries the inspect tools.
+        assert!(
+            prod.contains("hold left click: freq + level at the cursor"),
+            "SPEC_HOVER must teach the hold-click inspect"
+        );
+        assert!(prod.contains("pk: keep peaks"), "SPEC_HOVER must name pk");
+        // Persistence: the mode rides the config snapshot + serde.
+        let mut app = headless_app("v276cfg");
+        app.set_spec_peak_hold(true);
+        assert!(app.spec_peak_hold, "the seam arms the mode");
+        assert!(
+            app.config_snapshot().spec_peak_hold,
+            "the snapshot carries the mode"
+        );
+        let json = serde_json::to_string(&app.config_snapshot()).unwrap();
+        let back: crate::config::Config = serde_json::from_str(&json).unwrap();
+        assert!(
+            back.spec_peak_hold,
+            "the persisted flag survives the round-trip"
+        );
+        // And the seam is idempotent (the double-fire law).
+        assert!(!app.set_spec_peak_hold(true), "same-state seam no-ops");
+    }
+
     // ---- v163 (card t_5cf0f288): spectrum trace-mode toggle -----------
     //
     // Default POINTS vs LINE mode (Catmull-Rom smooth curve), one seam
