@@ -964,6 +964,14 @@ pub struct Config {
     /// ride App::set_spectrum_line (one seam: state + save + echo).
     #[serde(default)]
     pub spectrum_line: bool,
+    /// v276 (card t_b79d33a3): master spectrum PEAK-HOLD ("keep peaks")
+    /// mode. True = the spectrum paints a persistent max-hold trace of
+    /// the display projection (no decay) until the user toggles it off
+    /// (which clears the table). The MASTER OUT panel carries the toggle
+    /// beside "reset I" (the peak-button family); the single entry point
+    /// is App::set_spec_peak_hold (one seam: state + save + echo).
+    #[serde(default)]
+    pub spec_peak_hold: bool,
     /// v184 (card t_ef31d00d / MIX-SCR-1): the mixer scroll mode. true
     /// (default) = LINKED — the scroller moves every strip/column
     /// together (the mixer's historic behavior). false = PER-STRIP — the
@@ -1146,6 +1154,7 @@ impl Default for Config {
             show_mixer: true,
             mixer_follow_tracks: true,
             spectrum_line: false,
+            spec_peak_hold: false,
             mixer_scroll_linked: true,
             lane_rm_never_warn: false,
             save_overwrite_never_warn: false,
