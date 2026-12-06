@@ -464,8 +464,8 @@ pub fn spec_cell_of_x(x: f32, width: f32, n_cells: usize) -> usize {
         return 0;
     }
     let c = (x / width * n_cells as f32).floor();
-    if !(c >= 0.0) {
-        return 0; // negative or NaN
+    if c.is_nan() || c < 0.0 {
+        return 0; // negative or NaN (the saturating cast would too)
     }
     (c as usize).min(n_cells - 1) // float→int cast saturates; clamp after
 }
@@ -1494,7 +1494,7 @@ mod tests {
     #[test]
     fn v276_cell_mapping_roundtrip() {
         use crate::meter::{
-            spec_cell_freq, spec_cell_of_x, DISPLAY_POINTS, SPEC_F_MAX, SPEC_F_MIN,
+            spec_cell_freq, spec_cell_of_x, DISPLAY_POINTS, FFT_WINDOW, SPEC_F_MAX, SPEC_F_MIN,
         };
         let n = DISPLAY_POINTS;
         let width = 450.0f32;
@@ -1502,7 +1502,10 @@ mod tests {
         // The painter's x_of (the decade grid lines) — the ln mapping the
         // bars/splines tile; the round-trip must agree with it.
         let x_want = |f: f32| width * (f / SPEC_F_MIN).ln() / ln_span;
-        for f in [100.0f32, 1_001.953_125, 10_000.0] {
+        // Bin-exact 48 kHz tone (342 · 48000/16384) — computed, not a
+        // long decimal literal (the clippy float-precision law).
+        let f_mid = 342.0 * 48_000.0 / FFT_WINDOW as f32;
+        for f in [100.0f32, f_mid, 10_000.0] {
             let cell = spec_cell_of_x(x_want(f), width, n);
             let back = spec_cell_freq(cell, n);
             let lo = Spectrum::cell_lo(SPEC_F_MIN, SPEC_F_MAX, cell, n);
@@ -1551,11 +1554,12 @@ mod tests {
     fn v276_pk_hold_table_law() {
         let sr = 48_000;
         let mut mm = MasterMeter::new(sr);
-        // One full window of a -6 dBFS bin-exact sine (342 * 2.9296875).
+        // One full window of a -6 dBFS bin-exact sine (342 · sr/FFT_WINDOW
+        // — computed, not a long decimal literal: the clippy precision law).
+        let f_tone = 342.0 * sr as f32 / FFT_WINDOW as f32;
         let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
         for i in 0..FFT_WINDOW {
-            let v =
-                0.5 * (2.0 * std::f32::consts::PI * 1_001.953_125 * i as f32 / sr as f32).sin();
+            let v = 0.5 * (2.0 * std::f32::consts::PI * f_tone * i as f32 / sr as f32).sin();
             buf.push(v);
             buf.push(v);
         }
