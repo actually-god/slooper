@@ -219,6 +219,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The master spectrum now resolves the low end for real.** The
+  analyser's CAPTURE changed from one linear FFT to a bank of
+  octave-band FFTs whose resolution follows the display grid: the low
+  bands analyse with windows up to 65536 samples (0.73 Hz bins — 4×
+  finer than before), the top bands with short, snappy windows. Each
+  bar now reads its own frequency data — adjacent bars no longer
+  duplicate one reading, so two close low tones show up as two bars
+  instead of one wide plateau, and the grouped-bar look at the left
+  end of the panel is gone. The bar geometry, the log grid and the
+  smooth-line mode are unchanged; they now draw genuinely
+  independent data.
+
 - **The mixer's scrollbar now matches the main GUI's.** The mixer's
   vertical scrollbar was a solid 12 px bar; it is now the same thin
   floating bar the timeline's track stack uses: invisible until the
@@ -233,8 +245,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   panel size — instead of sub-pixel per-cell columns that blurred into a
   continuous haze. The smooth-line mode draws through the same data, and
   the parametric EQ analyser follows the same bar language; the
-  measurement itself is unchanged (equal-per-octave log cells,
-  30 Hz…20 kHz, −120…0 dBFS).
+  display law is unchanged (equal-per-octave log cells,
+  30 Hz…20 kHz, −120…0 dBFS — the capture behind the bars is the
+  change described above).
 
 - **Tabbed out, but still watching — the UI now breathes at ~20 fps.** With
   another window focused and the transport or audio running, slooper crawled
