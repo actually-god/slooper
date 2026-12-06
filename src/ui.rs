@@ -32168,10 +32168,23 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
 // button), so the body reserves no band. The tied-mode band below stays as
 // the grid-anchored hiding backdrop; independent strips use the full panel.
 
-/// v254 (card t_2408681d): thickness of the mixer's vertical scrollbar —
-/// SOLID chrome (the v89 law: a 2-px dormant bar reads as "no bar" at
-/// all). ONE home, read only by `mixer_body` (bar rect + chrome scan).
-const MIX_SB_W: f32 = 12.0;
+/// v279 (card t_b3777f34): the mixer's vertical scrollbar at FULL reveal
+/// — the main GUI's floating-scroll-bar width (egui 0.36
+/// `ScrollStyle::floating()` `bar_width` = 10.0). This overrules v254's
+/// 12 px SOLID chrome on the user's explicit ask (report 2026-12-05:
+/// "smaller and only appears when mouse is near"); the v89 solid-chrome
+/// law it cited belongs to the SAMPLER-MAP surface and stays there.
+/// ONE home, read only by `mixer_body` (hit band + chrome paint).
+const MIX_SB_W: f32 = 10.0;
+
+/// v279 (card t_b3777f34): the DORMANT width — egui 0.36
+/// `ScrollStyle::floating()` `floating_width` = 2.0. Dormant the bar is
+/// INVISIBLE (opacity 0, the main GUI's law); it grows to MIX_SB_W only
+/// while the pointer hovers the bar band. The HIT rect stays the full
+/// MIX_SB_W band in every state (egui: "we always sense interaction with
+/// the full width"), so a dormant bar is still grabbable and hovering
+/// where it will be reveals it.
+const MIX_SB_W_DORMANT: f32 = 2.0;
 
 fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // v30-batch-2: the dock/window header carries the title, so
@@ -32212,6 +32225,40 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
             app.mixer_scroll = (app.mixer_scroll - d).max(0.0);
         }
         free_scroll = app.mixer_scroll;
+    } else {
+        // v279 (card t_b3777f34): the tied wheel WAS a dead gesture —
+        // the free-scroll path above only ran when !tied, and the grid's
+        // ScrollArea only reacts inside its OWN rect (which excludes the
+        // docked mixer panel). The plain wheel over the panel now drives
+        // the SAME linked scroll the bar drag drives: the grid's
+        // ScrollArea state under `grid_scroll_id` — the one seam egui's
+        // own wheel handler writes, the one the v240/v254 pins drive.
+        // `vscroll` and the strips arrive through the grid pass's
+        // existing mirror, so the v34 R6 alignment law holds (strips
+        // stay pixel-aligned with their track rows) and the write
+        // inventory stays honest (this body never writes `vscroll`).
+        // Shift+wheel stays the horizontal axis (the block below). The
+        // zoom gestures can NEVER reach this path: the router claims
+        // Ctrl/Cmd+wheel as timeline zoom, and egui itself suppresses
+        // `smooth_scroll_delta` for any zoom-modifier wheel (the
+        // `Modifiers::matches_any` COMMAND pattern matches CTRL — the
+        // delta is routed to `zoom_factor_delta` instead), so not even
+        // the multi-frame smoothing tail leaks a ctrl gesture here.
+        let over = ui.rect_contains_pointer(base);
+        let d = if over && !ui.input(|i| i.modifiers.shift) {
+            ui.input(|i| i.smooth_scroll_delta).y
+        } else {
+            0.0
+        };
+        if d != 0.0 {
+            if let Some(id) = app.grid_scroll_id {
+                ui.ctx().data_mut(|data| {
+                    let st =
+                        data.get_temp_mut_or_default::<egui::scroll_area::State>(id);
+                    st.offset.y = (st.offset.y - d).max(0.0);
+                });
+            }
+        }
     }
     // v184 (MIX-SCR-1): the horizontal strip axis, ACTIVE IN BOTH
     // placements (this is a NEW axis; the vertical law above stays the
@@ -32391,8 +32438,15 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     //  * INDEPENDENT — the driver is `mixer_scroll`; the ABSOLUTE
     //    pointer→offset mapping makes the v34 double content pass
     //    idempotent (writing the same target twice moves nothing extra).
-    // Chrome law = the sampler's (t_3bee89a5/v89): solid bar on overflow,
-    // ZERO chrome when everything fits.
+    // v279 (card t_b3777f34): CHROME LAW restyled to the main GUI's —
+    // the egui 0.36 FLOATING scroll bar (the track stack's own default
+    // `ScrollStyle`), replacing v254's solid 12 px bar on the user's
+    // explicit ask ("smaller and only appears when mouse is near"). The
+    // v89 OVERFLOW-REACHABILITY half stays: overflow publishes the bar
+    // and the clipped content stays reachable (wheel in every placement
+    // + drag + the pointer-near reveal below); ZERO chrome when
+    // everything fits. The sampler-map surface keeps its solid law
+    // (v89) — a different surface.
     let view_top = band_bottom.max(base.min.y);
     let stack_h: f32 = (0..app.n_tracks)
         .map(|t| {
@@ -32424,6 +32478,10 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     };
     app.mix_sb_rect = egui::Rect::NOTHING;
     let grip = ui.style().interaction.resize_grab_radius_side + 1.0;
+    // v279: the HIT band stays the full MIX_SB_W width in EVERY state —
+    // egui's floating-bar law ("we always sense interaction with the
+    // full width, even if we animate it growing/shrinking"): a dormant
+    // bar is still grabbable, and hovering where it WILL be reveals it.
     let vbar = egui::Rect::from_min_max(
         egui::pos2(base.max.x - MIX_SB_W, view_top),
         // The resizable dock wrappers claim a grab strip INSIDE the
@@ -32449,23 +32507,61 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
                 "Drag to scroll the mixer \u{b7} while linked the \
                  main GUI's track view scrolls with it",
             );
+        // v279 (card t_b3777f34): the main GUI's FLOATING chrome on kit
+        // tokens — DORMANT: invisible (opacity 0, nothing painted);
+        // PANEL hover: faint reveal (track 0.4, handle 0.6 animated,
+        // still MIX_SB_W_DORMANT wide — egui's area-hover law); BAR-band
+        // hover or drag: full reveal (width grows to MIX_SB_W, track
+        // 0.7, handle 1.0 on the hot face). The opacity numbers and both
+        // triggers are egui's own (`is_hovering_outer_rect` =
+        // rect_contains_pointer over the area; `bar_hover` = the
+        // full-width band). `animate_bool_responsive` fades;
+        // animation_time=0 (the v89 pin law) snaps every state for pins.
+        let bar_hover = resp.hovered() || resp.dragged();
+        let panel_hover = ui.rect_contains_pointer(base);
+        let width_t = ui
+            .ctx()
+            .animate_bool_responsive(egui::Id::new("mix_sb_bar_hover"), bar_hover);
+        let outer_t = ui
+            .ctx()
+            .animate_bool_responsive(egui::Id::new("mix_sb_outer_hover"), panel_hover);
+        let band_w = MIX_SB_W_DORMANT + (MIX_SB_W - MIX_SB_W_DORMANT) * width_t;
+        let band = egui::Rect::from_min_max(
+            egui::pos2(base.max.x - band_w, view_top),
+            egui::pos2(base.max.x, base.max.y - grip),
+        );
+        let (track_a, handle_a) = if bar_hover {
+            (0.7, 1.0)
+        } else if panel_hover {
+            (0.4, 0.6 * outer_t)
+        } else {
+            (0.0, 0.0)
+        };
         let bar_h = vbar.height().max(1.0);
         let thumb_h = (view_h / stack_h.max(1.0) * bar_h).clamp(24.0, bar_h);
         let ty = vbar.min.y + (scroll / v_max) * (bar_h - thumb_h);
-        ui.painter().rect_filled(vbar, 0.0, crate::kit::SB_TRACK);
-        let thumb = if resp.dragged() || resp.hovered() {
+        if track_a > 0.0 {
+            ui.painter()
+                .rect_filled(band, 0.0, crate::kit::SB_TRACK.gamma_multiply(track_a));
+        }
+        let thumb = if bar_hover {
             crate::kit::SB_THUMB_HI
         } else {
             crate::kit::SB_THUMB
         };
-        ui.painter().rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(vbar.min.x + 1.5, ty + 1.5),
-                egui::pos2(vbar.max.x - 1.5, ty + thumb_h - 1.5),
-            ),
-            3.0,
-            thumb,
-        );
+        // The v254 1.5 px inset scales with the animated width so the
+        // thumb never degenerates while the bar is thin.
+        let inset = 1.5 * (band_w / MIX_SB_W);
+        if handle_a > 0.0 {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(band.min.x + inset, ty + 1.5),
+                    egui::pos2(band.max.x - inset, ty + thumb_h - 1.5),
+                ),
+                3.0,
+                thumb.gamma_multiply(handle_a),
+            );
+        }
         if resp.dragged_by(egui::PointerButton::Primary) || resp.clicked() {
             if let Some(pp) = resp.interact_pointer_pos() {
                 let travel = (bar_h - thumb_h).max(1.0);
@@ -90287,18 +90383,26 @@ mod tests {
             "default rig is LINKED side-dock"
         );
         // -- overflow (12 tracks): published bar + track + thumb shapes.
+        // v279 retarget (card t_b3777f34): the chrome is the main GUI's
+        // floating style — the full reveal (and full MIX_SB_W width)
+        // needs the pointer ON the bar band, and the scan fills are the
+        // gamma-multiplied bytes the v279 chrome paints at that state
+        // (track 0.7, handle 1.0 on the hot face SB_THUMB_HI).
         let bar = app.mix_sb_rect;
         assert!(!bar.is_negative(), "12 tracks overflow -> bar published");
         let x0 = bar.min.x - 2.0;
         let x1 = bar.max.x + 2.0;
-        let tracks = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_TRACK, x0, x1);
+        frame(&mut app, &ctx, vec![moved(bar.center())]);
+        frame(&mut app, &ctx, vec![]);
+        let tracks =
+            v254_bar_shapes(&mut app, &ctx, crate::kit::SB_TRACK.gamma_multiply(0.7), x0, x1);
         assert!(
             tracks.iter().any(|t| (t.width() - MIX_SB_W).abs() < 1.0
                 && (t.min.y - bar.min.y).abs() < 1.0
                 && (t.max.y - bar.max.y).abs() < 1.0),
             "track bed painted exactly at the published bar: {tracks:?}"
         );
-        let thumbs = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB, x0, x1);
+        let thumbs = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB_HI, x0, x1);
         assert!(
             thumbs.iter().any(|t| bar.contains(t.center()) && t.height() >= 24.0),
             "thumb painted inside the bar: {thumbs:?}"
@@ -90408,7 +90512,12 @@ mod tests {
         let bar = app.mix_sb_rect;
         let x0 = bar.min.x - 2.0;
         let x1 = bar.max.x + 2.0;
-        let before = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB, x0, x1);
+        // v279 retarget (card t_b3777f34): the floating chrome's thumb
+        // is only wider than the scan filter's 4 px floor at the
+        // bar-band hover state — hot face SB_THUMB_HI, opaque.
+        frame(&mut app, &ctx, vec![moved(bar.center())]);
+        frame(&mut app, &ctx, vec![]);
+        let before = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB_HI, x0, x1);
         let top0 = before
             .iter()
             .find(|t| bar.contains(t.center()))
@@ -90416,7 +90525,7 @@ mod tests {
             .expect("thumb at the top while unscrolled");
         // The v240 wheel stand-in: drive the grid's own state seam.
         v240_scroll_bottom(&mut app, &ctx);
-        let after = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB, x0, x1);
+        let after = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB_HI, x0, x1);
         let top1 = after
             .iter()
             .find(|t| bar.contains(t.center()))
@@ -90570,7 +90679,9 @@ mod tests {
     /// (the grid's ScrollArea state stays the single LINKED truth), the
     /// own-scroll has exactly three sanctioned write sites (wheel, the
     /// v254 resize clamp, the bar), and the grid-state seam is written
-    /// from exactly one place. Needles concat-split (v243 law).
+    /// from exactly the two sanctioned sites (v279 retarget, card
+    /// t_b3777f34: the tied wheel joined the v254 bar drag — the single
+    /// SOURCE is still the grid state). Needles concat-split (v243 law).
     #[test]
     fn v254_mix_sb_write_inventory() {
         let src = include_str!("ui.rs");
@@ -90598,9 +90709,293 @@ mod tests {
         );
         assert_eq!(
             active(concat!("get_temp_mut_or_default::<egui::scro", "ll_area::State>")),
-            1,
-            "the grid-state seam is written from exactly one site in the mixer"
+            2,
+            "the grid-state seam is written from exactly the two sanctioned \
+             sites in the mixer: the v279 tied wheel + the v254 bar drag"
         );
+    }
+
+    // ==== v279 (card t_b3777f34): mixer wheel fix + main-GUI thin
+    // ==== floating scrollbar (the v254 chrome overruled by user ask).
+
+    /// v279 helper: raw-run one frame and collect the bar-chrome shapes
+    /// in the mixer's right-edge band whose fill byte-matches ANY
+    /// opacity of the kit scrollbar family — the exact gamma-multiplied
+    /// bytes the v279 chrome paints. SB_TRACK/SB_THUMB/SB_THUMB_HI have
+    /// no other painter in the app, so the match is exact and the
+    /// dormant state (nothing painted) reads as empty.
+    /// animation_time is zeroed by the CALLER (v89 law).
+    fn v279_band_chrome(
+        app: &mut App,
+        ctx: &egui::Context,
+        x0: f32,
+        x1: f32,
+    ) -> Vec<(egui::Rect, egui::Color32)> {
+        let fam: Vec<egui::Color32> = vec![
+            crate::kit::SB_TRACK.gamma_multiply(0.4),
+            crate::kit::SB_TRACK.gamma_multiply(0.7),
+            crate::kit::SB_TRACK,
+            crate::kit::SB_THUMB.gamma_multiply(0.6),
+            crate::kit::SB_THUMB,
+            crate::kit::SB_THUMB_HI.gamma_multiply(0.6),
+            crate::kit::SB_THUMB_HI,
+        ];
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        let mut v: Vec<(egui::Rect, egui::Color32)> = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Rect(rs) = &cs.shape {
+                let r = rs.rect;
+                if !r.is_negative()
+                    && r.width() > 0.5
+                    && r.width() <= MIX_SB_W + 2.0
+                    && r.height() >= 16.0
+                    && r.min.x >= x0
+                    && r.max.x <= x1
+                    && fam.contains(&rs.fill)
+                {
+                    v.push((r, rs.fill));
+                }
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v
+    }
+
+    /// v279 AC1 (card t_b3777f34): the tied wheel — the dead gesture
+    /// (the free-scroll path only ran when !tied, and the grid's
+    /// ScrollArea only reacts inside its OWN rect) — now drives the SAME
+    /// linked scroll the bar drag drives. REAL frame() + REAL wheel
+    /// injection (the v184_wheel idiom: v254_mix_sb_unlinked_island
+    /// proves it reaches mixer_body's wheel read; the v240 "headless
+    /// cannot wheel" limitation was the grid ScrollArea's internal hover
+    /// gate, not this panel-level path). The v240-precedent contract:
+    /// the published state seam moves, `vscroll` mirrors it, the strips
+    /// follow (v34 R6 alignment), and the grid viewport really moves.
+    /// Negative control (AC2): Ctrl+wheel over the panel stays the
+    /// router's timeline zoom — the new path never steals it.
+    #[test]
+    fn v279_mixer_tied_wheel_drives_linked_scroll() {
+        let mut app = headless_app("v279wheel");
+        let ctx = egui::Context::default();
+        v254_rig(&mut app, &ctx);
+        assert!(
+            app.mixer_follow_tracks && !app.mix_tab && app.grid_scroll_id.is_some(),
+            "default rig is LINKED side-dock with the grid seam published"
+        );
+        let id = app.grid_scroll_id.expect("grid id");
+        let off0 = ctx
+            .data(|d| d.get_temp::<egui::scroll_area::State>(id))
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(off0.abs() < 1.0, "starts unscrolled: {off0}");
+        // The REAL plain wheel over the panel (v184 idiom).
+        let panel = app.mix_panel_rect;
+        frame(
+            &mut app,
+            &ctx,
+            v184_wheel(panel.center().x, panel.center().y, 0.0, -180.0, false),
+        );
+        // egui's WheelState SMOOTHS the delta across frames (the
+        // `unprocessed_wheel_delta` tail), so the scroll is still moving
+        // right after the gesture — settle until `vscroll` stops changing
+        // before reading the alignment law (what the user sees once the
+        // gesture ends; the grid's own wheel scroll smooths identically).
+        let mut prev = app.vscroll;
+        let mut stable = 0;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if (app.vscroll - prev).abs() < 0.01 {
+                stable += 1;
+                if stable >= 3 {
+                    break;
+                }
+            } else {
+                stable = 0;
+            }
+            prev = app.vscroll;
+        }
+        assert!(stable >= 3, "the wheel scroll settled");
+        let off1 = ctx
+            .data(|d| d.get_temp::<egui::scroll_area::State>(id))
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(
+            off1 > 50.0,
+            "the tied wheel moved the grid's scroll state: {off0} -> {off1}"
+        );
+        assert!(
+            (off1 - app.vscroll).abs() < 1.0,
+            "single source: grid state {off1} == mirror {}",
+            app.vscroll
+        );
+        // The strips followed the SAME position (v34 R6 tied law intact).
+        assert!(!app.mix_strip_rects.is_empty(), "strips still paint");
+        let mut y = app.grid_anchor - app.vscroll;
+        let mut expect_y = Vec::with_capacity(app.n_tracks);
+        for t in 0..app.n_tracks {
+            expect_y.push(y);
+            y += app.track_h(t) + TRACK_SEP_HIT;
+        }
+        for (t, r) in &app.mix_strip_rects {
+            assert!(
+                (r.min.y - expect_y[*t]).abs() < 1.0,
+                "strip {t} follows the shared position: {} vs {}",
+                r.min.y,
+                expect_y[*t]
+            );
+        }
+        // The MAIN GUI really moved: the grid's OWN lanes shifted by the
+        // scroll (track 0 left the viewport top; at scroll 0 it sat
+        // exactly at `grid_anchor`). lane_rects are viewport-space.
+        let t0 = app
+            .lane_rects
+            .iter()
+            .find(|((t, _), _)| *t == 0)
+            .map(|(_, r)| r.min.y);
+        assert!(
+            t0.is_some_and(|y| (y - (app.grid_anchor - off1)).abs() < 1.0),
+            "the grid viewport really moved: lane0 {t0:?} vs anchor-vscroll {}",
+            app.grid_anchor - off1
+        );
+        // -- Negative control (AC2): Ctrl+wheel over the panel = the
+        // router's timeline zoom; the linked scroll stays put.
+        let mut app2 = headless_app("v279zoom");
+        let ctx2 = egui::Context::default();
+        v254_rig(&mut app2, &ctx2);
+        let id2 = app2.grid_scroll_id.expect("grid id");
+        let px0 = app2.px_per_sec;
+        let panel2 = app2.mix_panel_rect;
+        frame(
+            &mut app2,
+            &ctx2,
+            vec![
+                moved(panel2.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -120.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::CTRL,
+                },
+            ],
+        );
+        for _ in 0..3 {
+            frame(&mut app2, &ctx2, vec![]);
+        }
+        assert!(
+            (app2.px_per_sec - px0).abs() > 0.5,
+            "ctrl+wheel still zooms the timeline over the mixer: {px0} -> {}",
+            app2.px_per_sec
+        );
+        let st2 = ctx2
+            .data(|d| d.get_temp::<egui::scroll_area::State>(id2))
+            .map(|s| s.offset.y)
+            .unwrap_or(0.0);
+        assert!(
+            st2.abs() < 1.0 && app2.vscroll.abs() < 1.0,
+            "the zoom did not leak into the linked scroll: state {st2} mirror {}",
+            app2.vscroll
+        );
+    }
+
+    /// v279 AC3 (card t_b3777f34): the main GUI's floating-scroll-bar
+    /// chrome on the mixer bar — DORMANT (invisible) until the pointer
+    /// is near: panel hover reveals it faintly at the 2 px dormant
+    /// width, bar-band hover expands it to MIX_SB_W at full opacity on
+    /// the hot face. Overflow content stays reachable (the v254
+    /// reachability half): the revealed bar still drags the linked
+    /// scroll. animation_time=0 (the v89 pin law) snaps every fade.
+    #[test]
+    fn v279_mixer_sb_thin_dormant_reveal() {
+        let mut app = headless_app("v279chrome");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v254_rig(&mut app, &ctx);
+        let bar = app.mix_sb_rect;
+        assert!(!bar.is_negative(), "12 tracks overflow -> bar published");
+        let x0 = bar.min.x - 2.0;
+        let x1 = bar.max.x + 2.0;
+        // -- DORMANT: pointer far away (over the grid) -> no chrome at
+        // ANY opacity of the kit scrollbar family.
+        frame(&mut app, &ctx, vec![moved(egui::pos2(200.0, 400.0))]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let fam = v279_band_chrome(&mut app, &ctx, x0, x1);
+        assert!(fam.is_empty(), "dormant bar paints NO chrome: {fam:?}");
+        // -- PANEL hover: faint reveal at the DORMANT width (egui's
+        // area-hover law: faint + thin until the bar band is hovered).
+        let panel = app.mix_panel_rect;
+        frame(&mut app, &ctx, vec![moved(panel.center())]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let fam = v279_band_chrome(&mut app, &ctx, x0, x1);
+        let track_a = crate::kit::SB_TRACK.gamma_multiply(0.4);
+        let thumb_a = crate::kit::SB_THUMB.gamma_multiply(0.6);
+        let track = fam
+            .iter()
+            .find(|(r, f)| *f == track_a && (r.width() - MIX_SB_W_DORMANT).abs() < 0.6)
+            .map(|(r, _)| *r)
+            .expect("faint track bed at the dormant width");
+        assert!(
+            (track.min.y - bar.min.y).abs() < 1.5 && (track.max.y - bar.max.y).abs() < 1.5,
+            "faint track spans the bar: {track:?} vs {bar:?}"
+        );
+        assert!(
+            fam.iter().any(|(r, f)| *f == thumb_a
+                && bar.contains(r.center())
+                && r.height() >= 24.0),
+            "faint thumb inside the bar: {fam:?}"
+        );
+        // -- BAR-band hover: full reveal, width grows to MIX_SB_W, hot
+        // face opaque (the v254 chrome pin's scan state).
+        frame(&mut app, &ctx, vec![moved(bar.center())]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let fam = v279_band_chrome(&mut app, &ctx, x0, x1);
+        let track_full = crate::kit::SB_TRACK.gamma_multiply(0.7);
+        assert!(
+            fam.iter().any(|(r, f)| *f == track_full
+                && (r.width() - MIX_SB_W).abs() < 0.6
+                && (r.min.y - bar.min.y).abs() < 1.0),
+            "full-reveal track at MIX_SB_W width: {fam:?}"
+        );
+        assert!(
+            fam.iter()
+                .any(|(r, f)| *f == crate::kit::SB_THUMB_HI
+                    && bar.contains(r.center())
+                    && r.height() >= 24.0),
+            "hot-face thumb opaque inside the bar: {fam:?}"
+        );
+        // -- The revealed bar still drags the linked scroll (v254 seam).
+        v254_drag_bar(&mut app, &ctx, 0.5);
+        assert!(
+            app.vscroll > 30.0,
+            "the revealed bar still drives the grid: {}",
+            app.vscroll
+        );
+        // -- FIT: zero chrome regardless of hover.
+        app.n_tracks = 2;
+        frame(&mut app, &ctx, vec![moved(bar.center())]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.mix_sb_rect.is_negative(), "fitting stack -> no bar");
+        let fam = v279_band_chrome(&mut app, &ctx, x0, x1);
+        assert!(fam.is_empty(), "fitting stack paints NO chrome: {fam:?}");
     }
 
     // ==== v256 (card t_111dd0c8): subwindow glyph-honesty sweep pins ====
