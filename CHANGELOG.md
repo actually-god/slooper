@@ -478,6 +478,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The child-track dividers are visible.** Every child lane inside a track
+  block is now separated by a high-contrast bar that reads clearly against
+  the lane background. The separator between top-level tracks is back to
+  its original hairline (the earlier widening had targeted the wrong
+  element) and still drags to resize the track.
+
 - **The mouse wheel works over the mixer again.** With the mixer docked
   and linked to the timeline (the default), the plain wheel over the
   mixer panel did nothing — the scroll gesture was only wired for the
