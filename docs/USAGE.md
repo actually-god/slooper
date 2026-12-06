@@ -692,7 +692,13 @@ dock deliberately carries no master controls of its own:
   **LUFS** plus **LRA** — the same measurement basis as dedicated loudness
   meters, so you can check a mix against a streaming target before export;
 - a **real-time spectrum viewer** (log-frequency, equal-width bars,
-  post-master-gain) for spotting build-up and holey EQ at a glance.
+  post-master-gain) for spotting build-up and holey EQ at a glance;
+- **spectrum inspect tools** — hold **left click** anywhere on the
+  spectrum to read the **frequency** at the cursor and the **current
+  level** (dBFS) at that reading, with the **dominant frequency** of the
+  current frame in the panel corner; the **pk** button (beside **reset
+  I**) arms **peak hold** — an amber trace that keeps the loudest
+  reading at every frequency until you toggle it off (which clears it).
 
 The window docks (right edge by default), floats, and tabs like every
 other window, and it folds its meter column gracefully when shrunk.
