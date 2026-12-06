@@ -75454,11 +75454,14 @@ mod tests {
 
     /// v131 (card t_84c57b60): a live backend rate change must REPLACE
     /// the master meter. The meter's LUFS 100 ms block size, K-weighting
-    /// and spectrum bin_hz all freeze at the CONSTRUCTION rate, while
-    /// `App::sample_rate` follows the backend through `Evt::Ready` — a
-    /// meter kept across a 48k→44.1k reconnect integrates wrong windows
-    /// and labels the wrong frequencies until restart. Drives the shared
-    /// seam the eframe pump calls every frame.
+    /// and spectrum bin spacing all freeze at the CONSTRUCTION rate,
+    /// while `App::sample_rate` follows the backend through `Evt::Ready`
+    /// — a meter kept across a 48k→44.1k reconnect integrates wrong
+    /// windows and labels the wrong frequencies until restart. Drives
+    /// the shared seam the eframe pump calls every frame. v278: the
+    /// spacing law now reads the DEEPEST band of the capture bank
+    /// (`bands()[0]` == the `FFT_WINDOW`-deep band); the law itself is
+    /// unchanged — spacing = construction rate / window, frozen.
     #[test]
     fn v131_master_meter_recreates_on_rate_change() {
         let mut app = headless_app("v131sr1");
@@ -75472,9 +75475,10 @@ mod tests {
                 .expect("first known rate creates the meter");
             assert_eq!(ms.sr, 48_000, "meter must record its construction rate");
             assert!(
-                (ms.spectrum.bin_hz(1) - 48_000.0 / crate::meter::FFT_WINDOW as f32).abs() < 1e-3,
+                (ms.spectrum.bands()[0].bin_hz - 48_000.0 / crate::meter::FFT_WINDOW as f32).abs()
+                    < 1e-3,
                 "spectrum axis must derive from the construction rate: {}",
-                ms.spectrum.bin_hz(1)
+                ms.spectrum.bands()[0].bin_hz
             );
             ms.frames_fed = 7;
             ms.clip = true;
@@ -75488,9 +75492,10 @@ mod tests {
         assert_eq!(ms.frames_fed, 0, "replaced meter is a FRESH instance");
         assert!(!ms.clip, "stale clip latch must not survive the replace");
         assert!(
-            (ms.spectrum.bin_hz(1) - 44_100.0 / crate::meter::FFT_WINDOW as f32).abs() < 1e-3,
+            (ms.spectrum.bands()[0].bin_hz - 44_100.0 / crate::meter::FFT_WINDOW as f32).abs()
+                < 1e-3,
             "spectrum axis must relabel at the new rate: {}",
-            ms.spectrum.bin_hz(1)
+            ms.spectrum.bands()[0].bin_hz
         );
     }
 
