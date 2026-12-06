@@ -219,6 +219,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The mixer's scrollbar now matches the main GUI's.** The mixer's
+  vertical scrollbar was a solid 12 px bar; it is now the same thin
+  floating bar the timeline's track stack uses: invisible until the
+  pointer comes near the mixer, faint and thin while the pointer is over
+  the panel, and expanding to a full grabbable bar when the pointer
+  hovers its edge — still fully draggable in both linked and independent
+  modes, and overflow stays one wheel-scroll away.
+
 - **The master spectrum reads as discrete equal-width bars.** The points
   trace now aggregates the log-frequency projection into bars at a fixed
   3 px pitch (2 px bar + 1 px gap), so every bar is the same width at any
@@ -469,6 +477,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   All share the standard look, the safe-default Cancel, and `Esc`.
 
 ### Fixed
+
+- **The mouse wheel works over the mixer again.** With the mixer docked
+  and linked to the timeline (the default), the plain wheel over the
+  mixer panel did nothing — the scroll gesture was only wired for the
+  independent placements. It now scrolls the mixer in every placement,
+  and while linked it drives the same shared scroll as the scrollbar
+  drag, so the strips stay perfectly aligned with their tracks.
 
 - **The Settings window states the real version.** Its footer used to lead
   with the internal development-chain stamp ("internal version: v130"),
