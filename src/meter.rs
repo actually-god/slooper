@@ -1772,10 +1772,10 @@ mod tests {
         let peak_in = |a: usize, b: usize| -> (f32, usize) {
             let mut best = f32::MIN;
             let mut bi = a;
-            for (i, &v) in db[a..b.min(DISPLAY_POINTS)].iter().enumerate() {
+            for (k, &v) in db[a..b.min(DISPLAY_POINTS)].iter().enumerate() {
                 if v > best {
                     best = v;
-                    bi = i;
+                    bi = a + k; // ABSOLUTE cell index — enumerate is slice-relative
                 }
             }
             (best, bi)
