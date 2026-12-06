@@ -68,7 +68,7 @@ run live and in export.
 | **Top bar** | ☰ settings · status/echo strip · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · bar.beat position · **METRO/STOP** button + bpm + beats/measure · **Windows** menu · **Load / Save as / Save / Export** — in a narrow window the grid and view controls fold into a **More…** popup (nothing is ever clipped) |
 | **Left panel** | the [asset rack](#the-asset-rack); ☰ docks the **settings panel to its left**, ☰ again closes it |
 | **Grid toolbar** | **loop** toggle + mode dropdown (see [Transport & playhead](#transport--playhead)), auto-quantize checkbox, **quantize** subdivision, **snap** on/off checkbox + subdivision, **✎ Automation** ([automation manager](#automation-and-value-automation)), **MIX** full-page mixer toggle ([mix page](#the-mix-page-f9)), **♫ Piano roll** (opens the [note editor](#piano-roll)), zoom slider |
-| **Timeline** | **ruler pinned above the tracks** (bar numbers; click/drag scrubs) + one **seamless block per track** — one tall lane strip per lane, hairline separators between tracks (no gaps), one continuous red playhead line drawn across every track, and the **loop region** tinted between its draggable handles; MIDI clips draw their **notes** right on the grid |
+| **Timeline** | **ruler pinned above the tracks** (bar numbers; click/drag scrubs) + one **seamless block per track** — one tall lane strip per lane, visible separator bars between tracks (no gaps between lanes), one continuous red playhead line drawn across every track, and the **loop region** tinted between its draggable handles; MIDI clips draw their **notes** right on the grid |
 | **Mixer** (right dock) | one strip per track, aligned to the exact pixel its timeline block occupies (shared heights + scroll): **name · REC/STOP · on/mute · MREC · +/− child** header row, then **vol / gain / pan** sliders (−∞…+6 dB / raw MIDI readout / **0** reset button), an **FX** chip + enabled chain-slot buttons, and a **synth picker** + **sliders** — strips scroll in lockstep with the timeline. (The master volume/meters are NOT here — they live in the **master out** window, one place, one set of controls. **F9** opens the [full-page mix page](#the-mix-page-f9).) |
 | **Bottom** | MIDI monitor (every event on `slooper:midi_in`) |
 
@@ -84,8 +84,8 @@ track's [instrument](#instruments--synths) (**sliders** edits its
 parameters). **vol** and **master volume** both run −∞…+6 dB (0 dB = unity
 at three-quarters of the slider).
 
-Tracks sit flush against each other in the timeline — just a hairline
-separator between blocks (drag it to resize that track), one unbroken
+Tracks sit flush against each other in the timeline — just a visible
+separator bar between blocks (drag it to resize that track), one unbroken
 playhead line, and tall lanes meant for stacking lots of clips. **Right-click a track's lane area** removes that
 track's clips (assets stay in the rack; same as `C`), whether you press on
 empty grid or on a clip.
