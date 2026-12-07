@@ -6144,6 +6144,10 @@ impl App {
                 } = row
                 {
                     if let Some(rx) = open_rx.as_ref() {
+                        // v283 (card t_09d5aa4e): PER-ROW verdict flag. Clearing
+                        // open_rx must key off THIS row's own try_recv, never a
+                        // sibling row's landing — see the `if landed` below.
+                        let mut landed = false;
                         match rx.try_recv() {
                             Ok(Ok(e)) => {
                                 let np = e.programs().len();
@@ -6173,24 +6177,33 @@ impl App {
                                 // v80: the settle-echo rides the status bar
                                 // too (started-echo lands in add_fx_plugin).
                                 self.status = self.vst_note.clone();
-                                opened = true;
+                                landed = true;
                             }
                             Ok(Err(err)) => {
                                 self.vst_note = format!("{name}: {err}");
                                 self.status = self.vst_note.clone();
-                                opened = true;
+                                landed = true;
                             }
                             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                                 // Loader job vanished (row removed while
                                 // loading) — treat as not loaded.
                                 self.vst_note = format!("{name}: loader gone");
                                 self.status = self.vst_note.clone();
-                                opened = true;
+                                landed = true;
                             }
                             Err(std::sync::mpsc::TryRecvError::Empty) => {}
                         }
-                        if opened {
+                        // v283 (card t_09d5aa4e): clear THIS row's channel only
+                        // when ITS OWN verdict arrived, then propagate to the
+                        // track-level flag for the republish/GUI-open pass. The
+                        // pre-fix `if opened` keyed off the TRACK-scoped flag, so
+                        // a sibling row landing in the same tick cleared this
+                        // still-loading row's open_rx => its in-flight load was
+                        // orphaned => the row read "failed" though the plugin
+                        // opened (the rapid-4-picks status flip).
+                        if landed {
                             *open_rx = None;
+                            opened = true;
                         }
                     }
                 }
@@ -45586,6 +45599,148 @@ mod tests {
             "a loading row must publish a passthrough slot — the engine never sees a half-built plugin"
         );
         drop(tx);
+        drop(app);
+    }
+
+    /// v283 (card t_09d5aa4e — "4 plugins loaded at once: later chain rows
+    /// flip to status=failed though their instances loaded"): the
+    /// `poll_vst_opens` landing loop must scope its "a verdict arrived" flag
+    /// PER ROW, not per track. The pre-fix shape declared `opened` once per
+    /// track and ran `if opened { *open_rx = None; }` for EVERY row that still
+    /// held a channel — so when an earlier row landed while a LATER row was
+    /// still loading (`try_recv` → `Empty`), the later row's in-flight load was
+    /// ORPHANED (channel dropped, result later sent into the void) and the row
+    /// froze at `entry=None, open_rx=None` = the derived `"failed"` status,
+    /// even though `[slooper:load] … opened in N ms` proves the plugin
+    /// instantiated. This is the rapid-4-picks status-flip race: MVerb+CHOW
+    /// ready, Dragonfly+3BandEQ "failed". RED pre-fix, quick-tier (injected
+    /// verdict channels, no dlopen, no real-time sleep).
+    #[test]
+    fn v283_poll_landing_does_not_orphan_concurrent_loads() {
+        // A minimal StageEntry so a READY verdict can be queued without
+        // dlopening a real plugin (mirrors vsthost's v60_trait_program_defaults Dummy).
+        struct V283Dummy;
+        impl crate::vsthost::StageEntry for V283Dummy {
+            fn name(&self) -> &str {
+                "v283-dummy"
+            }
+            fn path(&self) -> &std::path::Path {
+                std::path::Path::new("/")
+            }
+            fn spec(&self) -> &(std::path::PathBuf, crate::vsthost::VstKind) {
+                static S: std::sync::OnceLock<(std::path::PathBuf, crate::vsthost::VstKind)> =
+                    std::sync::OnceLock::new();
+                S.get_or_init(|| (std::path::PathBuf::from("/"), crate::vsthost::VstKind::V3))
+            }
+            fn kind(&self) -> crate::vsthost::VstKind {
+                crate::vsthost::VstKind::V3
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn descs(&self) -> &[crate::vsthost::VstParamDesc] {
+                &[]
+            }
+            fn params(&self) -> &std::sync::Arc<crate::vsthost::VstParams> {
+                static P: std::sync::OnceLock<std::sync::Arc<crate::vsthost::VstParams>> =
+                    std::sync::OnceLock::new();
+                P.get_or_init(|| crate::vsthost::VstParams::new(&[]))
+            }
+            fn has_editor(&self) -> bool {
+                false
+            }
+            fn set_param(&self, _i: usize, _v: f32) {}
+            fn set_param_rt(&self, _i: usize, _v: f32) {}
+            fn process(&self, _i: &[f32], _o: &mut [f32]) {}
+            fn process_with_midi(&self, _i: &[f32], _o: &mut [f32], _e: &[(usize, [u8; 3])]) {}
+            fn all_notes_off(&self) {}
+            fn flush(&self) {}
+            fn midi_drops(&self) -> u64 {
+                0
+            }
+        }
+
+        let dummy: std::sync::Arc<dyn crate::vsthost::StageEntry> = std::sync::Arc::new(V283Dummy);
+        let mut app = headless_app("v283orphan");
+        // Four back-to-back picks land on ONE track (the rapid-4-picks shape):
+        // rows 0,1 have a READY verdict already queued; rows 2,3 are still
+        // loading (their sender is held => try_recv reports Empty).
+        let mut keep: Vec<std::sync::mpsc::Sender<
+            Result<std::sync::Arc<dyn crate::vsthost::StageEntry>, String>,
+        >> = Vec::new();
+        for r in 0..4usize {
+            let (tx, rx) = std::sync::mpsc::channel::<
+                Result<std::sync::Arc<dyn crate::vsthost::StageEntry>, String>,
+            >();
+            if r < 2 {
+                let _ = tx.send(Ok(dummy.clone()));
+            } else {
+                keep.push(tx);
+            }
+            app.fx_rows[0].push(ChainRow::Vst {
+                path: format!("/nonexistent/v283-{r}.vst3"),
+                kind: crate::vsthost::VstKind::V3,
+                plugin_id: None,
+                name: format!("v283 {r}"),
+                params: Vec::new(),
+                entry: None,
+                open_rx: Some(rx),
+                state: None,
+                program: None,
+                bypass: false,
+                sc_srcs: 0,
+            });
+        }
+        // ONE poll tick — exactly the race window: rows 0,1 land (a verdict
+        // arrived) while rows 2,3 are still Empty.
+        app.poll_vst_opens();
+
+        // Rows 0,1 reached their TRUE status: ready (entry landed, channel spent).
+        for r in 0..2usize {
+            assert!(
+                matches!(
+                    &app.fx_rows[0][r],
+                    ChainRow::Vst {
+                        entry: Some(_),
+                        open_rx: None,
+                        ..
+                    }
+                ),
+                "row {r} should be READY (entry landed, channel spent) after the poll"
+            );
+        }
+        // Rows 2,3 are STILL LOADING — their in-flight verdict channels MUST
+        // survive the tick. PRE-FIX the track-scoped `opened` flag (set by rows
+        // 0,1) cleared their open_rx here, orphaning the concurrent load => a
+        // false "failed" for a plugin that opens fine (card t_09d5aa4e).
+        for r in 2..4usize {
+            assert!(
+                !matches!(
+                    &app.fx_rows[0][r],
+                    ChainRow::Vst {
+                        entry: None,
+                        open_rx: None,
+                        ..
+                    }
+                ),
+                "row {r} was still loading but poll_vst_opens CLEARED its open_rx \n\
+                 because an EARLIER row landed in the same tick — the concurrent load \n\
+                 is orphaned and the row reads \"failed\" though the plugin opened \n\
+                 (card t_09d5aa4e status-flip race)"
+            );
+            assert!(
+                matches!(
+                    &app.fx_rows[0][r],
+                    ChainRow::Vst {
+                        entry: None,
+                        open_rx: Some(_),
+                        ..
+                    }
+                ),
+                "row {r} must stay in the loading state (entry None, open_rx Some)"
+            );
+        }
+        drop(keep);
         drop(app);
     }
 
