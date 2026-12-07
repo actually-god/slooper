@@ -392,8 +392,9 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_BIND_NEEDLE: Color32 = Color32::from_gray(215);", 1), // bind-bar single renderer (v177 ts-022)
     ("ui.rs", "const COL_RESIZE_CAP_HELD: Color32 = Color32::from_rgb(255, 235, 120);", 1), // arrangement data-palette single home (v175 ts-021; values pinned by v175_arrangement_tints_single_home)
     ("ui.rs", "const COL_RULER_BG: Color32 = Color32::from_rgb(34, 34, 40);", 1), // arrangement data-palette single home (v175 ts-021; values pinned by v175_arrangement_tints_single_home)
-    ("ui.rs", "const COL_SEP_BAR: Color32 = Color32::from_rgb(106, 106, 124);", 1), // arrangement data-palette single home (v175 ts-021; v275 card t_64324ed2 separator-visibility retarget from (56,56,64); values pinned by v175_arrangement_tints_single_home)
-    ("ui.rs", "const COL_SEP_BAR_HOT: Color32 = Color32::from_rgb(146, 146, 176);", 1), // arrangement data-palette single home (v175 ts-021; v275 card t_64324ed2 retarget from (96,96,116), hover delta preserved; values pinned by v175_arrangement_tints_single_home)
+    ("ui.rs", "const COL_SEP_BAR: Color32 = Color32::from_rgb(56, 56, 64);", 1), // arrangement data-palette single home (v175 ts-021; v280 card t_804a3ae8 restored from the v275 retarget — the v275 thickening targeted the wrong element; values pinned by v175_arrangement_tints_single_home)
+    ("ui.rs", "const COL_SEP_BAR_HOT: Color32 = Color32::from_rgb(96, 96, 116);", 1), // arrangement data-palette single home (v175 ts-021; v280 card t_804a3ae8 restored from the v275 retarget; values pinned by v175_arrangement_tints_single_home)
+    ("ui.rs", "const COL_LANE_DIVIDER: Color32 = Color32::from_rgb(106, 106, 124);", 1), // v280 (card t_804a3ae8): the CHILD-lane divider tone — the v275-measured >=3:1 value (vs kit::SPEC_BG lane bg AND panel fill) moved from the reverted COL_SEP_BAR retarget to the element the original complaint named; single home, painted only in track_block's child-boundary loop; pinned by v280_child_lane_dividers_paint_visible + the v175 roster; card comment on t_2076e182
     ("ui.rs", "const COL_SE_BEND: egui::Color32 = egui::Color32::from_rgb(255, 200, 90);", 1), // named palette home const (kit.rs module doc)
     ("ui.rs", "const COL_SE_FI: egui::Color32 = egui::Color32::from_rgb(140, 230, 160);", 1), // named palette home const (kit.rs module doc)
     ("ui.rs", "const COL_SE_FO: egui::Color32 = egui::Color32::from_rgb(255, 150, 120);", 1), // named palette home const (kit.rs module doc)
@@ -557,7 +558,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOPBAR_H: f32 = 44.0;", 1), // geometry single-home declaration
     ("ui.rs", "const TOP_DB: f32 = 6.0;", 1), // lane geometry home (filed to v174/ts-022 filed)
     ("ui.rs", "const TRACK_MIN_H: f32 = 96.0;", 1), // lane geometry home (filed to ts-021 follow-up)
-    ("ui.rs", "const TRACK_SEP: f32 = 5.0;", 1), // lane geometry home (filed to ts-021 follow-up; v275 card t_64324ed2 paint-only 3->5 px separator-visibility thickening, grab band TRACK_SEP_HIT untouched)
+    ("ui.rs", "const TRACK_SEP: f32 = 3.0;", 1), // lane geometry home (filed to ts-021 follow-up; v280 card t_804a3ae8 restored 5->3 px — the v275 thickening targeted the wrong element; the child dividers ride this family thickness in the COL_LANE_DIVIDER tone)
     ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // lane geometry home (filed to ts-021 follow-up)
     ("ui.rs", "const VEL_LANE_H: f32 = 30.0;", 1), // lane geometry home (filed to ts-022 follow-up)
     // v271 (t_e1e33b3c): the lane-resize clamp bounds — set_vel_lane_h and
