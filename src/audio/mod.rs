@@ -11354,6 +11354,235 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         );
     }
 
+    // ---- v281 (latency audit, card t_0c0fffb4): the engine adds ZERO
+    // BLOCKS of latency — this family pins that law from both ends.
+    //
+    // The longest live route (external source -> in-slot -> input monitor
+    // -> track chain -> MIX-RT-1 routing fan-out -> master chain -> master
+    // fader -> out-slot) runs entirely inside ONE process_block call: a
+    // signal entering at sample i of a block must leave at sample i of the
+    // SAME block. The server-cycle portion of the budget lives BELOW the
+    // engine and is measured out-of-band (examples/latency_probe.rs +
+    // docs/LATENCY.md). Any future staging, priming block, or queue between
+    // input and output reddens these pins BEFORE it becomes user-perceived
+    // latency.
+
+    /// v281: input+output stub — slot 0 serves BOTH directions (the v117
+    /// idiom with the input half added; the mask decides whether the core
+    /// reads the input side at all).
+    struct V281Io {
+        inp: Vec<f32>,
+        out: Vec<f32>,
+    }
+    impl crate::backend::BlockIo for V281Io {
+        fn in_buf(&self, slot: usize) -> *const f32 {
+            if slot == 0 {
+                self.inp.as_ptr()
+            } else {
+                std::ptr::null()
+            }
+        }
+        fn out_buf(&self, slot: usize) -> *mut f32 {
+            if slot == 0 {
+                self.out.as_ptr() as *mut f32
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    /// v281: the v117 RT-harness proc with an explicit input mask
+    /// (v117_proc hard-codes mask_in = 0 — no input side).
+    fn v281_proc(e: &Arc<Engine>, mask_in: u64) -> Proc {
+        let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
+        let tx = EvtTx(h);
+        new_proc(
+            tx,
+            Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            Arc::new(crate::meter::MeterRing::new()),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicU64::new(mask_in)),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            e.clone(),
+            48000,
+        )
+    }
+
+    #[test]
+    fn v281_monitor_route_same_block() {
+        // Engine::new defaults carry the law: selected track 0, monitor ON,
+        // unity gain/vol (mon_env seeds at 1.0 — no startup ramp), metronome
+        // OFF. This is the default live-mixing configuration.
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        let mut p = v281_proc(&e, 1); // slot 0 connected as input
+        let n = 256;
+        let mut inp = vec![0.0f32; n];
+        inp[0] = 1.0; // single-sample impulse at the block head
+        let io = V281Io {
+            inp,
+            out: vec![0.0f32; n],
+        };
+        let mut evs: Vec<(u32, Vec<u8>)> = Vec::new();
+        p.process_block(n, &mut evs, &io);
+        // LAW: the impulse leaves in the SAME block, at the SAME sample.
+        let first = io.out.iter().position(|&v| v.abs() > 0.25);
+        assert_eq!(
+            first,
+            Some(0),
+            "the monitor route must pass the impulse through in the same block \
+             at sample 0; first loud sample = {first:?} — any internal staging \
+             shows up here as added latency"
+        );
+        // A single-sample impulse stays single-sample: nothing diffused it
+        // (a delay line or re-pump would smear the impulse across the block).
+        let tail = io.out[1..].iter().filter(|v| v.abs() > 1e-6).count();
+        assert_eq!(tail, 0, "impulse diffused over {tail} later samples");
+    }
+
+    #[test]
+    fn v281_playback_start_first_audio() {
+        // "playback start -> first audio": the FIRST block processed after
+        // the transport flag goes on must already carry the clip — no
+        // priming block, no pre-roll stall. (The server-cycle portion of
+        // the boundary is measured by examples/latency_probe.rs.)
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        let mat: Arc<[f32]> = v186_tone(0.25, 512); // constant: robust to phase
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, Clip::new(0, 0)); // asset 0 at sample 0, plays to end
+        e.set_project(Arc::new(vec![mat]), Arc::new(arr), 512);
+        e.set_transport(true);
+        let mut p = v281_proc(&e, 0); // no input side
+        let n = 256;
+        let io = V281Io {
+            inp: vec![],
+            out: vec![0.0f32; n],
+        };
+        let mut evs: Vec<(u32, Vec<u8>)> = Vec::new();
+        p.process_block(n, &mut evs, &io);
+        let loud = io.out.iter().filter(|v| v.abs() > 0.01).count();
+        assert!(
+            loud > 0,
+            "the first block after set_transport(true) must carry clip audio \
+             (playback start -> first audio = 0 extra blocks); got silence"
+        );
+    }
+
+    #[test]
+    #[ignore = "slow-tier: wall-time-heavy per-block cost table (v281 latency audit)"]
+    fn v281_rt_block_cost_budget() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        // The per-block cost the JACK quantum negotiation must fit under
+        // (docs/LATENCY.md). Worst realistic live-mix rig, built
+        // CUMULATIVELY so each config's numbers decompose the cost:
+        //   bare 16 tracks (app default) -> +3 script FX/track
+        //   -> +routing fan-out (every track -> 2 destinations + master)
+        //   -> +2-slot master chain (v272) = the worst case.
+        let (reg, dir) = v48_reg("v281cost", "v48sc", V48_SC_SRC);
+        let desc = reg.desc("v48sc").unwrap().clone();
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        let mat: Arc<[f32]> = v186_tone(0.01, 4096);
+        let mut arr = Arrangement::new();
+        for t in 0..16usize {
+            arr.insert(t, 0, Clip::new(0, 0));
+        }
+        e.set_project(Arc::new(vec![mat]), Arc::new(arr), 4096);
+        e.set_transport(true);
+        let mk_slots = |k: usize| -> Vec<FxSlot> {
+            (0..k)
+                .map(|_| {
+                    let inst = reg.create_instance("v48sc", 48000.0, &[0.0]).unwrap();
+                    FxSlot::scripted(inst, desc.clone())
+                })
+                .collect()
+        };
+
+        let mut rows = String::new();
+        let configs = [
+            ("bare-16t", false, false, false),
+            ("+3fx-per-track", true, false, false),
+            ("+route-fanout", true, true, false),
+            ("+master-fx-WORST", true, true, true),
+        ];
+        for &(name, chains, routes, master) in &configs {
+            if chains {
+                for t in 0..16usize {
+                    e.set_track_fx(t, TrackFx { slots: Arc::new(mk_slots(3)) });
+                }
+            }
+            if routes {
+                for t in 0..16usize {
+                    // Acyclic fan-out: every track -> the next two HIGHER
+                    // tracks + master (a wrapping mask makes a cycle, and the
+                    // routing materializer rejects cycles at RT — the guard
+                    // itself is audit-worthy: routing.rs panics rather than
+                    // materializing a loop).
+                    let mask: u128 = if t + 2 < 16 {
+                        (1u128 << (t + 1)) | (1u128 << (t + 2))
+                    } else if t + 1 < 16 {
+                        1u128 << (t + 1)
+                    } else {
+                        0
+                    };
+                    e.set_track_route(t, mask, true);
+                }
+            }
+            if master {
+                e.set_master_fx(TrackFx { slots: Arc::new(mk_slots(2)) });
+            }
+            let mut p = v281_proc(&e, 0);
+            for &n in &[1024usize, 512, 256, 64] {
+                let mut evs: Vec<(u32, Vec<u8>)> = Vec::new();
+                let io = V281Io {
+                    inp: vec![],
+                    out: vec![0.0f32; n],
+                };
+                // Warm-up: the first calls absorb table refreshes and
+                // first-touch of the reused buffers.
+                for _ in 0..20 {
+                    p.process_block(n, &mut evs, &io);
+                }
+                let reps = 300;
+                let t0 = std::time::Instant::now();
+                for _ in 0..reps {
+                    p.process_block(n, &mut evs, &io);
+                }
+                let per = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                rows.push_str(&format!(
+                    "{name:18} n={n:4}  {per:9.1} us/block  {:8.3} us/1k-samples\n",
+                    per * 1000.0 / n as f64
+                ));
+                // Budget walls: structural-regression detectors, sized with
+                // ~1.8x headroom over the gate-time DEV-profile measurement
+                // on this host (worst config n=1024: 2.26 ms). CI runs the
+                // citest profile (faster still), so the walls catch >=2x cost
+                // growth — a new per-block allocation, a staging buffer —
+                // and never machine noise. Gate-time table: docs/LATENCY.md.
+                let budget = match n {
+                    1024 => 4_000.0, // 19% of the 21.3 ms observed period
+                    512 => 3_000.0,  // 28% of the 10.67 ms period
+                    256 => 2_000.0,  // 37% of the 5.33 ms period
+                    _ => 1_000.0,    // 64 frames: 75% of the 1.33 ms period
+                };
+                assert!(
+                    per < budget,
+                    "{name} n={n}: {per:.1} us/block exceeds the {budget:.0} us \
+                     budget wall (docs/LATENCY.md)"
+                );
+            }
+        }
+        eprintln!(
+            "v281 per-block cost table (worst-case rig, dev profile — release/citest runs faster):\n{rows}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ---- v186 (MIX-RT-1): live routing through the real Proc -------------
     // Same RT harness as v117 (V117Io slot 0 = L+R mono-fold, so a
     // centre-panned signal keeps unity). Clips + constant assets only —
