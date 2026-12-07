@@ -491,6 +491,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Loading several plugins onto one track at once no longer mislabels the
+  later ones as failed.** Plugins open asynchronously on the plugin thread,
+  so a chain can hold several rows that are still "loading" at once. When two
+  or more were opening together, the first row to finish could clear the
+  "still loading" state of the rows behind it — freezing them on a **failed**
+  badge even though every plugin had opened and was audible (the chain row,
+  the chain list and the plugin instances all disagreed). Each row now tracks
+  its own load, so a row only ever reaches **ready** or a genuine **failed**
+  reason of its own.
+
 - **The child-track dividers are visible.** Every child lane inside a track
   block is now separated by a high-contrast bar that reads clearly against
   the lane background. The separator between top-level tracks is back to
