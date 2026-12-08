@@ -1433,6 +1433,17 @@ pub fn aud_pending(ev: &[(u64, u8, u8, u8, u8)], cur: u64) -> i32 {
     p.max(0)
 }
 
+/// v295 (card t_26d68e96): may the RT drop this audition voice from its
+/// live list after staging a block? Only when every event is staged AND no
+/// staged note-on is still unreleased at cursor `cur`. A held note (the
+/// roll's press-and-hold audition: one note-on, no note-off) keeps its
+/// voice listed until it LEAVES the pool, so the generation handler can
+/// all-off its pitch when a stop+play swap replaces it (twin of the inline
+/// RT call — `Proc` cannot be built in unit tests).
+pub fn aud_voice_retired(all_staged: bool, ev: &[(u64, u8, u8, u8, u8)], cur: u64) -> bool {
+    all_staged && aud_pending(ev, cur) <= 0
+}
+
 impl Engine {
     pub fn new() -> Arc<Self> {
         let mut rec_bufs = [std::ptr::null_mut::<f32>(); MAX_LOOPS];
@@ -7367,6 +7378,9 @@ impl Proc {
             let (req, cur) = &mut self.aud[i];
             let end = cur.saturating_add(nn);
             let mut done = true;
+            // v295: was every event of this voice already staged BEFORE
+            // this block? (a held note's voice is "retired" after block 1)
+            let was_done = req.ev.last().is_none_or(|e| e.0 < *cur);
             // v46: route this voice's due events to its row — the default
             // pseudo-slot (`AUD_PV`), a track's headless-COPY row, or the
             // legacy live-track row. Only copy/PV voices re-arm their
@@ -7422,9 +7436,22 @@ impl Proc {
                 }
             }
             *cur = end;
-            // The roll playhead follows the YOUNGEST voice (last added).
-            self.engine.aud_pos.store(*cur, Ordering::Relaxed);
-            if done {
+            // The roll playhead follows the YOUNGEST voice (last added);
+            // a retired held voice no longer advances it.
+            if !was_done {
+                self.engine.aud_pos.store(*cur, Ordering::Relaxed);
+            }
+            // v295 (card t_26d68e96): a voice whose stream ENDS on an
+            // unreleased note-on (the roll's press-and-hold audition) must
+            // stay in `aud` until it LEAVES the pool — the generation
+            // handler above is the only place that all-offs a replaced
+            // voice's held note, and it can only see voices in `aud`.
+            // Dropping it here let a stop+play swap inside ONE UI frame
+            // (hold-drag to another pitch) skip the sweep, so the old
+            // pitch kept ringing on the shared copy under the new one
+            // ("C sounds as Bb"). Staging is unaffected: every event is
+            // behind the cursor, so nothing re-stages.
+            if aud_voice_retired(done, req.ev.as_ref(), *cur) {
                 self.aud.remove(i);
             } else {
                 i += 1;
@@ -10582,6 +10609,30 @@ mod tests {
             "poly export drift {drift} (max {max})"
         );
         assert!(max > 0.01, "the renders must actually sound");
+    }
+
+    #[test]
+    fn v295_held_audition_voice_stays_listed_until_replaced() {
+        // The roll's hold voice = ONE note-on, no note-off.
+        let held = [(0u64, 3u8, 0u8, 60u8, 100u8)];
+        assert!(
+            !aud_voice_retired(true, &held, 512),
+            "a staged-but-unreleased note keeps its voice listed (the swap sweep needs it)"
+        );
+        assert!(
+            !aud_voice_retired(false, &held, 0),
+            "events still to stage: never retired"
+        );
+        // A finite note (pattern preview): off staged -> retires as before.
+        let fin = [(0u64, 3u8, 0u8, 60u8, 100u8), (100, 0, 0, 60, 0)];
+        assert!(!aud_voice_retired(true, &fin, 50), "ringing: stays");
+        assert!(aud_voice_retired(true, &fin, 150), "released: retires");
+        assert!(aud_voice_retired(true, &[], 0), "empty stream retires");
+        // Source pin (unique call-site marker, concat! so it cannot match
+        // itself): the RT block retires voices ONLY through the helper.
+        let src = include_str!("mod.rs");
+        let call = concat!("if aud_voice", "_retired(done, req.ev.as_ref(), *cur) {");
+        assert_eq!(src.matches(call).count(), 1, "single RT retire site");
     }
 
     #[test]

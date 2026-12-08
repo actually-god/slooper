@@ -5622,3 +5622,73 @@ fn v259_probe_child_safe_verdict_for_real_clap() {
         "a safe CLAP editor must verdict 0 from the probe child (status {st:?})"
     );
 }
+
+// ---- v295 (card t_26d68e96): held-audition REPLACEMENT must kill the old note
+//
+// The roll's hold-drag restages the held note on every pitch change as
+// stop_audition() + play_audition(new) inside ONE UI frame — the RT only
+// ever sees the final pool [new voice]. The old voice had already been
+// retired from the RT's `aud` list (its single note-on was staged on the
+// first block), so the leave-the-pool all_off never fired and the old pitch
+// kept ringing on the SHARED cached copy under the new one ("C sounds as
+// Bb"). Pin: after the swap the OLD pitch must be gone from the output.
+
+/// Power of `freq` in `x` (Goertzel), normalized by length.
+fn v295_tone_power(x: &[f32], freq: f64, sr: f64) -> f64 {
+    let w = 2.0 * std::f64::consts::PI * freq / sr;
+    let c = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &v in x {
+        let s0 = v as f64 + c * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    (s1 * s1 + s2 * s2 - c * s1 * s2) / (x.len() as f64 * x.len() as f64)
+}
+
+fn v295_midi_hz(n: u8) -> f64 {
+    440.0 * 2f64.powf((n as f64 - 69.0) / 12.0)
+}
+
+#[test]
+fn e2e_v295_held_audition_swap_kills_old_pitch() {
+    let Some((_g, b, _name, sr)) = e2e_backend() else {
+        return;
+    };
+    let cap = e2e_capture_lr(&b, "v295swap");
+    let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
+    // ONE shared copy, exactly like App::aud_pv_copy (the default route).
+    let copy = Arc::new(slooper::audio::SynthHandle::Script(
+        reg.create_instance("tri_osc", sr as f64, &[])
+            .expect("bundled tri_osc must compile and load"),
+    ));
+    let hold = |note: u8| -> Arc<[MidiEv]> { vec![(0u64, 3u8, 0u8, note, 110u8)].into() };
+    let (c4, b3) = (60u8, 59u8);
+    b.engine
+        .play_audition(slooper::audio::AUD_PV, hold(c4), Some(copy.clone()));
+    wait_until(
+        || {
+            ring_peak(&cap.ring_l, &cap.widx, 480)
+                .map(|m| m > 0.005)
+                .unwrap_or(false)
+        },
+        Duration::from_secs(3),
+        "the held C4 audible through the default pseudo-slot",
+    );
+    std::thread::sleep(Duration::from_millis(250)); // C4 has long staged + retired
+    // The roll's exact swap: stop + play back-to-back, no RT block between.
+    b.engine.stop_audition();
+    b.engine
+        .play_audition(slooper::audio::AUD_PV, hold(b3), Some(copy.clone()));
+    std::thread::sleep(Duration::from_millis(400));
+    let n = (sr as usize) / 4;
+    let x = read_ring(&cap.ring_l, &cap.widx, n, Duration::from_millis(900)).expect("ring");
+    let p_new = v295_tone_power(&x, v295_midi_hz(b3), sr as f64);
+    let p_old = v295_tone_power(&x, v295_midi_hz(c4), sr as f64);
+    assert!(p_new > 1e-8, "the NEW pitch B3 must sound: {p_new:e}");
+    assert!(
+        p_old < p_new * 0.05,
+        "the OLD pitch C4 must be dead after the swap (stale held note rings under the new one): old {p_old:e} vs new {p_new:e}"
+    );
+    b.engine.stop_audition();
+}
