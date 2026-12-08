@@ -8,6 +8,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **An agent can solo, mute and record-arm tracks (MCP).** `mixer.list` /
+  `mixer.get` rows now carry the strip's three gates — `solo`, `mute` (the
+  on/mute button's inverse) and `arm` (the REC/STOP button state) — and
+  `mixer.set` takes them as booleans, riding the exact button seams: the
+  v215 additive multi-solo, the track-on setter the mute button dispatches
+  to, and the record button's ticked-sources arming (recording means
+  playback — the transport rolls, and stopping commits the take and ends
+  the pass). The gates persist with the project save, like the buttons.
+
 - **An agent can arrange clips (MCP).** Five new tools: `clips.list` (every
   clip by track and lane — position, length, source trim, gain, fades,
   color), `clips.move` (new start, another lane, another track, or a new child
@@ -25,8 +34,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   whole, applied through the same code the PLAY, METRO and bpm boxes use) and
   `project.list` / `project.save` / `project.load` (save, save-as with an
   explicit `overwrite` yes, load with optional setup slices). The registry is
-  now 50 tools; `docs/MCP.md` lists what is still hand-only (track
-  solo/mute/arm, clip editing, export).
+  now 50 tools; `docs/MCP.md` lists what is still hand-only (clip editing,
+  export).
 
 - **The master spectrum can be inspected.** Hold **left click** anywhere
   on the spectrum and the panel reads out the **frequency** at the cursor

@@ -1,6 +1,16 @@
 //! v110/MCP-04 — direct subwindow controls over MCP: `mixer.*`, `chain.*`,
 //! `assets.*` (board card t_e0c0ad5e; spine docs/MCP-DESIGN.md D3–D7).
 //!
+//! v292 (card t_45065e92, MCP slice 2): the strip GATES join the surface —
+//! `solo` / `mute` (the track_on inverse) / `arm` (the REC/STOP button) are
+//! fields on the mixer row and controls on mixer.set, riding the exact
+//! button seams: `Engine::set_track_solo` (v215), `Engine::set_track_on`
+//! (the home `Cmd::ToggleTrackOn`/`SetTrackOn` dispatch to), and
+//! `App::toggle_record_all` (v29/v169 — ticked sources + recording-means-
+//! playback, SET-semantics guarded). The gate controls persist through the
+//! PROJECT save (`build_project` reads the engine atomics), never through
+//! save_config — the GUI buttons do the same.
+//!
 //! A CHILD module of `ui` on purpose (the MCP-03 precedent): every write
 //! rides the exact setter seams the mouse path uses — `set_trk_vol/gain/
 //! pan/color`, the v110 `set_master_midi`/`set_sc_send_mask` homes,
@@ -20,6 +30,8 @@
 
 use serde_json::{Value, json};
 
+use crate::audio::TR_REC;
+use crate::automation::TARGET_TRACK_MUTE;
 use crate::mcp::tools::{ToolDef, ToolError, ToolResult};
 
 use super::{
@@ -34,15 +46,18 @@ const UNITS: &str = "mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=
                      gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; \
                      sc_send = array of destination track indices; \
                      route = array of destinations (\"master\", 255, or track index; \
-                     empty = master-only), persists with the PROJECT save";
+                     empty = master-only), persists with the PROJECT save; \
+                     solo / mute / arm are booleans (mute = the track_on inverse; \
+                     arm = the REC/STOP button state)";
 
 // ── registration ──────────────────────────────────────────────────────────
 
 pub fn register(v: &mut Vec<ToolDef>) {
     v.push(ToolDef {
         name: "mixer.list",
-        description: "Every track's live mixer state (vol/gain/pan/color/sidechain sends) \
-                      plus the master-out volume, in the seams' native units. Read-only.",
+        description: "Every track's live mixer state (vol/gain/pan/color/sidechain \
+                      sends, plus the solo / mute / record-arm gates) plus the \
+                      master-out volume, in the seams' native units. Read-only.",
         schema: json!({"type": "object", "properties": {}}),
         read: true,
         destructive: false,
@@ -51,8 +66,8 @@ pub fn register(v: &mut Vec<ToolDef>) {
     });
     v.push(ToolDef {
         name: "mixer.get",
-        description: "One track's mixer state (omit `track` for the master-out entry). \
-                      Read-only.",
+        description: "One track's mixer state — levels, gates (solo / mute / arm) \
+                      included (omit `track` for the master-out entry). Read-only.",
         schema: json!({
             "type": "object",
             "properties": {
@@ -66,21 +81,27 @@ pub fn register(v: &mut Vec<ToolDef>) {
     });
     v.push(ToolDef {
         name: "mixer.set",
-        description: "Write one mixer control through the GUI's own setter seams. Controls: \
-             vol | gain | pan | color | sc_send | route (needs track) and master_vol (no \
-             track). \
+        description: "Write one mixer control through the GUI's own setter seams. \
+             Controls: vol | gain | pan | color | sc_send | route | solo | mute | \
+             arm (need track) and master_vol (no track). \
              Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: \
              80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = \
              array of destination track indices; route = array of destinations \
-             (\"master\", 255, or 0-based track index; empty = master-only \u{b7} cycle-\
+             (\"master\", 255, or 0-based track index; empty = master-only \u{b7} cycle- \
              closing destinations are refused \u{b7} the set lives in the project save). \
+             solo / mute / arm take BOOLEANS: solo = the v215 solo button (additive \
+             multi-solo; mute still wins); mute = the track_on inverse (the strip's \
+             on/mute button); arm = the REC/STOP button \u{b7} arming rolls the \
+             transport (v169) and arms the track's ticked sources, the audio-take \
+             flag lands on the audio manager thread (a fraction of a second) while \
+             MIDI/auto arming is immediate \u{2014} poll mixer.get to confirm. \
              Echoes the observed post-change state.",
         schema: json!({
             "type": "object",
             "properties": {
                 "track": {"type": "integer", "description": "0-based track index (omit only for master_vol)"},
-                "control": {"type": "string", "description": "vol | gain | pan | color | sc_send | route | master_vol"},
-                "value": {"description": "MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of \"master\"/255/track-index entries"},
+                "control": {"type": "string", "description": "vol | gain | pan | color | sc_send | route | solo | mute | arm | master_vol"},
+                "value": {"description": "MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of \"master\"/255/track-index entries; solo/mute/arm: boolean"},
             },
             "required": ["control", "value"],
         }),
@@ -281,6 +302,16 @@ fn want_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
         .ok_or_else(|| ToolError::invalid(format!("needs a string \"{key}\" argument")))
 }
 
+/// v292: the gate controls (solo / mute / arm) take booleans — a number is
+/// NOT 0/1 sugar here (the mixer's u8 currency stays where it belongs).
+fn want_bool(value: &Value, control: &str) -> Result<bool, ToolError> {
+    value.as_bool().ok_or_else(|| {
+        ToolError::invalid(format!(
+            "{control}: value must be a boolean (true/false), got {value}"
+        ))
+    })
+}
+
 /// sc_send array -> mask (a track cannot key itself; the GUI chips enforce
 /// the same rule at 29.5k).
 fn sc_mask(app: &App, track: usize, value: &Value) -> Result<u128, ToolError> {
@@ -387,6 +418,17 @@ fn route_row_json(app: &App, t: usize) -> (bool, Vec<u32>) {
     )
 }
 
+/// v292: the REC/STOP button state of one track — the exact predicate the
+/// strip and mix-page paint bodies use (`engine rec == TR_REC || the MIDI
+/// recorder armed || the automation recorder armed`). Mirrored here so the
+/// read surface cannot drift from the button; the WRITE seam is
+/// `App::toggle_record_all` (the button's own handler).
+fn track_armed(app: &App, t: usize) -> bool {
+    app.backend.engine.rec_state_of(t) == TR_REC
+        || app.midi_rec.get(t).is_some_and(|m| m.armed)
+        || app.auto_rec.get(t).is_some_and(|a| a.armed)
+}
+
 /// One track's mixer row — THE read surface both list/get and every write
 /// ack share (observed-then-ack: the ack re-runs this after the seam).
 fn mixer_row(app: &App, t: usize) -> Value {
@@ -400,6 +442,11 @@ fn mixer_row(app: &App, t: usize) -> Value {
         "sc_send": sc_dests(app.sc_send[t]),
         "route_master": route_master,
         "route_tracks": route_tracks,
+        // v292 gates: mute is the track_on INVERSE (the strip's on/mute
+        // button), solo the v215 flag, arm the REC/STOP button state.
+        "mute": !app.backend.engine.track_on(t),
+        "solo": app.backend.engine.track_solo(t),
+        "arm": track_armed(app, t),
     })
 }
 
@@ -517,17 +564,92 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             );
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
+        // ── v292 (card t_45065e92): the strip GATES ──────────────────────
+        "solo" => {
+            let t = want_track(app, args)?;
+            let want = want_bool(value, control)?;
+            // The v215 solo-button seam verbatim: direct atomic (the
+            // engine is the source of truth; additive multi-solo; the
+            // mute>solo law and the sidechain/recording/stem exemptions
+            // are engine-side). No save_config — solo rides the PROJECT
+            // save (build_project reads the atomic), like the button.
+            app.backend.engine.set_track_solo(t, want);
+            app.status = format!("MCP: track {} solo = {want}", t + 1);
+            json!({"control": control, "track": t, "row": mixer_row(app, t)})
+        }
+        "mute" => {
+            let t = want_track(app, args)?;
+            let want = want_bool(value, control)?;
+            // Mouse-path parity FIRST (v0.11 R5 polarity: the value the
+            // write MOVES TO — 1 = muted; a no-op unless the track's
+            // auto-rec is armed), then the setter the manager's
+            // Cmd::ToggleTrackOn/SetTrackOn dispatch to. The direct
+            // atomic is the same write, synchronous and headless-
+            // observable — the v215 solo lesson.
+            app.note_auto(t, TARGET_TRACK_MUTE, if want { 1.0 } else { 0.0 });
+            app.backend.engine.set_track_on(t, !want);
+            app.status = format!("MCP: track {} mute = {want}", t + 1);
+            json!({"control": control, "track": t, "row": mixer_row(app, t)})
+        }
+        "arm" => {
+            let t = want_track(app, args)?;
+            let want = want_bool(value, control)?;
+            // SET semantics over the TOGGLE seam: the REC/STOP handler
+            // fires only when the state actually changes — arm=true on an
+            // armed track must not stop it, arm=false on an unarmed one
+            // must not start anything.
+            let mut note = None;
+            if want != track_armed(app, t) {
+                // v29/v169 button semantics: recording means playback
+                // (start_transport_now), EVERY ticked source arms at
+                // once, the stop path disarms + commits and ends the
+                // transport. The seam's own status echo ("recording…" /
+                // "recording stopped" / the "tick a source" refusal)
+                // gets the last word — v72 contract.
+                app.toggle_record_all(t);
+                if want
+                    && (app.rec_src[t].audio
+                        || app.rec_src[t].preview
+                        || app.rec_src[t].loop_rec)
+                {
+                    note = Some(
+                        "the audio-take flag lands on the audio manager thread \
+                         (a fraction of a second) — MIDI/auto arming is \
+                         immediate; poll mixer.get for the settled state"
+                            .to_string(),
+                    );
+                }
+            } else {
+                app.status = if want {
+                    format!("MCP: track {} already recording", t + 1)
+                } else {
+                    format!("MCP: track {} not recording", t + 1)
+                };
+            }
+            let mut out =
+                json!({"control": control, "track": t, "row": mixer_row(app, t)});
+            if let Some(n) = note {
+                out["note"] = json!(n);
+            }
+            out
+        }
         other => {
             return Err(ToolError::invalid(format!(
-                "unknown mixer control \"{other}\" \u{2014} valid: vol, gain, pan, color, \
-                 sc_send, route (with track) and master_vol (no track)"
+                "unknown mixer control \"{other}\" \u{2014} valid: vol, gain, pan, \
+                 color, sc_send, route, solo, mute, arm (with track) and master_vol \
+                 (no track)"
             )));
         }
     };
     // Persist exactly like the settings surface does — a mixer move lives
     // through restart (the GUI defers via fx_save_pending; an agent call
-    // is discrete, so it lands now).
-    app.save_config();
+    // is discrete, so it lands now). v292: the GATES are not config fields
+    // — solo/mute ride the PROJECT save (build_project reads the engine
+    // atomics) and arm changes no persisted field, so the buttons' own
+    // no-save contract holds here too.
+    if !matches!(control, "solo" | "mute" | "arm") {
+        app.save_config();
+    }
     let mut out = echo;
     out["status"] = json!(app.status);
     out["units"] = json!(UNITS);
