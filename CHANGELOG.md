@@ -545,7 +545,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   a rack folder (tens of thousands of files) used to walk the whole tree on
   the interface thread, so the frame loop stalled and an MCP call in flight
   could time out. The rack now indexes on a worker thread and rows appear as
-  they land; `assets.import` answers at once with `"indexing": true`.
+  they land; `assets.import` answers at once with `"indexing": true`. The
+  rescans that follow your own file writes (rename, move, delete, bounce,
+  merge, recording) ride the same worker, so a big rack never stalls them.
 - **Removing a plugin that is still loading no longer hangs the app.** Opening
   a CLAP plugin and removing it from the mixer mid-load could freeze the whole
   window until the process was killed. CLAP editors now run on one dedicated
