@@ -370,8 +370,12 @@ fn list(app: &mut App, _args: &Value) -> ToolResult {
 }
 
 const OPEN_DESC: &str = "Open a window by id. Primaries (rack/binds/monitor/\
-                         mixer) and drums/master/chain:<track>/synth:<track>/\
-                         synths:<track> always; roll with optional {asset} (MIDI \
+                         mixer) and drums/master/chain:<track>/synths:<track> \
+                         always; synth:<track> opens the slider window ONLY for \
+                         a bound script synth (unbound = not_found naming the \
+                         ♪ picker — instruments bind outside chain.*; \
+                         hosted-plugin = wrong_kind — its own editor is the \
+                         surface); roll with optional {asset} (MIDI \
                          asset id — absent = fresh pattern); auto with optional \
                          {asset} (automation asset); params ONLY by target id \
                          (params:synth:<track> or params:chain:<track>:<row>, \
@@ -446,6 +450,35 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
             commit(app, format!("FX chain opened for track {}", t + 1));
         }
         DynKind::Synth(t) => {
+            // v285 (card t_48258de1): the slider window exists only for a
+            // BOUND SCRIPT synth — mirror the GUI's own contract (the ♪
+            // button gates on a live instance and routes hosted plugins to
+            // their OWN window; the draw-path guards self-park everything
+            // else, so an unvalidated open used to ack a phantom the
+            // roster would never show). Refuse at the door, pre-state.
+            let hosted = app
+                .track_synth[t]
+                .as_deref()
+                .is_some_and(|s| vst_synth_decode(s).is_some());
+            if hosted {
+                return Err(ToolError::wrong_kind(format!(
+                    "track {}'s instrument is a hosted plugin — its OWN window \
+                     is the parameter surface; windows.open never spawns plugin \
+                     editors (the GUI ♪ button opens it; live editors appear in \
+                     windows.editors and retire via windows.close vst:{})",
+                    t + 1,
+                    t
+                )));
+            }
+            if app.track_synth_inst[t].is_none() {
+                return Err(ToolError::not_found(format!(
+                    "track {} has no instrument bound — open the ♪ synth \
+                     picker (id synths:{}) to bind one; instruments bind \
+                     outside chain.* (chain rows are FX)",
+                    t + 1,
+                    t
+                )));
+            }
             app.synth_win = Some(t);
             commit(app, format!("synth editor opened for track {}", t + 1));
         }
@@ -492,6 +525,8 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
                 }
             };
             app.open_auto_editor(asset);
+            // (the GUI seam set its own status echo — v285 made the Auto
+            // seam keep the Roll seam's contract)
             app.side_dirty = true;
             app.save_config();
         }
@@ -1312,7 +1347,11 @@ mod tests {
         // Config::default) are part of the honest baseline.
         let mut app = headless_app("v111keys");
         sc(&mut app, "windows.open", json!({"id": "chain:0"}));
-        sc(&mut app, "windows.open", json!({"id": "synth:1"}));
+        // v285 retarget (mirror rule): an unbound-track synth open is now
+        // a typed refusal at the seam — sc() would panic on it; expect the
+        // error here and keep the roster wall below.
+        let (skind, smsg) = err(&mut app, "windows.open", json!({"id": "synth:1"}));
+        assert_eq!(skind, "not_found", "{smsg}");
         sc(&mut app, "windows.open", json!({"id": "drums"}));
         let ctx = egui::Context::default();
         tick(&mut app, &ctx);
@@ -1324,10 +1363,11 @@ mod tests {
             .collect();
         dyn_ids.sort_unstable();
         assert_eq!(dyn_ids, ["chain:0", "drums", "master"]);
-        // An open that cannot DRAW (empty-track synth editor self-parks —
-        // the v35 guard) never registers: the roster shows windows that
-        // actually exist, never phantom entries.
-        assert!(!dyn_ids.contains(&"synth:1"), "non-drawable window registered anyway");
+        // The refused synth open never registers either — the v35
+        // self-park guard (empty-track synth editor cannot DRAW) is the
+        // SECOND wall behind the v285 seam refusal: the roster shows
+        // windows that actually exist, never phantom entries.
+        assert!(!dyn_ids.contains(&"synth:1"), "refused open registered anyway");
         for id in dyn_ids {
             let idx = win_slot(&app, id).unwrap_or_else(|| panic!("{id} must resolve"));
             assert_eq!(win_id(&app, idx), id, "id round-trips through win_slot");
@@ -1340,6 +1380,10 @@ mod tests {
         // Every dynamic kind maps 1:1 onto the field the mouse writes.
         sc(&mut app, "windows.open", json!({"id": "chain:2"}));
         assert_eq!(app.fx_window, Some(2));
+        // v285 retarget (mirror rule): synth:<track> opens only for a
+        // bound script synth — bind through the GUI seam first, then the
+        // 1:1 field mapping holds (the unbound refusal is v285's own pin).
+        app.mcp05_set_track_synth(1, "piano");
         sc(&mut app, "windows.open", json!({"id": "synth:1"}));
         assert_eq!(app.synth_win, Some(1));
         sc(&mut app, "windows.open", json!({"id": "synths:0"}));
@@ -1529,6 +1573,9 @@ mod tests {
         );
         assert!(app.auto_edit.is_some(), "the auto seam opened a fresh curve");
         // Reopen after close: still automation wording, never the close echo.
+        // (tick first: the roster only knows DRAWN windows — close of an
+        // opened-but-never-drawn id is the honest "never opened" refusal.)
+        tick(&mut app, &ctx);
         sc(&mut app, "windows.close", json!({"id": "auto"}));
         let ack = sc(&mut app, "windows.open", json!({"id": "auto"}));
         assert!(
