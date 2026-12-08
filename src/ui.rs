@@ -30531,6 +30531,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         .iter()
                         .map(|f| (f.path.clone(), f.files.clone(), f.err.clone()))
                         .collect();
+                    // v288: the gen THIS snapshot carries (a mid-frame
+                    // write-site prune bumps the live counter below).
+                    let snap_gen = app.rack_files_gen;
                     let mut rescan = None;
                     let mut browse = None;
                     let mut rm = None;
@@ -30721,9 +30724,17 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         // In the PRIMARY folder the FIRST entry is the
                         // recordings target (see `record_dir`) and keeps
                         // the '*' marker.
+                        // The gen key must be the value the SNAPSHOT was
+                        // taken with: a v288 write-site prune lands INSIDE
+                        // the frame (a drag drop moves files mid-paint) and
+                        // bumps `rack_files_gen` before this comparison —
+                        // keying on the post-prune gen stamps the stale
+                        // snapshot as fresh, and its baked row indices then
+                        // read past the pruned `files` (v209 pin: index out
+                        // of bounds). `snap_gen` is captured before the take.
                         let stale = tree_cache.get(fi).is_none_or(|c| {
                             c.path != path
-                                || c.files_gen != app.rack_files_gen
+                                || c.files_gen != snap_gen
                                 || c.order_gen != app.rack_dirorder_gen
                         });
                         if stale {
@@ -30737,7 +30748,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 &path,
                                 &files,
                                 &pref,
-                                app.rack_files_gen,
+                                snap_gen,
                                 app.rack_dirorder_gen,
                             );
                             while tree_cache.len() < fi {
@@ -60361,10 +60372,18 @@ mod tests {
             samples.join("kit-a/kickpp.wav").exists(),
             "rendered wav in recordings folder"
         );
-        assert!(
-            app.rack[0].files.iter().any(|r| r.name == "kickpp"),
-            "rack rescanned and sees the new asset"
-        );
+        // v288: the re-index rides the async worker lane — bounded pump
+        // until the landing shows the new asset (pre-v288 this was an
+        // inline rescan, so one frame sufficed).
+        let mut seen_new = false;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if app.rack[0].files.iter().any(|r| r.name == "kickpp") {
+                seen_new = true;
+                break;
+            }
+        }
+        assert!(seen_new, "rack re-indexed (async) and sees the new asset");
         // The saved file must match the edited buffer (mirror head).
         let again = {
             let mut a2 = headless_app("v50edit4");
