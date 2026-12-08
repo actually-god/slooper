@@ -414,7 +414,8 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "egui::Stroke::new(1.0, Color32::from_rgb(255, 150, 150)),", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
     ("ui.rs", "egui::Stroke::new(1.0f32, Color32::from_gray(10)),", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
     ("ui.rs", "egui::Stroke::new(1.2, Color32::from_gray(220)),", 1), // drift filed to ts-026 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Stroke::new(1.4f32, Color32::from_rgb(90, 220, 120)),", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
+    // v296 (t_4b38360f): the roll's inline playhead green hoisted to a named home (same value; the stroke site now reads the const — one literal, not a new colour).
+    ("ui.rs", "const COL_ROLL_BAR: Color32 = Color32::from_rgb(90, 220, 120);", 1),
     ("ui.rs", "egui::Stroke::new(1.6, Color32::from_rgb(120, 190, 255)),", 1), // drift filed to ts-023 follow-up (t_2076e182 audit)
     ("ui.rs", "egui::Stroke::new(1.6f32, Color32::from_rgb(230, 180, 90)),", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
     ("ui.rs", "egui::Stroke::new(2.0, Color32::from_rgb(255, 214, 120)),", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
@@ -557,6 +558,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const SNAP_EDGE: f32 = 150.0;", 1), // geometry single-home declaration
     ("ui.rs", "const TOPBAR_H: f32 = 44.0;", 1), // geometry single-home declaration
     ("ui.rs", "const TOP_DB: f32 = 6.0;", 1), // lane geometry home (filed to v174/ts-022 filed)
+    // v296 (t_4b38360f): height of the roll's ruler band (the bar-number strip) — the seek/start-marker grab area; ~ one 9 px bar numeral + padding, same family as the v271 grab bands.
+    ("ui.rs", "const ROLL_RULER_H: f32 = 16.0;", 1),
     ("ui.rs", "const TRACK_MIN_H: f32 = 96.0;", 1), // lane geometry home (filed to ts-021 follow-up)
     ("ui.rs", "const TRACK_SEP: f32 = 3.0;", 1), // lane geometry home (filed to ts-021 follow-up; v280 card t_804a3ae8 restored 5->3 px — the v275 thickening targeted the wrong element; the child dividers ride this family thickness in the COL_LANE_DIVIDER tone)
     ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // lane geometry home (filed to ts-021 follow-up)
