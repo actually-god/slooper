@@ -86,7 +86,9 @@ slooper is a small clip-based DAW: drop audio from the asset rack onto a
 metronome-defined timeline, record audio and MIDI takes that place
 themselves, play built-in and hosted instruments, mix through live effect
 chains, and export. Audio runs over JACK (PipeWire's JACK shim works out
-of the box); slooper never spawns the server itself.
+of the box); slooper never spawns the server itself. Effects and script
+synths are compiled at runtime, so install rustc to use them (suggested,
+not required to start the app).
 
 Built against the glibc 2.35 floor, so this package runs on Fedora 38+,
 openSUSE Leap 15.5+, and anything newer. See docs/INSTALL.md.
