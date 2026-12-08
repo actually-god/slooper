@@ -207,7 +207,9 @@ src/            application source (Rust 2021 edition)
                   their own entries below: `mcp_settings/` (v108),
                   `mcp_plugins/` (v128), `ui/mcp_mixer.rs` (v110),
                   `ui/mcp_windows.rs` (v111), `ui/mcp_transport.rs` (v290:
-                  `transport.*` + `project.*`) — all speak this registry's
+                  `transport.*` + `project.*`), `ui/mcp_clips.rs` (v291:
+                  `clips.*` — rides the extracted grid seams
+                  `delete_clips` / `split_clips_at` / `apply_clip_edge`) — all speak this registry's
                   UI-thread, observed-then-ack contract.
   mcp_settings/   v108/MCP-02: `settings.list/get/set` over Config serde
                   reflection — the config snapshot IS the field list (a
