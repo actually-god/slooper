@@ -641,6 +641,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_SB_W_DORMANT: f32 = 2.0;", 1), // v279 (card t_b3777f34): the mixer bar's DORMANT width — the main GUI's egui floating_width; invisible until pointer-near, hit rect stays the full MIX_SB_W band; card comment on t_2076e182
     ("ui.rs", "const NB_FIT_EPS: f32 = 4.0;", 1), // v268 (card t_91a42416): pitch-curve SMART FIT tolerance in cents — fit-law const (zero geometry), single home read only by fit_pitch_stroke + the SIMPLE commit branch; tolerance contract pinned by v268_fit_dome_fewer_nodes_than_rdp_within_band + docs/SAMPLER-PITCH.md § 4 (v268_fit_contract_doc_is_the_spec); card comment on t_2076e182
     ("meter.rs", "pub const SPEC_BAR_PITCH_PX: f32 = 3.0;", 1), // v274 (card t_eeed80df): THE bar-width law home — fixed pixel pitch (2 px bar + 1 px gap) of the master spectrum's equal-width bars; single home, mirrored by the parametric EQ analyser const (pinned equal by v274_eq_bars_mirror_width_law), tiling law pinned by v274_bar_geometry_equal_width; card comment on t_2076e182
+    ("assets.rs", "pub const RACK_SCAN_BATCH: usize = 256;", 1), // v286 (card t_8fc836c2): files per streamed rack-index batch — throughput const (zero geometry), single home read only by scan_into's flush; progressive-count contract pinned by v286_rack_folder_import_never_blocks_the_frame_loop (the cfg(test) permit gate is one-permit-per-batch); card comment on t_2076e182
+    ("ui.rs", "const MSG_BUDGET: usize = 16;", 1), // v286 (card t_8fc836c2): index messages drained per job per frame by poll_rack_index — frame-budget const (zero geometry), single home inside the landing fn (bounded-drain law pinned by v286_rack_folder_import_never_blocks_the_frame_loop); card comment on t_2076e182
 ];
 
 

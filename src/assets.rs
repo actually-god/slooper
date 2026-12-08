@@ -174,12 +174,110 @@ const MAX_DEPTH: usize = 4;
 /// blank the whole folder's list).
 pub fn scan_folder(dir: &Path) -> Result<Vec<RackFile>, String> {
     let mut files: Vec<RackFile> = Vec::new();
-    scan_into(dir, "", 0, &mut files)?;
+    let mut batch: Vec<RackFile> = Vec::new();
+    scan_into(dir, "", 0, &mut files, &mut batch, None)?;
     files.sort_by_key(|f| (f.dir.to_lowercase(), f.name.to_lowercase()));
     Ok(files)
 }
 
-fn scan_into(dir: &Path, rel: &str, depth: usize, out: &mut Vec<RackFile>) -> Result<(), String> {
+/// v286 (card t_8fc836c2): one message from a rack-index worker to the UI
+/// thread. Scans STREAM (`Batch` chunks while the walk proceeds, then a
+/// terminal `Done` with the authoritative display-sorted list); fingerprint
+/// jobs answer with a single `Fp` verdict.
+pub enum IndexMsg {
+    /// Files found so far (progressive rack counts).
+    Batch(Vec<RackFile>),
+    /// Scan finished: `Ok` = the full sorted listing, `Err` = root
+    /// unreadable (the same error string `scan_folder` would return).
+    Done(Result<Vec<RackFile>, String>),
+    /// Fingerprint walk finished; `None` = root unreadable.
+    Fp(Option<u64>),
+}
+
+/// What a rack-index worker walks.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum IndexKind {
+    Scan,
+    Fingerprint,
+}
+
+/// Files per streamed batch. Pins key off this (one permit = one batch).
+pub const RACK_SCAN_BATCH: usize = 256;
+
+/// v286: cfg(test) worker controls — the frame-loop pin gates a worker
+/// mid-walk and releases it ONE batch at a time to prove the index flies
+/// off-thread and the counts land progressively. Production compiles the
+/// waits away entirely (`#[cfg(not(test))]` no-op twins below).
+#[cfg(test)]
+pub static RACK_WORKER_GATE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub static RACK_WORKER_BATCH_PERMITS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(-1);
+
+#[cfg(test)]
+fn rack_worker_gate_wait() {
+    while RACK_WORKER_GATE.load(std::sync::atomic::Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+#[cfg(not(test))]
+fn rack_worker_gate_wait() {}
+
+#[cfg(test)]
+fn rack_worker_wait_batch_permit() {
+    loop {
+        let p = RACK_WORKER_BATCH_PERMITS.load(std::sync::atomic::Ordering::Relaxed);
+        if p < 0 {
+            return; // unlimited (default)
+        }
+        if p == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        RACK_WORKER_BATCH_PERMITS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+}
+#[cfg(not(test))]
+fn rack_worker_wait_batch_permit() {}
+
+/// Run ONE rack-index job to completion on the CURRENT thread — the caller
+/// ([`crate::ui`]'s `rack_index_start`) spawns it on a worker thread, so
+/// the walk never rides the frame loop. Channel sends ignore a dropped
+/// receiver (the rack folder may have left the table while the worker
+/// walked); the thread then simply ends.
+pub fn run_index_job(path: &Path, kind: IndexKind, tx: std::sync::mpsc::Sender<IndexMsg>) {
+    rack_worker_gate_wait();
+    match kind {
+        IndexKind::Fingerprint => {
+            let _ = tx.send(IndexMsg::Fp(folder_fingerprint(path)));
+        }
+        IndexKind::Scan => {
+            let mut out: Vec<RackFile> = Vec::new();
+            let mut batch: Vec<RackFile> = Vec::new();
+            match scan_into(path, "", 0, &mut out, &mut batch, Some(&tx)) {
+                Ok(()) => {
+                    // Same display order the synchronous home produces.
+                    out.sort_by_key(|f| (f.dir.to_lowercase(), f.name.to_lowercase()));
+                    let _ = tx.send(IndexMsg::Done(Ok(out)));
+                }
+                Err(e) => {
+                    let _ = tx.send(IndexMsg::Done(Err(e)));
+                }
+            }
+        }
+    }
+}
+
+fn scan_into(
+    dir: &Path,
+    rel: &str,
+    depth: usize,
+    out: &mut Vec<RackFile>,
+    batch: &mut Vec<RackFile>,
+    tx: Option<&std::sync::mpsc::Sender<IndexMsg>>,
+) -> Result<(), String> {
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in rd.flatten() {
         let fname = entry.file_name().to_string_lossy().into_owned();
@@ -194,7 +292,7 @@ fn scan_into(dir: &Path, rel: &str, depth: usize, out: &mut Vec<RackFile>) -> Re
                 } else {
                     format!("{rel}/{fname}")
                 };
-                let _ = scan_into(&p, &sub, depth + 1, out);
+                let _ = scan_into(&p, &sub, depth + 1, out, batch, tx);
             }
             continue;
         }
@@ -205,13 +303,25 @@ fn scan_into(dir: &Path, rel: &str, depth: usize, out: &mut Vec<RackFile>) -> Re
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            out.push(RackFile {
+            let rf = RackFile {
                 name,
                 path: p,
                 dir: rel.to_string(),
                 is_midi,
                 is_auto,
-            });
+            };
+            out.push(rf.clone());
+            // v286: stream the walk — every RACK_SCAN_BATCH files the
+            // worker thread hands a batch to the UI thread, so a 16k-file
+            // rack shows progressive counts instead of one frozen pause.
+            if let Some(tx) = tx {
+                batch.push(rf);
+                if batch.len() >= RACK_SCAN_BATCH {
+                    rack_worker_wait_batch_permit();
+                    let taken = std::mem::take(batch);
+                    let _ = tx.send(IndexMsg::Batch(taken));
+                }
+            }
         }
     }
     Ok(())
