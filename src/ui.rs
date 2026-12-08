@@ -11324,6 +11324,19 @@ impl App {
                 )
             }
         };
+        // v285 (card t_48258de1): the OPEN echo — the same contract the
+        // Roll seam keeps (roll_open_or_retarget sets its own status):
+        // every caller (toolbar, rack audition, clip, MCP windows.open)
+        // gets a status that describes THIS window, never a stale echo.
+        let editing = k
+            .is_some_and(|k| self.assets.get(k).is_some_and(|a| a.automation.is_some()));
+        self.status = if editing {
+            format!(
+                "automation: editing \u{201c}{name}\u{201d} \u{2014} save overwrites it"
+            )
+        } else {
+            "automation: fresh curve \u{b7} save creates the asset + clip".into()
+        };
         if let Some(k) = k {
             // v34 R1: opening the manager on a curve makes it the
             // overwrite target for later unsaved edits too.
