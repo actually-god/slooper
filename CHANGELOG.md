@@ -550,6 +550,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The master spectrum now moves at the same speed across the whole
+  axis.** Low frequencies used to crawl (each band was one raw window of
+  very different length — 1.4 s at the bottom, 10 ms at the top) while the
+  highs redrew an independent noisy reading every frame and looked
+  jittery. Every band is now averaged over the same ~0.25 s of *audio
+  time* (not frame count, so a 144 Hz monitor behaves like a 60 Hz one),
+  so steady noise is equally calm from bass to treble and a tone burst
+  rises in a comparable few frames at both ends. Layout, points/line modes,
+  peak hold and the hover readout are unchanged.
 - **Importing a big folder no longer freezes the window.** Adding or dropping
   a rack folder (tens of thousands of files) used to walk the whole tree on
   the interface thread, so the frame loop stalled and an MCP call in flight
