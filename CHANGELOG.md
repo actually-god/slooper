@@ -491,6 +491,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **MCP window opens no longer ack windows that cannot exist.** Opening
+  `synth:<track>` on a track with no instrument bound — or bound to a
+  hosted plugin — returned a success ack claiming the editor was open,
+  while the window roster honestly never showed it (the ack violated the
+  documented observed-then-ack contract). Those opens now answer with a
+  typed error that names the binding path (the ♪ synth picker; instruments
+  bind outside `chain.*`; a hosted plugin's own window is its parameter
+  surface), and the automation window's ack status now describes the
+  automation window instead of echoing whatever the previous action left.
 - **Loading several plugins onto one track at once no longer mislabels the
   later ones as failed.** Plugins open asynchronously on the plugin thread,
   so a chain can hold several rows that are still "loading" at once. When two
