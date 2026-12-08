@@ -373,3 +373,6 @@ fn export_status(app: &mut App, _args: &Value) -> ToolResult {
         }
     })
 }
+
+#[cfg(test)]
+mod tests;

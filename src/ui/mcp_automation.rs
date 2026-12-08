@@ -506,3 +506,6 @@ fn automation_record(app: &mut App, args: &Value) -> ToolResult {
         "status": app.status,
     }))
 }
+
+#[cfg(test)]
+mod tests;
