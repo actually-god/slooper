@@ -5,7 +5,7 @@ A quick tour, then the reference details. Everything lives in one window
 when you quit, and your session itself saves into a **project** file (Ctrl+S).
 
 slooper is a small **clip-based DAW**: one global playhead over a
-metronome-defined bar grid, sixteen tracks with additive child lanes, an
+metronome-defined bar grid, up to 128 tracks (16 by default) with additive child lanes, an
 asset rack you drag audio from, audio *and* MIDI takes that place themselves
 onto the timeline while you play, per-track synths (bundled piano, sampler
 scripts, or hosted VSTi) with a piano roll, and effect/plugin chains that
@@ -47,13 +47,14 @@ run live and in export.
      mono downmix (the default behaviour).
    - **Apply Selection**. Your choice is remembered and re-applied
      automatically on every launch, including when the JACK graph rebuilds.
-   - **tracks:** also lives here — show 1–16 tracks; bindings for hidden
+   - **tracks:** also lives here — show 1–128 tracks (default 16); bindings for hidden
      tracks are kept, not dropped.
 4. The **asset rack** (left panel) opens on the bundled **TR-808 pack** —
    drag any file onto the grid to hear it. **+ folder** points slooper at
    more samples/backing tracks; the **first folder is the primary folder** —
-   everything you record is written there as WAV, so one folder holds both
-   your starting material and your growing take library.
+   everything you record is written there as WAV (in its top sub-folder, or in
+   a folder you mark with right-click → **use for recordings**), so one folder
+   holds both your starting material and your growing take library.
 5. Live input **monitoring** rides the *selected* track's chain: its gain ×
    volume × effects × pan shape the pass-through, so you hear exactly what
    that track will do to your signal. Takes always capture the raw,
@@ -84,6 +85,14 @@ track's [instrument](#instruments--synths) (**sliders** edits its
 parameters). **vol** and **master volume** both run −∞…+6 dB (0 dB = unity
 at three-quarters of the slider).
 
+**solo** (mixer strip, MIX column, or the track-head menu ▸ **Solo** /
+**Unsolo all**) is additive: solo one track or several and the mix plays
+their union. Mute still wins over solo, a soloed-away track keeps keying its
+sidechain targets, recordings are never filtered, per-track stem exports stay
+complete, and a project export renders what you hear. Solos are saved with
+the project; bind **track solo** to a knob or switch in the MIDI BINDINGS
+window.
+
 Tracks sit flush against each other in the timeline — just a hairline
 separator between blocks (drag it to resize that track) and a
 high-contrast divider at every child-lane boundary, one unbroken
@@ -98,8 +107,9 @@ flips the center area between the timeline grid and a **full-page
 mixer**: one channel column per track, carrying the same controls and
 the same setters as the dock strips — color chip + select + track menu,
 REC and mute, **vertical vol / gain faders** with dB readouts, a pan
-slider, the **FX** and **♪ synth** chips, and the two **send / s-pan**
-rows used by [sidechain routing](#sidechain-sends). **Shift + wheel**
+slider, **solo**, the **FX** and **♪ synth** chips, and the **Route** and
+**SC** popups ([routing](#routing) and [sidechain](#sidechain-sends)).
+**Shift + wheel**
 (or the trackpad sideways) scrolls the page across columns when they
 don't all fit — and on a short page the plain wheel also scrolls column
 content vertically. A **scroll:** header button toggles the scroll
@@ -109,13 +119,17 @@ moves; the others hold their place). The mode also governs the mixer
 dock: a dock too narrow for a strip's full row scrolls its clipped tail
 into view — all strips together, or just the one under the cursor. The
 choice is remembered across restarts (Settings carries the mirrored
-checkbox). The mixer dock stays live beside the page and the grid
+checkbox). The mixer's window header also carries a **link: main GUI / link:
+own layout** switch — linked (the default), docked strips mirror the main
+GUI's track heights and scroll; own layout gives the mixer uniform strips and
+its own scroll — and a thin scrollbar appears on its right edge when the
+strips overflow. The mixer dock stays live beside the page and the grid
 is untouched underneath — everything is where you left it — and there
 is deliberately **no master column**: master volume and meters live
 only in [Master out](#master-out--loudness). The view is session state
 — `F9` and the MIX toggle are always on screen, so nothing about it is
-saved. Like the zoom keys, `F9` is fixed: it is not a rebindable
-action slot.
+saved. `F9` itself is a fixed alias; the same toggle is also a rebindable
+**mix page** action (see [MIDI control](#midi-control)).
 
 ### Windows and layouts
 
@@ -173,9 +187,10 @@ either **docked** into a screen edge or a **free-floating** window:
 
 ## The asset rack
 
-A fresh install ships a **bundled TR-808 pack** — fourteen one-shots sampled
-from a real Roland TR-808 (kick, sub, snares, clap, hats, crash, cowbell,
-three toms, rimshot, clave; provenance in `samples/808/CREDITS.md`). It's
+A fresh install ships a **bundled TR-808 pack** — 24 one-shots sampled
+from a real Roland TR-808 (kicks, subs, snares, clap, hats, crash, cymbal
+ping, cowbell, congas, maracas, three toms, rimshot, clave; provenance in
+`samples/808/CREDITS.md`). It's
 seeded into `~/.local/share/slooper/samples/808` on startup and is the
 default rack folder until you add your own.
 
@@ -201,7 +216,8 @@ on the clip). Three buttons then act on the selected asset:
   MIXED (both buffers summed — additive, longest wins); MIDI patterns are
   layered (every note and expression event of both keeps its timing, the
   length is the longer pattern's). The result is a brand-new asset written
-  into the primary rack folder (`merge-a+b`); both originals stay exactly
+  into the recordings folder (`merge-a+b`; see [Recording takes](#recording-takes));
+  both originals stay exactly
   where they were. Automation assets never merge (their curves bind to one
   control — two sources would fight).
 
@@ -220,9 +236,12 @@ on the clip). Three buttons then act on the selected asset:
 - **Place**: drag an asset from the rack; a ghost outline shows the landing
   spot. It snaps to the **snap subdivision** grid (grid toolbar).
 - **Move**: drag a placed clip along its lane (same snap); drag it **over
-  the lane lines** to move it to another lane. Clips on the same track
-  **add together** — across lanes and/or overlapping in time — so stacking
-  is always additive, never replacing.
+  the lane lines** to move it to another lane. Clips on a track in
+  different lanes **add together**, and child lanes always stack additively.
+  Two clips that overlap on a track's base lane **crossfade** across the overlap
+  instead of hard-summing: right-click the track head → **Clip crossfade**
+  picks the curve (linear, sine — the default — cosine, exp in, exp out,
+  log, or one of your sampler crossfade presets). Nothing is ever replaced.
 - **Select**: click a clip; **Ctrl + click** adds or removes clips from the
   selection; **Shift + click** extends to a same-lane run; **Ctrl + A**
   selects every clip. A group drags sideways as one unit. **Delete**
@@ -265,15 +284,21 @@ binding), play over the timeline, press **STOP** again — or simply let
 it run to the ~60 s take cap, which auto-stops. The take then, on one
 step:
 
-1. is written as a WAV into the **primary rack folder** (a timestamped
-   `take-…` name, instantly listed in the rack like any other asset),
+1. is written as a WAV into the **recordings folder** — the rack folder you
+   marked with right-click → **use for recordings**, else the primary
+   folder's top sub-folder (the folder itself when it has none) — under a
+   timestamped `take-…` name, instantly listed in the rack like any other
+   asset,
 2. is placed as a clip **at the playhead position where recording started**,
    snapped to the snap grid, on the base lane — or into a **new child lane**
    when something already occupies that span,
 3. is quantized automatically if **auto-quantize** is ticked.
 
 Recording works with the transport stopped (you set the position by dragging
-the playhead first, then punch in), or while the project plays. The
+the playhead first, then punch in), or while the project plays. Pressing REC
+starts playback from the playhead, the running take paints live in the
+arrangement as a growing red ghost clip, and STOP ends the pass and the
+transport together. The
 metronome can keep rolling while you record — its click is output-only and
 is **never** captured into a take.
 
@@ -326,7 +351,7 @@ action) and slooper captures every incoming MIDI message on
 `slooper:midi_in` **that is not bound to an action** — your controller's
 *unused* traffic becomes note data, and bound buttons never leak into the
 take. Press again (or stop the transport) and the take is written as a
-**`.mid` asset** into the primary folder and placed as a clip at the
+**`.mid` asset** into the recordings folder and placed as a clip at the
 playhead, exactly like an audio take — playable by the track's synth,
 editable in the [piano roll](#piano-roll), notes visible on the clip.
 
@@ -353,8 +378,8 @@ Each track plays its MIDI clips through its own **synth binding** (the
   Releasing a key now stops **that** key's note — a quick ~0.3 s release
   fade — while every other held note keeps sounding; hammering the same
   key keeps the newest note alive through the older key-ups.
-- **sampler key map** — click **map** on a sampler-bound track to spread
-  **up to 64 rack samples across the keyboard**: each slot gets a root key
+- **sampler key map** — the sampler's window carries an inline **KEY MAP**
+  section that spreads **up to 64 rack samples across the keyboard**: each slot gets a root key
   (the draggable block on the mini-keyboard, or the click-a-key editor) and
   every note plays the nearest-rooted sample pitched to fit. Two modes:
   **chromatic** (one sample across the whole range, pitched) or
@@ -362,11 +387,16 @@ Each track plays its MIDI clips through its own **synth binding** (the
   kit / multisample in minutes). Maps save with the synth setup, and the
   key map itself plays when you preview or draw notes — what you click is
   what you hear.
+- **crossfades and loops** — where key zones or velocity layers overlap, the
+  map blends them along an **xf curve** (linear, sine, cosine, exp in, exp
+  out, or a custom curve you save as a named preset; a live shape preview
+  sits beside the picker — [SAMPLER-XFADE.md](SAMPLER-XFADE.md)). Loop and
+  trim controls for one sample live in [Editing samples](#editing-samples).
 - **other script synths** — plain Rust files in
   `~/.local/share/slooper/synths`, compiled on first load (⟳ re-scans);
   they share the preset/param machinery of effect scripts.
-- **VSTi** — any scanned VST2/VST3 *instrument* appears as
-  *name (VSTi)* and is played by the track's MIDI clips.
+- **VSTi / CLAP instruments** — any scanned VST2/VST3/CLAP *instrument*
+  appears as a picker entry and is played by the track's MIDI clips.
 
 **Bend range (hosted instruments)** — pitch bends from a hardware wheel
 and pitch curves drawn in the roll are written in **semitones**, and a
@@ -382,9 +412,10 @@ saves with the session and project. Script synths need no setting — a
 full wheel deflection is always ±12 st there.
 
 The button on a plugin-bound track reads **GUI**: it opens (and toggles)
-the plugin's OWN window — every hosted generation, VST2 and VST3 alike
-(requires an X11 display; XWayland counts). Plugins without a drawable
-editor say so in the status line; script synths keep the **sliders**
+the plugin's OWN window — every hosted generation, VST2, VST3 and CLAP
+alike (requires an X11 display on Linux; XWayland counts). Plugins without
+a drawable editor say so in the status line (a CLAP without a GUI opens its
+automatic parameter window); script synths keep the **sliders**
 window. Details and design notes in [PLUGINS.md](PLUGINS.md).
 
 The preview path is the same: piano-roll and rack auditions of MIDI go
@@ -442,6 +473,14 @@ source file** — every other clip of the same asset keeps its own view,
 and the original can always be re-dropped clean. (Destructive
 render-to-file stays available via export + re-import.)
 
+A **loop** switch makes the sample loop, and the window then carries the
+loop controls: **attack skip** and **tail cut** in milliseconds (sampler
+voices start at the skip and stop at the cut) and a **seam curve** picker
+that chooses how each wrap crossfades — the same shapes as the sampler's
+xf curve. Loop and trim settings travel with the project and apply at once.
+A rack row whose sample carries a project-side edit wears a violet **edit**
+chip.
+
 ## Piano roll
 
 The grid toolbar's **♫ Piano roll** opens a full-window MIDI note editor.
@@ -494,6 +533,11 @@ the note body, no separate lane to discover:
   height. Release the stroke over **another note** and the slide lands
   exactly on that note's pitch: an 808-style note-to-note slide in one
   gesture.
+- **Draw mode** (the roll's top config row): **continuous** (the default)
+  commits the stroke as a *smart fit* — the fewest points that stay within
+  4 cents of what you drew, each with its own curvature; **simple** commits
+  exactly ONE segment carrying the best-fit curvature. The choice is
+  remembered, and a note with a curve draws its bar bent along it.
 - **Edit**: select the note and its **control points** appear as dots
   (up to 16 points, ±2 octaves of deflection) — drag a dot; **Shift**
   snaps its time to the grid, **Ctrl** snaps its pitch to 100-cent
@@ -517,6 +561,20 @@ the note body, no separate lane to discover:
   never silently rewritten.
 
 Design record and engine details: [SAMPLER-PITCH.md](SAMPLER-PITCH.md).
+
+### Microtonal tuning
+
+**Settings ▸ Tuning** sets the **octave divisions (EDO)** — 1 to 128 equal
+steps per octave, 12 being the standard keyboard — and the **root note** the
+ladder starts on. Piano-roll rows, the sampler's key map, status lines and
+the MIDI monitor then read in that tuning: rows that coincide with 12-EDO
+keep their note names, the others show the nearest note plus the cents
+(`C4+50c`), dimmed. Script synths, the drum kit, the sampler and hosted
+plugins retune to match; hosted plugins get a small pre-note pitch bend, so
+chords on ONE MIDI channel share it (mono lines and one voice per channel
+retune exactly). A **notation font pack** — a font plus an optional
+`pack.toml` under `edo-fonts/<name>/` in the data folder — can be bound per
+EDO to draw its own glyphs on the key labels.
 
 ## Automation and value automation
 
@@ -663,7 +721,8 @@ windowing lives on the clip — see [Clip trimming](#clip-trimming).)
   synth-parameter binding needs an instrument on that track. Unsaved
   changes are lost, so save first.
 - The **projects folder** is a setting (☰ settings → Projects): default
-  `~/.local/share/slooper-projects`, changeable/browsable.
+  `~/slooper-projects` (Windows: `%USERPROFILE%\slooper-projects`),
+  changeable/browsable.
 - A `.slooper` file is a small versioned JSON document: grid settings,
   quantize/snap, per-track mixer + **chain** + **synth binding**, clip
   trims, the whole track/lane/clip arrangement, and the asset table.
@@ -693,7 +752,9 @@ dock deliberately carries no master controls of its own:
   **LUFS** plus **LRA** — the same measurement basis as dedicated loudness
   meters, so you can check a mix against a streaming target before export;
 - a **real-time spectrum viewer** (log-frequency, equal-width bars,
-  post-master-gain) for spotting build-up and holey EQ at a glance;
+  post-master-gain) for spotting build-up and holey EQ at a glance; a
+  **points / line** switch above it (also in Settings) draws bars or one
+  smooth line;
 - **spectrum inspect tools** — hold **left click** anywhere on the
   spectrum to read the **frequency** at the cursor and the **current
   level** (dBFS) at that reading, with the **dominant frequency** of the
@@ -777,8 +838,8 @@ bindings** window below, where the **three-step axis calibration** wizard
 lives (lock min, lock max; backwards travel is inverted automatically).
 
 **All bindable actions**: per-track **record**, **MIDI record (MREC)**,
-**clear**, **play gate** (×16 each), track select 1–16, select next/prev
-(clamped), **play all**, **stop all**, **export**, **metronome**, **go to
+**clear**, **play gate** (×16 each), track select 1–16 (the per-track actions cover the first 16 tracks), select
+next/prev (clamped), **play all**, **stop all**, **export**, **metronome**, **go to
 start**, **go to end** (the skip buttons' keys), and the editing family —
 **split**, **duplicate**, **merge**, **select all**, **delete**, **copy**,
 **cut**, **paste**, **command palette**, **mix page**, **loop**, **snap**
@@ -833,7 +894,9 @@ the list = first in the signal path). Open it with the strip's **FX** chip:
   editor.
 - **+ effect** adds a scripted effect; **+ VST plugin** adds a scanned
   binary plugin. **Effects folder** / **Rescan effects** manage script
-  location (default `~/.local/share/slooper/effects`, seeded with
+  location (default: `share/slooper/effects` next to the installed program,
+  else `~/.local/share/slooper/effects` — Windows
+  `%LOCALAPPDATA%\slooper\effects` — when that can't be created; seeded with
   `template.rs`, the ABI contract, and the **23 bundled studio effects**
   (EQ, compressor, limiter, multiband dynamics, transient designer, delay,
   echo+reverb, convolution reverb, chorus, flanger, phaser, auto pan, gater,
@@ -859,6 +922,22 @@ the list = first in the signal path). Open it with the strip's **FX** chip:
 Signal order per track: `clip × volume × gain → chain in order →
 pan → output buses`. The same chain runs during export renders.
 
+### Routing
+
+Every channel's **Route** popup (mixer strip or MIX-page column) picks where
+its output goes: MASTER, any other track, several at once, or nothing. Click
+toggles an entry, Shift+click turns a run on, and a destination that would
+close a loop is greyed with the reason. A strip whose route is not plain
+"master only" wears an **R<n>** badge (**R0** for nowhere). A routed edge
+carries the sender's post-fader signal into the destination's effect chain,
+so effects can be chained across tracks; **None** feeds neither master nor
+any bus — silent everywhere, exports included, a routing choice and not a
+mute — while sidechain keys keep working. Routes are saved with the project
+(old projects load routed to master). The MASTER OUT **FX · N** chain
+processes the sum of everything routed to MASTER (see
+[Master out](#master-out--loudness)). Full law:
+[MIXER-ROUTING.md](MIXER-ROUTING.md).
+
 ### Sidechain sends
 
 Any track's effect chain can be **keyed by any other track**, from the
@@ -873,7 +952,9 @@ to the track's list. The key is tapped **after** the sender's gain and
 pan but **before** — and fully independent of — its volume fader, its
 mutes and solo: muting or fading a sender silences its audio and never
 its duck. Keys reach scripted effects and hosted plugins that expose a
-side-chain input (VST3/CLAP). Routing and levels persist with the
+side-chain input (VST3/CLAP). The stock Compressor, Limiter, Multiband,
+Filter and Delay follow the key behind their **ext sc** slider (0 = ignore
+it). Routing and levels persist with the
 project, and live and export duck identically. Full tap semantics and
 the script ABI: [SIDECHAIN.md](SIDECHAIN.md).
 
@@ -884,7 +965,8 @@ folder for you) and implements `create` / `process` / `destroy` plus a
 description block (name required; up to **32 parameters**; optional custom
 GUI entry point). Scripts compile with
 `rustc --edition 2021 --crate-type cdylib` — so **rustc must be installed**
-to use custom effects. Keep `process()` allocation-free and non-blocking —
+to use any script effect or synth, the bundled ones included (without it
+they are all rejected with `rustc not found`). Keep `process()` allocation-free and non-blocking —
 it runs in the realtime audio path. Script **synths** follow the same
 pattern (`synths/synth_api.rs`); the bundled `piano.rs` and `sampler.rs`
 are the reference implementations.
@@ -930,7 +1012,8 @@ Settings → **latency (ms)**: each fresh take discards its first N ms of
 input, cutting out the silence gap between pressing REC and the sound
 reaching the mic — set it to your system's capture latency and your
 button-press click lands exactly on the clip start. Monitoring and the
-output mix are never delayed, so nothing drifts.
+output mix are never delayed, so nothing drifts. The measured end-to-end
+figures are in [LATENCY.md](LATENCY.md).
 
 ## Driving slooper from an agent (MCP)
 
@@ -967,9 +1050,9 @@ reference: **[docs/MCP.md](MCP.md)**.
 | Clips skip at the loop wrap | Lengths that don't divide the bar grid: select the asset → **Quantize**, or enable **auto-quantize**. |
 | MIDI not seen | Check the bottom MIDI monitor panel; make sure a source is connected to `slooper:midi_in`. |
 | MIDI clip plays nothing | Check the track's **♪ synth** combo (default piano plays anything), and whether the bound script/VSTi loaded — the status line reports synth load errors; **⟳** / **Rescan Plugins** re-scan after installs. |
-| Effect scripts "compile failed" | Fix the script (error text is in the chain window) → **Rescan**. Missing rustc entirely → install the Rust toolchain; other features keep working. |
+| Effect scripts "compile failed" | Fix the script (error text is in the chain window) → **Rescan**. Missing rustc entirely → every script effect and synth (bundled ones included) is rejected with `rustc not found — install Rust (rustup) …`: install the Rust toolchain; clips, recording, export and hosted plugins keep working. |
 | MP3/OGG export does nothing | Install `ffmpeg`. |
-| Where do my files live? | Config: `$XDG_CONFIG_HOME/slooper/config.json` · projects: `~/.local/share/slooper-projects/` (a setting) · takes: your **primary rack folder** · effects: `~/.local/share/slooper/effects/` · synth scripts: `~/.local/share/slooper/synths/`. |
+| Where do my files live? | Config: `$XDG_CONFIG_HOME/slooper/config.json` · projects: `~/slooper-projects/` (a setting; Windows `%USERPROFILE%\slooper-projects`) · takes: the **recordings folder** (marked with *use for recordings*, else the primary folder's top sub-folder) · effects: `share/slooper/effects/` next to the installed program, else `~/.local/share/slooper/effects/` · synth scripts: `~/.local/share/slooper/synths/`. |
 
 ---
 Next: [INSTALL.md](INSTALL.md) to build/install, [PLUGINS.md](PLUGINS.md)
