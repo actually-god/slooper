@@ -93890,7 +93890,13 @@ mod tests {
     fn inapp_prod_src() -> String {
         let src = include_str!("ui.rs").replace("\r\n", "\n");
         let cut = src.find("\nmod tests").expect("mod tests at column 0");
-        src[..cut].to_string()
+        // Comment lines are not user-visible: drop them so a historical
+        // note naming the old wording cannot trip the stale-copy scan.
+        src[..cut]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Stale claims are gone from prod strings; each fresh replacement
@@ -93974,7 +93980,9 @@ mod tests {
             "Whole-project explanation must name the master chain"
         );
         app.show_export = false;
+        app.show_rack = true;
         app.rack.clear();
+        frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         assert!(
             galley_at(&mut app, &ctx, "New recordings land in the folder marked").is_some(),
