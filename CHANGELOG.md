@@ -550,6 +550,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Dragging a note in the piano roll now previews the right pitch.** Holding the mouse and dragging a note up or down could leave the previous pitch ringing underneath the new one (a C sounding as a B-flat); a fresh click was always right. The held preview note is now always released when the drag moves it.
 - **The master spectrum now moves at the same speed across the whole
   axis.** Low frequencies used to crawl (each band was one raw window of
   very different length — 1.4 s at the bottom, 10 ms at the top) while the
