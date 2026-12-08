@@ -17,6 +17,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   playback — the transport rolls, and stopping commits the take and ends
   the pass). The gates persist with the project save, like the buttons.
 
+- **An agent can arrange clips (MCP).** Five new tools: `clips.list` (every
+  clip by track and lane — position, length, source trim, gain, fades,
+  color), `clips.move` (new start, another lane, another track, or a new child
+  lane), `clips.split`, `clips.delete` (one clip or an atomic batch) and
+  `clips.trim` (left/right edge). They run the same code as the S key, the
+  Delete key, the edge-resize drag and the *Move to track* menu — those paths
+  were refactored to share one body each, so mouse and agent cannot drift.
+  Clip numbers shift after a delete or split, so every write re-checks its
+  address, accepts optional `expect_asset` / `expect_pos` guards, and answers
+  with the clip's NEW address. The registry is now 55 tools.
+
 - **An agent can play, seek and save what it builds (MCP).** Five new
   tools: `transport.get` / `transport.set` (play, stop, playhead by sample,
   second or bar, loop, bpm, beats per measure, metronome — validated as a

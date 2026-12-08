@@ -8,7 +8,7 @@ key map, drum kits, MIDI patterns, the transport (play / stop / seek / tempo)
 and project save / load. It is off by default — no socket is
 opened until you tick it in Settings.
 
-The registry today exposes **50 tools**; every one is documented below,
+The registry today exposes **55 tools**; every one is documented below,
 generated from the live registry itself.
 
 ## Enable it
@@ -577,10 +577,80 @@ No arguments.
 | `path` | string | no | absolute path of a .slooper file (alternative to name) |
 | `slices` | object | no | optional {instruments, synth_setup, bindings, mixer, fx, drum, tempo: bool} — false skips that setup slice |
 
+### clips.* — arrangement clips: list, move, split, delete, trim
+
+Clips are addressed `(track, lane, index)` — all 0-based, `index` = the clip's position in the lane as `clips.list` returns it. **Addresses are table indices and shift**: a delete or split moves every later clip of the lane, and a lane/track move re-appends the clip at the end of the destination lane. So: every write re-validates its address against the live arrangement (`not_found` naming the real lane/clip counts), every ack returns the OBSERVED new row(s) — never an echo of the request — and each addressed write accepts optional stale guards `expect_asset` / `expect_pos` that refuse when the clip there is no longer the one you listed. Prefer `clips.delete`'s batch form (`clips: [...]`) over repeated single deletes. All writes go through the arrangement grid's own code (the S key, Delete key, edge-resize drag, vertical drag and the *Move to track* menu share their bodies with these tools) and honour the read-only latch.
+
+#### `clips.list`
+*read.* The arrangement: per track and lane, every clip with its address (track, lane, index) and its asset, kind (audio | midi | automation), timeline position/length/end in samples, source trim (`cut` = source samples skipped at the start, `pre_pad` = silence prepended, `play_len` = bounded length or null = open to the source end), gain, fades, color and whether the clip is GUI-selected. Optional `track` / `lane` filters. Addresses are table indices — re-list after any write that names a shift. Read-only.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `lane` | integer | no | only this 0-based lane (needs track) |
+| `track` | integer | no | only this 0-based track |
+
+#### `clips.move`
+*write.* Move one clip through the grid's own seams: a new start (`position` | `seconds` | `bar`), another lane (`to_lane`) and/or another track (`to_track`). All inputs validated BEFORE any is applied. Overlaps are allowed (additive; same-lane overlaps crossfade). A lane/track move re-appends the clip at the END of the destination lane, so the ack names its NEW address — and later clips of the source lane shift down by one. Echoes the observed row, its crossfades, and the status line.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `bar` | integer | no | new clip start = the start of this 1-based bar (alternative to position) |
+| `expect_asset` | integer | no | optional stale guard: refuse unless the clip there still places this asset id |
+| `expect_pos` | integer | no | optional stale guard: refuse unless the clip there still starts at this sample |
+| `index` | integer | yes | 0-based clip index within the lane, as clips.list returned it — SHIFTS after a delete/split/move |
+| `lane` | integer | yes | 0-based lane index within the track (0 = the track itself, 1.. = child lanes) |
+| `position` | integer | no | new clip start in engine samples (>= 0) |
+| `seconds` | number | no | new clip start in seconds (alternative to position) |
+| `to_lane` | integer | no | destination lane: 0..lane-count of the destination track; == lane count appends a NEW child lane ('new child lane'). Default = keep the lane slot |
+| `to_track` | integer | no | move the clip to this 0-based track (the 'Move to track' menu / vertical drag) |
+| `track` | integer | yes | 0-based track index (clips.list) |
+
+#### `clips.split`
+*write.* Split one clip in two at a timeline sample (the S key's body, v120 semantics): the left half keeps the clip's index and its fade-in, the right half is inserted at index+1 (every later clip of the lane shifts by one) and keeps the fade-out. Works on audio and MIDI clips. Refused when the cut is not strictly inside the clip. The ack names BOTH halves' observed rows. Clears the GUI selection (its ids shift).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `bar` | integer | no | cut at the start of this 1-based bar (alternative to position) |
+| `expect_asset` | integer | no | optional stale guard: refuse unless the clip there still places this asset id |
+| `expect_pos` | integer | no | optional stale guard: refuse unless the clip there still starts at this sample |
+| `index` | integer | yes | 0-based clip index within the lane, as clips.list returned it — SHIFTS after a delete/split/move |
+| `lane` | integer | yes | 0-based lane index within the track (0 = the track itself, 1.. = child lanes) |
+| `position` | integer | no | cut point in engine samples; must lie STRICTLY inside the clip (default = the playhead, the S key's rule) |
+| `seconds` | number | no | cut point in seconds (alternative to position) |
+| `track` | integer | yes | 0-based track index (clips.list) |
+
+#### `clips.delete`
+*write.* Remove clips from the arrangement (the Delete key's body; the assets STAY in the rack). One clip by flat `track`/`lane`/`index`, or several via `clips` — all validated first, then removed against one consistent listing (a bad or stale address removes NOTHING). Later clips of each lane shift down; the ack returns the affected lanes' fresh rows. Clears the GUI selection. Destructive (replaces/overwrites state).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `clips` | array | no | batch form: several addresses {track, lane, index[, expect_asset, expect_pos]} resolved against the SAME listing and removed together (use this instead of N calls — single deletes shift indices). Alternative to the flat track/lane/index |
+| `expect_asset` | integer | no | optional stale guard: refuse unless the clip there still places this asset id |
+| `expect_pos` | integer | no | optional stale guard: refuse unless the clip there still starts at this sample |
+| `index` | integer | no | 0-based clip index within the lane, as clips.list returned it — SHIFTS after a delete/split/move |
+| `lane` | integer | no | 0-based lane index within the track (0 = the track itself, 1.. = child lanes) |
+| `track` | integer | no | 0-based track index (clips.list) |
+
+#### `clips.trim`
+*write.* Trim one clip's edges through the edge-resize drag's own math: `start` (new left edge) and/or `end` (new right edge), absolute timeline samples, at least one. The asset itself is never touched. The index does not change. Edges the grid would clamp (e.g. a MIDI clip's left edge past its source origin) are clamped identically and the ack says `clamped`. Echoes the observed row.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `end` | integer | no | new RIGHT edge: absolute timeline sample (play_len; past the source end pads silence — the right-edge drag) |
+| `expect_asset` | integer | no | optional stale guard: refuse unless the clip there still places this asset id |
+| `expect_pos` | integer | no | optional stale guard: refuse unless the clip there still starts at this sample |
+| `index` | integer | yes | 0-based clip index within the lane, as clips.list returned it — SHIFTS after a delete/split/move |
+| `lane` | integer | yes | 0-based lane index within the track (0 = the track itself, 1.. = child lanes) |
+| `start` | integer | no | new LEFT edge: absolute timeline sample (moves pos, eats/reveals source via cut, or prepends silence via pre_pad — the left-edge drag). MIDI/automation clips cannot reach left of their own source start |
+| `track` | integer | yes | 0-based track index (clips.list) |
+
+> **Track add / remove / rename are not tools:** there is no GUI seam to mirror. The track count is the persisted setting `n_tracks` (change it with `settings.set`), and tracks carry no names — the UI paints *Track N*. A new child lane is made by moving a clip to `to_lane` = the destination's lane count (`clips.move`). Lane removal is hand-only for now.
+
 > **Not yet reachable over MCP** (tracked on the board as follow-up slices):
-> arrangement clip list / move / split / delete, track add / remove / rename,
-> export / render, automation lanes, the MIDI-bindings table. There is no
-> `project.new` because the GUI has no *New* button to mirror.
+> export / render, automation lanes, the MIDI-bindings table, child-lane
+> removal. There is no `project.new` because the GUI has no *New* button to
+> mirror, and no track add / remove / rename (see `clips.*`).
+
 
 ## Troubleshooting
 
