@@ -10043,11 +10043,24 @@ impl App {
         {
             return false; // any job in flight for this path (fp verdict moot under a scan)
         }
-        if self
+        if let Some(j) = self
             .rack_index_jobs
-            .iter()
-            .any(|j| j.path == path && j.kind == kind)
+            .iter_mut()
+            .find(|j| j.path == path && j.kind == kind)
         {
+            // v288 (Windows parity, card t_907605f6): an EXPLICIT echo must
+            // never be swallowed by dedup. A quiet scan (the boot/tick
+            // `Live` seed, an MCP `None` kick) already walking this path
+            // would land silently for an unchanged folder, and the user's
+            // refresh/add/import echo never came (v76_rack_ops_echo caught
+            // it on the slower MSVC runner: status stuck, zero jobs). The
+            // in-flight walk is the SAME walk — upgrade its landing echo to
+            // the explicit one instead of starting a second.
+            if !matches!(echo, RackIndexEcho::None | RackIndexEcho::Live)
+                && matches!(j.echo, RackIndexEcho::None | RackIndexEcho::Live)
+            {
+                j.echo = echo;
+            }
             return false; // already indexing this exact path (same kind)
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -89390,6 +89403,36 @@ mod tests {
             "the inherited echo lands: {:?}",
             app.status
         );
+    }
+
+    /// Windows-parity race (CI run 48051073747): an explicit refresh that
+    /// lands while a QUIET scan of the same folder is already in flight
+    /// must still echo — the dedup upgrades the in-flight job's landing
+    /// echo instead of swallowing the request. RED without the upgrade:
+    /// the quiet job lands an unchanged listing silently, no echo ever.
+    #[test]
+    fn v288_explicit_echo_upgrades_inflight_quiet_scan() {
+        let (mut app, ctx, lib) = v288_rig("v288upg");
+        assert!(app.rack_index_start(0, crate::assets::IndexKind::Scan, RackIndexEcho::Live));
+        assert_eq!(v288_scan_jobs(&app, &lib), 1);
+        app.status = "sentinel".into();
+        let started =
+            app.rack_index_start(0, crate::assets::IndexKind::Scan, RackIndexEcho::Scanned);
+        assert!(!started, "same-kind dedup: no second walk");
+        assert_eq!(v288_scan_jobs(&app, &lib), 1, "still ONE job");
+        v288_release(&mut app, &ctx);
+        assert!(
+            app.status.starts_with("scanned"),
+            "the explicit echo rode the in-flight walk: {:?}",
+            app.status
+        );
+        // A quiet request never DOWNGRADES an explicit echo.
+        crate::assets::RACK_WORKER_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(app.rack_index_start(0, crate::assets::IndexKind::Scan, RackIndexEcho::Scanned));
+        app.rack_index_start(0, crate::assets::IndexKind::Scan, RackIndexEcho::Live);
+        app.status = "sentinel".into();
+        v288_release(&mut app, &ctx);
+        assert!(app.status.starts_with("scanned"), "{:?}", app.status);
     }
 
     /// Source law (class fix, not site fix): none of the write sites may
