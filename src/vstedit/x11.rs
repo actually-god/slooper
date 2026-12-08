@@ -591,6 +591,42 @@ unsafe fn container_painted(d: *mut Display, win: XWindow) -> bool {
     hit
 }
 
+/// v287 (card t_ac31c384): server-side CONTENT pixel count of a window —
+/// grid-sampled pixels that are neither the sentinel background nor black.
+/// The Verify flag counts a merely-mapped sized child as `painted`, which
+/// is exactly the blue-sentinel failure class (a JUCE child that maps but
+/// never draws); this census is the honest "did the plugin draw"
+/// measurement and the rig for the failure-class pin. Child windows are
+/// composited into the parent's image by the server, so the container
+/// alone is enough.
+pub(crate) unsafe fn content_pixels(d: *mut Display, win: XWindow, w: u32, h: u32) -> u64 {
+    const ALL_PLANES: u64 = !0u64;
+    const Z_PIXMAP: c_int = 2;
+    if !is_viewable(d, win) || w == 0 || h == 0 {
+        return 0;
+    }
+    let img = XGetImage(d, win, 0, 0, w, h, ALL_PLANES, Z_PIXMAP);
+    if img.is_null() {
+        return 0;
+    }
+    let mut content = 0u64;
+    let step = 7;
+    let mut y = 0;
+    while y < h as i32 {
+        let mut x = 0;
+        while x < w as i32 {
+            let p = XGetPixel(img, x, y);
+            if p != CONTAINER_BG && p != 0 {
+                content += 1;
+            }
+            x += step;
+        }
+        y += step;
+    }
+    XDestroyImage(img);
+    content
+}
+
 /// Query the plugin's preferred editor size via `effEditGetRect`.
 pub fn edit_rect(handle: &Vst2Handle) -> Option<(i32, i32)> {
     let mut rect: *mut ERect = ptr::null_mut();
@@ -2719,6 +2755,10 @@ thread_local! {
 /// thread (`App::update`) — these editors live and die there (main-thread
 /// gui requirement, see [`open_clap_editor`]). Free no-op when none exist.
 pub(crate) fn pump_clap_editors() {
+    // v287 (card t_ac31c384): the host event-loop services (timer-support /
+    // posix-fd / request_callback) run on the SAME thread as the editor
+    // state machines — the plugin main thread — every pump tick.
+    crate::claphost::pump_services();
     REG4.with(|reg| {
         let mut eds = reg.borrow_mut();
         for e in eds.iter_mut() {
@@ -4177,5 +4217,78 @@ mod tests {
             "real CLAP editor never painted (open_failed={failed})"
         );
         assert!(w >= 64 && h >= 48, "painted editor had no size: {w}x{h}");
+    }
+
+    /// v287 (card t_ac31c384): the LIVE-DESKTOP failure class — a JUCE
+    /// CLAP editor whose child window MAPS but never DRAWS (blue sentinel
+    /// / black band forever). The v259 pin above stayed green over exactly
+    /// this state because `painted` is satisfied by a merely-mapped sized
+    /// child (`child_live`); THIS pin censuses server-side pixels and
+    /// demands real content. RED pre-fix (0 content px on this boot),
+    /// green post-fix (the JUCE message loop is pumped).
+    /// Acquisition: ~/.clap/CHOWTapeModel.clap, env-opt-in like v259.
+    #[test]
+    #[ignore = "slow-tier: dlopen+desktop"]
+    fn v287_real_clap_editor_paints_content() {
+        if !x11_available() {
+            eprintln!("skip: no X display");
+            return;
+        }
+        let path = match std::env::var_os("SLOOPER_CLAP_REAL_TEST") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => {
+                eprintln!("skip: SLOOPER_CLAP_REAL_TEST unset (opt-in evidence pin)");
+                return;
+            }
+        };
+        if !path.is_file() {
+            eprintln!("skip: no CLAP at {}", path.display());
+            return;
+        }
+        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::Clap, 48_000, None)
+            .expect("clap loads");
+        let entry = load.entry;
+        if !entry.has_editor() {
+            eprintln!("skip: plugin reports no embeddable gui");
+            return;
+        }
+        let mut win = entry
+            .open_clap_editor(48_000, entry.name())
+            .expect("gui-bearing CLAP opens an editor");
+        let d = unsafe { XOpenDisplay(std::ptr::null()) };
+        assert!(!d.is_null(), "no X display for the census");
+        let (mut cw, mut ch) = (0u64, 0u64);
+        for _ in 0..240 {
+            pump_clap_editors();
+            let (w, h) = (win.width() as u32, win.height() as u32);
+            cw = unsafe { content_pixels(d, win.xid(), w, h) };
+            ch = unsafe { content_pixels(d, win.xid(), 24, 24) };
+            if cw > 500 || ch > 100 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (w, h) = (win.width(), win.height());
+        eprintln!(
+            "[v287-pin] census content={cw} (corner24={ch}) painted={} failed={} size={w}x{h}",
+            win.painted(),
+            win.open_failed()
+        );
+        win.close();
+        for _ in 0..40 {
+            pump_clap_editors();
+            if win.is_closed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        unsafe { XCloseDisplay(d) };
+        assert!(
+            cw > 500 || ch > 100,
+            "CLAP editor mapped but never DREW content (blue-sentinel class): \
+             content={cw} corner24={ch} painted_flag={} (the flag lies — \
+             a mapped child satisfies it)",
+            win.painted()
+        );
     }
 }

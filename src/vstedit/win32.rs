@@ -2659,6 +2659,10 @@ thread_local! {
 /// Drive every live CLAP editor once (see the X twin for the full
 /// contract). MAIN THREAD ONLY — REG4 is main-thread owned there too.
 pub(crate) fn pump_clap_editors() {
+    // v287 (card t_ac31c384): the host event-loop services (timer-support /
+    // posix-fd / request_callback) run on the SAME thread as the editor
+    // state machines — the plugin main thread — every pump tick.
+    crate::claphost::pump_services();
     REG4.with(|reg| {
         let mut eds = reg.borrow_mut();
         for e in eds.iter_mut() {
