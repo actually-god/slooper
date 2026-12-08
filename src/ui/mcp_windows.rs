@@ -370,8 +370,12 @@ fn list(app: &mut App, _args: &Value) -> ToolResult {
 }
 
 const OPEN_DESC: &str = "Open a window by id. Primaries (rack/binds/monitor/\
-                         mixer) and drums/master/chain:<track>/synth:<track>/\
-                         synths:<track> always; roll with optional {asset} (MIDI \
+                         mixer) and drums/master/chain:<track>/synths:<track> \
+                         always; synth:<track> opens the slider window ONLY for \
+                         a bound script synth (unbound = not_found naming the \
+                         ♪ picker — instruments bind outside chain.*; \
+                         hosted-plugin = wrong_kind — its own editor is the \
+                         surface); roll with optional {asset} (MIDI \
                          asset id — absent = fresh pattern); auto with optional \
                          {asset} (automation asset); params ONLY by target id \
                          (params:synth:<track> or params:chain:<track>:<row>, \
@@ -446,6 +450,35 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
             commit(app, format!("FX chain opened for track {}", t + 1));
         }
         DynKind::Synth(t) => {
+            // v285 (card t_48258de1): the slider window exists only for a
+            // BOUND SCRIPT synth — mirror the GUI's own contract (the ♪
+            // button gates on a live instance and routes hosted plugins to
+            // their OWN window; the draw-path guards self-park everything
+            // else, so an unvalidated open used to ack a phantom the
+            // roster would never show). Refuse at the door, pre-state.
+            let hosted = app
+                .track_synth[t]
+                .as_deref()
+                .is_some_and(|s| vst_synth_decode(s).is_some());
+            if hosted {
+                return Err(ToolError::wrong_kind(format!(
+                    "track {}'s instrument is a hosted plugin — its OWN window \
+                     is the parameter surface; windows.open never spawns plugin \
+                     editors (the GUI ♪ button opens it; live editors appear in \
+                     windows.editors and retire via windows.close vst:{})",
+                    t + 1,
+                    t
+                )));
+            }
+            if app.track_synth_inst[t].is_none() {
+                return Err(ToolError::not_found(format!(
+                    "track {} has no instrument bound — open the ♪ synth \
+                     picker (id synths:{}) to bind one; instruments bind \
+                     outside chain.* (chain rows are FX)",
+                    t + 1,
+                    t
+                )));
+            }
             app.synth_win = Some(t);
             commit(app, format!("synth editor opened for track {}", t + 1));
         }
@@ -492,6 +525,8 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
                 }
             };
             app.open_auto_editor(asset);
+            // (the GUI seam set its own status echo — v285 made the Auto
+            // seam keep the Roll seam's contract)
             app.side_dirty = true;
             app.save_config();
         }
@@ -1312,7 +1347,11 @@ mod tests {
         // Config::default) are part of the honest baseline.
         let mut app = headless_app("v111keys");
         sc(&mut app, "windows.open", json!({"id": "chain:0"}));
-        sc(&mut app, "windows.open", json!({"id": "synth:1"}));
+        // v285 retarget (mirror rule): an unbound-track synth open is now
+        // a typed refusal at the seam — sc() would panic on it; expect the
+        // error here and keep the roster wall below.
+        let (skind, smsg) = err(&mut app, "windows.open", json!({"id": "synth:1"}));
+        assert_eq!(skind, "not_found", "{smsg}");
         sc(&mut app, "windows.open", json!({"id": "drums"}));
         let ctx = egui::Context::default();
         tick(&mut app, &ctx);
@@ -1324,10 +1363,11 @@ mod tests {
             .collect();
         dyn_ids.sort_unstable();
         assert_eq!(dyn_ids, ["chain:0", "drums", "master"]);
-        // An open that cannot DRAW (empty-track synth editor self-parks —
-        // the v35 guard) never registers: the roster shows windows that
-        // actually exist, never phantom entries.
-        assert!(!dyn_ids.contains(&"synth:1"), "non-drawable window registered anyway");
+        // The refused synth open never registers either — the v35
+        // self-park guard (empty-track synth editor cannot DRAW) is the
+        // SECOND wall behind the v285 seam refusal: the roster shows
+        // windows that actually exist, never phantom entries.
+        assert!(!dyn_ids.contains(&"synth:1"), "refused open registered anyway");
         for id in dyn_ids {
             let idx = win_slot(&app, id).unwrap_or_else(|| panic!("{id} must resolve"));
             assert_eq!(win_id(&app, idx), id, "id round-trips through win_slot");
@@ -1340,6 +1380,10 @@ mod tests {
         // Every dynamic kind maps 1:1 onto the field the mouse writes.
         sc(&mut app, "windows.open", json!({"id": "chain:2"}));
         assert_eq!(app.fx_window, Some(2));
+        // v285 retarget (mirror rule): synth:<track> opens only for a
+        // bound script synth — bind through the GUI seam first, then the
+        // 1:1 field mapping holds (the unbound refusal is v285's own pin).
+        app.mcp05_set_track_synth(1, "piano");
         sc(&mut app, "windows.open", json!({"id": "synth:1"}));
         assert_eq!(app.synth_win, Some(1));
         sc(&mut app, "windows.open", json!({"id": "synths:0"}));
@@ -1365,6 +1409,180 @@ mod tests {
             let (kind, msg) = err(&mut app, "windows.open", json!({"id": "roll", "asset": 99998}));
             assert_eq!(kind, "not_found", "{msg}");
         }
+    }
+
+    // ── v285 (card t_48258de1): the window-ACK contract — an open that
+    // cannot happen is a typed error, a close of a phantom is structured,
+    // and every ack's status is ITS OWN (observed-then-ack, docs/MCP.md
+    // § Conventions). The sweep's three violations, pinned.
+
+    #[test]
+    fn v285_mcp_windows_open_unbound_synth_is_typed_error() {
+        let mut app = headless_app("v285unbound");
+        // The sweep's exact shape: phantom opens on tracks with no binding
+        // (the roster was always honest — they never register — but the
+        // ack claimed open:true, so an agent following the docs believed
+        // an editor was open). Refusal must be typed AND total.
+        for t in [1usize, 2, 5] {
+            let r = resp(&mut app, "windows.open", json!({"id": format!("synth:{t}")}));
+            let res = &r["result"];
+            assert_eq!(
+                res["isError"],
+                json!(true),
+                "synth:{t} on an unbound track must be a typed error, got: {res}"
+            );
+            let sc = &res["structuredContent"];
+            assert_eq!(sc["error"], json!("not_found"), "unbound synth is not_found: {sc}");
+            let msg = res["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                msg.contains('\u{266a}') && msg.contains("synth picker"),
+                "message names the ♪ synth picker binding path: {msg}"
+            );
+            assert!(
+                msg.contains("outside chain.*"),
+                "message names where instruments DO bind: {msg}"
+            );
+            assert_eq!(app.synth_win, None, "refusal is total — no phantom field set");
+        }
+        // The roster stays honest (it always did — the ack was the lie).
+        let l = wins(&mut app);
+        assert!(!l.iter().any(|w| w["id"] == "synth:1"));
+        // AC-2 sequence: after the refused phantom open, close is still
+        // structured — no half-registered state can make it echo null.
+        let (kind, _) = err(&mut app, "windows.close", json!({"id": "synth:1"}));
+        assert_eq!(kind, "not_found");
+        // The binding path the message names still opens: the browser IS
+        // the picker — never gated.
+        let ack = sc(&mut app, "windows.open", json!({"id": "synths:1"}));
+        assert_eq!(ack["window"]["open"], true, "synths browser is not gated");
+        assert_eq!(app.synth_pick, Some(1));
+    }
+
+    #[test]
+    fn v285_mcp_windows_open_vst_synth_is_wrong_kind() {
+        let mut app = headless_app("v285vst");
+        // Sibling of the same class: a track bound to a HOSTED plugin.
+        // Stem-only = the state an async VST bind leaves (the instance
+        // lands via poll_vst_opens): the gate must refuse BEFORE any
+        // instance exists — the GUI's own ♪ button also refuses these
+        // (it routes hosted plugins to toggle_synth_gui, never synth_win;
+        // the draw-path Vst guard self-parks the window). Poked directly:
+        // the gate reads exactly this stem-only state.
+        app.track_synth[0] = Some("vst3:/nonexistent/Synth.vst3".to_string());
+        let r = resp(&mut app, "windows.open", json!({"id": "synth:0"}));
+        let res = &r["result"];
+        assert_eq!(
+            res["isError"],
+            json!(true),
+            "a hosted-plugin track must not phantom-ack, got: {res}"
+        );
+        assert_eq!(
+            res["structuredContent"]["error"],
+            json!("wrong_kind"),
+            "hosted plugin is wrong_kind (its own window is the surface)"
+        );
+        let msg = res["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("windows.editors"),
+            "message points at the editor surface: {msg}"
+        );
+        assert!(msg.contains("vst:0"), "message names the editor id: {msg}");
+        assert_eq!(app.synth_win, None, "refusal is total");
+    }
+
+    #[test]
+    fn v285_mcp_windows_open_bound_synth_roundtrip() {
+        let mut app = headless_app("v285bound");
+        let ctx = egui::Context::default();
+        // The positive path the v285 gate must PRESERVE (wall — green
+        // pre-fix by design: bound tracks never hit the refusal): a bound
+        // script synth opens, acks open:true, registers on the next drawn
+        // frame (observed-then-ack), and closes cleanly.
+        app.mcp05_set_track_synth(1, "piano");
+        assert!(
+            app.track_synth_inst[1].is_some(),
+            "the bind seam lands the script instance synchronously"
+        );
+        let ack = sc(&mut app, "windows.open", json!({"id": "synth:1"}));
+        assert_eq!(ack["window"]["open"], true, "bound script synth acks open");
+        assert!(
+            ack["status"].as_str().unwrap_or("").contains("synth editor opened"),
+            "status echo: {}",
+            ack["status"]
+        );
+        assert_eq!(app.synth_win, Some(1));
+        tick(&mut app, &ctx);
+        let l = wins(&mut app);
+        assert_eq!(
+            find(&l, "synth:1")["open"],
+            true,
+            "the roster shows the real window after the frame"
+        );
+        let ack = sc(&mut app, "windows.close", json!({"id": "synth:1"}));
+        assert_eq!(ack["window"]["open"], false, "close echoes the closed state");
+        assert_eq!(app.synth_win, None);
+    }
+
+    #[test]
+    fn v285_mcp_windows_close_phantom_is_structured_not_found() {
+        let mut app = headless_app("v285close");
+        // AC-2 WALL (green pre-fix by design, v269 precedent): the swept
+        // build's close of a phantom id was live-verified ALREADY
+        // structured (card comment 1691 — the filed "structuredContent
+        // null" did not reproduce on the live socket; the sweep evidence
+        // records no close call at all). This locks the contract so no
+        // refactor can regress it to null or an Ok ack.
+        let (kind, msg) = err(&mut app, "windows.close", json!({"id": "synth:1"}));
+        assert_eq!(kind, "not_found", "phantom dynamic close is structured: {msg}");
+        assert!(msg.contains("synth:1"), "message names the id: {msg}");
+        let (kind, _) = err(&mut app, "windows.close", json!({"id": "chain:9"}));
+        assert_eq!(kind, "not_found", "parseable never-opened id: same class");
+        let l = wins(&mut app);
+        assert!(!l.iter().any(|w| w["id"] == "synth:1"), "roster never invented it");
+    }
+
+    #[test]
+    fn v285_mcp_windows_open_auto_ack_describes_automation() {
+        let mut app = headless_app("v285auto");
+        let ctx = egui::Context::default();
+        // The sweep's exact order: open roll, close roll, open auto. The
+        // Auto seam set NO status pre-v285, so the ack relayed whatever
+        // the previous action left — in this order the CLOSE's echo
+        // ("window ♫ Piano roll closed"; the filed transcript saw the
+        // roll's OPEN status because their roll-close took another path).
+        // The ack's status must describe the AUTOMATION window: the Auto
+        // seam sets it like the Roll seam's GUI contract.
+        sc(&mut app, "windows.open", json!({"id": "roll"}));
+        tick(&mut app, &ctx); // registration pass — the roster only knows drawn windows
+        let roll_status = app.status.clone();
+        assert!(roll_status.contains("piano roll"), "roll seam echo: {roll_status}");
+        sc(&mut app, "windows.close", json!({"id": "roll"}));
+        let ack = sc(&mut app, "windows.open", json!({"id": "auto"}));
+        let status = ack["status"].as_str().unwrap_or("");
+        assert!(
+            status.contains("automation"),
+            "auto ack status describes automation, not a foreign echo: {status}"
+        );
+        assert!(
+            !status.contains("piano roll") && !status.contains("Piano roll"),
+            "no roll echo: {status}"
+        );
+        assert!(
+            status.contains("fresh curve"),
+            "fresh-curve wording mirrors the roll seam: {status}"
+        );
+        assert!(app.auto_edit.is_some(), "the auto seam opened a fresh curve");
+        // Reopen after close: still automation wording, never the close echo.
+        // (tick first: the roster only knows DRAWN windows — close of an
+        // opened-but-never-drawn id is the honest "never opened" refusal.)
+        tick(&mut app, &ctx);
+        sc(&mut app, "windows.close", json!({"id": "auto"}));
+        let ack = sc(&mut app, "windows.open", json!({"id": "auto"}));
+        assert!(
+            ack["status"].as_str().unwrap_or("").contains("automation"),
+            "reopen echo: {}",
+            ack["status"]
+        );
     }
 
     // ── R12: the read-only latch covers this family ───────────────────────
