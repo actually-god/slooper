@@ -8,7 +8,7 @@ key map, drum kits, MIDI patterns, the transport (play / stop / seek / tempo)
 and project save / load. It is off by default — no socket is
 opened until you tick it in Settings.
 
-The registry today exposes **55 tools**; every one is documented below,
+The registry today exposes **64 tools**; every one is documented below,
 generated from the live registry itself.
 
 ## Enable it
@@ -646,10 +646,99 @@ Clips are addressed `(track, lane, index)` — all 0-based, `index` = the clip's
 
 > **Track add / remove / rename are not tools:** there is no GUI seam to mirror. The track count is the persisted setting `n_tracks` (change it with `settings.set`), and tracks carry no names — the UI paints *Track N*. A new child lane is made by moving a clip to `to_lane` = the destination's lane count (`clips.move`). Lane removal is hand-only for now.
 
-> **Not yet reachable over MCP** (tracked on the board as follow-up slices):
-> export / render, automation lanes, the MIDI-bindings table, child-lane
-> removal. There is no `project.new` because the GUI has no *New* button to
-> mirror, and no track add / remove / rename (see `clips.*`).
+### export.* — render audio to disk
+
+Rendering is **asynchronous**: `export.render` validates everything, starts the same worker the EXPORT window's *Export* button starts, and answers at once with `state: "rendering"` and a job id. Poll `export.status` until `state` is `done` (`ok`, the worker's result line — what, where, how long — and, for a single file, the observed size in bytes). One render at a time: a second `export.render` while one runs is `busy`. Existing destination files are refused unless `overwrite:true`. An export started from the GUI shows up in `export.status` too (one seam).
+
+#### `export.render`
+*write.* Render audio to disk through the EXPORT window's own seam. `scope`: “whole” (default — every sounding track, lanes, mixer, effects and the master chain, one file), “track” (needs `track`, 0-based: that track alone, no master chain), “tracks” (every track that has clips, ONE FILE EACH named track-<N>.<ext> in the folder `path`), “selection” (needs `clips`: [{track,lane,index}] addresses from clips.list — the grid selection becomes exactly them). `format`: wav (default) | flac | mp3 | ogg (mp3/ogg need ffmpeg on PATH). `path`: destination file (the extension is added/corrected for the format) or, for scope tracks, the folder; omitted = the project's folder under the projects dir. ASYNC: returns immediately with state “rendering” and a job id — poll export.status for the result. Refuses an existing destination unless `overwrite:true`, and refuses while another render runs (busy).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `clips` | array | no | scope=selection: clip addresses (clips.list) to render; replaces the grid selection |
+| `format` | string | no | output format (default wav) (wav \| flac \| mp3 \| ogg) |
+| `overwrite` | boolean | no | allow replacing existing destination file(s) (default false) |
+| `path` | string | no | destination file, or the destination FOLDER for scope=tracks |
+| `scope` | string | no | what to render (default whole) (whole \| track \| tracks \| selection) |
+| `track` | integer | no | 0-based track for scope=track (also becomes the GUI's selected track, like the Track N radio) |
+
+#### `export.status`
+*read.* Poll the newest export job: state idle (nothing started yet) | rendering | done. `done` carries `ok`, the worker's own result line (what / where / how long, or the error) and, for a single-file export, the observed file size in bytes. The job id grows with every export (GUI button or export.render), so compare it with the id export.render returned. Read-only.
+
+No arguments.
+
+### automation.* — automation lanes and write-automation
+
+A lane is a `.slauto` asset (target + length + nodes) placed on a track as a clip; move / split / trim / delete the clip with `clips.*`, drop the asset with `assets.remove`. Node value `v` is in the target's native unit (volume 0..2 linear, gain 0..3.162 linear, pan -1..1, mute 0..1, tempo 20..300 bpm, plugin params normalized 0..1) — out-of-range is refused, not clamped. `automation.write` and `automation.record` run the automation manager's own save / strip bodies.
+
+#### `automation.list`
+*read.* Every automation asset (`.slauto` lane): id, name, target id + human label, length, node count and WHERE it is placed (clip addresses track/lane/index/position). Also the write-automation recorders: which tracks are armed and how many controls each has captured so far. Read-only.
+
+No arguments.
+
+#### `automation.get`
+*read.* One automation asset in full: target, length, and every node {t samples, v native unit, c curvature} plus the unit range of its target and its clip placements. Read-only.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `asset` | integer | yes | automation asset id (automation.list) |
+
+#### `automation.write`
+*write.* Write an automation curve through the manager's own save bodies. With `asset`: OVERWRITE that automation asset in place (curve + its .slauto file; `target` optional, defaults to the asset's own). Without: create a NEW asset (`name`, `target` and `track` required) and place it as a clip on `track` at `position` | `seconds` | `bar` (default: the playhead, snapped). `nodes`: [{t samples, v native unit, c curvature -1..1 optional}] (>= 2, strictly increasing t within 0..length). `target`: track.vol | track.gain | track.pan | track.mute | master.vol | master.tempo | synth:<param> | fx:<row>:<param>; node values must sit inside the target's range (vol 0..2, gain 0..3.162, pan -1..1, mute 0..1, tempo 20..300, plugin params 0..1). Length: `len_samples` | `len_seconds` | `len_bars`. Everything is validated BEFORE anything is written; the ack is the asset re-read from the table.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `asset` | integer | no | overwrite this automation asset (omit to create a new one) |
+| `bar` | integer | no | new clip start = this 1-based bar (alternative to position) |
+| `len_bars` | number | no | curve length in bars of the metronome grid (alternative) |
+| `len_samples` | integer | no | curve length in samples |
+| `len_seconds` | number | no | curve length in seconds (alternative) |
+| `name` | string | no | new asset name (file stem; required when creating) |
+| `nodes` | array | yes | curve nodes, t strictly increasing |
+| `position` | integer | no | new clip start in samples (default: playhead, snapped) |
+| `seconds` | number | no | new clip start in seconds (alternative to position) |
+| `target` | string | no | automation target id (required when creating) |
+| `track` | integer | no | 0-based track the new clip is placed on (required when creating) |
+
+#### `automation.record`
+*write.* Arm / stop write-automation recording on one track (the strip's `auto` source: set `armed` true | false). Arming starts the transport; every core mixer control moved while armed (mixer.set vol / gain / pan / mute, the master controls, GUI) is captured, and STOPPING bounces each moved control into its own automation asset + clip at the take's start — the ack names the new asset ids. Set semantics: arming an armed track or stopping an idle one is a no-op that says so. Stopping leaves the transport running (transport.set to stop it).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `armed` | boolean | yes | true = arm (starts the transport), false = stop + bounce |
+| `track` | integer | yes | 0-based track |
+
+### bindings.* — the MIDI-bindings table
+
+Rows are addressed by **slot** — the index in the action table, which is position-persistent (actions are only ever appended), so a slot is a stable id. `bindings.set` is the MIDI-learn commit without the learning: it runs the learn arm's own body (store, drop the knob calibration, persist, republish the realtime bound-message set, echo). Several actions may share one message (as in the GUI); the ack lists them as `also_fires`.
+
+#### `bindings.list`
+*read.* The MIDI-bindings table (Settings → MIDI BINDINGS): one row per bindable action with its `slot` (the stable index in the action table — the id bindings.set / bindings.remove take), the action label, whether it is `continuous` (a knob action that owns its whole message axis) and its binding {type NOTE|CC|PC, channel 1..16, number 0..127, label} or null. Optional `bound_only:true` lists just the bound rows. Read-only.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `bound_only` | boolean | no | only rows that currently have a binding |
+
+#### `bindings.set`
+*write.* Bind a controller message to an action slot — the MIDI-learn commit without the learning: `slot` (bindings.list), `type` NOTE | CC | PC, `channel` 1..16, `number` 0..127 (note / controller / program). Replaces the slot's previous binding and its knob calibration, persists to the config, republishes the realtime bound-message set. The ack is the row re-read from the table plus `also_fires`: other slots that share the same message (allowed, as in the GUI).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `channel` | integer | yes | MIDI channel 1..16 |
+| `number` | integer | yes | note / controller / program number 0..127 |
+| `slot` | integer | yes | action slot (bindings.list) |
+| `type` | string | yes | message kind (NOTE \| CC \| PC) |
+
+#### `bindings.remove`
+*write.* Clear the MIDI binding of one action slot (the table cell's Delete). A slot that has no binding is a no-op that says so. Persists to the config; the ack is the row re-read from the table. Destructive (replaces/overwrites state).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `slot` | integer | yes | action slot (bindings.list) |
+
+> **Not yet reachable over MCP:** child-lane removal. There is no
+> `project.new` because the GUI has no *New* button to mirror, and no track
+> add / remove / rename (see `clips.*`).
 
 
 ## Troubleshooting
