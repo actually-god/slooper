@@ -27,6 +27,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   the full-project export runs the master chain while stems stay
   per-track.
 
+- **Pitch curves draw smarter.** A stroke on a note now commits as a *smart
+  fit*: the fewest points that stay within 4 cents of what you drew, each
+  with its own curvature. The roll's top row has a **draw mode** switch —
+  **continuous** (the default) or **simple** (the whole stroke becomes one
+  segment). Select a curve point and a **curve type** strip (straight /
+  settle / rush) appears at the bottom; the **wheel over the point** bends
+  its amount, in the automation manager's nodes too. Details:
+  [docs/SAMPLER-PITCH.md](docs/SAMPLER-PITCH.md).
+
 - **CLAP plugins open their own windows.** A CLAP that ships an editor
   (`clap.gui`) now gets its real plugin window exactly like a VST3 —
   identity in the title, open/close/raise, resize within the plugin's
@@ -35,7 +44,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   parameter window stays as the honest fallback for CLAPs that carry no
   GUI (or whose window fails the paint deadline), and its wording now
   says which case you are in. (Earlier releases hosted CLAP window-less
-  by design; this release amends that deliberately.)
+  by design; this release amends that deliberately.) JUCE-built CLAP editors
+  — which drive their repaints through the host's timer and file-descriptor
+  services — now draw their content instead of a blank window, and editors
+  that report `show()` wrongly after embedding are judged by what they
+  actually paint. Docs: [docs/PLUGINS.md](docs/PLUGINS.md).
 
 - **The mixer scrolls with a bar — and it moves the main GUI too.** The
   mixer's shared vertical scroll was wheel-only and invisible; the mixer
@@ -69,6 +82,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   exact same remembered setting as the old Settings ▸ "mixer follows
   tracks" checkbox (now a live mirror, with the same status-line echo
   from either surface), so nothing new needs re-learning.
+- **Route a track to several places at once.** Each mixer strip and MIX
+  column has a **Route** popup: MASTER, any other track, any mix of them (a
+  choice that would close a loop is greyed with the reason). A strip that is
+  not plain "master only" wears an **R<n>** badge, and `mixer.set route`
+  drives it over MCP. Default projects sound bit-for-bit as before.
+  Design and rules: [docs/MIXER-ROUTING.md](docs/MIXER-ROUTING.md).
+- **The mixer scroll mode is yours.** A **scroll: linked / per-strip** button
+  decides whether the strips scroll together or only the one under the
+  pointer; the choice is remembered (Settings mirrors it).
 - **The note bar itself bends.** A note carrying a drawn pitch curve now
   renders DEFORMED along that curve — the bar's body rides the curve like
   Septabee — instead of a flat rectangle under a separate squiggle; the
@@ -79,6 +101,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   auto-raises that range (bump-only — it never shrinks; re-announced to
   the plugin via RPN0 and persisted), so the art dictates audible depth
   across the full ±24-semitone curve range.
+- **Resize the velocity lane.** Drag the seam at the top of the piano roll's
+  velocity lane to give the bars more room; the height persists. The lane
+  always maps the full 0–127 range.
 - **Overlapping clips crossfade on the same lane.** Stack two samples so
   they overlap on one track's primary lane and the meeting now blends
   instead of hard-summing: the later clip fades in while the earlier
@@ -144,6 +169,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   that window now just shows what is keyed where and points at the
   mixer control.
 
+- **Hosted plugins hear the sidechain.** A VST3 with a side-chain input bus
+  and a CLAP that declares a second input port now receive the keys you pick
+  in the mixer's **SC** popup — scripts and plugins read the same rows.
+  Sidechain is listen-only: you choose sources on the receiving track, and
+  the old per-track send rows are gone (older projects migrate on load).
+  Details: [docs/SIDECHAIN.md](docs/SIDECHAIN.md).
+- **Sampler crossfade curves.** The sampler map's **xf curve** picker (linear,
+  sine, cosine, exp in, exp out, or a custom curve) shapes how neighbouring key
+  zones and velocity layers blend, with a live shape preview beside it; custom
+  curves save as named presets you can apply, rename and delete. The same
+  curve shapes a loop's seam. Details:
+  [docs/SAMPLER-XFADE.md](docs/SAMPLER-XFADE.md).
 - **Sampler sample-looping engine.** A sample asset can now carry a loop
   region — `loop` on/off plus `loop start` / `loop end` within the
   sample — stored per sample with the project. A looping voice plays to
@@ -198,6 +235,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   hovering a control dot reads its pitch on the canvas, and the release
   echoes carry the label too.
 
+- **Microtonal tuning.** **Settings ▸ Tuning** sets 1–128 equal divisions of
+  the octave and a root note; script synths, the drum kit, the sampler and
+  hosted plugins retune to match (12 is exactly the old behavior). An
+  optional notation font pack per tuning can draw its own glyphs on the key
+  labels — a font plus `pack.toml` under `edo-fonts/<name>/` in the data
+  folder.
 - **Microtonal keyboards now read.** With the octave-divisions setting
   off 12-EDO, every note label stays a standard note name on the rows
   that coincide with 12-EDO ("anchor" rows — a 24-EDO C-sharp still
@@ -216,6 +259,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   same points, peak hold included; no polyline kinks). Both modes read
   one shared display pipeline; the choice is remembered across
   restarts, and points stay the default.
+- **Where does the latency come from?** [docs/LATENCY.md](docs/LATENCY.md)
+  records a measurement of the longest live route and a ranked budget: at the
+  default quantum nearly all of it is the audio server's period, the engine
+  adds well under a millisecond, and a hosted plugin adds its own reported
+  delay. The measuring rig ships as `examples/latency_probe.rs`.
 
 ### Changed
 
@@ -256,9 +304,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   part of the paint-tier decision: an unfocused window with a live scene
   (transport, recording, or audible input — anything with moving position,
   lamps or meters) repaints at a background tier of ~20 fps, so the show
-  stays viewable across a second screen. A focused window keeps the exact
-  v251 50 fps path, and a silent idle one — focused or not — the 1 s safety
-  net: the background tier only exists while something actually moves.
+  stays viewable across a second screen. A focused window always repaints at the full
+  ~50 fps, even when quiet — only an unfocused, silent window falls back to
+  the 1 s safety net: the background tier only exists while something
+  actually moves.
 - **Deprecated key/MIDI bindings swept out of the settings.** A sweep of
   every bindable action found one dead family: the per-track volume /
   gain / pan MIDI KNOB actions — v32 had already removed their Settings
@@ -292,7 +341,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   other cost burn CPU and battery even while nothing moved. Backend
   events (transport, takes, port changes, plugin scans, exports, MCP
   calls, audition voices) now wake the frame loop the moment they land,
-  and the heartbeat drops to a 1 s safety net behind them; while
+  and the heartbeat of an unfocused, silent window drops to a 1 s safety net
+  behind them (a focused window keeps painting at ~50 fps); while
   playing, recording or auditioning the smooth ~50 fps path is exactly
   as before. Expect a cooler, quieter machine with a window that stays
   just as responsive.
@@ -491,6 +541,28 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Importing a big folder no longer freezes the window.** Adding or dropping
+  a rack folder (tens of thousands of files) used to walk the whole tree on
+  the interface thread, so the frame loop stalled and an MCP call in flight
+  could time out. The rack now indexes on a worker thread and rows appear as
+  they land; `assets.import` answers at once with `"indexing": true`. The
+  rescans that follow your own file writes (rename, move, delete, bounce,
+  merge, recording) ride the same worker, so a big rack never stalls them.
+- **Removing a plugin that is still loading no longer hangs the app.** Opening
+  a CLAP plugin and removing it from the mixer mid-load could freeze the whole
+  window until the process was killed. CLAP editors now run on one dedicated
+  plugin-GUI thread, so the remove goes through.
+- **Opening a project with plugins no longer stalls the GUI.** Restored VST
+  and CLAP chain rows load on the plugin thread (the row shows *loading* and
+  passes audio through until the plugin lands), and plugin editors are created
+  off the interface thread — the first load of a heavy plugin used to freeze
+  every window for 5–10 seconds.
+- **Hosted VST3 plugins receive pitch bend, CCs, aftertouch and program
+  change.** Only note on/off and poly pressure used to arrive, so bends and
+  the RPN 0 range announcement were silently dropped.
+- **A narrow window title ends in … instead of running under the buttons.**
+  Docked and floating titles truncate into the width left of float, –, ×
+  and the dock button.
 - **The master spectrum's axis no longer collides with the panel caption.**
   At the default docked size (and any narrower panel) the "spectrum" words
   painted on top of the rightmost frequency tick ("spectr10k"). The caption

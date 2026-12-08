@@ -14,6 +14,9 @@ and **binary VST2/VST3/CLAP plugins** loaded from the scan folders.
   the track's synth window.
 - VST2 plugins load through the vendored, host-patched `vendor/vst2` crate
   (see `VENDOR-NOTES.md`); VST3 through `vst3-host`.
+- Hosted VST3 instruments receive the full MIDI set from the track: notes,
+  poly and channel aftertouch, pitch bend, CCs (including the RPN 0 bend-range
+  announcements) and program change.
 - Instrument playback keeps the plugin PROCESSING through event-free
   blocks, so sustained notes, long pads and the plugin's own release tails
   sound fully — and StopAll/seek flush both the plugin's staging ring and
@@ -124,6 +127,10 @@ and a binding id carries the plugin id: `clap:/path/to/file.clap#com.vendor.plug
   Bus-Channel-Strip). A successful embed is kept regardless: the
   plugin's window is judged by what actually appears within the paint
   deadline, never by that one handshake answer. (card t_b71497b9.)
+- **JUCE-family CLAPs paint (v287).** The host answers the `clap.timer-support`
+  and `clap.posix-fd-support` extensions and pumps them on the CLAP GUI
+  thread, so editors that drive their repaints through those services (JUCE's
+  Linux wrapper) draw their content instead of mapping a blank window.
 - **The automatic parameter sliders are the honest fallback.** When a
   CLAP descriptor ships no embeddable GUI (or its window handshake
   refuses within the paint deadline), the parameter window opens in its

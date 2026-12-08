@@ -13,7 +13,7 @@ root `AGENTS.md` file — if your tooling requires one, point it at
   egui/eframe GUI; Linux audio over JACK (PipeWire's JACK shim or jack2),
   Windows audio over native **WASAPI** (no bridge). One crate, OS seams
   behind `paths.rs` / `audio/` / `vstedit/`; CI builds + tests both OSes.
-- 16 tracks (count is a setting) on one global, draggable playhead over a
+- up to 128 tracks (`MAX_LOOPS`; the count is a setting, default 16) on one global, draggable playhead over a
   metronome-defined bar grid; asset-rack drag & drop; additive child lanes;
   audio takes **and MIDI takes (MREC)** → asset + auto-placed clip; clip
   edge trimming (cut / silent extension); a full piano-roll editor;
@@ -319,6 +319,7 @@ assets/icon.png 256x256 app icon (artist-made — see the README
 slooper.desktop  freedesktop menu entry
 docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 SIDECHAIN.md, SAMPLER-PITCH.md, MCP.md (human docs),
+                LATENCY.md (the v281 latency audit: budget + rig),
                 MCP-DESIGN.md (the MCP series design spine),
                 MIXER-ROUTING.md / SAMPLER-XFADE.md (series design
                 spines — binding law for their card series),
@@ -331,7 +332,7 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
 
 | Command | Notes |
 | --- | --- |
-| `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~13–15 MB binary |
+| `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~22 MB binary |
 | `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]`) + gnullvm compile check + clippy-zero. Run after every change. |
 | `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + doctests + both parity gates. Run before a release tag; CI runs the same coverage on every push/PR. |
 | `cargo test -- --test-threads=1` | raw full monolith (everything incl. ignored); the two scripts above are the sanctioned workflow — a monolith risks the known dlopen deadlock class |
@@ -370,8 +371,11 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
   plus a `<name> audio/` sidecar folder for derived assets at save time
 - Rack folders: `rack_folders: [...]` — **entry 0 is the primary folder**
   where take WAVs / MREC `.mid` / piano-roll `roll.mid` are recorded
-- Effects folder: `~/.local/share/slooper/effects/` (configurable);
-  app-shipped scripts **update in place** when stale (`.bak` backup)
+- Effects folder: `fx::default_effects_dir()` — `<prefix>/share/slooper/effects`
+  beside an installed `bin/slooper`, else `<exe>/effects` (dev builds), with
+  `~/.local/share/slooper/effects/` as the fallback; configurable, and
+  `SLOOPER_EFFECTS_DIR` overrides. App-shipped scripts **update in place**
+  when stale (`.bak` backup)
 - Synth scripts: `~/.local/share/slooper/synths/` (same in-place update;
   `SLOOPER_SYNTHS_DIR` override); compile cache `~/.cache/slooper-synth`
   (artifact suffix = `paths::dylib_ext()`: `.so` Linux, `.dll` Windows)
