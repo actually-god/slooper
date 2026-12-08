@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Slooper
-Comment=Lightweight JACK clip-based DAW with MIDI and keyboard control
+Comment=Clip-based JACK DAW with MIDI and keyboard control
 Exec=slooper
 Icon=slooper
 Terminal=false

@@ -5,7 +5,9 @@ SAMP-XF-3 v193 (custom curve presets: eval, transport, persistence),
 SAMP-XF-2 v194 (picker + live shape preview), SAMP-LP-3 v195 (loop-seam
 crossfade shape), SAMP-XF-4 v196 (preset manager UI). The decisions below
 stay the binding law for the shipped
-code. Filed by plugin-designer 2026-11-28 from
+code. The same curve law also shapes the overlap crossfade between two clips
+on one lane (v219, `Log` arm included — right-click the track head ▸ **Clip
+crossfade**). Filed by plugin-designer 2026-11-28 from
 the user's request: *crossfades should offer selectable curve types like
 the automation manager, and user-drawn curves should be savable with the
 instrument.*
