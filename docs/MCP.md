@@ -258,7 +258,7 @@ No arguments.
 ### chain.* — FX chains
 
 #### `chain.catalog`
-*read.* What chain.pick can place: effect scripts (id = stem) and scanned plugins (id = file path; name also accepted), with kind, instrument flag and scan errors — the same two combos the MIXER CHAIN window shows. Read-only.
+*read.* What chain.pick can place: effect scripts (id = stem) and scanned plugins (id = file path; name also accepted), with kind, instrument flag and scan errors — the same two combos the MIXER CHAIN window shows. The first call starts the plugin scan itself (no window needed); `scanning`/`scanned`/`count`/`failed`/`scan_note` report the true scan state — poll until `scanned=true`. Read-only.
 
 No arguments.
 
@@ -270,7 +270,7 @@ No arguments.
 | `track` | integer | yes | 0-based track index |
 
 #### `chain.pick`
-*write, not idempotent.* Append an effect to a track's chain — the exact “+ effect” / “+ VST plugin” combo code path. `plugin` is an id or exact name from chain.catalog. Scripts ack status=“added”; plugins ack status=“loading” (async probe on the plugin thread — poll chain.list until status=“ready”). Optional `slot` relocates the new row (insert semantics). Instruments are refused — they bind via ♪.
+*write, not idempotent.* Append an effect to a track's chain — the exact “+ effect” / “+ VST plugin” combo code path. `plugin` is an id or exact name from chain.catalog. Scripts ack status=“added”; plugins ack status=“loading” (async probe on the plugin thread — poll chain.list until status=“ready”). Optional `slot` relocates the new row (insert semantics). Instruments are refused — they bind via ♪. A plugin needle starts the plugin scan itself when none has run; while it is still in flight the answer is the retryable `busy` (never `not_found`) — retry in a few seconds.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
