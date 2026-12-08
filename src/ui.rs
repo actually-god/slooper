@@ -59,6 +59,11 @@ use crate::synth;
 /// lands on the mcp tool table through the ONE line in tools::install_all.
 pub(crate) mod mcp_windows;
 
+/// v290/MCP-07: the `transport.*` + `project.*` tool families (card
+/// t_515ece15). A child module for the same reason as mcp_windows: the
+/// tools ride the App's private transport/save/load seams, one authority.
+pub(crate) mod mcp_transport;
+
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
 /// in no binary. NO `#[cfg(test)]` attr HERE — a top-level `\n#[cfg(test)]`
@@ -8140,6 +8145,26 @@ impl App {
             num: self.metro_num_parsed(),
         });
         self.save_config();
+    }
+
+    /// The ONE commit home for the grid tempo / beats boxes — the topbar
+    /// (Enter / focus-out) and the v290 `transport.set` MCP tool both land
+    /// here, so the engine push, the clamped-value echo and the memo key
+    /// cannot drift between the mouse path and the agent path.
+    fn commit_grid_tempo(&mut self) {
+        let key = format!(
+            "{} bpm \u{b7} {} beats",
+            self.metro_bpm_parsed(),
+            self.metro_num_parsed()
+        );
+        let changed = self.metro_grid_key != key;
+        self.send_metro();
+        if changed {
+            // v182: name the COMMITTED (clamped) value, not what was typed —
+            // the strip never lies about what the grid now is.
+            self.status = format!("grid tempo: {key}");
+            self.metro_grid_key = key;
+        }
     }
 
     /// v182 (TS-026): the ONE parse/clamp home for the grid tempo box
@@ -21607,6 +21632,29 @@ impl App {
         self.save_config();
     }
 
+    /// The GUI-side half of a transport flip — ONE home for `Evt::Transport`
+    /// AND the v290 MCP direct poke (`mcp_transport`), so the two entry
+    /// points cannot drift. The engine stops audition voices with the
+    /// transport (v0.10: previews never double over real playback);
+    /// mirror the flag so the rack stops highlighting.
+    fn transport_evt(&mut self, on: bool) {
+        self.preview_playing = None;
+        if !on {
+            // An armed MIDI take ends with the transport (audio takes
+            // stop for the same reason).
+            for t in 0..self.n_tracks {
+                if self.midi_rec[t].armed {
+                    self.commit_midi_rec(t);
+                }
+            }
+        }
+        self.status = if on {
+            "transport running".into()
+        } else {
+            "transport stopped".into()
+        };
+    }
+
     /// v169: start the transport straight from the GUI thread, exactly
     /// mirroring `Cmd::PlayAll`'s engine semantics (play at/past the end
     /// restarts at the top; auditions clear before a real take). The engine
@@ -23658,26 +23706,7 @@ impl App {
                 // in / 2 out" TWICE on the same bar (user report).
                 self.applied = Some((ins, outs));
             }
-            Evt::Transport { on } => {
-                // The engine stops audition voices with the transport
-                // (v0.10: previews never double over real playback);
-                // mirror the flag so the rack stops highlighting.
-                self.preview_playing = None;
-                if !on {
-                    // An armed MIDI take ends with the transport (audio
-                    // takes stop for the same reason).
-                    for t in 0..self.n_tracks {
-                        if self.midi_rec[t].armed {
-                            self.commit_midi_rec(t);
-                        }
-                    }
-                }
-                self.status = if on {
-                    "transport running".into()
-                } else {
-                    "transport stopped".into()
-                };
-            }
+            Evt::Transport { on } => self.transport_evt(on),
             Evt::Take {
                 track,
                 at,
@@ -26033,19 +26062,7 @@ fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
         .on_hover_text("Beats per measure 1..16. Press Enter to apply.");
     let lost_num = num_rt.lost_focus();
     if lost_bpm || lost_num {
-        let key = format!(
-            "{} bpm \u{b7} {} beats",
-            app.metro_bpm_parsed(),
-            app.metro_num_parsed()
-        );
-        let changed = app.metro_grid_key != key;
-        app.send_metro();
-        if changed {
-            // v182: name the COMMITTED (clamped) value, not what was typed —
-            // the strip never lies about what the grid now is.
-            app.status = format!("grid tempo: {key}");
-            app.metro_grid_key = key;
-        }
+        app.commit_grid_tempo();
     }
 }
 
