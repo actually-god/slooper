@@ -599,7 +599,9 @@ unsafe fn container_painted(d: *mut Display, win: XWindow) -> bool {
 /// measurement and the rig for the failure-class pin. Child windows are
 /// composited into the parent's image by the server, so the container
 /// alone is enough.
-pub(crate) unsafe fn content_pixels(d: *mut Display, win: XWindow, w: u32, h: u32) -> u64 {
+// (NOT #[cfg(test)]: the seam pins split source at the first `#[cfg(test)]`.)
+#[allow(dead_code)]
+unsafe fn content_pixels(d: *mut Display, win: XWindow, w: u32, h: u32) -> u64 {
     const ALL_PLANES: u64 = !0u64;
     const Z_PIXMAP: c_int = 2;
     if !is_viewable(d, win) || w == 0 || h == 0 {
