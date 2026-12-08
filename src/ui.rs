@@ -31368,6 +31368,24 @@ fn paint_spectrum(
     let y_of = |db: f32| spec_y_of(rect, db); // v276: ONE y law (spec_y_of)
     let grid = crate::kit::SPEC_GRID;
     let txt = crate::kit::SPEC_TXT;
+    // v282 (card t_68076090): the panel caption YIELDS to the axis. The
+    // "spectrum" words are RIGHT_TOP in the SAME top band the tick labels
+    // paint in, and the rightmost tick ("10k") sits at ~89 % of the log
+    // width — below ~640 px of panel width the two galleys share pixels
+    // (the sweep capture read "spectr10k"). The ticks are the functional
+    // scale and never move; the caption DROPS before any collision (the
+    // card AC's own "drops before colliding") and returns alone on wide
+    // docks. Widths come from the kit memo home (v244 pattern: steady
+    // frames zero-alloc, the v163 no-alloc law intact) and the x
+    // projection stays HERE — no forked law in the callers.
+    let cap_fid = egui::FontId::proportional(9.0);
+    let show_caption = ms.is_some() && {
+        let w_cap = crate::kit::text_width(ui, "spectrum", &cap_fid);
+        let w_tick = crate::kit::text_width(ui, "10k", &cap_fid);
+        // rightmost tick label's right edge + 2 px clearance must clear
+        // the caption's left edge (RIGHT_TOP anchored at max.x - 2).
+        x_of(10000.0) + 2.0 + w_tick + 2.0 <= rect.max.x - 2.0 - w_cap
+    };
     // v49 R3: minor decade lines always; extra labels when the panel is
     // wide enough for them to read.
     for f in [100.0f32, 300.0, 1000.0, 3000.0, 10000.0] {
@@ -31452,13 +31470,15 @@ fn paint_spectrum(
                     paint_trace_points(p, rect, &m.disp_db, &m.disp_pk, &y_of);
                 }
             }
-            p.text(
-                egui::pos2(rect.max.x - 2.0, rect.min.y + 1.0),
-                egui::Align2::RIGHT_TOP,
-                "spectrum",
-                egui::FontId::proportional(9.0),
-                txt,
-            );
+            if show_caption {
+                p.text(
+                    egui::pos2(rect.max.x - 2.0, rect.min.y + 1.0),
+                    egui::Align2::RIGHT_TOP,
+                    "spectrum",
+                    cap_fid,
+                    txt,
+                );
+            }
         }
     }
 }
@@ -92654,5 +92674,174 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---------------- v282 (card t_68076090) ----------------
+
+    /// Float the master window at `w`x`h` on a FRESH app (egui remembers
+    /// a shown window's size per id, so each rung of the v282 ladder needs
+    /// its own app+ctx), run the warm-up frames, and return the painted
+    /// text galleys whose center lands inside the kit-probed spectrum panel
+    /// rect as (text, abs rect), plus the panel rect itself.
+    fn v282_panel_texts(
+        tag: &str,
+        w: f32,
+        h: f32,
+    ) -> (Vec<(String, egui::Rect)>, Option<egui::Rect>) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        // egui trap (skill lore): the float Area's fade-in PREMULTIPLIES
+        // shape colors until animation_time elapses — the census matches
+        // the spectrum backplate by its exact SPEC_BG fill, so the clock
+        // is zeroed and every frame paints at full alpha.
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        app.meter_state = Some(crate::meter::MasterMeter::new(48_000));
+        // the MIDI monitor floats by default (Config default true) and
+        // would overlap the float master — the census is the MASTER panel
+        app.show_midi = false;
+        // v44 idiom: the dyn windows register on the first frames (docked
+        // default), THEN the float switch + rect take — egui applies the
+        // default width/height on the float transition.
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let mi = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Master)
+            .expect("master registered");
+        app.dyn_wins[mi].dock = [0, 1, 0]; // float
+        app.dyn_wins[mi].rect = [10.0, 10.0, w, h];
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        kit_clear();
+        // one more zero-input frame with the probe cleared, so the panel
+        // rect read below is THIS frame's allocation
+        frame(&mut app, &ctx, vec![]);
+        let panel = kit_probe("spectrum").pop();
+        let mut texts = Vec::new();
+        if let Some(panel) = panel {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            // OCCLUSION: the shape list carries every window painted this
+            // frame — docks UNDER the float master included. The census is
+            // the panel's OWN ink: only Text shapes after the panel's
+            // SPEC_BG backplate (paint_spectrum fills it first).
+            let start = out
+                .shapes
+                .iter()
+                .rposition(|cs| {
+                    matches!(&cs.shape, egui::epaint::Shape::Rect(r)
+                        if r.fill == crate::kit::SPEC_BG && panel.contains(r.rect.center()))
+                })
+                .map(|i| i + 1);
+            if let Some(start) = start {
+                for cs in out.shapes.iter().skip(start) {
+                    if let egui::epaint::Shape::Text(t) = &cs.shape {
+                        let local = t.galley.rect;
+                        // an empty galley paints nothing and its inclusive
+                        // rect "intersects" anything at its point — skip
+                        let r =
+                            egui::Rect::from_min_size(t.pos + local.min.to_vec2(), local.size());
+                        if r.width() > 0.5 && r.height() > 0.5 && panel.contains(r.center()) {
+                            texts.push((t.galley.text().to_string(), r));
+                        }
+                    }
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+        }
+        (texts, panel)
+    }
+
+    /// v282 (card t_68076090): the panel caption and the axis tick labels
+    /// NEVER share pixels at any docked/float size down to the minimum
+    /// window width. Ladder: min window (the spectrum folds away entirely —
+    /// the v49 fold law — so nothing can collide), narrow painted fold, the
+    /// card's repro (526x494, the sweep capture's "spectr10k"), and a wide
+    /// dock where the caption returns beside the ticks. Pairwise disjoint at
+    /// every rung; the caption DROPS at narrow+default (AC#1's own "drops
+    /// before colliding") and is present-and-disjoint at wide. Plus the
+    /// single-home law: the kit memo owns the width measurement and
+    /// paint_spectrum is the only prod site deciding caption visibility.
+    #[test]
+    fn v282_spectrum_caption_yields_to_axis() {
+        let disjoint = |texts: &[(String, egui::Rect)]| {
+            for (i, (ta, ra)) in texts.iter().enumerate() {
+                for (tb, rb) in texts.iter().skip(i + 1) {
+                    assert!(!ra.intersects(*rb), "panel texts share pixels: {ta:?} vs {tb:?}");
+                }
+            }
+        };
+        // Rung 1: minimum window — the spectrum folds away (v49 law).
+        let (texts, panel) = v282_panel_texts("v282min", 80.0, 70.0);
+        assert!(
+            panel.is_none() && texts.is_empty(),
+            "min window must fold the spectrum away: {texts:?}"
+        );
+        // Rung 2: narrow painted fold — ticks survive, caption yields.
+        let (texts, panel) = v282_panel_texts("v282narrow", 300.0, 500.0);
+        assert!(panel.is_some(), "narrow fold paints the spectrum");
+        disjoint(&texts);
+        assert!(
+            texts.iter().any(|(t, _)| t == "10k"),
+            "the 10k tick survives narrow: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "spectrum"),
+            "caption drops before colliding at narrow: {texts:?}"
+        );
+        // Rung 3: the card's repro size — the sweep's "spectr10k" is gone.
+        let (texts, panel) = v282_panel_texts("v282def", 526.0, 494.0);
+        assert!(panel.is_some(), "default dock paints the spectrum");
+        disjoint(&texts);
+        assert!(
+            texts.iter().any(|(t, _)| t == "10k"),
+            "the 10k tick survives at the repro size: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == "spectrum"),
+            "caption drops at the repro size: {texts:?}"
+        );
+        // Rung 4: wide dock — the caption returns, still disjoint.
+        let (texts, panel) = v282_panel_texts("v282wide", 1440.0, 853.0);
+        assert!(panel.is_some(), "wide dock paints the spectrum");
+        disjoint(&texts);
+        assert!(
+            texts.iter().any(|(t, _)| t == "spectrum"),
+            "caption returns on the wide dock: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|(t, _)| t == "10k"),
+            "the 10k tick survives wide: {texts:?}"
+        );
+        // Single-home law: kit owns the width memo; paint_spectrum rides it.
+        let kit = include_str!("kit.rs");
+        assert_eq!(
+            kit.matches("pub(crate) fn text_width(").count(),
+            1,
+            "kit.rs owns the text_width home"
+        );
+        let src = include_str!("ui.rs");
+        let cut = src.find("\nmod tests").expect("tests boundary");
+        let prod = &src[..cut];
+        assert!(
+            prod.contains("crate::kit::text_width(ui,"),
+            "paint_spectrum rides the kit memo home"
+        );
+        assert!(
+            prod.contains("\"spectrum\",\n                    cap_fid,"),
+            "the caption paint has ONE prod site (no forked caption paint)"
+        );
     }
 }
