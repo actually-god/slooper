@@ -67,6 +67,8 @@ Description: clip-based DAW with MIDI and keyboard control (JACK)
  themselves, play built-in and hosted instruments (VST2/VST3/CLAP),
  mix live effect chains, and export. Audio runs over JACK (PipeWire's
  JACK shim works out of the box); slooper never spawns the server.
+ Effects and script synths are compiled at runtime, so install rustc to
+ use them (suggested, not required to start the app).
  .
  Built against the glibc 2.35 floor, so this package runs on Ubuntu
  22.04+, Debian 12+, and anything newer. See docs/INSTALL.md for the

@@ -38,27 +38,31 @@ no Wine, no bridge). Both platforms run the same features from the same code
 path, tested in CI on both.
 
 **Download:** [the releases page](https://github.com/actually-god/slooper/releases) —
-every release ships a Windows `.exe` installer, `.deb`, `.rpm`, and a Linux
-tarball.
+every release ships a Windows `.exe` installer and `.zip`, a `.deb`, a `.rpm`,
+and a Linux tarball.
 
 ## Features
 
-- **16-track timeline** — one global transport and one draggable playhead
-  over a metronome-defined bar/beat grid; press play or stop anywhere.
+- **Up to 128 tracks** (16 by default) — one global transport and one
+  draggable playhead over a metronome-defined bar/beat grid; solo any
+  number of tracks.
 - **Clips, not buffers** — drag audio from the asset rack onto any lane;
-  overlapping clips add together. Trim, fade, per-clip gain, split at the
-  playhead, colors — all non-destructive.
-- **Record audio and MIDI** — each take is written as a WAV / `.mid` asset
-  into your rack's primary folder and auto-placed as a clip at the playhead.
+  clips on different lanes add together, overlaps on one lane crossfade.
+  Trim, fade, per-clip gain, split at the playhead, colors — all
+  non-destructive.
+- **Record audio and MIDI** — each ticked input device records as its own
+  clip; takes are written as WAV / `.mid` assets into your recordings folder
+  and placed at the playhead, with a live ghost while you play.
 - **Instruments** — bundled grand piano, sampler (piano-style key map with
   velocity layers, for drums and multisampling), drums kit, pad, and
   fm / additive / pluck / tri-osc / granular script synths,
   or any hosted VSTi/CLAP instrument — native plugin editor windows
-  included.
+  included. The sampler loops, trims and crossfades its samples, and any
+  EDO (microtonal) tuning retunes every instrument.
 - **Piano roll** — draw and edit notes on the snap grid, one-click quantize,
-  a velocity lane, and per-note pitch curves drawn right on the note body
-  (`Z`+drag — 808-style slides); previews through the target track's
-  synth + FX chain.
+  a resizable velocity lane, and per-note pitch curves drawn right on the
+  note body (`Z`+drag — 808-style slides, smart-fitted to the fewest
+  points); previews through the target track's synth + FX chain.
 - **23 bundled effects** — EQ, dynamics, delay/reverb, modulation,
   distortion, pitch and spectral tools, all runtime-compiled, hot-reloadable
   Rust scripts. Write your own with the same ABI.
@@ -69,10 +73,12 @@ tarball.
   kits, sampler key maps and track templates; hosted plugins load their
   factory programs (VST2/VST3) or preset files (CLAP), and the choice
   persists with the project.
-- **Mixer** — per-track vol/gain/pan, per-track sidechain sends with
-  independent per-route receive levels, play gate, record groups, and a
-  master fader with peak/RMS/LUFS meters and a spectrum view; full-page
-  MIX console on `F9`.
+- **Mixer & routing** — per-track vol/gain/pan/solo, a **Route** popup that
+  sends a track to MASTER, other tracks, several at once or nowhere, and a
+  listen-only **SC** popup that keys effects and hosted plugins from other
+  tracks. The master channel has its own effect chain, peak/RMS/LUFS meters
+  and an inspectable spectrum (hold-click readout, peak hold); full-page MIX
+  console on `F9`.
 - **Dock everything** — panels dock to any edge, float, or tab-group; named
   layout templates and a `Ctrl+K` command palette.
 - **Projects** — the whole session (tracks, clips, FX chains, synths,
@@ -82,8 +88,9 @@ tarball.
 - **Agent control over MCP (optional)** — a built-in, loopback-only MCP
   server lets Claude Desktop or a coding agent drive the running instance;
   off by default, with a read-only latch — [docs/MCP.md](docs/MCP.md).
-- **Export** — a single track, the whole project, or just the current
-  selection as WAV/FLAC (built in) or MP3/OGG (via ffmpeg).
+- **Export** — a single track, every track as its own file, the whole
+  project, or just the current selection as WAV/FLAC (built in) or MP3/OGG
+  (via ffmpeg).
 - **Bundled TR-808 pack** — 24 one-shots plus an 808-Kit preset, so a drum
   track makes sound on first launch.
 
@@ -91,7 +98,7 @@ tarball.
 
 **Prebuilt (recommended)** — grab the matching asset from
 [the latest release](https://github.com/actually-god/slooper/releases/latest):
-`.exe` installer (Windows 10/11), `.deb` (Debian/Ubuntu), `.rpm`
+`.exe` installer or `.zip` (Windows 10/11), `.deb` (Debian/Ubuntu), `.rpm`
 (Fedora/openSUSE), or a `tar.zst` that installs on any x86_64 Linux.
 Each package carries the binary, desktop entry, icon and bundled samples.
 
@@ -100,7 +107,8 @@ Each package carries the binary, desktop entry, icon and bundled samples.
 icon). Current status and PKGBUILD notes: [docs/INSTALL.md](docs/INSTALL.md).
 
 **Build from source** (needs stable Rust, `pkgconf`, and JACK dev headers —
-`pipewire-jack` or libjack):
+`jack2` on Arch, or your distro's libjack dev package; Rust is also needed
+at runtime to compile the bundled effects):
 
 ```sh
 git clone https://github.com/actually-god/slooper
@@ -123,7 +131,10 @@ troubleshooting: **[docs/INSTALL.md](docs/INSTALL.md)**.
 | [docs/MCP.md](docs/MCP.md) | driving slooper from an AI agent over MCP — enable flow, token, bridge, tool reference |
 | [docs/PLUGINS.md](docs/PLUGINS.md) | binary plugin hosting (VST2/VST3/CLAP): scan folders, editors, plugin patches; scripted-synth authoring |
 | [docs/EFFECT-SUITE.md](docs/EFFECT-SUITE.md) | the 23 bundled effects, and writing your own |
+| [docs/MIXER-ROUTING.md](docs/MIXER-ROUTING.md) | per-track routing, the master channel |
 | [docs/SIDECHAIN.md](docs/SIDECHAIN.md) | sidechain routing |
+| [docs/SAMPLER-XFADE.md](docs/SAMPLER-XFADE.md) | sampler and clip crossfade curves, loop seams |
+| [docs/LATENCY.md](docs/LATENCY.md) | measured latency budget |
 | [docs/SAMPLER-PITCH.md](docs/SAMPLER-PITCH.md) | per-note pitch curves — the drawn-on-note interaction and engine design |
 | [docs/AGENT-GUIDE.md](docs/AGENT-GUIDE.md) | architecture map for automation / AI agents |
 | [Wiki](https://github.com/actually-god/slooper/wiki) | step-by-step tutorials |
