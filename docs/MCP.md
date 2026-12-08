@@ -236,25 +236,25 @@ No arguments.
 ### mixer.* — track levels and gates
 
 #### `mixer.list`
-*read.* Every track's live mixer state (vol/gain/pan/color/sidechain sends) plus the master-out volume, in the seams' native units. Read-only.
+*read.* Every track's live mixer state (vol/gain/pan/color/sidechain sends, plus the solo / mute / record-arm gates) plus the master-out volume, in the seams' native units. Read-only.
 
 No arguments.
 
 #### `mixer.get`
-*read.* One track's mixer state (omit `track` for the master-out entry). Read-only.
+*read.* One track's mixer state — levels, gates (solo / mute / arm) included (omit `track` for the master-out entry). Read-only.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `track` | integer | no | 0-based track index |
 
 #### `mixer.set`
-*write.* Write one mixer control through the GUI's own setter seams. Controls: vol | gain | pan | color | sc_send | route (needs track) and master_vol (no track). Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = array of destination track indices; route = array of destinations ("master", 255, or 0-based track index; empty = master-only · cycle-closing destinations are refused · the set lives in the project save). Echoes the observed post-change state.
+*write.* Write one mixer control through the GUI's own setter seams. Controls: vol | gain | pan | color | sc_send | route | solo | mute | arm (need track) and master_vol (no track). Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = array of destination track indices; route = array of destinations ("master", 255, or 0-based track index; empty = master-only · cycle-closing destinations are refused · the set lives in the project save). solo / mute / arm take BOOLEANS: solo = the v215 solo button (additive multi-solo; mute still wins); mute = the track_on inverse (the strip's on/mute button); arm = the REC/STOP button · arming rolls the transport (v169) and arms the track's ticked sources, the audio-take flag lands on the audio manager thread (a fraction of a second) while MIDI/auto arming is immediate — poll mixer.get to confirm. Echoes the observed post-change state.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
-| `control` | string | yes | vol \| gain \| pan \| color \| sc_send \| route \| master_vol |
+| `control` | string | yes | vol \| gain \| pan \| color \| sc_send \| route \| solo \| mute \| arm \| master_vol |
 | `track` | integer | no | 0-based track index (omit only for master_vol) |
-| `value` | any JSON | yes | MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of "master"/255/track-index entries |
+| `value` | any JSON | yes | MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of "master"/255/track-index entries; solo/mute/arm: boolean |
 
 ### chain.* — FX chains
 
@@ -646,10 +646,10 @@ Clips are addressed `(track, lane, index)` — all 0-based, `index` = the clip's
 
 > **Track add / remove / rename are not tools:** there is no GUI seam to mirror. The track count is the persisted setting `n_tracks` (change it with `settings.set`), and tracks carry no names — the UI paints *Track N*. A new child lane is made by moving a clip to `to_lane` = the destination's lane count (`clips.move`). Lane removal is hand-only for now.
 
-> **Not yet reachable over MCP** (tracked on the board as follow-up slices): track
-> solo / mute / record-arm writes, export / render, automation lanes, the
-> MIDI-bindings table, child-lane removal. There is no `project.new` because the GUI has
-> no *New* button to mirror, and no track add / remove / rename (see `clips.*`).
+> **Not yet reachable over MCP** (tracked on the board as follow-up slices):
+> export / render, automation lanes, the MIDI-bindings table, child-lane
+> removal. There is no `project.new` because the GUI has no *New* button to
+> mirror, and no track add / remove / rename (see `clips.*`).
 
 
 ## Troubleshooting
