@@ -389,6 +389,17 @@ pub const FFT_WINDOW: usize = SPEC_WINDOW_CAP;
 /// law. Rationale + the measured alternatives (single deeper FFT, unmerged
 /// per-octave bank, 131072 taper) are recorded in the v278 PR.
 pub const SPEC_WINDOW_CAP: usize = 65536;
+/// v294 (card t_6975b887): the COMMON temporal-integration target, in
+/// seconds. Every capture band is brought to (about) this equivalent
+/// integration time: a band whose window is shorter than it gets a
+/// power-domain exponential average on the AUDIO clock
+/// ([`SpecBand::tau`]) that tops it up; a band whose window is already
+/// longer gets none (that is the physical resolution limit the card
+/// allows). Before v294 each band published its raw single-window
+/// periodogram, so the 10 ms top bands drew an independent chi-squared
+/// sample every 60 fps frame ("almost jittery") while the 1.4 s deep
+/// band moved ~1 % per frame ("very sluggish").
+pub const SPEC_INTEGRATION_S: f32 = 0.25;
 /// v162: number of points in the equal-per-octave DISPLAY resample
 /// (see [`Spectrum::resample_log`]). Chosen larger than any realistic
 /// panel width (≈450 px in the wide master), so the point count no
@@ -520,6 +531,16 @@ pub struct SpecBand {
     /// Bin magnitudes in dB for [bin_lo, bin_hi), and decaying peak holds.
     pub db: Vec<f32>,
     pub peak_db: Vec<f32>,
+    /// v294: time-integrated bin POWER (linear, |X|^2 normalised) — the
+    /// state the dB table is derived from.
+    pwr: Vec<f32>,
+    /// v294: integration time constant in seconds (0 = publish the raw
+    /// window, i.e. the band's own window already exceeds
+    /// [`SPEC_INTEGRATION_S`]).
+    pub tau: f32,
+    /// v294: `pwr` holds a first measurement (cold start adopts the
+    /// first window outright instead of averaging from silence).
+    primed: bool,
     hann: Vec<f32>,
     win_gain: f32,
     wcos: Vec<f32>,
@@ -560,6 +581,11 @@ impl SpecBand {
             bin_hz: sr / n as f32,
             db: vec![-240.0; slice],
             peak_db: vec![-240.0; slice],
+            pwr: vec![0.0; slice],
+            // Equivalent duration of a Hann window ~ n/2 samples; top the
+            // band up to the common target with an EMA for the remainder.
+            tau: (SPEC_INTEGRATION_S - 0.5 * n as f32 / sr).max(0.0),
+            primed: false,
             hann,
             win_gain,
             wcos,
@@ -680,6 +706,11 @@ pub struct Spectrum {
     /// path stays allocation-free (capacity-keeping resize, the same
     /// discipline as `pwr_scratch`).
     kern_scratch: Vec<f32>,
+    /// v294: frames pushed since the last [`Spectrum::refresh`] — the
+    /// AUDIO clock the integration EMA advances on (a refresh that
+    /// follows no new audio integrates nothing; a slow UI frame that
+    /// follows a lot of audio integrates proportionally more).
+    since_refresh: usize,
     pub sr: f32,
 }
 
@@ -710,6 +741,7 @@ impl Spectrum {
             bands: build_bands(sr.max(1) as f32),
             pwr_scratch: Vec::with_capacity(DISPLAY_POINTS),
             kern_scratch: Vec::new(),
+            since_refresh: 0,
             sr: sr.max(1) as f32,
         }
     }
@@ -723,6 +755,7 @@ impl Spectrum {
             self.circ[self.wpos] = m;
             self.wpos = (self.wpos + 1) % self.n;
             self.filled = (self.filled + 1).min(self.n);
+            self.since_refresh = self.since_refresh.saturating_add(1);
         }
     }
 
@@ -738,10 +771,22 @@ impl Spectrum {
     pub fn refresh(&mut self, decay_db: f32) {
         let circ = &self.circ;
         let (wpos, depth, filled) = (self.wpos, self.n, self.filled);
+        // v294: elapsed AUDIO time since the last refresh drives every
+        // band's integration EMA (time, not frames).
+        let dt = self.since_refresh as f32 / self.sr;
+        self.since_refresh = 0;
         for band in self.bands.iter_mut() {
             if filled < band.n {
                 continue; // this band's window is not full yet
             }
+            if band.primed && dt <= 0.0 {
+                continue; // no new audio since this band last measured
+            }
+            let alpha = if !band.primed || band.tau <= 0.0 {
+                1.0
+            } else {
+                1.0 - (-dt / band.tau).exp()
+            };
             let n = band.n;
             // The band's window = the MOST RECENT n samples: they end
             // just before wpos. Full buffer: wpos = oldest sample, so
@@ -758,16 +803,23 @@ impl Spectrum {
             for i in band.bin_lo..band.bin_hi {
                 let (re, im) = (band.re[i], band.im[i]);
                 let mag = (re * re + im * im).sqrt() * norm;
-                let db = if mag > 0.0 {
-                    (20.0 * mag.max(1e-12).log10()).max(-240.0)
+                let li = i - band.bin_lo;
+                // v294: power-domain integration (the metering-practice
+                // statistic; a dB-domain mean would let floor bins erase
+                // peaks). alpha == 1 reproduces the pre-v294 raw value.
+                let p_new = mag * mag;
+                let p = band.pwr[li] + alpha * (p_new - band.pwr[li]);
+                band.pwr[li] = p;
+                let db = if p > 0.0 {
+                    (10.0 * p.max(1e-24).log10()).max(-240.0)
                 } else {
                     -240.0
                 };
-                let li = i - band.bin_lo;
                 band.db[li] = db;
                 let held = (band.peak_db[li] - decay_db).max(-240.0);
                 band.peak_db[li] = db.max(held);
             }
+            band.primed = true;
         }
     }
 
@@ -1250,6 +1302,185 @@ mod tests {
             out.push(s);
             out.push(s);
         }
+    }
+
+    // ---- v294 probe (temporary) ----
+    struct PinkGen(u64, [f32; 7]);
+    impl PinkGen {
+        fn new(seed: u64) -> Self { Self(seed, [0.0; 7]) }
+        fn white(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        }
+        fn next(&mut self) -> f32 {
+            let w = self.white();
+            let b = &mut self.1;
+            b[0] = 0.99886 * b[0] + w * 0.0555179;
+            b[1] = 0.99332 * b[1] + w * 0.0750759;
+            b[2] = 0.96900 * b[2] + w * 0.1538520;
+            b[3] = 0.86650 * b[3] + w * 0.3104856;
+            b[4] = 0.55000 * b[4] + w * 0.5329522;
+            b[5] = -0.7616 * b[5] - w * 0.0168980;
+            let o = b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362;
+            b[6] = w * 0.115926;
+            o * 0.11
+        }
+    }
+    /// v294: mean of the raw display cells within +-3 of `f`'s cell.
+    fn v294_band_db(db: &[f32], f: f32) -> f32 {
+        let x = ((f / SPEC_F_MIN).ln() / (SPEC_F_MAX / SPEC_F_MIN).ln() * DISPLAY_POINTS as f32)
+            as usize;
+        let (a, b) = (x.saturating_sub(3), (x + 4).min(DISPLAY_POINTS));
+        db[a..b].iter().sum::<f32>() / (b - a) as f32
+    }
+
+    /// v294 (card t_6975b887) PIN 1 — stationary pink noise at 60 fps:
+    /// per-band frame-to-frame jitter (rms of the dB delta between
+    /// consecutive frames) must be comparable from lows to highs. Pre-fix
+    /// the raw 10 ms top-band periodograms jittered ~3.5 dB/frame against
+    /// 0.26-0.35 dB in the deep bands (>10x spread); the audio-clock
+    /// integration holds the spread under 5x with every band < 1 dB.
+    #[test]
+    fn v294_steady_pink_frame_jitter_uniform_across_bands() {
+        let sr = 48_000u32;
+        let hop = 800usize; // 60 fps
+        let mut s = Spectrum::new(sr);
+        let mut g = PinkGen::new(1);
+        let (mut db, mut pk) = (Vec::new(), Vec::new());
+        let centers = [60.0f32, 120.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+        let mut hist: Vec<Vec<f32>> = vec![Vec::new(); centers.len()];
+        for fr in 0..(60 * 8) {
+            let mut buf = Vec::with_capacity(hop * 2);
+            for _ in 0..hop {
+                let v = g.next();
+                buf.push(v);
+                buf.push(v);
+            }
+            s.push(&buf);
+            s.refresh(0.0);
+            if fr < 60 * 2 {
+                continue; // deep band fills (1.37 s) + EMA settles
+            }
+            s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
+            for (ci, &f) in centers.iter().enumerate() {
+                hist[ci].push(v294_band_db(&db, f));
+            }
+        }
+        let rms: Vec<f32> = hist
+            .iter()
+            .map(|h| (h.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f32>() / (h.len() - 1) as f32).sqrt())
+            .collect();
+        let (mx, mn) = (
+            rms.iter().cloned().fold(f32::MIN, f32::max),
+            rms.iter().cloned().fold(f32::MAX, f32::min),
+        );
+        assert!(mx < 1.0, "a band jitters {mx:.2} dB/frame: {rms:?}");
+        assert!(mx / mn < 5.0, "jitter spread {:.1}x lows-vs-highs: {rms:?}", mx / mn);
+    }
+
+    /// v294 PIN 2 — gated tone burst: highs may no longer snap in one
+    /// frame (flicker) and lows may not lag far behind them. Rise = frames
+    /// from gate-on until the cell is within 3 dB of its plateau.
+    #[test]
+    fn v294_gated_burst_low_and_high_respond_comparably() {
+        let sr = 48_000u32;
+        let hop = 800usize;
+        let rise_of = |f: f32| -> usize {
+            let mut s = Spectrum::new(sr);
+            let mut g = PinkGen::new(7);
+            let (mut db, mut pk) = (Vec::new(), Vec::new());
+            let (g0, g1) = (120usize, 300usize);
+            let (mut phase, mut traj) = (0.0f32, Vec::new());
+            for fr in 0..g1 {
+                let on = fr >= g0;
+                let mut buf = Vec::with_capacity(hop * 2);
+                for _ in 0..hop {
+                    let v = if on {
+                        phase += 2.0 * std::f32::consts::PI * f / sr as f32;
+                        0.3 * phase.sin()
+                    } else {
+                        g.next() * 0.03
+                    };
+                    buf.push(v);
+                    buf.push(v);
+                }
+                s.push(&buf);
+                s.refresh(0.0);
+                s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
+                traj.push(v294_band_db(&db, f));
+            }
+            let pl: f32 = traj[g1 - 30..g1].iter().sum::<f32>() / 30.0;
+            traj[g0..].iter().position(|&m| m >= pl - 3.0).expect("never rose") + 1
+        };
+        let (lo, hi) = (rise_of(120.0), rise_of(8000.0));
+        assert!(hi >= 3, "8 kHz snaps in {hi} frame(s) — flicker");
+        assert!(lo <= 30, "120 Hz takes {lo} frames — sluggish");
+        assert!(
+            lo as f32 / hi as f32 <= 8.0,
+            "lows lag highs {lo}/{hi} frames — pre-fix spread was >= 20x"
+        );
+    }
+
+    /// v294 PIN 3 — the integration rides the AUDIO clock, not the frame
+    /// count: the same elapsed audio read through 400-sample and
+    /// 1600-sample frames must land at the same level (a per-frame alpha
+    /// would make a 144 Hz monitor integrate 2.4x slower than 60 Hz), and
+    /// a refresh that follows no new audio integrates nothing.
+    #[test]
+    fn v294_integration_is_audio_clock_not_frame_count() {
+        let sr = 48_000u32;
+        let run = |hop: usize| -> f32 {
+            let mut s = Spectrum::new(sr);
+            let mut phase = 0.0f32;
+            let (mut db, mut pk) = (Vec::new(), Vec::new());
+            // 0.5 s of silence-ish noise floor so the band is primed...
+            let quiet = vec![1e-5f32; 2 * 4_000];
+            for _ in 0..(FFT_WINDOW / 4_000 + 2) {
+                s.push(&quiet);
+            }
+            s.refresh(0.0);
+            // ...then 0.1 s of an 8 kHz tone, refreshed every `hop`.
+            for _ in 0..(4_800 / hop) {
+                let mut buf = Vec::with_capacity(hop * 2);
+                for _ in 0..hop {
+                    phase += 2.0 * std::f32::consts::PI * 8000.0 / sr as f32;
+                    let v = 0.3 * phase.sin();
+                    buf.push(v);
+                    buf.push(v);
+                }
+                s.push(&buf);
+                s.refresh(0.0);
+                s.refresh(0.0); // zero-dt refresh: must integrate nothing
+            }
+            s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
+            // PEAK cell, not the dB-mean: a tone gated mid-window (small
+            // hops) splatters broadband energy into the off-peak
+            // neighbours, which a dB-domain mean would read as level.
+            let x = ((8000.0f32 / SPEC_F_MIN).ln() / (SPEC_F_MAX / SPEC_F_MIN).ln()
+                * DISPLAY_POINTS as f32) as usize;
+            db[x - 6..x + 7].iter().cloned().fold(f32::MIN, f32::max)
+        };
+        let (a, b) = (run(400), run(1600));
+        assert!((a - b).abs() < 1.0, "same audio time, different level: {a:.1} vs {b:.1} dB");
+    }
+
+    /// v294 PIN 4 — the band bank's integration law: the deepest band
+    /// (window already past the target) publishes raw (tau 0); tau only
+    /// grows toward the top; no band's window+EMA exceeds the target by
+    /// more than rounding.
+    #[test]
+    fn v294_band_tau_tops_short_windows_up_to_the_common_target() {
+        let s = Spectrum::new(48_000);
+        let b = s.bands();
+        assert_eq!(b[0].tau, 0.0, "deepest band is physically limited, no EMA");
+        for w in b.windows(2) {
+            assert!(w[1].tau >= w[0].tau, "tau must not shrink toward the top");
+        }
+        let top = b.last().unwrap();
+        assert!(
+            (top.tau + 0.5 * top.n as f32 / 48_000.0 - SPEC_INTEGRATION_S).abs() < 1e-4,
+            "top band integrates to the common target"
+        );
     }
 
     #[test]
@@ -2063,11 +2294,16 @@ mod tests {
             mm.pk_hold_db.iter().all(|&d| d <= -239.0),
             "off cleared the table"
         );
-        // Back on: a fresh hold of the current (silent) frame.
+        // Back on: a fresh hold of the current (silent) frame. v294:
+        // the EMA integration leaves a real residual (~80 dB down) after
+        // ONE silent window where the retired raw periodogram read the
+        // exact -240 floor, so the "fresh" check compares against the
+        // loud frame instead of the floor — a hold that kept the old
+        // peak would sit at `loud`, not 60 dB under it.
         mm.update_pk_hold(true);
         assert!(
-            mm.pk_hold_db.iter().all(|&d| d <= -239.0),
-            "re-on starts fresh"
+            mm.pk_hold_db.iter().all(|&d| d < loud - 60.0),
+            "re-on starts fresh from the current frame ({loud} loud)"
         );
     }
 
