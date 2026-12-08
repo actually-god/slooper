@@ -52700,8 +52700,44 @@ mod tests {
         let ctx = egui::Context::default();
         v26_manager_open(&mut app, &ctx);
         v26_settle(&mut app, &ctx);
-        let curve = galley_at(&mut app, &ctx, "curve").expect("curvature slider label"); // Grab the handle: it is the gray capsule at the CENTER of the
-                                                                                         // slider track (the value text and label live OUTSIDE the track).
+        // v285 retarget (mirror rule, card t_48258de1): the topbar status
+        // now legitimately reads "automation: fresh curve ..." once the
+        // manager opens (the Auto seam's v72 echo), and galley_at is a
+        // SUBSTRING probe — the old "curve" needle anchored on the topbar
+        // galley instead of the slider. Probe the label by EXACT text: the
+        // slider's label is the bare "curve", the topbar's is the long
+        // status line. Same one-frame-per-probe cadence as galley_at.
+        let probe_raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut probe = ctx.run_ui(probe_raw, |ui| app.ui_root(ui));
+        let curve = probe
+            .shapes
+            .iter()
+            .find_map(|cs| {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    if t.galley.text() == "curve" {
+                        // galley.rect is LOCAL to the shape (galley_at):
+                        let local = t.galley.rect;
+                        return Some(t.pos + (local.center() - local.min));
+                    }
+                }
+                None
+            })
+            .expect("curvature slider label (exact-text probe)");
+        // galley_at's synthetic 6x10 center marker — same contract.
+        let curve = egui::Rect::from_center_size(curve, egui::vec2(6.0, 10.0));
+        {
+            let prims =
+                ctx.tessellate(std::mem::take(&mut probe.shapes), probe.pixels_per_point);
+            drop(prims);
+            probe.textures_delta.clear();
+        }
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
