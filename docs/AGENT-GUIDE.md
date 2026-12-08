@@ -209,7 +209,14 @@ src/            application source (Rust 2021 edition)
                   `ui/mcp_windows.rs` (v111), `ui/mcp_transport.rs` (v290:
                   `transport.*` + `project.*`), `ui/mcp_clips.rs` (v291:
                   `clips.*` — rides the extracted grid seams
-                  `delete_clips` / `split_clips_at` / `apply_clip_edge`) — all speak this registry's
+                  `delete_clips` / `split_clips_at` / `apply_clip_edge`),
+                  `ui/mcp_export.rs` (v293: `export.*` — async job over
+                  `do_export`, state in `App::export_job`),
+                  `ui/mcp_automation.rs` (v293: `automation.*` — rides
+                  `create_auto_asset_at` / `write_auto_asset_over` /
+                  `toggle_auto_rec`), `ui/mcp_bindings.rs` (v293:
+                  `bindings.*` — rides `commit_midi_bind` /
+                  `clear_midi_bind`) — all speak this registry's
                   UI-thread, observed-then-ack contract.
   mcp_settings/   v108/MCP-02: `settings.list/get/set` over Config serde
                   reflection — the config snapshot IS the field list (a
