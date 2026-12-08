@@ -8,6 +8,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Piano roll: a movable playback bar.** Click or drag the roll's ruler
+  strip (the bar-number band) to set where the preview starts: the green
+  bar parks there (snapping like note edits), the preview button and SPACE
+  play from it, notes before it stay silent, a note spanning it sounds for
+  the rest of its length, and pitch-wheel/CC state set earlier is carried
+  over. Dragging mid-play re-seeks the preview on release; STOP returns the
+  bar to the marker.
 - **An agent can play, seek and save what it builds (MCP).** Five new
   tools: `transport.get` / `transport.set` (play, stop, playhead by sample,
   second or bar, loop, bpm, beats per measure, metronome — validated as a
