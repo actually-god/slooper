@@ -92260,4 +92260,143 @@ mod tests {
             lanes[2]
         );
     }
+
+    /// v284 (card t_8bd8858b) AC1+AC3: a docked window narrower than its
+    /// titlebar carry never interleaves the title galley under the
+    /// x/–/float buttons — the title yields (truncates with '…', the
+    /// tab-group idiom) into the width egui allocates left of the band.
+    #[test]
+    fn v284_docked_narrow_title_truncates_never_overlaps() {
+        let mut app = headless_app("v284narrow");
+        // recorded along-size 120 -> the fair-share packer realizes ~103 px,
+        // the sweep's sliver class (button band ~80 px + title 88.5 px cannot
+        // both fit; pre-v284 the full title galley painted under the buttons).
+        app.side_wins.monitor = [356.0, 618.0, 120.0, 235.0];
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let mon = app.dock_rects[2];
+        assert!(mon[2] > 90.0 && mon[2] < 200.0, "sliver class reached: {mon:?}");
+        let band = egui::Rect::from_min_max(
+            egui::pos2(mon[0] - 4.0, mon[1] - 4.0),
+            egui::pos2(mon[0] + mon[2] + 4.0, mon[1] + 26.0),
+        );
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let btn_fill = ctx.style(|s| s.visuals.widgets.inactive.weak_bg_fill);
+        let mut title: Option<egui::Rect> = None;
+        let mut title_text = String::new();
+        let mut btns: Vec<egui::Rect> = Vec::new();
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let local = t.galley.rect;
+                    let r = egui::Rect::from_min_size(t.pos + local.min.to_vec2(), local.size());
+                    if band.intersects(r) && (title.is_none() || r.min.x < title.unwrap().min.x) {
+                        title = Some(r);
+                        title_text = t.galley.text().to_string();
+                    }
+                }
+                egui::epaint::Shape::Rect(rs) => {
+                    let r = rs.rect;
+                    if band.intersects(r)
+                        && rs.fill == btn_fill
+                        && r.height() > 10.0
+                        && r.height() < 20.0
+                        && r.width() < 60.0
+                    {
+                        btns.push(r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        assert!(btns.len() == 3, "three titlebar buttons painted: {btns:?}");
+        let tr = title.expect("the title still paints at >90 px (v44 R1 fold gate)");
+        assert!(
+            title_text.ends_with('\u{2026}'),
+            "the title yields by truncation, got {title_text:?}"
+        );
+        for b in &btns {
+            assert!(
+                tr.max.x <= b.min.x + 0.5,
+                "title galley {tr:?} overlaps button {b:?} at {mon:?}"
+            );
+        }
+    }
+
+    /// v284 (card t_8bd8858b) AC2: at the stock default width the title is
+    /// readable (full galley, clear of the band) AND all three titlebar
+    /// buttons answer a real click at their painted rects.
+    #[test]
+    fn v284_stock_width_title_readable_and_three_buttons_clickable() {
+        let mut app = headless_app("v284stock");
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let mon = app.dock_rects[2];
+        let tr = painted_text_rect(&ctx, &mut app, "MIDI MONITOR")
+            .expect("stock-width title galley paints");
+        assert!(
+            tr.width() > 80.0,
+            "stock width keeps the full title readable: {tr:?}"
+        );
+        let float_c = label_center(&mut app, &ctx, "float").expect("float button");
+        let dash_c = label_center(&mut app, &ctx, "\u{2013}").expect("collapse button");
+        assert!(
+            tr.max.x < float_c.x - 20.0,
+            "stock title clear of the button band: title {tr:?} float {float_c:?}"
+        );
+        // '–' collapses, second click at the same point (now '+') restores.
+        click_pt(&mut app, &ctx, dash_c);
+        assert!(app.dock_collapsed[2], "collapse button fires at stock width");
+        click_pt(&mut app, &ctx, dash_c);
+        assert!(!app.dock_collapsed[2], "expand button fires at the same spot");
+        // 'float' floats it out.
+        click_pt(&mut app, &ctx, float_c);
+        assert!(!is_docked(&app, 2), "float button fires at stock width");
+        // 'x' hides the window (fresh app: the two clicks above moved state).
+        let mut app2 = headless_app("v284x");
+        for _ in 0..2 {
+            frame(&mut app2, &ctx, vec![]);
+        }
+        let xc = {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app2.ui_root(ui));
+            let hit = out.shapes.iter().rev().find_map(|cs| {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    if t.galley.text() == "x" {
+                        let local = t.galley.rect;
+                        return Some(t.pos + (local.center() - local.min));
+                    }
+                }
+                None
+            });
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            hit
+        };
+        let xc = xc.expect("close button galley");
+        click_pt(&mut app2, &ctx, xc);
+        assert!(!win_visible(&app2, 2), "close button fires at stock width");
+        let _ = mon;
+    }
 }
