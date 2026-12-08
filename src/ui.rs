@@ -8921,9 +8921,10 @@ impl App {
                 inside(d)
             })
         });
-        for fi in 0..self.rack.len() {
-            self.rack_rescan(fi);
-        }
+        // v288: the moved subtree's rows leave the listing NOW (they would
+        // dangle until the index lands); the re-index rides the worker lane.
+        self.rack_prune_under(&src);
+        self.rack_reindex_after_write(None);
         self.save_config();
         self.push_project();
         self.status = format!("moved folder \u{201c}{name}\u{201d}");
@@ -9028,9 +9029,7 @@ impl App {
         let dest = dir.join(format!("{stem}.wav"));
         match crate::audio_io::export(&dest, sr, &out, crate::audio_io::ExportFormat::Wav) {
             Ok(()) => {
-                for fi in 0..self.rack.len() {
-                    self.rack_rescan(fi);
-                }
+                self.rack_reindex_after_write(None);
                 self.status = format!("sample edit -> {}", dest.display());
             }
             Err(e) => self.status = format!("save asset: {e}"),
@@ -9723,9 +9722,8 @@ impl App {
             let new_k = np.to_string_lossy().into_owned();
             self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
         }
-        for fi in 0..self.rack.len() {
-            self.rack_rescan(fi);
-        }
+        self.rack_rename_row(&oldp, &np);
+        self.rack_reindex_after_write(None);
         self.status = format!("renamed to \u{201c}{new_stem}\u{201d}");
         self.push_project();
     }
@@ -9778,7 +9776,7 @@ impl App {
         }
         match std::fs::create_dir_all(&p) {
             Ok(()) => {
-                self.rack_rescan(fi);
+                self.rack_reindex_after_write(Some(fi));
                 self.status = format!("created {}", p.display());
             }
             Err(e) => self.status = format!("new folder: {e}"),
@@ -9805,7 +9803,7 @@ impl App {
         }
         match std::fs::remove_dir(&p) {
             Ok(()) => {
-                self.rack_rescan(fi);
+                self.rack_reindex_after_write(Some(fi));
                 for o in &mut self.rack_dir_order {
                     if o.folder == root {
                         o.dirs.retain(|d| d != dir);
@@ -9859,9 +9857,8 @@ impl App {
             let new_k = np.to_string_lossy().into_owned();
             self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
         }
-        for fi in 0..self.rack.len() {
-            self.rack_rescan(fi);
-        }
+        self.rack_prune_under(&oldp);
+        self.rack_reindex_after_write(None);
         self.status = format!(
             "moved \u{201c}{}\u{201d}",
             oldp.file_stem().unwrap_or_default().to_string_lossy()
@@ -9886,9 +9883,8 @@ impl App {
                 return;
             }
         }
-        for fi in 0..self.rack.len() {
-            self.rack_rescan(fi);
-        }
+        self.rack_prune_under(&p);
+        self.rack_reindex_after_write(None);
         self.status = format!(
             "deleted \u{201c}{}\u{201d}",
             p.file_stem().unwrap_or_default().to_string_lossy()
@@ -9907,6 +9903,85 @@ impl App {
             f.rescan();
         }
         self.rack_files_gen = self.rack_files_gen.wrapping_add(1);
+    }
+
+    /// v288 (card t_907605f6): re-index after an IN-APP file write (bounce,
+    /// MIDI take, piano-roll save, merge, rename, move, delete, sub-folder
+    /// add/remove, sample-edit save, folder move). The v286 lane for the
+    /// single-file-write class: the write itself already happened (it is
+    /// the user's gesture, instant), the WALK that makes the rack show it
+    /// rides the worker and lands in [`Self::poll_rack_index`] — a 16k-file
+    /// rack can never freeze the frame loop on a rename. `only` = one rack
+    /// folder (the recording folder, index 0) or `None` = every folder (a
+    /// rename/move can cross roots).
+    ///
+    /// A write SUPERSEDES an in-flight scan of the same folder: that walk
+    /// may already have passed the directory the write touched, so letting
+    /// it land would show a pre-write listing as authoritative. Dropping the
+    /// job drops its receiver; the fresh job (started after the write) walks
+    /// the post-write tree. The write's own status line is set by the
+    /// SITE, right after the write (the write is complete and truthful the
+    /// moment it returns); the landing is silent (`RackIndexEcho::None`) so
+    /// it never pre-empts or clobbers whatever the user did meanwhile.
+    fn rack_reindex_after_write(&mut self, only: Option<usize>) {
+        let range = match only {
+            Some(fi) => fi..(fi + 1).min(self.rack.len()),
+            None => 0..self.rack.len(),
+        };
+        for fi in range {
+            let Some(path) = self.rack.get(fi).map(|f| f.path.clone()) else {
+                continue;
+            };
+            // A superseded job's landing echo is INHERITED (an import's
+            // "added folder" line must not vanish because a write raced it).
+            let mut echo = RackIndexEcho::None;
+            self.rack_index_jobs.retain(|j| {
+                let hit = j.path == path && j.kind == crate::assets::IndexKind::Scan;
+                if hit && !matches!(j.echo, RackIndexEcho::None) {
+                    echo = j.echo.clone();
+                }
+                !hit
+            });
+            self.rack_index_start(fi, crate::assets::IndexKind::Scan, echo);
+        }
+    }
+
+    /// v288: a rename keeps the row on screen — rewrite the listed entry in
+    /// place (same folder, same extension) so the async index landing
+    /// replaces it instead of the row vanishing until the walk finishes.
+    fn rack_rename_row(&mut self, old: &Path, new: &Path) {
+        let stem = new
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut any = false;
+        for fi in 0..self.rack.len() {
+            if let Some(i) = self.rack[fi].files.iter().position(|f| f.path == old) {
+                self.rack[fi].files[i].path = new.to_path_buf();
+                self.rack[fi].files[i].name = stem.clone();
+                any = true;
+            }
+        }
+        if any {
+            self.rack_files_gen = self.rack_files_gen.wrapping_add(1);
+        }
+    }
+
+    /// v288: drop a path (file) or a whole subtree (folder) from every rack
+    /// listing NOW. Rename/move/delete would otherwise leave dead rows on
+    /// screen until the async index lands (a click on one decodes a path
+    /// that no longer exists). Bumps the path-set generation when anything
+    /// went. Index loop, never `iter_mut` (the v225 no-bypass law).
+    fn rack_prune_under(&mut self, gone: &Path) {
+        let mut any = false;
+        for fi in 0..self.rack.len() {
+            let before = self.rack[fi].files.len();
+            self.rack[fi].files.retain(|f| !f.path.starts_with(gone));
+            any |= self.rack[fi].files.len() != before;
+        }
+        if any {
+            self.rack_files_gen = self.rack_files_gen.wrapping_add(1);
+        }
     }
 
     /// v225: bump for rack TABLE edits (folder push/remove/clear/path swap)
@@ -10792,7 +10867,7 @@ impl App {
                 len as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
-        self.rack_rescan(0);
+        self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.save_config();
         self.status = format!(
@@ -14116,7 +14191,7 @@ impl App {
                 auto.len_samples as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
-        self.rack_rescan(0);
+        self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.status = format!(
             "automation \u{201c}{name}\u{201d} > track {} lane {} \u{b7} AUTO on the clip edits it",
@@ -14392,7 +14467,7 @@ impl App {
         let pos = snap_start(start, self.snap_unit());
         let lane = self.arr.place_auto(t, Clip::new(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
         // Re-scan so the rack shows the new file instantly.
-        self.rack_rescan(0);
+        self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.save_config();
         self.status = format!(
@@ -18310,7 +18385,7 @@ impl App {
             len,
             &arr_alen(&self.assets, self.sample_rate),
         );
-        self.rack_rescan(0);
+        self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.status = format!(
             "piano roll: saved \u{201c}{name}\u{201d} > track {}, lane {}",
@@ -21827,7 +21902,7 @@ impl App {
             self.assets
                 .push(Asset::midi(id, name.clone(), path, Arc::new(merged), false));
             self.sel_asset = Some(id as usize);
-            self.rack_rescan(0);
+            self.rack_reindex_after_write(Some(0));
             self.push_project();
             self.status =
                 format!("merged MIDI > \u{201c}{name}\u{201d} (both originals kept)");
@@ -21874,7 +21949,7 @@ impl App {
             self.assets
                 .push(Asset::audio(id, name.clone(), path, mixed, dirty));
             self.sel_asset = Some(id as usize);
-            self.rack_rescan(0);
+            self.rack_reindex_after_write(Some(0));
             self.push_project();
             self.status =
                 format!("merged audio > \u{201c}{name}\u{201d} (both originals kept)");
