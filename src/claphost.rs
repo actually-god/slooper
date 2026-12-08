@@ -5234,4 +5234,64 @@ pub(crate) mod tests {
             "host_get_extension lost its clap.posix-fd-support arm"
         );
     }
+
+    /// v287: timer/fd registry semantics through the REAL host vtables —
+    /// ids are unique + non-zero, unregister is honest, periods are floored,
+    /// bad fds refused. Uses a slot-only host (no plugin).
+    #[test]
+    fn v287_timer_and_fd_registry_semantics() {
+        let slot: &'static HostSlot = Box::leak(Box::new(HostSlot::default()));
+        // MaybeUninit (a zeroed fn-pointer struct is UB to materialize);
+        // only host_data is ever read by the registry callbacks.
+        let mut host = std::mem::MaybeUninit::<ffi::ClapHost>::zeroed();
+        let hp = host.as_mut_ptr() as *const ffi::ClapHost;
+        unsafe {
+            std::ptr::addr_of_mut!((*host.as_mut_ptr()).host_data)
+                .write(slot as *const HostSlot as *mut c_void);
+        }
+        let (mut a, mut b) = (0u32, 0u32);
+        unsafe {
+            assert!(host_timer_register(hp, 30, &mut a));
+            assert!(host_timer_register(hp, 1, &mut b));
+        }
+        assert!(a != 0 && b != 0 && a != b, "timer ids unique and non-zero");
+        {
+            let svc = slot.svc.lock().unwrap();
+            let floored = svc.timers.iter().find(|t| t.0 == b).unwrap().1;
+            assert!(floored >= std::time::Duration::from_millis(MIN_TIMER_MS as u64));
+        }
+        unsafe {
+            assert!(host_timer_unregister(hp, a));
+            assert!(!host_timer_unregister(hp, a), "double unregister is false");
+            assert!(!host_fd_register(hp, -1, 1), "negative fd refused");
+            assert!(host_fd_register(hp, 5, 1));
+            assert!(host_fd_modify(hp, 5, 3));
+            assert!(!host_fd_modify(hp, 6, 3));
+            assert!(host_fd_unregister(hp, 5));
+            assert!(!host_fd_unregister(hp, 5));
+            host_request_callback(hp);
+        }
+        assert!(slot.cb_pending.load(Ordering::SeqCst), "request_callback latched");
+    }
+
+    /// v287: BOTH editor pumps (x11 + win32 twins) must call the service
+    /// pump on an ACTIVE line — without it timers/fds register but nothing
+    /// ever dispatches (the blue-sentinel class, silently).
+    #[test]
+    fn v287_editor_pumps_run_the_service_pump_source() {
+        for f in ["src/vstedit/x11.rs", "src/vstedit/win32.rs"] {
+            let src = std::fs::read_to_string(format!(
+                "{}/{f}",
+                std::env::var("CARGO_MANIFEST_DIR").unwrap()
+            ))
+            .unwrap();
+            let s0 = src.find("pub(crate) fn pump_clap_editors() {").expect(f);
+            let body = &src[s0..s0 + 700];
+            assert!(
+                body.lines().any(|l| !l.trim_start().starts_with("//")
+                    && l.contains(concat!("claphost::pump_", "services();"))),
+                "{f}: pump_clap_editors lost its pump_services call"
+            );
+        }
+    }
 }
