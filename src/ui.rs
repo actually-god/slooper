@@ -598,12 +598,19 @@ struct PianoRoll {
     /// The menu targets THIS point (grid v20 R4 anchor pattern), not the
     /// drifting pointer. Cleared when the menu closes.
     menu_anchor: Option<egui::Pos2>,
+    /// v296 (card t_4b38360f): the preview START MARKER in pattern ticks —
+    /// where the roll's preview (button / SPACE) begins and where the bar
+    /// rests while stopped. Set by clicking/dragging the roll's ruler band.
+    start_tick: u32,
 }
 
 /// One in-flight piano-roll canvas gesture.
 #[derive(Clone, Copy, Debug)]
 enum RollGesture {
     None,
+    /// v296 (card t_4b38360f): scrubbing the preview START MARKER along
+    /// the roll's ruler band (the main ruler's click/drag-to-seek idiom).
+    Seek,
     /// Drag note bodies. `fresh` = the press drew a brand-new note (its
     /// tail follows the pointer until release). `off` = seconds between
     /// the grabbed point and the note start; `base` = that note's start
@@ -1034,6 +1041,13 @@ struct ClipResize {
 }
 
 const COL_PLAYHEAD: Color32 = Color32::from_rgb(255, 95, 86);
+/// v296: the piano roll's playback bar / start-marker green — the former
+/// inline literal, hoisted to a named home (WCAG: 10.3:1 on the roll's
+/// 22/22/26 canvas, 11.0:1 on the SB_TRACK-tinted ruler band; measured).
+const COL_ROLL_BAR: Color32 = Color32::from_rgb(90, 220, 120);
+/// v296: height of the roll's ruler band (the bar-number strip at the top
+/// of the grid) — click/drag here moves the preview start marker.
+const ROLL_RULER_H: f32 = 16.0;
 const COL_CLIP: Color32 = Color32::from_rgb(72, 118, 196);
 const COL_CLIP_SEL: Color32 = Color32::from_rgb(128, 200, 255);
 const COL_GHOST: Color32 = Color32::from_rgb(120, 160, 120);
@@ -14529,24 +14543,49 @@ impl App {
     /// Stage a whole pattern as `(sample, kind, ch, d1, d2)` events for the
     /// audition renderer (kind 3=note-on, 0=note-off, 1=CC, 2=pressure).
     fn pattern_events(&self, pat: &Pattern) -> Vec<(u64, u8, u8, u8, u8)> {
+        self.pattern_events_from(pat, 0)
+    }
+
+    /// v296 (card t_4b38360f): the roll's preview START MARKER. The same
+    /// event stream as [`Self::pattern_events`], re-based so sample 0 =
+    /// `from_tick`: notes wholly before the marker are silent, a note
+    /// SPANNING it sounds from the marker for its remaining length, and
+    /// CC / pressure / bend / curve state set before the marker is CHASED
+    /// (the last value per controller lands at sample 0) so the phrase
+    /// opens in the right pitch-wheel / controller state, not a stale one.
+    /// `from_tick == 0` is byte-identical to the pre-v296 stream.
+    fn pattern_events_from(&self, pat: &Pattern, from_tick: u32) -> Vec<(u64, u8, u8, u8, u8)> {
         let sr = self.sample_rate.max(1);
+        let base = pat.ticks_to_samples(from_tick, sr);
         let mut ev = Vec::with_capacity(pat.notes.len() * 2 + pat.ccs.len() + pat.press.len());
+        // Chase table: (kind, ch, controller) -> (sample, d1, d2) of the
+        // LAST event strictly before the marker.
+        let mut chase: std::collections::BTreeMap<(u8, u8, u8), (u64, u8, u8)> =
+            std::collections::BTreeMap::new();
+        let mut push_ctl = |ev: &mut Vec<(u64, u8, u8, u8, u8)>, at: u64, kind: u8, ch: u8, d1: u8, d2: u8| {
+            if at >= base {
+                ev.push((at - base, kind, ch, d1, d2));
+            } else if base > 0 {
+                let key = (kind, ch, if kind == 1 { d1 } else { 0 });
+                if chase.get(&key).is_none_or(|c| c.0 <= at) {
+                    chase.insert(key, (at, d1, d2));
+                }
+            }
+        };
         for note in pat.notes.iter() {
-            let s0 = pat.ticks_to_samples(note.start, sr);
-            ev.push((s0, 3, note.ch, note.note, note.vel));
-            ev.push((
-                s0 + pat.ticks_to_samples(note.len, sr).max(1),
-                0,
-                note.ch,
-                note.note,
-                0,
-            ));
+            let on = pat.ticks_to_samples(note.start, sr);
+            let off = on + pat.ticks_to_samples(note.len, sr).max(1);
+            if off <= base && base > 0 {
+                continue; // wholly before the marker: silent
+            }
+            ev.push((on.saturating_sub(base), 3, note.ch, note.note, note.vel));
+            ev.push((off - base, 0, note.ch, note.note, 0));
         }
         for m in pat.ccs.iter() {
-            ev.push((pat.ticks_to_samples(m.at, sr), 1, m.ch, m.num, m.val));
+            push_ctl(&mut ev, pat.ticks_to_samples(m.at, sr), 1, m.ch, m.num, m.val);
         }
         for m in pat.press.iter() {
-            ev.push((pat.ticks_to_samples(m.at, sr), 2, m.ch, 0, m.val));
+            push_ctl(&mut ev, pat.ticks_to_samples(m.at, sr), 2, m.ch, 0, m.val);
         }
         // v52 R6: baked pitch-bend lane (kind 5 = 14-bit lsb/msb, the
         // engine's own encoding) so roll previews glide like the grid.
@@ -14558,16 +14597,22 @@ impl App {
             if Pattern::in_curve_region(&regs, m.at) {
                 continue;
             }
-            ev.push((
+            push_ctl(
+                &mut ev,
                 pat.ticks_to_samples(m.at, sr),
                 5,
                 m.ch,
                 (m.val & 0x7F) as u8,
                 ((m.val >> 7) & 0x7F) as u8,
-            ));
+            );
         }
         // v167: the owned curves themselves (sample-accurate kind 7).
-        ev.extend(crate::audio::pattern_curve_events(pat, sr));
+        for (at, kind, ch, d1, d2) in crate::audio::pattern_curve_events(pat, sr) {
+            push_ctl(&mut ev, at, kind, ch, d1, d2);
+        }
+        for ((kind, ch, _), (_, d1, d2)) in chase {
+            ev.push((0, kind, ch, d1, d2));
+        }
         ev
     }
 
@@ -14789,11 +14834,13 @@ impl App {
     /// v38 R1: the roll's LINKED metronome over a LIVE audition — the
     /// click grid alone is stamped into a transient preview voice,
     /// phase-locked to tick 0 (the audition starts at "now").
-    fn preview_metro_only(&mut self, pat: &Pattern) {
+    fn preview_metro_only(&mut self, pat: &Pattern, from_tick: u32) {
         let sr = self.sample_rate.max(1);
-        let secs = (pat.len_samples(sr) as f32 / sr as f32 + 1.0).clamp(0.5, 60.0);
+        let lead = pat.ticks_to_samples(from_tick, sr);
+        let secs = ((pat.len_samples(sr).saturating_sub(lead)) as f32 / sr as f32 + 1.0)
+            .clamp(0.5, 60.0);
         let mut b = vec![0.0f32; (secs * sr as f32) as usize];
-        Self::overlay_metro_clicks(&mut b, sr, 60.0 / pat.bpm.max(20) as f32);
+        Self::overlay_metro_clicks(&mut b, sr, 60.0 / pat.bpm.max(20) as f32, lead as usize);
         self.backend.cmd(Cmd::PreviewPlay {
             id: crate::audio::PREVIEW_TRANSIENT,
             samples: Arc::from(b),
@@ -14826,16 +14873,24 @@ impl App {
     /// pattern down to it made "preview" play a meaningless blip (the
     /// v10.2 "preview doesn't work in the piano roll" report).
     fn render_pattern_preview(&mut self, pat: &Pattern) -> Option<Arc<[f32]>> {
+        self.render_pattern_preview_from(pat, 0)
+    }
+
+    /// v296: [`Self::render_pattern_preview`] from the roll's start marker
+    /// (the events and the metronome grid are both re-based to `from_tick`).
+    fn render_pattern_preview_from(&mut self, pat: &Pattern, from_tick: u32) -> Option<Arc<[f32]>> {
         let sr = self.sample_rate.max(1);
-        let secs = (pat.len_samples(sr) as f32 / sr as f32 + 1.0).clamp(0.5, 60.0);
-        let buf = self.audition_render(&self.pattern_events(pat), secs)?;
+        let lead = pat.ticks_to_samples(from_tick, sr);
+        let secs = ((pat.len_samples(sr).saturating_sub(lead)) as f32 / sr as f32 + 1.0)
+            .clamp(0.5, 60.0);
+        let buf = self.audition_render(&self.pattern_events_from(pat, from_tick), secs)?;
         // v37 R3: the roll's linked metronome — when the MAIN metro is on,
         // the pattern preview carries the same three-tone click grid the
         // transport plays, phase-locked to the pattern grid (the preview
         // starts at tick 0, so beats land on sec_per_beat multiples).
         if self.metro_on {
             let mut b = buf.to_vec();
-            Self::overlay_metro_clicks(&mut b, sr, 60.0 / pat.bpm.max(20) as f32);
+            Self::overlay_metro_clicks(&mut b, sr, 60.0 / pat.bpm.max(20) as f32, lead as usize);
             return Some(Arc::from(b));
         }
         Some(buf)
@@ -14843,7 +14898,9 @@ impl App {
 
     /// v37 R3: paint the metronome grid onto a preview render. Click
     /// tones/decays mirror the RT metronome (1760/1175/880 Hz, 25 ms).
-    fn overlay_metro_clicks(buf: &mut [f32], sr: u32, sec_per_beat: f32) {
+    /// v296: `lead` = samples of pattern time BEFORE `buf[0]` (the roll's
+    /// start marker) — the click grid stays phase-locked to the pattern.
+    fn overlay_metro_clicks(buf: &mut [f32], sr: u32, sec_per_beat: f32, lead: usize) {
         let beat = (sec_per_beat.max(0.05) * sr as f32) as usize;
         if beat < 8 {
             return;
@@ -14851,14 +14908,14 @@ impl App {
         let dur = (sr / 40).max(2) as i64; // 25 ms
         let decay = sr as f32 * 0.012;
         let mut k: i64 = 0;
-        while (k * beat as i64) < buf.len() as i64 {
+        while (k * beat as i64 - lead as i64) < buf.len() as i64 {
             let beat_no = (k / beat as i64) % 4;
             let (f, a) = if beat_no == 0 {
                 (1760.0f32, 0.4f32)
             } else {
                 (1175.0, 0.28)
             };
-            let start = k * beat as i64;
+            let start = k * beat as i64 - lead as i64;
             for i in 0..dur {
                 let at = start + i;
                 if at >= 0 && (at as usize) < buf.len() {
@@ -14912,7 +14969,7 @@ impl App {
                 return;
             }
             if self.metro_on {
-                self.preview_metro_only(&pat);
+                self.preview_metro_only(&pat, 0);
             }
             self.preview_playing = Some(key);
             self.status = format!("preview playing \u{b7} {}", self.preview_set_label(&route));
@@ -14952,6 +15009,85 @@ impl App {
         self.roll_pass(ui, idx, false);
     }
 
+    /// v296 (card t_4b38360f): start (or RE-start) the roll's pattern
+    /// preview from `from_tick` — the one body behind the preview button,
+    /// SPACE, and the start-marker re-seek (v38 R1/v96/v46 semantics
+    /// unchanged; only the origin moved off tick 0).
+    fn roll_start_preview(&mut self, pat: &Pattern, from_tick: u32) {
+        // v38 R6: an empty pattern previews to silence — say so
+        // instead of pretending a transport started.
+        if pat.notes.is_empty() && pat.ccs.is_empty() && pat.press.is_empty() {
+            self.status = "preview: nothing to play \u{b7} place a note first".into();
+        } else {
+            // v38 R1: the pattern goes through the LIVE track
+            // instrument as an RT audition voice — instant, no
+            // plugin instantiation, and it is the SAME instance the
+            // clips will play. Linked metro joins as a click-only
+            // transient voice, phase-locked to tick 0.
+            // v96 (sc-2): the route is a SET — one audition voice per
+            // routed track, so a selected SC pair previews together.
+            let route = self.preview_route();
+            if !route.is_empty() {
+                let mut ev = self.pattern_events_from(pat, from_tick);
+                if ev.is_empty() {
+                    self.status = if from_tick > 0 {
+                        "preview: nothing to play after the start marker \u{b7} drag it earlier".into()
+                    } else {
+                        "preview: pattern has no notes yet \u{b7} draw one first".into()
+                    };
+                } else {
+                    ev.sort_unstable();
+                    // v46: starting a pattern preview ends any
+                    // held key, and the pattern itself plays
+                    // through private COPIES of the instruments.
+                    self.roll_key_release();
+                    self.backend.engine.stop_audition();
+                    // v296: a re-seek restarts a running preview — drop its
+                    // metronome transient too, or the clicks stack.
+                    self.backend.cmd(Cmd::PreviewStop { id: None });
+                    if self.audition_tracks(&route, ev) == 0 {
+                        self.status = "preview: no synth available".into();
+                    } else {
+                        if self.metro_on {
+                            self.preview_metro_only(pat, from_tick);
+                        }
+                        self.preview_playing = Some("piano roll".into());
+                        self.status = format!(
+                            "preview playing \u{b7} {} \u{b7} space or STOP ends it",
+                            self.preview_set_label(&route)
+                        );
+                    }
+                }
+            } else if let Some(buf) = self.render_pattern_preview_from(pat, from_tick) {
+                // Edit echo, not an audition: replace anything playing.
+                self.backend.cmd(Cmd::PreviewStop { id: None });
+                self.backend.cmd(Cmd::PreviewPlay {
+                    id: crate::audio::PREVIEW_TRANSIENT,
+                    samples: buf,
+                });
+                self.preview_playing = Some("piano roll".into());
+                self.status =
+                    "preview playing \u{b7} default (piano) \u{b7} space or STOP ends it"
+                        .into();
+            } else {
+                self.status = "preview: no synth available".into();
+            }
+        }
+        if from_tick > 0 && self.preview_playing.is_some() {
+            let at = Self::roll_pos_label(from_tick);
+            self.status = format!("{} \u{b7} from {at}", self.status);
+        }
+    }
+
+    /// v296: "bar 2 beat 3" label for a roll tick (4/4 at PPQ — the same
+    /// bar/beat grid the roll's ruler numbers).
+    fn roll_pos_label(tick: u32) -> String {
+        let beat_t = PPQ as u32;
+        let bar = tick / (beat_t * 4) + 1;
+        let beat = (tick % (beat_t * 4)) / beat_t + 1;
+        format!("bar {bar} beat {beat}")
+    }
+
     /// v35: the roll's take→paint→restore pass. `docked` = paint the
     /// body directly inside a dock panel (the dock header owns the
     /// close); otherwise paint the classic floating chrome, tracking the
@@ -14985,16 +15121,24 @@ impl App {
         // move — the bar must follow the preview voice's own cursor or it
         // sits at zero all audition long (the v10.2 "bar never moves"
         // report). Otherwise the transport position as always.
-        let playhead = if self.backend.engine.audition_active() {
-            // v38 R4: a LIVE audition moves the bar with the voice's own
-            // RT cursor; otherwise the offline preview voice, then the
-            // transport as always.
-            self.backend.engine.audition_pos()
-        } else if self.backend.engine.preview_active() {
-            self.backend.engine.preview_pos()
-        } else {
-            self.backend.engine.pos()
-        };
+        // v296 (card t_4b38360f): the bar is the roll's START MARKER while
+        // stopped (and after STOP — it returns to the marker), and marker +
+        // the voice's own cursor while previewing (the voice starts AT the
+        // marker, so its cursor counts from there). A held piano key never
+        // moves it.
+        let marker_samples = roll
+            .pat
+            .ticks_to_samples(roll.start_tick.min(roll.pat.len_ticks), sr);
+        let playhead = marker_samples
+            + if self.backend.engine.audition_active() && self.roll_hold.is_none() {
+                // v38 R4: a LIVE audition moves the bar with the voice's
+                // own RT cursor; otherwise the offline preview voice.
+                self.backend.engine.audition_pos()
+            } else if self.backend.engine.preview_active() {
+                self.backend.engine.preview_pos()
+            } else {
+                0
+            };
         let sel = self.selected;
         let mut save = false;
         let mut clear = false;
@@ -15466,60 +15610,10 @@ impl App {
             roll.pat.len_ticks = end;
         }
         if preview {
+            // v296: the preview starts at the roll's START MARKER.
             let pat = roll.pat.clone();
-            // v38 R6: an empty pattern previews to silence — say so
-            // instead of pretending a transport started.
-            if pat.notes.is_empty() && pat.ccs.is_empty() && pat.press.is_empty() {
-                self.status = "preview: nothing to play \u{b7} place a note first".into();
-            } else {
-                // v38 R1: the pattern goes through the LIVE track
-                // instrument as an RT audition voice — instant, no
-                // plugin instantiation, and it is the SAME instance the
-                // clips will play. Linked metro joins as a click-only
-                // transient voice, phase-locked to tick 0.
-                // v96 (sc-2): the route is a SET — one audition voice per
-                // routed track, so a selected SC pair previews together.
-                let route = self.preview_route();
-                if !route.is_empty() {
-                    let mut ev = self.pattern_events(&pat);
-                    if ev.is_empty() {
-                        self.status =
-                            "preview: pattern has no notes yet \u{b7} draw one first".into();
-                    } else {
-                        ev.sort_unstable();
-                        // v46: starting a pattern preview ends any
-                        // held key, and the pattern itself plays
-                        // through private COPIES of the instruments.
-                        self.roll_key_release();
-                        self.backend.engine.stop_audition();
-                        if self.audition_tracks(&route, ev) == 0 {
-                            self.status = "preview: no synth available".into();
-                        } else {
-                            if self.metro_on {
-                                self.preview_metro_only(&pat);
-                            }
-                            self.preview_playing = Some("piano roll".into());
-                            self.status = format!(
-                                "preview playing \u{b7} {} \u{b7} space or STOP ends it",
-                                self.preview_set_label(&route)
-                            );
-                        }
-                    }
-                } else if let Some(buf) = self.render_pattern_preview(&pat) {
-                    // Edit echo, not an audition: replace anything playing.
-                    self.backend.cmd(Cmd::PreviewStop { id: None });
-                    self.backend.cmd(Cmd::PreviewPlay {
-                        id: crate::audio::PREVIEW_TRANSIENT,
-                        samples: buf,
-                    });
-                    self.preview_playing = Some("piano roll".into());
-                    self.status =
-                        "preview playing \u{b7} default (piano) \u{b7} space or STOP ends it"
-                            .into();
-                } else {
-                    self.status = "preview: no synth available".into();
-                }
-            }
+            let from = roll.start_tick.min(pat.len_ticks);
+            self.roll_start_preview(&pat, from);
         }
         // v105 (pb-3): the curve-edit echo survives the audition echo —
         // "what you did · what you're hearing" in one line (placed pattern).
@@ -16056,6 +16150,16 @@ impl App {
         // Pixels from canvas bottom to the bottom of note 0.
         let s_px = roll.vscroll_px;
         painter.rect_filled(rect, 2.0, Color32::from_rgb(22, 22, 26));
+        // v296: the ruler band behind the bar numbers (kit scrollbar-track
+        // tone) — the grab area for the preview start marker.
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.min.x + KEYS_W, rect.min.y),
+                egui::pos2(rect.max.x - SB, rect.min.y + ROLL_RULER_H),
+            ),
+            0.0,
+            crate::kit::SB_TRACK,
+        );
         let x_of = |t: f64| grid_x0 + ((t - roll.scroll_sec) * px_per_sec) as f32;
         // vscroll_px counts keyboard pixels scrolled up from the
         // bottom, so a row's TOP sits at B + s − (n+1)·r. (The old
@@ -16205,14 +16309,22 @@ impl App {
                 egui::Stroke::new(1.6f32, Color32::from_rgb(230, 180, 90)),
             );
         }
+        // v296: while the marker is being scrubbed the bar IS the marker
+        // (a mid-play drag must not add the old voice's cursor on top).
+        let playhead = if matches!(roll.gesture, RollGesture::Seek) {
+            roll.pat
+                .ticks_to_samples(roll.start_tick.min(roll.pat.len_ticks), sr)
+        } else {
+            playhead
+        };
         let phx = x_of(playhead as f64 / sr as f64);
-        if phx > grid_x0 && phx < rect.max.x - SB {
+        if phx >= grid_x0 && phx < rect.max.x - SB {
             painter.line_segment(
                 [
                     egui::pos2(phx, rect.min.y),
                     egui::pos2(phx, rect.max.y - SB),
                 ],
-                egui::Stroke::new(1.4f32, Color32::from_rgb(90, 220, 120)),
+                egui::Stroke::new(1.4f32, COL_ROLL_BAR),
             );
         }
         // notes (+ yellow end caps on the selected ones — the
@@ -16434,12 +16546,29 @@ impl App {
                 );
             }
         }
+        // v296: the start-marker flag — a vector triangle on the ruler band
+        // at the bar (no glyphs), painted over the notes.
+        {
+            let fx = phx.clamp(grid_x0, rect.max.x - SB);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(fx - 5.0, rect.min.y),
+                    egui::pos2(fx + 5.0, rect.min.y),
+                    egui::pos2(fx, rect.min.y + 8.0),
+                ],
+                COL_ROLL_BAR,
+                egui::Stroke::NONE,
+            ));
+        }
         // ================= gestures =================
         let grid_top = rect.min.y;
         let grid_bot = rect.max.y - SB;
         let in_grid = |pt: egui::Pos2| {
             pt.x >= grid_x0 && pt.x <= rect.max.x - SB && pt.y >= grid_top && pt.y <= grid_bot
         };
+        // v296: the ruler band (top ROLL_RULER_H px of the grid) owns the
+        // press — it never draws or selects notes.
+        let in_ruler = |pt: egui::Pos2| in_grid(pt) && pt.y <= grid_top + ROLL_RULER_H;
         // v52 R6: expression lanes painted over the bottom of the grid
         // (DAW lane language): a velocity strip (BAR HEIGHT = velocity,
         // the "want height not horizontal" want — drag bars there) and a
@@ -16897,6 +17026,9 @@ impl App {
             // (the track-separator idiom) — before the grid's own cursors.
             if in_vel_handle(hp) {
                 Some(egui::CursorIcon::ResizeVertical)
+            } else if in_ruler(hp) || matches!(roll.gesture, RollGesture::Seek) {
+                // v296: the main ruler's pointing hand (click/drag to seek).
+                Some(egui::CursorIcon::PointingHand)
             } else if in_grid(hp) {
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, hp) {
                     Some((_, n0, n1)) => {
@@ -17005,6 +17137,21 @@ impl App {
                     );
                 }
             }
+        }
+        // v296 (t_4b38360f): the ruler band's hover echo — the affordance
+        // names what a press does and where the marker sits (same family,
+        // anchor, size and hue as the lane echoes above).
+        if let Some(hp) = hover.filter(|p| in_ruler(*p)) {
+            painter.text(
+                hp + egui::vec2(12.0, 14.0),
+                egui::Align2::LEFT_TOP,
+                format!(
+                    "start marker \u{b7} {} \u{b7} click or drag = preview plays from here",
+                    Self::roll_pos_label(roll.start_tick)
+                ),
+                egui::FontId::proportional(9.0),
+                COL_VEL_HOVER_TXT,
+            );
         }
         // v271 (t_e1e33b3c): the seam handle's hover echo — the affordance
         // says what it does (the feedback law), and names the view window's
@@ -17141,8 +17288,21 @@ impl App {
             if press_now && matches!(roll.gesture, RollGesture::None) && in_grid(pt) {
                 let sec = sec_at(pt.x);
                 let row = (row_at(pt.y).clamp(0, 127)) as u8;
+                // v296: the ruler band seeks the start marker.
+                if in_ruler(pt) {
+                    roll.gesture = RollGesture::Seek;
+                    let tk = tick_of(snap(sec)).min(roll.pat.len_ticks);
+                    roll.start_tick = tk;
+                    self.status = format!(
+                        "start marker \u{b7} {} \u{b7} preview + SPACE play from here",
+                        Self::roll_pos_label(tk)
+                    );
+                    // Mid-play: re-seek the live preview voice to the marker.
+                    if self.preview_running() && self.roll_hold.is_none() {
+                        *preview = true;
+                    }
                 // v52 R6: the expression lanes own their bands.
-                if in_bend(pt) {
+                } else if in_bend(pt) {
                     match bend_hit_at(&roll.pat.bend_segs, pt) {
                         Some((i, 0)) => {
                             roll.sel_bend = Some(i);
@@ -17683,6 +17843,19 @@ impl App {
                         self.set_vel_lane_h(h0 + (y0 - pt.y));
                     }
                     RollGesture::Marquee { .. } => {} // painted live
+                    RollGesture::Seek => {
+                        // v296: x only — the scrub keeps tracking when the
+                        // pointer leaves the band vertically.
+                        let sec = sec_at(pt.x.clamp(grid_x0, rect.max.x - SB));
+                        let tk = tick_of(snap(sec)).min(roll.pat.len_ticks);
+                        if tk != roll.start_tick {
+                            roll.start_tick = tk;
+                            self.status = format!(
+                                "start marker \u{b7} {} \u{b7} release, then preview or SPACE",
+                                Self::roll_pos_label(tk)
+                            );
+                        }
+                    }
                     RollGesture::None => {}
                 }
             }
@@ -17692,7 +17865,14 @@ impl App {
                 let was_move = matches!(roll.gesture, RollGesture::Move { .. });
                 let was_resize = matches!(roll.gesture, RollGesture::Resize { .. });
                 let was_vel_resize = matches!(roll.gesture, RollGesture::VelLaneResize { .. });
-                if let RollGesture::Marquee { from, add } = roll.gesture {
+                let was_seek = matches!(roll.gesture, RollGesture::Seek);
+                if was_seek {
+                    // v296: a mid-play scrub re-seeks the voice ONCE, on release
+                    // (an offline re-render per drag frame would stutter).
+                    if self.preview_running() && self.roll_hold.is_none() {
+                        *preview = true;
+                    }
+                } else if let RollGesture::Marquee { from, add } = roll.gesture {
                     let box_r = egui::Rect::from_two_pos(from, pt);
                     let hits: Vec<usize> = roll
                         .pat
@@ -18292,6 +18472,7 @@ impl App {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
                     menu_anchor: None,
+                    start_tick: 0,
                 }));
                 self.roll_keep_focus = true;
                 return;
@@ -49566,6 +49747,7 @@ mod tests {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
             menu_anchor: None,
+            start_tick: 0,
         }));
         frame(&mut app, &ctx, vec![]);
         assert_eq!(win_count(&app), 6, "roll slot registered");
@@ -49829,6 +50011,7 @@ mod tests {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
             menu_anchor: None,
+            start_tick: 0,
         }));
         frame(&mut app, &ctx, vec![]);
         app.remove_asset_at(0);
@@ -74896,6 +75079,234 @@ mod tests {
     /// A4: the config→App mapping. The legacy scalar loads as a
     /// ONE-ELEMENT set; a set wins over the scalar; the set normalizes;
     /// out-of-table entries are dropped; empty means default piano.
+    // ---- v296 (card t_4b38360f): the roll's movable playback bar ----------
+
+    fn v296_note(note: u8, start: u32, len: u32) -> crate::midipat::Note {
+        crate::midipat::Note {
+            ch: 0,
+            note,
+            vel: 100,
+            press: 0,
+            start,
+            len,
+            bend: None,
+        }
+    }
+
+    /// Geometry shared with the grid: (canvas rect, grid_x0, px/beat).
+    fn v296_open(tag: &str) -> (App, egui::Context, egui::Rect) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.sample_rate = 48_000;
+        app.snap_on = true;
+        app.snap_sub = 0; // quarter note = one beat
+        app.preview_tracks = vec![0];
+        let canvas = open_roll_headless(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes = vec![v296_note(60, 0, 480), v296_note(62, 960, 480), v296_note(64, 1920, 480)];
+            r.pat.len_ticks = 2400;
+            r.px_per_beat = 90.0;
+            r.scroll_sec = 0.0;
+        }
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        (app, ctx, canvas)
+    }
+
+    fn v296_bar_x(app: &mut App, ctx: &egui::Context) -> Option<f32> {
+        let green = crate::ui::COL_ROLL_BAR;
+        painted_lines(app, ctx)
+            .into_iter()
+            .find(|(p, c)| *c == green && p.len() == 2 && (p[0].x - p[1].x).abs() < 0.01)
+            .map(|(p, _)| p[0].x)
+    }
+
+    /// Pure seam: events re-based to the marker. Notes wholly before are
+    /// silent, the spanning note sounds from sample 0 for its remainder,
+    /// the CC/bend state set before the marker is CHASED to sample 0.
+    #[test]
+    fn v296_events_from_marker_silence_span_and_chase() {
+        let mut app = headless_app("v296ev");
+        app.sample_rate = 48_000;
+        let mut pat = Pattern::new(120);
+        pat.notes = vec![v296_note(60, 0, 480), v296_note(62, 960, 960), v296_note(64, 2400, 480)];
+        pat.ccs.push(crate::midipat::Cc { ch: 0, num: 7, val: 90, at: 100 });
+        pat.ccs.push(crate::midipat::Cc { ch: 0, num: 7, val: 40, at: 700 });
+        pat.bends.push(crate::midipat::Bend { ch: 0, val: 9000, at: 200 });
+        let all = app.pattern_events(&pat);
+        assert_eq!(all, app.pattern_events_from(&pat, 0), "marker 0 = the pre-v296 stream");
+        let spb = pat.ticks_to_samples(480, 48_000);
+        // marker mid-note (tick 1200, inside 62's 960..1920)
+        let ev = app.pattern_events_from(&pat, 1200);
+        let base = pat.ticks_to_samples(1200, 48_000);
+        let ons: Vec<_> = ev.iter().filter(|e| e.1 == 3).collect();
+        assert!(!ons.iter().any(|e| e.3 == 60), "note before the marker is silent: {ev:?}");
+        let span = ons.iter().find(|e| e.3 == 62).expect("spanning note sounds");
+        assert_eq!(span.0, 0, "spanning note starts AT the marker");
+        let off = ev.iter().find(|e| e.1 == 0 && e.3 == 62).expect("spanning note-off");
+        assert_eq!(off.0, pat.ticks_to_samples(1920, 48_000) - base, "keeps its REMAINING length");
+        let later = ons.iter().find(|e| e.3 == 64).expect("later note");
+        assert_eq!(later.0, pat.ticks_to_samples(2400, 48_000) - base);
+        // chase: the LAST CC7 before the marker (90 @100; 40 @700 is before 1200 too -> 40) at 0
+        let cc: Vec<_> = ev.iter().filter(|e| e.1 == 1).collect();
+        assert_eq!(cc.len(), 1, "one chased CC7: {cc:?}");
+        assert_eq!((cc[0].0, cc[0].4), (0, 40), "last value before the marker, at sample 0");
+        let bend: Vec<_> = ev.iter().filter(|e| e.1 == 5).collect();
+        assert_eq!(bend.len(), 1, "pitch-wheel state chased");
+        assert_eq!(bend[0].0, 0);
+        // marker past every note: nothing sounds, state chase may remain
+        let ev2 = app.pattern_events_from(&pat, 4000);
+        assert!(ev2.iter().all(|e| e.1 != 3), "no note-ons after the last note");
+        assert!(spb > 0);
+    }
+
+    /// Click the roll's ruler band: the marker lands on the snapped tick,
+    /// the bar paints at x = grid x0 + beats * px/beat (the grid's own
+    /// mapping), and it persists while stopped.
+    #[test]
+    fn v296_ruler_click_sets_marker_and_bar_paints_there() {
+        let (mut app, ctx, canvas) = v296_open("v296click");
+        let gx0 = canvas.min.x + 58.0;
+        // 2.2 beats -> Snap quarter floors to 2 beats = tick 960
+        let p = egui::pos2(gx0 + 198.0, canvas.min.y + 6.0);
+        click_pt(&mut app, &ctx, p);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.start_tick, 960, "ruler click sets the snapped start tick");
+        assert!(r.pat.notes.len() == 3 && !r.changed, "a ruler press never draws/selects a note");
+        let bx = v296_bar_x(&mut app, &ctx).expect("playback bar painted");
+        assert!((bx - (gx0 + 2.0 * 90.0)).abs() < 1.5, "bar x {bx} == tick->x {}", gx0 + 180.0);
+        assert!(app.status.contains("start marker") && app.status.contains("bar 1 beat 3"), "{}", app.status);
+        // Snap off -> sample-fine (mirrors note edit)
+        app.snap_on = false;
+        let p2 = egui::pos2(gx0 + 135.0, canvas.min.y + 6.0);
+        click_pt(&mut app, &ctx, p2);
+        frame(&mut app, &ctx, vec![]);
+        let t = app.piano_roll.as_ref().unwrap().start_tick;
+        assert!((718..=722).contains(&t), "1.5 beats ~ tick 720 unsnapped, got {t}");
+    }
+
+    /// Dragging the band scrubs the marker; clamped to the pattern.
+    #[test]
+    fn v296_ruler_drag_scrubs_marker_clamped() {
+        let (mut app, ctx, canvas) = v296_open("v296drag");
+        let gx0 = canvas.min.x + 58.0;
+        let from = egui::pos2(gx0 + 95.0, canvas.min.y + 6.0);
+        let to = egui::pos2(gx0 + 95.0 + 270.0, canvas.min.y + 40.0); // leaves the band vertically
+        drag_pt(&mut app, &ctx, from, to);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().start_tick,
+            1920,
+            "x = 4.05 beats snaps to beat 4 even though the pointer left the band vertically"
+        );
+        assert!(app.piano_roll.as_ref().unwrap().pat.notes.len() == 3, "no note drawn by the scrub");
+        // past the pattern end -> clamped to len_ticks
+        let far = egui::pos2(gx0 + 6.0 * 90.0, canvas.min.y + 6.0);
+        drag_pt(&mut app, &ctx, egui::pos2(gx0 + 92.0, canvas.min.y + 6.0), far);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(r.start_tick <= r.pat.len_ticks && r.start_tick >= 2400 - 480, "clamped to the pattern end: {}", r.start_tick);
+    }
+
+    /// Preview begins at the marker (button path), the bar returns to the
+    /// marker on STOP, and a re-seek mid-play restarts the voice there.
+    #[test]
+    fn v296_preview_starts_at_marker_reseeks_midplay_and_stop_returns() {
+        let (mut app, ctx, canvas) = v296_open("v296play");
+        let gx0 = canvas.min.x + 58.0;
+        click_pt(&mut app, &ctx, egui::pos2(gx0 + 198.0, canvas.min.y + 6.0)); // marker = tick 960
+        frame(&mut app, &ctx, vec![]);
+        let pv = find_exact_v296(&mut app, &ctx, "preview").expect("preview button").center();
+        click_pt(&mut app, &ctx, pv);
+        let snap = app.backend.engine.audition_snapshot();
+        assert_eq!(snap.len(), 1, "one voice on the routed track");
+        let ev = &snap[0].ev;
+        let first_on = ev.iter().filter(|e| e.1 == 3).min().expect("a note-on");
+        assert_eq!((first_on.0, first_on.3), (0, 62), "first sound = the note AT the marker, at sample 0: {ev:?}");
+        assert!(!ev.iter().any(|e| e.1 == 3 && e.3 == 60), "earlier notes silent");
+        let vid0 = snap[0].vid;
+        assert!(app.status.contains("from bar 1 beat 3"), "{}", app.status);
+        // mid-play drag to beat 4 (tick 1440 -> only the tick-1920 note remains)
+        let a = egui::pos2(gx0 + 180.0, canvas.min.y + 6.0);
+        let b = egui::pos2(gx0 + 4.0 * 90.0 + 3.0, canvas.min.y + 6.0);
+        drag_pt(&mut app, &ctx, a, b);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let snap2 = app.backend.engine.audition_snapshot();
+        assert_eq!(snap2.len(), 1, "re-seek replaces, never stacks, the voice");
+        assert!(snap2[0].vid > vid0, "voice restarted on release");
+        let on2 = snap2[0].ev.iter().filter(|e| e.1 == 3).min().unwrap();
+        assert_eq!(on2.3, 64, "re-seeked preview starts at the later marker: {:?}", snap2[0].ev);
+        // STOP (the button reads STOP while running): bar rests on the marker
+        let stop = find_exact_v296(&mut app, &ctx, "STOP").expect("STOP button").center();
+        click_pt(&mut app, &ctx, stop);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!app.preview_running(), "stopped");
+        let bx = v296_bar_x(&mut app, &ctx).expect("bar painted after stop");
+        assert!((bx - (gx0 + 4.0 * 90.0)).abs() < 1.5, "bar returns to the marker: {bx}");
+        assert_eq!(app.piano_roll.as_ref().unwrap().start_tick, 1920, "marker survives stop");
+    }
+
+    /// SPACE (roll focused) starts from the marker too.
+    #[test]
+    fn v296_space_previews_from_marker() {
+        let (mut app, ctx, canvas) = v296_open("v296space");
+        let gx0 = canvas.min.x + 58.0;
+        click_pt(&mut app, &ctx, egui::pos2(gx0 + 198.0, canvas.min.y + 6.0));
+        app.piano_roll.as_mut().unwrap().focused = true;
+        frame(&mut app, &ctx, vec![key_ev(egui::Key::Space, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        let snap = app.backend.engine.audition_snapshot();
+        assert_eq!(snap.len(), 1, "SPACE staged the voice");
+        let first = snap[0].ev.iter().filter(|e| e.1 == 3).min().unwrap();
+        assert_eq!((first.0, first.3), (0, 62));
+    }
+
+    /// Hover text on the new affordance (coverage_audit's law).
+    #[test]
+    fn v296_ruler_hover_names_the_marker() {
+        let (mut app, ctx, canvas) = v296_open("v296hover");
+        let p = egui::pos2(canvas.min.x + 58.0 + 120.0, canvas.min.y + 6.0);
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame(&mut app, &ctx, vec![moved(egui::pos2(p.x + 1.0, p.y))]);
+        let hit = galley_at(&mut app, &ctx, "start marker");
+        assert!(hit.is_some(), "ruler hover echo names the start marker");
+    }
+
+    fn find_exact_v296(app: &mut App, ctx: &egui::Context, want: &str) -> Option<egui::Rect> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let hit = out.shapes.iter().rev().find_map(|cs| {
+            if let egui::epaint::Shape::Text(t) = &cs.shape {
+                if t.galley.text() == want {
+                    return Some(t.pos);
+                }
+            }
+            None
+        });
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        hit.map(|p| egui::Rect::from_min_size(p, egui::vec2(4.0, 12.0)))
+    }
+
     #[test]
     fn v96_preview_set_mapping() {
         let scalar = Config { preview_track: Some(3), ..Config::default() };
@@ -78438,6 +78849,7 @@ mod tests {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
             menu_anchor: None,
+            start_tick: 0,
         }));
         frame(&mut app, &ctx, vec![]);
         (app, ctx)
