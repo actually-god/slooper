@@ -1444,7 +1444,7 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
             ui.label(
                 RichText::new(
                     "no custom presets \u{2014} draw and save one in the \
-                     sampler map window",
+                     sampler's KEY MAP section",
                 )
                 .weak()
                 .small(),
@@ -1455,7 +1455,7 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 .selectable_label(cur_id == 255 && &cur_name == nm, nm.as_str())
                 .on_hover_text(
                     "use this crossfade preset for clip overlaps \
-                     (edit curves in the sampler map window)",
+                     (edit curves in the sampler's KEY MAP section)",
                 )
                 .clicked()
             {
@@ -4842,7 +4842,7 @@ impl App {
         if skipped > 0 {
             self.status = format!(
                 "master chain: {skipped} plugin row(s) skipped \u{2014} \
-                 the master bus is script-only in v272"
+                 the master bus takes script effects only"
             );
         }
         // v272: the master live row keeps the track law — row/instance
@@ -12442,7 +12442,7 @@ impl App {
                             "The MASTER channel's chain: the sum of every track \
                              routed to MASTER passes through these effects \
                              before the master fader \u{b7} click to open the \
-                             chain window (script effects only in v272)",
+                             chain window (script effects only \u{2014} plugin hosting on the master bus is not available yet)",
                         )
                         .clicked()
                     {
@@ -19658,7 +19658,7 @@ impl App {
         ui.label(
             RichText::new(
                 "drag a lane block onto a piano key \u{b7} or select a lane and click a key \
-                 \u{b7} key clicks preview the sample \u{b7} full range C-1\u{2026}G8 (scroll \
+                 \u{b7} key clicks preview the sample \u{b7} all 128 MIDI notes (scroll \
                  below) \u{b7} cutoff: zones switch at the midpoint, ties go DOWN \u{b7} \
                  crossfade: the two nearest samples mix by inverse distance \u{b7} several \
                  lanes on ONE key = velocity layers (the v value) \u{b7} drag a RACK sample \
@@ -22774,7 +22774,7 @@ impl App {
             if skipped > 0 {
                 self.status = format!(
                     "project: {skipped} master-chain plugin row(s) skipped \u{2014} \
-                     the master bus is script-only in v272"
+                     the master bus takes script effects only"
                 );
             }
             self.rebuild_master_fx();
@@ -25938,7 +25938,7 @@ fn file_buttons(ui: &mut egui::Ui, app: &mut App) {
 fn view_buttons(ui: &mut egui::Ui, app: &mut App) {
     if ui
         .button("Export")
-        .on_hover_text("open the export dialog (Ctrl+E)")
+        .on_hover_text("open the export dialog (default key: E, rebindable in Settings)")
         .clicked()
     {
         app.show_export = true;
@@ -30457,8 +30457,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
         ui.label(
             RichText::new(
                 "Add a folder: its audio files become clips you can \
-                         drag onto tracks. The FIRST folder also receives \
-                         every recording as a WAV.",
+                         drag onto tracks. New recordings land in the folder marked \
+                         \"use for recordings\" (right-click a folder), else in the \
+                         top sub-folder of the first folder.",
             )
             .weak()
             .small(),
@@ -34411,8 +34412,8 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
     ui.label(
         RichText::new(
             "[rust] native synth script (compiled Rust, in the script folder) \u{2014} \
-                     [vst2] / [vst3] plugin instrument (a `.so` in a plugin folder). A border \
-                     marks the synth this track is playing.",
+                     [vst2] / [vst3] / [clap] plugin instrument (a plugin file in one of the plugin \
+                     folders). A border marks the synth this track is playing.",
         )
         .weak()
         .small(),
@@ -34487,7 +34488,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         if ui
             .button(RichText::new("Automation").strong())
             .on_hover_text(
-                "Open the automation manager (curve editor). With a red                  automation clip selected (or an AUTO asset picked in the                  rack) it OPENS THAT curve; otherwise it starts a fresh one                  \u{2014} save creates a new asset + clip. Right-click any                  automatable control to record or create one.",
+                "Open the automation manager (curve editor). With a red automation clip selected (or an AUTO asset picked in the rack) it OPENS THAT curve; otherwise it starts a fresh one \u{2014} save creates a new asset + clip. Right-click any automatable control to record or create one.",
             )
             .clicked()
             && app.auto_edit.is_none()
@@ -36437,7 +36438,7 @@ fn lane_row(
                     app.auto_node = None;
                     app.push_project();
                     app.status = (
-                        "automation: node edited \u{b7} drag dots, click to add,                          RMB deletes, wheel bends"
+                        "automation: node edited \u{b7} drag dots, click to add, RMB deletes, wheel bends"
                     )
                     .into();
                 } else if tt == t && kk == k && cc < clips.len() {
@@ -37718,7 +37719,7 @@ fn level_shown(app: &App, i: usize, kind: u8) -> (u8, bool) {
 /// dock strip rows and the mix-page columns (goal 2: one design voice).
 fn level_hover(kind: u8) -> &'static str {
     match kind {
-        KIND_VOL => "Track playback volume: -inf…+6 dB (0 dB = three-quarters). Right-click for exact entry and automation.",
+        KIND_VOL => "Track playback volume: -inf…+6 dB (0 dB sits at 115 of 127 on the slider). Right-click for exact entry and automation.",
         KIND_GAIN => "Track gain trim: 0 = silence, 80 = 0 dB, 127 = +10 dB. Right-click creates an automation asset; double-click sets an exact value.",
         _ => "Track pan: -100 = hard left, 0 = centre, +100 = hard right. Right-click for exact entry and automation.",
     }
@@ -38414,7 +38415,7 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             }
             if app.export_whole {
                 ui.label(
-                    RichText::new("Whole project = every sounding track, all lanes, mixer trims, pans and effects.")
+                    RichText::new("Whole project = every sounding track, all lanes, mixer trims, pans, effects and the master chain. Per-track and selection exports skip the master chain.")
                         .weak()
                         .small(),
                 );
@@ -38867,8 +38868,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         // reading a track table slot that does not exist.
         ui.label(
             RichText::new(
-                "Sidechain in \u{2014} the master chain reads silence (no SC on \
-                 the master bus in v272)",
+                "Sidechain in \u{2014} the master chain reads silence (the \
+                 master bus has no sidechain source)",
             )
             .weak()
             .small(),
@@ -39151,7 +39152,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     ui.label(
         RichText::new(
             "Chain slots run top-down on this track's signal, after gain and volume, \
-                     before pan. Effects scripts and VST2 (`.so`) / VST3 (`.vst3`) plugins mix \
+                     before pan. Effects scripts and VST2 / VST3 / CLAP plugins mix \
                      freely in any order; click a slot to open its controls.",
         )
         .weak()
@@ -93877,6 +93878,107 @@ mod tests {
         assert!(
             prod.contains("\"spectrum\",\n                    cap_fid,"),
             "the caption paint has ONE prod site (no forked caption paint)"
+        );
+    }
+
+    // ---- DOCS-INAPP (card t_2c3ed81c): in-app copy freshness pins ----------
+    //
+    // Source-scan half: every needle is assembled with `concat!` so this
+    // test module never matches its own literals, and the scan is cut at
+    // the column-0 `mod tests` anchor (prod text only).
+
+    fn inapp_prod_src() -> String {
+        let src = include_str!("ui.rs").replace("\r\n", "\n");
+        let cut = src.find("\nmod tests").expect("mod tests at column 0");
+        src[..cut].to_string()
+    }
+
+    /// Stale claims are gone from prod strings; each fresh replacement
+    /// exists exactly once.
+    #[test]
+    fn inapp_copy_stale_claims_retired() {
+        let prod = inapp_prod_src();
+        let gone: [(&str, &str); 9] = [
+            // Export hover advertised Ctrl+E; the bound key is a bare E
+            // (keybound actions never fire with Ctrl/Cmd held).
+            (concat!("export dialog (Ctrl", "+E)"), "export hover"),
+            // vol 0 dB sits at 115/127 (VOL_UNITY_MIDI), not 3/4.
+            (concat!("0 dB = three", "-quarters"), "volume hover"),
+            // internal chain numbers must not leak into user copy.
+            (concat!("script-only in ", "v272"), "master-chain copy"),
+            (concat!("the master bus in ", "v272"), "master SC copy"),
+            (concat!("effects only in ", "v272"), "master FX chip hover"),
+            // plugin formats: CLAP is hosted; no `.so`-only wording.
+            (concat!("(a `.so` in a ", "plugin folder)"), "synth picker legend"),
+            (concat!("VST2 (`.so`) / VST3 (`.vst3`)", " plugins"), "chain footer"),
+            // recordings: not 'the first folder' - the use-for-recordings
+            // target wins (record_dir).
+            (concat!("The FIRST folder also receives ", "every recording"), "rack hint"),
+            // the sampler map is an inline KEY MAP section, not a window.
+            (concat!("sampler map ", "window"), "sampler map window"),
+        ];
+        for (needle, what) in gone {
+            assert!(!prod.contains(needle), "{what}: stale copy {needle:?} is back");
+        }
+        let fresh: [&str; 5] = [
+            "default key: E, rebindable in Settings",
+            "0 dB sits at 115 of 127 on the slider",
+            "[vst2] / [vst3] / [clap] plugin instrument",
+            "VST2 / VST3 / CLAP plugins mix",
+            "sampler's KEY MAP section",
+        ];
+        for needle in fresh {
+            assert!(
+                prod.matches(needle).count() >= 1,
+                "fresh copy {needle:?} missing from prod ui.rs"
+            );
+        }
+    }
+
+    /// No tooltip / hint literal carries a run of padding spaces (a
+    /// `\<newline>` continuation inside a string eats leading whitespace;
+    /// a backslash-less line break keeps the indent in the shown text).
+    #[test]
+    fn inapp_copy_no_padding_runs_in_user_strings() {
+        let prod = inapp_prod_src();
+        let mut bad = Vec::new();
+        for (ln, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") || !t.contains('"') {
+                continue;
+            }
+            // text between the first and last quote of a one-line literal
+            let (a, b) = (t.find('"').unwrap(), t.rfind('"').unwrap());
+            if b > a && t[a..b].contains("                ") {
+                bad.push(ln + 1);
+            }
+        }
+        assert!(bad.is_empty(), "padding runs inside string literals at lines {bad:?}");
+    }
+
+    /// Painted half: the export dialog's Whole-project explanation names
+    /// the master chain (what the render really runs) and the rack's
+    /// empty-state hint names the recordings target rule.
+    #[test]
+    fn inapp_copy_export_and_rack_hints_paint() {
+        let mut app = headless_app("inappcopy");
+        clear_canvas(&mut app);
+        app.show_export = true;
+        app.export_sel = false;
+        app.export_tracks = false;
+        app.export_whole = true;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "effects and the master chain").is_some(),
+            "Whole-project explanation must name the master chain"
+        );
+        app.show_export = false;
+        app.rack.clear();
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "New recordings land in the folder marked").is_some(),
+            "empty-rack hint must state the recordings target rule"
         );
     }
 }
