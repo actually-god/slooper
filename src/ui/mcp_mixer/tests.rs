@@ -206,8 +206,10 @@ fn v110_mcp_chain_script_roundtrip() {
     assert_eq!(l["count"], json!(1));
 
     // Bad args first (still zero change).
-    let e = is_error(&mut app, "chain.pick", json!({"track":0,"plugin":"no-such-thing"}));
-    assert_eq!(e["error"], "not_found");
+    // v289: an unknown name is `busy` while the (self-started) plugin scan
+    // is in flight, `not_found` only once it has landed — settle first.
+    let r = v289_pick_until_settled(&mut app, json!({"track":0,"plugin":"no-such-thing"}), 30);
+    assert_eq!(r["result"]["structuredContent"]["error"], "not_found", "{r}");
     let e = is_error(&mut app, "chain.remove", json!({"track":0,"slot":7}));
     assert_eq!(e["error"], "out_of_range");
     assert_eq!(app.fx_rows[0].len(), 1);
