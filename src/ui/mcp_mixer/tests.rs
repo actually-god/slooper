@@ -628,3 +628,111 @@ fn v197_mcp_mixer_route() {
     assert_eq!(g["route_tracks"], json!([3]));
     assert_eq!(g["route_master"], json!(false));
 }
+
+// ── v289: the plugin scan never depends on a window being open ───────────
+//
+// Card t_8174c3d6: on a fresh boot `chain.pick {plugin:"MVerb"}` answered
+// not_found until something opened the MIXER CHAIN window, because the
+// scan started only from that window's paint body. Pins drive the REAL
+// dispatcher on a fresh headless app that never opens a chain window.
+
+/// The committed CLAP fixture (platform-shaped; both committed binaries)
+/// copied into a one-file scan folder (chained single-component joins).
+fn v289_scan_folder(tag: &str) -> std::path::PathBuf {
+    let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("v270")
+        .join(if cfg!(windows) { "v270-slow-win.clap" } else { "v270-slow.clap" });
+    let dir = std::env::temp_dir().join(format!("sp-v289-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(&src, dir.join("v289fx.clap")).unwrap();
+    dir
+}
+
+/// Retry a chain.pick through the `busy` answer (the documented retry
+/// contract) for up to `secs`; returns the final dispatcher envelope.
+fn v289_pick_until_settled(app: &mut App, args: serde_json::Value, secs: u64) -> serde_json::Value {
+    let t0 = std::time::Instant::now();
+    loop {
+        let r = call(app, "chain.pick", args.clone());
+        let busy = r["result"]["structuredContent"]["error"] == "busy";
+        if !busy || t0.elapsed() >= std::time::Duration::from_secs(secs) {
+            return r;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// AC1+AC3: no window ever opened -> chain.catalog starts the scan itself
+/// and reports its true state, then the scanned plugin resolves in
+/// chain.pick. Pre-fix: scanned:false/plugins:[] forever, pick not_found.
+#[test]
+fn v289_catalog_starts_scan_without_a_window() {
+    let mut app = headless_app("v289cat");
+    let dir = v289_scan_folder("cat");
+    app.vst_dirs = vec![dir.to_string_lossy().into_owned()];
+    assert!(app.fx_window.is_none(), "fixture: no chain window ever opened");
+    assert!(!app.vst_scanned && app.vst_scan_rx.is_none(), "fresh boot: nothing scanned");
+
+    let first = structured(&mut app, "chain.catalog", json!({}));
+    assert!(
+        first["scanning"] == json!(true) || first["scanned"] == json!(true),
+        "the catalog call itself must start the scan: {first}"
+    );
+    if first["scanning"] == json!(true) {
+        let note = first["scan_note"].as_str().unwrap_or("");
+        assert!(note.contains("scanning"), "scan_note reports scan state, not a status echo: {note}");
+    }
+    // Poll the catalog like an agent would (each call drains the scan).
+    let t0 = std::time::Instant::now();
+    let mut cat = first;
+    while cat["scanned"] != json!(true) && t0.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cat = structured(&mut app, "chain.catalog", json!({}));
+    }
+    assert_eq!(cat["scanned"], json!(true), "scan must land with no window: {cat}");
+    assert_eq!(cat["scanning"], json!(false));
+    assert!(cat["count"].as_u64().unwrap_or(0) >= 1, "count reports ready plugins: {cat}");
+    assert!(
+        cat["scan_note"].as_str().is_some_and(|n| n.contains("scan complete")),
+        "scan_note is the true state: {cat}"
+    );
+    assert!(app.fx_window.is_none(), "still no window opened by the agent path");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AC1+AC3: chain.pick of an installed plugin as the VERY FIRST call on a
+/// fresh boot (no catalog read, no window) kicks the scan and resolves —
+/// `busy` (retryable) is the only transient answer, never `not_found`.
+#[test]
+fn v289_pick_first_call_resolves_installed_plugin() {
+    let mut app = headless_app("v289pick");
+    let dir = v289_scan_folder("pick");
+    app.vst_dirs = vec![dir.to_string_lossy().into_owned()];
+    assert!(app.fx_window.is_none());
+    let path = dir.join("v289fx.clap").to_string_lossy().into_owned();
+    let r = v289_pick_until_settled(&mut app, json!({"track":0,"plugin":path}), 30);
+    let sc = &r["result"]["structuredContent"];
+    assert_ne!(
+        sc["error"], "not_found",
+        "an installed plugin must never be not_found on a fresh boot: {r}"
+    );
+    assert_ne!(r["result"]["isError"].as_bool(), Some(true), "pick must succeed: {r}");
+    assert_eq!(sc["status"], "loading", "pick resolved through the scan: {r}");
+    assert_eq!(app.fx_rows[0].len(), 1, "the row entered via the add_fx_plugin seam");
+    assert!(app.fx_window.is_none(), "no chain window was needed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A genuinely UNKNOWN name stays not_found once the scan has landed (the
+/// busy answer is only for a scan still in flight).
+#[test]
+fn v289_unknown_plugin_is_not_found_after_scan_lands() {
+    let mut app = headless_app("v289unk");
+    app.vst_dirs = Vec::new();
+    let r = v289_pick_until_settled(&mut app, json!({"track":0,"plugin":"NoSuchPlugin289"}), 30);
+    assert_eq!(r["result"]["structuredContent"]["error"], "not_found", "{r}");
+    assert_eq!(app.fx_rows[0].len(), 0);
+}
