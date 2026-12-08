@@ -9941,8 +9941,39 @@ impl App {
         if path.trim().is_empty() {
             return false;
         }
-        if self.rack_index_jobs.iter().any(|j| j.path == path) {
-            return false; // already indexing this exact path
+        // v286-W1 (Windows parity, card t_8fc836c2): dedup is per-KIND.
+        // An explicit Scan must never be starved by an in-flight
+        // Fingerprint probe for the same path — the live tick's fp jobs
+        // race EVERY user refresh (the Windows CI run caught
+        // v76_rack_ops_echo + v13 starving on exactly this: the fp
+        // verdict landed "unchanged", the refresh's scan was dedup-
+        // rejected, and the "scanning …" start status orphaned with no
+        // echo ever coming). A Scan SUPERSEDES the probe (dropping the
+        // job drops the rx; the worker's send fails into the void and
+        // the walk ends harmlessly; the next tick re-arms the probe).
+        // An Fp during an in-flight Scan stays deduped — the scan lands
+        // the listing and the probe's verdict is moot.
+        if kind == crate::assets::IndexKind::Scan {
+            if let Some(pos) = self
+                .rack_index_jobs
+                .iter()
+                .position(|j| j.path == path && j.kind == crate::assets::IndexKind::Fingerprint)
+            {
+                self.rack_index_jobs.remove(pos);
+            }
+        } else if self
+            .rack_index_jobs
+            .iter()
+            .any(|j| j.path == path)
+        {
+            return false; // any job in flight for this path (fp verdict moot under a scan)
+        }
+        if self
+            .rack_index_jobs
+            .iter()
+            .any(|j| j.path == path && j.kind == kind)
+        {
+            return false; // already indexing this exact path (same kind)
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let wpath = path.clone();
@@ -31019,18 +31050,22 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         // worker thread — the v76 R2a "scanned … (N
                         // file(s))" echo lands with the index, and the
                         // start echo says the scan is flying (never
-                        // silent).
+                        // silent). v286-W1: the start echo is set ONLY
+                        // when the job actually started — an unconditional
+                        // "scanning …" orphaned itself whenever the start
+                        // was refused (the Windows CI starvation class).
                         let base = app
                             .rack
                             .get(fi)
                             .map(|f| base_name(&f.path))
                             .unwrap_or_default();
-                        app.status = format!("scanning \u{201c}{base}\u{201d} \u{2026}");
-                        app.rack_index_start(
+                        if app.rack_index_start(
                             fi,
                             crate::assets::IndexKind::Scan,
                             RackIndexEcho::Scanned,
-                        );
+                        ) {
+                            app.status = format!("scanning \u{201c}{base}\u{201d} \u{2026}");
+                        }
                     }
                     if let Some(fi) = browse {
                         let mut dlg = rfd::FileDialog::new().set_title("Rack folder");
@@ -48664,11 +48699,19 @@ mod tests {
             &ctx,
             vec![btn(scan.center(), egui::PointerButton::Primary, false)],
         );
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.rack[0].files.iter().any(|r| r.name == "snare"),
-            "scan found snare"
-        );
+        // v286: the scan rides a worker thread — bounded pump until
+        // snare lands (the Windows parity run caught this pin asserting
+        // after a SINGLE frame, which lost the landing race on the
+        // slower MSVC runner; the pre-v286 contract was an inline walk).
+        let mut found = false;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if app.rack[0].files.iter().any(|r| r.name == "snare") {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "scan found snare");
 
         // Click kick first (it becomes asset 0 — the patch param's
         // default — so the drag below flips 0 -> 1, unambiguous).
@@ -49026,8 +49069,8 @@ mod tests {
     }
 
     /// R1e: a DIRECTORY dropped on the rack becomes a new rack folder
-    /// (its files visible immediately) — the "+ folder" dialog without
-    /// the dialog.
+    /// (its files land with the v286 async index) — the "+ folder"
+    /// dialog without the dialog.
     #[test]
     fn v18_osdrop_folder_adds_rack_folder() {
         let mut app = headless_app("v18dropdir");
@@ -49051,6 +49094,16 @@ mod tests {
             "folder added to the rack: {}",
             app.status
         );
+        // v286: the index rides a worker thread — bounded pump until the
+        // folder's files land (the Windows parity run caught this pin
+        // asserting after ONE frame; the pre-v286 contract was an inline
+        // walk that had the files before the first frame ran).
+        for _ in 0..120 {
+            if !app.rack.last().unwrap().files.is_empty() {
+                break;
+            }
+            frame(&mut app, &ctx, vec![]);
+        }
         let last = app.rack.last().unwrap();
         assert_eq!(last.files.len(), 1, "its files scanned");
     }
