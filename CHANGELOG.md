@@ -8,6 +8,23 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **An agent can export audio, edit automation lanes and map MIDI controls
+  (MCP).** Nine new tools (the registry is now 64). `export.render` runs the
+  EXPORT window's own button body — whole project, one track, every track
+  (one file each) or a clip selection, WAV / FLAC / MP3 / OGG — and answers at
+  once with `rendering`; `export.status` is polled for the result (the
+  worker's own line plus the file size on disk), and a render started from the
+  GUI shows up there too. Existing files are never overwritten unless asked.
+  `automation.list` / `get` / `write` read and write curves through the
+  automation manager's own save bodies (new lane + clip, or overwrite in
+  place; node values are refused outside the target's range rather than
+  clamped) and `automation.record` arms / stops write-automation on a track —
+  stopping bounces each moved control into its own lane. `bindings.list` /
+  `set` / `remove` give the Settings MIDI-bindings table the learn commit
+  without the learning. The GUI's MIDI-learn commit, binding-cell Delete, and
+  the automation manager's save buttons were refactored to share one body
+  with these tools, so mouse and agent cannot drift.
+
 - **An agent can solo, mute and record-arm tracks (MCP).** `mixer.list` /
   `mixer.get` rows now carry the strip's three gates — `solo`, `mute` (the
   on/mute button's inverse) and `arm` (the REC/STOP button state) — and
