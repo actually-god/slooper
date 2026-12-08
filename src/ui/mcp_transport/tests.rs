@@ -149,6 +149,7 @@ fn v290_mcp_transport_tempo_loop_metronome() {
 #[test]
 fn v290_mcp_transport_validation_is_atomic() {
     let mut app = headless_app("v290val");
+    let loop_before = app.loop_tl;
     for (args, kind) in [
         (json!({}), "invalid_params"),
         (json!({"bpm": 19}), "out_of_range"),
@@ -166,10 +167,14 @@ fn v290_mcp_transport_validation_is_atomic() {
         assert!(!e["message"].as_str().unwrap_or_default().is_empty());
     }
     // A bad field NEVER half-applies the good ones beside it.
-    let e = is_error(&mut app, "transport.set", json!({"playing": true, "loop": true, "bpm": 999}));
+    let e = is_error(
+        &mut app,
+        "transport.set",
+        json!({"playing": true, "loop": !loop_before, "bpm": 999}),
+    );
     assert_eq!(e["error"], json!("out_of_range"));
     assert!(!app.backend.engine.transport_on(), "nothing started");
-    assert!(!app.loop_tl, "nothing toggled");
+    assert_eq!(app.loop_tl, loop_before, "nothing toggled");
 }
 
 #[test]
@@ -224,12 +229,12 @@ fn v290_mcp_project_save_list_load_roundtrip() {
     structured(&mut app, "mixer.set", json!({"track": 0, "control": "vol", "value": 90}));
     structured(&mut app, "project.save", json!({}));
     structured(&mut app, "mixer.set", json!({"track": 0, "control": "vol", "value": 40}));
-    assert_eq!(structured(&mut app, "mixer.get", json!({"track": 0}))["row"]["vol"], json!(40));
+    assert_eq!(structured(&mut app, "mixer.get", json!({"track": 0}))["vol"], json!(40));
     let ld = structured(&mut app, "project.load", json!({"name": "demo"}));
     assert_eq!(ld["current"], json!("demo"));
     assert!(ld["transport"].is_object(), "load acks the observed transport");
     assert_eq!(
-        structured(&mut app, "mixer.get", json!({"track": 0}))["row"]["vol"],
+        structured(&mut app, "mixer.get", json!({"track": 0}))["vol"],
         json!(90),
         "the saved level came back through the real apply_load seam"
     );
@@ -237,7 +242,7 @@ fn v290_mcp_project_save_list_load_roundtrip() {
     structured(&mut app, "mixer.set", json!({"track": 0, "control": "vol", "value": 12}));
     let p = ld["path"].as_str().unwrap().to_string();
     structured(&mut app, "project.load", json!({"path": p}));
-    assert_eq!(structured(&mut app, "mixer.get", json!({"track": 0}))["row"]["vol"], json!(90));
+    assert_eq!(structured(&mut app, "mixer.get", json!({"track": 0}))["vol"], json!(90));
 }
 
 #[test]
