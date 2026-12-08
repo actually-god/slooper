@@ -233,3 +233,6 @@ fn bindings_remove(app: &mut App, args: &Value) -> ToolResult {
         "status": app.status,
     }))
 }
+
+#[cfg(test)]
+mod tests;
