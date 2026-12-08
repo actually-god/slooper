@@ -620,6 +620,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/rt_recovery.rs", "pub const RETRY_BUDGET: u32 = 2;", 1), // non-UI file audio/rt_recovery.rs: ABI/plumbing const
     ("meter.rs", "pub const SPEC_F_MAX: f32 = 20_000.0;", 1), // non-UI file meter.rs: ABI/plumbing const
     ("meter.rs", "pub const SMOOTH_OCTAVES: f32 = 1.0 / 12.0;", 1), // non-UI file meter.rs: v185 LINE smoothing width (single kernel home, pinned by v185_smooth_kernel_constant_field_and_symmetry)
+    ("meter.rs", "pub const SPEC_INTEGRATION_S: f32 = 0.25;", 1), // non-UI file meter.rs: v294 (card t_6975b887) DSP plumbing const — common spectrum integration time in SECONDS, zero geometry; single home read by SpecBand::new (tau law, pinned by v294_band_tau_tops_short_windows_up_to_the_common_target)
     ("meter.rs", "pub const SPEC_F_MIN: f32 = 30.0;", 1), // non-UI file meter.rs: ABI/plumbing const
     ("audio/mod.rs", "const SILENT_TAKE_FLOOR: f32 = 1e-5;", 1), // non-UI file audio/mod.rs: v199 take-capture silence floor (DSP plumbing const, single home read by take_captured in ship_take; pinned by v199_silent_floor_law)
     ("audio/mod.rs", "const MAX_XF_R: usize = 4;", 1), // non-UI file audio/mod.rs: v219 per-entry inline overlap-ramp slots cap (RT plumbing const, read only by collect_clips attach / ClipEntry / clip_xf_gain; pinned by v219_rt_ramp_gain_matches_the_offline_law; card comment on t_2076e182)
