@@ -64,6 +64,11 @@ pub(crate) mod mcp_windows;
 /// tools ride the App's private transport/save/load seams, one authority.
 pub(crate) mod mcp_transport;
 
+/// v291/MCP-08: the `clips.*` arrangement tool family (card t_2775f909) —
+/// rides the grid's own private mutation seams (delete_clips /
+/// split_clips_at / apply_clip_edge / arr.move_clip*).
+pub(crate) mod mcp_clips;
+
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
 /// in no binary. NO `#[cfg(test)]` attr HERE — a top-level `\n#[cfg(test)]`
@@ -7635,6 +7640,97 @@ impl App {
         ids
     }
 
+    /// v291 (MCP clips.trim): the edge-resize math of the grid's drag gesture,
+    /// extracted so the mouse path (`lane_row`'s `clip_resize` arm) and the
+    /// agent path share ONE body — cannot drift. `r` carries the clip's
+    /// state at gesture start, `cand` is the already-SNAPPED timeline sample
+    /// the dragged edge lands on, `unit` the snap unit (>= 1). Edge 0 = left
+    /// (pos / cut / pre_pad), 1 = right (play_len).
+    fn apply_clip_edge(&mut self, r: ClipResize, cand: u64, unit: u64) {
+        let mut cand = cand;
+        let asset = self.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset;
+        let alen = self.asset_len(asset);
+        // Guaranteed snap at the asset's ORIGINAL boundaries,
+        // regardless of the snap setting.
+        if r.edge == 1 {
+            // `play_len` counts AUDIO; the left pad rides in
+            // front of it untouched (v34 R14).
+            let a0 = r.pos0 + r.pre_pad0;
+            let orig_data_end = a0 + alen.saturating_sub(r.cut0);
+            if (cand as i64 - orig_data_end as i64).abs() <= (unit / 2).max(1) as i64 {
+                cand = orig_data_end;
+            }
+            // Never smaller than one subdivision of audio.
+            cand = cand.max(a0 + unit);
+            let new_len = cand - a0;
+            let avail = alen.saturating_sub(r.cut0);
+            let cl = &mut self.arr.tracks[r.t].lanes[r.lane].clips[r.c];
+            cl.play_len = if new_len == avail {
+                None
+            } else {
+                Some(new_len)
+            };
+        } else {
+            // v34 R14: the LEFT edge works in BOTH directions
+            // now. The AUDIO start stays pinned at
+            // pos0+pre_pad0 while the pointer is at or left of
+            // it (moving left simply prepends silence), and
+            // moving right eats the pad first, then the
+            // source (the classic trim). MIDI/automation
+            // clips have no left source edge to pad, so they
+            // keep the hard floor at the data start.
+            let paddable = self
+                .assets
+                .get(self.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset as usize)
+                .map(|a| a.pattern.is_none() && a.automation.is_none())
+                .unwrap_or(false);
+            let audio0 = r.pos0 + r.pre_pad0;
+            let orig_start = if paddable {
+                0
+            } else {
+                audio0.saturating_sub(r.cut0)
+            };
+            if (cand as i64 - (audio0 - r.cut0) as i64).abs()
+                <= (unit / 2).max(1) as i64
+            {
+                cand = audio0.saturating_sub(r.cut0);
+            }
+            cand = cand.max(orig_start).min(r.end0.saturating_sub(unit));
+            // Moving right eats the pad, then the source;
+            // moving left reveals hidden source first (a real
+            // trim-in) and only then prepends silence.
+            let (new_pad, new_cut) = if cand >= audio0 {
+                // Edge is past the audio start: silence gone,
+                // audio skipped from the front.
+                (0u64, r.cut0 + (cand - audio0))
+            } else {
+                let gap = audio0 - cand;
+                if gap <= r.pre_pad0 {
+                    // Still inside the pad: pure silence edit.
+                    (gap, r.cut0)
+                } else {
+                    // Pad gone: reveal hidden source first;
+                    // anything past full reveal becomes new
+                    // silence again (R14 both-ends extend).
+                    let reveal = (gap - r.pre_pad0).min(r.cut0);
+                    (gap - reveal, r.cut0 - reveal)
+                }
+            };
+            let new_len = r.end0 - cand;
+            let avail = alen.saturating_sub(new_cut);
+            let cl = &mut self.arr.tracks[r.t].lanes[r.lane].clips[r.c];
+            cl.pos = cand;
+            cl.pre_pad = new_pad;
+            cl.cut = new_cut;
+            let audio_len = new_len.saturating_sub(new_pad);
+            cl.play_len = if audio_len >= avail {
+                None
+            } else {
+                Some(audio_len)
+            };
+        }
+    }
+
     /// Remove every selected clip (assets stay in the rack).
     /// v18: every grid gesture (clip drag, edge resize, marquee) is
     /// index-based, so anything that REMOVES clips must disarm them — a
@@ -7660,17 +7756,33 @@ impl App {
         if self.sel_clips.is_empty() {
             return;
         }
-        self.cancel_grid_gestures();
         let n = self.sel_clips.len();
-        let mut ids = self.sel_clips.clone();
+        let ids = self.sel_clips.clone();
+        self.delete_clips(&ids);
+        self.status = format!("{n} clip(s) removed (assets stay in the rack)");
+    }
+
+    /// v291 (MCP clips.delete): the ONE delete body — the grid's
+    /// Delete/Ctrl+X path (`delete_selection`) and the agent path both run
+    /// it, so they cannot drift. Every id is resolved against the SAME
+    /// pre-state (removal runs descending so earlier indices stay valid);
+    /// gestures disarm and the selection clears (its ids are table indices
+    /// that a removal shifts). Returns how many clips were really removed.
+    fn delete_clips(&mut self, ids: &[(usize, usize, usize)]) -> usize {
+        self.cancel_grid_gestures();
+        let mut ids = ids.to_vec();
         ids.sort();
+        ids.dedup();
+        let mut n = 0usize;
         for (t, k, c) in ids.into_iter().rev() {
-            self.arr.remove_clip(t, k, c);
+            if self.arr.remove_clip(t, k, c).is_some() {
+                n += 1;
+            }
         }
         self.sel_clips.clear();
         self.sel_anchor = None;
         self.push_project();
-        self.status = format!("{n} clip(s) removed (assets stay in the rack)");
+        n
     }
 
     /// S / toolbar: split every selected clip at the playhead. Clips the
@@ -7686,8 +7798,39 @@ impl App {
             return;
         }
         let ph = self.backend.engine.pos();
-        let mut ids = self.sel_clips.clone();
+        let ids = self.sel_clips.clone();
+        let (done, remapped) = self.split_clips_at(&ids, ph);
+        if done.is_empty() {
+            self.status = "split: the playhead is not inside any selected clip".into();
+            return;
+        }
+        // v120: rebuild the selection on the RIGHT halves.
+        let mut sel = remapped;
+        sel.sort();
+        sel.dedup();
+        self.sel_clips = sel;
+        self.sel_anchor = self.sel_clips.first().copied();
+        self.status = format!("split {} clip(s) at the playhead", done.len());
+    }
+
+    /// v291 (MCP clips.split): the ONE split body behind `split_selection`
+    /// (S / toolbar, `at` = the playhead) and the agent's `clips.split`
+    /// (`at` = an explicit sample). Splits every id whose clip strictly
+    /// contains `at` (`Clip::split_at`), all decided BEFORE applying so
+    /// each id can be remapped afterwards. Returns `(done, remapped)`:
+    /// `done` = (old id, right-half id) for each clip really split (the
+    /// left half keeps `old` shifted only by earlier same-lane splits, i.e.
+    /// `right.c - 1`), `remapped` = every INPUT id mapped onto the
+    /// post-insert table (split ids land on their right half, v120).
+    /// Pushes the project when anything split; selection untouched here.
+    fn split_clips_at(
+        &mut self,
+        ids: &[(usize, usize, usize)],
+        at: u64,
+    ) -> (Vec<((usize, usize, usize), (usize, usize, usize))>, Vec<(usize, usize, usize)>) {
+        let mut ids = ids.to_vec();
         ids.sort();
+        ids.dedup();
         // v120: decide every split BEFORE applying so each kept id can be
         // remapped afterwards (the halves are returned by value, the scan
         // does not mutate the lane).
@@ -7704,14 +7847,12 @@ impl App {
                 continue;
             };
             let alen = self.asset_len(cl.asset);
-            if let Some((l, r)) = cl.split_at(ph, alen) {
+            if let Some((l, r)) = cl.split_at(at, alen) {
                 splits.push((t, k, c, l, r));
             }
         }
-        let n = splits.len();
-        if n == 0 {
-            self.status = "split: the playhead is not inside any selected clip".into();
-            return;
+        if splits.is_empty() {
+            return (Vec::new(), ids);
         }
         // Reverse order: inserting at c+1 never disturbs earlier indices.
         for &(t, k, c, ref l, ref r) in splits.iter().rev() {
@@ -7719,10 +7860,9 @@ impl App {
             lane.clips[c] = *l;
             lane.clips.insert(c + 1, *r);
         }
-        // v120: rebuild the selection on the RIGHT halves. A split id
-        // (t,k,c) lands at c+1, then each EARLIER split in the same lane
-        // (c' < c) shifted it once more; an unsplit id stays put but is
-        // shifted by those same earlier insertions (c' + 1 <= c).
+        // v120: a split id (t,k,c) lands at c+1, then each EARLIER split in
+        // the same lane (c' < c) shifted it once more; an unsplit id stays
+        // put but is shifted by those same earlier insertions (c' + 1 <= c).
         let remap = |id: &(usize, usize, usize)| -> (usize, usize, usize) {
             let (t, k, c) = *id;
             let shift = splits
@@ -7734,13 +7874,13 @@ impl App {
             });
             (t, k, c + shift + usize::from(right))
         };
-        let mut sel: Vec<(usize, usize, usize)> = ids.iter().map(remap).collect();
-        sel.sort();
-        sel.dedup();
-        self.sel_clips = sel;
-        self.sel_anchor = self.sel_clips.first().copied();
+        let remapped: Vec<(usize, usize, usize)> = ids.iter().map(remap).collect();
+        let done: Vec<_> = splits
+            .iter()
+            .map(|(t, k, c, _, _)| ((*t, *k, *c), remap(&(*t, *k, *c))))
+            .collect();
         self.push_project();
-        self.status = format!("split {n} clip(s) at the playhead");
+        (done, remapped)
     }
 
     /// Ctrl+D (documented): copy + paste the selection at the playhead.
@@ -36329,90 +36469,10 @@ fn lane_row(
                 if !alive {
                     app.clip_resize = None;
                 } else if rect.contains(pt) {
-                    let asset = app.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset;
-                    let alen = app.asset_len(asset);
                     let unit = (snapu as u64).max(1);
                     let raw = s_at(x0, pt.x, sr, px);
-                    let mut cand = snap_start(raw, unit as f64);
-                    // Guaranteed snap at the asset's ORIGINAL boundaries,
-                    // regardless of the snap setting.
-                    if r.edge == 1 {
-                        // `play_len` counts AUDIO; the left pad rides in
-                        // front of it untouched (v34 R14).
-                        let a0 = r.pos0 + r.pre_pad0;
-                        let orig_data_end = a0 + alen.saturating_sub(r.cut0);
-                        if (cand as i64 - orig_data_end as i64).abs() <= (unit / 2).max(1) as i64 {
-                            cand = orig_data_end;
-                        }
-                        // Never smaller than one subdivision of audio.
-                        cand = cand.max(a0 + unit);
-                        let new_len = cand - a0;
-                        let avail = alen.saturating_sub(r.cut0);
-                        let cl = &mut app.arr.tracks[r.t].lanes[r.lane].clips[r.c];
-                        cl.play_len = if new_len == avail {
-                            None
-                        } else {
-                            Some(new_len)
-                        };
-                    } else {
-                        // v34 R14: the LEFT edge works in BOTH directions
-                        // now. The AUDIO start stays pinned at
-                        // pos0+pre_pad0 while the pointer is at or left of
-                        // it (moving left simply prepends silence), and
-                        // moving right eats the pad first, then the
-                        // source (the classic trim). MIDI/automation
-                        // clips have no left source edge to pad, so they
-                        // keep the hard floor at the data start.
-                        let paddable = app
-                            .assets
-                            .get(app.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset as usize)
-                            .map(|a| a.pattern.is_none() && a.automation.is_none())
-                            .unwrap_or(false);
-                        let audio0 = r.pos0 + r.pre_pad0;
-                        let orig_start = if paddable {
-                            0
-                        } else {
-                            audio0.saturating_sub(r.cut0)
-                        };
-                        if (cand as i64 - (audio0 - r.cut0) as i64).abs()
-                            <= (unit / 2).max(1) as i64
-                        {
-                            cand = audio0.saturating_sub(r.cut0);
-                        }
-                        cand = cand.max(orig_start).min(r.end0.saturating_sub(unit));
-                        // Moving right eats the pad, then the source;
-                        // moving left reveals hidden source first (a real
-                        // trim-in) and only then prepends silence.
-                        let (new_pad, new_cut) = if cand >= audio0 {
-                            // Edge is past the audio start: silence gone,
-                            // audio skipped from the front.
-                            (0u64, r.cut0 + (cand - audio0))
-                        } else {
-                            let gap = audio0 - cand;
-                            if gap <= r.pre_pad0 {
-                                // Still inside the pad: pure silence edit.
-                                (gap, r.cut0)
-                            } else {
-                                // Pad gone: reveal hidden source first;
-                                // anything past full reveal becomes new
-                                // silence again (R14 both-ends extend).
-                                let reveal = (gap - r.pre_pad0).min(r.cut0);
-                                (gap - reveal, r.cut0 - reveal)
-                            }
-                        };
-                        let new_len = r.end0 - cand;
-                        let avail = alen.saturating_sub(new_cut);
-                        let cl = &mut app.arr.tracks[r.t].lanes[r.lane].clips[r.c];
-                        cl.pos = cand;
-                        cl.pre_pad = new_pad;
-                        cl.cut = new_cut;
-                        let audio_len = new_len.saturating_sub(new_pad);
-                        cl.play_len = if audio_len >= avail {
-                            None
-                        } else {
-                            Some(audio_len)
-                        };
-                    }
+                    let cand = snap_start(raw, unit as f64);
+                    app.apply_clip_edge(r, cand, unit);
                 }
             } else if let Some((tt, kk, cc, idx)) = app.auto_node {
                 // v34 R13: a grabbed node rides the pointer; release
