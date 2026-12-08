@@ -1022,6 +1022,11 @@ struct Clipboard {
     items: Vec<ClipboardItem>,
 }
 
+/// v291: what [`App::split_clips_at`] returns: `done` = (old id, right-half
+/// id) per clip really split, `remapped` = every input id on the post-insert
+/// table.
+type SplitOutcome = (Vec<(ClipId, ClipId)>, Vec<ClipId>);
+
 /// An in-progress clip edge drag (trim/extend). `edge` 0 = left (moves the
 /// start, adjusting the source `cut`), 1 = right (moves the end, adjusting
 /// `play_len`). The asset itself is never touched.
@@ -7827,7 +7832,7 @@ impl App {
         &mut self,
         ids: &[(usize, usize, usize)],
         at: u64,
-    ) -> (Vec<((usize, usize, usize), (usize, usize, usize))>, Vec<(usize, usize, usize)>) {
+    ) -> SplitOutcome {
         let mut ids = ids.to_vec();
         ids.sort();
         ids.dedup();
