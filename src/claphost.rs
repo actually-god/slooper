@@ -127,6 +127,7 @@ mod ffi {
     /// CLAP wrapper runs its Linux event loop through (byte-exact against
     /// vendor/clap-headers ext/timer-support.h + ext/posix-fd-support.h).
     pub static CLAP_EXT_TIMER_SUPPORT_C: &CStr = c"clap.timer-support";
+    #[cfg(unix)]
     pub static CLAP_EXT_POSIX_FD_SUPPORT_C: &CStr = c"clap.posix-fd-support";
     /// The API this build embeds plugin windows with: x11 on the Linux/
     /// XWayland lane, win32 on the parity lane. Floating windows are never
@@ -436,6 +437,7 @@ mod ffi {
     }
 
     /// v287: HOST side of `clap.posix-fd-support`.
+    #[cfg(unix)]
     #[repr(C)]
     pub struct ClapHostPosixFd {
         pub register_fd:
@@ -446,6 +448,7 @@ mod ffi {
     }
 
     /// v287: PLUGIN side of `clap.posix-fd-support`.
+    #[cfg(unix)]
     #[repr(C)]
     pub struct ClapPluginPosixFd {
         pub on_fd: unsafe extern "C" fn(p: *const ClapPlugin, fd: i32, flags: u32),
@@ -1295,6 +1298,7 @@ static HOST_TIMER: ffi::ClapHostTimerSupport = ffi::ClapHostTimerSupport {
     unregister_timer: host_timer_unregister,
 };
 
+#[cfg(unix)]
 static HOST_POSIX_FD: ffi::ClapHostPosixFd = ffi::ClapHostPosixFd {
     register_fd: host_fd_register,
     modify_fd: host_fd_modify,
@@ -1303,7 +1307,9 @@ static HOST_POSIX_FD: ffi::ClapHostPosixFd = ffi::ClapHostPosixFd {
 
 /// Timer periods below this are raised (spec: the host may adjust; the
 /// pump ticks at ~12 ms while editors are open).
-const MIN_TIMER_MS: u32 = 10;
+fn min_timer_ms() -> u32 {
+    10
+}
 
 unsafe extern "C-unwind" fn host_timer_register(
     host: *const ffi::ClapHost,
@@ -1317,7 +1323,7 @@ unsafe extern "C-unwind" fn host_timer_register(
         if id.is_null() {
             return false;
         }
-        let period = std::time::Duration::from_millis(period_ms.max(MIN_TIMER_MS) as u64);
+        let period = std::time::Duration::from_millis(period_ms.max(min_timer_ms()) as u64);
         let mut svc = slot.svc.lock().unwrap_or_else(|e| e.into_inner());
         svc.next_id += 1;
         let tid = svc.next_id;
@@ -1339,6 +1345,7 @@ unsafe extern "C-unwind" fn host_timer_unregister(host: *const ffi::ClapHost, id
     })
 }
 
+#[cfg(unix)]
 unsafe extern "C-unwind" fn host_fd_register(host: *const ffi::ClapHost, fd: i32, flags: u32) -> bool {
     host_cb_guard(|| {
         let Some(slot) = (unsafe { host_slot_of(host) }) else {
@@ -1354,6 +1361,7 @@ unsafe extern "C-unwind" fn host_fd_register(host: *const ffi::ClapHost, fd: i32
     })
 }
 
+#[cfg(unix)]
 unsafe extern "C-unwind" fn host_fd_modify(host: *const ffi::ClapHost, fd: i32, flags: u32) -> bool {
     host_cb_guard(|| {
         let Some(slot) = (unsafe { host_slot_of(host) }) else {
@@ -1370,6 +1378,7 @@ unsafe extern "C-unwind" fn host_fd_modify(host: *const ffi::ClapHost, fd: i32, 
     })
 }
 
+#[cfg(unix)]
 unsafe extern "C-unwind" fn host_fd_unregister(host: *const ffi::ClapHost, fd: i32) -> bool {
     host_cb_guard(|| {
         let Some(slot) = (unsafe { host_slot_of(host) }) else {
@@ -4545,6 +4554,14 @@ pub(crate) mod tests {
             "host_gui_request_show",
             "host_gui_request_hide",
             "host_gui_closed",
+            // v287: event-loop service callbacks (timer-support / posix-fd /
+            // request_callback) — same class rule.
+            "host_timer_register",
+            "host_timer_unregister",
+            "host_fd_register",
+            "host_fd_modify",
+            "host_fd_unregister",
+            "host_request_callback",
             "cb_in_size",
             "cb_in_get",
             "cb_out_try_push",
@@ -4593,6 +4610,14 @@ pub(crate) mod tests {
             "host_gui_request_show",
             "host_gui_request_hide",
             "host_gui_closed",
+            // v287: event-loop service callbacks (timer-support / posix-fd /
+            // request_callback) — same class rule.
+            "host_timer_register",
+            "host_timer_unregister",
+            "host_fd_register",
+            "host_fd_modify",
+            "host_fd_unregister",
+            "host_request_callback",
             "cb_in_size",
             "cb_in_get",
             "cb_out_try_push",
@@ -4630,11 +4655,11 @@ pub(crate) mod tests {
             );
             guarded_n += 1;
         }
-        assert_eq!(guarded_n, 25, "full class inventoried (v259: +5 clap_host_gui)");
+        assert_eq!(guarded_n, 31, "full class inventoried (v259: +5 clap_host_gui; v287: +6 service cbs)");
         // concat!-split needle: the raw source bytes of this very assert
         // must not match the pattern it counts (vacuity guard).
         let wraps = src.matches(concat!("host_cb_guard", "(|| ")).count();
-        assert_eq!(wraps, 25, "every host-impl callback body must be wrapped (found {wraps})");
+        assert_eq!(wraps, 31, "every host-impl callback body must be wrapped (found {wraps})");
     }
 
     /// End-to-end proof of what the boundary catch buys: with the panic
@@ -5258,17 +5283,20 @@ pub(crate) mod tests {
         {
             let svc = slot.svc.lock().unwrap();
             let floored = svc.timers.iter().find(|t| t.0 == b).unwrap().1;
-            assert!(floored >= std::time::Duration::from_millis(MIN_TIMER_MS as u64));
+            assert!(floored >= std::time::Duration::from_millis(min_timer_ms() as u64));
         }
         unsafe {
             assert!(host_timer_unregister(hp, a));
             assert!(!host_timer_unregister(hp, a), "double unregister is false");
-            assert!(!host_fd_register(hp, -1, 1), "negative fd refused");
-            assert!(host_fd_register(hp, 5, 1));
-            assert!(host_fd_modify(hp, 5, 3));
-            assert!(!host_fd_modify(hp, 6, 3));
-            assert!(host_fd_unregister(hp, 5));
-            assert!(!host_fd_unregister(hp, 5));
+            #[cfg(unix)]
+            {
+                assert!(!host_fd_register(hp, -1, 1), "negative fd refused");
+                assert!(host_fd_register(hp, 5, 1));
+                assert!(host_fd_modify(hp, 5, 3));
+                assert!(!host_fd_modify(hp, 6, 3));
+                assert!(host_fd_unregister(hp, 5));
+                assert!(!host_fd_unregister(hp, 5));
+            }
             host_request_callback(hp);
         }
         assert!(slot.cb_pending.load(Ordering::SeqCst), "request_callback latched");
