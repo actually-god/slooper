@@ -220,7 +220,7 @@ fn opt_idx(args: &Value, key: &str) -> Result<Option<usize>, ToolError> {
     }
 }
 
-fn opt_pos(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
+pub(super) fn opt_pos(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_u64() {
@@ -232,7 +232,7 @@ fn opt_pos(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
 }
 
 /// `position` | `seconds` | `bar` → engine samples (at most ONE may be given).
-fn pos_trio(app: &App, args: &Value) -> Result<Option<u64>, ToolError> {
+pub(super) fn pos_trio(app: &App, args: &Value) -> Result<Option<u64>, ToolError> {
     let samples = opt_pos(args, "position")?;
     let secs = match args.get("seconds") {
         None | Some(Value::Null) => None,

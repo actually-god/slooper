@@ -69,6 +69,18 @@ pub(crate) mod mcp_transport;
 /// split_clips_at / apply_clip_edge / arr.move_clip*).
 pub(crate) mod mcp_clips;
 
+/// v293/MCP-09: `export.render` / `export.status` (card t_48c356ad, slice 4a)
+/// — drives the EXPORT window's own bools + `do_export`, async job state.
+pub(crate) mod mcp_export;
+
+/// v293/MCP-09: automation lanes over MCP (`automation.*`, card t_48c356ad
+/// slice 4b) — rides the manager's save bodies + `toggle_auto_rec`.
+pub(crate) mod mcp_automation;
+
+/// v293/MCP-09: the MIDI-bindings table over MCP (`bindings.*`, slice 4c) —
+/// rides the learn-commit / cell-clear bodies.
+pub(crate) mod mcp_bindings;
+
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
 /// in no binary. NO `#[cfg(test)]` attr HERE — a top-level `\n#[cfg(test)]`
@@ -495,6 +507,18 @@ struct RecSrc {
 struct LiveTake {
     at: u64,
     frames: Vec<f32>,
+}
+
+/// v293: state of the newest export. `Rendering` is set by the two seams that
+/// spawn the render worker (`do_export`, `do_export_tracks`) and settled by
+/// `drain_events` when the worker's completion line lands — so a job started
+/// from the EXPORT window and one started over MCP are the same thing.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum ExportJob {
+    #[default]
+    Idle,
+    Rendering { id: u64, target: String },
+    Done { id: u64, target: String, ok: bool, message: String },
 }
 
 /// v0.11 R5: the automation manager window's editing state.
@@ -2582,6 +2606,9 @@ pub struct App {
     /// ran, and the queued snapshot could lag the GUI state on screen).
     export_tx: std::sync::mpsc::Sender<String>,
     export_rx: std::sync::mpsc::Receiver<String>,
+    /// v293: the observable state of the newest export (GUI button, bound
+    /// key or MCP `export.render` — ONE seam). `export.status` polls it.
+    export_job: ExportJob,
     /// Text override for the projects folder ("" = `~/slooper-projects`).
     project_dir: String,
     show_save_prompt: bool,
@@ -3543,6 +3570,7 @@ impl App {
             show_load_opts: false,
             export_tx: __se_tx,
             export_rx: __se_rx,
+            export_job: ExportJob::default(),
             project_dir: cfg.project_dir.clone(),
             show_save_prompt: false,
             save_draft: String::new(),
@@ -3779,7 +3807,22 @@ impl App {
             self.handle_evt(evt);
         }
         // v34 R10: off-thread export completions land in the status bar.
+        self.drain_export_results();
+    }
+
+    /// v293: settle the export job + status echo from the worker's
+    /// completion lines (`drain_events` runs it every frame; `export.status`
+    /// calls it so a poll never reads a state older than the channel).
+    pub(crate) fn drain_export_results(&mut self) {
         while let Ok(m) = self.export_rx.try_recv() {
+            if let ExportJob::Rendering { id, target } = &self.export_job {
+                self.export_job = ExportJob::Done {
+                    id: *id,
+                    target: target.clone(),
+                    ok: m.starts_with("exported"),
+                    message: m.clone(),
+                };
+            }
             self.status = m;
         }
     }
@@ -3962,6 +4005,28 @@ impl App {
                 ", rescaled to full range"
             }
         );
+    }
+
+    /// v293: the ONE commit body of a plain MIDI-learn bind (the learn arm
+    /// of `Evt::Midi` and the MCP `bindings.set` both land here). A plain
+    /// rebind replaces the axis: any stale min/max calibration is dropped.
+    pub(crate) fn commit_midi_bind(&mut self, slot: usize, bind: MidiBind) {
+        self.midi_binds[slot] = Some(bind);
+        self.knob_cal[slot] = None;
+        self.save_config();
+        self.status = format!(
+            "bound {} to {}",
+            MidiAction::ALL[slot].label(),
+            bind.label()
+        );
+    }
+
+    /// v293: the ONE clear body of a MIDI binding cell (Delete while the
+    /// cell listens, and MCP `bindings.clear`).
+    pub(crate) fn clear_midi_bind(&mut self, slot: usize) {
+        self.midi_binds[slot] = None;
+        self.save_config();
+        self.status = format!("cleared MIDI binding: {}", MidiAction::ALL[slot].label());
     }
 
     /// Arm the keyboard "press a key" slot for `idx` (cancels any MIDI cell
@@ -4263,11 +4328,8 @@ impl App {
                 } else if k == egui::Key::Delete {
                     // Delete clears this MIDI cell's binding (the knob
                     // wizard is handled in its own branch above).
-                    self.midi_binds[slot] = None;
                     self.midi_learning_slot = None;
-                    self.save_config();
-                    self.status =
-                        format!("cleared MIDI binding: {}", MidiAction::ALL[slot].label());
+                    self.clear_midi_bind(slot);
                 }
             }
             return; // swallow all keys while a MIDI cell is listening
@@ -14283,17 +14345,7 @@ impl App {
                         .position(|a| a.id == id && a.automation.is_some())
                 });
             }
-            let mut saved_name: Option<String> = None;
-            if let Some(k) = target {
-                if let Some(a) = self.assets.get_mut(k) {
-                    a.automation = Some(std::sync::Arc::new(auto.clone()));
-                    if std::fs::write(&a.path, &json).is_ok() {
-                        a.dirty = false;
-                        saved_name = Some(a.name.clone());
-                        self.last_auto_asset = Some(a.id);
-                    }
-                }
-            }
+            let saved_name = target.and_then(|k| self.write_auto_asset_over(k, &auto, &json));
             match saved_name {
                 Some(nm) => {
                     ed.changed = false;
@@ -14312,6 +14364,28 @@ impl App {
         ed.changed = false;
     }
 
+    /// v293: overwrite automation asset `k` in place (curve + its `.slauto`
+    /// file) — the body of the manager's "Save (overwrite asset)" and of
+    /// MCP `automation.write` with an `asset`. Returns the asset name when
+    /// the file write succeeded.
+    pub(crate) fn write_auto_asset_over(
+        &mut self,
+        k: usize,
+        auto: &crate::automation::Automation,
+        json: &str,
+    ) -> Option<String> {
+        let a = self.assets.get_mut(k)?;
+        a.automation = Some(std::sync::Arc::new(auto.clone()));
+        if std::fs::write(&a.path, json).is_ok() {
+            a.dirty = false;
+            let name = a.name.clone();
+            self.last_auto_asset = Some(a.id);
+            Some(name)
+        } else {
+            None
+        }
+    }
+
     fn create_auto_asset_named(
         &mut self,
         auto: &crate::automation::Automation,
@@ -14319,6 +14393,22 @@ impl App {
         name: &str,
         track: usize,
     ) {
+        self.create_auto_asset_at(auto, json, name, track, None);
+    }
+
+    /// v293: the manager's "Save as new asset + clip" body with an optional
+    /// explicit clip start (`None` = the playhead snapped to the grid, the
+    /// GUI's own rule; MCP `automation.write` passes the agent's position).
+    /// Returns `(asset id, lane)` when the file was written and the clip
+    /// placed.
+    pub(crate) fn create_auto_asset_at(
+        &mut self,
+        auto: &crate::automation::Automation,
+        json: &str,
+        name: &str,
+        track: usize,
+        at: Option<u64>,
+    ) -> Option<(u32, usize)> {
         let dir = self.record_dir();
         let base: String = name
             .chars()
@@ -14350,7 +14440,7 @@ impl App {
         };
         if let Err(e) = std::fs::write(&path, json) {
             self.status = format!("automation: {e}");
-            return;
+            return None;
         }
         let id = self.assets.len() as u32;
         let name = path
@@ -14365,7 +14455,7 @@ impl App {
             false,
         ));
         self.last_auto_asset = Some(id); // v34 R1: newest curve = overwrite fallback
-        let pos = snap_start(self.backend.engine.pos(), self.snap_unit());
+        let pos = at.unwrap_or_else(|| snap_start(self.backend.engine.pos(), self.snap_unit()));
         let lane = self
             .arr
             .place_auto(
@@ -14381,6 +14471,7 @@ impl App {
             track + 1,
             lane + 1,
         );
+        Some((id, lane))
     }
 
     /// Arm/disarm MIDI pattern recording on a track. Arming starts the
@@ -23436,6 +23527,17 @@ impl App {
         }
     }
 
+    /// v293: mark a render worker as started (called by the two spawning
+    /// seams right beside their "exporting: …" status echo). Ids only grow,
+    /// so a poller can tell its job from a later one.
+    fn begin_export_job(&mut self, target: String) {
+        let id = match &self.export_job {
+            ExportJob::Idle => 0,
+            ExportJob::Rendering { id, .. } | ExportJob::Done { id, .. } => *id,
+        } + 1;
+        self.export_job = ExportJob::Rendering { id, target };
+    }
+
     fn do_export(&mut self) {
         // v34 R10: the render happens on a WORKER thread against a
         // snapshot the GUI applies to the engine SYNCHRONOUSLY first.
@@ -23512,6 +23614,7 @@ impl App {
         let done = self.export_tx.clone();
         let label = path.display().to_string();
         self.status = format!("exporting: {label} …");
+        self.begin_export_job(label.clone());
         // Mirror the snapshot synchronously: the queue may still hold
         // older SetProject copies from this frame's edits, and the worker
         // must see exactly the arrangement the user is looking at.
@@ -23661,6 +23764,7 @@ impl App {
         let label = folder.display().to_string();
         let ntr = self.n_tracks;
         self.status = format!("exporting: {label} (one file per track) …");
+        self.begin_export_job(label.clone());
         let worker = std::thread::Builder::new()
             .name("slooper-export".into())
             .spawn(move || {
@@ -23921,16 +24025,7 @@ impl App {
                             );
                         } else if let Some(slot) = self.midi_learning_slot {
                             if self.midi_binds[slot] != Some(bind) {
-                                self.midi_binds[slot] = Some(bind);
-                                // A plain rebind replaces the axis: drop any
-                                // stale min/max calibration for the slot.
-                                self.knob_cal[slot] = None;
-                                self.save_config();
-                                self.status = format!(
-                                    "bound {} to {}",
-                                    MidiAction::ALL[slot].label(),
-                                    bind.label()
-                                );
+                                self.commit_midi_bind(slot, bind);
                             }
                             self.midi_learning_slot = None;
                         } else if let Some(kl) = self.knob_learn.as_mut() {
