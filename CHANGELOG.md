@@ -8,6 +8,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **An agent can play, seek and save what it builds (MCP).** Five new
+  tools: `transport.get` / `transport.set` (play, stop, playhead by sample,
+  second or bar, loop, bpm, beats per measure, metronome — validated as a
+  whole, applied through the same code the PLAY, METRO and bpm boxes use) and
+  `project.list` / `project.save` / `project.load` (save, save-as with an
+  explicit `overwrite` yes, load with optional setup slices). The registry is
+  now 50 tools; `docs/MCP.md` lists what is still hand-only (track
+  solo/mute/arm, clip editing, export).
+
 - **The master spectrum can be inspected.** Hold **left click** anywhere
   on the spectrum and the panel reads out the **frequency** at the cursor
   and the **current level** (dBFS) at that reading, with the

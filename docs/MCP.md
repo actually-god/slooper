@@ -4,10 +4,11 @@ slooper has a built-in [MCP](https://modelcontextprotocol.io) server. When
 you enable it, an MCP client (Claude Desktop, Cline, coding agents…) talks
 to **the running instance** and drives it live: settings, subwindow
 arrangement, mixer, FX chains, the asset rack, plugin params, the sampler
-key map, drum kits and MIDI patterns. It is off by default — no socket is
+key map, drum kits, MIDI patterns, the transport (play / stop / seek / tempo)
+and project save / load. It is off by default — no socket is
 opened until you tick it in Settings.
 
-The registry today exposes **45 tools**; every one is documented below,
+The registry today exposes **50 tools**; every one is documented below,
 generated from the live registry itself.
 
 ## Enable it
@@ -530,6 +531,56 @@ No arguments.
 | `asset` | integer | yes | min 0 |
 | `note` | integer | yes | min 0; max 127 |
 | `start` | integer | no | min 0 |
+
+### transport.* — play, stop, seek, tempo
+
+#### `transport.get`
+*read.* The live transport: playing, recording (+ which tracks are record-armed), playhead position (samples, seconds, 1-based bar.beat), project length, loop on/region, grid tempo (bpm) and beats per measure, metronome on/off, engine sample rate. Read-only.
+
+No arguments.
+
+#### `transport.set`
+*write.* Write any subset of the transport through the GUI's own seams (PLAY/STOP button, playhead seek, loop checkbox, METRO button, the bpm/beat boxes). Every field is optional but at least one is required; all are validated BEFORE any is applied, and applied in the order tempo, loop, metronome, position, playing (so a seek + play starts from the new position). `playing:true` at/past the project end restarts from the top (the PLAY button's rule). Position is ONE of `position` (engine samples), `seconds` or `bar` (1-based bar number, seeks to its start). Echoes the observed post-change transport.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `bar` | integer | no | playhead to the start of this 1-based bar of the grid (alternative to position) |
+| `beats` | integer | no | beats per measure 1..=16 |
+| `bpm` | integer | no | grid tempo 20..=300 |
+| `loop` | boolean | no | loop checkbox: the playhead wraps at the loop region end |
+| `metronome` | boolean | no | metronome click on/off |
+| `playing` | boolean | no | true = PLAY (from the playhead), false = STOP (the playhead holds) |
+| `position` | integer | no | playhead in engine samples (>= 0; clamped a little past the project end) |
+| `seconds` | number | no | playhead in seconds (alternative to position) |
+
+### project.* — save, list, load
+
+#### `project.list`
+*read.* The saved projects in the project folder (newest first): name (the stem project.save/project.load take), path, which one is the CURRENT project (null = untitled), and the folder itself. Read-only.
+
+No arguments.
+
+#### `project.save`
+*write.* Save the working project (the Save / Save as buttons). `name` omitted = save under the current name (an untitled project must be named); a different `name` = save-as and that name becomes the current project. Saving over ANOTHER existing project is refused unless `overwrite:true` (the MCP twin of the GUI's overwrite confirm). Writes dirty/new assets to the project's audio folder first. The ack re-reads the file it wrote. Destructive (replaces/overwrites state).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `name` | string | no | project name (sanitized to a file stem; omit = current name) |
+| `overwrite` | boolean | no | allow replacing a DIFFERENT existing project of that name (default false) |
+
+#### `project.load`
+*write.* Load a saved project (the Load button's Import) — REPLACES the current project's tracks, clips and (by default) every setup slice; save first if the current work matters. Address it by `name` (a project.list entry) or an absolute `path` to a .slooper file. `slices` optionally switches setup slices OFF (instruments | synth_setup | bindings | mixer | fx | drum | tempo — all default true; tracks, clips and assets always load). Plugin chains restore asynchronously — poll chain.list. Destructive (replaces/overwrites state).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `name` | string | no | a project name from project.list |
+| `path` | string | no | absolute path of a .slooper file (alternative to name) |
+| `slices` | object | no | optional {instruments, synth_setup, bindings, mixer, fx, drum, tempo: bool} — false skips that setup slice |
+
+> **Not yet reachable over MCP** (tracked on the board as follow-up slices): track
+> solo / mute / record-arm writes, arrangement clip list / move / split / delete,
+> track add / remove / rename, export / render, automation lanes, the MIDI-bindings
+> table. There is no `project.new` because the GUI has no *New* button to mirror.
 
 ## Troubleshooting
 
