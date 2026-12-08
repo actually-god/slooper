@@ -94,7 +94,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
         description: "What chain.pick can place: effect scripts (id = stem) and scanned \
                       plugins (id = file path; name also accepted), with kind, instrument \
                       flag and scan errors — the same two combos the MIXER CHAIN window \
-                      shows. Read-only.",
+                      shows. The first call starts the plugin scan itself (no window \
+                      needed); `scanning`/`scanned`/`count`/`scan_note` report the true \
+                      scan state — poll until scanned=true. Read-only.",
         schema: json!({"type": "object", "properties": {}}),
         read: true,
         destructive: false,
@@ -126,7 +128,10 @@ pub fn register(v: &mut Vec<ToolDef>) {
                       plugins ack status=\u{201c}loading\u{201d} (async probe on the plugin \
                       thread \u{2014} poll chain.list until status=\u{201c}ready\u{201d}). \
                       Optional `slot` relocates the new row (insert semantics). \
-                      Instruments are refused \u{2014} they bind via \u{266a}."
+                      Instruments are refused \u{2014} they bind via \u{266a}. A plugin \
+                      needle starts the plugin scan itself when none has run; while it is \
+                      still in flight the answer is the retryable `busy` (never \
+                      `not_found`) \u{2014} retry in a few seconds."
         ,
         schema: json!({
             "type": "object",
@@ -630,17 +635,71 @@ fn chain_catalog_json(app: &App) -> (Vec<Value>, Vec<Value>) {
     (scripts, plugins)
 }
 
+/// v289: the catalog's TRUE scan state (it used to echo `vst_note`, the
+/// last unrelated status line — "MVerb: loaded" forever on a fresh boot).
+fn scan_state_json(app: &App) -> Value {
+    let scanning = app.vst_scan_rx.is_some();
+    let ready = app.vst_scan.iter().filter(|e| e.error.is_none()).count();
+    let failed = app.vst_scan.len() - ready;
+    let note = if scanning {
+        "scanning plugin folders \u{2014} call chain.catalog again shortly".to_string()
+    } else if app.vst_scanned {
+        format!("scan complete: {ready} plugin(s) ready, {failed} failed to open")
+    } else {
+        "not scanned".to_string()
+    };
+    json!({"scanning": scanning, "scanned": app.vst_scanned,
+           "count": ready, "failed": failed, "scan_note": note})
+}
+
+/// v289: the agent surface must not depend on a GUI side effect. The
+/// plugin scan used to start ONLY from the paint bodies of the chain
+/// window / synth picker, so on a fresh boot with no window opened
+/// `vst_scan` stayed empty forever and chain.pick answered not_found for
+/// an installed plugin. Idempotent: starts the async scan when none has
+/// landed and none is in flight (the one seam the windows also use).
+fn ensure_plugin_scan(app: &mut App) {
+    if !app.vst_scanned && app.vst_scan_rx.is_none() {
+        app.vst_rescan();
+    }
+}
+
+/// v289: bounded wait for an in-flight scan to land. The scan runs on the
+/// plugin thread (never the UI thread), so draining its channel here is
+/// safe; the budget stays well under the 5 s -32002 worker wait and a
+/// cold ~70-plugin scan outlasts it by design — the caller then answers
+/// the retryable `busy`, never `not_found`.
+fn wait_plugin_scan(app: &mut App, budget: std::time::Duration) {
+    let t0 = std::time::Instant::now();
+    while app.vst_scan_rx.is_some() {
+        app.poll_vst_opens();
+        if app.vst_scan_rx.is_none() || t0.elapsed() >= budget {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn chain_catalog(app: &mut App, _args: &Value) -> ToolResult {
+    ensure_plugin_scan(app);
+    // A catalog read stays non-blocking: it kicks the scan and reports
+    // truthfully; the agent polls.
+    app.poll_vst_opens();
     let (scripts, plugins) = chain_catalog_json(app);
-    Ok(json!({
+    let mut out = json!({
         "scripts": scripts,
         "plugins": plugins,
-        "scanned": app.vst_scanned,
-        "scan_note": app.vst_note,
         "note": "chain.pick accepts a script id or a plugin id/name; entries with an \
                  error or instrument=true are refused (instruments bind via the \u{266a} \
-                 synth picker)",
-    }))
+                 synth picker). The plugin scan starts on the first catalog/pick call \
+                 (no window needed): while scanning=true the plugin list is still filling.",
+    });
+    if let (Some(o), Some(st)) = (out.as_object_mut(), scan_state_json(app).as_object()) {
+        for (k, v) in st {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(out)
 }
 
 fn chain_list(app: &mut App, args: &Value) -> ToolResult {
@@ -661,6 +720,26 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         })?),
         None => None,
     };
+    // v289: a plugin needle needs the scan; a script stem never does.
+    let wants_plugin = !app.fx_registry.stems().iter().any(|s| s == needle);
+    if wants_plugin {
+        ensure_plugin_scan(app);
+        let known = |app: &App| {
+            app.vst_scan
+                .iter()
+                .any(|e| e.path.to_string_lossy() == needle || e.name == needle)
+        };
+        if !known(app) {
+            wait_plugin_scan(app, std::time::Duration::from_millis(2000));
+            if !known(app) && app.vst_scan_rx.is_some() {
+                return Err(ToolError::busy(format!(
+                    "the plugin scan is still running (started by this call) \u{2014} \"{needle}\" \
+                     is not resolvable yet; retry chain.pick in a few seconds \
+                     (chain.catalog reports scanning/count)"
+                )));
+            }
+        }
+    }
     let (scripts, plugins) = chain_catalog_json(app);
     // 1) a script stem? (the \u{201c}+ effect\u{201d} combo iterates the SAME stems())
     let is_script = app
