@@ -1976,6 +1976,34 @@ impl LoadSel {
 /// script-only (v272 law — no plugin hosting on the master bus yet).
 pub const FX_MASTER: usize = MAX_LOOPS;
 
+/// v286 (card t_8fc836c2): what the status bar says when an async rack
+/// index job lands. The folder-level seams keep their historic echo text
+/// — it now rides the landing frame instead of a blocking inline walk.
+#[derive(Clone)]
+pub(crate) enum RackIndexEcho {
+    /// Import / OS-drop seams: "rack: added folder {label} ({n} file(s))".
+    Added { label: String },
+    /// Rack refresh button: "scanned "{name}" · {n} file(s)" (v76 R2a).
+    Scanned,
+    /// Live tick: diff against the pre-scan listing — "rack updated · …".
+    Live,
+    /// Silent landing (MCP `assets.list` kick, add-folder button, swap).
+    None,
+}
+
+/// v286 (card t_8fc836c2): one in-flight rack-index worker job. Identity
+/// is the folder PATH, never the table index — a folder removed or path-
+/// swapped mid-walk fails the identity check at landing and the job is
+/// dropped (the replacement walk carries the new root).
+struct RackIndexJob {
+    path: String,
+    kind: crate::assets::IndexKind,
+    rx: std::sync::mpsc::Receiver<crate::assets::IndexMsg>,
+    /// Pre-scan file paths — the `Live` echo's diff base.
+    echo_old: Vec<std::path::PathBuf>,
+    echo: RackIndexEcho,
+}
+
 pub struct App {
     backend: Backend,
 
@@ -2428,6 +2456,15 @@ pub struct App {
     /// filter tests it in O(1) per asset instead of scanning the whole rack
     /// table every frame (the v200 section's O(assets × Σ files) hot spot).
     rack_path_set: std::collections::HashSet<std::path::PathBuf>,
+    /// v286 (card t_8fc836c2): in-flight rack-index worker jobs (scan /
+    /// fingerprint). The frame loop never walks a rack tree itself — the
+    /// walks ride worker threads and land via `poll_rack_index`.
+    rack_index_jobs: Vec<RackIndexJob>,
+    /// v286: cached gesture guard — the rename editor is open or a rack
+    /// drag is in flight. Refreshed by `rack_live_tick` every painted
+    /// frame; `poll_rack_index` reads it so landing NEVER reflows rows
+    /// mid-gesture (the v211 law, extended to the async lane).
+    rack_gesture_busy: bool,
     /// v237 (card t_10ef8e14): `rack_dir_order` change counter — bumped at
     /// EVERY mutation of the user order prefs (set_rack_dir_order + the
     /// config-reload arm). Together with `rack_files_gen` it keys the
@@ -3453,6 +3490,10 @@ impl App {
             rack_files_gen: 1,
             rack_path_gen: 0,
             rack_path_set: std::collections::HashSet::new(),
+            // v286: no index jobs at boot (the boot scan is the LOCAL Vec's,
+            // pre-App) and no gesture in flight.
+            rack_index_jobs: Vec::new(),
+            rack_gesture_busy: false,
             // v237: same init-mismatch law — the empty cache rebuilds the
             // first painted rack frame (gen 1 matches nothing baked).
             rack_dirorder_gen: 1,
@@ -9874,31 +9915,328 @@ impl App {
         self.rack_files_gen = self.rack_files_gen.wrapping_add(1);
     }
 
+    /// v286 (card t_8fc836c2): start an async rack-index job for folder
+    /// `fi` — a streaming scan (`Batch` chunks → terminal `Done`) or a
+    /// fingerprint walk (single `Fp` verdict). The walk runs on a worker
+    /// thread; results land in [`Self::poll_rack_index`], never here. This
+    /// is the folder-level sibling of the sync [`Self::rack_rescan`] home:
+    /// every action that indexes a WHOLE folder (import, OS drop, add,
+    /// refresh, swap, live tick) rides this lane, so a 16k-file rack can
+    /// never freeze the frame loop (or the MCP reads riding it).
+    ///
+    /// Returns true when a job started; false when one is already in
+    /// flight for this exact path (the request is queued — dedup), the
+    /// path is empty, or the folder vanished. Degraded path: if the worker
+    /// cannot spawn, the sync home runs inline — the request still lands,
+    /// just on this thread.
+    fn rack_index_start(
+        &mut self,
+        fi: usize,
+        kind: crate::assets::IndexKind,
+        echo: RackIndexEcho,
+    ) -> bool {
+        let Some(path) = self.rack.get(fi).map(|f| f.path.clone()) else {
+            return false;
+        };
+        if path.trim().is_empty() {
+            return false;
+        }
+        if self.rack_index_jobs.iter().any(|j| j.path == path) {
+            return false; // already indexing this exact path
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wpath = path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rack-index".into())
+            .spawn(move || {
+                crate::assets::run_index_job(std::path::Path::new(&wpath), kind, tx)
+            })
+            .is_ok();
+        if !spawned {
+            self.rack_rescan(fi);
+            return false;
+        }
+        let echo_old = match kind {
+            crate::assets::IndexKind::Scan => {
+                self.rack[fi].files.iter().map(|f| f.path.clone()).collect()
+            }
+            crate::assets::IndexKind::Fingerprint => Vec::new(),
+        };
+        self.rack_index_jobs.push(RackIndexJob {
+            path,
+            kind,
+            rx,
+            echo_old,
+            echo,
+        });
+        // NO gen bump here: a job start is not a content change — an fp
+        // spawn or an unchanged re-scan must NOT rebuild the pinned path
+        // set (the v225 idle law). The sites that move the table around
+        // the job (folder push/path swap) bump themselves, and the
+        // landing home bumps when the listing actually differs.
+        true
+    }
+
+    /// v286: the ONE landing home for rack index workers — the only place
+    /// worker results touch App state. Bounded per job per frame (a batch
+    /// flood can never eat the frame budget) and deferred while a rack
+    /// gesture is in flight (v211 law: rows never reflow mid-rename /
+    /// mid-drag). Returns true when anything landed (forces a repaint).
+    fn poll_rack_index(&mut self) -> bool {
+        if self.rack_index_jobs.is_empty() || self.rack_gesture_busy {
+            return false;
+        }
+        /// Messages drained per job per frame — 16 × 256-file batches is
+        /// far below one frame's merge cost on any real tree.
+        const MSG_BUDGET: usize = 16;
+        let mut changed = false;
+        let mut finished: Vec<usize> = Vec::new();
+        let mut fp_verdicts: Vec<(String, Option<u64>)> = Vec::new();
+        for ji in 0..self.rack_index_jobs.len() {
+            let (path, echo, echo_old) = {
+                let j = &self.rack_index_jobs[ji];
+                (j.path.clone(), j.echo.clone(), j.echo_old.clone())
+            };
+            // The folder may have left the table (removed / path swapped)
+            // while its worker walked — match by PATH, never by index.
+            if !self.rack.iter().any(|f| f.path == path) {
+                finished.push(ji);
+                continue;
+            }
+            let mut job_done = false;
+            for _ in 0..MSG_BUDGET {
+                let msg = {
+                    let j = &self.rack_index_jobs[ji];
+                    match j.rx.try_recv() {
+                        Ok(m) => m,
+                        // Empty = the worker is still walking — the job
+                        // STAYS pending (confusing this with the error
+                        // case kills every in-flight job on its first
+                        // poll; the v286 pin caught exactly that).
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            // Sender gone without a terminal message (the
+                            // worker died mid-walk): drop the job — the
+                            // live tick re-arms on its next gate.
+                            job_done = true;
+                            break;
+                        }
+                    }
+                };
+                match msg {
+                    crate::assets::IndexMsg::Batch(files) => {
+                        // v286: merge ADD-ONLY — a re-scan of an unchanged
+                        // folder streams the same paths again; appending
+                        // blindly would double every row mid-index. Fresh
+                        // paths only, so the count grows PROGRESSIVELY on
+                        // a new index and stays stable on a refresh.
+                        // position+index (never iter_mut): the v225 law
+                        // audits zero rescan loops bypassing the home.
+                        if let Some(idx) = self.rack.iter().position(|f| f.path == path) {
+                            let fresh: Vec<crate::assets::RackFile> = {
+                                let known: std::collections::HashSet<&std::path::PathBuf> =
+                                    self.rack[idx].files.iter().map(|rf| &rf.path).collect();
+                                files
+                                    .into_iter()
+                                    .filter(|rf| !known.contains(&rf.path))
+                                    .collect()
+                            };
+                            if !fresh.is_empty() {
+                                self.rack[idx].files.extend(fresh);
+                                changed = true;
+                            }
+                        }
+                    }
+                    crate::assets::IndexMsg::Done(res) => {
+                        // The authoritative listing replaces the streamed
+                        // one; `differs` compares against the PRE-SCAN
+                        // baseline (echo_old), not the mid-scan state — an
+                        // unchanged re-scan must not bump the path set
+                        // (the v225 idle law: builds stay bounded).
+                        let differs = {
+                            let old_set: std::collections::HashSet<std::path::PathBuf> =
+                                echo_old.iter().cloned().collect();
+                            match res {
+                                Ok(ref files) => {
+                                    let new_set: std::collections::HashSet<std::path::PathBuf> =
+                                        files.iter().map(|rf| rf.path.clone()).collect();
+                                    old_set != new_set
+                                }
+                                // An error clears the listing — that is
+                                // always a change against a non-empty base.
+                                Err(_) => !echo_old.is_empty(),
+                            }
+                        };
+                        let n = {
+                            let mut n = 0usize;
+                            if let Some(idx) = self.rack.iter().position(|f| f.path == path) {
+                                match res {
+                                    Ok(files) => {
+                                        self.rack[idx].files = files;
+                                        self.rack[idx].err = None;
+                                        n = self.rack[idx].files.len();
+                                    }
+                                    Err(e) => {
+                                        self.rack[idx].files.clear();
+                                        self.rack[idx].err = Some(e);
+                                    }
+                                }
+                            }
+                            n
+                        };
+                        // The historic echoes, verbatim — they just ride
+                        // the landing frame now (v76: never silent).
+                        let mut echoed = false;
+                        match echo {
+                            RackIndexEcho::Added { label } => {
+                                self.status =
+                                    format!("rack: added folder {label} ({n} file(s))");
+                                echoed = true;
+                            }
+                            RackIndexEcho::Scanned => {
+                                let base = self
+                                    .rack
+                                    .iter()
+                                    .find(|f| f.path == path)
+                                    .map(|f| base_name(&f.path))
+                                    .unwrap_or_default();
+                                self.status = format!(
+                                    "scanned \u{201c}{base}\u{201d} \u{b7} {n} file(s)"
+                                );
+                                echoed = true;
+                            }
+                            RackIndexEcho::Live => {
+                                // Diff against the pre-scan listing — the
+                                // seed sweep over an unchanged folder stays
+                                // silent (v211 law). HashSet, not the old
+                                // Vec::contains: a 16k diff must not freeze
+                                // the landing frame either.
+                                let now_paths: std::collections::HashSet<&std::path::PathBuf> =
+                                    self
+                                        .rack
+                                        .iter()
+                                        .find(|f| f.path == path)
+                                        .map(|f| f.files.iter().map(|rf| &rf.path).collect())
+                                        .unwrap_or_default();
+                                let old_paths: std::collections::HashSet<&std::path::PathBuf> =
+                                    echo_old.iter().collect();
+                                let added = now_paths.difference(&old_paths).count();
+                                let gone = old_paths.difference(&now_paths).count();
+                                if added + gone > 0 {
+                                    let mut parts: Vec<String> = Vec::new();
+                                    if added > 0 {
+                                        parts.push(format!("+{added} new"));
+                                    }
+                                    if gone > 0 {
+                                        parts.push(format!("\u{2212}{gone} gone"));
+                                    }
+                                    self.status =
+                                        format!("rack updated \u{b7} {}", parts.join(", "));
+                                    echoed = true;
+                                }
+                            }
+                            RackIndexEcho::None => {}
+                        }
+                        if differs || echoed {
+                            changed = true;
+                        }
+                        job_done = true;
+                        break;
+                    }
+                    crate::assets::IndexMsg::Fp(fp) => {
+                        // A bare fingerprint verdict changes no content —
+                        // it only arms the scan below. Never bumps, never
+                        // repaints on its own (the v225 idle law).
+                        fp_verdicts.push((path, fp));
+                        job_done = true;
+                        break;
+                    }
+                }
+            }
+            if job_done {
+                finished.push(ji);
+            }
+        }
+        for ji in finished.into_iter().rev() {
+            self.rack_index_jobs.remove(ji);
+        }
+        // v286: the fingerprint verdicts decide the rescan. The tick only
+        // ENQUEUES fp jobs (off-thread now — the inline stat walk froze
+        // the loop); the "disk moved" verdict lands here and starts the
+        // scan, which diffs against its pre-scan listing for the echo.
+        for (path, fp) in fp_verdicts {
+            let cur = fp.unwrap_or(u64::MAX);
+            let key = path.trim().to_string();
+            let known = self
+                .rack_fps
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| *v);
+            if known == Some(cur) {
+                continue; // disk unchanged since the last sweep
+            }
+            if let Some(e) = self.rack_fps.iter_mut().find(|(k, _)| *k == key) {
+                e.1 = cur;
+            } else {
+                self.rack_fps.push((key, cur));
+            }
+            if let Some(fi) = self.rack.iter().position(|f| f.path == path) {
+                self.rack_index_start(
+                    fi,
+                    crate::assets::IndexKind::Scan,
+                    RackIndexEcho::Live,
+                );
+            }
+        }
+        if changed {
+            self.rack_files_gen = self.rack_files_gen.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// v286: true while a scan job for rack folder `fi` is in flight —
+    /// MCP `assets.list` surfaces it per rack so an agent knows the
+    /// snapshot may be partial and when to re-read.
+    fn rack_indexing(&self, fi: usize) -> bool {
+        let Some(path) = self.rack.get(fi).map(|f| f.path.as_str()) else {
+            return false;
+        };
+        self.rack_index_jobs
+            .iter()
+            .any(|j| j.path == path && j.kind == crate::assets::IndexKind::Scan)
+    }
+
     /// v211 (card t_e2a4aebd): the rack's LIVE refresh. Called at the top of
     /// `rack_body` every painted frame (cost rides the repaint heartbeat
     /// logic() already schedules, and pays nothing while the rack is not
     /// shown). Every `RACK_POLL_SECS` — or on a window focus GAIN, or for a
     /// folder not yet fingerprinted (first paint, a freshly added folder) —
-    /// fingerprint each rack folder (`assets::folder_fingerprint`: a stat
-    /// walk, no decode) and rescan ONLY the folders whose disk state moved.
-    /// The `rack updated · …` echo fires only when a visible file list
-    /// actually changed, so the in-app write sites that already rescan
-    /// (take commit, save, rename/move, delete) just re-prime the cache
-    /// silently instead of doubling the echo. Skipped while the rename
-    /// editor is open or an in-app move drag flies — rows never reflow
-    /// under the user's gesture.
+    /// ENQUEUES an off-thread fingerprint job per rack folder (v286: the
+    /// stat walk left this thread — inline it used to freeze the frame
+    /// loop on a big rack); the "disk moved" verdict lands in
+    /// `poll_rack_index`, which starts the scan and fires the
+    /// `rack updated · …` echo only when a visible file list actually
+    /// changed. The in-app write sites that already rescan (take commit,
+    /// save, rename/move, delete) just re-prime the cache silently
+    /// instead of doubling the echo. Skipped while the rename editor is
+    /// open or an in-app move drag flies — rows never reflow under the
+    /// user's gesture (async landing defers under it too, v286).
     fn rack_live_tick(&mut self, ctx: &egui::Context) {
         // Bounded delay for external changes (card t_e2a4aebd: "otherwise
         // frequent"). The v251 idle wake-backstop (1 s; see `logic`)
         // bounds the jitter on top of this — dominated by this 2 s poll.
         const RACK_POLL_SECS: f64 = 2.0;
-        if self.rack_rename.is_some() {
-            return; // never reflow rows mid-rename
-        }
-        if egui::DragAndDrop::has_payload_of_type::<usize>(ctx)
-            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ctx)
-        {
-            return; // a move drag is in flight (same payloads v209 arms)
+        // v286 (card t_8fc836c2): land async index work FIRST — landing
+        // rides the paint cadence even when the poll gate below is closed
+        // (a job started three frames ago must land now), and the headless
+        // frame() pumps only reach the rack through here.
+        self.poll_rack_index();
+        let gesture = self.rack_rename.is_some()
+            || egui::DragAndDrop::has_payload_of_type::<usize>(ctx)
+            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ctx);
+        self.rack_gesture_busy = gesture;
+        if gesture {
+            return; // never reflow rows mid-rename / mid-drag (v211 law)
         }
         let now = ctx.input(|i| i.time);
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
@@ -9911,55 +10249,20 @@ impl App {
             return;
         }
         self.rack_poll_at = now;
-        // u64::MAX = the "folder unreadable" sentinel (a real FNV digest
-        // hitting it is a one-in-2^64 non-event, and the fallout is a poll).
-        let mut added = 0usize;
-        let mut gone = 0usize;
+        // v286: the tick only ENQUEUES fingerprint jobs now (deduped
+        // against in-flight work) — the walk itself rides a worker
+        // thread. The u64::MAX "folder unreadable" sentinel rides
+        // IndexMsg::Fp(None); the verdict comparison lives in the landing
+        // home so a 16k-file stat walk never blocks a painted frame.
         for fi in 0..self.rack.len() {
-            let path = self.rack[fi].path.trim().to_string();
-            if path.is_empty() {
-                continue;
-            }
-            let cur = crate::assets::folder_fingerprint(std::path::Path::new(&path))
-                .unwrap_or(u64::MAX);
-            if let Some((_, known)) = self.rack_fps.iter().find(|(k, _)| *k == path) {
-                if *known == cur {
-                    continue; // disk unchanged since the last sweep
-                }
-            }
-            if let Some(e) = self.rack_fps.iter_mut().find(|(k, _)| *k == path) {
-                e.1 = cur;
-            } else {
-                self.rack_fps.push((path, cur));
-            }
-            // Diff the visible list so the echo counts REAL changes: a seed
-            // sweep over an already-current folder stays silent.
-            let old: Vec<std::path::PathBuf> =
-                self.rack[fi].files.iter().map(|f| f.path.clone()).collect();
-            self.rack_rescan(fi);
-            added += self.rack[fi]
-                .files
-                .iter()
-                .filter(|f| !old.contains(&f.path))
-                .count();
-            gone += old
-                .iter()
-                .filter(|p| !self.rack[fi].files.iter().any(|f| &f.path == *p))
-                .count();
+            self.rack_index_start(
+                fi,
+                crate::assets::IndexKind::Fingerprint,
+                RackIndexEcho::None,
+            );
         }
         let live: Vec<String> = self.rack.iter().map(|f| f.path.trim().to_string()).collect();
         self.rack_fps.retain(|(k, _)| live.iter().any(|p| p == k));
-        if added + gone > 0 {
-            // Goal 1: the state change echoes, naming what moved.
-            let mut parts: Vec<String> = Vec::new();
-            if added > 0 {
-                parts.push(format!("+{added} new"));
-            }
-            if gone > 0 {
-                parts.push(format!("\u{2212}{gone} gone"));
-            }
-            self.status = format!("rack updated \u{b7} {}", parts.join(", "));
-        }
     }
 
     /// Saved-parameter snapshot + VST3 patch a synth rebuild must re-apply
@@ -23892,6 +24195,13 @@ impl eframe::App for App {
         if self.poll_vst_opens() {
             ctx.request_repaint();
         }
+        // v286 (card t_8fc836c2): rack index workers land here too — the
+        // frame loop never walks a rack tree itself. rack_live_tick polls
+        // again per painted frame for the headless pumps; the second drain
+        // finds an empty channel and costs nothing.
+        if self.poll_rack_index() {
+            ctx.request_repaint();
+        }
 
         // Late VST releases: plugins replaced or removed since the last
         // tick drop here, so destructors (and the VST3 teardown the runner
@@ -24150,17 +24460,26 @@ impl App {
         for path in fresh {
             if path.is_dir() {
                 let f = RackFolder::new(path.to_string_lossy().into_owned());
+                let label = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
                 let fi = self.rack.len();
                 self.rack.push(f);
-                self.rack_rescan(fi);
-                let n = self.rack[fi].files.len();
-                self.save_config();
-                self.status = format!(
-                    "rack: added folder {} ({n} file(s))",
-                    path.file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string())
+                // v286 (card t_8fc836c2): the index rides a worker thread
+                // — a dropped 16k-file library used to freeze the whole
+                // frame loop (and every MCP read riding it) while the
+                // walk ran inline. The "added folder … (N file(s))" echo
+                // lands with the index (same text, landing frame).
+                self.rack_index_start(
+                    fi,
+                    crate::assets::IndexKind::Scan,
+                    RackIndexEcho::Added {
+                        label: label.clone(),
+                    },
                 );
+                self.save_config();
+                self.status = format!("rack: indexing {label}\u{2026}");
             } else {
                 self.os_drops.push(path);
             }
@@ -29936,7 +30255,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                 app.status = format!("rack folder added \u{b7} {}", p.display());
                 let fi = app.rack.len();
                 app.rack.push(f);
-                app.rack_rescan(fi);
+                // v286: the index rides a worker thread (card t_8fc836c2)
+                // — the rows fill in as the batches land.
+                app.rack_index_start(fi, crate::assets::IndexKind::Scan, RackIndexEcho::None);
                 app.save_config();
             }
         }
@@ -30694,15 +31015,22 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     // gens, so whatever they changed rebuilds next paint.
                     app.rack_tree_cache = tree_cache;
                     if let Some(fi) = rescan {
-                        app.rack_rescan(fi);
-                        if let Some(f) = app.rack.get(fi) {
-                            // v76 R2a: the rescan says what it found.
-                            app.status = format!(
-                                "scanned \u{201c}{}\u{201d} \u{b7} {} file(s)",
-                                base_name(&f.path),
-                                f.files.len()
-                            );
-                        }
+                        // v286 (card t_8fc836c2): the refresh rides a
+                        // worker thread — the v76 R2a "scanned … (N
+                        // file(s))" echo lands with the index, and the
+                        // start echo says the scan is flying (never
+                        // silent).
+                        let base = app
+                            .rack
+                            .get(fi)
+                            .map(|f| base_name(&f.path))
+                            .unwrap_or_default();
+                        app.status = format!("scanning \u{201c}{base}\u{201d} \u{2026}");
+                        app.rack_index_start(
+                            fi,
+                            crate::assets::IndexKind::Scan,
+                            RackIndexEcho::Scanned,
+                        );
                     }
                     if let Some(fi) = browse {
                         let mut dlg = rfd::FileDialog::new().set_title("Rack folder");
@@ -30712,7 +31040,21 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         if let Some(p) = dlg.pick_folder() {
                             app.note_dir("rack-browse", &p);
                             app.rack[fi].path = p.to_string_lossy().into_owned();
-                            app.rack_rescan(fi);
+                            // v286: the old root's listing is invalid the
+                            // instant the path moves — clear it, then index
+                            // the new root on a worker thread (card
+                            // t_8fc836c2; rows never show a stale root).
+                            app.rack[fi].files.clear();
+                            app.rack[fi].err = None;
+                            // The content moved — the pinned path set must
+                            // rebuild now (the landing home bumps again
+                            // when the new listing differs).
+                            app.rack_mark_changed();
+                            app.rack_index_start(
+                                fi,
+                                crate::assets::IndexKind::Scan,
+                                RackIndexEcho::None,
+                            );
                             // v76 R2c: which folder the slot now points at.
                             app.status = format!("rack folder now \u{b7} {}", p.display());
                             app.save_config();
@@ -41841,6 +42183,9 @@ mod tests {
         app.tick_plugin_persist();
         app.poll_editor_probes();
         app.poll_vst_opens();
+        // v286: rack index workers land here too (the production frame
+        // loop drains them from `logic` + `rack_live_tick`).
+        app.poll_rack_index();
     }
 
     // v107: the MCP half of `App::logic` for headless pins is
@@ -69199,10 +69544,22 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let sc = painted_text_rect(&ctx, &mut app, "scan").expect("folder scan button");
         click_pt(&mut app, &ctx, sc.center());
+        // v286: the refresh rides a worker thread — the v76 R2a echo
+        // lands with the index (bounded pump; the start echo is
+        // "scanning …", which must not satisfy the needle below).
+        let mut echoed = false;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if app.status.starts_with("scanned \u{201c}") && app.status.ends_with("file(s)") {
+                echoed = true;
+                break;
+            }
+        }
         assert!(
-            app.status.starts_with("scanned \u{201c}") && app.status.ends_with("file(s)"),
-            "folder rescan must echo what it scanned; status {:?}",
-            app.status
+            echoed,
+            "folder rescan must echo what it scanned; status {:?}, jobs {:?}",
+            app.status,
+            app.rack_index_jobs.len()
         );
         // One sub-folder: "up" at the top of a one-item list must refuse.
         let root = app.rack[0].path.clone();
@@ -87172,8 +87529,8 @@ mod tests {
         );
         assert_eq!(
             prod.matches("folder_fingerprint(").count(),
-            1,
-            "the single fingerprint call site is the tick"
+            0,
+            "v286: the walk rides the index worker — no inline call site left in ui.rs"
         );
         assert_eq!(
             prod.matches("FINGERPRINT_WALKS").count(),
@@ -87182,6 +87539,11 @@ mod tests {
         );
         let a = include_str!("assets.rs");
         assert_eq!(a.matches("fn folder_fingerprint(").count(), 1, "one walk home");
+        assert_eq!(
+            a.matches("folder_fingerprint(").count(),
+            2,
+            "the walk home + the index worker's single call site (v286)"
+        );
     }
 
     /// The guard: while an in-app drag flies, the poll must NOT reflow the
@@ -88276,6 +88638,17 @@ mod tests {
     fn v225_scan_button_rebuilds_set() {
         let (mut app, ctx, base, lib) = v225_rig("v225scan");
         frame(&mut app, &ctx, vec![]); // seed the fingerprints
+        // v286: the fingerprint + seed scan ride worker threads — settle
+        // them BEFORE planting, or the worker can walk the folder AFTER
+        // the plant and index the file before the pin's first assert (the
+        // old synchronous tick could not race; the async lane can).
+        for _ in 0..120 {
+            if app.rack_index_jobs.is_empty() {
+                break;
+            }
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.rack_index_jobs.is_empty(), "the rig settles first");
         v28_wav(&lib, "extra.wav"); // planted AFTER the rack scan
         let _ke = app.ensure_asset(&lib.join("extra.wav")).unwrap();
         frame(&mut app, &ctx, vec![]);
@@ -88287,14 +88660,24 @@ mod tests {
         let b0 = RACK_SET_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
         let sc = galley_centers(&mut app, &ctx, "scan", true)[0];
         click_pt(&mut app, &ctx, sc);
-        frame(&mut app, &ctx, vec![]);
+        // v286: the scan rides a worker thread — pump to the landing
+        // (bounded; the rig is a one-file folder). The start echo is
+        // "scanning …", which must not satisfy the needle below.
+        let mut echoed = false;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if app.status.contains("scanned") {
+                echoed = true;
+                break;
+            }
+        }
+        assert!(echoed, "the scan echoes: {:?}", app.status);
         assert!(
             !galley_centers(&mut app, &ctx, "project assets \u{b7} empty", true).is_empty(),
             "the scan moves the file into the rack set \u{2014} asset un-pins"
         );
         let builds = RACK_SET_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(builds > b0, "the scan's bump must rebuild the path set");
-        assert!(app.status.contains("scanned"), "the rescan echoes: {:?}", app.status);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -88320,10 +88703,21 @@ mod tests {
         frame_files(&mut app, &ctx, vec![], vec![lib.clone()]);
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.rack.len(), 2, "the OS drop joined the folder to the rack");
-        assert!(app.status.contains("added folder"), "drop echoes: {:?}", app.status);
+        // v286: the index rides a worker thread — the echo AND the
+        // un-pin land with it (bounded pump; a one-file folder). The
+        // start echo is "rack: indexing …", not the landing needle.
+        let mut echoed = false;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if app.status.contains("added folder") {
+                echoed = true;
+                break;
+            }
+        }
+        assert!(echoed, "drop echoes on landing: {:?}", app.status);
         assert!(
             !galley_centers(&mut app, &ctx, "project assets \u{b7} empty", true).is_empty(),
-            "the pushed folder's path un-pins the asset at once"
+            "the indexed folder's path un-pins the asset"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -88400,37 +88794,252 @@ mod tests {
     /// AC6 completeness audit (operating rule 4): the rescan has ONE home;
     /// every production rack rescan and table edit rides the gen bumpers;
     /// mcp_mixer carries zero direct rescans; the counter stays test-only.
+    ///
+    /// v286 (card t_8fc836c2) extends the one-home law: the SYNC rescan
+    /// home stays for the in-app file-write sites + boot, and every
+    /// FOLDER-LEVEL index action (import, OS drop, add, refresh, swap,
+    /// live tick, MCP list) rides the async lane instead —
+    /// `rack_index_start` is its one spawn home, `poll_rack_index` its
+    /// one landing home.
     #[test]
     fn v225_rack_rescan_one_home() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
         let def = concat!("fn rack_resca", "n(");
         assert_eq!(prod.matches(def).count(), 1, "one rescan home");
-        assert_eq!(prod.matches(concat!("self.rack_resca", "n(")).count(), 15);
-        assert_eq!(prod.matches(concat!("app.rack_resca", "n(")).count(), 3);
+        // v286: 13 in-app file-write sites + the degraded no-worker
+        // fallback inside rack_index_start (was 15: the drop seam and the
+        // live tick moved to the async lane).
+        assert_eq!(prod.matches(concat!("self.rack_resca", "n(")).count(), 14);
+        // v286: rack_body's add/refresh/swap sites ALL ride the async
+        // lane now — zero inline `app.rack_rescan` left in production.
+        assert_eq!(prod.matches(concat!("app.rack_resca", "n(")).count(), 0);
         assert_eq!(
             prod.matches(concat!("rack_mark_change", "d(")).count(),
-            2,
-            "one definition + the remove/clear edit site"
+            3,
+            "definition + remove/clear site + the async lane's start bump"
         );
         assert_eq!(
             prod.matches(concat!("f.re", "scan()")).count(),
             2,
-            "only the boot load (pre-App LOCAL Vec) and the helper body may call RackFolder::rescan"
+            "only the boot load (pre-App LOCAL Vec) and the helper body may call RackFolder::rescan \
+             — the async lane NEVER does: worker results install directly at the landing home"
         );
         assert_eq!(
             prod.matches(concat!("self.rack.iter_mu", "t()")).count(),
             0,
-            "no rescan loops bypass the home (boot load iterates a LOCAL Vec)"
+            "no rescan loops bypass the home (boot load iterates a LOCAL Vec; the v286 landing \
+             merge is position+index)"
         );
         assert_eq!(prod.matches(concat!("RACK_SET_BUILDS", "")).count(), 2, "declaration + cfg(test) increment");
+        // v286 async-lane audit: one spawn home + its six production
+        // callers (tick fp, poll fp→scan, drop, add, refresh, swap) and
+        // one landing home + its two drains (logic, rack_live_tick).
+        assert_eq!(prod.matches(concat!("rack_index_start", "(")).count(), 7);
+        assert_eq!(prod.matches(concat!("poll_rack_index", "(")).count(), 3);
+        // The worker's batch stream is matched in ONE place only — the
+        // landing home (a second match arm anywhere = a second state
+        // writer, which this law forbids).
+        assert_eq!(prod.matches(concat!("IndexMsg::Bat", "ch")).count(), 1);
         let mcp = include_str!("ui/mcp_mixer.rs");
         assert_eq!(
             mcp.matches(concat!(".re", "scan()")).count(),
             0,
             "mcp_mixer rescans only through app.rack_rescan"
         );
-        assert_eq!(mcp.matches(concat!("app.rack_resca", "n(")).count(), 2);
+        // v286: the MCP seams (import + list) ride the async lane too.
+        assert_eq!(mcp.matches(concat!("app.rack_resca", "n(")).count(), 0);
+        assert_eq!(mcp.matches(concat!("rack_index_start", "(")).count(), 2);
+    }
+
+    // ================= v286 (card t_8fc836c2) =================
+    // The rack-folder freeze: a 16k-file import used to walk the tree
+    // inline on the UI thread (and `assets.list` walked it AGAIN per
+    // call) — the frame loop and every MCP read riding it seized for
+    // seconds (-32002 "UI-thread timeout"). The folder-level index now
+    // rides a worker thread and lands through `poll_rack_index`.
+
+    /// AC1/AC2/AC3: importing a rack folder NEVER blocks the frame loop —
+    /// the ack answers `indexing: true` while the rack is still empty,
+    /// frames keep draining, MCP reads keep answering DURING the scan,
+    /// and the count lands PROGRESSIVELY (one gated batch at a time)
+    /// before the final install + echo.
+    ///
+    /// RED on the blocking implementation: the seam walked inline, so the
+    /// rack would be FULL at ack time and no job would be in flight
+    /// (sabotage-proven by reverting the import seam to `rack_rescan`).
+    #[test]
+    fn v286_rack_folder_import_never_blocks_the_frame_loop() {
+        use crate::mcp::testkit::structured;
+        use serde_json::json;
+        let mut app = headless_app("v286block");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]); // boot frame (path set primed)
+        // A synthetic 2048-file rack: the scan LISTS files, never decodes.
+        let lib = std::env::temp_dir().join("sp-uity-v286block-lib");
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        for i in 0..2048usize {
+            std::fs::write(lib.join(format!("s{i:04}.wav")), b"RIFFxxxxWAVEfmt ")
+                .unwrap();
+        }
+        // Gate the worker BEFORE its walk; permits = 0 park it between
+        // batches (the cfg(test) hooks in assets.rs). Defensive reset
+        // first: a panicking sibling pin must not leak gate state.
+        crate::assets::RACK_WORKER_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        // ── the import seam returns WITHOUT walking ──
+        let imp = structured(&mut app, "assets.import", json!({"path": lib}));
+        assert_eq!(imp["kind"], "rack_folder");
+        assert_eq!(
+            imp["indexing"],
+            json!(true),
+            "the ack says indexing, not a final count: {imp}"
+        );
+        let fi = app.rack.len() - 1;
+        assert!(
+            app.rack[fi].files.is_empty(),
+            "the scan did NOT run on the calling thread — the blocking \
+             implementation walks inline and the rack is full here"
+        );
+        assert!(
+            !app.rack_index_jobs.is_empty(),
+            "a worker job is in flight"
+        );
+        let gen0 = app.rack_files_gen;
+        let lib_str = lib.to_string_lossy().into_owned();
+
+        // ── the frame loop keeps draining while the index is pending ──
+        for _ in 0..20 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.rack[fi].files.is_empty(),
+            "gated worker: nothing may land yet"
+        );
+
+        // ── MCP reads answer DURING the scan (AC2: no -32002 window) ──
+        let l = structured(&mut app, "assets.list", json!({}));
+        let entry = &l["racks"][fi];
+        assert_eq!(
+            entry["indexing"],
+            json!(true),
+            "list flags the in-flight index: {entry}"
+        );
+        assert!(entry["files"].as_array().unwrap().is_empty());
+
+        // ── progressive counts: release ONE batch at a time (AC1) ──
+        crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(1, std::sync::atomic::Ordering::Relaxed);
+        let batch = crate::assets::RACK_SCAN_BATCH;
+        let mut got = false;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if app.rack[fi].files.len() >= batch {
+                got = true;
+                break;
+            }
+        }
+        assert!(got, "the first batch must land while the index flies");
+        assert_eq!(
+            app.rack[fi].files.len(),
+            batch,
+            "permits park the worker after exactly ONE batch"
+        );
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            app.rack[fi].files.len(),
+            batch,
+            "the partial count is stable + visible mid-index"
+        );
+
+        // ── release the rest: full install + the historic echo ──
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
+        let mut landed = false;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if app.status.contains("added folder") {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "the index must complete + echo: {:?}", app.status);
+        assert_eq!(app.rack[fi].files.len(), 2048, "the full listing lands");
+        assert!(app.rack[fi].err.is_none());
+        assert!(
+            app.status.contains("2048"),
+            "the landing echo counts the folder: {:?}",
+            app.status
+        );
+        assert!(
+            app.rack_files_gen > gen0,
+            "the landing bumps the path-set generation"
+        );
+        assert!(
+            !app
+                .rack_index_jobs
+                .iter()
+                .any(|j| j.path == lib_str && j.kind == crate::assets::IndexKind::Scan),
+            "the scan job left the table"
+        );
+        // Leave the worker hooks clean for the next pin.
+        crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    /// AC1 (drop seam half): the GUI drop-a-folder path rides the SAME
+    /// lane — a gated drop joins the rack with the job in flight, frames
+    /// drain, and the historic "rack: added folder X (N file(s))" echo
+    /// lands with the index. RED on the blocking implementation: the drop
+    /// walked inline, so the rack is full before the first frame runs.
+    #[test]
+    fn v286_dropped_folder_indexes_off_thread_and_echoes() {
+        let mut app = headless_app("v286drop");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let lib = std::env::temp_dir().join("sp-uity-v286drop-lib");
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        for i in 0..300usize {
+            std::fs::write(lib.join(format!("d{i:03}.wav")), b"RIFFxxxxWAVEfmt ")
+                .unwrap();
+        }
+        crate::assets::RACK_WORKER_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
+        frame_files(&mut app, &ctx, vec![], vec![lib.clone()]);
+        frame(&mut app, &ctx, vec![]);
+        let fi = app.rack.len() - 1;
+        assert!(
+            app.rack[fi].files.is_empty(),
+            "gated worker: the drop did NOT walk inline"
+        );
+        let lib_str = lib.to_string_lossy().into_owned();
+        assert!(
+            app.rack_index_jobs.iter().any(|j| j.path == lib_str),
+            "the drop started an index job"
+        );
+        for _ in 0..20 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.rack[fi].files.is_empty(), "frames drain, nothing lands");
+        crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut landed = false;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if app.status.contains("added folder") {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "the drop echoes on landing: {:?}", app.status);
+        assert_eq!(app.rack[fi].files.len(), 300, "the full listing lands");
+        crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&lib);
     }
 
     // ================= v228 (card t_ae5b5ea8) =================

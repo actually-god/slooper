@@ -802,18 +802,25 @@ fn chain_remove(app: &mut App, args: &Value) -> ToolResult {
 // ── assets.* ──────────────────────────────────────────────────────────────
 
 fn assets_list(app: &mut App, _args: &Value) -> ToolResult {
-    // Fresh scan first (asset.rs: scanning only LISTs candidate files and
-    // is cheap) — an agent must never see a stale folder snapshot.
+    // v286 (card t_8fc836c2): the refresh moved OFF the UI thread — the
+    // old inline rescan walked every rack tree per call; a 16k-file rack
+    // made every list call a multi-second freeze (the -32002 report).
+    // The snapshot below answers instantly; folders with no job in flight
+    // get one started NOW (same refresh frequency as the old inline
+    // rescan, worker-side), and the per-rack `indexing` flag tells the
+    // agent when the snapshot may be partial and to re-read.
     for fi in 0..app.rack.len() {
-        app.rack_rescan(fi);
+        app.rack_index_start(fi, crate::assets::IndexKind::Scan, super::RackIndexEcho::None);
     }
     let racks: Vec<Value> = app
         .rack
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(fi, f)| {
             json!({
                 "root": f.path,
                 "err": f.err,
+                "indexing": app.rack_indexing(fi),
                 "files": f.files.iter().map(|rf| json!({
                     "name": rf.name,
                     "dir": rf.dir,
@@ -844,7 +851,9 @@ fn assets_list(app: &mut App, _args: &Value) -> ToolResult {
         "assets": assets,
         "asset_count": assets.len(),
         "note": "asset ids are table indices and remap when an asset is removed; \
-                 re-read assets.list after every removal",
+                 re-read assets.list after every removal; a rack with \
+                 \"indexing\": true is mid-scan — its file list may be \
+                 partial, re-read after it clears",
     }))
 }
 
@@ -863,7 +872,13 @@ fn assets_import(app: &mut App, args: &Value) -> ToolResult {
         )));
     }
     if p.is_dir() {
-        // The drop-a-folder seam verbatim: new rack root + rescan + persist.
+        // The drop-a-folder seam verbatim: new rack root + index on a
+        // worker thread + persist. v286 (card t_8fc836c2): the walk moved
+        // OFF the UI thread — a 16k-file import used to freeze the frame
+        // loop (and every MCP read riding it) until the scan finished.
+        // The ack answers immediately with `indexing: true`; the count
+        // grows in the rack as batches land, and the landing echo keeps
+        // the historic "rack: added folder X (N file(s))" text.
         let f = crate::assets::RackFolder::new(p.to_string_lossy().into_owned());
         let label = p
             .file_name()
@@ -871,14 +886,21 @@ fn assets_import(app: &mut App, args: &Value) -> ToolResult {
             .unwrap_or_else(|| p.display().to_string());
         let fi = app.rack.len();
         app.rack.push(f);
-        app.rack_rescan(fi);
+        app.rack_index_start(
+            fi,
+            crate::assets::IndexKind::Scan,
+            super::RackIndexEcho::Added {
+                label: label.clone(),
+            },
+        );
         let n = app.rack[fi].files.len();
         app.save_config();
-        app.status = format!("rack: added folder {label} ({n} file(s))");
+        app.status = format!("rack: indexing {label}\u{2026}");
         return Ok(json!({
             "kind": "rack_folder",
             "root": raw,
             "files": n,
+            "indexing": true,
             "status": app.status,
         }));
     }
