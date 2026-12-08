@@ -293,8 +293,20 @@ No arguments.
 
 No arguments.
 
+Folder indexing is asynchronous (v286): a rack folder is indexed on a worker
+thread, never on the UI thread — this call always answers instantly, even for
+a 16k-file rack. A folder that is mid-scan reports `"indexing": true` and its
+file list may be partial; re-read `assets.list` after the flag clears. Every
+call also kicks a background refresh for folders with no scan in flight, so
+repeated reads converge on the current disk state.
+
 #### `assets.import`
 *write.* Import a file into the live rack (the OS-drop seam: `ensure_asset` decodes + dedups; the source file is NEVER modified) or add a folder as a new rack root (the drop-a-folder seam). Echoes the new table entry.
+
+A folder import answers immediately with `"indexing": true` (v286): the tree
+scan indexes on a worker thread, the rack count grows progressively, and the
+status line lands the historic `rack: added folder … (N file(s))` echo when
+the index completes. File imports stay synchronous (decode is fast).
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
