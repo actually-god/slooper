@@ -20,9 +20,11 @@ starting point). Three ABI generations coexist:
 - **v1** — `process(in: f32) -> f32` on the summed mono sample. Simple
   effects that are genuinely mono-safe (compressor, EQ, crusher, …).
 - **v2** — adds a per-sample `sc: f32` **sidechain key**: the summed audio
-  of every track routed to this one through the mixer's **SC** picker
-  ([SIDECHAIN.md](SIDECHAIN.md)). Consumers: the ducking compressor and
-  the vocoder.
+  of every track picked in the mixer's **SC** popup (or in the effect's own
+  chain-row **SC** override — [SIDECHAIN.md](SIDECHAIN.md)). Consumers: the
+  ducking compressor and the vocoder, plus Compressor, Limiter, Multiband,
+  Filter and Delay, which follow the key behind an **ext sc** slider (0 =
+  ignore the key, exactly the old behavior).
 - **v3** — adds a **stereo lane**: v3 slots run a second entry point
   `process_stereo(l: f32, r: f32) -> (l, r)` on every block; the summed-mono
   `process` call is kept only as the fallback path for mono sources and

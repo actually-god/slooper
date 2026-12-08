@@ -106,7 +106,7 @@ On Windows the same works with `curl.exe` in PowerShell.
 - **Observed-then-ack** — write tools return the post-change state re-read
   through the same getters the read tools use; if the ack says it, it's
   true.
-- **Units** are each setter seam's native currency: mixer values `0..=255`,
+- **Units** are each setter seam's native currency: mixer values `0..=127`,
   plugin params in their declared `min..max` (presets' own numbers), MIDI
   notes `0..=127`, `start`/`len` in pattern ticks, every id 0-based.
 - **Addresses** are stable keys, never slot positions: windows by id
@@ -247,13 +247,13 @@ No arguments.
 | `track` | integer | no | 0-based track index |
 
 #### `mixer.set`
-*write.* Write one mixer control through the GUI's own setter seams. Controls: vol | gain | pan | color | sc_send (needs track) and master_vol (no track). Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = array of destination track indices. Echoes the observed post-change state.
+*write.* Write one mixer control through the GUI's own setter seams. Controls: vol | gain | pan | color | sc_send | route (needs track) and master_vol (no track). Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = array of destination track indices; route = array of destinations ("master", 255, or 0-based track index; empty = master-only · cycle-closing destinations are refused · the set lives in the project save). Echoes the observed post-change state.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
-| `control` | string | yes | vol \| gain \| pan \| color \| sc_send \| master_vol |
+| `control` | string | yes | vol \| gain \| pan \| color \| sc_send \| route \| master_vol |
 | `track` | integer | no | 0-based track index (omit only for master_vol) |
-| `value` | any JSON | yes | MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices |
+| `value` | any JSON | yes | MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of "master"/255/track-index entries |
 
 ### chain.* — FX chains
 

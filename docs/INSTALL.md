@@ -34,8 +34,9 @@ source repo. Notes about the PKGBUILD:
 - Runtime dep is the shared library `libjack.so` — satisfied by **either**
   `pipewire-jack` or the official JACK packages, so it does not force one
   implementation on you.
-- `optdepends`: `rust` (only needed to compile user effect scripts at runtime)
-  and `ffmpeg` (only for MP3/OGG export). The app runs fine without both.
+- `optdepends`: `rust` (needed to compile effect and synth scripts at runtime —
+  without it the bundled effects and synths do not load either, see
+  *Optional runtime packages*) and `ffmpeg` (only for MP3/OGG export).
 
 ## Any Linux distro — prebuilt binary
 
@@ -119,7 +120,7 @@ Requirements:
 | --- | --- | --- |
 | Rust toolchain (stable) | build (and to compile effect scripts at runtime — optional feature) | `rust` / `rustc` + `cargo` / `rust` |
 | cargo | build | (with toolchain) |
-| JACK headers + pkg-config file | the `jack` crate links against libjack at build time | `jack` / `libjack-jackd2-dev` / `jackaudio-devel` |
+| JACK headers + pkg-config file | the `jack` crate links against libjack at build time | `jack2` (Arch; `pipewire-jack` also provides the files) / `libjack-jackd2-dev` / `jack-audio-connection-kit-devel` |
 | pkgconf | finds the JACK `.pc` file | `pkgconf` / `pkgconf` / `pkgconf-pkgconf` |
 | A C toolchain (linker) | standard cargo linking | `base-devel` / `build-essential` / `@development-tools` |
 
@@ -167,9 +168,14 @@ error instead — start your server, then relaunch.
 
 ## Optional runtime packages
 
-- **rustc** — the effects framework compiles user effect scripts with
-  the system `rustc` (`--edition 2021 --crate-type cdylib`). Without rustc the
-  app runs normally; custom effects just list as "compiler not found".
+- **rustc** — every effect and synth script, the bundled ones included, is
+  compiled at runtime with the system `rustc` (`--edition 2021 --crate-type
+  cdylib`); nothing is shipped precompiled. Without rustc each script is
+  listed as rejected (`rustc not found — install Rust (rustup) to compile
+  effects`), so you have no effects and no script synths — clips, recording,
+  export and hosted VST/CLAP plugins still work.
+  Install the Rust toolchain (`rustup`, or `rust` from your distro) for the
+  full app.
 - **ffmpeg** — enables exporting loops/projects as MP3 or OGG Vorbis. WAV and
   FLAC export are built in and never need ffmpeg.
 
@@ -178,11 +184,12 @@ error instead — start your server, then relaunch.
 | Path | Purpose |
 | --- | --- |
 | `$XDG_CONFIG_HOME/slooper/config.json` (fallback `~/.config/slooper/config.json`) | port selections, MIDI/keyboard bindings, effect parameter values, metronome/quantize settings, backend + MCP settings |
-| `~/.local/share/slooper/effects/` | effect-script folder (created on first run, seeded with `template.rs`, the ABI contract file and the 23 bundled effects + their factory presets; app-updated copies are re-seeded in place with a `.bak`; the location is user-configurable in the FX window) |
+| `share/slooper/effects/` beside the installed program (a tarball/`.deb`/`.rpm` install: `<prefix>/share/slooper/effects/`); else `~/.local/share/slooper/effects/` when that can't be created | effect-script folder (created on first run, seeded with `template.rs`, the ABI contract file and the 23 bundled effects + their factory presets; app-updated copies are re-seeded in place with a `.bak`; the location is user-configurable in the FX window) |
 | `~/.local/share/slooper/synths/` | bundled script synths (piano, sampler, drums, granular, pad, fm, additive, pluck, tri-osc), same in-place update rule |
 | `~/.local/share/slooper/samples/` | seeded TR-808 pack + stock drum kit — so a drum track makes sound on first launch (the 808 pack self-heals if deleted) |
 | `~/.local/share/slooper/mcp-endpoint.json` | MCP server endpoint + token (only when the server is enabled — see the AUTOMATION (MCP) settings section) |
-| `~/.local/share/slooper-projects/` | default project folder (`project_dir` in the config) |
+| `~/slooper-projects/` (Windows `%USERPROFILE%\slooper-projects`) | default project folder (`project_dir` in the config) |
+| `~/.local/share/slooper/edo-fonts/<name>/` | optional notation font packs for microtonal key labels (Settings ▸ Tuning) |
 | `~/.cache/slooper-synth/` (and `…-fx/`) | compiled script synths/effects cache |
 
 Windows equivalents live under `%APPDATA%\slooper` (config) and
