@@ -102,6 +102,9 @@ fn build() -> Vec<ToolDef> {
     crate::mcp_plugins::register(&mut v); // MCP-05 (plugins.* plugin.* sampler.* drum.* midi.*)
     crate::ui::mcp_transport::register(&mut v); // v290 (transport.* project.*)
     crate::ui::mcp_clips::register(&mut v); // v291 (clips.*)
+    crate::ui::mcp_export::register(&mut v); // v293 (export.*)
+    crate::ui::mcp_automation::register(&mut v); // v293 (automation.*)
+    crate::ui::mcp_bindings::register(&mut v); // v293 (bindings.*)
     v
 }
 
