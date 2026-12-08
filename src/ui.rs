@@ -75076,9 +75076,6 @@ mod tests {
 
     // ---- v96 (sc-2): multi-track preview — SC finally audible -------------
 
-    /// A4: the config→App mapping. The legacy scalar loads as a
-    /// ONE-ELEMENT set; a set wins over the scalar; the set normalizes;
-    /// out-of-table entries are dropped; empty means default piano.
     // ---- v296 (card t_4b38360f): the roll's movable playback bar ----------
 
     fn v296_note(note: u8, start: u32, len: u32) -> crate::midipat::Note {
@@ -75307,6 +75304,9 @@ mod tests {
         hit.map(|p| egui::Rect::from_min_size(p, egui::vec2(4.0, 12.0)))
     }
 
+    /// A4: the config→App mapping. The legacy scalar loads as a
+    /// ONE-ELEMENT set; a set wins over the scalar; the set normalizes;
+    /// out-of-table entries are dropped; empty means default piano.
     #[test]
     fn v96_preview_set_mapping() {
         let scalar = Config { preview_track: Some(3), ..Config::default() };
