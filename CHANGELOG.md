@@ -491,6 +491,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The master spectrum's axis no longer collides with the panel caption.**
+  At the default docked size (and any narrower panel) the "spectrum" words
+  painted on top of the rightmost frequency tick ("spectr10k"). The caption
+  now yields: it drops before any collision and returns beside the ticks on
+  wide panels, while every axis label keeps its pixel.
+
 - **MCP window opens no longer ack windows that cannot exist.** Opening
   `synth:<track>` on a track with no instrument bound — or bound to a
   hosted plugin — returned a success ack claiming the editor was open,
