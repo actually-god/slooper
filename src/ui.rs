@@ -27922,8 +27922,13 @@ fn titlebar_band_w(ui: &egui::Ui, idx: usize) -> f32 {
     let v = &ui.visuals().widgets.inactive;
     // button_style()'s own inner margin: padding + expansion - stroke width.
     let m = ui.spacing().button_padding.x + v.expansion - v.bg_stroke.width;
+    let font = egui::TextStyle::Body.resolve(ui.style());
     let gw = |s: &str| {
-        ctx.fonts(|f| f.layout(RichText::new(s), f32::INFINITY).rect.width())
+        ctx.fonts_mut(|f| {
+            f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE)
+                .rect
+                .width()
+        })
     };
     let mut w = gw("x") + gw("\u{2013}") + gw("float") + 6.0 * m;
     w += 2.0 * ui.spacing().item_spacing.x;
@@ -27941,10 +27946,11 @@ fn titlebar_band_w(ui: &egui::Ui, idx: usize) -> f32 {
 /// placements paint it) fits `avail`. When even '…' does not fit the
 /// budget returns empty and the v44 R1 fold gate owns the row — the title
 /// yields first, the buttons never move.
-fn fit_title(ctx: &egui::Context, full: &str, avail: f32) -> String {
+fn fit_title(ctx: &egui::Context, full: &str, avail: f32, style: egui::TextStyle) -> String {
+    let font = style.resolve(&ctx.global_style());
     let gw = |s: &str| {
-        ctx.fonts(|f| {
-            f.layout(RichText::new(s).strong(), f32::INFINITY)
+        ctx.fonts_mut(|f| {
+            f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE)
                 .rect
                 .width()
         })
@@ -28019,7 +28025,7 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 let avail =
                     r.width() - titlebar_band_w(ui, idx) - ui.spacing().item_spacing.x;
                 let title =
-                    ui.label(RichText::new(fit_title(ui.ctx(), &win_title(app, idx), avail)).strong());
+                    ui.label(RichText::new(fit_title(ui.ctx(), &win_title(app, idx), avail, egui::TextStyle::Body)).strong());
                 // v175 (TS-021 R7): lone titles explain themselves like the tab
                 // group's tabs already do — hover identity + the slot-menu pointer.
                 title
@@ -28720,7 +28726,8 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     let chip = if idx == 3 { 6.0 + MIX_LINK_CHIP_W } else { 0.0 };
     let band = WIN_BTN_STRIP + 2.0 + WIN_DOCK_BTN_W + chip;
     let avail = size[0] - 2.0 * band - 2.0 * ui.spacing().item_spacing.x;
-    let title = fit_title(ui.ctx(), &win_title(app, idx), avail);
+    // egui paints Window titles in the HEADING style.
+    let title = fit_title(ui.ctx(), &win_title(app, idx), avail, egui::TextStyle::Heading);
     let mut w = egui::Window::new(RichText::new(title).strong())
         .id(egui::Id::new(("sidewin", idx as u8)))
         .open(&mut vis)
@@ -92538,8 +92545,20 @@ mod tests {
         // '–' collapses, second click at the same point (now '+') restores.
         click_pt(&mut app, &ctx, dash_c);
         assert!(app.dock_collapsed[2], "collapse button fires at stock width");
-        click_pt(&mut app, &ctx, dash_c);
-        assert!(!app.dock_collapsed[2], "expand button fires at the same spot");
+        // '+' is narrower than '–' and the band is right-anchored: re-probe
+        // the '+' galley. Two presses inside egui's double-click window
+        // read as a header double-click (= float out, v175), so let the
+        // clock run past it first.
+        let plus_c = band_centers(&mut app, &ctx, band)
+            .into_iter()
+            .find(|(t, _)| t == "+")
+            .map(|(_, c)| c)
+            .expect("expand button inside the monitor band");
+        for _ in 0..40 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        click_pt(&mut app, &ctx, plus_c);
+        assert!(!app.dock_collapsed[2], "expand button fires at its own galley");
         // 'float' floats it out.
         click_pt(&mut app, &ctx, float_c);
         assert!(!is_docked(&app, 2), "float button fires at stock width");
@@ -92572,9 +92591,10 @@ mod tests {
     /// v44 R1 gate) below it.
     #[test]
     fn v284_float_narrow_title_yields_never_overlaps() {
-        let ctx = egui::Context::default();
         // (width, truncates-expected): truncation class, then fold class.
-        for (w, truncates) in [(300.0f32, true), (260.0, true), (160.0, false)] {
+        for (w, truncates) in [(270.0f32, true), (240.0, true), (160.0, false)] {
+            // fresh ctx per width: egui remembers the window's size by id.
+            let ctx = egui::Context::default();
             let mut app = headless_app("v284float");
             frame(&mut app, &ctx, vec![]);
             float_out(&mut app, 2);
