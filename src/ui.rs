@@ -93879,4 +93879,132 @@ mod tests {
             "the caption paint has ONE prod site (no forked caption paint)"
         );
     }
+
+    /// v295 (card t_26d68e96): the pitch the audition pool will SOUND —
+    /// d1 of the note-on in each staged voice, with its route target.
+    fn v295_staged_pitches(app: &App) -> Vec<(usize, u8)> {
+        app.backend
+            .engine
+            .audition_snapshot()
+            .iter()
+            .filter_map(|r| r.ev.iter().find(|e| e.1 == 3).map(|e| (r.track, e.3)))
+            .collect()
+    }
+
+    /// v295: press a note, drag it row by row C -> B -> Bb -> C WITHOUT
+    /// releasing; after EVERY motion frame the staged audition voice must
+    /// be the note now under the pointer (same pitch the roll wrote), one
+    /// voice per route target, and the release must end it.
+    fn v295_hold_drag_follows(tag: &str, route: Vec<usize>) {
+        let mut app = headless_app(tag);
+        app.sample_rate = 44100; // NULL engine: audition bookkeeping only
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let _canvas = open_roll_headless(&mut app, &ctx);
+        app.snap_on = false;
+        app.preview_tracks = route.clone();
+        let ppb = 400.0f32;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.bpm = 120;
+            r.pat.len_ticks = 1920;
+            r.px_per_beat = ppb;
+            r.row_h = 9.0;
+            r.scroll_sec = 0.0;
+            r.vscroll_px = 0.0;
+            r.pat.notes = vec![crate::midipat::Note {
+                ch: 0,
+                note: 24,
+                vel: 100,
+                press: 0,
+                start: 480,
+                len: 960,
+                bend: None,
+            }];
+        }
+        frame(&mut app, &ctx, vec![]);
+        let c = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("canvas");
+        let gx0 = c.min.x + 58.0;
+        let x = gx0 + 400.0 * 1.5; // mid-body of the note
+        let y_of = |n: i32| c.max.y - 10.0 - n as f32 * 9.0 - 9.0 + 4.0;
+        click_pt(
+            &mut app,
+            &ctx,
+            egui::pos2(c.min.x + 8.0, (c.min.y + c.max.y) * 0.5),
+        );
+        let want_tracks: Vec<usize> = if route.is_empty() {
+            vec![crate::audio::AUD_PV]
+        } else {
+            route.clone()
+        };
+        let check = |app: &App, expect: u8, what: &str| {
+            let st = v295_staged_pitches(app);
+            assert_eq!(
+                app.piano_roll.as_ref().unwrap().pat.notes[0].note,
+                expect,
+                "{what}: the note itself sits on the pointer row"
+            );
+            assert_eq!(app.roll_hold, Some(expect), "{what}: held pitch");
+            let mut tr: Vec<usize> = st.iter().map(|(t, _)| *t).collect();
+            tr.sort_unstable();
+            assert_eq!(tr, want_tracks, "{what}: one voice per target: {st:?}");
+            assert!(
+                st.iter().all(|(_, p)| *p == expect),
+                "{what}: staged pitch must be {expect} ({}): {st:?}",
+                note_name(expect)
+            );
+        };
+        let p0 = egui::pos2(x, y_of(24));
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(p0), btn(p0, egui::PointerButton::Primary, true)],
+        );
+        check(&app, 24, "press");
+        frame(&mut app, &ctx, vec![moved(p0 + egui::vec2(1.0, 0.0))]);
+        // C1 -> B0 -> Bb0 -> (back up) B0 -> C1, then jumps.
+        for (n, what) in [
+            (23, "C->B"),
+            (22, "B->Bb"),
+            (23, "Bb->B"),
+            (24, "B->C"),
+            (30, "jump up"),
+            (22, "jump down"),
+            (24, "return to C"),
+        ] {
+            let p = egui::pos2(x, y_of(n));
+            frame(&mut app, &ctx, vec![moved(p)]);
+            check(&app, n as u8, what);
+        }
+        // Rapid saw: a new row every frame.
+        for n in [25, 26, 25, 24, 23, 24] {
+            let p = egui::pos2(x, y_of(n));
+            frame(&mut app, &ctx, vec![moved(p)]);
+            check(&app, n as u8, "rapid saw");
+        }
+        let pe = egui::pos2(x, y_of(24));
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(pe, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.roll_hold, None, "release ends the held audition");
+        assert!(
+            v295_staged_pitches(&app).is_empty(),
+            "no voice left after release"
+        );
+    }
+
+    #[test]
+    fn v295_roll_hold_drag_default_route_follows_pointer_pitch() {
+        v295_hold_drag_follows("v295def", vec![]);
+    }
+
+    #[test]
+    fn v295_roll_hold_drag_routed_track_follows_pointer_pitch() {
+        v295_hold_drag_follows("v295trk", vec![0]);
+    }
 }
