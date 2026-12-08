@@ -4262,8 +4262,12 @@ mod tests {
             pump_clap_editors();
             let (w, h) = (win.width() as u32, win.height() as u32);
             cw = unsafe { content_pixels(d, win.xid(), w, h) };
+            // 24x24 corner = 16 grid samples max; >=8 non-bg/non-black is a
+            // drawn corner. Backstop for editors taller than the screen
+            // (YANES 1600x1050 under a clipped probe window: the full-size
+            // XGetImage fails BadMatch and reads 0 while the plugin drew).
             ch = unsafe { content_pixels(d, win.xid(), 24, 24) };
-            if cw > 500 || ch > 100 {
+            if cw > 500 || ch >= 8 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -4284,7 +4288,7 @@ mod tests {
         }
         unsafe { XCloseDisplay(d) };
         assert!(
-            cw > 500 || ch > 100,
+            cw > 500 || ch >= 8,
             "CLAP editor mapped but never DREW content (blue-sentinel class): \
              content={cw} corner24={ch} painted_flag={} (the flag lies — \
              a mapped child satisfies it)",
