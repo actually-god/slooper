@@ -313,6 +313,88 @@ fn clip_key_hash(text: &str, font: &FontId, w_bits: u32, h_bits: u32, ppp_bits: 
     h.finish()
 }
 
+/// v282 (card t_68076090): memoized natural single-line galley width for
+/// text a layout DECISION compares against a rect (the spectrum caption
+/// yield reads two of them per frame). Same v244 lesson as
+/// [`label_clipped`]: egui's galley cache is flushed by every `begin_pass`
+/// (only used-this-frame entries survive), so a naive probe re-shapes the
+/// label EVERY frame and pays a String alloc per call — the width is a
+/// pure function of (text, FontId, pixels_per_point) and gets the same
+/// cross-frame memo: steady frames pay a hash + field compare, zero
+/// allocations. Bounded direct-mapped slots: key collisions and resize
+/// sweeps simply evict (overwrite), never grow memory. The miss path is
+/// the unchanged single-line `layout_job` probe (color-invariant: the
+/// verdict never reads color).
+pub(crate) fn text_width(ui: &Ui, text: &str, fid: &FontId) -> f32 {
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let slot = (text_w_hash(text, fid, ppp_bits) % TEXT_W_SLOTS as u64) as usize;
+    let raw = egui::util::id_type_map::RawKey::new::<TextWMemo>(egui::Id::new(TEXT_W_MEMO));
+    // Hit path: zero allocations — borrow the memo, compare every key
+    // field EXACTLY (the hash only picks the slot; a collision misses).
+    let hit = ui.ctx().data(|d| {
+        d.get_temp_raw(raw)
+            .and_then(|b| b.downcast_ref::<TextWMemo>())
+            .and_then(|m| m.slots.get(slot)?.as_ref())
+            .filter(|e| e.text == text && e.font == *fid && e.ppp_bits == ppp_bits)
+            .map(|e| e.w)
+    });
+    if let Some(w) = hit {
+        return w;
+    }
+    let w = ui.ctx().fonts_mut(|fb| {
+        let j = egui::epaint::text::LayoutJob::simple(
+            text.to_string(),
+            fid.clone(),
+            egui::Color32::PLACEHOLDER,
+            f32::INFINITY,
+        );
+        fb.layout_job(j).size().x
+    });
+    ui.ctx().data_mut(|d| {
+        let m = d.get_temp_mut_or_insert_with::<TextWMemo>(
+            egui::Id::new(TEXT_W_MEMO),
+            TextWMemo::default,
+        );
+        if m.slots.is_empty() {
+            m.slots.resize_with(TEXT_W_SLOTS, || None);
+        }
+        m.slots[slot] = Some(TextWEntry {
+            text: text.to_string(),
+            font: fid.clone(),
+            ppp_bits,
+            w,
+        });
+    });
+    w
+}
+
+const TEXT_W_SLOTS: usize = 32;
+const TEXT_W_MEMO: &str = "slooper/kit/text_width/memo/v282";
+
+#[derive(Clone)]
+struct TextWEntry {
+    text: String,
+    font: FontId,
+    ppp_bits: u32,
+    w: f32,
+}
+
+#[derive(Clone, Default)]
+struct TextWMemo {
+    slots: Vec<Option<TextWEntry>>,
+}
+
+/// Slot picker only — the entry's fields are compared exactly before a
+/// cached width is trusted, so hasher collisions CANNOT leak widths.
+fn text_w_hash(text: &str, font: &FontId, ppp_bits: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    font.hash(&mut h);
+    ppp_bits.hash(&mut h);
+    h.finish()
+}
+
 // ---------------------------------------------------------------------------
 // v152 (t_5bd4fc33): the ONE armed-popup dismissal predicate.
 //
@@ -1117,10 +1199,10 @@ mod tests {
         };
         assert_eq!(prod.matches(concat!("fn label_clipped", "_measure(")).count(), 1, "one layout fallback definition");
         assert_eq!(prod.matches(concat!("label_clipped", "_measure(ui, text")).count(), 2, "bypass + miss are its ONLY callers");
-        assert_eq!(prod.matches(concat!("get_temp", "_raw(")).count(), 1, "single allocation-free lookup");
-        assert_eq!(prod.matches("get_temp_mut_or_insert_with").count(), 1, "single insert site");
+        assert_eq!(prod.matches(concat!("get_temp", "_raw(")).count(), 2, "one allocation-free lookup PER memo home — v244 clip memo + v282 (card t_68076090) width memo; a THIRD home must extend this roster, never fork a lookup");
+        assert_eq!(prod.matches("get_temp_mut_or_insert_with").count(), 2, "one insert site per memo home (v244 clip + v282 width)");
         assert_eq!(prod.matches(concat!("FontFamily::Name(", "_)")).count(), 1, "the reloadable-atlas guard appears once");
-        assert_eq!(prod.matches("LayoutJob::simple").count(), 2, "the glyph-layout fallback stays single-homed in kit; v252 gave its two clip axes one constructor each (None: one-line width, Some: wrapped height) INSIDE label_clipped_measure");
+        assert_eq!(prod.matches("LayoutJob::simple").count(), 3, "the glyph-layout fallbacks stay single-homed in kit; v252 gave the clip memo its two axes one constructor each (None: one-line width, Some: wrapped height) INSIDE label_clipped_measure, and v282 (card t_68076090) added the width memo's single-line probe — a fourth probe must extend this roster");
         // Order law: the guard precedes the lookup (a reorder would let
         // Name families consult the cache again).
         let guard = prod.find(concat!("FontFamily::Name(", "_)")).unwrap();
