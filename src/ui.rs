@@ -27911,6 +27911,57 @@ fn reset_dock_along(app: &mut App, idx: usize, edge: i16) {
     }
 }
 
+/// v284 (card t_8bd8858b): the painted width of a docked header's
+/// right-anchored button band — the x / – / float small_buttons plus the
+/// mixer's reserved link-chip slot. Measured from the SAME sources the
+/// renderer paints with (Body galleys + the button frame's inner margin +
+/// item spacing), so the title's yield budget tracks the style instead of
+/// a frozen pixel count (kit.rs law: no one-off literals).
+fn titlebar_band_w(ui: &egui::Ui, idx: usize) -> f32 {
+    let ctx = ui.ctx();
+    let v = &ui.visuals().widgets.inactive;
+    // button_style()'s own inner margin: padding + expansion - stroke width.
+    let m = ui.spacing().button_padding.x + v.expansion - v.bg_stroke.width;
+    let gw = |s: &str| {
+        ctx.fonts(|f| f.layout(RichText::new(s), f32::INFINITY).rect.width())
+    };
+    let mut w = gw("x") + gw("\u{2013}") + gw("float") + 6.0 * m;
+    w += 2.0 * ui.spacing().item_spacing.x;
+    if idx == 3 {
+        // the mixer's link chip reserves MIX_LINK_CHIP_W left of the dock
+        // button (v277) — the same single home the paint/hit passes use.
+        w += MIX_LINK_CHIP_W + ui.spacing().item_spacing.x;
+    }
+    w
+}
+
+/// v284 (card t_8bd8858b): width-aware title truncation — the tab-group
+/// idiom (take-N + '…') made galley-exact: the longest trimmed prefix of
+/// `full` whose painted galley (title font: Body + strong, as BOTH title
+/// placements paint it) fits `avail`. When even '…' does not fit the
+/// budget returns empty and the v44 R1 fold gate owns the row — the title
+/// yields first, the buttons never move.
+fn fit_title(ctx: &egui::Context, full: &str, avail: f32) -> String {
+    let gw = |s: &str| {
+        ctx.fonts(|f| {
+            f.layout(RichText::new(s).strong(), f32::INFINITY)
+                .rect
+                .width()
+        })
+    };
+    if gw(full) <= avail {
+        return full.to_string();
+    }
+    let n = full.chars().count();
+    for k in (0..n).rev() {
+        let cand = format!("{}…", full.chars().take(k).collect::<String>().trim_end());
+        if gw(&cand) <= avail {
+            return cand;
+        }
+    }
+    String::new()
+}
+
 /// Header row of a docked window; records the panel rect used for
 /// drag grabs, drop ranking and the OS-drop guard.
 fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
@@ -27958,7 +28009,17 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                     }
                 }
             } else {
-                let title = ui.label(RichText::new(win_title(app, idx)).strong());
+                // v284 (card t_8bd8858b): the title yields to the band —
+                // truncate with '…' (the tab-group idiom) into the width
+                // egui allocates left of the buttons. Pre-v284 the full
+                // galley painted UNDER float/–/x at sliver widths (the
+                // sweep's first-boot artifact); the >90 px fold gate, the
+                // hover identity and the buttons themselves stay as they
+                // were — only the title gives way.
+                let avail =
+                    r.width() - titlebar_band_w(ui, idx) - ui.spacing().item_spacing.x;
+                let title =
+                    ui.label(RichText::new(fit_title(ui.ctx(), &win_title(app, idx), avail)).strong());
                 // v175 (TS-021 R7): lone titles explain themselves like the tab
                 // group's tabs already do — hover identity + the slot-menu pointer.
                 title
@@ -28647,7 +28708,20 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         [fb[2], fb[3]]
     };
     let mut vis = win_visible(app, idx);
-    let mut w = egui::Window::new(RichText::new(win_title(app, idx)).strong())
+    // v284 (card t_8bd8858b): the FLOAT title yields the same way. The
+    // title galley is CENTERED in egui's title bar while the dock button
+    // (and, for the mixer, the link chip) are right-anchored, so the
+    // centered galley clears them only while its width fits
+    // size.w - 2*(band) - 2*gap. Truncate into that budget (the card's
+    // ellipsis idiom); below it the budget goes negative and fit_title
+    // returns empty — the v44 R1 fold gate ("the title yields first")
+    // owns the degenerate sliver. The dock button and the menu identity
+    // never move.
+    let chip = if idx == 3 { 6.0 + MIX_LINK_CHIP_W } else { 0.0 };
+    let band = WIN_BTN_STRIP + 2.0 + WIN_DOCK_BTN_W + chip;
+    let avail = size[0] - 2.0 * band - 2.0 * ui.spacing().item_spacing.x;
+    let title = fit_title(ui.ctx(), &win_title(app, idx), avail);
+    let mut w = egui::Window::new(RichText::new(title).strong())
         .id(egui::Id::new(("sidewin", idx as u8)))
         .open(&mut vis)
         .resizable(true)
@@ -41668,6 +41742,43 @@ mod tests {
         drop(prims);
         out.textures_delta.clear();
         c
+    }
+
+    /// v284 (card t_8bd8858b): the centers of the header-button galleys
+    /// ("float" / "–" / "+" / "x") that fall inside `band` — the scoped
+    /// twin of `label_center` (a global first-match probe grabs another
+    /// docked header's identically-labelled buttons).
+    fn band_centers(
+        app: &mut App,
+        ctx: &egui::Context,
+        band: egui::Rect,
+    ) -> Vec<(String, egui::Pos2)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &cs.shape {
+                let local = t.galley.rect;
+                let r = egui::Rect::from_min_size(t.pos + local.min.to_vec2(), local.size());
+                let text = t.galley.text().to_string();
+                if band.intersects(r)
+                    && (text == "float" || text == "\u{2013}" || text == "+" || text == "x")
+                {
+                    v.push((text, t.pos + local.center().to_vec2()));
+                }
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v
     }
 
     fn key_ev(key: egui::Key, m: egui::Modifiers) -> egui::Event {
@@ -92338,7 +92449,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let btn_fill = ctx.style(|s| s.visuals.widgets.inactive.weak_bg_fill);
+        let btn_fill = ctx.global_style().visuals.widgets.inactive.weak_bg_fill;
         let mut title: Option<egui::Rect> = None;
         let mut title_text = String::new();
         let mut btns: Vec<egui::Rect> = Vec::new();
@@ -92394,14 +92505,32 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         let mon = app.dock_rects[2];
+        let band = egui::Rect::from_min_max(
+            egui::pos2(mon[0] - 4.0, mon[1] - 4.0),
+            egui::pos2(mon[0] + mon[2] + 4.0, mon[1] + 26.0),
+        );
         let tr = painted_text_rect(&ctx, &mut app, "MIDI MONITOR")
             .expect("stock-width title galley paints");
         assert!(
             tr.width() > 80.0,
             "stock width keeps the full title readable: {tr:?}"
         );
-        let float_c = label_center(&mut app, &ctx, "float").expect("float button");
-        let dash_c = label_center(&mut app, &ctx, "\u{2013}").expect("collapse button");
+        assert!(band.intersects(tr), "the title galley is the monitor's: {tr:?}");
+        // Band-scoped galley centers: a GLOBAL first-match probe grabs the
+        // RACK's identically-labelled header buttons (run-515's red-first
+        // pin measured the rack's float button at (268,55) — probe scope
+        // must equal widget scope).
+        let got = band_centers(&mut app, &ctx, band);
+        let float_c = got
+            .iter()
+            .find(|(t, _)| t == "float")
+            .map(|(_, c)| *c)
+            .expect("float button inside the monitor band");
+        let dash_c = got
+            .iter()
+            .find(|(t, _)| t == "\u{2013}")
+            .map(|(_, c)| *c)
+            .expect("collapse button inside the monitor band");
         assert!(
             tr.max.x < float_c.x - 20.0,
             "stock title clear of the button band: title {tr:?} float {float_c:?}"
@@ -92419,7 +92548,40 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app2, &ctx, vec![]);
         }
-        let xc = {
+        let band2 = {
+            let m2 = app2.dock_rects[2];
+            egui::Rect::from_min_max(
+                egui::pos2(m2[0] - 4.0, m2[1] - 4.0),
+                egui::pos2(m2[0] + m2[2] + 4.0, m2[1] + 26.0),
+            )
+        };
+        let xc = band_centers(&mut app2, &ctx, band2)
+            .into_iter()
+            .find(|(t, _)| t == "x")
+            .map(|(_, c)| c);
+        let xc = xc.expect("close button galley");
+        click_pt(&mut app2, &ctx, xc);
+        assert!(!win_visible(&app2, 2), "close button fires at stock width");
+        let _ = mon;
+    }
+
+    /// v284 (card t_8bd8858b) AC1 float half + AC3: a FLOAT window dragged
+    /// narrow never interleaves its CENTERED title galley under the
+    /// dock-button band — the title truncates with '…' (the card's idiom)
+    /// into the width that clears the band, and folds out entirely (the
+    /// v44 R1 gate) below it.
+    #[test]
+    fn v284_float_narrow_title_yields_never_overlaps() {
+        let ctx = egui::Context::default();
+        // (width, truncates-expected): truncation class, then fold class.
+        for (w, truncates) in [(300.0f32, true), (260.0, true), (160.0, false)] {
+            let mut app = headless_app("v284float");
+            frame(&mut app, &ctx, vec![]);
+            float_out(&mut app, 2);
+            app.side_wins.monitor = [600.0, 300.0, w, 235.0];
+            for _ in 0..2 {
+                frame(&mut app, &ctx, vec![]);
+            }
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -92428,24 +92590,49 @@ mod tests {
                 time: Some(test_time()),
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(raw, |ui| app2.ui_root(ui));
-            let hit = out.shapes.iter().rev().find_map(|cs| {
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let r = win_rect(&app, 2);
+            let db = win_dock_btn_rect(&r);
+            let mut title: Option<(String, egui::Rect)> = None;
+            for cs in &out.shapes {
                 if let egui::epaint::Shape::Text(t) = &cs.shape {
-                    if t.galley.text() == "x" {
-                        let local = t.galley.rect;
-                        return Some(t.pos + (local.center() - local.min));
+                    let local = t.galley.rect;
+                    let rect =
+                        egui::Rect::from_min_size(t.pos + local.min.to_vec2(), local.size());
+                    // the title-bar band only — body text sits lower.
+                    if rect.min.y >= r[1] - 2.0
+                        && rect.max.y <= r[1] + 30.0
+                        && rect.min.x >= r[0] - 2.0
+                        && rect.max.x <= r[0] + r[2] + 2.0
+                    {
+                        let text = t.galley.text().to_string();
+                        if text.contains("MONITOR") || text.contains('\u{2026}') {
+                            title = Some((text, rect));
+                        }
                     }
                 }
-                None
-            });
-            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            }
+            let prims =
+                ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
             drop(prims);
             out.textures_delta.clear();
-            hit
-        };
-        let xc = xc.expect("close button galley");
-        click_pt(&mut app2, &ctx, xc);
-        assert!(!win_visible(&app2, 2), "close button fires at stock width");
-        let _ = mon;
+            if truncates {
+                let (text, tr) =
+                    title.unwrap_or_else(|| panic!("w={w}: the float title paints truncated"));
+                assert!(
+                    text.ends_with('\u{2026}'),
+                    "w={w}: the title yields by truncation, got {text:?}"
+                );
+                assert!(
+                    tr.max.x <= db.min.x + 0.5,
+                    "w={w}: title galley {tr:?} overlaps dock button {db:?}"
+                );
+            } else {
+                assert!(
+                    title.is_none(),
+                    "w={w}: below the budget the v44 R1 gate folds the title out: {title:?}"
+                );
+            }
+        }
     }
 }
