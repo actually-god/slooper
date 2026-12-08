@@ -8921,9 +8921,10 @@ impl App {
                 inside(d)
             })
         });
-        for fi in 0..self.rack.len() {
-            self.rack_rescan(fi);
-        }
+        // v288: the moved subtree's rows leave the listing NOW (they would
+        // dangle until the index lands); the re-index rides the worker lane.
+        self.rack_prune_under(&src);
+        self.rack_reindex_after_write(None);
         self.save_config();
         self.push_project();
         self.status = format!("moved folder \u{201c}{name}\u{201d}");
@@ -9028,9 +9029,7 @@ impl App {
         let dest = dir.join(format!("{stem}.wav"));
         match crate::audio_io::export(&dest, sr, &out, crate::audio_io::ExportFormat::Wav) {
             Ok(()) => {
-                for fi in 0..self.rack.len() {
-                    self.rack_rescan(fi);
-                }
+                self.rack_reindex_after_write(None);
                 self.status = format!("sample edit -> {}", dest.display());
             }
             Err(e) => self.status = format!("save asset: {e}"),
@@ -9723,9 +9722,8 @@ impl App {
             let new_k = np.to_string_lossy().into_owned();
             self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
         }
-        for fi in 0..self.rack.len() {
-            self.rack_rescan(fi);
-        }
+        self.rack_rename_row(&oldp, &np);
+        self.rack_reindex_after_write(None);
         self.status = format!("renamed to \u{201c}{new_stem}\u{201d}");
         self.push_project();
     }
@@ -9778,7 +9776,7 @@ impl App {
         }
         match std::fs::create_dir_all(&p) {
             Ok(()) => {
-                self.rack_rescan(fi);
+                self.rack_reindex_after_write(Some(fi));
                 self.status = format!("created {}", p.display());
             }
             Err(e) => self.status = format!("new folder: {e}"),
@@ -9805,7 +9803,7 @@ impl App {
         }
         match std::fs::remove_dir(&p) {
             Ok(()) => {
-                self.rack_rescan(fi);
+                self.rack_reindex_after_write(Some(fi));
                 for o in &mut self.rack_dir_order {
                     if o.folder == root {
                         o.dirs.retain(|d| d != dir);
@@ -9859,9 +9857,8 @@ impl App {
             let new_k = np.to_string_lossy().into_owned();
             self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
         }
-        for fi in 0..self.rack.len() {
-            self.rack_rescan(fi);
-        }
+        self.rack_prune_under(&oldp);
+        self.rack_reindex_after_write(None);
         self.status = format!(
             "moved \u{201c}{}\u{201d}",
             oldp.file_stem().unwrap_or_default().to_string_lossy()
@@ -9886,9 +9883,8 @@ impl App {
                 return;
             }
         }
-        for fi in 0..self.rack.len() {
-            self.rack_rescan(fi);
-        }
+        self.rack_prune_under(&p);
+        self.rack_reindex_after_write(None);
         self.status = format!(
             "deleted \u{201c}{}\u{201d}",
             p.file_stem().unwrap_or_default().to_string_lossy()
@@ -9907,6 +9903,85 @@ impl App {
             f.rescan();
         }
         self.rack_files_gen = self.rack_files_gen.wrapping_add(1);
+    }
+
+    /// v288 (card t_907605f6): re-index after an IN-APP file write (bounce,
+    /// MIDI take, piano-roll save, merge, rename, move, delete, sub-folder
+    /// add/remove, sample-edit save, folder move). The v286 lane for the
+    /// single-file-write class: the write itself already happened (it is
+    /// the user's gesture, instant), the WALK that makes the rack show it
+    /// rides the worker and lands in [`Self::poll_rack_index`] — a 16k-file
+    /// rack can never freeze the frame loop on a rename. `only` = one rack
+    /// folder (the recording folder, index 0) or `None` = every folder (a
+    /// rename/move can cross roots).
+    ///
+    /// A write SUPERSEDES an in-flight scan of the same folder: that walk
+    /// may already have passed the directory the write touched, so letting
+    /// it land would show a pre-write listing as authoritative. Dropping the
+    /// job drops its receiver; the fresh job (started after the write) walks
+    /// the post-write tree. The write's own status line is set by the
+    /// SITE, right after the write (the write is complete and truthful the
+    /// moment it returns); the landing is silent (`RackIndexEcho::None`) so
+    /// it never pre-empts or clobbers whatever the user did meanwhile.
+    fn rack_reindex_after_write(&mut self, only: Option<usize>) {
+        let range = match only {
+            Some(fi) => fi..(fi + 1).min(self.rack.len()),
+            None => 0..self.rack.len(),
+        };
+        for fi in range {
+            let Some(path) = self.rack.get(fi).map(|f| f.path.clone()) else {
+                continue;
+            };
+            // A superseded job's landing echo is INHERITED (an import's
+            // "added folder" line must not vanish because a write raced it).
+            let mut echo = RackIndexEcho::None;
+            self.rack_index_jobs.retain(|j| {
+                let hit = j.path == path && j.kind == crate::assets::IndexKind::Scan;
+                if hit && !matches!(j.echo, RackIndexEcho::None) {
+                    echo = j.echo.clone();
+                }
+                !hit
+            });
+            self.rack_index_start(fi, crate::assets::IndexKind::Scan, echo);
+        }
+    }
+
+    /// v288: a rename keeps the row on screen — rewrite the listed entry in
+    /// place (same folder, same extension) so the async index landing
+    /// replaces it instead of the row vanishing until the walk finishes.
+    fn rack_rename_row(&mut self, old: &Path, new: &Path) {
+        let stem = new
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut any = false;
+        for fi in 0..self.rack.len() {
+            if let Some(i) = self.rack[fi].files.iter().position(|f| f.path == old) {
+                self.rack[fi].files[i].path = new.to_path_buf();
+                self.rack[fi].files[i].name = stem.clone();
+                any = true;
+            }
+        }
+        if any {
+            self.rack_files_gen = self.rack_files_gen.wrapping_add(1);
+        }
+    }
+
+    /// v288: drop a path (file) or a whole subtree (folder) from every rack
+    /// listing NOW. Rename/move/delete would otherwise leave dead rows on
+    /// screen until the async index lands (a click on one decodes a path
+    /// that no longer exists). Bumps the path-set generation when anything
+    /// went. Index loop, never `iter_mut` (the v225 no-bypass law).
+    fn rack_prune_under(&mut self, gone: &Path) {
+        let mut any = false;
+        for fi in 0..self.rack.len() {
+            let before = self.rack[fi].files.len();
+            self.rack[fi].files.retain(|f| !f.path.starts_with(gone));
+            any |= self.rack[fi].files.len() != before;
+        }
+        if any {
+            self.rack_files_gen = self.rack_files_gen.wrapping_add(1);
+        }
     }
 
     /// v225: bump for rack TABLE edits (folder push/remove/clear/path swap)
@@ -9968,11 +10043,24 @@ impl App {
         {
             return false; // any job in flight for this path (fp verdict moot under a scan)
         }
-        if self
+        if let Some(j) = self
             .rack_index_jobs
-            .iter()
-            .any(|j| j.path == path && j.kind == kind)
+            .iter_mut()
+            .find(|j| j.path == path && j.kind == kind)
         {
+            // v288 (Windows parity, card t_907605f6): an EXPLICIT echo must
+            // never be swallowed by dedup. A quiet scan (the boot/tick
+            // `Live` seed, an MCP `None` kick) already walking this path
+            // would land silently for an unchanged folder, and the user's
+            // refresh/add/import echo never came (v76_rack_ops_echo caught
+            // it on the slower MSVC runner: status stuck, zero jobs). The
+            // in-flight walk is the SAME walk — upgrade its landing echo to
+            // the explicit one instead of starting a second.
+            if !matches!(echo, RackIndexEcho::None | RackIndexEcho::Live)
+                && matches!(j.echo, RackIndexEcho::None | RackIndexEcho::Live)
+            {
+                j.echo = echo;
+            }
             return false; // already indexing this exact path (same kind)
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -10792,7 +10880,7 @@ impl App {
                 len as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
-        self.rack_rescan(0);
+        self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.save_config();
         self.status = format!(
@@ -14116,7 +14204,7 @@ impl App {
                 auto.len_samples as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
-        self.rack_rescan(0);
+        self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.status = format!(
             "automation \u{201c}{name}\u{201d} > track {} lane {} \u{b7} AUTO on the clip edits it",
@@ -14392,7 +14480,7 @@ impl App {
         let pos = snap_start(start, self.snap_unit());
         let lane = self.arr.place_auto(t, Clip::new(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
         // Re-scan so the rack shows the new file instantly.
-        self.rack_rescan(0);
+        self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.save_config();
         self.status = format!(
@@ -18310,7 +18398,7 @@ impl App {
             len,
             &arr_alen(&self.assets, self.sample_rate),
         );
-        self.rack_rescan(0);
+        self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.status = format!(
             "piano roll: saved \u{201c}{name}\u{201d} > track {}, lane {}",
@@ -21827,7 +21915,7 @@ impl App {
             self.assets
                 .push(Asset::midi(id, name.clone(), path, Arc::new(merged), false));
             self.sel_asset = Some(id as usize);
-            self.rack_rescan(0);
+            self.rack_reindex_after_write(Some(0));
             self.push_project();
             self.status =
                 format!("merged MIDI > \u{201c}{name}\u{201d} (both originals kept)");
@@ -21874,7 +21962,7 @@ impl App {
             self.assets
                 .push(Asset::audio(id, name.clone(), path, mixed, dirty));
             self.sel_asset = Some(id as usize);
-            self.rack_rescan(0);
+            self.rack_reindex_after_write(Some(0));
             self.push_project();
             self.status =
                 format!("merged audio > \u{201c}{name}\u{201d} (both originals kept)");
@@ -30456,6 +30544,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         .iter()
                         .map(|f| (f.path.clone(), f.files.clone(), f.err.clone()))
                         .collect();
+                    // v288: the gen THIS snapshot carries (a mid-frame
+                    // write-site prune bumps the live counter below).
+                    let snap_gen = app.rack_files_gen;
                     let mut rescan = None;
                     let mut browse = None;
                     let mut rm = None;
@@ -30646,9 +30737,17 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         // In the PRIMARY folder the FIRST entry is the
                         // recordings target (see `record_dir`) and keeps
                         // the '*' marker.
+                        // The gen key must be the value the SNAPSHOT was
+                        // taken with: a v288 write-site prune lands INSIDE
+                        // the frame (a drag drop moves files mid-paint) and
+                        // bumps `rack_files_gen` before this comparison —
+                        // keying on the post-prune gen stamps the stale
+                        // snapshot as fresh, and its baked row indices then
+                        // read past the pruned `files` (v209 pin: index out
+                        // of bounds). `snap_gen` is captured before the take.
                         let stale = tree_cache.get(fi).is_none_or(|c| {
                             c.path != path
-                                || c.files_gen != app.rack_files_gen
+                                || c.files_gen != snap_gen
                                 || c.order_gen != app.rack_dirorder_gen
                         });
                         if stale {
@@ -30662,7 +30761,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 &path,
                                 &files,
                                 &pref,
-                                app.rack_files_gen,
+                                snap_gen,
                                 app.rack_dirorder_gen,
                             );
                             while tree_cache.len() < fi {
@@ -60286,10 +60385,18 @@ mod tests {
             samples.join("kit-a/kickpp.wav").exists(),
             "rendered wav in recordings folder"
         );
-        assert!(
-            app.rack[0].files.iter().any(|r| r.name == "kickpp"),
-            "rack rescanned and sees the new asset"
-        );
+        // v288: the re-index rides the async worker lane — bounded pump
+        // until the landing shows the new asset (pre-v288 this was an
+        // inline rescan, so one frame sufficed).
+        let mut seen_new = false;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if app.rack[0].files.iter().any(|r| r.name == "kickpp") {
+                seen_new = true;
+                break;
+            }
+        }
+        assert!(seen_new, "rack re-indexed (async) and sees the new asset");
         // The saved file must match the edited buffer (mirror head).
         let again = {
             let mut a2 = headless_app("v50edit4");
@@ -88880,10 +88987,16 @@ mod tests {
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
         let def = concat!("fn rack_resca", "n(");
         assert_eq!(prod.matches(def).count(), 1, "one rescan home");
-        // v286: 13 in-app file-write sites + the degraded no-worker
-        // fallback inside rack_index_start (was 15: the drop seam and the
-        // live tick moved to the async lane).
-        assert_eq!(prod.matches(concat!("self.rack_resca", "n(")).count(), 14);
+        // v288 (card t_907605f6): the 13 in-app file-write sites ride the
+        // async lane too (`rack_reindex_after_write`) — the ONLY inline
+        // `self.rack_rescan(` left in production is the degraded no-worker
+        // fallback inside rack_index_start (was 14 at v286).
+        assert_eq!(prod.matches(concat!("self.rack_resca", "n(")).count(), 1);
+        assert_eq!(
+            prod.matches(concat!("rack_reindex_after_writ", "e(")).count(),
+            14,
+            "definition + the 13 write-site callers"
+        );
         // v286: rack_body's add/refresh/swap sites ALL ride the async
         // lane now — zero inline `app.rack_rescan` left in production.
         assert_eq!(prod.matches(concat!("app.rack_resca", "n(")).count(), 0);
@@ -88908,7 +89021,8 @@ mod tests {
         // v286 async-lane audit: one spawn home + its six production
         // callers (tick fp, poll fp→scan, drop, add, refresh, swap) and
         // one landing home + its two drains (logic, rack_live_tick).
-        assert_eq!(prod.matches(concat!("rack_index_start", "(")).count(), 7);
+        // v288: + the write-site helper's single start call.
+        assert_eq!(prod.matches(concat!("rack_index_start", "(")).count(), 8);
         assert_eq!(prod.matches(concat!("poll_rack_index", "(")).count(), 3);
         // The worker's batch stream is matched in ONE place only — the
         // landing home (a second match arm anywhere = a second state
@@ -89113,6 +89227,248 @@ mod tests {
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    // ================= v288 (card t_907605f6) =================
+    // The residual of the v286 freeze class: every IN-APP single-file
+    // write (rename/move/delete/new folder/bounce/MIDI take/…) used to
+    // re-walk EVERY rack folder inline right after the write. On a 16k
+    // rack that is the same multi-second frame-loop freeze, different
+    // trigger. The writes now re-index through the v286 worker lane.
+
+    /// v288 rig: a 300-file library as rack 0, indexed + settled, with the
+    /// worker gated for the NEXT job. Returns (app, ctx, lib).
+    fn v288_rig(tag: &str) -> (App, egui::Context, std::path::PathBuf) {
+        let mut app = headless_app(tag);
+        let lib = std::env::temp_dir().join(format!("sp-uity-{tag}-lib"));
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        for i in 0..300usize {
+            std::fs::write(lib.join(format!("s{i:03}.wav")), b"RIFFxxxxWAVEfmt ").unwrap();
+        }
+        app.rack[0].path = lib.display().to_string();
+        app.rack_rescan(0); // the sync home still serves test setup
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        for _ in 0..120 {
+            if app.rack_index_jobs.is_empty() {
+                break;
+            }
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.rack_index_jobs.is_empty(), "the rig settles first");
+        assert_eq!(app.rack[0].files.len(), 300);
+        crate::assets::RACK_WORKER_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
+        (app, ctx, lib)
+    }
+
+    fn v288_release(app: &mut App, ctx: &egui::Context) {
+        crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..240 {
+            frame(app, ctx, vec![]);
+            if app.rack_index_jobs.is_empty() {
+                break;
+            }
+        }
+        assert!(app.rack_index_jobs.is_empty(), "the index landed");
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn v288_scan_jobs(app: &App, lib: &std::path::Path) -> usize {
+        let l = lib.to_string_lossy().into_owned();
+        app.rack_index_jobs
+            .iter()
+            .filter(|j| j.path == l && j.kind == crate::assets::IndexKind::Scan)
+            .count()
+    }
+
+    /// AC1+AC2: a rename returns BEFORE any walk — the write status is
+    /// set, the renamed row is live in place, frames drain with the
+    /// worker parked, then the authoritative listing lands WITHOUT
+    /// clobbering the rename's status line.
+    ///
+    /// RED on the blocking implementation: `rack_rescan` walked inline,
+    /// so no job is in flight right after the write.
+    #[test]
+    fn v288_rename_never_blocks_the_frame_loop() {
+        let (mut app, ctx, lib) = v288_rig("v288ren");
+        let old = lib.join("s001.wav");
+        app.rack_rename(&old.to_string_lossy(), "revved");
+        assert!(lib.join("revved.wav").exists() && !old.exists(), "the write happened");
+        assert!(
+            app.status.starts_with("renamed to"),
+            "the write status is instant: {:?}",
+            app.status
+        );
+        assert!(
+            v288_scan_jobs(&app, &lib) == 1,
+            "the walk is a worker job, not an inline rescan"
+        );
+        assert!(
+            app.rack[0].files.iter().any(|f| f.name == "revved")
+                && !app.rack[0].files.iter().any(|f| f.name == "s001"),
+            "the row follows the file immediately (no dead row while indexing)"
+        );
+        for _ in 0..20 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(v288_scan_jobs(&app, &lib) == 1, "gated: still walking");
+        assert!(app.status.starts_with("renamed to"), "frames never clobber it");
+        v288_release(&mut app, &ctx);
+        assert_eq!(app.rack[0].files.len(), 300, "the full listing landed");
+        assert!(app.rack[0].files.iter().any(|f| f.name == "revved"));
+        assert!(
+            app.status.starts_with("renamed to"),
+            "the silent landing keeps the write status: {:?}",
+            app.status
+        );
+    }
+
+    /// AC1+AC2: delete prunes the dead row at once, indexes off-thread,
+    /// and keeps its status through the landing.
+    #[test]
+    fn v288_delete_prunes_row_and_indexes_async() {
+        let (mut app, ctx, lib) = v288_rig("v288del");
+        let victim = lib.join("s007.wav");
+        app.rack_del(&victim.to_string_lossy());
+        assert!(!victim.exists());
+        assert!(app.status.starts_with("deleted"), "{:?}", app.status);
+        assert!(v288_scan_jobs(&app, &lib) == 1, "async re-index in flight");
+        assert_eq!(
+            app.rack[0].files.len(),
+            299,
+            "the dead row is pruned immediately, not on landing"
+        );
+        for _ in 0..10 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        v288_release(&mut app, &ctx);
+        assert_eq!(app.rack[0].files.len(), 299);
+        assert!(app.status.starts_with("deleted"), "{:?}", app.status);
+    }
+
+    /// AC2: new sub-folder + move keep their write status through the
+    /// async landing, and a moved file lands in its new sub-folder.
+    #[test]
+    fn v288_subfolder_and_move_status_survive_landing() {
+        let (mut app, ctx, lib) = v288_rig("v288mov");
+        app.rack_sub_add(0, "kit");
+        assert!(lib.join("kit").is_dir());
+        assert!(app.status.starts_with("created"), "{:?}", app.status);
+        assert!(v288_scan_jobs(&app, &lib) == 1, "sub-folder add is async");
+        v288_release(&mut app, &ctx);
+        assert!(app.status.starts_with("created"), "{:?}", app.status);
+        crate::assets::RACK_WORKER_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let from = lib.join("s002.wav");
+        app.rack_move(&from.to_string_lossy(), &lib.join("kit"));
+        assert!(lib.join("kit").join("s002.wav").exists());
+        assert!(app.status.starts_with("moved"), "{:?}", app.status);
+        assert!(v288_scan_jobs(&app, &lib) == 1, "move is async");
+        assert!(
+            !app.rack[0].files.iter().any(|f| f.path == from),
+            "old path pruned at once"
+        );
+        v288_release(&mut app, &ctx);
+        assert!(
+            app.rack[0]
+                .files
+                .iter()
+                .any(|f| f.name == "s002" && f.dir == "kit"),
+            "the moved file lands in its sub-folder"
+        );
+        assert!(app.status.starts_with("moved"), "{:?}", app.status);
+    }
+
+    /// A write SUPERSEDES an in-flight scan of the same folder (it may
+    /// already have walked past the touched dir): exactly one job, the
+    /// landing is the POST-write tree, and the superseded job's echo is
+    /// inherited (an import's "added folder" line never vanishes).
+    #[test]
+    fn v288_write_supersedes_inflight_scan() {
+        let (mut app, ctx, lib) = v288_rig("v288sup");
+        assert!(app.rack_index_start(
+            0,
+            crate::assets::IndexKind::Scan,
+            RackIndexEcho::Scanned
+        ));
+        assert_eq!(v288_scan_jobs(&app, &lib), 1);
+        app.rack_rename(&lib.join("s003.wav").to_string_lossy(), "later");
+        assert_eq!(v288_scan_jobs(&app, &lib), 1, "superseded, not stacked");
+        v288_release(&mut app, &ctx);
+        assert!(app.rack[0].files.iter().any(|f| f.name == "later"));
+        assert!(!app.rack[0].files.iter().any(|f| f.name == "s003"));
+        assert!(
+            app.status.starts_with("scanned"),
+            "the inherited echo lands: {:?}",
+            app.status
+        );
+    }
+
+    /// Windows-parity race (CI run 48051073747): an explicit refresh that
+    /// lands while a QUIET scan of the same folder is already in flight
+    /// must still echo — the dedup upgrades the in-flight job's landing
+    /// echo instead of swallowing the request. RED without the upgrade:
+    /// the quiet job lands an unchanged listing silently, no echo ever.
+    #[test]
+    fn v288_explicit_echo_upgrades_inflight_quiet_scan() {
+        let (mut app, ctx, lib) = v288_rig("v288upg");
+        assert!(app.rack_index_start(0, crate::assets::IndexKind::Scan, RackIndexEcho::Live));
+        assert_eq!(v288_scan_jobs(&app, &lib), 1);
+        app.status = "sentinel".into();
+        let started =
+            app.rack_index_start(0, crate::assets::IndexKind::Scan, RackIndexEcho::Scanned);
+        assert!(!started, "same-kind dedup: no second walk");
+        assert_eq!(v288_scan_jobs(&app, &lib), 1, "still ONE job");
+        v288_release(&mut app, &ctx);
+        assert!(
+            app.status.starts_with("scanned"),
+            "the explicit echo rode the in-flight walk: {:?}",
+            app.status
+        );
+        // A quiet request never DOWNGRADES an explicit echo.
+        crate::assets::RACK_WORKER_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(app.rack_index_start(0, crate::assets::IndexKind::Scan, RackIndexEcho::Scanned));
+        app.rack_index_start(0, crate::assets::IndexKind::Scan, RackIndexEcho::Live);
+        app.status = "sentinel".into();
+        v288_release(&mut app, &ctx);
+        assert!(app.status.starts_with("scanned"), "{:?}", app.status);
+    }
+
+    /// Source law (class fix, not site fix): none of the write sites may
+    /// call the sync rescan home again — each must start the async lane.
+    #[test]
+    fn v288_write_sites_never_walk_inline() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let sites = [
+            "fn bounce_auto_take(",
+            "fn commit_midi_rec(",
+            "fn save_piano_roll(",
+            "fn create_auto_asset_named(",
+            "fn merge_assets(",
+            "fn rack_rename(",
+            "fn rack_move(",
+            "fn rack_del(",
+            "fn rack_sub_add(",
+            "fn rack_sub_del(",
+            "fn se_save_as(",
+            "fn rack_dir_move(",
+        ];
+        for site in sites {
+            let at = prod.find(site).unwrap_or_else(|| panic!("{site} missing"));
+            let rest = &prod[at + site.len()..];
+            let end = rest.find("\n    fn ").unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(
+                !body.contains(concat!("rack_resca", "n(")),
+                "{site} walks the rack inline again"
+            );
+            assert!(
+                body.contains(concat!("rack_reindex_after_writ", "e(")),
+                "{site} must re-index through the async lane"
+            );
+        }
     }
 
     // ================= v228 (card t_ae5b5ea8) =================
