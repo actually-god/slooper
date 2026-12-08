@@ -123,6 +123,11 @@ mod ffi {
     /// Id + windowing API strings are byte-exact against the vendored
     /// `ext/gui.h` (pinned by `v259_clap_gui_header_parity`).
     pub static CLAP_EXT_GUI_C: &CStr = c"clap.gui";
+    /// v287 (card t_ac31c384): the two HOST service extensions the JUCE
+    /// CLAP wrapper runs its Linux event loop through (byte-exact against
+    /// vendor/clap-headers ext/timer-support.h + ext/posix-fd-support.h).
+    pub static CLAP_EXT_TIMER_SUPPORT_C: &CStr = c"clap.timer-support";
+    pub static CLAP_EXT_POSIX_FD_SUPPORT_C: &CStr = c"clap.posix-fd-support";
     /// The API this build embeds plugin windows with: x11 on the Linux/
     /// XWayland lane, win32 on the parity lane. Floating windows are never
     /// hosted (v259: embed-only; floating-only plugins keep the parameter
@@ -414,6 +419,36 @@ mod ffi {
         pub request_show: unsafe extern "C-unwind" fn(host: *const ClapHost) -> bool,
         pub request_hide: unsafe extern "C-unwind" fn(host: *const ClapHost) -> bool,
         pub closed: unsafe extern "C-unwind" fn(host: *const ClapHost, was_destroyed: bool),
+    }
+
+    /// v287: HOST side of `clap.timer-support` (host-implemented => C-unwind).
+    #[repr(C)]
+    pub struct ClapHostTimerSupport {
+        pub register_timer:
+            unsafe extern "C-unwind" fn(host: *const ClapHost, period_ms: u32, id: *mut u32) -> bool,
+        pub unregister_timer: unsafe extern "C-unwind" fn(host: *const ClapHost, id: u32) -> bool,
+    }
+
+    /// v287: PLUGIN side of `clap.timer-support`.
+    #[repr(C)]
+    pub struct ClapPluginTimerSupport {
+        pub on_timer: unsafe extern "C" fn(p: *const ClapPlugin, id: u32),
+    }
+
+    /// v287: HOST side of `clap.posix-fd-support`.
+    #[repr(C)]
+    pub struct ClapHostPosixFd {
+        pub register_fd:
+            unsafe extern "C-unwind" fn(host: *const ClapHost, fd: i32, flags: u32) -> bool,
+        pub modify_fd:
+            unsafe extern "C-unwind" fn(host: *const ClapHost, fd: i32, flags: u32) -> bool,
+        pub unregister_fd: unsafe extern "C-unwind" fn(host: *const ClapHost, fd: i32) -> bool,
+    }
+
+    /// v287: PLUGIN side of `clap.posix-fd-support`.
+    #[repr(C)]
+    pub struct ClapPluginPosixFd {
+        pub on_fd: unsafe extern "C" fn(p: *const ClapPlugin, fd: i32, flags: u32),
     }
 
     // ---- v79: preset-discovery family (factory/preset-discovery.h) ----
@@ -771,7 +806,31 @@ static HOST: LazyLock<HostGlobals> = LazyLock::new(|| {
 pub(crate) struct HostSlot {
     report: std::sync::Mutex<Option<crate::vsthost::PresetLoadEvent>>,
     pub(crate) gui: GuiSlot,
+    /// v287: the plugin instance this slot belongs to (set right after
+    /// `create_plugin`, BEFORE `init` — plugins register timers/fds from
+    /// init and from gui create) so the owner-thread service pump can
+    /// call `on_timer` / `on_fd` / `on_main_thread` on it.
+    plugin: std::sync::atomic::AtomicPtr<ffi::ClapPlugin>,
+    /// v287: registered timers + fds (clap.timer-support / posix-fd).
+    svc: std::sync::Mutex<Services>,
+    /// v287: `request_callback` pending — the pump runs `on_main_thread`.
+    cb_pending: AtomicBool,
 }
+
+/// v287: one entry's host-side event-loop registrations.
+#[derive(Default)]
+struct Services {
+    next_id: u32,
+    /// (timer id, period, next due).
+    timers: Vec<(u32, std::time::Duration, std::time::Instant)>,
+    /// (fd, interest flags: 1=READ 2=WRITE 4=ERROR).
+    fds: Vec<(i32, u32)>,
+}
+
+/// v287: every entry's slot, for the owner-thread service pump (slots
+/// are leaked per the never-unload policy, so entries live forever).
+static SERVICE_SLOTS: std::sync::Mutex<Vec<std::sync::Arc<HostSlot>>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// v259: the pending `clap_host_gui` requests for one entry. Plugin
 /// threads write (the callbacks are documented thread-safe); the editor
@@ -1206,11 +1265,214 @@ unsafe extern "C-unwind" fn host_get_extension(
         if id == ffi::CLAP_EXT_GUI_C {
             return &HOST_GUI as *const _ as *const c_void;
         }
+        // v287: event-loop services (see the block above host_noop).
+        if id == ffi::CLAP_EXT_TIMER_SUPPORT_C {
+            return &HOST_TIMER as *const _ as *const c_void;
+        }
+        // posix-fd is a unix extension by name; the win32 lane answers null.
+        #[cfg(unix)]
+        if id == ffi::CLAP_EXT_POSIX_FD_SUPPORT_C {
+            return &HOST_POSIX_FD as *const _ as *const c_void;
+        }
         std::ptr::null()
     })
 }
 
 unsafe extern "C-unwind" fn host_noop(_host: *const ffi::ClapHost) { host_cb_guard(|| {}) }
+
+// ---- v287 (card t_ac31c384): the HOST event-loop services. A JUCE CLAP
+// editor on Linux is driven ENTIRELY through these: `clap.timer-support`
+// drains JUCE's async message queue (repaints) and `clap.posix-fd-support`
+// wakes its X11 connection (Expose / mouse). A host that answers null maps
+// the editor child and then never lets it draw (blue sentinel + black,
+// forever). Callbacks only touch the per-entry registry; the owner-thread
+// pump (`pump_services`, called from the clap-gui loop each tick)
+// dispatches `on_timer` / `on_fd` / `on_main_thread` on the plugin's main
+// thread — callbacks themselves never call back into the plugin. ----
+
+static HOST_TIMER: ffi::ClapHostTimerSupport = ffi::ClapHostTimerSupport {
+    register_timer: host_timer_register,
+    unregister_timer: host_timer_unregister,
+};
+
+static HOST_POSIX_FD: ffi::ClapHostPosixFd = ffi::ClapHostPosixFd {
+    register_fd: host_fd_register,
+    modify_fd: host_fd_modify,
+    unregister_fd: host_fd_unregister,
+};
+
+/// Timer periods below this are raised (spec: the host may adjust; the
+/// pump ticks at ~12 ms while editors are open).
+const MIN_TIMER_MS: u32 = 10;
+
+unsafe extern "C-unwind" fn host_timer_register(
+    host: *const ffi::ClapHost,
+    period_ms: u32,
+    id: *mut u32,
+) -> bool {
+    host_cb_guard(|| {
+        let Some(slot) = (unsafe { host_slot_of(host) }) else {
+            return false;
+        };
+        if id.is_null() {
+            return false;
+        }
+        let period = std::time::Duration::from_millis(period_ms.max(MIN_TIMER_MS) as u64);
+        let mut svc = slot.svc.lock().unwrap_or_else(|e| e.into_inner());
+        svc.next_id += 1;
+        let tid = svc.next_id;
+        svc.timers.push((tid, period, std::time::Instant::now() + period));
+        unsafe { *id = tid };
+        true
+    })
+}
+
+unsafe extern "C-unwind" fn host_timer_unregister(host: *const ffi::ClapHost, id: u32) -> bool {
+    host_cb_guard(|| {
+        let Some(slot) = (unsafe { host_slot_of(host) }) else {
+            return false;
+        };
+        let mut svc = slot.svc.lock().unwrap_or_else(|e| e.into_inner());
+        let n = svc.timers.len();
+        svc.timers.retain(|t| t.0 != id);
+        svc.timers.len() != n
+    })
+}
+
+unsafe extern "C-unwind" fn host_fd_register(host: *const ffi::ClapHost, fd: i32, flags: u32) -> bool {
+    host_cb_guard(|| {
+        let Some(slot) = (unsafe { host_slot_of(host) }) else {
+            return false;
+        };
+        if fd < 0 {
+            return false;
+        }
+        let mut svc = slot.svc.lock().unwrap_or_else(|e| e.into_inner());
+        svc.fds.retain(|f| f.0 != fd);
+        svc.fds.push((fd, flags));
+        true
+    })
+}
+
+unsafe extern "C-unwind" fn host_fd_modify(host: *const ffi::ClapHost, fd: i32, flags: u32) -> bool {
+    host_cb_guard(|| {
+        let Some(slot) = (unsafe { host_slot_of(host) }) else {
+            return false;
+        };
+        let mut svc = slot.svc.lock().unwrap_or_else(|e| e.into_inner());
+        match svc.fds.iter_mut().find(|f| f.0 == fd) {
+            Some(f) => {
+                f.1 = flags;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+unsafe extern "C-unwind" fn host_fd_unregister(host: *const ffi::ClapHost, fd: i32) -> bool {
+    host_cb_guard(|| {
+        let Some(slot) = (unsafe { host_slot_of(host) }) else {
+            return false;
+        };
+        let mut svc = slot.svc.lock().unwrap_or_else(|e| e.into_inner());
+        let n = svc.fds.len();
+        svc.fds.retain(|f| f.0 != fd);
+        svc.fds.len() != n
+    })
+}
+
+unsafe extern "C-unwind" fn host_request_callback(host: *const ffi::ClapHost) {
+    host_cb_guard(|| {
+        if let Some(slot) = unsafe { host_slot_of(host) } {
+            slot.cb_pending.store(true, Ordering::SeqCst);
+        }
+    })
+}
+
+/// v287: dispatch every entry's due timers, ready fds and pending
+/// `request_callback` ON THE CALLING (clap-gui owner / inline-test)
+/// thread — the plugin's main thread. Cheap no-op when nothing is
+/// registered. Plugin calls run under the ffiguard firewall; the
+/// registry lock is NEVER held across a plugin call (on_timer routinely
+/// re-registers timers).
+pub(crate) fn pump_services() {
+    let slots: Vec<std::sync::Arc<HostSlot>> = match SERVICE_SLOTS.lock() {
+        Ok(g) => g.clone(),
+        Err(e) => e.into_inner().clone(),
+    };
+    for slot in slots {
+        let plugin = slot.plugin.load(Ordering::SeqCst) as *const ffi::ClapPlugin;
+        if plugin.is_null() {
+            continue;
+        }
+        let now = std::time::Instant::now();
+        let (due, fds, cb): (Vec<u32>, Vec<(i32, u32)>, bool) = {
+            let mut svc = slot.svc.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            for t in svc.timers.iter_mut() {
+                if t.2 <= now {
+                    due.push(t.0);
+                    // Re-arm from now (no catch-up burst after a stall).
+                    t.2 = now + t.1;
+                }
+            }
+            (due, svc.fds.clone(), slot.cb_pending.swap(false, Ordering::SeqCst))
+        };
+        if cb {
+            let _ = crate::ffiguard::guarded(|| unsafe { ((*plugin).on_main_thread)(plugin) });
+        }
+        if !due.is_empty() {
+            let ext = unsafe {
+                ((*plugin).get_extension)(plugin, ffi::CLAP_EXT_TIMER_SUPPORT_C.as_ptr())
+            } as *const ffi::ClapPluginTimerSupport;
+            if !ext.is_null() {
+                for id in due {
+                    let _ = crate::ffiguard::guarded(|| unsafe { ((*ext).on_timer)(plugin, id) });
+                }
+            }
+        }
+        #[cfg(unix)]
+        if !fds.is_empty() {
+            let mut pfds: Vec<libc::pollfd> = fds
+                .iter()
+                .map(|&(fd, fl)| libc::pollfd {
+                    fd,
+                    events: (if fl & 1 != 0 { libc::POLLIN } else { 0 })
+                        | (if fl & 2 != 0 { libc::POLLOUT } else { 0 }),
+                    revents: 0,
+                })
+                .collect();
+            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 0) };
+            if n > 0 {
+                let ext = unsafe {
+                    ((*plugin).get_extension)(plugin, ffi::CLAP_EXT_POSIX_FD_SUPPORT_C.as_ptr())
+                } as *const ffi::ClapPluginPosixFd;
+                if !ext.is_null() {
+                    for p in &pfds {
+                        let mut fl = 0u32;
+                        if p.revents & libc::POLLIN != 0 {
+                            fl |= 1;
+                        }
+                        if p.revents & libc::POLLOUT != 0 {
+                            fl |= 2;
+                        }
+                        if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                            fl |= 4;
+                        }
+                        if fl != 0 {
+                            let fd = p.fd;
+                            let _ =
+                                crate::ffiguard::guarded(|| unsafe { ((*ext).on_fd)(plugin, fd, fl) });
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = fds;
+    }
+}
 
 /// v155: log-severity gate for plugin output, in clap 1.2.2 order
 /// (vendor/clap-headers/include/clap/ext/log.h): DEBUG=0, INFO=1,
@@ -2569,7 +2831,7 @@ fn open_inner(
         get_extension: host_get_extension,
         request_restart: host_noop,
         request_process: host_noop,
-        request_callback: host_noop,
+        request_callback: host_request_callback,
     }));
     let plugin = unsafe {
         let id =
@@ -2579,6 +2841,15 @@ fn open_inner(
     if plugin.is_null() {
         return Err("CLAP create_plugin returned null".into());
     }
+    // v287: publish the plugin to the owner-thread service pump BEFORE
+    // init (plugins register timers/fds from init and gui create).
+    host_slot
+        .plugin
+        .store(plugin as *mut ffi::ClapPlugin, Ordering::SeqCst);
+    SERVICE_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(host_slot.clone());
     let ok = unsafe { ((*plugin).init)(plugin) };
     if !ok {
         // Leak the half-built instance (destroy semantics of a failed init
@@ -4894,5 +5165,73 @@ pub(crate) mod tests {
         );
         win.close();
         std::env::remove_var("SLOOPER_CLAP_FIXTURE_GUI_LOG");
+    }
+
+    /// v287 (card t_ac31c384): the host MUST answer the two service
+    /// extensions the JUCE CLAP wrapper runs its event loop through:
+    /// `clap.timer-support` (drains JUCE's async message queue — repaint
+    /// calls) and `clap.posix-fd-support` (JUCE's X11 fd wakes the event
+    /// loop — Expose/mouse). Answering neither leaves the editor mapped
+    /// but never drawn (the blue-sentinel class). posix-fd is a unix
+    /// extension by name; the win32 lane answers null there.
+    #[test]
+    fn v287_clap_host_answers_timer_and_posix_fd() {
+        let mut host = std::mem::MaybeUninit::<ffi::ClapHost>::zeroed();
+        let hp = host.as_mut_ptr();
+        let f: unsafe extern "C-unwind" fn(*const ffi::ClapHost, *const c_char) -> *const c_void =
+            host_get_extension;
+        let timer = c"clap.timer-support";
+        let posix = c"clap.posix-fd-support";
+        let t = unsafe { f(hp, timer.as_ptr()) };
+        let p = unsafe { f(hp, posix.as_ptr()) };
+        assert!(
+            !t.is_null(),
+            "host_get_extension answers null for clap.timer-support — \
+             JUCE CLAP editors never drain their message queue (blue sentinel)"
+        );
+        if cfg!(unix) {
+            assert!(
+                !p.is_null(),
+                "host_get_extension answers null for clap.posix-fd-support — \
+                 JUCE's X11 fd never wakes (no Expose, no mouse, no paint)"
+            );
+        } else {
+            assert!(p.is_null(), "posix-fd-support is a unix extension");
+        }
+        // The pre-v287 answers must stay (no regression from the new arms).
+        assert!(!unsafe { f(hp, c"clap.log".as_ptr()) }.is_null());
+        assert!(!unsafe { f(hp, ffi::CLAP_EXT_GUI_C.as_ptr()) }.is_null());
+        assert!(!unsafe { f(hp, ffi::CLAP_EXT_PRESET_LOAD_C.as_ptr()) }.is_null());
+    }
+
+    /// v287: sabotage-proof source scan — the `host_get_extension` body
+    /// must carry ACTIVE lines answering both service ids (a commented-out
+    /// arm passes nothing; a deleted arm passes nothing). Region-scanned
+    /// per the v259 pin law (the ids live once per region).
+    #[test]
+    fn v287_host_get_extension_answers_service_ids_source() {
+        let src = std::fs::read_to_string(format!(
+            "{}/src/claphost.rs",
+            std::env::var("CARGO_MANIFEST_DIR").unwrap()
+        ))
+        .unwrap();
+        let from = "unsafe extern \"C-unwind\" fn host_get_extension";
+        let to = "unsafe extern \"C-unwind\" fn host_noop";
+        let s0 = src.find(from).expect("host_get_extension fn");
+        let s1 = src[s0..].find(to).map(|i| s0 + i).expect("next fn after host_get_extension");
+        let region = &src[s0..s1];
+        let active = |needle: &str| {
+            region
+                .lines()
+                .any(|l| !l.trim_start().starts_with("//") && l.contains(needle))
+        };
+        assert!(
+            active(concat!("CLAP_EXT_", "TIMER_SUPPORT_C")),
+            "host_get_extension lost its clap.timer-support arm"
+        );
+        assert!(
+            active(concat!("CLAP_EXT_", "POSIX_FD_SUPPORT_C")),
+            "host_get_extension lost its clap.posix-fd-support arm"
+        );
     }
 }
