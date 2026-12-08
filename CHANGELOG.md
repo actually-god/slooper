@@ -550,6 +550,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Dragging a note in the piano roll now previews the right pitch.** Holding the mouse and dragging a note up or down could leave the previous pitch ringing underneath the new one (a C sounding as a B-flat); a fresh click was always right. The held preview note is now always released when the drag moves it.
+
 - **Importing a big folder no longer freezes the window.** Adding or dropping
   a rack folder (tens of thousands of files) used to walk the whole tree on
   the interface thread, so the frame loop stalled and an MCP call in flight
