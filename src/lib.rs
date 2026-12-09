@@ -30,6 +30,11 @@ pub mod ffiguard;
 pub mod fx;
 pub mod fxgui;
 pub mod frametime;
+/// v298 (IGRAPH-1): inter-instance routing graph — frozen model + pure
+/// snapshot builder (docs/INTER-INSTANCE.md § 6).
+pub mod igraph;
+/// v298 (IGRAPH-1): the sibling-instance registry (docs/INTER-INSTANCE.md § 5).
+pub mod instances;
 pub(crate) mod kit;
 pub mod mcp;
 pub mod mcp_plugins;
