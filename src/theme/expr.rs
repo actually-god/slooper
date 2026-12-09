@@ -1,0 +1,441 @@
+//! The theme expression language (docs/THEMING-DESIGN.md § 4): small, total,
+//! pure. `expr := number | #hex | $name | fn(expr,…) | expr (+|-|*|/) expr |
+//! (expr)`. No strings ops, loops, recursion, I/O, randomness or time; the
+//! only state is the variable DAG the caller resolves through a callback.
+//!
+//! Every function is total (bad input is an `Err(String)`, never a panic);
+//! work is bounded by a node budget the caller threads through
+//! [`parse`] and by [`MAX_DEPTH_FN`].
+
+use crate::kit::contrast_ratio;
+use egui::Color32;
+
+/// A resolved value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Num(f64),
+    Bool(bool),
+    /// Unmultiplied RGBA bytes.
+    Color([u8; 4]),
+    Str(String),
+    Vec2(f64, f64),
+}
+
+impl Value {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Num(_) => "a number",
+            Value::Bool(_) => "a boolean",
+            Value::Color(_) => "a color",
+            Value::Str(_) => "a string",
+            Value::Vec2(..) => "a [x, y] pair",
+        }
+    }
+}
+
+/// Parse failure: either a plain message or the (fatal) work budget.
+#[derive(Debug)]
+pub enum ExprErr {
+    Msg(String),
+    Budget,
+}
+
+impl From<String> for ExprErr {
+    fn from(s: String) -> Self {
+        ExprErr::Msg(s)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Ex {
+    Num(f64),
+    Color([u8; 4]),
+    Var(String),
+    Call(String, Vec<Ex>),
+    Bin(char, Box<Ex>, Box<Ex>),
+    Neg(Box<Ex>),
+}
+
+/// Maximum expression nesting depth (design D5: depth ≤ 16).
+pub fn max_depth() -> usize {
+    16
+}
+
+/// `#rgb` / `#rrggbb` / `#rrggbbaa` → unmultiplied RGBA.
+pub fn parse_hex(s: &str) -> Option<[u8; 4]> {
+    let h = s.strip_prefix('#')?;
+    if !h.is_ascii() || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let d = |i: usize| u8::from_str_radix(&h[i..i + 1], 16).ok().map(|v| v * 17);
+    let b = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    match h.len() {
+        3 => Some([d(0)?, d(1)?, d(2)?, 255]),
+        6 => Some([b(0)?, b(2)?, b(4)?, 255]),
+        8 => Some([b(0)?, b(2)?, b(4)?, b(6)?]),
+        _ => None,
+    }
+}
+
+pub fn to_color32(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    i: usize,
+    budget: &'a mut usize,
+}
+
+/// Parse `src`, charging every node against `budget` (remaining nodes).
+pub fn parse(src: &str, budget: &mut usize) -> Result<Ex, ExprErr> {
+    let mut p = Parser { s: src.as_bytes(), i: 0, budget };
+    let e = p.expr(0)?;
+    p.skip();
+    if p.i < p.s.len() {
+        return Err(format!("unexpected `{}` in expression", &src[p.i..].chars().next().unwrap_or('?')).into());
+    }
+    Ok(e)
+}
+
+impl Parser<'_> {
+    fn skip(&mut self) {
+        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn spend(&mut self) -> Result<(), ExprErr> {
+        if *self.budget == 0 {
+            return Err(ExprErr::Budget);
+        }
+        *self.budget -= 1;
+        Ok(())
+    }
+    fn expr(&mut self, depth: usize) -> Result<Ex, ExprErr> {
+        if depth > max_depth() {
+            return Err("expression budget exceeded: nested deeper than 16".to_string().into());
+        }
+        let mut l = self.term(depth)?;
+        loop {
+            self.skip();
+            match self.s.get(self.i) {
+                Some(&c) if c == b'+' || c == b'-' => {
+                    self.i += 1;
+                    self.spend()?;
+                    let r = self.term(depth)?;
+                    l = Ex::Bin(c as char, Box::new(l), Box::new(r));
+                }
+                _ => return Ok(l),
+            }
+        }
+    }
+    fn term(&mut self, depth: usize) -> Result<Ex, ExprErr> {
+        let mut l = self.unary(depth)?;
+        loop {
+            self.skip();
+            match self.s.get(self.i) {
+                Some(&c) if c == b'*' || c == b'/' => {
+                    self.i += 1;
+                    self.spend()?;
+                    let r = self.unary(depth)?;
+                    l = Ex::Bin(c as char, Box::new(l), Box::new(r));
+                }
+                _ => return Ok(l),
+            }
+        }
+    }
+    fn unary(&mut self, depth: usize) -> Result<Ex, ExprErr> {
+        self.skip();
+        if self.s.get(self.i) == Some(&b'-') {
+            self.i += 1;
+            self.spend()?;
+            let e = self.unary(depth + 1)?;
+            return Ok(Ex::Neg(Box::new(e)));
+        }
+        self.atom(depth)
+    }
+    fn ident(&mut self) -> String {
+        let st = self.i;
+        while self.i < self.s.len() && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_') {
+            self.i += 1;
+        }
+        String::from_utf8_lossy(&self.s[st..self.i]).into_owned()
+    }
+    fn atom(&mut self, depth: usize) -> Result<Ex, ExprErr> {
+        self.skip();
+        self.spend()?;
+        let Some(&c) = self.s.get(self.i) else {
+            return Err("expression ends early".to_string().into());
+        };
+        if c == b'(' {
+            self.i += 1;
+            let e = self.expr(depth + 1)?;
+            self.skip();
+            if self.s.get(self.i) != Some(&b')') {
+                return Err("missing `)`".to_string().into());
+            }
+            self.i += 1;
+            return Ok(e);
+        }
+        if c == b'#' {
+            let st = self.i;
+            self.i += 1;
+            while self.i < self.s.len() && self.s[self.i].is_ascii_hexdigit() {
+                self.i += 1;
+            }
+            let t = String::from_utf8_lossy(&self.s[st..self.i]).into_owned();
+            return parse_hex(&t).map(Ex::Color).ok_or_else(|| format!("bad color `{t}`").into());
+        }
+        if c == b'$' {
+            self.i += 1;
+            let n = self.ident();
+            if n.is_empty() {
+                return Err("`$` needs a variable name".to_string().into());
+            }
+            return Ok(Ex::Var(n));
+        }
+        if c.is_ascii_digit() || c == b'.' {
+            let st = self.i;
+            while self.i < self.s.len() && (self.s[self.i].is_ascii_digit() || self.s[self.i] == b'.') {
+                self.i += 1;
+            }
+            let t = String::from_utf8_lossy(&self.s[st..self.i]).into_owned();
+            return t.parse::<f64>().map(Ex::Num).map_err(|_| format!("bad number `{t}`").into());
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let name = self.ident();
+            self.skip();
+            if self.s.get(self.i) != Some(&b'(') {
+                return Err(format!("`{name}` is not a function call — variables are written `${name}`").into());
+            }
+            self.i += 1;
+            let mut args = Vec::new();
+            loop {
+                self.skip();
+                if self.s.get(self.i) == Some(&b')') {
+                    self.i += 1;
+                    break;
+                }
+                if !args.is_empty() {
+                    if self.s.get(self.i) != Some(&b',') {
+                        return Err(format!("expected `,` or `)` in {name}(…)").into());
+                    }
+                    self.i += 1;
+                }
+                args.push(self.expr(depth + 1)?);
+            }
+            return Ok(Ex::Call(name, args));
+        }
+        Err(format!("unexpected `{}` in expression", c as char).into())
+    }
+}
+
+fn num(v: &Value, what: &str) -> Result<f64, String> {
+    match v {
+        Value::Num(n) => Ok(*n),
+        o => Err(format!("{what} needs a number, got {}", o.type_name())),
+    }
+}
+
+fn col(v: &Value, what: &str) -> Result<[u8; 4], String> {
+    match v {
+        Value::Color(c) => Ok(*c),
+        o => Err(format!("{what} needs a color, got {}", o.type_name())),
+    }
+}
+
+fn byte(x: f64) -> u8 {
+    x.round().clamp(0.0, 255.0) as u8
+}
+
+fn mix_rgb(a: [u8; 4], to: [f64; 3], t: f64) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |i: usize| byte(a[i] as f64 + (to[i] - a[i] as f64) * t);
+    [ch(0), ch(1), ch(2), a[3]]
+}
+
+fn finite(x: f64, what: &str) -> Result<Value, String> {
+    if x.is_finite() {
+        Ok(Value::Num(x))
+    } else {
+        Err(format!("{what} is not a finite number"))
+    }
+}
+
+/// Evaluate with a variable resolver (`$name` → value).
+pub fn eval(e: &Ex, vars: &mut dyn FnMut(&str) -> Result<Value, String>) -> Result<Value, String> {
+    match e {
+        Ex::Num(n) => Ok(Value::Num(*n)),
+        Ex::Color(c) => Ok(Value::Color(*c)),
+        Ex::Var(n) => vars(n),
+        Ex::Neg(x) => finite(-num(&eval(x, vars)?, "unary `-`")?, "result"),
+        Ex::Bin(op, a, b) => {
+            let (x, y) = (num(&eval(a, vars)?, "arithmetic")?, num(&eval(b, vars)?, "arithmetic")?);
+            match op {
+                '+' => finite(x + y, "sum"),
+                '-' => finite(x - y, "difference"),
+                '*' => finite(x * y, "product"),
+                _ if y == 0.0 => Err("division by zero".into()),
+                _ => finite(x / y, "quotient"),
+            }
+        }
+        Ex::Call(name, args) => {
+            let mut v = Vec::with_capacity(args.len());
+            for a in args {
+                v.push(eval(a, vars)?);
+            }
+            call(name, &v)
+        }
+    }
+}
+
+fn arity(name: &str, v: &[Value], n: usize) -> Result<(), String> {
+    if v.len() == n {
+        Ok(())
+    } else {
+        Err(format!("{name}() takes {n} argument{}, got {}", if n == 1 { "" } else { "s" }, v.len()))
+    }
+}
+
+fn call(name: &str, v: &[Value]) -> Result<Value, String> {
+    match name {
+        "mix" => {
+            arity(name, v, 3)?;
+            let t = num(&v[2], "mix() weight")?;
+            match (&v[0], &v[1]) {
+                (Value::Num(a), Value::Num(b)) => finite(a + (b - a) * t.clamp(0.0, 1.0), "mix()"),
+                (Value::Color(a), Value::Color(b)) => {
+                    let mut c = mix_rgb(*a, [b[0] as f64, b[1] as f64, b[2] as f64], t);
+                    c[3] = byte(a[3] as f64 + (b[3] as f64 - a[3] as f64) * t.clamp(0.0, 1.0));
+                    Ok(Value::Color(c))
+                }
+                _ => Err("mix() needs two colors or two numbers".into()),
+            }
+        }
+        "lighten" | "darken" => {
+            arity(name, v, 2)?;
+            let c = col(&v[0], name)?;
+            let k = num(&v[1], name)?;
+            let to = if name == "lighten" { [255.0; 3] } else { [0.0; 3] };
+            Ok(Value::Color(mix_rgb(c, to, k)))
+        }
+        "alpha" => {
+            arity(name, v, 2)?;
+            let c = col(&v[0], name)?;
+            let a = num(&v[1], "alpha()")?;
+            Ok(Value::Color([c[0], c[1], c[2], byte(a * 255.0)]))
+        }
+        "rgb" => {
+            arity(name, v, 3)?;
+            let (r, g, b) = (num(&v[0], "rgb()")?, num(&v[1], "rgb()")?, num(&v[2], "rgb()")?);
+            Ok(Value::Color([byte(r), byte(g), byte(b), 255]))
+        }
+        "rgba" => {
+            arity(name, v, 4)?;
+            let (r, g, b, a) =
+                (num(&v[0], "rgba()")?, num(&v[1], "rgba()")?, num(&v[2], "rgba()")?, num(&v[3], "rgba()")?);
+            Ok(Value::Color([byte(r), byte(g), byte(b), byte(a * 255.0)]))
+        }
+        "min" | "max" => {
+            arity(name, v, 2)?;
+            let (a, b) = (num(&v[0], name)?, num(&v[1], name)?);
+            Ok(Value::Num(if name == "min" { a.min(b) } else { a.max(b) }))
+        }
+        "clamp" => {
+            arity(name, v, 3)?;
+            let (x, lo, hi) = (num(&v[0], name)?, num(&v[1], name)?, num(&v[2], name)?);
+            if lo > hi {
+                return Err("clamp(): min is above max".into());
+            }
+            Ok(Value::Num(x.clamp(lo, hi)))
+        }
+        "contrast" => {
+            arity(name, v, 2)?;
+            let (a, b) = (col(&v[0], name)?, col(&v[1], name)?);
+            Ok(Value::Num(contrast_ratio(to_color32(a), to_color32(b)) as f64))
+        }
+        "ensure_contrast" => {
+            arity(name, v, 3)?;
+            let (fg, bg) = (col(&v[0], name)?, col(&v[1], name)?);
+            let want = num(&v[2], name)?.clamp(1.0, 21.0) as f32;
+            let bgc = to_color32(bg);
+            // Nudge toward whichever pole reads best on this background.
+            let toward_white = contrast_ratio(Color32::WHITE, bgc) >= contrast_ratio(Color32::BLACK, bgc);
+            let pole = if toward_white { [255.0; 3] } else { [0.0; 3] };
+            let mut best = fg;
+            for step in 0..=64u32 {
+                best = mix_rgb(fg, pole, step as f64 / 64.0);
+                if contrast_ratio(to_color32(best), bgc) >= want {
+                    break;
+                }
+            }
+            Ok(Value::Color(best))
+        }
+        _ => Err(format!("unknown function `{name}()`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str) -> Result<Value, String> {
+        let mut budget = 4096usize;
+        let ex = parse(src, &mut budget).map_err(|e| format!("{e:?}"))?;
+        eval(&ex, &mut |n| Err(format!("unknown variable ${n}")))
+    }
+
+    #[test]
+    fn v302_theme_expr_functions_and_precedence() {
+        assert_eq!(run("1 + 2 * 3").unwrap(), Value::Num(7.0));
+        assert_eq!(run("(1 + 2) * 3").unwrap(), Value::Num(9.0));
+        assert_eq!(run("-2 * -3").unwrap(), Value::Num(6.0));
+        assert_eq!(run("clamp(9, 0, 4)").unwrap(), Value::Num(4.0));
+        assert_eq!(run("mix(#000000, #ffffff, 0.5)").unwrap(), Value::Color([128, 128, 128, 255]));
+        assert_eq!(run("lighten(#000, 1)").unwrap(), Value::Color([255, 255, 255, 255]));
+        assert_eq!(run("alpha(#ff0000, 0.5)").unwrap(), Value::Color([255, 0, 0, 128]));
+        assert_eq!(run("rgb(300, -4, 1.4)").unwrap(), Value::Color([255, 0, 1, 255]));
+        let Value::Num(c) = run("contrast(#000000, #ffffff)").unwrap() else { panic!() };
+        assert!((c - 21.0).abs() < 0.01, "{c}");
+    }
+
+    #[test]
+    fn v302_theme_expr_ensure_contrast_reaches_the_floor() {
+        // A mid-gray on a mid-gray panel cannot read; ensure_contrast fixes it.
+        let Value::Color(c) = run("ensure_contrast(#777777, #808080, 3.0)").unwrap() else { panic!() };
+        let r = contrast_ratio(to_color32(c), to_color32([128, 128, 128, 255]));
+        assert!(r >= 3.0, "ratio {r}");
+        // Already-readable input is returned unchanged.
+        assert_eq!(run("ensure_contrast(#ffffff, #000000, 3.0)").unwrap(), Value::Color([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn v302_theme_expr_errors_are_messages_not_panics() {
+        for (src, needle) in [
+            ("1 / 0", "division by zero"),
+            ("nope(1)", "unknown function"),
+            ("mix(1)", "takes 3"),
+            ("$x", "unknown variable $x"),
+            ("1 +", "ends early"),
+            ("(1", "missing `)`"),
+            ("#12", "bad color"),
+            ("fg", "not a function call"),
+            ("#fff + 1", "needs a number"),
+        ] {
+            let e = run(src).unwrap_err();
+            assert!(e.contains(needle), "{src}: {e}");
+        }
+    }
+
+    #[test]
+    fn v302_theme_expr_budget_and_depth_are_enforced() {
+        let mut b = 4usize;
+        assert!(matches!(parse("1+2+3+4+5+6", &mut b), Err(ExprErr::Budget)));
+        let deep = format!("{}1{}", "(".repeat(40), ")".repeat(40));
+        let mut b = 4096usize;
+        match parse(&deep, &mut b) {
+            Err(ExprErr::Msg(m)) => assert!(m.contains("deeper"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}

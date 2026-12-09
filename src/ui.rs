@@ -2186,9 +2186,13 @@ pub struct App {
     /// children inside the main window. Always inert on Linux
     /// (`embed_hwnd` never becomes Some there).
     win_embed: bool,
-    /// v25: last theme actually pushed into the context (apply on change
-    /// only, in `logic`).
-    theme_was_light: Option<bool>,
+    /// THEME-2 (card t_f90cff4d): the custom-theme engine seam — base
+    /// Style snapshot + apply/restore protocol (src/theme.rs). `None`
+    /// theme = the legacy v25 path, byte-identical.
+    theme_state: crate::theme::ThemeState,
+    /// THEME-2: the active custom-theme id ("" = built-in). Mirrors
+    /// `Config.ui_theme`; the apply seam reads it every frame.
+    pub(crate) ui_theme: String,
     /// v25: staleness detection for the top-bar status field: the text is
     /// watched at frame top, so every write site (40+) stays untouched, and
     /// an old message is marked with an age suffix instead of posing as the
@@ -3216,6 +3220,10 @@ impl App {
         // publish, per frame).
         let edo_scan = crate::tune::scan_packs();
         crate::tune::set_packs(edo_scan.packs.clone());
+        // THEME-2 (card t_f90cff4d): seed + scan the themes folder and
+        // publish the registry BEFORE the first frame (the Settings combo
+        // and the MCP choices read the published snapshot, never the disk).
+        crate::theme::rescan(&crate::theme::default_dir());
         crate::tune::set_pack_bindings(cfg.edo_packs.clone());
         let edo_pack_note = edo_scan.errors.join("; ");
         let edo_pack_infos = edo_scan.packs;
@@ -3402,7 +3410,8 @@ impl App {
             sel_midi: cfg.win_midi_inputs.iter().cloned().collect(),
             // W12f: the backend picker starts from the persisted choice.
             win_backend: cfg.win_audio_backend.clone(),
-            theme_was_light: None,
+            theme_state: crate::theme::ThemeState::with_no_theme(crate::theme::no_theme_env()),
+            ui_theme: cfg.ui_theme.clone(),
             status_at: std::time::Instant::now(),
             status_seen: "starting…".into(),
             trk_vol,
@@ -8344,6 +8353,7 @@ impl App {
             },
             win_layouts: self.win_layouts.clone(),
             theme: if self.light_theme { "light" } else { "dark" }.into(),
+            ui_theme: self.ui_theme.clone(),
             mpe: self.mpe_on,
             win_editor_embed: self.win_embed,
             win_midi_inputs: self.win_midi.clone(),
@@ -8749,6 +8759,14 @@ impl App {
             "show_midi" => self.show_midi = cfg.show_midi,
             "show_binds" => self.show_binds = cfg.show_binds,
             "theme" => self.light_theme = cfg.theme == "light",
+            // THEME-2: "builtin" normalises to the on-disk empty id.
+            "ui_theme" => {
+                self.ui_theme = if cfg.ui_theme.trim() == crate::theme::BUILTIN_ID {
+                    String::new()
+                } else {
+                    cfg.ui_theme.clone()
+                };
+            }
             "mpe" => self.mpe_on = cfg.mpe,
             "win_editor_embed" => self.win_embed = cfg.win_editor_embed,
             "mcp_enabled" => self.mcp_enabled = cfg.mcp_enabled,
@@ -24810,16 +24828,18 @@ impl App {
                 self.auto_press_pt = None;
             }
         }
-        // v25: theme toggle (Settings ▸ GUI). Panels and windows switch;
-        // the fixed-palette custom painters (grid, piano roll, meters) stay
-        // as they are — deliberate, and stated in the settings help text.
-        if self.theme_was_light != Some(self.light_theme) {
-            ui.ctx().set_visuals(if self.light_theme {
-                egui::Visuals::light()
-            } else {
-                egui::Visuals::dark()
-            });
-            self.theme_was_light = Some(self.light_theme);
+        // v25 + THEME-2 (card t_f90cff4d): the ONE theme apply seam. The
+        // key is (variant, ui_theme id, registry generation): any theme
+        // change restores the base Style snapshot, then pushes the theme
+        // once; deselecting restores the compiled-in look byte-for-byte
+        // (law 9). The no-theme path is the legacy v25 set_visuals call.
+        if let Some(msg) = self.theme_state.sync(ui.ctx(), self.light_theme, &self.ui_theme) {
+            self.status = msg;
+        }
+        // THEME-2 hot reload (design D5): 1 Hz stat of the ACTIVE theme
+        // file from the existing paint tick — no new repaint wake (v251).
+        if self.theme_state.poll(std::time::Instant::now()) {
+            self.status = crate::theme::echo(&crate::theme::registry());
         }
         // v23: the stand-in parameter window (plugins whose own window is
         // banned by the crash guard). Painted here, with every other
@@ -40154,6 +40174,61 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 .weak()
                 .small(),
             );
+            // THEME-2 (card t_f90cff4d): the custom-theme picker. Choices
+            // come from the published registry snapshot (boot scan + reload);
+            // a rejected theme stays listed so its error remains visible.
+            ui.horizontal(|ui| {
+                ui.label("ui theme:");
+                let cur = if app.ui_theme.trim().is_empty()
+                    || app.ui_theme == crate::theme::BUILTIN_ID
+                {
+                    "built-in"
+                } else {
+                    app.ui_theme.as_str()
+                };
+                egui::ComboBox::from_id_salt("ui_theme_cb")
+                    .selected_text(cur)
+                    .show_ui(ui, |ui| {
+                        for id in crate::theme::choices() {
+                            let label = if id == crate::theme::BUILTIN_ID {
+                                "built-in".to_string()
+                            } else {
+                                id.clone()
+                            };
+                            if ui.selectable_value(&mut app.ui_theme, id, label).changed() {
+                                // "builtin" normalises to the on-disk empty id
+                                // (the same canonical form MCP writes).
+                                if app.ui_theme == crate::theme::BUILTIN_ID {
+                                    app.ui_theme = String::new();
+                                }
+                                app.save_config();
+                                let shown = if app.ui_theme.trim().is_empty() {
+                                    "built-in"
+                                } else {
+                                    app.ui_theme.as_str()
+                                };
+                                app.status = format!("ui theme: {shown}");
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "The active custom theme (a <id>.theme.jsonc file in the \
+                         themes folder). \"built-in\" is the compiled-in look; a \
+                         theme that fails validation falls back to it and says so.",
+                    );
+            });
+            if ui
+                .button("reload themes")
+                .on_hover_text(
+                    "Re-scan the themes folder now (also happens automatically \
+                     when the active theme file is saved).",
+                )
+                .clicked()
+            {
+                let entries = crate::theme::rescan(&crate::theme::default_dir());
+                app.status = crate::theme::echo(&entries);
+            }
 
             // ---- latency compensation -------------------------------------
             ui.add_space(4.0);
@@ -53478,6 +53553,118 @@ mod tests {
             cfg_txt.contains("\"theme\": \"light\""),
             "theme persists: {cfg_txt}"
         );
+    }
+
+    /// THEME-2 pin helper: sandbox the themes folder with one discovered
+    /// "flat" theme; returns (dir, saved SLOOPER_THEMES_DIR). Set BEFORE
+    /// `headless_app` so the boot scan publishes this registry.
+    fn theme_sandbox(tag: &str) -> (std::path::PathBuf, Option<String>) {
+        let dir = std::env::temp_dir().join(format!("sp-theme2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("flat.theme.jsonc"),
+            r##"{"slooper-theme":1,"name":"Flat","spacing":{"item_spacing":[10,9]}}"##,
+        )
+        .unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+        (dir, saved)
+    }
+
+    fn theme_sandbox_restore(dir: std::path::PathBuf, saved: Option<String>) {
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// THEME-2 pin helper: one zero-input frame through ui_root (the apply
+    /// seam lives there), output dropped.
+    fn theme_frame(app: &mut App, ctx: &egui::Context) {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        out.textures_delta.clear();
+    }
+
+    /// THEME-2 (card t_f90cff4d): the Settings ▸ GUI picker installs a
+    /// discovered theme — the Style changes AND the choice persists. The
+    /// combo anchor is opened exactly ONCE (the v50 popup re-arm trap).
+    #[test]
+    fn v302_theme_settings_combo_applies_and_persists() {
+        let (dir, saved) = theme_sandbox("comboA");
+        let mut app = headless_app("v302comboA");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_settings = true;
+        // The picker shows the built-in choice; open it and pick the theme.
+        let p = galley_at(&mut app, &ctx, "built-in")
+            .map(|r| r.center())
+            .expect("ui theme combo shows 'built-in'");
+        click_pt(&mut app, &ctx, p);
+        let p = label_center(&mut app, &ctx, "flat").expect("popup offers 'flat'");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.ui_theme, "flat", "combo picks the theme");
+        let cfg_txt = std::fs::read_to_string(Config::path()).unwrap();
+        assert!(cfg_txt.contains("\"ui_theme\": \"flat\""), "persists: {cfg_txt}");
+        // A frame runs the apply seam: the theme's spacing reaches the Style.
+        theme_frame(&mut app, &ctx);
+        assert!(
+            (*ctx.global_style()).spacing.item_spacing.x > 9.0,
+            "the theme's spacing applied"
+        );
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+    }
+
+    /// THEME-2: selecting back to "built-in" restores the compiled-in look
+    /// and persists the empty id. A FRESH app presets the theme (the
+    /// post-restart state) so the combo anchor is still opened once.
+    #[test]
+    fn v302_theme_settings_combo_restores_builtin() {
+        let (dir, saved) = theme_sandbox("comboB");
+        let mut app = headless_app("v302comboB");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_settings = true;
+        // Preset the persisted selection; a frame applies it (combo unopened).
+        app.ui_theme = "flat".to_string();
+        theme_frame(&mut app, &ctx);
+        assert!(
+            (*ctx.global_style()).spacing.item_spacing.x > 9.0,
+            "flat applied before the switch"
+        );
+        // Open the picker (the ONE open) and choose built-in.
+        let p = galley_at(&mut app, &ctx, "flat")
+            .map(|r| r.center())
+            .expect("combo shows 'flat'");
+        click_pt(&mut app, &ctx, p);
+        let p = label_center(&mut app, &ctx, "built-in").expect("popup offers 'built-in'");
+        click_pt(&mut app, &ctx, p);
+        assert!(
+            app.ui_theme.is_empty(),
+            "built-in normalises to the empty id (got {:?})",
+            app.ui_theme
+        );
+        let cfg_txt = std::fs::read_to_string(Config::path()).unwrap();
+        assert!(cfg_txt.contains("\"ui_theme\": \"\""), "empty id persists: {cfg_txt}");
+        theme_frame(&mut app, &ctx);
+        assert!(
+            (*ctx.global_style()).spacing.item_spacing.x < 9.0,
+            "built-in spacing restored"
+        );
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
     }
 
     /// Settings ▸ GUI ▸ panels: hiding a panel really unpaints it, and the

@@ -137,6 +137,10 @@ pub const LIVE: &[&str] = &[
     "show_midi",
     "show_binds",
     "theme",
+    // THEME-2 (card t_f90cff4d): the custom-theme id — LIVE; the apply
+    // seam re-resolves on the next frame. Choices are DYNAMIC (builtin +
+    // the published registry), so `domain_check` needs the meta hook.
+    "ui_theme",
     "mpe",
     "win_editor_embed",
     "mcp_enabled",
@@ -205,6 +209,8 @@ fn meta(name: &str) -> Value {
     };
     match name {
         "theme" => meta(None, None, None, Some(json!(["dark", "light"]))),
+        // THEME-2: dynamic — builtin + every discovered theme id.
+        "ui_theme" => meta(None, None, None, Some(json!(crate::theme::choices()))),
         "loop_mode" => meta(
             None,
             Some(0),
@@ -243,6 +249,10 @@ fn domain_check(name: &str, value: &Value) -> Option<String> {
     let m = meta(name);
     let m = m.as_object()?;
     if let Some(c) = m.get("choices").and_then(|c| c.as_array()) {
+        // THEME-2: the on-disk empty id and "builtin" are the same choice.
+        if name == "ui_theme" && value.as_str() == Some("") {
+            return None;
+        }
         if !c.contains(value) {
             // loop_mode declares int bounds AND human labels: labels pass
             // only as documentation, the int range below still applies.

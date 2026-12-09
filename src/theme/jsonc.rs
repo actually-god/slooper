@@ -1,0 +1,351 @@
+//! JSONC (JSON + `//` and `/* */` comments + trailing commas) parser that
+//! keeps a `line:col` on EVERY value and key, so semantic theme errors can
+//! name the exact place in the author's file (docs/THEMING-DESIGN.md § 4:
+//! one pass yields both the value tree and the position index).
+//!
+//! Positions are 1-based; `col` counts characters (not bytes). `\r\n` is one
+//! newline (Windows editors), a leading BOM is stripped by [`parse`].
+//! Nesting deeper than 32 and duplicate keys are syntax errors, so the tree
+//! is bounded and unambiguous before any theme logic sees it.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Pos {
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Clone, Debug)]
+pub enum Val {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Node>),
+    Obj(Vec<Member>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub pos: Pos,
+    pub val: Val,
+}
+
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub key: String,
+    pub key_pos: Pos,
+    pub node: Node,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParseError {
+    pub pos: Pos,
+    pub msg: String,
+}
+
+impl Node {
+    /// Object member lookup by key.
+    pub fn get(&self, key: &str) -> Option<&Node> {
+        match &self.val {
+            Val::Obj(m) => m.iter().find(|m| m.key == key).map(|m| &m.node),
+            _ => None,
+        }
+    }
+    /// The JSON type name used in error messages.
+    pub fn kind(&self) -> &'static str {
+        match self.val {
+            Val::Null => "null",
+            Val::Bool(_) => "a boolean",
+            Val::Num(_) => "a number",
+            Val::Str(_) => "a string",
+            Val::Arr(_) => "an array",
+            Val::Obj(_) => "an object",
+        }
+    }
+}
+
+struct P {
+    c: Vec<char>,
+    i: usize,
+    line: u32,
+    col: u32,
+}
+
+type R<T> = Result<T, ParseError>;
+
+/// Parse a theme document. Strips a leading BOM; accepts CRLF.
+pub fn parse(src: &str) -> R<Node> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let mut p = P { c: src.chars().collect(), i: 0, line: 1, col: 1 };
+    p.ws()?;
+    let v = p.value(0)?;
+    p.ws()?;
+    if p.i < p.c.len() {
+        return Err(p.err("unexpected characters after the top-level value"));
+    }
+    Ok(v)
+}
+
+impl P {
+    fn pos(&self) -> Pos {
+        Pos { line: self.line, col: self.col }
+    }
+    fn err(&self, msg: &str) -> ParseError {
+        ParseError { pos: self.pos(), msg: msg.to_string() }
+    }
+    fn peek(&self) -> Option<char> {
+        self.c.get(self.i).copied()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.c.get(self.i).copied()?;
+        self.i += 1;
+        match ch {
+            '\n' => {
+                self.line += 1;
+                self.col = 1;
+            }
+            '\r' => {} // CR never advances the column; the LF resets it
+            _ => self.col += 1,
+        }
+        Some(ch)
+    }
+    /// Whitespace + comments.
+    fn ws(&mut self) -> R<()> {
+        loop {
+            match self.peek() {
+                Some(c) if c.is_whitespace() => {
+                    self.bump();
+                }
+                Some('/') => match self.c.get(self.i + 1) {
+                    Some('/') => {
+                        while let Some(c) = self.peek() {
+                            if c == '\n' {
+                                break;
+                            }
+                            self.bump();
+                        }
+                    }
+                    Some('*') => {
+                        let at = self.pos();
+                        self.bump();
+                        self.bump();
+                        loop {
+                            match self.peek() {
+                                None => {
+                                    return Err(ParseError {
+                                        pos: at,
+                                        msg: "unterminated /* comment".into(),
+                                    })
+                                }
+                                Some('*') if self.c.get(self.i + 1) == Some(&'/') => {
+                                    self.bump();
+                                    self.bump();
+                                    break;
+                                }
+                                _ => {
+                                    self.bump();
+                                }
+                            }
+                        }
+                    }
+                    _ => return Err(self.err("unexpected '/'")),
+                },
+                _ => return Ok(()),
+            }
+        }
+    }
+    fn value(&mut self, depth: u32) -> R<Node> {
+        if depth > 32 {
+            return Err(self.err("nesting deeper than 32 levels"));
+        }
+        let pos = self.pos();
+        let val = match self.peek() {
+            None => return Err(self.err("expected a value, found end of file")),
+            Some('{') => self.object(depth)?,
+            Some('[') => self.array(depth)?,
+            Some('"') => Val::Str(self.string()?),
+            Some(c) if c == '-' || c.is_ascii_digit() => self.number()?,
+            Some(c) if c.is_ascii_alphabetic() => self.literal()?,
+            Some(_) => return Err(self.err("expected a value")),
+        };
+        Ok(Node { pos, val })
+    }
+    fn literal(&mut self) -> R<Val> {
+        let at = self.pos();
+        let mut w = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphabetic() {
+                w.push(c);
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        match w.as_str() {
+            "true" => Ok(Val::Bool(true)),
+            "false" => Ok(Val::Bool(false)),
+            "null" => Ok(Val::Null),
+            _ => Err(ParseError { pos: at, msg: format!("expected a value, found `{w}`") }),
+        }
+    }
+    fn number(&mut self) -> R<Val> {
+        let at = self.pos();
+        let mut w = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E') {
+                w.push(c);
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        match w.parse::<f64>() {
+            Ok(n) if n.is_finite() => Ok(Val::Num(n)),
+            _ => Err(ParseError { pos: at, msg: format!("invalid number `{w}`") }),
+        }
+    }
+    fn string(&mut self) -> R<String> {
+        let at = self.pos();
+        self.bump(); // opening quote
+        let mut s = String::new();
+        loop {
+            let Some(c) = self.bump() else {
+                return Err(ParseError { pos: at, msg: "unterminated string".into() });
+            };
+            match c {
+                '"' => return Ok(s),
+                '\\' => {
+                    let Some(e) = self.bump() else {
+                        return Err(ParseError { pos: at, msg: "unterminated string".into() });
+                    };
+                    match e {
+                        '"' => s.push('"'),
+                        '\\' => s.push('\\'),
+                        '/' => s.push('/'),
+                        'b' => s.push('\u{8}'),
+                        'f' => s.push('\u{c}'),
+                        'n' => s.push('\n'),
+                        'r' => s.push('\r'),
+                        't' => s.push('\t'),
+                        'u' => {
+                            let mut hex = String::new();
+                            for _ in 0..4 {
+                                match self.peek() {
+                                    Some(h) if h.is_ascii_hexdigit() => {
+                                        hex.push(h);
+                                        self.bump();
+                                    }
+                                    _ => return Err(self.err("bad \\u escape")),
+                                }
+                            }
+                            let cp = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
+                            s.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                        }
+                        _ => return Err(self.err("unknown string escape")),
+                    }
+                }
+                c if (c as u32) < 0x20 && c != '\t' => {
+                    return Err(self.err("raw control character in string (use an escape)"))
+                }
+                c => s.push(c),
+            }
+        }
+    }
+    fn array(&mut self, depth: u32) -> R<Val> {
+        self.bump(); // [
+        let mut items = Vec::new();
+        loop {
+            self.ws()?;
+            match self.peek() {
+                Some(']') => {
+                    self.bump();
+                    return Ok(Val::Arr(items));
+                }
+                None => return Err(self.err("unterminated array")),
+                _ => {}
+            }
+            items.push(self.value(depth + 1)?);
+            self.ws()?;
+            match self.peek() {
+                Some(',') => {
+                    self.bump();
+                }
+                Some(']') => {}
+                _ => return Err(self.err("expected ',' or ']' in array")),
+            }
+        }
+    }
+    fn object(&mut self, depth: u32) -> R<Val> {
+        self.bump(); // {
+        let mut members: Vec<Member> = Vec::new();
+        loop {
+            self.ws()?;
+            match self.peek() {
+                Some('}') => {
+                    self.bump();
+                    return Ok(Val::Obj(members));
+                }
+                Some('"') => {}
+                None => return Err(self.err("unterminated object")),
+                _ => return Err(self.err("expected a \"key\" or '}'")),
+            }
+            let key_pos = self.pos();
+            let key = self.string()?;
+            if members.iter().any(|m| m.key == key) {
+                return Err(ParseError { pos: key_pos, msg: format!("duplicate key \"{key}\"") });
+            }
+            self.ws()?;
+            if self.peek() != Some(':') {
+                return Err(self.err("expected ':' after key"));
+            }
+            self.bump();
+            self.ws()?;
+            let node = self.value(depth + 1)?;
+            members.push(Member { key, key_pos, node });
+            self.ws()?;
+            match self.peek() {
+                Some(',') => {
+                    self.bump();
+                }
+                Some('}') => {}
+                _ => return Err(self.err("expected ',' or '}' in object")),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v302_theme_jsonc_comments_commas_positions() {
+        let src = "// head\n{\n  /* c */ \"a\": 1, // t\n  \"b\": [1, 2,],\n  \"c\": \"x//y\",\n}\n";
+        let n = parse(src).unwrap();
+        let Val::Obj(m) = &n.val else { panic!() };
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[0].key_pos, Pos { line: 3, col: 11 });
+        assert_eq!(m[0].node.pos, Pos { line: 3, col: 16 });
+        assert_eq!(n.get("c").and_then(|c| match &c.val { Val::Str(s) => Some(s.clone()), _ => None }).unwrap(), "x//y");
+    }
+
+    #[test]
+    fn v302_theme_jsonc_crlf_bom_columns() {
+        let src = "\u{feff}{\r\n  \"a\": tru\r\n}";
+        let e = parse(src).unwrap_err();
+        assert_eq!(e.pos.line, 2, "{e:?}");
+        assert!(e.msg.contains("tru"), "{e:?}");
+        let ok = parse("\u{feff}{\r\n\"k\": 1\r\n}").unwrap();
+        assert_eq!(ok.get("k").unwrap().pos, Pos { line: 2, col: 6 });
+    }
+
+    #[test]
+    fn v302_theme_jsonc_rejects_garbage() {
+        for bad in ["", "{", "[1,", "{\"a\" 1}", "{\"a\":1 \"b\":2}", "\"abc", "/* open", "{\"a\":1,\"a\":2}", "1 2", "{\"a\":\"\\q\"}"] {
+            assert!(parse(bad).is_err(), "must reject {bad:?}");
+        }
+        // nesting bound
+        let deep = format!("{}{}", "[".repeat(40), "]".repeat(40));
+        assert!(parse(&deep).unwrap_err().msg.contains("nesting"));
+    }
+}
