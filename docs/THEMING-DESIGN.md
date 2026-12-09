@@ -361,12 +361,26 @@ additively (ABI-minor) but MUST NOT shrink it.
 | `text.scale`, `text.mono_scale` | `Style.text_styles` sizes × k | — |
 | `animation_time` | `Style.animation_time` | — |
 
-Clamps (initial; the layout-extremes pin owns the final numbers):
-`item_spacing` 2–12 px, `button_padding` 2–10 px, radii 0–12, widget stroke
-0–2.5 px, `text.scale` 0.9–1.15, `animation_time` 0–0.5 s. Any value outside is
-a token rejection, never a silent clamp. NOT themable in v1 (fixed, stated
-in the docs): `KIT_BG`, `COL_*` data palettes, `METER_*`/`SPEC_*`/`CLIP_LED`
-(level/data semantics), fonts, every `GEOM_BASE` geometry constant.
+Clamps — FINAL numbers set by the v304 layout-extremes pin (card t_fdd2a34f,
+design § 6 Wire item 5): `item_spacing` 2–4 px, `button_padding` 2–3 px, radii
+0–12, widget stroke 0–2.5 px, `text.scale`/`text.mono_scale` 0.9–1.05,
+`animation_time` 0–0.5 s. Any value outside is a token rejection, never a
+silent clamp. NOT themable in v1 (fixed, stated in the docs): `KIT_BG`,
+`COL_*` data palettes, `METER_*`/`SPEC_*`/`CLIP_LED` (level/data semantics),
+fonts, every `GEOM_BASE` geometry constant.
+
+Why the density ranges are tight: the v30 mixer-alignment law (|grid−mixer
+label| < 6.0 px at 1440) is the binding constraint on the STACKED envelope —
+the extremes pin measures it at the clamp caps. The initial maxima stacked
+(sp[12]/pad[10]/text 1.15) measured 12.1 px drift (RED); spacing and padding
+dominate (text 1.15→1.05 moves 0.4 px; sp 12/pad 10→sp 8/pad 6 moves 4 px).
+The final caps measure 4.5 px stacked — margin 1.5 px; egui's bundled fonts
+make galley metrics platform-independent, so the margin holds on the Windows
+parity arbiter. Consequence (deliberate): the loose direction is nearly
+closed — the built-in `item_spacing` x=8 and `button_padding` x=4 sit ABOVE
+the settable ranges (same pattern as `button_padding` y=1 below its floor);
+omit a token to keep the built-in. Revisit only with a density-invariant
+alignment fix or a relaxed v30 law.
 
 ### 3.2 T2 surface catalogue (ships; v1 deliberately small and verified)
 
@@ -396,7 +410,7 @@ reachability pin; mixer strip rows and arrangement geometry are NOT surfaces.
 | 3 | JSON/JSONC syntax error | serde_json after the blanker (positions preserved) | theme rejected | `file:line:col: expected value` |
 | 4 | `slooper-theme` missing / major unsupported | key check | theme rejected | `needs ABI 2, this build supports 1` |
 | 5 | unknown key (forward compat) | schema walk | ignored, WARNING | `file:line:col: unknown key "chrome.foo"` |
-| 6 | wrong type / out-of-range value | per-token parse + clamp table | token rejected → base value; warning | `…: spacing.item_spacing 40 outside 2–12` |
+| 6 | wrong type / out-of-range value | per-token parse + clamp table | token rejected → base value; warning | `…: spacing.item_spacing [40, 3] outside 2–4 px` |
 | 7 | contrast floor violated | `kit::contrast_ratio` on the pair table | token rejected; warning with ratio | `…: chrome.text ratio 2.10 < 3.00 vs panel_fill` |
 | 8 | var cycle / budget (nodes, depth, vars) | resolver | theme rejected | `var cycle a → b → a` / `expression budget exceeded` |
 | 9 | unresolved `$ref` / bad function call | resolver | token rejected | `unknown variable $fgg` |
