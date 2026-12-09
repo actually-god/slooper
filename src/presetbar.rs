@@ -397,7 +397,7 @@ pub fn render(
                         // kit DESTROY identity (same token the rack's
                         // "delete file" label uses) — twins must not drift.
                         if ui
-                            .button(egui::RichText::new(dt).color(crate::kit::DESTROY))
+                            .button(egui::RichText::new(dt).color(crate::kit::active_palette().destroy))
                             .on_hover_text(spec.delete_hover)
                             .clicked()
                         {
