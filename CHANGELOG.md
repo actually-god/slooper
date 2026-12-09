@@ -8,6 +8,23 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Custom-theme engine (backend; no new look yet).** A theme is one
+  `<id>.theme.jsonc` file in the new `themes/` data folder (Linux
+  `~/.local/share/slooper/themes`, Windows `%LOCALAPPDATA%\slooper\themes`):
+  declarative JSON-with-comments, a small pure expression language
+  (`mix`, `lighten`, `ensure_contrast`, …), and per-token defaults that
+  inherit the built-in variant, so a theme can be three lines long. Settings
+  ▸ GUI gains an **ui theme** picker and a **reload themes** button; MCP
+  `settings.set ui_theme` switches it live (choices list the installed
+  themes). A theme that fails validation — syntax error with `file:line:col`,
+  a text tone below the 3:1 contrast floor, an over-budget or cyclic
+  definition, a missing required key — is rejected with a stated message and
+  the compiled-in look stays active; the built-in UI is unchanged and
+  byte-identical when no theme is selected. `SLOOPER_NO_THEME=1` forces the
+  built-in. The author contract is `themes/theme_schema.jsonc` (seeded next
+  to your themes, with a worked `hello.theme.jsonc`); routing every painted
+  surface through the tokens, the minimal example theme and the full guide
+  land in the follow-up cards.
 - **Dock corner priority.** Where the left/right dock strips meet the
   top/bottom strips, you can now choose which strip owns each of the four
   screen corners: the Windows menu grows a **dock corners** panel with a
