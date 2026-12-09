@@ -8,6 +8,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Dock corner priority.** Where the left/right dock strips meet the
+  top/bottom strips, you can now choose which strip owns each of the four
+  screen corners: the Windows menu grows a **dock corners** panel with a
+  per-corner toggle (top-left, top-right, bottom-left, bottom-right — each
+  independent). The side strips win by default (the historic layout, so
+  existing arrangements never move); pick a corner and the chosen strip
+  runs corner-to-corner there while the drag ghost keeps predicting the
+  exact slot you land in. The setting survives restarts and rides window-
+  layout templates.
 - **Piano roll: a movable playback bar.** Click or drag the roll's ruler
   strip (the bar-number band) to set where the preview starts: the green
   bar parks there (snapping like note edits), the preview button and SPACE
