@@ -5836,12 +5836,9 @@ fn v298_igraph_live_sibling_detection_and_edges() {
     let deadline = Instant::now() + Duration::from_millis(2300);
     let mut leaked = false;
     while Instant::now() < deadline {
-        match a.evt_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(Evt::Graph(_)) => {
-                leaked = true;
-                break;
-            }
-            Ok(_) | Err(_) => {}
+        if let Ok(Evt::Graph(_)) = a.evt_rx.recv_timeout(Duration::from_millis(200)) {
+            leaked = true;
+            break;
         }
     }
     assert!(!leaked, "Law 8.1: a closed window must not read the graph");
