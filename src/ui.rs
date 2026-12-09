@@ -29194,6 +29194,10 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         ApplyLayout(usize),
         Settings(Option<String>),
         Theme,
+        // THEME-3 (v304, design § 6 Wire item 3): appended — the enum is
+        // fn-local, so new rows may only be APPENDED, never inserted.
+        UiTheme(String),
+        ReloadThemes,
     }
     let Some((query, sel)) = app.palette.clone() else {
         app.palette_armed = false;
@@ -29237,14 +29241,41 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             Act::Settings(Some(q.to_string())),
         ));
     }
+    // THEME-3 (design D4): while a theme is active the variant command reads
+    // "use built-in <variant> theme" — one action clears the theme AND flips
+    // the variant (the user's `theme` value was never overwritten).
     cmds.push((
         format!(
-            "switch to {} theme",
+            "{} {} theme",
+            if app.ui_theme.trim().is_empty() {
+                "switch to"
+            } else {
+                "use built-in"
+            },
             if app.light_theme { "dark" } else { "light" }
         ),
         "look",
         Act::Theme,
     ));
+    // THEME-3 (design § 6 Wire item 3 / D7): the theme commands — one row per
+    // discovered id + built-in + the rescan echo. "builtin" normalises to the
+    // on-disk empty id at construction (the Settings combo's canonical form).
+    for id in crate::theme::choices() {
+        cmds.push((
+            if id == crate::theme::BUILTIN_ID {
+                "ui theme: built-in".to_string()
+            } else {
+                format!("ui theme: {id}")
+            },
+            "look",
+            Act::UiTheme(if id == crate::theme::BUILTIN_ID {
+                String::new()
+            } else {
+                id.clone()
+            }),
+        ));
+    }
+    cmds.push(("reload themes".into(), "look", Act::ReloadThemes));
     let ql = query.to_lowercase();
     let toks: Vec<&str> = ql.split_whitespace().collect();
     let rows: Vec<(String, &str, Act)> = cmds
@@ -29365,8 +29396,40 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                 app.sett_filter = q.clone().unwrap_or_default();
             }
             Act::Theme => {
-                app.light_theme = !app.light_theme;
+                if app.ui_theme.trim().is_empty() {
+                    app.light_theme = !app.light_theme;
+                } else {
+                    // THEME-3 (design D4): one action — clear the theme AND
+                    // flip the variant; one echo. The user's `theme` value was
+                    // never overwritten, so the flip lands on the built-in they
+                    // get back.
+                    app.ui_theme = String::new();
+                    app.light_theme = !app.light_theme;
+                    app.status = format!(
+                        "use built-in {} theme",
+                        if app.light_theme { "light" } else { "dark" }
+                    );
+                }
                 app.save_config();
+            }
+            Act::UiTheme(id) => {
+                // "builtin" normalises to the on-disk empty id (the same
+                // canonical form the Settings combo and MCP write).
+                app.ui_theme = if id.as_str() == crate::theme::BUILTIN_ID {
+                    String::new()
+                } else {
+                    id.clone()
+                };
+                app.save_config();
+                app.status = if app.ui_theme.trim().is_empty() {
+                    "ui theme: built-in".to_string()
+                } else {
+                    format!("ui theme: {}", app.ui_theme)
+                };
+            }
+            Act::ReloadThemes => {
+                let entries = crate::theme::rescan(&crate::theme::default_dir());
+                app.status = crate::theme::echo(&entries);
             }
         }
         app.palette = None;
@@ -40209,22 +40272,50 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // listed so its error remains visible.
             ui.horizontal_wrapped(|ui| {
                 ui.label("theme:");
-                egui::ComboBox::from_id_salt("theme_cb")
-                    .selected_text(if app.light_theme { "light" } else { "dark" })
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(&mut app.light_theme, false, "dark")
-                            .changed()
-                        {
-                            app.save_config();
+                // THEME-3 (v304, design D4): while a valid theme is active the
+                // EFFECTIVE variant is the theme's base — the combo shows it
+                // DISABLED (greyed, popup closed) and its hover names the
+                // fixing theme; the user's `theme` config value is never
+                // overwritten, so deselecting the theme restores full control.
+                // The enabled path keeps the legacy combo's exact lines (the
+                // v25 pin + its coverage skip rows key on them).
+                let themed_id = crate::theme::active_id();
+                let variant_text = match crate::theme::active_base() {
+                    Some(crate::theme::Base::Light) => "light",
+                    Some(crate::theme::Base::Dark) => "dark",
+                    None => {
+                        if app.light_theme {
+                            "light"
+                        } else {
+                            "dark"
                         }
-                        if ui
-                            .selectable_value(&mut app.light_theme, true, "light")
-                            .changed()
-                        {
-                            app.save_config();
-                        }
-                    });
+                    }
+                };
+                let variant_resp = ui.add_enabled_ui(themed_id.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("theme_cb")
+                        .selected_text(variant_text)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut app.light_theme, false, "dark")
+                                .changed()
+                            {
+                                app.save_config();
+                            }
+                            if ui
+                                .selectable_value(&mut app.light_theme, true, "light")
+                                .changed()
+                            {
+                                app.save_config();
+                            }
+                        })
+                        .response
+                });
+                if let Some(id) = &themed_id {
+                    variant_resp.response.on_hover_text(format!(
+                        "Set by theme '{id}' — the theme's base fixes the variant; \
+                         pick \"built-in\" in the ui theme combo to take control back."
+                    ));
+                }
                 ui.label("ui theme:");
                 let cur = if app.ui_theme.trim().is_empty()
                     || app.ui_theme == crate::theme::BUILTIN_ID
@@ -40276,11 +40367,87 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     app.status = crate::theme::echo(&entries);
                 }
             });
+            // THEME-3 (design § 6 Wire item 3): the resolver's per-theme
+            // warnings/errors — shown ONLY when the registry holds diagnostics
+            // (zero added height with no theme: the v302 Windows-fold law).
+            // Open by default (warnings are never silent) and collapsible;
+            // every row owns the hover + click-echo contract, so NO new
+            // coverage_audit exemption row is needed. The short label is
+            // char-capped so it cannot overflow the 410-px panel (v30 trap);
+            // the full file:line:col text rides the hover and the echo.
+            let diag_rows: Vec<(String, crate::theme::Diag)> = crate::theme::registry()
+                .into_iter()
+                .flat_map(|e| {
+                    let id = e.id.clone();
+                    e.diags.into_iter().map(move |d| (id.clone(), d))
+                })
+                .collect();
+            if !diag_rows.is_empty() {
+                egui::CollapsingHeader::new(RichText::new(format!(
+                    "theme issues ({})",
+                    diag_rows.len()
+                )))
+                .default_open(true)
+                .id_salt("theme_diag_list")
+                .show(ui, |ui| {
+                    for (id, d) in &diag_rows {
+                        let full = d.render(id);
+                        let stem = std::path::Path::new(&d.file)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| d.file.clone());
+                        let mut short = format!("{stem}:{}:{} {}", d.line, d.col, d.msg);
+                        if short.chars().count() > 56 {
+                            short = format!("{}…", short.chars().take(55).collect::<String>());
+                        }
+                        if ui
+                            .small_button(RichText::new(short).weak())
+                            .on_hover_text(&full)
+                            .clicked()
+                        {
+                            app.status = full;
+                        }
+                    }
+                });
+            }
+            // THEME-3 (design § 3.2 suggest.windows): EXPLICIT apply only —
+            // this button runs the SAME setter path as MCP settings.set (the
+            // show_* arms of apply_live_setting) and saves config; a theme
+            // NEVER rearranges windows by itself. Shown only when the active
+            // theme supplied suggestions (zero added height otherwise — the
+            // v302 Windows-fold law).
+            let sugg = crate::theme::active_windows();
+            if !sugg.is_empty() {
+                if ui
+                    .button("apply theme windows")
+                    .on_hover_text(
+                        "Apply this theme's suggested window layout (its \
+                         suggest.windows list). Runs the same setters as MCP \
+                         settings.set and saves your config — nothing moves \
+                         until you click.",
+                    )
+                    .clicked()
+                {
+                    for (k, v) in &sugg {
+                        match *k {
+                            "show_rack" => app.show_rack = *v,
+                            "show_mixer" => app.show_mixer = *v,
+                            "show_midi" => app.show_midi = *v,
+                            "show_binds" => app.show_binds = *v,
+                            "show_drums" => app.show_drums = *v,
+                            "show_master" => app.show_master = *v,
+                            _ => {}
+                        }
+                    }
+                    app.save_config();
+                    app.status = format!("theme window layout applied: {} suggestion(s)", sugg.len());
+                }
+            }
             ui.label(
                 RichText::new(
-                    "Panels and windows switch immediately. The arrangement canvas \
-                     and piano roll keep their fixed studio palette for contrast \
-                     either way.",
+                    "Panels and windows switch immediately. The ui theme combo \
+                     restyles chrome; the canvas and piano roll keep their fixed \
+                     studio palette.",
                 )
                 .weak()
                 .small(),
