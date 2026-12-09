@@ -53864,7 +53864,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("flat.theme.jsonc"),
-            r##"{"slooper-theme":1,"name":"Flat","spacing":{"item_spacing":[10,9]}}"##,
+            // v304 retarget (law 10): [10,9] → [4,3] — the FINAL item_spacing
+            // range is 2–4 (design § 3.1 / § 6 Wire item 5; v30 alignment law).
+            r##"{"slooper-theme":1,"name":"Flat","spacing":{"item_spacing":[4,3]}}"##,
         )
         .unwrap();
         let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
@@ -53919,8 +53921,10 @@ mod tests {
         assert!(cfg_txt.contains("\"ui_theme\": \"flat\""), "persists: {cfg_txt}");
         // A frame runs the apply seam: the theme's spacing reaches the Style.
         theme_frame(&mut app, &ctx);
+        // v304 retarget (law 10): fixture [4,3] under the FINAL 2–4 range —
+        // applied x=4 (< 5; the built-in 8 would fail it → meaningful).
         assert!(
-            ctx.global_style().spacing.item_spacing.x > 9.0,
+            ctx.global_style().spacing.item_spacing.x < 5.0,
             "the theme's spacing applied"
         );
         theme_sandbox_restore(dir, saved);
@@ -53999,8 +54003,10 @@ mod tests {
         // Preset the persisted selection; a frame applies it (combo unopened).
         app.ui_theme = "flat".to_string();
         theme_frame(&mut app, &ctx);
+        // v304 retarget (law 10): fixture [4,3] under the FINAL 2–4 range —
+        // applied x=4 (< 5; the built-in 8 would fail it → meaningful).
         assert!(
-            ctx.global_style().spacing.item_spacing.x > 9.0,
+            ctx.global_style().spacing.item_spacing.x < 5.0,
             "flat applied before the switch"
         );
         // Open the picker (the ONE open) and choose built-in.
@@ -54018,12 +54024,1126 @@ mod tests {
         let cfg_txt = std::fs::read_to_string(Config::path()).unwrap();
         assert!(cfg_txt.contains("\"ui_theme\": \"\""), "empty id persists: {cfg_txt}");
         theme_frame(&mut app, &ctx);
+        // v304 retarget (law 10): restored x=8 (> 4.5; the applied 4 would
+        // fail it → meaningful).
         assert!(
-            ctx.global_style().spacing.item_spacing.x < 9.0,
+            ctx.global_style().spacing.item_spacing.x > 4.5,
             "built-in spacing restored"
         );
         theme_sandbox_restore(dir, saved);
         crate::kit::set_active_palette(None);
+    }
+
+    // ---------------------------------------------------------------------
+    // v304 — THEME-3 (card t_fdd2a34f): the built-in chrome is wired through
+    // the theme layer. Pins follow THEMING-DESIGN.md § 6 "Wire (THEME-3)":
+    // source pin count-to-zero · in-process frame identity (§ D3: never a
+    // recorded golden) · accent propagation per surface · T2 paint-only +
+    // reachability · the Settings/palette contracts. Default look law (9):
+    // every fixture here is opt-in; the no-theme path stays byte-identical.
+    // ---------------------------------------------------------------------
+
+    /// v304 helper: a sandbox themes folder holding the given fixture files.
+    /// Set BEFORE `headless_app` so the boot scan publishes this registry.
+    fn theme_sandbox_files(
+        tag: &str,
+        files: &[(&str, &str)],
+    ) -> (std::path::PathBuf, Option<String>) {
+        let dir = std::env::temp_dir().join(format!("sp-theme3-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, src) in files {
+            std::fs::write(dir.join(name), src).unwrap();
+        }
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+        (dir, saved)
+    }
+
+    // Fixture themes — one concern per file, every floored pair measured to
+    // pass (accent #ff00ff on the dark panel ≈ 5.4:1; the light-base theme's
+    // #3050ff on light fills ≈ 5.6:1).
+    const T3_ACCENT: &str =
+        r##"{"slooper-theme":1,"name":"Accent","base":"dark","chrome":{"accent":"#ff00ff"}}"##;
+    const T3_TIER: &str = r#"{"slooper-theme":1,"name":"Tier","base":"dark","surfaces":{"topbar.tier":"fold"}}"#;
+    const T3_VERSION: &str =
+        r#"{"slooper-theme":1,"name":"Version","base":"dark","surfaces":{"topbar.version_row":false}}"#;
+    const T3_APPLIED: &str =
+        r#"{"slooper-theme":1,"name":"Applied","base":"dark","surfaces":{"topbar.applied_label":false}}"#;
+    const T3_DEVCHAIN: &str = r#"{"slooper-theme":1,"name":"DevChain","base":"dark","surfaces":{"settings.dev_chain_row":false}}"#;
+    const T3_PROTECTED: &str = r#"{"slooper-theme":1,"name":"Protected","base":"dark","surfaces":{"topbar.status":false,"topbar.transport":false,"mixer.rows":false}}"#;
+    const T3_DENSE: &str = r#"{"slooper-theme":1,"name":"Dense","base":"dark","spacing":{"item_spacing":[2,2],"button_padding":[2,2]},"text":{"scale":0.9}}"#;
+    const T3_SUGGEST: &str =
+        r#"{"slooper-theme":1,"name":"Suggest","base":"dark","suggest":{"windows":{"show_midi":false,"show_binds":false}}}"#;
+    // Out-of-RANGE pair (not a wrong type): the engine's canonical § 3.3
+    // rejection "spacing.item_spacing [40, 3] outside 2–12 px" — the doc's
+    // own example row, so the echo pin asserts the doc's message shape.
+    const T3_BROKEN: &str =
+        r#"{"slooper-theme":1,"name":"Broken","base":"dark","spacing":{"item_spacing":[40,3]}}"#;
+    // Visibility-only T2 theme: both anchors are labels INSIDE the
+    // exact_size(TOPBAR_H=44) top bar — hiding them is paint-only and must
+    // reflow NOTHING (the hit-band pin's exact-equality case, doc D1).
+    const T3_VIS: &str =
+        r#"{"slooper-theme":1,"name":"Vis","base":"dark","surfaces":{"topbar.version_row":false,"topbar.applied_label":false}}"#;
+    // v304 retarget (law 10): [10,9] → [4,3] — the FINAL item_spacing range
+    // is 2–4 (design § 3.1 / § 6 Wire item 5). This fixture is the CLEAN
+    // registry case (error-list pin) — it must stay warning-free.
+    const T3_FLAT: &str =
+        r#"{"slooper-theme":1,"name":"Flat","base":"dark","spacing":{"item_spacing":[4,3]}}"#;
+    const T3_LIGHTBASE: &str =
+        r##"{"slooper-theme":1,"name":"LightBase","base":"light","chrome":{"accent":"#3050ff"}}"##;
+
+    /// v304: the built-in accent and the test accent, packed for census
+    /// comparison (u32::from_le_bytes of the Color32 array).
+    fn t3_pack(c: egui::Color32) -> u32 {
+        u32::from_le_bytes(c.to_array())
+    }
+    const T3_OLD_ACCENT: [u8; 4] = [150, 200, 255, 255];
+    const T3_NEW_ACCENT: [u8; 4] = [255, 0, 255, 255];
+
+    /// v304 helper: blank `//` comments AND string-literal contents
+    /// (string-aware) — the painter-site scanner only ever sees live code.
+    fn t3_code_only(l: &str) -> String {
+        let mut out = String::with_capacity(l.len());
+        let mut instr = false;
+        let mut inesc = false;
+        for (i, c) in l.char_indices() {
+            if instr {
+                if inesc {
+                    inesc = false;
+                } else if c == '\\' {
+                    inesc = true;
+                } else if c == '"' {
+                    instr = false;
+                }
+                out.push(' ');
+                continue;
+            }
+            match c {
+                '"' => {
+                    instr = true;
+                    out.push(' ');
+                }
+                '/' if l[i + 1..].starts_with('/') => break,
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// v304 helper: one frame's painted-color census — every Rect/Circle
+    /// fill+stroke and galley section color intersecting `clip`, packed and
+    /// sorted (order-free multiset). The in-process identity protocol of
+    /// THEMING-DESIGN § D3: compare never-themed vs themed-then-deselected,
+    /// never a recorded golden (Windows text layout would make a golden a
+    /// flake). `animation_time` is zeroed by the caller (v89 pin law).
+    fn frame_color_census(app: &mut App, ctx: &egui::Context, clip: egui::Rect) -> Vec<u32> {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        let mut v: Vec<u32> = Vec::new();
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    if r.rect.intersects(clip) {
+                        if r.fill.a() > 0 {
+                            v.push(t3_pack(r.fill));
+                        }
+                        if r.stroke.width > 0.0 && r.stroke.color.a() > 0 {
+                            v.push(t3_pack(r.stroke.color));
+                        }
+                    }
+                }
+                egui::epaint::Shape::Circle(c) => {
+                    let cr = egui::Rect::from_center_size(
+                        c.center,
+                        egui::vec2(c.radius * 2.0, c.radius * 2.0),
+                    );
+                    if cr.intersects(clip) {
+                        if c.fill.a() > 0 {
+                            v.push(t3_pack(c.fill));
+                        }
+                        if c.stroke.width > 0.0 && c.stroke.color.a() > 0 {
+                            v.push(t3_pack(c.stroke.color));
+                        }
+                    }
+                }
+                egui::epaint::Shape::Text(t) => {
+                    let tr = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    if tr.intersects(clip) {
+                        for sec in &t.galley.job.sections {
+                            if sec.format.color.a() > 0 {
+                                v.push(t3_pack(sec.format.color));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v.sort_unstable();
+        v
+    }
+
+    /// v304 (design § 6 Wire item 1): NO themable `kit::<TOKEN>` const read
+    /// is left at a painter site — every chrome painter consumes the palette.
+    /// Comment- and string-stripped production-region scan of every painter
+    /// file; the count must be ZERO (allowlist: none needed — kit.rs hosts
+    /// the tokens themselves and is not a painter file).
+    #[test]
+    fn v304_theme_painter_sites_zero() {
+        let tokens = [
+            "ACCENT", "TEXT", "MUTED", "DANGER", "DESTROY", "WARN", "REC_ON", "AUTO", "CAPTION",
+            "READOUT", "SEP_SOFT", "SEP", "EDGE", "SB_TRACK", "SB_THUMB_HI", "SB_THUMB",
+        ];
+        let files: &[(&str, &str, &str)] = &[
+            ("ui.rs", include_str!("ui.rs"), "\nmod tests"),
+            ("fxgui.rs", include_str!("fxgui.rs"), "#[cfg(test)]"),
+            ("presetbar.rs", include_str!("presetbar.rs"), "#[cfg(test)]"),
+            ("ui/igraph_view.rs", include_str!("ui/igraph_view.rs"), "#[cfg(test)]"),
+            ("ui/mcp_windows.rs", include_str!("ui/mcp_windows.rs"), "#[cfg(test)]"),
+        ];
+        let mut offenders: Vec<String> = Vec::new();
+        for (name, src, marker) in files {
+            let prod = match src.find(marker) {
+                Some(i) => &src[..i],
+                None => src,
+            };
+            for (li, line) in prod.lines().enumerate() {
+                let code = t3_code_only(line);
+                for tok in tokens {
+                    let needle = format!("kit::{tok}");
+                    let mut from = 0usize;
+                    while let Some(rel) = code[from..].find(&needle) {
+                        let p = from + rel + needle.len();
+                        // word boundary: kit::SEP must not match kit::SEP_SOFT
+                        let boundary = code[p..]
+                            .chars()
+                            .next()
+                            .map(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .unwrap_or(true);
+                        if boundary {
+                            offenders.push(format!("{name}:{}: {needle}", li + 1));
+                        }
+                        from = from + rel + 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "themable kit reads remain at painter sites:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// v304 (AC1, design § 6 Wire item 2 / D3): the default look survives the
+    /// migration byte-identically — never-themed ≡ themed-then-deselected,
+    /// compared in-process, for the surfaces the card names (top bar,
+    /// settings, mixer strip, piano-roll chrome via a full-frame census with
+    /// those surfaces open + the roll canvas clip).
+    #[test]
+    fn v304_theme_default_frames_identical() {
+        // State A: never themed.
+        let mut app_a = headless_app("v304identA");
+        let ctx_a = egui::Context::default();
+        ctx_a.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app_a);
+        app_a.show_settings = true;
+        let canvas_a = open_roll_headless(&mut app_a, &ctx_a);
+        frame(&mut app_a, &ctx_a, vec![]);
+        app_a.status_at = std::time::Instant::now();
+        let full_a = frame_color_census(&mut app_a, &ctx_a, egui::Rect::EVERYTHING);
+        let roll_a = frame_color_census(&mut app_a, &ctx_a, canvas_a);
+        // State B: themed (flat spacing), then deselected — the seam restores.
+        let (dir, saved) = theme_sandbox_files("identB", &[("flat.theme.jsonc", T3_FLAT)]);
+        let mut app_b = headless_app("v304identB");
+        let ctx_b = egui::Context::default();
+        ctx_b.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app_b);
+        app_b.show_settings = true;
+        app_b.ui_theme = "flat".to_string();
+        frame(&mut app_b, &ctx_b, vec![]);
+        frame(&mut app_b, &ctx_b, vec![]);
+        // v304 retarget (law 10): T3_FLAT is [4,3] under the FINAL item_spacing
+        // range 2–4 (design § 3.1 / § 6 Wire item 5), so the apply/restore
+        // sandwich brackets the built-in x=8 from BELOW: applied x=4 (< 5, and
+        // the built-in 8 would fail it → meaningful), restored x=8 (> 4.5, and
+        // the applied 4 would fail it → meaningful).
+        assert!(
+            ctx_b.global_style().spacing.item_spacing.x < 5.0,
+            "the theme applied (x={:?} vs built-in 8 — identity round trip is meaningful)",
+            ctx_b.global_style().spacing.item_spacing.x
+        );
+        app_b.ui_theme = String::new();
+        frame(&mut app_b, &ctx_b, vec![]);
+        frame(&mut app_b, &ctx_b, vec![]);
+        assert!(
+            ctx_b.global_style().spacing.item_spacing.x > 4.5,
+            "deselecting restored the base style"
+        );
+        let canvas_b = open_roll_headless(&mut app_b, &ctx_b);
+        frame(&mut app_b, &ctx_b, vec![]);
+        app_b.status_at = std::time::Instant::now();
+        let full_b = frame_color_census(&mut app_b, &ctx_b, egui::Rect::EVERYTHING);
+        let roll_b = frame_color_census(&mut app_b, &ctx_b, canvas_b);
+        assert_eq!(
+            full_a.len(),
+            full_b.len(),
+            "census sizes differ ({} vs {})",
+            full_a.len(),
+            full_b.len()
+        );
+        for (i, (a, b)) in full_a.iter().zip(full_b.iter()).enumerate() {
+            assert_eq!(a, b, "full-frame census differs at index {i}");
+        }
+        for (i, (a, b)) in roll_a.iter().zip(roll_b.iter()).enumerate() {
+            assert_eq!(a, b, "piano-roll census differs at index {i}");
+        }
+        assert!(!full_a.is_empty(), "census helper must see real paint");
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v304 (AC2): with the accent fixture active the NEW accent paints the
+    /// accent sites and the OLD accent survives NOWHERE in the full frame
+    /// (settings + mixer + piano roll + dock chrome open). The topbar and the
+    /// mixer strip carry NO accent site by design (their chrome rides the
+    /// TEXT/MUTED/WARN/REC_ON family — design T1b) — the old-accent absence
+    /// is asserted for them here too, and their palette responsiveness by
+    /// v304_theme_chrome_text_follows.
+    #[test]
+    fn v304_theme_accent_full_frame() {
+        let (dir, saved) =
+            theme_sandbox_files("accentFull", &[("accent.theme.jsonc", T3_ACCENT)]);
+        let mut app = headless_app("v304accentFull");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "accent".to_string();
+        app.show_settings = true;
+        let canvas = open_roll_headless(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        app.status_at = std::time::Instant::now();
+        let full = frame_color_census(&mut app, &ctx, egui::Rect::EVERYTHING);
+        let old = t3_pack(egui::Color32::from_rgba_unmultiplied(
+            T3_OLD_ACCENT[0],
+            T3_OLD_ACCENT[1],
+            T3_OLD_ACCENT[2],
+            T3_OLD_ACCENT[3],
+        ));
+        let new = t3_pack(egui::Color32::from_rgba_unmultiplied(
+            T3_NEW_ACCENT[0],
+            T3_NEW_ACCENT[1],
+            T3_NEW_ACCENT[2],
+            T3_NEW_ACCENT[3],
+        ));
+        assert!(
+            full.contains(&new),
+            "the theme accent paints (selection frames, dock chrome, kit readouts)"
+        );
+        assert!(
+            !full.contains(&old),
+            "no site keeps the old accent anywhere in the frame"
+        );
+        // The roll canvas's accent sites are the SELECTION / drag highlights
+        // (selection band, drop highlight, note pick) — interactive states a
+        // static frame does not paint. This census proves the NEGATIVE (no
+        // stale accent survives there); the positive path is the same single
+        // `active_palette().accent` read the full-frame census proves present
+        // (and `..._painter_sites_zero` proves every site reads it).
+        let roll = frame_color_census(&mut app, &ctx, canvas);
+        assert!(!roll.contains(&old), "no old accent in the roll either");
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v304 (AC2 + law 6): `Kit::of` — the ONE kit renderer the stock AND
+    /// the hosted plugin editors read — overlays the theme-supplied accent
+    /// and knob tones; unsupplied keys keep the built-in values.
+    #[test]
+    fn v304_theme_accent_bridge_kit() {
+        let mut chrome = std::collections::BTreeMap::new();
+        chrome.insert("chrome.accent", [255, 0, 255, 255]);
+        chrome.insert("chrome.knob_ring", [0, 255, 0, 255]);
+        let pal = crate::kit::palette_from_chrome(&chrome);
+        crate::kit::set_active_palette(Some((
+            pal,
+            vec!["chrome.accent", "chrome.knob_ring"],
+        )));
+        let k = crate::kit::Kit::of(&egui::Visuals::dark());
+        assert_eq!(k.accent, egui::Color32::from_rgb(255, 0, 255), "knob needle + readout follow");
+        assert_eq!(k.ring, egui::Color32::from_rgb(0, 255, 0), "supplied knob ring follows");
+        assert_eq!(k.text, crate::kit::TEXT, "unsupplied keys keep the built-ins");
+        assert_eq!(
+            k.knob_fill,
+            crate::kit::Palette::BUILTIN.knob_fill,
+            "unsupplied knob fill keeps the built-in"
+        );
+        crate::kit::set_active_palette(None);
+    }
+
+    /// v304 (AC1/AC2): a REAL stock FX editor frame under the accent theme —
+    /// the bridge kit paints through the overlay inside the editor window.
+    #[test]
+    fn v304_theme_accent_fx_editor() {
+        let (dir, saved) = theme_sandbox_files("accentFx", &[("accent.theme.jsonc", T3_ACCENT)]);
+        let mut app = headless_app("v304accentFx");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        if app.fx_registry.desc("chorus").is_none() {
+            let d = app.fx_registry.dir().to_path_buf();
+            std::fs::write(d.join("chorus.rs"), include_str!("../effects/chorus.rs")).unwrap();
+            app.rescan_fx();
+        }
+        app.add_fx_script(0, "chorus");
+        app.ui_theme = "accent".to_string();
+        frame(&mut app, &ctx, vec![]);
+        app.open_fx_editor(0, 0);
+        frame(&mut app, &ctx, vec![]);
+        // The editor window's rect — census inside it only.
+        let mut ed_rect = None;
+        {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    if t.galley.text().contains("chorus") {
+                        ed_rect = Some(cs.clip_rect);
+                        break;
+                    }
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+        }
+        let ed_rect = ed_rect.expect("the stock FX editor painted");
+        let census = frame_color_census(&mut app, &ctx, ed_rect);
+        let old = t3_pack(egui::Color32::from_rgb(150, 200, 255));
+        assert!(
+            !census.contains(&old),
+            "the stock editor keeps no old accent under the theme"
+        );
+        // The accent sites INSIDE the bridge (knob needles + live-value
+        // readouts, fxgui kit.accent) are asserted at the kit level by
+        // v304_theme_accent_bridge_kit — Kit::of is the ONE renderer the
+        // stock AND hosted editors read (law 6), so the editor window rides
+        // that exact read; this pin proves the old accent leaks nowhere in
+        // the real editor frame.
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v304 (AC3/R2): the T2 surface hooks change ONLY paint/visibility —
+    /// each hidden surface's galley is absent with the flag set, present
+    /// without; the protected keys are refused (warning) and still paint.
+    #[test]
+    fn v304_theme_t2_flags_gate_surfaces() {
+        let (dir, saved) = theme_sandbox_files(
+            "t2gate",
+            &[
+                ("tier.theme.jsonc", T3_TIER),
+                ("version.theme.jsonc", T3_VERSION),
+                ("applied.theme.jsonc", T3_APPLIED),
+                ("devchain.theme.jsonc", T3_DEVCHAIN),
+                ("protected.theme.jsonc", T3_PROTECTED),
+            ],
+        );
+        let mut app = headless_app("v304t2gate");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let version_needle = format!("v{}", env!("CARGO_PKG_VERSION"));
+        // Built-in baseline at full tier: version row + applied label paint.
+        app.applied = Some((3, 4));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, &version_needle).is_some(),
+            "version row present by default"
+        );
+        assert!(
+            galley_at(&mut app, &ctx, "applied: 3 in / 4 out").is_some(),
+            "applied label present by default"
+        );
+        assert!(
+            galley_at(&mut app, &ctx, "More\u{2026}").is_none(),
+            "full tier: no More… hub at 1440 px"
+        );
+        // tier=fold FORCED at 1440 px: the More… hub appears (same render fns).
+        app.ui_theme = "tier".to_string();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "More\u{2026}").is_some(),
+            "topbar.tier=fold forces the fold tier at any width"
+        );
+        // version row folded (settings closed: no footer substring confusion).
+        app.ui_theme = "version".to_string();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, &version_needle).is_none(),
+            "topbar.version_row=false hides the version line"
+        );
+        // applied label folded (full tier, no tier override — clean probe).
+        app.ui_theme = "applied".to_string();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "applied: 3 in / 4 out").is_none(),
+            "topbar.applied_label=false hides the suffix"
+        );
+        // dev chain row folded (settings open; the primary footer row stays —
+        // v304_surfaces_all_reachable pins that column). The footer sits BELOW
+        // the 853 px fold — probe with the tall-viewport galley_centers.
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, "dev chain:", false).is_empty(),
+            "baseline: the dev-chain footer row paints"
+        );
+        app.ui_theme = "devchain".to_string();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_centers(&mut app, &ctx, "dev chain:", false).is_empty(),
+            "settings.dev_chain_row=false hides the secondary footer row"
+        );
+        // PROTECTED keys: the resolver warns and the surfaces still paint.
+        // The idle strip only shows the engine state past the status TTL —
+        // age status_at so the protected strip's idle summary paints.
+        app.show_settings = false;
+        app.ui_theme = "protected".to_string();
+        app.status_at = std::time::Instant::now() - std::time::Duration::from_secs(13);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let entry = crate::theme::registry()
+            .into_iter()
+            .find(|e| e.id == "protected")
+            .expect("protected fixture scanned");
+        assert!(
+            entry.diags.iter().any(|d| d.msg.contains("is protected")),
+            "protected surfaces are refused with a stated warning: {:?}",
+            entry.diags
+        );
+        assert!(
+            galley_at(&mut app, &ctx, "offline").is_some()
+                || galley_at(&mut app, &ctx, "ready").is_some(),
+            "the protected status strip still paints"
+        );
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v304 (AC4, design § 3.2): every hideable surface stays reachable —
+    /// the "Still reachable via" column asserted against REAL galleys.
+    #[test]
+    fn v304_surfaces_all_reachable() {
+        let (dir, saved) = theme_sandbox_files(
+            "reach",
+            &[
+                ("version.theme.jsonc", T3_VERSION),
+                ("applied.theme.jsonc", T3_APPLIED),
+                ("devchain.theme.jsonc", T3_DEVCHAIN),
+                ("tier.theme.jsonc", T3_TIER),
+            ],
+        );
+        let mut app = headless_app("v304reach");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let version_needle = format!("v{}", env!("CARGO_PKG_VERSION"));
+        app.show_settings = true;
+        // 1) version_row folded -> the Settings footer carries the version.
+        app.ui_theme = "version".to_string();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        // The topbar copy is gone (positional probe: no galley above y=44).
+        let topbar_copy = {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut found = false;
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    if t.galley.text().contains(&version_needle) && t.pos.y < 44.0 {
+                        found = true;
+                    }
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            found
+        };
+        assert!(!topbar_copy, "version_row folded: no topbar copy");
+        // The footer sits below the 853 px fold — tall-viewport probe.
+        assert!(
+            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
+            "reachable via the Settings footer version row"
+        );
+        // 2) applied_label folded -> the status strip idle summary carries it.
+        app.ui_theme = "applied".to_string();
+        app.applied = Some((3, 4));
+        app.status_at = std::time::Instant::now() - std::time::Duration::from_secs(13);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "applied: 3 in / 4 out").is_none(),
+            "applied label folded"
+        );
+        assert!(
+            galley_at(&mut app, &ctx, "offline").is_some()
+                || galley_at(&mut app, &ctx, "ready").is_some(),
+            "reachable via the status strip idle summary"
+        );
+        // 3) dev_chain_row folded -> the primary footer row stays.
+        app.ui_theme = "devchain".to_string();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_centers(&mut app, &ctx, "dev chain:", false).is_empty(),
+            "chain row folded"
+        );
+        assert!(
+            !galley_centers(&mut app, &ctx, "version: v", false).is_empty(),
+            "reachable via the primary footer row"
+        );
+        // 4) tier fold -> the More… hub carries the same render fns.
+        app.ui_theme = "tier".to_string();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "More\u{2026}").is_some(),
+            "reachable via the More… hub (same render fns)"
+        );
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v304 (R3): the resolver's diagnostics surface in Settings — header +
+    /// row with file:line:col; a click echoes the full rendered diag. A clean
+    /// registry adds ZERO height (the v302 Windows-fold law).
+    #[test]
+    fn v304_theme_settings_error_list() {
+        // Clean registry: no header at all.
+        let (dir0, saved0) = theme_sandbox_files("errclean", &[("flat.theme.jsonc", T3_FLAT)]);
+        let mut app = headless_app("v304errclean");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "theme issues").is_none(),
+            "a clean registry adds no height"
+        );
+        theme_sandbox_restore(dir0, saved0);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        // One rejected token: header + row + click echo.
+        let (dir, saved) = theme_sandbox_files("errlist", &[("broken.theme.jsonc", T3_BROKEN)]);
+        let mut app = headless_app("v304errlist");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let hdr = galley_at(&mut app, &ctx, "theme issues (1)").expect("diag header paints");
+        let _ = hdr;
+        let row = galley_at(&mut app, &ctx, "broken.theme.jsonc:")
+            .expect("the diag row carries file:line:col");
+        click_pt(&mut app, &ctx, row.center());
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.status.contains("[40, 3] outside"),
+            "click echoes the full diag: {}",
+            app.status
+        );
+        assert!(
+            app.status.contains("broken.theme.jsonc:"),
+            "the echo names the file: {}",
+            app.status
+        );
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v304 (R3): `suggest.windows` is EXPLICIT-apply only — the Settings
+    /// button runs the same setter path as MCP settings.set, saves config and
+    /// echoes; nothing moves before the click; no button on a clean theme.
+    #[test]
+    fn v304_theme_apply_windows_button() {
+        let (dir, saved) = theme_sandbox_files("suggest", &[("suggest.theme.jsonc", T3_SUGGEST)]);
+        let mut app = headless_app("v304suggest");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_settings = true;
+        app.show_midi = true;
+        app.show_binds = true;
+        app.ui_theme = "suggest".to_string();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.show_midi && app.show_binds, "never automatic before the click");
+        // A theme WITHOUT suggestions adds no button.
+        assert!(
+            galley_at(&mut app, &ctx, "apply theme windows").is_some(),
+            "the button paints for a suggesting theme"
+        );
+        let b = galley_at(&mut app, &ctx, "apply theme windows").unwrap();
+        click_pt(&mut app, &ctx, b.center());
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !app.show_midi && !app.show_binds,
+            "the click applies the suggestions"
+        );
+        assert!(
+            app.status.contains("theme window layout applied"),
+            "echo: {}",
+            app.status
+        );
+        let cfg_txt = std::fs::read_to_string(Config::path()).unwrap();
+        assert!(cfg_txt.contains("\"show_midi\": false"), "persists: {cfg_txt}");
+        // Deselecting: the button disappears (no dead controls).
+        app.ui_theme = String::new();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "apply theme windows").is_none(),
+            "no button without suggestions"
+        );
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v304 (R3, design D4 + § 6 Wire item 6 — the v25 retarget): while a
+    /// valid theme is active the variant combo shows the theme's EFFECTIVE
+    /// base, DISABLED, and flipping the user's config never happens; deselect
+    /// restores full control (the v25 toggle path keeps working).
+    #[test]
+    fn v304_theme_variant_combo_disabled_under_theme() {
+        let (dir, saved) =
+            theme_sandbox_files("vcombo", &[("lightbase.theme.jsonc", T3_LIGHTBASE)]);
+        let mut app = headless_app("v304vcombo");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_settings = true;
+        assert!(!app.light_theme, "dark by default (the v25 baseline)");
+        app.ui_theme = "lightbase".to_string();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        // The combo shows the theme's base (light), not the config (dark)...
+        assert!(
+            galley_at(&mut app, &ctx, "light").is_some(),
+            "the combo shows the effective variant"
+        );
+        // ...and is disabled: clicking it changes nothing.
+        let p = galley_at(&mut app, &ctx, "light").map(|r| r.center()).unwrap();
+        click_pt(&mut app, &ctx, p);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !app.light_theme,
+            "the disabled combo does not flip the variant"
+        );
+        // The VISUALS follow the theme's base (light) — the v25 dark_now probe.
+        let dark_now = |ctx: &egui::Context| -> bool {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut dark = true;
+            let mut out = ctx.run_ui(raw, |ui| dark = ui.visuals().dark_mode);
+            out.textures_delta.clear();
+            dark
+        };
+        assert!(!dark_now(&ctx), "visuals follow the theme's base");
+        // Deselect: the combo is live again and the v25 toggle works. It shows
+        // the USER's variant ("dark" — the theme never touched the config),
+        // so probe that, open it, and pick "light" — the flip must land.
+        app.ui_theme = String::new();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let p = galley_at(&mut app, &ctx, "dark")
+            .map(|r| r.center())
+            .expect("combo shows the user's variant again");
+        click_pt(&mut app, &ctx, p);
+        let p2 = label_center(&mut app, &ctx, "light").expect("popup offers light");
+        click_pt(&mut app, &ctx, p2);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.light_theme, "deselecting restores full control — the flip lands");
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v304 (R4, design § 6 Wire item 3): the palette commands — one row per
+    /// discovered theme + built-in + reload; the variant command reads
+    /// "use built-in … theme" while a theme is active (D4: one action, one
+    /// echo); every action echoes (v72 contract).
+    #[test]
+    fn v304_theme_palette_commands() {
+        let (dir, saved) = theme_sandbox_files("pal", &[("flat.theme.jsonc", T3_FLAT)]);
+        let mut app = headless_app("v304pal");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let open = |app: &mut App, ctx: &egui::Context| {
+            frame_keys(
+                app,
+                ctx,
+                vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                    key_ev(egui::Key::K, egui::Modifiers::COMMAND),
+                ],
+            );
+            frame_keys(app, ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        };
+        // "ui theme: flat" runs from the palette. The row galley carries the
+        // hint suffix ("ui theme: flat  ·  look") — probe with the CONTAINS
+        // match (galley_centers), and type a query so the row sits above the
+        // palette's 320 px scroll fold.
+        frame(&mut app, &ctx, vec![]); // layout pass (v47 recipe) before open
+        open(&mut app, &ctx);
+        assert!(app.palette.is_some(), "Ctrl+K opened the palette");
+        frame(&mut app, &ctx, vec![]);
+        for c in "ui theme".chars() {
+            frame(&mut app, &ctx, vec![egui::Event::Text(c.to_string())]);
+        }
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.palette.as_ref().unwrap().0,
+            "ui theme",
+            "the query landed in the palette box"
+        );
+        let row = galley_centers(&mut app, &ctx, "ui theme: flat", false)
+            .first()
+            .copied()
+            .expect("theme command paints");
+        click_pt(&mut app, &ctx, row);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.ui_theme, "flat", "the command selects the theme");
+        assert!(app.status.contains("ui theme: flat"), "echo: {}", app.status);
+        // The variant command now reads "use built-in … theme" (D4). Filter
+        // with "built-in" so the row clears the scroll fold.
+        open(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        for c in "built-in".chars() {
+            frame(&mut app, &ctx, vec![egui::Event::Text(c.to_string())]);
+        }
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.palette.as_ref().map(|p| p.0.as_str()),
+            Some("built-in"),
+            "the second query landed (focus survives an act click)"
+        );
+        let row = galley_centers(&mut app, &ctx, "use built-in light theme", false)
+            .first()
+            .copied()
+            .expect("D4 label swap while a theme is active");
+        click_pt(&mut app, &ctx, row);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.ui_theme.is_empty(), "one action clears the theme");
+        assert!(app.light_theme, "...and flips the variant");
+        assert!(
+            app.status.contains("use built-in light theme"),
+            "one echo: {}",
+            app.status
+        );
+        // "reload themes" echoes the v72 contract.
+        open(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        for c in "reload themes".chars() {
+            frame(&mut app, &ctx, vec![egui::Event::Text(c.to_string())]);
+        }
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.palette.as_ref().map(|p| p.0.as_str()),
+            Some("reload themes"),
+            "the third query landed (focus survives two act clicks)"
+        );
+        let row = galley_centers(&mut app, &ctx, "reload themes  \u{b7}  look", false)
+            .first()
+            .copied()
+            .expect("reload command paints (full row label — the query box's own galley equals the bare query and must NOT match)");
+        click_pt(&mut app, &ctx, row);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.status.starts_with("themes: "), "reload echo: {}", app.status);
+        // flat + the seeded worked example (prepare() writes hello.theme.jsonc
+        // into every fresh folder) = 2 found.
+        assert!(app.status.contains("2 found"), "reload echo: {}", app.status);
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v304 (AC3, retargeted to THEMING-DESIGN D1 — see REQUIREMENTS.md
+    /// R-AC3): the T2 hooks are paint-only in the sense the doc defines.
+    /// A VISIBILITY hook changes NOTHING geometric — its anchors are labels
+    /// inside the exact_size(TOPBAR_H=44) top bar, so hiding them cannot
+    /// reflow anything: the hit bands must match EXACTLY. A DENSITY hook
+    /// feeds Style.spacing (§ 3.1), which legitimately reflows flow layout —
+    /// the doc bounds density with the § 3.1 clamps, arbitrated by
+    /// v304_theme_layout_extremes against the v30/v32/v218/v182 fixed-rect
+    /// pins, NOT by absolute-position equality. What density must never
+    /// touch: the band COUNT (no separator may vanish), the frozen band
+    /// SIZE (TRACK_SEP paint / TRACK_SEP_HIT grab allocation — geometry
+    /// consts owned by the v176 tripwire, green with zero new rows), and
+    /// the keyboard path.
+    #[test]
+    fn v304_theme_t2_hitbands_unchanged() {
+        let sep = COL_SEP_BAR; // the frozen seam color (design_audit home)
+        // (center.y, paint height, width) — position AND frozen size.
+        let bands = |app: &mut App, ctx: &egui::Context| -> Vec<(f32, f32, f32)> {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut v: Vec<(f32, f32, f32)> = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Rect(r) = &cs.shape {
+                    // The seam bar is TRACK-WIDE and TRACK_SEP (3 px) tall —
+                    // the grab band is its drag allocation (TRACK_SEP_HIT),
+                    // the bar its paint.
+                    if r.fill == sep && r.rect.height() <= 8.0 && r.rect.width() >= 100.0 {
+                        v.push((r.rect.center().y, r.rect.height(), r.rect.width()));
+                    }
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            v
+        };
+        let mut app = headless_app("v304hitb");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        let off = bands(&mut app, &ctx);
+        assert!(!off.is_empty(), "separator grab bands must paint");
+        // --- visibility hook: EXACT position equality (paint-only) ---
+        let (dir_v, saved_v) = theme_sandbox_files("hitbv", &[("vis.theme.jsonc", T3_VIS)]);
+        let mut appv = headless_app("v304hitbv");
+        let ctxv = egui::Context::default();
+        clear_canvas(&mut appv);
+        appv.ui_theme = "vis".to_string();
+        frame(&mut appv, &ctxv, vec![]);
+        frame(&mut appv, &ctxv, vec![]);
+        let vis = bands(&mut appv, &ctxv);
+        assert_eq!(
+            off, vis,
+            "a visibility hook moves no hit band (exact equality)"
+        );
+        theme_sandbox_restore(dir_v, saved_v);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        // --- density hook: count + frozen size; positions drift within the
+        // § 3.1 clamp envelope BY DESIGN (doc D1 — logged, not asserted) ---
+        let (dir, saved) = theme_sandbox_files("hitb", &[("dense.theme.jsonc", T3_DENSE)]);
+        let mut app2 = headless_app("v304hitb2");
+        let ctx2 = egui::Context::default();
+        clear_canvas(&mut app2);
+        app2.ui_theme = "dense".to_string();
+        frame(&mut app2, &ctx2, vec![]);
+        frame(&mut app2, &ctx2, vec![]);
+        let on = bands(&mut app2, &ctx2);
+        assert_eq!(
+            off.len(),
+            on.len(),
+            "the density hook loses no separator band"
+        );
+        for (o, n) in off.iter().zip(on.iter()) {
+            assert_eq!(o.1, n.1, "band paint height stays frozen (TRACK_SEP)");
+            assert!(n.2 >= 100.0, "band stays track-wide");
+        }
+        eprintln!(
+            "DIAG density drift dy: {:?}",
+            off.iter()
+                .zip(on.iter())
+                .map(|(o, n)| n.0 - o.0)
+                .collect::<Vec<f32>>()
+        );
+        // The keyboard path stays alive under the theme (Ctrl+K opens).
+        frame_keys(
+            &mut app2,
+            &ctx2,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                key_ev(egui::Key::K, egui::Modifiers::COMMAND),
+            ],
+        );
+        frame_keys(&mut app2, &ctx2, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        assert!(app2.palette.is_some(), "shortcuts alive under the theme");
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v304 (design § 6 Wire item 5): the clamp extremes do not break the
+    /// fixed-rect invariants — at 780 px the topbar stays inside its 44 px
+    /// bar with the More… hub (v182 law); at 1440 px the mixer strips stay
+    /// grid-aligned with the tracks (v30 law). This pin owns the final
+    /// § 3.1 clamp numbers: if it reds, the schema clamps tighten HERE.
+    ///
+    /// v304 CLAMP DECISION (the numbers this pin set): the stacked-max
+    /// envelope is bounded by the v30 level law (|grid−mixer| < 6.0, the
+    /// exact measurement v30_mixer_strips_align_with_tracks asserts — doc
+    /// § 6 Wire item 5 says the extremes pin runs the EXISTING pins, so a
+    /// tighter bar here would bind the clamps to a law v30 never set). The
+    /// probe measured the initial maxima stacked (sp[12]/pad[10]/text1.15)
+    /// at 12.1 px drift — RED — and spacing/padding dominate (text 1.15→
+    /// 1.05 moves it 0.4 px; sp12/pad10→sp8/pad6 moves it 4 px). The final
+    /// ranges (item_spacing 2–4, button_padding 2–3, text 0.9–1.05, set in
+    /// schema.rs + theme_schema.jsonc) measure 4.5 px at the stacked caps
+    /// — margin 1.5 px; egui's bundled fonts make galley metrics
+    /// platform-independent, so the margin holds on the Windows arbiter.
+    #[test]
+    fn v304_theme_layout_extremes() {
+        // The max fixture requests EXACTLY the final clamp caps (doc: "apply
+        // min and max clamp values").
+        let min_theme = r#"{"slooper-theme":1,"name":"Min","base":"dark","spacing":{"item_spacing":[2,2],"button_padding":[2,2],"window_margin":0,"menu_margin":0},"text":{"scale":0.9},"visuals":{"window_corner_radius":0,"menu_corner_radius":0,"widget_corner_radius":0,"widget_stroke":0}}"#;
+        let max_theme = r#"{"slooper-theme":1,"name":"Max","base":"dark","spacing":{"item_spacing":[4,4],"button_padding":[3,3],"window_margin":12,"menu_margin":12,"indent":24},"text":{"scale":1.05},"visuals":{"window_corner_radius":12,"menu_corner_radius":12,"widget_corner_radius":12,"widget_stroke":2.5}}"#;
+        for (tag, theme, width) in [
+            ("min", min_theme, 780.0f32),
+            ("max", max_theme, 780.0),
+            ("min1440", min_theme, 1440.0),
+            ("max1440", max_theme, 1440.0),
+        ] {
+            let (dir, saved) =
+                theme_sandbox_files(tag, &[("ex.theme.jsonc", theme)]);
+            let mut app = headless_app(&format!("v304ext{tag}"));
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            clear_canvas(&mut app);
+            // v30's own setup: the later MASTER OUT dock is a layout change
+            // the alignment law predates — close it so the strips own x>1000.
+            app.show_master = false;
+            app.ui_theme = "ex".to_string();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            // The topbar clusters stay inside the 44 px bar (v30 clip trap).
+            let mut out2 = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 853.0),
+                    )),
+                    time: Some(test_time()),
+                    ..Default::default()
+                },
+                |ui| app.ui_root(ui),
+            );
+            let title = "slooper · ";
+            let mut saw_title = false;
+            let mut saw_more = false;
+            for cs in &out2.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    if t.galley.text().contains(&title) {
+                        saw_title = true;
+                        assert!(
+                            t.pos.y + t.galley.size().y <= 44.0 + 0.5,
+                            "{tag}: the title overflows the topbar bar"
+                        );
+                    }
+                    if t.galley.text().contains("More\u{2026}") {
+                        saw_more = true;
+                    }
+                }
+            }
+            assert!(saw_title, "{tag}: the topbar title paints at {width} px");
+            let prims = ctx.tessellate(std::mem::take(&mut out2.shapes), out2.pixels_per_point);
+            drop(prims);
+            out2.textures_delta.clear();
+            // The mixer strips stay grid-aligned with the tracks (v30 law) at
+            // the full width; at 780 px the fold/compact tier owns the bar.
+            // Doc § 6 Wire item 5: the extremes pin runs the EXISTING
+            // fixed-rect pins — so the measurement IS v30's: grid-side
+            // galleys x<400, mixer-side x>1000, level tolerance < 6.0 (the
+            // number v30_mixer_strips_align_with_tracks asserts; a tighter
+            // one here would bind the § 3.1 clamps to a law v30 never set).
+            if width >= 1138.0 {
+                for t in 0..app.n_tracks.min(4) {
+                    let g = galley_centers(&mut app, &ctx, &format!("T{} track", t + 1), false)
+                        .into_iter()
+                        .filter(|c| c.x < 400.0)
+                        .collect::<Vec<_>>();
+                    let m = galley_centers(&mut app, &ctx, &format!("Track {}", t + 1), false)
+                        .into_iter()
+                        .filter(|c| c.x > 1000.0)
+                        .collect::<Vec<_>>();
+                    if !g.is_empty() && !m.is_empty() {
+                        assert!(
+                            (g[0].y - m[0].y).abs() < 6.0,
+                            "{tag}: strip {t} not level (grid {:?} vs mixer {:?})",
+                            g[0],
+                            m[0]
+                        );
+                    }
+                }
+            } else {
+                // The More… hub is scanned from THIS frame's shapes —
+                // galley_at re-runs at the default 1440 px viewport and
+                // would miss the 780 px fold tier.
+                assert!(
+                    saw_more,
+                    "{tag}: the fold tier carries the More… hub at {width} px"
+                );
+            }
+            theme_sandbox_restore(dir, saved);
+            crate::kit::set_active_palette(None);
+            crate::theme::set_active_theme(None);
+        }
     }
 
     /// Settings ▸ GUI ▸ panels: hiding a panel really unpaints it, and the

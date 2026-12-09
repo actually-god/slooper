@@ -87,14 +87,20 @@ pub const TOKENS: &[Token] = &[
         maps: "Visuals.widgets.*.corner_radius",
     },
     // —— spacing.* (egui Style.spacing) —————————————————————————
+    // v304 (THEME-3 wire): FINAL clamp numbers — the layout-extremes pin
+    // (design § 6 Wire item 5) owns them. The stacked-max envelope is bounded
+    // by the v30 mixer-alignment law (|grid−mixer| < 6.0 at 1440 px): the
+    // probe measured sp[4]/pad[3]/text1.05 = 4.5 px drift (margin 1.5) and
+    // the initial sp12/pad10/text1.15 = 12.1 px (RED). Out-of-range is a
+    // token rejection, never a clamp (§ 3.1).
     Token {
         key: "spacing.item_spacing",
-        kind: Kind::Vec2("px", 2.0, 12.0),
+        kind: Kind::Vec2("px", 2.0, 4.0),
         maps: "Style.spacing.item_spacing",
     },
     Token {
         key: "spacing.button_padding",
-        kind: Kind::Vec2("px", 2.0, 10.0),
+        kind: Kind::Vec2("px", 2.0, 3.0),
         maps: "Style.spacing.button_padding",
     },
     Token {
@@ -111,12 +117,12 @@ pub const TOKENS: &[Token] = &[
     // —— text.* / animation ————————————————————————————————————
     Token {
         key: "text.scale",
-        kind: Kind::Num("x", 0.9, 1.15),
+        kind: Kind::Num("x", 0.9, 1.05),
         maps: "Style.text_styles sizes × k",
     },
     Token {
         key: "text.mono_scale",
-        kind: Kind::Num("x", 0.9, 1.15),
+        kind: Kind::Num("x", 0.9, 1.05),
         maps: "Style.text_styles[Monospace] size × k",
     },
     Token { key: "animation_time", kind: Kind::Num("s", 0.0, 0.5), maps: "Style.animation_time" },
