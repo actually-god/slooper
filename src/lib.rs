@@ -52,6 +52,7 @@ pub mod sample_edit;
 pub mod samples808;
 pub mod scriptbuild;
 pub mod synth;
+pub mod theme;
 /// v164: arbitrary N-EDO tuning (single primitive + live atomics).
 pub mod tune;
 /// v188 (SAMP-XF-1): sampler crossfade-curve model (docs/SAMPLER-XFADE.md).

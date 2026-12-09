@@ -8,6 +8,24 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Custom-theme engine (backend; no new look yet).** A theme is one
+  `<id>.theme.jsonc` file in the new `themes/` data folder (Linux
+  `~/.local/share/slooper/themes`, Windows `%LOCALAPPDATA%\slooper\themes`):
+  declarative JSON-with-comments, a small pure expression language
+  (`mix`, `lighten`, `ensure_contrast`, …), and per-token defaults that
+  inherit the built-in variant, so a theme can be three lines long. Settings
+  ▸ GUI gains a **ui theme** picker and a **reload** button beside the
+  existing theme choice; MCP
+  `settings.set ui_theme` switches it live (choices list the installed
+  themes). A theme that fails validation — syntax error with `file:line:col`,
+  a text tone below the 3:1 contrast floor, an over-budget or cyclic
+  definition, a missing required key — is rejected with a stated message and
+  the compiled-in look stays active; the built-in UI is unchanged and
+  byte-identical when no theme is selected. `SLOOPER_NO_THEME=1` forces the
+  built-in. The author contract is `themes/theme_schema.jsonc` (seeded next
+  to your themes, with a worked `hello.theme.jsonc`); routing every painted
+  surface through the tokens, the minimal example theme and the full guide
+  land in the follow-up cards.
 - **Instance routing window.** Settings ▸ AUDIO PORTS gains a **Routing
   Graph** button above the INPUTS list. It opens a floating "Instance
   routing" window: one column per slooper instance (this one in the accent

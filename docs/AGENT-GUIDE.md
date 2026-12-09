@@ -175,6 +175,15 @@ src/            application source (Rust 2021 edition)
                   RGB again, import it from here. Data palettes (clip/note/
                   grid colors) deliberately live with their owning painter —
                   they encode meaning, not theme.
+  theme/          v302 (THEME-2) the custom-theme ENGINE: `jsonc.rs` (position-
+                  carrying JSONC parser), `expr.rs` (pure expression language),
+                  `schema.rs` (TOKENS/SURFACES tables = single source of the
+                  contract), `mod.rs` (resolver under catch_unwind, folder
+                  scan/seed, registry global, `ThemeState` apply seam: snapshot
+                  → patch → restore). Spec: docs/THEMING-DESIGN.md; author
+                  contract: themes/theme_schema.jsonc. `kit::Palette` +
+                  `Palette::BUILTIN` (built FROM the consts) is the overlay
+                  base — painters migrate to `kit::active_palette()` in THEME-3.
   presetbar.rs    v77 ONE preset/persistence bar shared by the five preset
                   surfaces (hosted plugin params, sampler key map, track
                   templates, script-synth sliders, drum kits): a surface
@@ -508,6 +517,11 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
    encode meaning) deliberately stay with their owning painter, and
    `KIT_BG` stays dark in BOTH themes (script canvas colors are
    dark-authored floats).
+13. **Themes are data, never code** (v302): a custom theme can only set the
+   tokens/surfaces listed in `theme::schema::{TOKENS,SURFACES}`; add a row
+   there AND in `themes/theme_schema.jsonc` (the
+   `v302_theme_tokens_table_in_schema_file` pin enforces both). The no-theme
+   path is the legacy `set_visuals` call — keep it byte-identical (law 9).
 
 ## Where things are wired (quick grep targets)
 
