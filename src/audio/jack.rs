@@ -1136,8 +1136,7 @@ impl ManagerBackend for JackSession {
                     // skipped and that is the documented safe contract.
                     // The enumerate + hidden-clients (pactl/pw-cli) work
                     // therefore runs HERE, on the manager thread.
-                    let drained = ports_dirty.swap(false, Ordering::Relaxed);
-                    if drained {
+                    if ports_dirty.swap(false, Ordering::Relaxed) {
                         send_ports(c.as_client(), tx);
                     }
                     // v298 (Law 8.2): while the graph window is open, read
