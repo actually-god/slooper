@@ -329,6 +329,14 @@ pub trait StageEntry: Send + Sync {
     fn bend_range(&self) -> u8 {
         DEFAULT_BEND_RANGE
     }
+    /// v297 (card t_3ae5cef9): the plugin's OWN full-scale pitch-bend range
+    /// in semitones, when it ships a detectable bend-range control (Ultra's
+    /// "Bend Range" param). `None` = the plugin has none, so the track
+    /// range is the only limit. The UI echoes a curve whose depth exceeds
+    /// this (AC-3: never silently the wrong note).
+    fn bend_range_limit(&self) -> Option<u8> {
+        None
+    }
     /// Serial state chunk (VST3 shadow-editor harvest, CLAP `clap.state`);
     /// control thread only.
     fn chunk(&self) -> Option<Vec<u8>> {
@@ -406,6 +414,139 @@ pub(crate) fn rpn0_burst(ch: u8, range: u8) -> [[u8; 3]; 6] {
     ]
 }
 
+// --------------------------------------------- v297 plugin bend-range cell ---
+
+/// v297 (card t_3ae5cef9): a plugin that ships its OWN pitch-bend-range
+/// control (Ultra's JUCE "Bend Range" param is the reported case) ignores
+/// the host's RPN0 announcement and scales the wheel by that control's
+/// value alone. The host rescales a drawn curve to the ANNOUNCED track
+/// range, so whenever the two disagree the bend lands on the wrong note.
+///
+/// The fix is to DETECT that cell at open and DRIVE it to the track range
+/// (the same value RPN0 announces), so the plugin's wheel scale == the
+/// range every curve/wheel is encoded against. The cell's norm↔semitone
+/// law is calibrated from the plugin's OWN label formatter (three samples,
+/// linear fit) — never host-invented. `BendRangeCell` is the calibrated
+/// result: `semitones(norm) = intercept + slope * norm`.
+#[derive(Clone, Copy, Debug)]
+pub struct BendRangeCell {
+    /// Descriptor index of the plugin's bend-range parameter.
+    pub index: usize,
+    /// Semitones at norm 0 (the fit's intercept).
+    pub intercept: f32,
+    /// Semitones per unit norm (the fit's slope; > 0).
+    pub slope: f32,
+}
+
+impl BendRangeCell {
+    /// The plugin's full-scale bend range (semitones at norm 1.0).
+    pub fn full_scale_st(&self) -> f32 {
+        self.intercept + self.slope
+    }
+    /// Normalized cell value that makes the plugin's scale `st` semitones,
+    /// clamped to the cell's 0..=1 span (a demand deeper than the plugin's
+    /// full scale walls at 1.0 — the caller echoes that limit, AC-3).
+    pub fn norm_for(&self, st: f32) -> f32 {
+        if self.slope.abs() < f32::EPSILON {
+            return 0.0;
+        }
+        ((st - self.intercept) / self.slope).clamp(0.0, 1.0)
+    }
+}
+
+/// Parse the first non-negative number out of a plugin label ("2", "12 st",
+/// "±3.5", "24"). Returns None when there is no number. Magnitude only —
+/// a bend-range label is a span, and "±N"/"-N" both mean N.
+fn parse_label_semitones(text: &str) -> Option<f32> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    // Skip to the first digit (ignoring signs, units, spaces).
+    while i < bytes.len() && !bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let start = i;
+    let mut seen_dot = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_digit() {
+            i += 1;
+        } else if c == b'.' && !seen_dot {
+            seen_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    std::str::from_utf8(&bytes[start..i]).ok()?.parse::<f32>().ok()
+}
+
+/// v297: sample points for the norm↔semitone calibration (the two ends fix
+/// the line; the middles prove it is linear and not a curve).
+const BEND_CELL_NORMS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+/// v297: detect a plugin's own pitch-bend-range parameter and calibrate its
+/// norm↔semitone law. `sample(desc_index, norm)` returns the plugin's OWN
+/// label for that cell at that normalized value (VST3 `format_parameter`,
+/// CLAP `value_to_text`). Conservative by construction — returns None (the
+/// RPN0-only path) unless the name says "bend"+"range", the cell is
+/// writable, the labels parse, the fit is linear, and the full scale is a
+/// plausible bend span (0.5..=96 st). A plugin without such a control is
+/// left exactly as before.
+pub(crate) fn detect_bend_range_cell(
+    descs: &[VstParamDesc],
+    mut sample: impl FnMut(usize, f64) -> Option<String>,
+) -> Option<BendRangeCell> {
+    for (k, d) in descs.iter().enumerate() {
+        if !d.writable || d.program_change {
+            continue;
+        }
+        let n = d.name.to_lowercase();
+        if !(n.contains("bend") && n.contains("range")) {
+            continue;
+        }
+        let mut vals: Vec<f32> = Vec::with_capacity(BEND_CELL_NORMS.len());
+        let mut ok = true;
+        for &norm in &BEND_CELL_NORMS {
+            match sample(k, norm).and_then(|t| parse_label_semitones(&t)) {
+                Some(v) if v.is_finite() => vals.push(v),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || vals.len() != BEND_CELL_NORMS.len() {
+            continue;
+        }
+        let intercept = vals[0];
+        let slope = vals[BEND_CELL_NORMS.len() - 1] - intercept;
+        let full = intercept + slope;
+        // A real bend-range control spans a plausible width and increases
+        // with the knob. Reject degenerate / reversed / tiny spans.
+        if slope.is_nan() || slope <= 0.25 || !(0.5..=96.0).contains(&full) {
+            continue;
+        }
+        // Linearity: every middle sample must sit on the end-to-end line
+        // (labels are integer-quantized, so allow a quantization-sized gap).
+        let tol = 0.2 * slope.max(1.0);
+        let linear = BEND_CELL_NORMS.iter().enumerate().all(|(i, &norm)| {
+            let predicted = intercept + slope * norm as f32;
+            (vals[i] - predicted).abs() <= tol
+        });
+        if linear {
+            return Some(BendRangeCell {
+                index: k,
+                intercept,
+                slope,
+            });
+        }
+    }
+    None
+}
+
 // --------------------------------------------- v242 single homes (OPT-R2) ---
 
 /// v242 (card t_48ccb303): the pending→deliver partition shared by
@@ -477,6 +618,17 @@ pub(crate) struct BendMirror {
     /// Channels whose RPN0 was announced since the last range change —
     /// a bend on a clear channel carries its own burst first.
     pub(crate) announced: u16,
+    /// v297 (card t_3ae5cef9): the last 14-bit wheel value pushed per
+    /// channel. A drawn curve materializes ONE event per moving sample
+    /// (48 k/s per bent note), but the plugin wheel is coarser — almost
+    /// every consecutive sample lands on the SAME 14-bit value. Re-pushing
+    /// it floods `pending_midi` (cap `MIDI_QUEUE_CAP` → silent drops that
+    /// eat note-offs) and costs a plugin event per sample. `u16::MAX` is
+    /// the "nothing pushed yet" sentinel (no real wheel value reaches it:
+    /// pushed values are clamped to 1..=16383). Invalidated on every range
+    /// change (a value's meaning is range-relative) and on `flush` (queued
+    /// messages were dropped, so the plugin's wheel state is unknown).
+    last_wheel: [u16; 16],
 }
 
 impl BendMirror {
@@ -485,7 +637,16 @@ impl BendMirror {
             range,
             seen: u8::MAX,
             announced: 0,
+            last_wheel: [u16::MAX; 16],
         }
+    }
+
+    /// v297: drop the per-channel wheel memory. Called when the announced
+    /// range changes (the same 14-bit value now means a different pitch, so
+    /// nothing may be suppressed) and after `flush` (queued messages were
+    /// dropped, so the plugin's wheel state is unknown).
+    pub(crate) fn reset_wheel(&mut self) {
+        self.last_wheel = [u16::MAX; 16];
     }
 
     /// Queue-side law: pass ONE channel-voice message through the currency
@@ -504,17 +665,35 @@ impl BendMirror {
             return;
         }
         let raw = ((msg[2] as u16) << 7) | (msg[1] as u16);
+        let ch = (msg[0] & 0x0F) as usize;
+        let bit = 1u16 << ch;
         if msg[2] & 0x80 != 0 {
             // v167 curve arm (see the law on the struct).
             let st = crate::audio::curve_wire_st(msg);
             let need = st.abs().ceil().clamp(1.0, 24.0) as u8;
             let cur = self.range.load(Ordering::Relaxed);
             let r = cur.max(need);
+            let mut widened = false;
             if r > cur {
                 self.range.store(r, Ordering::Relaxed);
+                // v297: the wheel value's pitch meaning is range-relative —
+                // a widen invalidates every channel's dedup memory.
+                self.reset_wheel();
+                widened = true;
             }
-            let bit = 1u16 << (msg[0] & 0x0F);
-            if r > cur || self.seen == u8::MAX || self.announced & bit == 0 {
+            let v = (8192.0 + (st * 8191.0 / r as f32).round()).clamp(1.0, 16383.0) as u16;
+            // v297: suppress a wheel value the channel ALREADY holds (and
+            // has been announced for). The curve generator emits one event
+            // per moving sample; consecutive samples overwhelmingly land on
+            // the same 14-bit value, and re-pushing it is pure overhead —
+            // pending_midi pressure (drops!) + a plugin event per sample.
+            // The RPN0 announce is NOT suppressed: a widen (or an un-
+            // announced channel / fresh range) still carries its burst.
+            if !widened && self.last_wheel[ch] == v && self.seen != u8::MAX && self.announced & bit != 0
+            {
+                return;
+            }
+            if widened || self.seen == u8::MAX || self.announced & bit == 0 {
                 self.announced &= !bit; // stale currency — re-arm
                 for b in rpn0_burst(msg[0] & 0x0F, r) {
                     if !push(b) {
@@ -523,13 +702,15 @@ impl BendMirror {
                 }
                 self.announced |= bit;
             }
-            let v = (8192.0 + (st * 8191.0 / r as f32).round()).clamp(1.0, 16383.0) as u16;
             push([msg[0], (v & 0x7F) as u8, ((v >> 7) & 0x7F) as u8]);
+            self.last_wheel[ch] = v;
             return;
         }
-        // v103 roll arm.
+        // v103 roll arm. The LIVE wheel is NEVER suppressed (a held wheel
+        // that stops moving is cheap, and dropping a real move would be a
+        // bug) — but it still records `last_wheel` so the curve arm's dedup
+        // sees the value the plugin actually holds on this channel.
         let r = self.range.load(Ordering::Relaxed);
-        let bit = 1u16 << (msg[0] & 0x0F);
         if self.seen == u8::MAX || self.announced & bit == 0 {
             for b in rpn0_burst(msg[0] & 0x0F, r) {
                 if !push(b) {
@@ -540,20 +721,26 @@ impl BendMirror {
         }
         let v = bend_rescale(raw, r);
         push([msg[0], (v & 0x7F) as u8, ((v >> 7) & 0x7F) as u8]);
+        self.last_wheel[ch] = v;
     }
 
     /// Block-head adopt-and-announce (see the law on the struct): when the
     /// shared range differs from `seen`, push the ch0 [`rpn0_burst`] and
     /// re-arm the mask. `push` follows [`Self::apply`]'s contract — the VST
     /// twin's old loop stopped WITHOUT counting (returns false on overflow),
-    /// the CLAP twin counted every message (always returns true).
-    pub(crate) fn adopt(&mut self, mut push: impl FnMut([u8; 3]) -> bool) {
+    /// the CLAP twin counted every message (always returns true). Returns the
+    /// newly adopted range (None = unchanged).
+    pub(crate) fn adopt(&mut self, mut push: impl FnMut([u8; 3]) -> bool) -> Option<u8> {
         let br = self.range.load(Ordering::Relaxed);
         if br == self.seen {
-            return;
+            return None;
         }
         if self.seen != u8::MAX {
             self.announced = 0;
+            // v297: the range changed — every remembered wheel value now
+            // means a different pitch, so the curve arm's dedup must start
+            // from a clean slate (nothing suppressed until re-pushed).
+            self.reset_wheel();
         }
         for m in rpn0_burst(0, br) {
             if !push(m) {
@@ -562,6 +749,10 @@ impl BendMirror {
         }
         self.announced |= 1; // ch0 just got it
         self.seen = br;
+        // v297: the newly adopted range — the host drives a plugin's OWN
+        // bend-range control with it (covers the RT auto-widen, which no
+        // control-thread `set_bend_range` call ever sees).
+        Some(br)
     }
 }
 
@@ -633,10 +824,26 @@ impl StageEntry for RtStageEntry {
     fn set_bend_range(&self, st: u8) {
         // Control thread (UI bind / params window). The RT thread adopts
         // the new value at the top of its next block (bend_seen diff).
-        self.bend_range.store(st.min(24), Ordering::Relaxed);
+        let st = st.min(24);
+        self.bend_range.store(st, Ordering::Relaxed);
+        // v297 (card t_3ae5cef9): if the plugin ships its OWN bend-range
+        // control, drive it to the same range RPN0 announces — a plugin
+        // that ignores RPN0 (Ultra) otherwise scales its wheel by its own
+        // value and lands every curve on the wrong note. Control-plane
+        // write through the normal param path (mirror + plugin push).
+        if let Some(cell) = self.bend_cell {
+            let norm = cell.norm_for(st as f32);
+            self.set_param(cell.index, norm);
+        }
     }
     fn bend_range(&self) -> u8 {
         self.bend_range.load(Ordering::Relaxed)
+    }
+    fn bend_range_limit(&self) -> Option<u8> {
+        // v297: the plugin's own full-scale bend range (None = it has no
+        // detectable bend-range control, so the track range is the limit).
+        self.bend_cell
+            .map(|c| c.full_scale_st().round().clamp(0.0, 24.0) as u8)
     }
     fn chunk(&self) -> Option<Vec<u8>> {
         self.editor_state.lock().unwrap().clone()
@@ -2711,6 +2918,14 @@ pub struct RtStageEntry {
     /// RT state (control thread writes via set_bend_range; the RT adopts
     /// it per block — see BendMirror::seen).
     bend_range: Arc<AtomicU8>,
+    /// v297 (card t_3ae5cef9): the plugin's OWN pitch-bend-range control,
+    /// calibrated at open (None = the plugin has none / it could not be
+    /// confidently identified — the RPN0-only path). When present,
+    /// `set_bend_range` DRIVES this cell to the track range so a plugin
+    /// that ignores RPN0 (Ultra) still scales its wheel by the range every
+    /// curve is encoded against. Control-plane data only; the RT thread
+    /// never reads it.
+    bend_cell: Option<BendRangeCell>,
 }
 
 /// Raw editor-dispatch handle for a loaded VST2 plugin: just the
@@ -3467,6 +3682,7 @@ struct RtParts {
     program_param: Option<usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble(
     name: String,
     parts: RtParts,
@@ -3475,6 +3691,7 @@ fn assemble(
     has_editor: bool,
     vst2: Option<Vst2Handle>,
     editor_state: Option<Vec<u8>>,
+    bend_cell: Option<BendRangeCell>,
 ) -> RtStageEntry {
     let last: Vec<f32> = (0..descs.len()).map(|k| params.get(k)).collect();
     let seen_gen = params.generation();
@@ -3523,6 +3740,7 @@ fn assemble(
         editor_state: Mutex::new(editor_state),
         midi_drops,
         bend_range,
+        bend_cell,
         dead: AtomicBool::new(false),
     }
 }
@@ -3813,6 +4031,13 @@ fn open_v3(
     plugin
         .start_processing()
         .map_err(|e| format!("start: {e}"))?;
+    // v297 (card t_3ae5cef9): calibrate the plugin's OWN bend-range control
+    // (if it has one) from its label formatter BEFORE `plugin`/`descs` move
+    // into the runner / assemble. Ultra-scale plugins that ignore RPN0 get
+    // their wheel scale driven to the track range from here on.
+    let bend_cell = detect_bend_range_cell(&descs, |k, norm| {
+        plugin.format_parameter(descs[k].id, norm).ok()
+    });
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
     let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
@@ -3839,6 +4064,7 @@ fn open_v3(
         has_editor,
         None,
         patch.map(|p| p.chunk.clone()).filter(|v| !v.is_empty()),
+        bend_cell,
     ))
 }
 
@@ -4019,6 +4245,9 @@ fn open_v2(
         descs,
         has_editor,
         vst2,
+        None,
+        // v297: VST2 has no norm-addressable label formatter (effGetParam-
+        // Display reads the CURRENT value only), so no bend-cell detection.
         None,
     ))
 }
@@ -4321,6 +4550,9 @@ impl RtStageEntry {
         s.echo.clear();
         s.pending_midi.clear();
         s.deliver.clear();
+        // v297: the queued wheel values never reached the plugin, so its
+        // per-channel wheel state is unknown — drop the dedup memory.
+        s.bend.reset_wheel();
         // The sample clock restarts with the audio: pending positions were
         // relative to it, and there are none left.
         s.abs_fed = 0;
@@ -4433,13 +4665,14 @@ impl RtStageEntry {
             // adopt; the false-return keeps this twin's historic stop-with-
             // out-counting overflow behavior.
             let bpos = s.abs_processed;
+            let adopted: Option<u8>;
             {
                 let RtState {
                     bend,
                     pending_midi,
                     ..
                 } = s;
-                bend.adopt(|m| {
+                adopted = bend.adopt(|m| {
                     if pending_midi.len() >= MIDI_QUEUE_CAP {
                         false
                     } else {
@@ -4447,6 +4680,11 @@ impl RtStageEntry {
                         true
                     }
                 });
+            }
+            // v297: drive the plugin's own bend-range cell with the range
+            // just adopted (RT-safe: atomic mirror + try_lock push).
+            if let (Some(r), Some(cell)) = (adopted, self.bend_cell) {
+                self.set_param_rt(cell.index, cell.norm_for(r as f32));
             }
             // v33: deliver this block's due events FIRST — with their true
             // offset inside this block (see `deliver_midi`) — then render.
@@ -9139,6 +9377,279 @@ mod tests {
             true
         });
         assert_eq!(n2, 7);
+    }
+
+    // ---- v297 (card t_3ae5cef9): hosted bend wire rate + plugin-own range ----
+
+    /// Decode a pushed pitch-bend message to a signed wheel offset.
+    fn v297_wheel(m: [u8; 3]) -> i32 {
+        ((((m[2] & 0x7F) as i32) << 7) | (m[1] & 0x7F) as i32) - 8192
+    }
+
+    /// Drive a 1 s, 0 -> `st` semitone linear curve (one kind-7 wire event per
+    /// sample, exactly the generator's density) through a fresh BendMirror and
+    /// return every bend message the plugin would receive.
+    fn v297_run_curve(range: u8, st: f32) -> (Vec<[u8; 3]>, Arc<AtomicU8>) {
+        let r = Arc::new(AtomicU8::new(range));
+        let mut bm = BendMirror::new(r.clone());
+        bm.adopt(|_| true);
+        let mut bends: Vec<[u8; 3]> = Vec::new();
+        for s in 0..48_000u32 {
+            let t = s as f32 / 48_000.0;
+            let msg = crate::audio::curve_wire(0, st * t);
+            bm.apply(msg, |q| {
+                if q[0] & 0xF0 == 0xE0 {
+                    bends.push(q);
+                }
+                true
+            });
+        }
+        (bends, r)
+    }
+
+    /// AC-1 (perf): a 2 st bend over 1 s is 48 000 generator events; the
+    /// plugin must receive at most ONE per distinct wheel value — bounded by
+    /// the wheel's own resolution, never by the sample rate.
+    #[test]
+    fn v297_hosted_curve_events_bounded_by_wheel_resolution() {
+        for range in [2u8, 12, 24] {
+            let (bends, _) = v297_run_curve(range, 2.0);
+            let mut distinct: Vec<i32> = bends.iter().map(|m| v297_wheel(*m)).collect();
+            distinct.dedup();
+            assert_eq!(
+                bends.len(),
+                distinct.len(),
+                "range {range}: no consecutive duplicate wheel value may reach the plugin"
+            );
+            // 2 st at range R spans 8191*2/R wheel steps (curve quantum is
+            // 0.004 st -> at most 500 distinct source values).
+            assert!(
+                bends.len() <= 502,
+                "range {range}: {} events for 48000 samples — must be bounded, not per-sample",
+                bends.len()
+            );
+            assert!(!bends.is_empty(), "range {range}: the bend must still arrive");
+        }
+    }
+
+    /// AC-1 (correctness): the final plugin-side pitch (wheel x range) equals
+    /// the written curve within 1 cent for ranges 2/12/24. Replays the
+    /// received stream as the plugin would: hold the last wheel value.
+    #[test]
+    fn v297_hosted_curve_pitch_matches_written_curve_within_a_cent() {
+        for range in [2u8, 12, 24] {
+            let (bends, _) = v297_run_curve(range, 2.0);
+            for probe in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                let s = ((probe * 47_999.0) as u32).min(47_999);
+                // The curve value the generator wrote at sample s (0.004 st
+                // wire quantum — same rounding the encoder applies).
+                let written = crate::audio::curve_wire_st(crate::audio::curve_wire(
+                    0,
+                    2.0 * (s as f32 / 48_000.0),
+                ));
+                // Replay: plugin holds the last value delivered by sample s.
+                let mut held = 0i32;
+                let mut bm = BendMirror::new(Arc::new(AtomicU8::new(range)));
+                bm.adopt(|_| true);
+                for k in 0..=s {
+                    let msg = crate::audio::curve_wire(0, 2.0 * (k as f32 / 48_000.0));
+                    bm.apply(msg, |q| {
+                        if q[0] & 0xF0 == 0xE0 {
+                            held = v297_wheel(q);
+                        }
+                        true
+                    });
+                }
+                let heard_st = held as f32 * range as f32 / 8191.0;
+                let cents = (heard_st - written).abs() * 100.0;
+                assert!(
+                    cents <= 1.0,
+                    "range {range} @ {probe}: heard {heard_st} st vs written {written} st = {cents} cents"
+                );
+            }
+            let _ = bends;
+        }
+    }
+
+    /// Dedup must NOT eat state-changing messages: a widen re-announces and
+    /// re-pushes even when the new currency lands on the same raw wheel
+    /// number, and a flush (queued messages dropped) forgets the memory.
+    #[test]
+    fn v297_dedup_never_suppresses_across_range_change_or_flush() {
+        let range = Arc::new(AtomicU8::new(2));
+        let mut bm = BendMirror::new(range.clone());
+        bm.adopt(|_| true);
+        let mut got: Vec<[u8; 3]> = Vec::new();
+        let push = |bm: &mut BendMirror, msg: [u8; 3], got: &mut Vec<[u8; 3]>| {
+            bm.apply(msg, |q| {
+                got.push(q);
+                true
+            })
+        };
+        let m1 = crate::audio::curve_wire(0, 1.0);
+        push(&mut bm, m1, &mut got);
+        let n1 = got.len();
+        assert_eq!(n1, 1, "first value goes out (channel already announced)");
+        push(&mut bm, m1, &mut got);
+        assert_eq!(got.len(), n1, "identical consecutive wheel value is suppressed");
+        // Flush: the plugin never saw the queued messages -> re-push.
+        bm.reset_wheel();
+        push(&mut bm, m1, &mut got);
+        assert_eq!(got.len(), n1 + 1, "after a flush the same value must go out again");
+        // Range change via adopt: memory invalidated + ch0 burst re-fires.
+        let before = got.len();
+        range.store(12, Ordering::Relaxed);
+        bm.adopt(|q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(got.len(), before + 6, "adopt re-announces RPN0");
+        push(&mut bm, m1, &mut got);
+        assert_eq!(got.len(), before + 7, "same semitones, new range -> must be re-pushed");
+        // A live roll-space wheel is never suppressed by the memory.
+        let roll = [0xE0u8, 0x40, 0x41];
+        push(&mut bm, roll, &mut got);
+        push(&mut bm, roll, &mut got);
+        assert_eq!(got.len(), before + 9, "live wheel keeps every message");
+    }
+
+    // ---- plugin-own bend-range cell detection ----
+
+    fn v297_desc(name: &str) -> VstParamDesc {
+        VstParamDesc {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Ultra's real label law, measured live (norm 0..1 -> "0".."36").
+    fn v297_ultra_label(norm: f64) -> Option<String> {
+        Some(format!("{}", (norm * 36.0).round() as i32))
+    }
+
+    #[test]
+    fn v297_detects_plugin_bend_range_cell_from_labels() {
+        let descs = vec![
+            v297_desc("Volume"),
+            v297_desc("Dynamics Gate Range"), // 'range' but not 'bend'
+            v297_desc("Bend Range"),
+        ];
+        let cell = detect_bend_range_cell(&descs, |k, n| {
+            assert_eq!(k, 2, "only the bend+range cell may be sampled");
+            v297_ultra_label(n)
+        })
+        .expect("Ultra-shaped cell must be detected");
+        assert_eq!(cell.index, 2);
+        assert!((cell.full_scale_st() - 36.0).abs() < 0.01, "full scale 36 st");
+        // The cell drives the plugin's scale to the track range: Ultra's
+        // measured law is 0.3333 -> 12 st.
+        assert!((cell.norm_for(12.0) - 1.0 / 3.0).abs() < 1e-4);
+        assert!((cell.norm_for(2.0) - 2.0 / 36.0).abs() < 1e-4);
+        assert_eq!(cell.norm_for(99.0), 1.0, "deeper than full scale walls at 1.0");
+        assert_eq!(cell.norm_for(0.0), 0.0);
+    }
+
+    #[test]
+    fn v297_cell_detector_rejects_non_bend_lookalikes() {
+        // Name matches but labels are not numbers (an enum like "Wide").
+        let d = vec![v297_desc("Bend Range")];
+        assert!(detect_bend_range_cell(&d, |_, n| Some(if n < 0.5 { "Narrow" } else { "Wide" }.into())).is_none());
+        // Reversed knob (decreasing) — not a bend range we can drive.
+        assert!(detect_bend_range_cell(&d, |_, n| Some(format!("{}", ((1.0 - n) * 12.0) as i32))).is_none());
+        // Non-linear taper (the middle samples miss the end-to-end line).
+        assert!(detect_bend_range_cell(&d, |_, n| Some(format!("{}", (n * n * 24.0).round() as i32))).is_none());
+        // Absurd span.
+        assert!(detect_bend_range_cell(&d, |_, n| Some(format!("{}", (n * 500.0) as i32))).is_none());
+        // Plugin that refuses to format.
+        assert!(detect_bend_range_cell(&d, |_, _| None).is_none());
+        // Read-only / program-change cells are never driven.
+        let mut ro = v297_desc("Bend Range");
+        ro.writable = false;
+        assert!(detect_bend_range_cell(&[ro], |_, n| v297_ultra_label(n)).is_none());
+        // No bend cell at all.
+        assert!(detect_bend_range_cell(&[v297_desc("Cutoff")], |_, n| v297_ultra_label(n)).is_none());
+    }
+
+    #[test]
+    fn v297_label_parser_reads_spans_not_signs() {
+        assert_eq!(parse_label_semitones("12"), Some(12.0));
+        assert_eq!(parse_label_semitones("2 st"), Some(2.0));
+        assert_eq!(parse_label_semitones("\u{b1}3.5 semitones"), Some(3.5));
+        assert_eq!(parse_label_semitones("-7"), Some(7.0));
+        assert_eq!(parse_label_semitones("off"), None);
+        assert_eq!(parse_label_semitones(""), None);
+    }
+
+    /// A plugin that IGNORES RPN0 and scales its wheel by its own cell: with
+    /// the cell driven to the announced range the heard pitch is right at
+    /// every range; undriven (the pre-fix state) it is wrong. This is the
+    /// Ultra failure expressed as arithmetic over the SAME wire the engine
+    /// produces — the live-plugin proof is examples/v297_bend_probe.rs.
+    #[test]
+    fn v297_driven_cell_makes_rpn0_ignoring_plugin_land_on_the_written_pitch() {
+        let cell = detect_bend_range_cell(&[v297_desc("Bend Range")], |_, n| v297_ultra_label(n))
+            .unwrap();
+        // Plugin side: heard st = wheel/8191 * (plugin's OWN range).
+        let plugin_scale = |norm: f32| cell.intercept + cell.slope * norm;
+        for range in [2u8, 12, 24] {
+            let (bends, _) = v297_run_curve(range, 2.0);
+            let last = v297_wheel(*bends.last().unwrap());
+            // Pre-fix: the plugin keeps its default cell (2 st) whatever we announce.
+            let undriven = last as f32 / 8191.0 * plugin_scale(2.0 / 36.0);
+            // Post-fix: the host drove the cell to `range`.
+            let driven = last as f32 / 8191.0 * plugin_scale(cell.norm_for(range as f32));
+            assert!(
+                (driven - 2.0).abs() * 100.0 <= 1.0,
+                "range {range}: driven plugin must read 2.0 st, got {driven}"
+            );
+            if range != 2 {
+                assert!(
+                    (undriven - 2.0).abs() > 0.5,
+                    "range {range}: the pre-fix state must be audibly wrong ({undriven} st) — pin has teeth"
+                );
+            }
+        }
+    }
+
+    /// Wiring pin (sabotage-provable, runtime-built needles): BOTH hosts must
+    /// drive a detected plugin bend-range cell from (a) the control-thread
+    /// `set_bend_range` and (b) the RT block-head adopt (which is where an
+    /// auto-widen lands — no control-thread call ever sees it); the dedup
+    /// memory must be reset by flush in both hosts.
+    #[test]
+    fn v297_hosts_drive_plugin_bend_cell_and_reset_wheel_on_flush() {
+        let vst = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/vsthost.rs"));
+        let clap = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/claphost.rs"));
+        let vcode = v242_prod_vst(vst);
+        let ccode = v242_prod_clap(clap);
+        let nf = format!(".{}_for(", "norm");
+        let sbr = "fn set_bend_range(&self, st: u8)";
+        let vset = v227_fn_body(&vcode, sbr);
+        assert!(vset.contains(&nf), "v297: vsthost set_bend_range must drive the plugin's own cell");
+        let cset = v227_fn_body(&ccode, sbr);
+        assert!(cset.contains(&nf), "v297: claphost set_bend_range must drive the plugin's own cell");
+        // RT adopt: the adopted range is forwarded to the cell in BOTH hosts.
+        assert_eq!(
+            vcode.matches(&nf).count(),
+            2,
+            "v297: vsthost drives the cell from exactly two seams (set_bend_range + RT adopt)"
+        );
+        assert_eq!(
+            ccode.matches(&nf).count(),
+            2,
+            "v297: claphost drives the cell from exactly two seams (set_bend_range + RT adopt)"
+        );
+        let adopted = format!("{} = bend.adopt(", "adopted");
+        assert!(vcode.contains(&adopted), "v297: vsthost must keep the adopted range");
+        assert!(ccode.contains(&adopted), "v297: claphost must keep the adopted range");
+        // flush forgets the dedup memory (queued bends never reached the plugin).
+        let rw = format!("bend.{}()", "reset_wheel");
+        assert!(v227_fn_body(&vcode, "pub fn flush(&self)").contains(&rw), "v297: vsthost flush");
+        assert!(v227_fn_body(&ccode, "fn flush(&self)").contains(&rw), "v297: claphost flush");
+        // The limit accessor is wired through both hosts (UI echo, AC-3).
+        let lim = "fn bend_range_limit(&self)";
+        assert!(vcode.matches(lim).count() >= 2, "v297: trait default + RtStageEntry impl");
+        assert_eq!(ccode.matches(lim).count(), 1, "v297: ClapStageEntry impl");
     }
 
     #[test]
