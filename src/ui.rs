@@ -40420,7 +40420,10 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // v302 Windows-fold law).
             let sugg = crate::theme::active_windows();
             if !sugg.is_empty() {
-                if ui
+                // v304 clippy: bound the response so the outer block is not
+                // a single nested `if` (collapsible_if) — the button still
+                // only paints when the theme suggested windows.
+                let apply = ui
                     .button("apply theme windows")
                     .on_hover_text(
                         "Apply this theme's suggested window layout (its \
@@ -40428,8 +40431,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                          settings.set and saves your config — nothing moves \
                          until you click.",
                     )
-                    .clicked()
-                {
+                    .clicked();
+                if apply {
                     for (k, v) in &sugg {
                         match *k {
                             "show_rack" => app.show_rack = *v,
@@ -54441,7 +54444,10 @@ mod tests {
         }
         let ed_rect = ed_rect.expect("the stock FX editor painted");
         let census = frame_color_census(&mut app, &ctx, ed_rect);
-        let old = t3_pack(egui::Color32::from_rgb(150, 200, 255));
+        // v304 (law 7): the "old accent" IS kit::ACCENT — never a forked
+        // literal, even in a fixture (v54_accent_single_source scans this
+        // file for hand-written accent RGB).
+        let old = t3_pack(crate::kit::ACCENT);
         assert!(
             !census.contains(&old),
             "the stock editor keeps no old accent under the theme"
@@ -55089,7 +55095,7 @@ mod tests {
             let mut saw_more = false;
             for cs in &out2.shapes {
                 if let egui::epaint::Shape::Text(t) = &cs.shape {
-                    if t.galley.text().contains(&title) {
+                    if t.galley.text().contains(title) {
                         saw_title = true;
                         assert!(
                             t.pos.y + t.galley.size().y <= 44.0 + 0.5,
@@ -66703,8 +66709,14 @@ mod tests {
             ("fxgui.rs", include_str!("fxgui.rs").to_string()),
         ] {
             let mut srcs = srcs;
-            // Production window only: stop at the tests module.
-            if let Some(i) = srcs.find("\n    mod tests") {
+            // Production window only: stop at the tests module. v304 fix
+            // (law 10 retarget): the marker must match the repo's column-0
+            // `mod tests` convention (ui.rs:42021 — "MUST stay column-0,
+            // a dozen source-scan pins anchor on it"); the old 4-space
+            // marker never matched, so this scan silently ran whole-file.
+            // Prod-only is the honest window: the v304 fixture's old-accent
+            // literal moved to kit::ACCENT (law 7) in the same commit.
+            if let Some(i) = srcs.find("\nmod tests") {
                 srcs.truncate(i);
             }
             if file == "ui.rs" {
