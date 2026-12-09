@@ -1,0 +1,945 @@
+//! v301 (IGRAPH-2, card t_96fc12ea): the inter-instance routing-graph
+//! WINDOW (docs/INTER-INSTANCE.md § 9). Read-only view over the frozen
+//! `GraphSnapshot` the v298 engine half mirrors into `App::igraph`.
+//!
+//! A CHILD module of `ui` (the mcp_windows / mcp_transport precedent): the
+//! window shares App's private state with the Settings button that opens
+//! it — one open/close seam, one authority.
+//!
+//! Doctrine compliance (vault ui-design-doctrine.md):
+//! - law 3 — the config row (Refresh / MIDI wires / all slots) is the
+//!   window's TOP row; the canvas is below it in flow layout, never a
+//!   floating band over it;
+//! - law 6/7 — every tone is an existing `kit` token (zero new colour
+//!   literals; the tripwire `v176_color_literal_tripwire` stays green);
+//!   the few geometry consts are registered in `design_audit::GEOM_BASE`;
+//! - law 8 — each tone clears 3:1 against BOTH the canvas (`KIT_BG`) and
+//!   the window panel; measured by `v301_igraph_tones_clear_the_3_to_1_floor`;
+//! - law 10 — the `v301_igraph_*` pins live in ui.rs tests, same commit.
+//!
+//! Reading A (doc § 4): the graph shows the SERVER patch between slooper
+//! instances' slot ports. It NEVER labels a slot as a track (Law 6.4) —
+//! the legend states the pool semantics instead.
+
+use std::collections::BTreeMap;
+
+use egui::{pos2, vec2, Pos2, Rect, Sense, Shape, Stroke, StrokeKind};
+
+use super::*;
+use crate::audio::{BackendKind, MAX_SLOTS};
+use crate::igraph::{EdgeKind, GraphSnapshot, NodeKind};
+use crate::kit;
+
+// ── geometry (registered in design_audit::GEOM_BASE) ──────────────────────
+
+/// One slooper instance column's width.
+const COL_W: f32 = 168.0;
+/// Column header band (name line + identity line).
+const HEAD_H: f32 = 38.0;
+/// One port row.
+const ROW_H: f32 = 20.0;
+/// Gap between two neighbouring columns (wires run through it).
+const COL_GAP: f32 = 72.0;
+/// Reserved gutter beside a column that has external-client stubs.
+const EXT_W: f32 = 150.0;
+/// Length of the short wire to an external client's dimmed label.
+const STUB_LEN: f32 = 24.0;
+/// Canvas padding.
+const PAD: f32 = 12.0;
+
+/// A graph read older than this is shown as STALE (the manager reads at
+/// most once per second while open, so 4 s means the reads stopped).
+pub(super) const STALE_AFTER_MS: u64 = 4_000;
+
+// ── pure model ────────────────────────────────────────────────────────────
+
+/// Which view the active backend can honestly offer (doc § 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GraphMode {
+    /// A JACK server is the audio backend: the patch graph is observable.
+    Live,
+    /// WASAPI shared mode: no server-side client graph exists — sibling
+    /// list + explanation only, never a fake graph.
+    NoGraph,
+}
+
+/// Doc § 10: gated on the ACTIVE BACKEND being JACK, never on the OS.
+pub(super) fn graph_mode(os_windows: bool, kind: BackendKind) -> GraphMode {
+    if os_windows && kind == BackendKind::Wasapi {
+        GraphMode::NoGraph
+    } else {
+        GraphMode::Live
+    }
+}
+
+/// One port row of a column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Row {
+    pub short: String,
+    pub is_out: bool,
+    pub midi: bool,
+}
+
+/// Row order: inputs, outputs, then the MIDI slot; numeric within a class
+/// ("in2" before "in10").
+fn row_key(r: &Row) -> (u8, u32, String) {
+    let n: u32 = r
+        .short
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap_or(0);
+    let class = if r.midi {
+        2
+    } else if r.is_out {
+        1
+    } else {
+        0
+    };
+    (class, n, r.short.clone())
+}
+
+/// One slooper-instance column (externals are never columns, doc § 9.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Col {
+    pub node: usize,
+    pub rows: Vec<Row>,
+}
+
+fn edge_shown(kind: EdgeKind, show_midi: bool) -> bool {
+    kind == EdgeKind::Audio || show_midi
+}
+
+/// Columns + rows from a snapshot. DEFAULT = only CONNECTED slots (rows
+/// derive from the visible edges); `show_all` adds the fixed
+/// `MAX_SLOTS`+`MAX_SLOTS`(+`midi_in`) pool of every slooper node.
+pub(super) fn columns(snap: &GraphSnapshot, show_midi: bool, show_all: bool) -> Vec<Col> {
+    let mut per: BTreeMap<usize, BTreeMap<String, Row>> = BTreeMap::new();
+    for (i, n) in snap.nodes.iter().enumerate() {
+        if n.kind != NodeKind::External {
+            per.entry(i).or_default();
+            if show_all {
+                let m = per.get_mut(&i).unwrap();
+                for s in 0..MAX_SLOTS {
+                    for (pre, out) in [("in", false), ("out", true)] {
+                        let short = format!("{pre}{s}");
+                        m.insert(
+                            short.clone(),
+                            Row {
+                                short,
+                                is_out: out,
+                                midi: false,
+                            },
+                        );
+                    }
+                }
+                if show_midi {
+                    m.insert(
+                        crate::igraph::MIDI_PORT_SHORT.to_string(),
+                        Row {
+                            short: crate::igraph::MIDI_PORT_SHORT.to_string(),
+                            is_out: false,
+                            midi: true,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    for e in &snap.edges {
+        if !edge_shown(e.kind, show_midi) {
+            continue;
+        }
+        for (p, out) in [(&e.src, true), (&e.dst, false)] {
+            let Some(n) = snap.nodes.get(p.node) else {
+                continue;
+            };
+            if n.kind == NodeKind::External {
+                continue;
+            }
+            per.entry(p.node).or_default().insert(
+                p.short.clone(),
+                Row {
+                    short: p.short.clone(),
+                    is_out: out,
+                    midi: e.kind == EdgeKind::Midi,
+                },
+            );
+        }
+    }
+    per.into_iter()
+        .map(|(node, m)| {
+            let mut rows: Vec<Row> = m.into_values().collect();
+            rows.sort_by_key(row_key);
+            Col { node, rows }
+        })
+        .collect()
+}
+
+/// Number of OTHER slooper instances in a snapshot (the empty-state test).
+pub(super) fn peer_count(snap: &GraphSnapshot) -> usize {
+    snap.nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Sibling)
+        .count()
+}
+
+/// "read 0.8 s ago" / stale marker for a snapshot (doc § 9.5).
+pub(super) fn age_label(taken_at_ms: u64, now_ms: u64) -> (String, bool) {
+    let age = now_ms.saturating_sub(taken_at_ms);
+    let s = age as f32 / 1000.0;
+    if age >= STALE_AFTER_MS {
+        (format!("STALE \u{2014} last read {s:.0} s ago"), true)
+    } else {
+        (format!("read {s:.1} s ago"), false)
+    }
+}
+
+/// Elide a long external label to `max` chars with U+2026 (covered glyph).
+pub(super) fn elide(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut o: String = s.chars().take(max.saturating_sub(1)).collect();
+        o.push('\u{2026}');
+        o
+    }
+}
+
+/// One placed column (canvas-local coordinates, origin top-left).
+#[derive(Debug, Clone)]
+pub(super) struct Placed {
+    pub col: Col,
+    pub rect: Rect,
+}
+
+/// How an edge is drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Geo {
+    /// Between two slooper columns: cubic from an out-anchor to an in-anchor.
+    Curve([Pos2; 4]),
+    /// To/from an external client: short stub + dimmed label.
+    Stub {
+        a: Pos2,
+        b: Pos2,
+        label: String,
+        /// Label sits LEFT of the stub (external feeds one of our inputs).
+        label_left: bool,
+    },
+}
+
+/// One drawn edge (index into `snap.edges`).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct EdgeGeo {
+    pub idx: usize,
+    pub midi: bool,
+    pub geo: Geo,
+}
+
+fn anchor(p: &Placed, short: &str) -> Option<Pos2> {
+    let i = p.col.rows.iter().position(|r| r.short == short)?;
+    let r = &p.col.rows[i];
+    let y = p.rect.min.y + HEAD_H + (i as f32 + 0.5) * ROW_H;
+    Some(pos2(if r.is_out { p.rect.max.x } else { p.rect.min.x }, y))
+}
+
+/// Pure layout: columns left→right (Self first, the snapshot's order),
+/// gutters reserved only beside columns that have external stubs, then the
+/// edge geometry. Returns (columns, edges, canvas size).
+pub(super) fn layout(
+    snap: &GraphSnapshot,
+    cols: Vec<Col>,
+    show_midi: bool,
+) -> (Vec<Placed>, Vec<EdgeGeo>, egui::Vec2) {
+    // which columns need an external gutter, and on which side
+    let mut need_l = vec![false; snap.nodes.len()];
+    let mut need_r = vec![false; snap.nodes.len()];
+    for e in &snap.edges {
+        if !edge_shown(e.kind, show_midi) {
+            continue;
+        }
+        let ext = |n: usize| snap.nodes.get(n).is_some_and(|x| x.kind == NodeKind::External);
+        if ext(e.src.node) && !ext(e.dst.node) {
+            need_l[e.dst.node] = true; // external output feeds our INPUT (left side)
+        }
+        if ext(e.dst.node) && !ext(e.src.node) {
+            need_r[e.src.node] = true; // our OUTPUT feeds an external (right side)
+        }
+    }
+    let mut placed: Vec<Placed> = Vec::new();
+    let mut x = PAD;
+    let mut max_h = 0.0f32;
+    for c in cols {
+        if need_l[c.node] {
+            x += EXT_W;
+        }
+        let h = HEAD_H + c.rows.len().max(1) as f32 * ROW_H + PAD * 0.5;
+        max_h = max_h.max(h);
+        let rect = Rect::from_min_size(pos2(x, PAD), vec2(COL_W, h));
+        x = rect.max.x + if need_r[c.node] { EXT_W } else { 0.0 } + COL_GAP;
+        placed.push(Placed { col: c, rect });
+    }
+    let by_node: BTreeMap<usize, usize> = placed
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.col.node, i))
+        .collect();
+    let mut geos = Vec::new();
+    for (idx, e) in snap.edges.iter().enumerate() {
+        if !edge_shown(e.kind, show_midi) {
+            continue;
+        }
+        let midi = e.kind == EdgeKind::Midi;
+        let src_col = by_node.get(&e.src.node).map(|&i| &placed[i]);
+        let dst_col = by_node.get(&e.dst.node).map(|&i| &placed[i]);
+        let geo = match (src_col, dst_col) {
+            (Some(s), Some(d)) => {
+                let (Some(p0), Some(p3)) = (anchor(s, &e.src.short), anchor(d, &e.dst.short))
+                else {
+                    continue;
+                };
+                let dx = ((p3.x - p0.x).abs() * 0.5).max(COL_GAP * 0.6);
+                Geo::Curve([p0, p0 + vec2(dx, 0.0), p3 - vec2(dx, 0.0), p3])
+            }
+            (Some(s), None) => {
+                let Some(a) = anchor(s, &e.src.short) else {
+                    continue;
+                };
+                let n = &snap.nodes[e.dst.node];
+                Geo::Stub {
+                    a,
+                    b: a + vec2(STUB_LEN, 0.0),
+                    label: format!("{}:{}", n.client, e.dst.short),
+                    label_left: false,
+                }
+            }
+            (None, Some(d)) => {
+                let Some(a) = anchor(d, &e.dst.short) else {
+                    continue;
+                };
+                let n = &snap.nodes[e.src.node];
+                Geo::Stub {
+                    a,
+                    b: a - vec2(STUB_LEN, 0.0),
+                    label: format!("{}:{}", n.client, e.src.short),
+                    label_left: true,
+                }
+            }
+            (None, None) => continue,
+        };
+        geos.push(EdgeGeo { idx, midi, geo });
+    }
+    let w = x - COL_GAP + PAD;
+    (placed, geos, vec2(w.max(1.0), max_h + PAD * 2.0))
+}
+
+/// Points of a cubic (for hit-testing and the dashed MIDI path).
+pub(super) fn bezier_points(p: &[Pos2; 4], n: usize) -> Vec<Pos2> {
+    (0..=n)
+        .map(|i| {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            pos2(
+                p[0].x * w[0] + p[1].x * w[1] + p[2].x * w[2] + p[3].x * w[3],
+                p[0].y * w[0] + p[1].y * w[1] + p[2].y * w[2] + p[3].y * w[3],
+            )
+        })
+        .collect()
+}
+
+fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let l2 = ab.length_sq();
+    let t = if l2 <= f32::EPSILON {
+        0.0
+    } else {
+        ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+    };
+    (p - (a + ab * t)).length()
+}
+
+/// Distance from `p` to an edge's drawn path.
+pub(super) fn edge_distance(g: &Geo, p: Pos2) -> f32 {
+    let pts = match g {
+        Geo::Curve(c) => bezier_points(c, 24),
+        Geo::Stub { a, b, .. } => vec![*a, *b],
+    };
+    pts.windows(2)
+        .map(|w| seg_dist(p, w[0], w[1]))
+        .fold(f32::MAX, f32::min)
+}
+
+/// The hover tooltip of one edge (ASCII arrow — arrows are tofu glyphs).
+pub(super) fn edge_tip(snap: &GraphSnapshot, idx: usize) -> String {
+    let e = &snap.edges[idx];
+    let nm = |n: usize| snap.nodes.get(n).map_or("?", |x| x.client.as_str());
+    format!(
+        "{}:{} -> {}:{}{}",
+        nm(e.src.node),
+        e.src.short,
+        nm(e.dst.node),
+        e.dst.short,
+        if e.kind == EdgeKind::Midi { " (MIDI)" } else { "" }
+    )
+}
+
+/// The sibling list of the WASAPI degraded view (doc § 10): live registry
+/// entries other than this process.
+pub(super) fn degraded_peers(
+    entries: Vec<crate::instances::InstanceEntry>,
+    self_pid: u32,
+) -> Vec<crate::instances::InstanceEntry> {
+    entries.into_iter().filter(|e| e.pid != self_pid).collect()
+}
+
+/// The pool-semantics legend (Law 6.4 — never "in3 = track 4").
+pub(super) const LEGEND: &str = "outputs carry the instance's master mix (L/R per slot) \u{b7} \
+    inputs are the capture pool (armed tracks fan the ticked slots into takes) \u{b7} to send a \
+    specific track to another instance, route it to master in the source instance";
+
+/// WASAPI degraded copy (doc § 10, verbatim spirit).
+pub(super) const NO_GRAPH_COPY: &str = "WASAPI shared mode mixes at the OS level \u{2014} there \
+    is no patch graph between instances. To route audio between slooper instances, create a \
+    virtual-cable endpoint and patch it in the port list above; it appears as a regular device.";
+
+// ── App seam + window ─────────────────────────────────────────────────────
+
+impl App {
+    /// The ONE open/close seam of the routing-graph window: the Settings
+    /// button, the title-bar X and (future) palette entries all route here,
+    /// so the watch command, the flag and the status echo cannot drift
+    /// (Law 8.1: closed window = the manager performs zero graph reads).
+    pub(super) fn set_igraph_open(&mut self, open: bool) {
+        if self.igraph_open == open {
+            return;
+        }
+        self.igraph_open = open;
+        self.backend.cmd(Cmd::SetGraphWatch(open));
+        self.igraph_peers_at = None;
+        self.status = if open {
+            "routing graph: window opened \u{2014} reading the server (\u{2264} 1 read/s while open)"
+                .into()
+        } else {
+            "routing graph: window closed \u{2014} graph reads stopped".into()
+        };
+    }
+
+    /// Which view the active backend can honestly offer right now.
+    fn igraph_mode(&self) -> GraphMode {
+        let env = std::env::var("SLOOPER_AUDIO_BACKEND").ok();
+        let kind = crate::audio::resolve_backend(
+            env.as_deref(),
+            &self.win_backend,
+            crate::audio::jack::dll::found().is_some(),
+        );
+        graph_mode(self.igraph_os_windows, kind)
+    }
+}
+
+/// The routing-graph window (called from `ui_root` while open).
+pub(super) fn window(ui: &mut egui::Ui, app: &mut App) {
+    let mut open = app.igraph_open;
+    let ctx = ui.ctx().clone();
+    egui::Window::new("Instance routing")
+        .id(egui::Id::new("igraph_window"))
+        .open(&mut open)
+        .resizable(true)
+        .default_pos([160.0, 120.0])
+        .default_width(640.0)
+        .default_height(360.0)
+        .min_width(320.0)
+        .min_height(200.0)
+        .show(&ctx, |ui| body(ui, app));
+    if !open {
+        app.set_igraph_open(false);
+    }
+}
+
+fn body(ui: &mut egui::Ui, app: &mut App) {
+    let mode = app.igraph_mode();
+    // ── top config row (law 3) ───────────────────────────────────────────
+    ui.horizontal(|ui| {
+        if mode == GraphMode::Live {
+            if ui
+                .button("Refresh")
+                .on_hover_text("re-read the server graph now (reads are otherwise \u{2264} 1 per second)")
+                .clicked()
+            {
+                app.backend.cmd(Cmd::GraphRead);
+                app.status = "routing graph: re-reading the server".into();
+            }
+            let mut m = app.igraph_show_midi;
+            if ui
+                .checkbox(&mut m, "MIDI wires")
+                .on_hover_text(
+                    "show MIDI connections too \u{2014} every MIDI source is auto-connected, \
+                     so they are off by default",
+                )
+                .changed()
+            {
+                app.igraph_show_midi = m;
+                app.status = format!(
+                    "routing graph: MIDI wires {}",
+                    if m { "shown" } else { "hidden" }
+                );
+            }
+            let mut a = app.igraph_show_all;
+            if ui
+                .checkbox(&mut a, "all slots")
+                .on_hover_text("also list the unconnected slots of the fixed port pool")
+                .changed()
+            {
+                app.igraph_show_all = a;
+                app.status = format!(
+                    "routing graph: {}",
+                    if a { "all slots shown" } else { "connected slots only" }
+                );
+            }
+            if let Some(s) = &app.igraph {
+                let (txt, stale) = age_label(s.taken_at_ms, crate::instances::now_ms());
+                let col = if stale { kit::WARN } else { kit::CAPTION };
+                ui.label(egui::RichText::new(txt).small().color(col))
+                    .on_hover_text("age of the snapshot drawn below");
+            }
+        }
+    });
+    ui.separator();
+    match mode {
+        GraphMode::NoGraph => degraded(ui, app),
+        GraphMode::Live => live(ui, app),
+    }
+}
+
+/// WASAPI degraded view (doc § 10): sibling list + the honest explanation.
+fn degraded(ui: &mut egui::Ui, app: &mut App) {
+    let now = std::time::Instant::now();
+    let stale = app
+        .igraph_peers_at
+        .is_none_or(|t| now.duration_since(t).as_millis() >= 1000);
+    if stale {
+        let dir = crate::instances::instances_dir();
+        let live: Vec<_> = crate::instances::read_all(&dir)
+            .into_iter()
+            .filter(|e| crate::instances::pid_alive(e.pid, e.started_at_ms))
+            .collect();
+        app.igraph_peers = degraded_peers(live, std::process::id());
+        app.igraph_peers_at = Some(now);
+    }
+    ui.label(egui::RichText::new(NO_GRAPH_COPY).small());
+    ui.add_space(6.0);
+    if app.igraph_peers.is_empty() {
+        empty_state(ui);
+    } else {
+        ui.label(
+            egui::RichText::new(format!("{} other slooper instance(s):", app.igraph_peers.len()))
+                .strong(),
+        );
+        for e in &app.igraph_peers {
+            ui.label(format!(
+                "{} \u{b7} pid {} \u{b7} v{}",
+                e.name.as_deref().unwrap_or("slooper"),
+                e.pid,
+                e.version
+            ));
+        }
+    }
+}
+
+fn empty_state(ui: &mut egui::Ui) {
+    ui.label(egui::RichText::new("No other slooper instances detected on this server").strong());
+    ui.label(
+        egui::RichText::new(
+            "start another slooper instance, or check that the audio server is running",
+        )
+        .weak()
+        .small(),
+    );
+}
+
+fn live(ui: &mut egui::Ui, app: &mut App) {
+    let Some(snap) = app.igraph.clone() else {
+        // The first read has not landed yet — say so, draw nothing.
+        ui.label(egui::RichText::new("reading the audio server\u{2026}").weak());
+        return;
+    };
+    if peer_count(&snap) == 0 {
+        empty_state(ui);
+        return;
+    }
+    let (show_midi, show_all) = (app.igraph_show_midi, app.igraph_show_all);
+    let cols = columns(&snap, show_midi, show_all);
+    let (placed, geos, size) = layout(&snap, cols, show_midi);
+    let legend_h = ui.text_style_height(&egui::TextStyle::Small) * 3.0;
+    let avail = (ui.available_height() - legend_h).max(80.0);
+    egui::ScrollArea::both()
+        .id_salt("igraph_scroll")
+        .max_height(avail)
+        .auto_shrink([false, true])
+        .show(ui, |ui| canvas(ui, &snap, &placed, &geos, size));
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(LEGEND).weak().small());
+}
+
+fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[EdgeGeo], size: egui::Vec2) {
+    let (resp, painter) = ui.allocate_painter(size, Sense::hover());
+    let o = resp.rect.min.to_vec2();
+    painter.rect_filled(resp.rect, 0.0, kit::KIT_BG);
+    painter.rect_stroke(resp.rect, 0.0, Stroke::new(1.0, kit::EDGE), StrokeKind::Inside);
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+
+    // hovered edge (nearest within the pick radius)
+    let hover = resp.hover_pos().map(|p| p - o).and_then(|p| {
+        geos.iter()
+            .map(|g| (g, edge_distance(&g.geo, p)))
+            .filter(|(_, d)| *d <= ROW_H * 0.3)
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .map(|(g, _)| g.idx)
+    });
+
+    // columns
+    for p in placed {
+        let n = &snap.nodes[p.col.node];
+        let r = p.rect.translate(o);
+        let is_self = n.kind == NodeKind::Self_;
+        let edge = if is_self { kit::ACCENT } else { kit::MUTED };
+        painter.rect_stroke(r, 2.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let clip = painter.with_clip_rect(r);
+        let name_col = if is_self { kit::ACCENT } else { kit::TEXT };
+        clip.text(
+            r.min + vec2(8.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            &n.client,
+            body.clone(),
+            name_col,
+        );
+        let ident = format!(
+            "{}pid {}{}",
+            if is_self { "self \u{b7} " } else { "sibling \u{b7} " },
+            n.pid.map_or("?".into(), |p| p.to_string()),
+            n.version.as_deref().filter(|v| !v.is_empty()).map_or(String::new(), |v| format!(" \u{b7} v{v}")),
+        );
+        clip.text(
+            r.min + vec2(8.0, 4.0 + HEAD_H * 0.5),
+            egui::Align2::LEFT_TOP,
+            ident,
+            small.clone(),
+            kit::CAPTION,
+        );
+        painter.line_segment(
+            [r.min + vec2(0.0, HEAD_H), r.min + vec2(COL_W, HEAD_H)],
+            Stroke::new(1.0, kit::SEP),
+        );
+        if p.col.rows.is_empty() {
+            clip.text(
+                r.min + vec2(8.0, HEAD_H + ROW_H * 0.5),
+                egui::Align2::LEFT_CENTER,
+                "(no connected ports)",
+                small.clone(),
+                kit::MUTED,
+            );
+        }
+        for (i, row) in p.col.rows.iter().enumerate() {
+            let y = r.min.y + HEAD_H + (i as f32 + 0.5) * ROW_H;
+            let (x, al) = if row.is_out {
+                (r.max.x - 8.0, egui::Align2::RIGHT_CENTER)
+            } else {
+                (r.min.x + 8.0, egui::Align2::LEFT_CENTER)
+            };
+            clip.text(pos2(x, y), al, &row.short, mono.clone(), kit::TEXT);
+            let ax = if row.is_out { r.max.x } else { r.min.x };
+            painter.circle_filled(pos2(ax, y), ROW_H * 0.2, if is_self { kit::ACCENT } else { kit::MUTED });
+        }
+    }
+
+    // edges
+    for g in geos {
+        let hot = hover == Some(g.idx);
+        let col = if hot {
+            kit::ACCENT
+        } else if g.midi {
+            kit::MUTED
+        } else {
+            kit::AUTO
+        };
+        let w = if hot { 2.5 } else { 1.5 };
+        let stroke = Stroke::new(w, col);
+        match &g.geo {
+            Geo::Curve(c) => {
+                let c = c.map(|q| q + o);
+                if g.midi {
+                    for s in Shape::dashed_line(&bezier_points(&c, 24), stroke, 5.0, 3.5) {
+                        painter.add(s);
+                    }
+                } else {
+                    painter.add(Shape::CubicBezier(
+                        egui::epaint::CubicBezierShape::from_points_stroke(
+                            c,
+                            false,
+                            egui::Color32::TRANSPARENT,
+                            stroke,
+                        ),
+                    ));
+                }
+            }
+            Geo::Stub {
+                a,
+                b,
+                label,
+                label_left,
+            } => {
+                let (a, b) = (*a + o, *b + o);
+                painter.line_segment([a, b], Stroke::new(w, if hot { kit::ACCENT } else { kit::MUTED }));
+                let (al, dx) = if *label_left {
+                    (egui::Align2::RIGHT_CENTER, -3.0)
+                } else {
+                    (egui::Align2::LEFT_CENTER, 3.0)
+                };
+                painter.text(
+                    b + vec2(dx, 0.0),
+                    al,
+                    elide(label, 20),
+                    small.clone(),
+                    kit::MUTED,
+                );
+            }
+        }
+    }
+    if let Some(idx) = hover {
+        resp.on_hover_text_at_pointer(edge_tip(snap, idx));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! v301 pure pins (the UI-driving pins live in ui.rs tests, same commit).
+    use super::*;
+    use crate::igraph::{GraphEdge, GraphNode, GraphPort};
+
+    fn node(name: &str, kind: NodeKind, pid: u32) -> GraphNode {
+        GraphNode {
+            client: name.into(),
+            pid: Some(pid),
+            kind,
+            version: Some("0.1.0".into()),
+            backend: Some("jack".into()),
+        }
+    }
+    fn edge(sn: usize, ss: &str, dn: usize, ds: &str, kind: EdgeKind) -> GraphEdge {
+        GraphEdge {
+            src: GraphPort { node: sn, short: ss.into() },
+            dst: GraphPort { node: dn, short: ds.into() },
+            kind,
+        }
+    }
+
+    /// 0 self, 1 sibling, 2 external audio client, 3 external midi source.
+    pub(crate) fn mock_snapshot() -> GraphSnapshot {
+        GraphSnapshot {
+            nodes: vec![
+                node("slooper", NodeKind::Self_, 100),
+                node("slooper-115", NodeKind::Sibling, 200),
+                node("carla", NodeKind::External, 300),
+                node("kbd", NodeKind::External, 400),
+            ],
+            edges: vec![
+                edge(0, "out0", 1, "in0", EdgeKind::Audio),
+                edge(1, "out1", 0, "in3", EdgeKind::Audio),
+                edge(0, "out2", 2, "in_1", EdgeKind::Audio),
+                edge(1, "midi_out", 0, "midi_in", EdgeKind::Midi),
+                edge(3, "out", 1, "midi_in", EdgeKind::Midi),
+            ],
+            self_client: "slooper".into(),
+            taken_at_ms: 1_000,
+        }
+    }
+
+    /// The columns are slooper instances ONLY (externals are stub labels),
+    /// default = connected slots only, MIDI rows appear with the toggle.
+    #[test]
+    fn v301_igraph_columns_model() {
+        let snap = mock_snapshot();
+        let cols = columns(&snap, false, false);
+        assert_eq!(cols.len(), 2, "one column per slooper instance, none for externals");
+        assert_eq!(cols[0].node, 0, "Self first");
+        let names = |c: &Col| c.rows.iter().map(|r| r.short.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&cols[0]), ["in3", "out0", "out2"], "connected slots only, in<out order");
+        assert_eq!(names(&cols[1]), ["in0", "out1"]);
+        let with_midi = columns(&snap, true, false);
+        assert_eq!(names(&with_midi[0]), ["in3", "out0", "out2", "midi_in"]);
+        assert_eq!(names(&with_midi[1]), ["in0", "out1", "midi_in", "midi_out"]);
+        let all = columns(&snap, false, true);
+        assert_eq!(all[0].rows.len(), 2 * MAX_SLOTS, "all-slots reveals the fixed pool");
+        assert!(
+            all[0].rows.iter().position(|r| r.short == "in2").unwrap()
+                < all[0].rows.iter().position(|r| r.short == "in10").unwrap(),
+            "numeric, not lexical, order"
+        );
+        assert_eq!(peer_count(&snap), 1);
+    }
+
+    /// Edge geometry: curves anchor on the rows' outer edges at the row's
+    /// centre; an external wire is a stub with its own gutter + label.
+    #[test]
+    fn v301_igraph_layout_geometry_and_edges_anchor_on_rows() {
+        let snap = mock_snapshot();
+        let cols = columns(&snap, false, false);
+        let (placed, geos, size) = layout(&snap, cols.clone(), false);
+        assert_eq!(geos.len(), 3, "3 audio wires drawn (MIDI hidden)");
+        assert!(size.x > 2.0 * COL_W && size.y > HEAD_H);
+        let row_y = |p: &Placed, short: &str| {
+            let i = p.col.rows.iter().position(|r| r.short == short).unwrap();
+            p.rect.min.y + HEAD_H + (i as f32 + 0.5) * ROW_H
+        };
+        match &geos[0].geo {
+            Geo::Curve(c) => {
+                assert_eq!(c[0], pos2(placed[0].rect.max.x, row_y(&placed[0], "out0")));
+                assert_eq!(c[3], pos2(placed[1].rect.min.x, row_y(&placed[1], "in0")));
+            }
+            g => panic!("expected curve, got {g:?}"),
+        }
+        match &geos[2].geo {
+            Geo::Stub { a, b, label, label_left } => {
+                assert_eq!(a.x, placed[0].rect.max.x);
+                assert!(b.x > a.x && !label_left);
+                assert_eq!(label, "carla:in_1");
+            }
+            g => panic!("expected stub, got {g:?}"),
+        }
+        assert!(
+            placed[1].rect.min.x - placed[0].rect.max.x >= COL_GAP + EXT_W,
+            "the external gutter is reserved beside the column that owns the stub"
+        );
+        // MIDI toggle adds the MIDI wires (curve + inbound external stub)
+        let (_, with_midi, _) = layout(&snap, columns(&snap, true, false), true);
+        assert_eq!(with_midi.len(), 5);
+        assert_eq!(with_midi.iter().filter(|g| g.midi).count(), 2);
+        // Inbound external: label LEFT of its stub.
+        let inb = with_midi.iter().find(|g| matches!(&g.geo, Geo::Stub { label_left: true, .. }));
+        assert!(inb.is_some(), "external -> our input draws a left stub");
+    }
+
+    /// Hover: the nearest edge within the pick radius wins; the tooltip
+    /// names the FULL ports (ASCII arrow — arrows are tofu glyphs).
+    #[test]
+    fn v301_igraph_edge_hover_pick_and_tip() {
+        let snap = mock_snapshot();
+        let (_, geos, _) = layout(&snap, columns(&snap, false, false), false);
+        let Geo::Curve(c) = &geos[0].geo else { panic!() };
+        let mid = bezier_points(c, 2)[1];
+        assert!(edge_distance(&geos[0].geo, mid) < 0.01, "midpoint lies on the wire");
+        assert!(edge_distance(&geos[0].geo, mid + vec2(0.0, 80.0)) > ROW_H * 0.3);
+        assert_eq!(edge_tip(&snap, 0), "slooper:out0 -> slooper-115:in0");
+        assert_eq!(edge_tip(&snap, 3), "slooper-115:midi_out -> slooper:midi_in (MIDI)");
+        assert!(edge_tip(&snap, 0).is_ascii());
+    }
+
+    /// Honest states: the stale marker, the WASAPI-only degraded gate, and
+    /// the sibling list that never lists self (doc § 9.5 / § 10).
+    #[test]
+    fn v301_igraph_honest_state_rules() {
+        let (t, stale) = age_label(1_000, 1_800);
+        assert!(!stale && t.contains("0.8 s"), "{t}");
+        let (t, stale) = age_label(1_000, 1_000 + STALE_AFTER_MS);
+        assert!(stale && t.starts_with("STALE"), "{t}");
+        // gated on the ACTIVE BACKEND, never the OS alone (doc § 10).
+        assert_eq!(graph_mode(true, BackendKind::Wasapi), GraphMode::NoGraph);
+        assert_eq!(graph_mode(true, BackendKind::Jack), GraphMode::Live, "native JACK on Windows");
+        assert_eq!(graph_mode(false, BackendKind::Wasapi), GraphMode::Live, "Linux never degrades");
+        assert_eq!(graph_mode(false, BackendKind::Jack), GraphMode::Live);
+        let ent = |pid| crate::instances::InstanceEntry {
+            pid,
+            name: None,
+            backend: "wasapi".into(),
+            version: "0.1".into(),
+            started_at_ms: 1,
+        };
+        let peers = degraded_peers(vec![ent(5), ent(6)], 5);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].pid, 6, "self is never its own sibling");
+        assert_eq!(elide("short", 20), "short");
+        assert_eq!(elide("a-very-long-external-client-name:in_1", 10).chars().count(), 10);
+        assert!(elide("a-very-long-external-client-name", 10).ends_with('\u{2026}'));
+    }
+
+    /// Law 8 (doctrine): every tone the window paints with is an EXISTING
+    /// kit token and clears 3:1 against BOTH the canvas and the panel.
+    /// (No new tones are introduced — measured ratios in the assert text.)
+    #[test]
+    fn v301_igraph_tones_clear_the_3_to_1_floor() {
+        let lin = |c: u8| {
+            let c = c as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let lum = |c: egui::Color32| 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
+        let ratio = |a: egui::Color32, b: egui::Color32| {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        };
+        let panel = egui::Context::default().global_style().visuals.panel_fill;
+        for (name, c) in [
+            ("ACCENT", kit::ACCENT),
+            ("AUTO", kit::AUTO),
+            ("MUTED", kit::MUTED),
+            ("CAPTION", kit::CAPTION),
+            ("TEXT", kit::TEXT),
+            ("WARN", kit::WARN),
+        ] {
+            let (rc, rp) = (ratio(c, kit::KIT_BG), ratio(c, panel));
+            assert!(rc >= 3.0, "{name} vs canvas {rc:.2}:1 < 3:1");
+            assert!(rp >= 3.0, "{name} vs panel {rp:.2}:1 < 3:1");
+        }
+    }
+
+    /// Completeness audit (v54/v72 echo-inventory lineage): every
+    /// interactive affordance of the window writes `app.status`, every
+    /// control carries hover text, the open/close seam arms/disarms the
+    /// manager (Law 8.1), the title-bar X routes through the seam, and no
+    /// new colour literal / track-slot label sneaks in.
+    #[test]
+    fn v301_igraph_completeness_audit() {
+        let src = include_str!("igraph_view.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        let code: String = prod
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // every .clicked()/.changed() block echoes
+        let mut n = 0;
+        for key in [".clicked()", ".changed()"] {
+            let mut from = 0;
+            while let Some(i) = code[from..].find(key) {
+                let at = from + i + key.len();
+                from = at;
+                let blk_end = (at + 700).min(code.len());
+                let blk = &code[at..blk_end];
+                let end = blk.find("\n            }\n").map_or(blk.len(), |e| e + 1);
+                assert!(
+                    blk[..end].contains("app.status ="),
+                    "affordance at {key} has no status echo: {}",
+                    &blk[..end.min(120)]
+                );
+                n += 1;
+            }
+        }
+        assert!(n >= 3, "scan broke: only {n} affordances found (Refresh + 2 toggles)");
+        assert_eq!(code.matches(".on_hover_text(").count(), 4, "3 controls + the snapshot-age label carry hover text");
+        // Law 8.1 seam: both directions of the watch command, one place
+        let on = concat!("self.backend.cmd(Cmd::", "SetGraphWatch(open));");
+        assert_eq!(code.matches(on).count(), 1, "the ONE seam arms/disarms the manager");
+        let x = concat!("if !open {\n        app.", "set_igraph_open(false);");
+        assert!(code.contains(x), "the window X routes through the seam");
+        assert!(code.contains(concat!("Cmd::", "GraphRead")), "Refresh asks for a read");
+        // no forked chrome: zero colour literals in this file
+        assert!(!code.contains(concat!("Color32::", "from_")), "kit tokens only (doctrine laws 6/7)");
+        // Law 6.4: never label a slot as a track
+        assert!(!code.to_lowercase().contains("in3 = track"), "slots are never labelled as tracks");
+        assert!(LEGEND.contains("capture pool") && LEGEND.contains("route it to master"));
+        // glyph law: every painted non-ASCII char is proven-covered
+        for ch in LEGEND.chars().chain(NO_GRAPH_COPY.chars()) {
+            assert!(ch.is_ascii() || ['\u{b7}', '\u{2014}', '\u{2026}'].contains(&ch), "tofu risk {ch:?}");
+        }
+    }
+}
