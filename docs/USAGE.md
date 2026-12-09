@@ -521,7 +521,8 @@ new asset:
   live synth, and goes silent the moment you release (or stop the
   playback preview) — no stuck notes, ever.
 - The toolbar carries **−bar / +bar** (pattern length), **quantize** (snap
-  every note onto the quantize grid), **▶ preview**, **clear**, and
+  every note start onto the NEAREST quantize grid line — ties round up — and
+  each length to the nearest step, never below one step), **▶ preview**, **clear**, and
   **save**. The status shows `notes · bars · bpm` — the tempo **is** the
   metronome's; change the bpm up top and the roll follows.
 - **save** on a fresh pattern writes `roll.mid` (unique name) into the
