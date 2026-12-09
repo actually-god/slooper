@@ -44857,6 +44857,61 @@ mod tests {
         btn(p, egui::PointerButton::Primary, down)
     }
 
+    /// v303: the roll's quantize BUTTON snaps each note to the NEAREST grid
+    /// line (was floor) - exact ticks on both sides of the midpoint, status
+    /// echo + bar round-up unchanged.
+    #[test]
+    fn v303_roll_quantize_button_snaps_to_nearest() {
+        let mut app = headless_app("rollqznearest");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let _canvas = open_roll_headless(&mut app, &ctx);
+        let step = (PPQ as u32 * 4 / SUBDIVISIONS[app.q_sub].0.max(1)).max(1);
+        assert!(step >= 4, "grid step {step}");
+        let half = step / 2;
+        // below / above / exactly-on the midpoint, plus length cases.
+        let cases = [
+            (half - 1, step + 1, 0, step),
+            (half + 1, step + half - 1, step, step),
+            (half, step + half, step, 2 * step),
+            (7 * step + half + 1, 3 * step, 8 * step, 3 * step),
+        ];
+        {
+            let roll = app.piano_roll.as_mut().unwrap();
+            roll.pat.notes.clear();
+            for (i, &(s, l, _, _)) in cases.iter().enumerate() {
+                roll.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note: 60 + i as u8,
+                    vel: 100,
+                    press: 0,
+                    start: s,
+                    len: l,
+                    bend: None,
+                });
+            }
+        }
+        let q = galley_at_last(&mut app, &ctx, "quantize")
+            .expect("quantize button")
+            .center();
+        frame(&mut app, &ctx, vec![moved(q), btn_btn(q, true)]);
+        frame(&mut app, &ctx, vec![btn_btn(q, false)]);
+        assert!(
+            app.status.contains("quantized 4 note(s)"),
+            "{}",
+            app.status
+        );
+        let roll = app.piano_roll.as_ref().unwrap();
+        for (n, &(s, l, es, el)) in roll.pat.notes.iter().zip(cases.iter()) {
+            assert_eq!((n.start, n.len), (es, el), "start {s} len {l} step {step}");
+        }
+        // Length contract unchanged: the roll's v37 R3 rule ends the pattern
+        // at the LAST note's tail once `changed` lands (the bar round-up of
+        // quantize_grid itself is pinned in midipat::tests::v303_*).
+        let end = roll.pat.notes.iter().map(|n| n.start + n.len).max().unwrap();
+        assert_eq!(roll.pat.len_ticks, end);
+    }
+
     #[test]
     fn piano_roll_save_writes_asset_and_clip() {
         let mut app = headless_app("rollsave");
