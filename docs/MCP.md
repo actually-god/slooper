@@ -156,6 +156,8 @@ No arguments.
 #### `settings.set`
 *write.* Write one setting: validated (serde + ranges/enums), applied LIVE through the GUI's own setter seams when the field is hot-appliable, or persisted for the next start when it is not (requires_restart=true is then surfaced here and in settings.list). Echoes the observed post-change state. Unknown fields and bad values are refused with nothing changed.
 
+`ui_theme` (v302, LIVE): the active custom-theme id. `settings.list` shows its `choices` — `builtin` plus every theme discovered in the themes folder; an unknown id is refused (`out_of_range`). `theme` (`dark`/`light`) keeps meaning "built-in variant" and is unchanged.
+
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `name` | string | yes | setting name from settings.list |
