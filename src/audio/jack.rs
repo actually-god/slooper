@@ -22,6 +22,10 @@ use super::rt_recovery;
 
 pub const CLIENT_NAME: &str = "slooper";
 const MIDI_PORT_SHORT: &str = "midi_in";
+/// v298 (IGRAPH-1, Law 8.2): the graph read is capped at one per second
+/// while the window is open — a registration storm must not turn into an
+/// IPC flood (the v224 coalescing spirit).
+const GRAPH_READ_INTERVAL_MS: u64 = 1000;
 
 // one bundle per RT thread: command/event channels, master gain, transport
 // mirrors and the v39 meter taps — every handle `run` owns for its lifetime.
@@ -136,6 +140,9 @@ pub fn run(
         liveness,
         server_dead,
         ports_dirty,
+        graph_watch: false,
+        graph_due: false,
+        last_graph_ms: 0,
         desired: None,
         loss: rt_recovery::JackLoss::new(0),
         t0: std::time::Instant::now(),
@@ -283,12 +290,283 @@ fn bring_up(
     // BEFORE activate so a death racing activation can only set it after.
     server_dead.store(false, Ordering::SeqCst);
     match client.activate_async(notif, proc) {
-        Ok(a) => Ok(a),
+        Ok(a) => {
+            // v298 (IGRAPH-1, Laws 5.2/5.4): announce this instance to its
+            // siblings — registry file + startup sweep + server-side
+            // marker. ONE call site for first boot AND every v118 rebuild.
+            announce_identity(a.as_client());
+            Ok(a)
+        }
         Err(e) => Err(BringUpErr::Setup(format!(
             "failed to activate JACK client: {}",
             describe_err(e)
         ))),
     }
+}
+
+/// v298 (IGRAPH-1): registry write + dead-entry sweep + the server-side
+/// JACK marker, once per client activation. The registry carries the
+/// ASSIGNED name (post-rename — Law 5.1/5.2); the marker is the identity
+/// a sibling on ANOTHER user's data dir can still see (Law 5.4).
+fn announce_identity(client: &Client) {
+    #[cfg(unix)]
+    let started = crate::instances::self_start_ms().unwrap_or_else(crate::instances::now_ms);
+    #[cfg(not(unix))]
+    let started = crate::instances::now_ms();
+    let entry = crate::instances::InstanceEntry {
+        pid: std::process::id(),
+        name: Some(client.name().to_string()),
+        backend: "jack".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        started_at_ms: started,
+    };
+    let dir = crate::instances::instances_dir();
+    if let Err(e) = crate::instances::write_entry(&dir, &entry) {
+        eprintln!("[slooper] instance registry write failed: {e}");
+    }
+    // Law 5.2: sweep dead entries at startup (and after every rebuild).
+    crate::instances::sweep(&dir);
+    set_instance_marker(client);
+}
+
+/// v298 (Law 5.4): stamp the client-uuid property
+/// `https://slooper.app/ns#instance` = "pid=<pid>;v=<version>". All calls
+/// are jack-sys whitelist entries (design spike 4); failures log and move
+/// on — the marker is the SECOND identity, the registry is primary.
+fn set_instance_marker(client: &Client) {
+    use std::ffi::CString;
+    let value = format!(
+        "pid={};v={}",
+        std::process::id(),
+        env!("CARGO_PKG_VERSION")
+    );
+    let (Ok(key), Ok(val)) = (
+        CString::new(crate::igraph::MARKER_KEY),
+        CString::new(value),
+    ) else {
+        return;
+    };
+    let raw = unsafe { j::jack_client_get_uuid(client.raw()) };
+    if raw.is_null() {
+        eprintln!("[slooper] instance marker: server gave no client uuid");
+        return;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { j::jack_free(raw as *mut _) };
+    let Ok(cs) = CString::new(text) else {
+        return;
+    };
+    let mut uuid: j::jack_uuid_t = 0;
+    if unsafe { j::jack_uuid_parse(cs.as_ptr(), &mut uuid) } != 0 {
+        eprintln!("[slooper] instance marker: uuid parse failed");
+        return;
+    }
+    let rc = unsafe {
+        j::jack_set_property(
+            client.raw(),
+            uuid,
+            key.as_ptr(),
+            val.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        eprintln!("[slooper] instance marker: set_property rc={rc}");
+    }
+}
+
+/// v298 (Law 5.4): read ANOTHER client's marker value. None when the
+/// client is gone, has no uuid, or carries no marker (rc=-1 — the exact
+/// spike-4 behavior for foreign clients).
+fn read_marker_raw(client: &Client, name: &str) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    let cname = CString::new(name).ok()?;
+    let raw = unsafe { j::jack_get_uuid_for_client_name(client.raw(), cname.as_ptr()) };
+    if raw.is_null() {
+        return None;
+    }
+    let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+    unsafe { j::jack_free(raw as *mut _) };
+    let cs = CString::new(text).ok()?;
+    let mut uuid: j::jack_uuid_t = 0;
+    if unsafe { j::jack_uuid_parse(cs.as_ptr(), &mut uuid) } != 0 {
+        return None;
+    }
+    let mut value: *mut std::os::raw::c_char = std::ptr::null_mut();
+    let mut typ: *mut std::os::raw::c_char = std::ptr::null_mut();
+    let key = CString::new(crate::igraph::MARKER_KEY).ok()?;
+    let rc = unsafe { j::jack_get_property(uuid, key.as_ptr(), &mut value, &mut typ) };
+    if rc != 0 || value.is_null() {
+        return None;
+    }
+    let out = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+    unsafe {
+        j::jack_free(value as *mut _);
+        if !typ.is_null() {
+            j::jack_free(typ as *mut _);
+        }
+    }
+    Some(out)
+}
+
+/// v298 (IGRAPH-1): the ports of ONE slooper client, with flags/type/
+/// connections (Law 6.1: `port_by_name` + `get_connections` work on
+/// REMOTE ports — design spike 1, re-verified by the v298 e2e pin).
+fn observe_client(
+    client: &Client,
+    name: &str,
+    grouped: &std::collections::HashMap<String, Vec<String>>,
+    pid: Option<u32>,
+    version: Option<String>,
+    backend: Option<String>,
+) -> crate::igraph::ObsClient {
+    let mut ports = Vec::new();
+    for full in grouped.get(name).into_iter().flatten() {
+        let Some(p) = client.port_by_name(full) else {
+            continue; // raced away between enumeration and lookup
+        };
+        let is_output = p.flags().contains(PortFlags::IS_OUTPUT);
+        let midi = p.port_type().is_ok_and(|t| t == "midi");
+        let short = p.name().unwrap_or_else(|_| full.to_string());
+        let conns = p.get_connections();
+        ports.push(crate::igraph::ObsPort {
+            short,
+            is_output,
+            midi,
+            conns,
+        });
+    }
+    crate::igraph::ObsClient {
+        name: name.to_string(),
+        pid,
+        version,
+        backend,
+        ports,
+    }
+}
+
+/// v298 (IGRAPH-1): one whole graph read — the reader half of
+/// docs/INTER-INSTANCE.md § 7. MANAGER THREAD ONLY (Law 8.4): every call
+/// here is server IPC or a file read; the RT thread never sees this
+/// feature. Built entirely from existing primitives (no new FFI, no
+/// vendoring — design § 7): `Client::ports` + `port_by_name` +
+/// `Port::get_connections` + the jack-sys whitelist marker/uuid calls.
+fn observe_graph(client: &Client) -> crate::igraph::ObsGraph {
+    use crate::igraph::split_endpoint;
+    let self_name = client.name().to_string();
+    // Law 5.2/5.3: sweep dead registry entries at every registry read.
+    let mut by_name: std::collections::HashMap<String, crate::instances::InstanceEntry> =
+        std::collections::HashMap::new();
+    for e in crate::instances::sweep(&crate::instances::instances_dir()) {
+        if let Some(n) = e.name.clone() {
+            by_name.entry(n).or_insert(e);
+        }
+    }
+    // One enumeration of every port on the server (single IPC), grouped
+    // by client. Full names are "client:port" in the server's separator.
+    let mut grouped: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for full in client.ports(None, None, PortFlags::empty()) {
+        if let Some((c, _)) = split_endpoint(&full) {
+            grouped.entry(c.to_string()).or_default().push(full);
+        }
+    }
+    let hidden = hidden_clients_cached();
+    let is_hidden =
+        |c: &str| hidden.as_ref().is_some_and(|s| s.contains(c));
+    // Identity (Law 5.4): registry name match OR the server-side marker.
+    // Marker checks run ONLY for slooper-named candidates the registry did
+    // not match (cost budget § 7); a name-lookalike failing both checks is
+    // never a node candidate — it can only appear as an edge endpoint
+    // (Law 5.6, the "sloppertv" case).
+    let mut names: Vec<&String> = grouped.keys().collect();
+    names.sort();
+    let mut clients = Vec::new();
+    for name in names {
+        if name == &self_name {
+            clients.push(observe_client(
+                client,
+                name,
+                &grouped,
+                Some(std::process::id()),
+                Some(env!("CARGO_PKG_VERSION").to_string()),
+                Some("jack".to_string()),
+            ));
+            continue;
+        }
+        if is_hidden(name) {
+            continue; // Law 6.2 (the builder re-checks; cheap here)
+        }
+        if let Some(e) = by_name.get(name) {
+            clients.push(observe_client(
+                client,
+                name,
+                &grouped,
+                Some(e.pid),
+                Some(e.version.clone()),
+                Some(e.backend.clone()),
+            ));
+            continue;
+        }
+        if name.starts_with(CLIENT_NAME) {
+            if let Some(raw) = read_marker_raw(client, name) {
+                let (pid, ver) = crate::igraph::parse_marker(&raw)
+                    .map(|(p, v)| (Some(p), Some(v)))
+                    .unwrap_or((None, None));
+                clients.push(observe_client(
+                    client,
+                    name,
+                    &grouped,
+                    pid,
+                    ver,
+                    Some("jack".to_string()),
+                ));
+            }
+        }
+    }
+    // External pids (weak symbol — absent on servers that do not export
+    // it): one query per distinct external client name seen in connections.
+    let known: std::collections::HashSet<&str> =
+        clients.iter().map(|c| c.name.as_str()).collect();
+    let mut externals: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for c in &clients {
+        for p in &c.ports {
+            for conn in &p.conns {
+                if let Some((c2, _)) = split_endpoint(conn) {
+                    if !known.contains(c2) && !is_hidden(c2) {
+                        externals.insert(c2.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut external_pids = std::collections::HashMap::new();
+    for name in &externals {
+        if let Ok(cn) = std::ffi::CString::new(name.clone()) {
+            if let Some(pid) = unsafe { j::jack_get_client_pid(cn.as_ptr()) } {
+                if pid > 0 {
+                    external_pids.insert(name.clone(), pid as u32);
+                }
+            }
+        }
+    }
+    crate::igraph::ObsGraph {
+        self_client: self_name,
+        clients,
+        hidden,
+        external_pids,
+        taken_at_ms: crate::instances::now_ms(),
+    }
+}
+
+/// v298 (Law 6.5 transport): read the graph and push it to the GUI.
+/// Called from the manager thread only (idle tick / watch / Refresh).
+fn read_graph(client: &Client, tx: &EvtTx) {
+    let obs = observe_graph(client);
+    let snap = crate::igraph::build_snapshot(&obs);
+    let _ = tx.send(Evt::Graph(snap));
 }
 
 /// Tell the GUI the client is live: status log, `Evt::Ready` (name + rate —
@@ -632,6 +910,13 @@ struct JackSession {
     server_dead: Arc<AtomicBool>,
     // v224: registration-storm slot (see run() and the idle drain).
     ports_dirty: Arc<AtomicBool>,
+    // v298 (IGRAPH-1): routing-graph window watch (Laws 8.1/8.2).
+    // `graph_watch` = the window is open; `graph_due` forces the next
+    // tick's read (opened / Refresh button); `last_graph_ms` is the
+    // 1 s-cap clock (session-origin ms, same as every *_ms field).
+    graph_watch: bool,
+    graph_due: bool,
+    last_graph_ms: u64,
     loss: rt_recovery::JackLoss,
     desired: Option<Patch>,
     t0: std::time::Instant,
@@ -736,6 +1021,21 @@ impl ManagerBackend for JackSession {
             .as_ref()
             .is_some_and(|c| is_self_output_port(c.as_client().name(), name))
     }
+    /// v298 (Laws 8.1/8.2): the graph window opened/closed. Opening
+    /// forces the first read on the next idle tick ("immediate");
+    /// closing stops ALL graph reads.
+    fn set_graph_watch(&mut self, on: bool, _tx: &EvtTx) {
+        self.graph_watch = on;
+        if on {
+            self.graph_due = true;
+        }
+    }
+    /// v298: the window's Refresh button — read now (no-op while closed).
+    fn graph_read(&mut self, _tx: &EvtTx) {
+        if self.graph_watch {
+            self.graph_due = true;
+        }
+    }
     fn refresh(&mut self, tx: &EvtTx) {
         // Dead-safe (v118): while the server is gone there is nothing to
         // enumerate; the live list returns with `announce_live` after a
@@ -820,6 +1120,9 @@ impl ManagerBackend for JackSession {
                     client,
                     midi_sources,
                     ports_dirty,
+                    graph_watch,
+                    graph_due,
+                    last_graph_ms,
                     ..
                 } = self;
                 if let Some(c) = client.as_ref() {
@@ -831,8 +1134,24 @@ impl ManagerBackend for JackSession {
                     // skipped and that is the documented safe contract.
                     // The enumerate + hidden-clients (pactl/pw-cli) work
                     // therefore runs HERE, on the manager thread.
-                    if ports_dirty.swap(false, Ordering::Relaxed) {
+                    let drained = ports_dirty.swap(false, Ordering::Relaxed);
+                    if drained {
                         send_ports(c.as_client(), tx);
+                    }
+                    // v298 (Law 8.2): while the graph window is open, read
+                    // at most once per second. Triggers: the first read
+                    // after opening (graph_due), a registration drain, the
+                    // 1 s safety net, or the Refresh button (graph_due).
+                    // Closed window = zero reads (Law 8.1).
+                    if *graph_watch {
+                        let due = *graph_due
+                            || drained
+                            || now.saturating_sub(*last_graph_ms) >= GRAPH_READ_INTERVAL_MS;
+                        if due {
+                            *graph_due = false;
+                            *last_graph_ms = now;
+                            read_graph(c.as_client(), tx);
+                        }
                     }
                 }
                 return;

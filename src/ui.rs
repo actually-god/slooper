@@ -2032,6 +2032,10 @@ pub struct App {
     sample_rate: u32,
     avail_in: Vec<PortInfo>,
     avail_out: Vec<PortInfo>,
+    /// v298 (IGRAPH-1): the latest inter-instance routing-graph snapshot
+    /// (docs/INTER-INSTANCE.md § 6), mirrored from `Evt::Graph` while the
+    /// graph window is open (IGRAPH-2 renders it). None = never read yet.
+    igraph: Option<crate::igraph::GraphSnapshot>,
     sel_in: HashSet<String>,
     /// Selected outputs with their stereo routing (bit 0 = L, bit 1 = R);
     /// absent / 0 = not selected.
@@ -3341,6 +3345,7 @@ impl App {
             sample_rate: 0,
             avail_in: Vec::new(),
             avail_out: Vec::new(),
+            igraph: None,
             sel_in,
             sel_out,
             applied: None,
@@ -23926,6 +23931,12 @@ impl App {
             Evt::Ports { ins, outs } => {
                 self.avail_in = ins;
                 self.avail_out = outs;
+            }
+            Evt::Graph(snap) => {
+                // v298 (IGRAPH-1, Law 6.5): the routing-graph window's data
+                // source. The window itself is IGRAPH-2's; this is the
+                // transport half landing in the App mirror.
+                self.igraph = Some(snap);
             }
             Evt::Applied { ins, outs } => {
                 // v25: the fixed top-bar readout below already shows this
