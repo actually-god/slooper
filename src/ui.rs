@@ -53620,7 +53620,7 @@ mod tests {
         // A frame runs the apply seam: the theme's spacing reaches the Style.
         theme_frame(&mut app, &ctx);
         assert!(
-            (*ctx.global_style()).spacing.item_spacing.x > 9.0,
+            ctx.global_style().spacing.item_spacing.x > 9.0,
             "the theme's spacing applied"
         );
         theme_sandbox_restore(dir, saved);
@@ -53641,7 +53641,7 @@ mod tests {
         app.ui_theme = "flat".to_string();
         theme_frame(&mut app, &ctx);
         assert!(
-            (*ctx.global_style()).spacing.item_spacing.x > 9.0,
+            ctx.global_style().spacing.item_spacing.x > 9.0,
             "flat applied before the switch"
         );
         // Open the picker (the ONE open) and choose built-in.
@@ -53660,7 +53660,7 @@ mod tests {
         assert!(cfg_txt.contains("\"ui_theme\": \"\""), "empty id persists: {cfg_txt}");
         theme_frame(&mut app, &ctx);
         assert!(
-            (*ctx.global_style()).spacing.item_spacing.x < 9.0,
+            ctx.global_style().spacing.item_spacing.x < 9.0,
             "built-in spacing restored"
         );
         theme_sandbox_restore(dir, saved);
