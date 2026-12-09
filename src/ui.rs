@@ -10539,6 +10539,43 @@ impl App {
         raised
     }
 
+    /// v297 (card t_3ae5cef9, AC-3): tracks whose hosted instrument has its
+    /// OWN bend-range control (`StageEntry::bend_range_limit`) that is
+    /// SHALLOWER than what the drawn curve demands. The curve can never be
+    /// reached there (the plugin wheel walls at its own full scale), so the
+    /// editor echoes it instead of silently playing the wrong note.
+    /// Returns (track, plugin limit) for the first such track.
+    fn curve_demand_over_plugin_limit(
+        &self,
+        pat: &Pattern,
+        asset: Option<u32>,
+    ) -> Option<(usize, u8)> {
+        let demand = pat.curve_demand_st();
+        let a = asset.filter(|_| demand > 0)?;
+        for t in 0..self.arr.tracks.len().min(self.n_tracks) {
+            let uses = self.arr.tracks[t]
+                .lanes
+                .iter()
+                .any(|l| l.clips.iter().any(|c| c.asset == a));
+            if !uses {
+                continue;
+            }
+            if let Some(crate::audio::SynthHandle::Vst(e)) = self
+                .track_synth_inst
+                .get(t)
+                .and_then(|s| s.as_ref())
+                .map(Arc::as_ref)
+            {
+                if let Some(lim) = e.bend_range_limit() {
+                    if demand > lim {
+                        return Some((t, lim));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Land a loaded synth binding: retire this track's editor (the
     /// engine may drop the old plugin the moment the command lands, and
     /// the editor thread must not outlive the AEffect it drives), then
@@ -15529,13 +15566,22 @@ impl App {
             // track bend range (bump-only) and the echo says so. This is
             // the editor->demand->RPN0 chain the ~8 st wall report lacked.
             let raised = self.raise_bend_range_for_curve_demand(&roll.pat, roll.edit_asset);
-            let suffix = match raised.first() {
+            let mut suffix = match raised.first() {
                 Some(&(t, r)) => format!(
                     " \u{b7} bend range raised to {r} st (auto for curve, track {})",
                     t + 1
                 ),
                 None => String::new(),
             };
+            // v297 (AC-3): the plugin's own bend-range control may top out
+            // below the curve's depth — say so rather than detune silently.
+            if let Some((t, lim)) = self.curve_demand_over_plugin_limit(&roll.pat, roll.edit_asset)
+            {
+                suffix.push_str(&format!(
+                    " \u{b7} track {}'s plugin bends at most {lim} st - deeper curve points wall there",
+                    t + 1
+                ));
+            }
             self.status = format!("{e}{suffix} \u{b7} {}", self.status);
         }
         // v38 R4: STOP is a first-class state now — the button, SPACE and
