@@ -1132,6 +1132,82 @@ pub fn no_theme_env() -> bool {
         .unwrap_or(false)
 }
 
+// ---------------------------------------------------------------------------
+// Active-theme read side (THEME-3, card t_fdd2a34f): the installed theme's
+// T2 surface flags + `suggest.windows` + identity. Same writer rule as
+// `kit::active_palette` — painters READ, only [`ThemeState::sync`] WRITES —
+// so with no theme every reader answers the built-in default (law 9: the
+// compiled-in look stays byte-identical). Surfaces resolve into
+// [`Resolved::surfaces`] but no painter consumed them until this seam;
+// `suggest.windows` stays EXPLICIT-apply only (design § 3.2: a theme never
+// rearranges windows by itself).
+// ---------------------------------------------------------------------------
+
+/// The installed theme's identity + the two read-side maps the UI consumes.
+#[derive(Clone)]
+pub struct ActiveTheme {
+    pub id: String,
+    pub base: Base,
+    pub surfaces: BTreeMap<&'static str, SurfaceValue>,
+    pub windows: BTreeMap<&'static str, bool>,
+}
+
+thread_local! {
+    static ACTIVE_THEME: std::cell::RefCell<Option<ActiveTheme>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install (`Some`) or clear (`None`) the active theme read side. Called by
+/// the apply seam ([`ThemeState::sync`]) only.
+pub(crate) fn set_active_theme(t: Option<ActiveTheme>) {
+    ACTIVE_THEME.with(|a| *a.borrow_mut() = t);
+}
+
+/// The installed theme's id (None = built-in / `SLOOPER_NO_THEME`).
+pub fn active_id() -> Option<String> {
+    ACTIVE_THEME.with(|a| a.borrow().as_ref().map(|t| t.id.clone()))
+}
+
+/// The installed theme's effective base variant — the Settings combo shows it
+/// disabled while a theme is active (design D4: the user's `theme` config
+/// value is never overwritten, so deselecting restores it).
+pub fn active_base() -> Option<Base> {
+    ACTIVE_THEME.with(|a| a.borrow().as_ref().map(|t| t.base))
+}
+
+/// A T2 surface bool; `default` IS the built-in behavior (shown).
+pub fn surface_bool(key: &str, default: bool) -> bool {
+    ACTIVE_THEME.with(|a| match a.borrow().as_ref() {
+        Some(t) => match t.surfaces.get(key) {
+            Some(SurfaceValue::Bool(b)) => *b,
+            _ => default,
+        },
+        None => default,
+    })
+}
+
+/// A T2 surface enum value as the theme wrote it (None = unset → built-in).
+pub fn surface_str(key: &str) -> Option<String> {
+    ACTIVE_THEME.with(|a| match a.borrow().as_ref() {
+        Some(t) => match t.surfaces.get(key) {
+            Some(SurfaceValue::Str(s)) => Some(s.clone()),
+            _ => None,
+        },
+        None => None,
+    })
+}
+
+/// The active theme's `suggest.windows` flags — the Settings apply button is
+/// the ONE consumer (explicit apply, design § 3.2).
+pub fn active_windows() -> BTreeMap<&'static str, bool> {
+    ACTIVE_THEME.with(|a| {
+        a.borrow()
+            .as_ref()
+            .map(|t| t.windows.clone())
+            .unwrap_or_default()
+    })
+}
+
 #[derive(Default)]
 pub struct ThemeState {
     key: Option<(bool, String, u64)>,
@@ -1165,6 +1241,7 @@ impl ThemeState {
         }
         self.key = Some(key);
         if builtin {
+            set_active_theme(None);
             if self.applied.take().is_some() {
                 if let Some(base) = self.base.take() {
                     ctx.set_global_style(base);
@@ -1189,12 +1266,19 @@ impl ThemeState {
                     crate::kit::palette_from_chrome(&theme.chrome),
                     theme.chrome.keys().copied().collect(),
                 )));
+                set_active_theme(Some(ActiveTheme {
+                    id: theme.id.clone(),
+                    base: theme.base,
+                    surfaces: theme.surfaces.clone(),
+                    windows: theme.windows.clone(),
+                }));
                 self.applied = Some(id.to_string());
                 None
             }
             Some(e) => {
                 // Rejected/missing active theme: built-in base, config id
                 // KEPT, stated message (design D5 + failure row 13).
+                set_active_theme(None);
                 if self.applied.take().is_some() {
                     if let Some(base) = self.base.take() {
                         ctx.set_global_style(base);
@@ -1209,6 +1293,7 @@ impl ThemeState {
                 ))
             }
             None => {
+                set_active_theme(None);
                 if self.applied.take().is_some() {
                     if let Some(base) = self.base.take() {
                         ctx.set_global_style(base);
