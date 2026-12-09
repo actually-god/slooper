@@ -1139,14 +1139,19 @@ impl ManagerBackend for JackSession {
                         send_ports(c.as_client(), tx);
                     }
                     // v298 (Law 8.2): while the graph window is open, read
-                    // at most once per second. Triggers: the first read
-                    // after opening (graph_due), a registration drain, the
-                    // 1 s safety net, or the Refresh button (graph_due).
-                    // Closed window = zero reads (Law 8.1).
+                    // at most once per second — a registration drain does
+                    // NOT bypass the cap (the next <= 1 s read carries it,
+                    // latest-wins). Only a forced read (window opened /
+                    // Refresh button) fires immediately. Closed window =
+                    // zero reads (Law 8.1). Pure rule: igraph::graph_read_due.
                     if *graph_watch {
-                        let due = *graph_due
-                            || drained
-                            || now.saturating_sub(*last_graph_ms) >= GRAPH_READ_INTERVAL_MS;
+                        let due = crate::igraph::graph_read_due(
+                            *graph_watch,
+                            *graph_due,
+                            now,
+                            *last_graph_ms,
+                            GRAPH_READ_INTERVAL_MS,
+                        );
                         if due {
                             *graph_due = false;
                             *last_graph_ms = now;

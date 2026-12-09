@@ -186,6 +186,26 @@ pub fn parse_marker(value: &str) -> Option<(u32, String)> {
 
 type EdgeKey = (String, String, String, String);
 
+/// Laws 8.1/8.2 as ONE pure decision (so the pins prove the cadence
+/// without a server): should the manager read the graph on this idle
+/// tick? Closed window → never (zero reads, Law 8.1). Open → on a FORCED
+/// read (window just opened / Refresh button — user-paced) or once
+/// `interval_ms` has elapsed since the last read. The cap is hard: a
+/// registration storm (`ports_dirty` drains, v224) never reads faster
+/// than the interval — the drain is subsumed by the next ≤ 1 s read,
+/// which rebuilds the whole graph anyway (latest-wins, the v224
+/// coalescing law). The interval doubles as the safety net for servers
+/// whose third-party link notifications are unverified (JACK2).
+pub fn graph_read_due(
+    watching: bool,
+    forced: bool,
+    now_ms: u64,
+    last_ms: u64,
+    interval_ms: u64,
+) -> bool {
+    watching && (forced || now_ms.saturating_sub(last_ms) >= interval_ms)
+}
+
 /// Build the whole snapshot from one observation (fixture lists in,
 /// snapshot out — no server, no IO, no jack vocabulary).
 pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
@@ -292,7 +312,6 @@ pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
     }
     externals.sort();
     for name in &externals {
-        let idx = nodes.len();
         nodes.push(GraphNode {
             client: name.clone(),
             pid: obs.external_pids.get(name).copied(),
@@ -747,5 +766,143 @@ mod tests {
         assert_eq!(split_endpoint("nosep"), None, "malformed: skipped, never guessed");
         assert_eq!(split_endpoint(":out0"), None);
         assert_eq!(split_endpoint("slooper:"), None);
+    }
+
+    /// R12 / Laws 8.1+8.2: the cadence decision, exhaustively.
+    #[test]
+    fn v298_igraph_watch_gating_cadence() {
+        const I: u64 = 1000;
+        // Law 8.1: closed window = zero reads, no matter what.
+        assert!(!graph_read_due(false, false, 10_000, 0, I));
+        assert!(!graph_read_due(false, true, 10_000, 0, I), "even a forced read");
+        // Open + forced (window just opened / Refresh): immediate.
+        assert!(graph_read_due(true, true, 5, 5, I));
+        // Open, not forced: held under the interval (the 1 s cap)...
+        assert!(!graph_read_due(true, false, 1999, 1000, I));
+        assert!(!graph_read_due(true, false, 1000, 1000, I));
+        // ...and fires once the interval has elapsed (the safety net).
+        assert!(graph_read_due(true, false, 2000, 1000, I));
+        // A clock that appears to run backwards never reads early.
+        assert!(!graph_read_due(true, false, 10, 5000, I));
+    }
+
+    /// Strip `//`-prefixed lines (active-call helper — the W12e law: a
+    /// needle surviving inside a COMMENT must not satisfy a wiring pin).
+    fn active(src: &str) -> String {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// R11 / Law 8.4: the graph reader is MANAGER-THREAD ONLY. Its entry
+    /// points are called from exactly the idle tick and never from the
+    /// RT process callback (`impl ProcessHandler for JackProc`), the
+    /// notification handler (`impl NotificationHandler for Notif`) or
+    /// the engine core. Needles concat-split (self-satisfaction law).
+    #[test]
+    fn v298_igraph_reader_off_rt_wiring() {
+        let jack = active(include_str!("audio/jack.rs"));
+        let call = concat!("read_", "graph(c.as_client(), tx)");
+        assert_eq!(
+            jack.matches(call).count(),
+            1,
+            "exactly one production read site (the idle tick)"
+        );
+        // The RT callback + the notify thread must not touch the reader.
+        for (anchor, end) in [
+            ("impl ProcessHandler for JackProc {", "struct JackIo"),
+            ("impl NotificationHandler for Notif {", "struct RawPorts"),
+        ] {
+            let s = jack.find(anchor).expect("anchor present");
+            let e = jack[s..].find(end).expect("end anchor present");
+            let body = &jack[s..s + e];
+            for banned in [
+                concat!("read_", "graph"),
+                concat!("observe_", "graph"),
+                concat!("instances", "::"),
+                concat!("read_marker", "_raw"),
+            ] {
+                assert!(
+                    !body.contains(banned),
+                    "`{banned}` reachable from {anchor} — RT/notify thread must stay graph-free"
+                );
+            }
+        }
+        // The engine core never mentions the feature either.
+        let core = active(include_str!("audio/mod.rs"));
+        let cut = core.find("\n#[cfg(test)]").unwrap_or(core.len());
+        let core = &core[..cut];
+        let rt = core
+            .find("pub fn process_block(")
+            .expect("process_block present");
+        let rt_end = core[rt..].find("\n    }\n").expect("end of process_block");
+        assert!(
+            !core[rt..rt + rt_end].contains("igraph"),
+            "the RT block must never see the graph feature"
+        );
+    }
+
+    /// R12: the watch plumbing — the manager arm routes both commands to
+    /// the session hooks, the JACK session OVERRIDES them (the trait
+    /// default is a no-op for backends without a server graph), the idle
+    /// tick gates the read on the pure rule, and the registry write has
+    /// ONE call site shared by first boot and every v118 rebuild.
+    #[test]
+    fn v298_igraph_watch_gating_wiring() {
+        let m = active(include_str!("audio/mod.rs"));
+        assert!(
+            m.contains("Ok(Cmd::SetGraphWatch(on)) => session.set_graph_watch(on, evt_tx),"),
+            "manager loop must route SetGraphWatch to the session hook"
+        );
+        assert!(
+            m.contains("Ok(Cmd::GraphRead) => session.graph_read(evt_tx),"),
+            "manager loop must route GraphRead to the session hook"
+        );
+        assert!(
+            m.contains("fn set_graph_watch(&mut self, _on: bool, _tx: &EvtTx) {}")
+                && m.contains("fn graph_read(&mut self, _tx: &EvtTx) {}"),
+            "trait defaults are no-ops (WASAPI degraded view = IGRAPH-3)"
+        );
+        let j = active(include_str!("audio/jack.rs"));
+        assert!(
+            j.contains("fn set_graph_watch(&mut self, on: bool, _tx: &EvtTx) {")
+                && j.contains("fn graph_read(&mut self, _tx: &EvtTx) {"),
+            "the JACK session overrides both hooks"
+        );
+        assert_eq!(
+            j.matches(concat!("crate::igraph::graph_read_", "due(")).count(),
+            1,
+            "the idle tick gates the read on the ONE pure rule"
+        );
+        assert_eq!(
+            j.matches(concat!("announce_", "identity(a.as_client())")).count(),
+            1,
+            "registry+marker announce has ONE call site (first boot AND rebuild share bring_up)"
+        );
+        // GraphRead never reads inline: it only arms the next tick, so the
+        // 1 s cap and the closed-window gate cannot be bypassed.
+        let s = j.find("fn graph_read(&mut self").unwrap();
+        let body = &j[s..s + j[s..].find("\n    }\n").unwrap()];
+        assert!(
+            !body.contains(concat!("read_", "graph(")),
+            "Refresh must arm, not read inline"
+        );
+    }
+
+    /// Law 5.4: the marker + registry are set on the SAME activation path
+    /// and nothing else in the production tree writes the marker key.
+    #[test]
+    fn v298_igraph_marker_single_writer() {
+        let j = active(include_str!("audio/jack.rs"));
+        assert_eq!(
+            j.matches(concat!("jack_set_", "property(")).count(),
+            1,
+            "one marker writer"
+        );
+        assert!(
+            j.contains("crate::igraph::MARKER_KEY"),
+            "the marker key is the frozen igraph constant, never a literal copy"
+        );
     }
 }

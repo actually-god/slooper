@@ -42006,6 +42006,47 @@ mod tests {
         );
     }
 
+    /// v298 (IGRAPH-1, R13 / Law 6.5): `Evt::Graph` lands in the App
+    /// mirror verbatim and a later snapshot REPLACES it whole (the graph
+    /// shows what IS — no merge, no tombstones, Law 5.5). The window that
+    /// renders it is IGRAPH-2's; this pins the transport half.
+    #[test]
+    fn v298_igraph_evt_lands_in_app_mirror() {
+        use crate::igraph::{GraphNode, GraphSnapshot, NodeKind};
+        let mut app = headless_app("v298-igraph-evt");
+        assert!(app.igraph.is_none(), "no snapshot before the backend talks");
+        let node = |name: &str, kind| GraphNode {
+            client: name.into(),
+            pid: Some(1),
+            kind,
+            version: None,
+            backend: None,
+        };
+        let snap1 = GraphSnapshot {
+            nodes: vec![
+                node("slooper", NodeKind::Self_),
+                node("slooper-115", NodeKind::Sibling),
+            ],
+            edges: Vec::new(),
+            self_client: "slooper".into(),
+            taken_at_ms: 10,
+        };
+        app.handle_evt(crate::audio::Evt::Graph(snap1.clone()));
+        assert_eq!(app.igraph.as_ref(), Some(&snap1), "verbatim mirror");
+        let snap2 = GraphSnapshot {
+            nodes: vec![node("slooper", NodeKind::Self_)],
+            edges: Vec::new(),
+            self_client: "slooper".into(),
+            taken_at_ms: 20,
+        };
+        app.handle_evt(crate::audio::Evt::Graph(snap2.clone()));
+        assert_eq!(
+            app.igraph.as_ref(),
+            Some(&snap2),
+            "a later snapshot replaces the earlier one whole (sibling gone)"
+        );
+    }
+
     /// W9: the WinMM picker section renders ONLY on Windows — on Linux the
     /// JACK monitor is the MIDI UI and the section must not exist, even
     /// when device data is present (the Linux build is byte-inert).
