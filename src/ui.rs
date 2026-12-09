@@ -27716,8 +27716,7 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
         false
     };
     let mut edges: Vec<(i16, i16)> = Vec::new();
-    for corner in 0..4usize {
-        let (a, b) = MEET[corner];
+    for (corner, &(a, b)) in MEET.iter().enumerate() {
         // The owner reserves FIRST at this corner (else the other edge).
         let (x, y) = if app.side_wins.corners[corner] == a {
             (a, b)
@@ -27735,7 +27734,7 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
     // stock corners resolve to [0, 1, 2, 3] (today's fixed order).
     let mut order = [0i16; 4];
     let mut placed = [false; 4];
-    for slot in 0..4 {
+    for o in order.iter_mut() {
         let pick = (0..4i16)
             .find(|&e| {
                 !placed[e as usize]
@@ -27743,7 +27742,7 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
             })
             .expect("acyclic by construction (cycle breaks are skipped)");
         placed[pick as usize] = true;
-        order[slot] = pick;
+        *o = pick;
     }
     order
 }
@@ -95471,7 +95470,7 @@ mod tests {
         // Scope to the renderer's body: the pick must offer ONLY the two
         // MEETING edges, write the corner, save and echo (v72).
         let start = prod
-            .find(concat!("fn corner_toggle"))
+            .find("fn corner_toggle")
             .expect("corner_toggle home");
         let rest = &prod[start..];
         let end = rest
