@@ -429,7 +429,9 @@ fn observe_client(
         };
         let is_output = p.flags().contains(PortFlags::IS_OUTPUT);
         let midi = p.port_type().is_ok_and(|t| t == "midi");
-        let short = p.name().unwrap_or_else(|_| full.to_string());
+        let short = p
+            .short_name()
+            .unwrap_or_else(|_| crate::igraph::split_endpoint(full).map_or(full.as_str(), |x| x.1).to_string());
         let conns = p.get_connections();
         ports.push(crate::igraph::ObsPort {
             short,
