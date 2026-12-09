@@ -284,14 +284,22 @@ mod tests {
         write_entry(&d, &me).unwrap();
         write_entry(&d, &ent(dead_pid, Some("slooper-1"))).unwrap();
         std::fs::write(d.join("garbage.txt"), b"nope").unwrap();
-        std::fs::write(d.join("junk.json"), b"{not json").unwrap();
+        // Foreign shapes (non-numeric stem): NEVER ours to delete.
+        std::fs::write(d.join("junk-note.json"), b"{not json").unwrap();
+        // Own-named but malformed (numeric stem): swept.
+        std::fs::write(d.join("555.json"), b"{not json").unwrap();
         std::fs::write(d.join("9999.json.tmp-1"), b"tmp dropping").unwrap();
         let alive = sweep(&d);
+        let me_pid = me.pid;
         assert_eq!(alive, vec![me], "only the live pid survives");
-        assert!(d.join(format!("{}.{ENTRY_EXT}", me.pid)).exists(), "live entry kept");
+        assert!(d.join(format!("{me_pid}.{ENTRY_EXT}")).exists(), "live entry kept");
         assert!(!d.join(format!("{dead_pid}.{ENTRY_EXT}")).exists(), "dead pid swept");
         assert!(d.join("garbage.txt").is_file(), "foreign files untouched");
-        assert!(!d.join("junk.json").exists(), "malformed own-named file swept");
+        assert!(
+            d.join("junk-note.json").is_file(),
+            "non-numeric-stem files are foreign, never touched"
+        );
+        assert!(!d.join("555.json").exists(), "malformed own-named file swept");
         assert!(
             d.join("9999.json.tmp-1").is_file(),
             "tmp droppings (other suffix shape) untouched"
