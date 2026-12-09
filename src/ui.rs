@@ -2133,6 +2133,20 @@ pub struct App {
     /// stack, re-order and float exactly like the four primary panels.
     dyn_wins: Vec<DynWin>,
     dock_just_floated: Option<usize>,
+    /// v305 (card t_34178526): staged forced float rects — index = roster
+    /// slot, consumed exactly once by the window's next floating frame
+    /// (`request_float_rect` / `take_float_rect_req`). egui honours
+    /// `default_pos`/`default_size` ONLY while the window's Area/Resize
+    /// state is empty, so a geometry write into the store alone never
+    /// reaches the screen. Runtime-only — NOT part of Config.
+    float_rect_req: Vec<Option<[f32; 4]>>,
+    /// v305 phase 2: the HELD target — while set, the window's body fills
+    /// the offered rect (`forced_body`) so the content-sized frame stays ON
+    /// the target instead of shrinking back to the content minimum. The
+    /// user keeps full control (no clamp/pos pin in this phase — a mouse
+    /// resize simply re-offers a new rect the filler follows). Cleared by
+    /// the next geometry op for that window; dormant while docked.
+    float_rect_hold: Vec<Option<[f32; 4]>>,
     /// v43: egui time until which another title double-toggle is ignored
     /// (click-mashing must not oscillate docked<->floating).
     dbl_dock_lock: f64,
@@ -3408,6 +3422,8 @@ impl App {
             dock_collapsed: vec![false; 4],
             dyn_wins: Vec::new(),
             dock_just_floated: None,
+            float_rect_req: Vec::new(),
+            float_rect_hold: Vec::new(),
             dbl_dock_lock: 0.0,
             win_menu: None,
             win_menu_armed: false,
@@ -5586,13 +5602,14 @@ impl App {
         }
         let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
         let mut open = true;
+        let ms = win_min_size(self, idx);
         let mut w = egui::Window::new(Self::params_title(entry.name()))
             .id(egui::Id::new("slooper_params_win"))
             .default_pos([420.0, 140.0])
             .default_width(460.0)
             .default_height(460.0)
-            .min_width(80.0)
-            .min_height(70.0)
+            .min_width(ms[0])
+            .min_height(ms[1])
             .open(&mut open);
         if let Some(r) = self.dyn_rect(idx) {
             w = w
@@ -5603,9 +5620,25 @@ impl App {
         if dragging {
             w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
         }
-        let resp = w.show(ctx, |ui| {
+        // v305 (card t_34178526): a geometry writer (windows.move/resize,
+        // undock, layout restore) staged a forced rect — default_* is
+        // ignored once the Area/Resize state exists, so consume the
+        // request through the two public levers. Skipped while the user
+        // carries the window (the request survives to the next frame).
+        let forced = if dragging {
+            None
+        } else {
+            self.take_float_rect_req(idx)
+        };
+        if let Some(p) = forced {
+            w = apply_forced_rect(w, p);
+        }
+        // v305 phase 2: while a forced rect is HELD the body fills the
+        // offered rect — the window frame is CONTENT-sized.
+        let holding = self.float_rect_hold_get(idx).is_some();
+        let resp = w.show(ctx, |ui| forced_body(holding, ui, |ui| {
             body_clipped(ui, |ui| self.params_body(ui, target, &entry))
-        });
+        }));
         if !open {
             self.params_win = None;
         }
@@ -6615,13 +6648,14 @@ impl App {
         }
         let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
         let mut open = true;
+        let ms = win_min_size(self, idx);
         let mut w = egui::Window::new(RichText::new(title).strong())
             .id(egui::Id::new(("fxeditor", t, r)))
             .open(&mut open)
             .resizable(true)
             .default_size([hw + 16.0, hh + 64.0])
-            .min_width(240.0)
-            .min_height(140.0);
+            .min_width(ms[0])
+            .min_height(ms[1]);
         if let Some(rc) = self.dyn_rect(idx) {
             w = w
                 .default_pos([rc[0], rc[1]])
@@ -6634,7 +6668,23 @@ impl App {
         // v44: deliberately NOT wrapped in `body_clipped` — the plugin
         // editor is a native window with its own WM-pinned size (v36);
         // its content floor is the editor's real minimum.
-        let resp = w.show(ui, |ui| self.fx_editor_body(ui, t, r));
+        // v305 (card t_34178526): a geometry writer (windows.move/resize,
+        // undock, layout restore) staged a forced rect — default_* is
+        // ignored once the Area/Resize state exists, so consume the
+        // request through the two public levers. Skipped while the user
+        // carries the window (the request survives to the next frame).
+        let forced = if dragging {
+            None
+        } else {
+            self.take_float_rect_req(idx)
+        };
+        if let Some(p) = forced {
+            w = apply_forced_rect(w, p);
+        }
+        // v305 phase 2: while a forced rect is HELD the body fills the
+        // offered rect — the window frame is CONTENT-sized.
+        let holding = self.float_rect_hold_get(idx).is_some();
+        let resp = w.show(ui, |ui| forced_body(holding, ui, |ui| self.fx_editor_body(ui, t, r)));
         if !open {
             self.fx_editor = None;
         }
@@ -12283,13 +12333,14 @@ impl App {
         let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
         let mut open = self.show_drums;
         let ctx = ui.ctx().clone();
+        let ms = win_min_size(self, idx);
         let mut w = egui::Window::new("drum machine")
             .id(egui::Id::new("drum_machine_window"))
             .open(&mut open)
             .resizable(true)
             .default_width(760.0)
-            .min_width(80.0)
-            .min_height(70.0);
+            .min_width(ms[0])
+            .min_height(ms[1]);
         if let Some(r) = self.dyn_rect(idx) {
             w = w
                 .default_pos([r[0], r[1]])
@@ -12299,7 +12350,23 @@ impl App {
         if dragging {
             w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
         }
-        let resp = w.show(&ctx, |ui| body_clipped(ui, |ui| self.drum_win_body(ui)));
+        // v305 (card t_34178526): a geometry writer (windows.move/resize,
+        // undock, layout restore) staged a forced rect — default_* is
+        // ignored once the Area/Resize state exists, so consume the
+        // request through the two public levers. Skipped while the user
+        // carries the window (the request survives to the next frame).
+        let forced = if dragging {
+            None
+        } else {
+            self.take_float_rect_req(idx)
+        };
+        if let Some(p) = forced {
+            w = apply_forced_rect(w, p);
+        }
+        // v305 phase 2: while a forced rect is HELD the body fills the
+        // offered rect — the window frame is CONTENT-sized.
+        let holding = self.float_rect_hold_get(idx).is_some();
+        let resp = w.show(&ctx, |ui| forced_body(holding, ui, |ui| body_clipped(ui, |ui| self.drum_win_body(ui))));
         self.show_drums = open;
         if let Some(out) = resp.map(|r| r.response.rect) {
             self.dyn_remember(idx, out);
@@ -12319,14 +12386,15 @@ impl App {
         let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
         let mut open = self.show_master;
         let ctx = ui.ctx().clone();
+        let ms = win_min_size(self, idx);
         let mut w = egui::Window::new("master out")
             .id(egui::Id::new("master_out_window"))
             .open(&mut open)
             .resizable(true)
             .default_width(560.0)
             .default_height(190.0)
-            .min_width(80.0)
-            .min_height(70.0);
+            .min_width(ms[0])
+            .min_height(ms[1]);
         if let Some(r) = self.dyn_rect(idx) {
             w = w
                 .default_pos([r[0], r[1]])
@@ -12336,7 +12404,23 @@ impl App {
         if dragging {
             w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
         }
-        let resp = w.show(&ctx, |ui| body_clipped(ui, |ui| self.master_out_body(ui)));
+        // v305 (card t_34178526): a geometry writer (windows.move/resize,
+        // undock, layout restore) staged a forced rect — default_* is
+        // ignored once the Area/Resize state exists, so consume the
+        // request through the two public levers. Skipped while the user
+        // carries the window (the request survives to the next frame).
+        let forced = if dragging {
+            None
+        } else {
+            self.take_float_rect_req(idx)
+        };
+        if let Some(p) = forced {
+            w = apply_forced_rect(w, p);
+        }
+        // v305 phase 2: while a forced rect is HELD the body fills the
+        // offered rect — the window frame is CONTENT-sized.
+        let holding = self.float_rect_hold_get(idx).is_some();
+        let resp = w.show(&ctx, |ui| forced_body(holding, ui, |ui| body_clipped(ui, |ui| self.master_out_body(ui))));
         self.show_master = open;
         if let Some(out) = resp.map(|r| r.response.rect) {
             self.dyn_remember(idx, out);
@@ -13300,6 +13384,7 @@ impl App {
             );
         } else {
             let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
+            let ms = win_min_size(self, idx);
             let mut w = egui::Window::new("Automation")
                 .id(egui::Id::new("dynwin-auto"))
                 .default_pos([190.0, 320.0])
@@ -13308,8 +13393,8 @@ impl App {
                 // 620 was too narrow and truncated the length DragValue).
                 .default_width(AUTO_WIN_W)
                 .default_height(AUTO_WIN_H)
-                .min_width(80.0)
-                .min_height(70.0)
+                .min_width(ms[0])
+                .min_height(ms[1])
                 .open(&mut open);
             if let Some(r) = self.dyn_rect(idx) {
                 w = w
@@ -13320,7 +13405,23 @@ impl App {
             if dragging {
                 w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
             }
-            let resp = w.show(ui.ctx(), |ui| {
+            // v305 (card t_34178526): a geometry writer (windows.move/resize,
+            // undock, layout restore) staged a forced rect — default_* is
+            // ignored once the Area/Resize state exists, so consume the
+            // request through the two public levers. Skipped while the user
+            // carries the window (the request survives to the next frame).
+            let forced = if dragging {
+                None
+            } else {
+                self.take_float_rect_req(idx)
+            };
+            if let Some(p) = forced {
+                w = apply_forced_rect(w, p);
+            }
+            // v305 phase 2: while a forced rect is HELD the body fills the
+            // offered rect — the window frame is CONTENT-sized.
+            let holding = self.float_rect_hold_get(idx).is_some();
+            let resp = w.show(ui.ctx(), |ui| forced_body(holding, ui, |ui| {
                 body_clipped(ui, |ui| {
                     self.auto_inner(
                         ui,
@@ -13334,7 +13435,7 @@ impl App {
                         &mut action,
                     )
                 });
-            });
+            }));
             if let Some(out) = resp.map(|r| r.response.rect) {
                 self.dyn_remember(idx, out);
             }
@@ -15561,6 +15662,7 @@ impl App {
         } else {
             let screen = ui.ctx().viewport_rect();
             let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
+            let ms = win_min_size(self, idx);
             let mut w = egui::Window::new("\u{266b} Piano roll")
                 .id(egui::Id::new("piano_roll_win"))
                 .open(&mut open)
@@ -15570,8 +15672,8 @@ impl App {
                     (screen.width() - 64.0).clamp(560.0, 2600.0),
                     (screen.height() - 150.0).clamp(380.0, 2000.0),
                 ])
-                .min_width(80.0)
-                .min_height(70.0);
+                .min_width(ms[0])
+                .min_height(ms[1]);
             if let Some(r) = self.dyn_rect(idx) {
                 w = w
                     .default_pos([r[0], r[1]])
@@ -15581,7 +15683,23 @@ impl App {
             if dragging {
                 w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
             }
-            resp = w.show(ui, |ui| {
+            // v305 (card t_34178526): a geometry writer (windows.move/resize,
+            // undock, layout restore) staged a forced rect — default_* is
+            // ignored once the Area/Resize state exists, so consume the
+            // request through the two public levers. Skipped while the user
+            // carries the window (the request survives to the next frame).
+            let forced = if dragging {
+                None
+            } else {
+                self.take_float_rect_req(idx)
+            };
+            if let Some(p) = forced {
+                w = apply_forced_rect(w, p);
+            }
+            // v305 phase 2: while a forced rect is HELD the body fills the
+            // offered rect — the window frame is CONTENT-sized.
+            let holding = self.float_rect_hold_get(idx).is_some();
+            resp = w.show(ui, |ui| forced_body(holding, ui, |ui| {
                 body_clipped(ui, |ui| {
                     self.roll_inner(
                         ui,
@@ -15600,7 +15718,7 @@ impl App {
                         &mut curve_echo,
                     )
                 });
-            });
+            }));
             if let Some(out) = resp.as_ref().map(|r| r.response.rect) {
                 self.dyn_remember(idx, out);
             }
@@ -20491,6 +20609,7 @@ impl App {
             .map(|d| d.params.first().is_some_and(|p| p.label == "asset"))
             .unwrap_or(false);
         let mut open = true;
+        let ms = win_min_size(self, idx);
         let mut w = egui::Window::new(format!("\u{266a} {stem} \u{b7} track {}", t + 1))
             .id(egui::Id::new(("synthwin", t)))
             .open(&mut open)
@@ -20501,8 +20620,8 @@ impl App {
                 // tail; the budget math lives at SYNTH_WIN_DEF_W.
                 [SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H]
             })
-            .min_width(80.0)
-            .min_height(70.0);
+            .min_width(ms[0])
+            .min_height(ms[1]);
         if let Some(r) = self.dyn_rect(idx) {
             w = w
                 .default_pos([r[0], r[1]])
@@ -20512,9 +20631,25 @@ impl App {
         if dragging {
             w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
         }
-        let resp = w.show(ui, |ui| {
+        // v305 (card t_34178526): a geometry writer (windows.move/resize,
+        // undock, layout restore) staged a forced rect — default_* is
+        // ignored once the Area/Resize state exists, so consume the
+        // request through the two public levers. Skipped while the user
+        // carries the window (the request survives to the next frame).
+        let forced = if dragging {
+            None
+        } else {
+            self.take_float_rect_req(idx)
+        };
+        if let Some(p) = forced {
+            w = apply_forced_rect(w, p);
+        }
+        // v305 phase 2: while a forced rect is HELD the body fills the
+        // offered rect — the window frame is CONTENT-sized.
+        let holding = self.float_rect_hold_get(idx).is_some();
+        let resp = w.show(ui, |ui| forced_body(holding, ui, |ui| {
             body_clipped(ui, |ui| self.synth_sliders_body(ui, t))
-        });
+        }));
         if !open {
             self.synth_win = None;
         }
@@ -25436,6 +25571,50 @@ impl App {
             self.side_dirty = true;
         }
     }
+
+    /// v305 (card t_34178526): STAGE a forced float rect for a window's
+    /// next floating frame. The float builders apply the remembered rect
+    /// through `default_pos`/`default_size`, which egui 0.36 honours ONLY
+    /// while the window's Area/Resize state is empty — after the first
+    /// drawn frame a rect written into the store is invisible to the
+    /// builder, and the frame's own write-back rolls it back (the
+    /// "resize/move acks but the window never changes" class). Geometry
+    /// writers (`windows.move`/`windows.resize`, `undock_to`, layout
+    /// restore) call this right after they write the store; every floating
+    /// builder consumes it via `take_float_rect_req` + `apply_forced_rect`.
+    /// Runtime-only — a restart re-applies the store rect through the
+    /// fresh-state `default_*` path, so nothing here needs persisting.
+    fn request_float_rect(&mut self, idx: usize, r: [f32; 4]) {
+        let n = 4 + self.dyn_wins.len();
+        if self.float_rect_req.len() < n {
+            self.float_rect_req.resize(n, None);
+        }
+        if self.float_rect_hold.len() < n {
+            self.float_rect_hold.resize(n, None);
+        }
+        if idx < n {
+            // Phase 1 trigger (consumed once by the next floating frame)
+            // + the phase-2 hold target (the body fills the offered rect
+            // while it is set — see `float_rect_hold`).
+            self.float_rect_req[idx] = Some(r);
+            self.float_rect_hold[idx] = Some(r);
+        }
+    }
+
+    /// v305: CONSUME the phase-1 trigger (builder side) — returns it
+    /// exactly once; later frames see `None` and the window keeps the rect
+    /// egui stored for it (the forced frame wrote that rect into egui's
+    /// state).
+    fn take_float_rect_req(&mut self, idx: usize) -> Option<[f32; 4]> {
+        self.float_rect_req.get_mut(idx)?.take()
+    }
+
+    /// v305: the phase-2 hold target (builder side) — while `Some`, the
+    /// window's body fills the offered rect so the content-sized frame
+    /// stays on the target. Read-only; the next geometry op replaces it.
+    fn float_rect_hold_get(&self, idx: usize) -> Option<[f32; 4]> {
+        *self.float_rect_hold.get(idx)?
+    }
     /// True while the dock pass owns the window this frame — the owner
     /// must skip its floating copy (dynamic windows only).
     /// v213 (DOCK-HOLD): a carried docked window stays IN the dock, so the
@@ -28389,16 +28568,35 @@ fn apply_win_layout(app: &mut App, name: &str) {
         let Some(k) = DynKind::from_key(&d.kind) else {
             continue;
         };
-        match app.dyn_wins.iter_mut().find(|w| w.kind == k) {
-            Some(w) => {
-                w.dock = d.dock;
-                w.rect = d.rect;
-                w.tab_act = d.tab_act;
+        match app.dyn_wins.iter().position(|w| w.kind == k) {
+            Some(n) => {
+                {
+                    let w = &mut app.dyn_wins[n];
+                    w.dock = d.dock;
+                    w.rect = d.rect;
+                    w.tab_act = d.tab_act;
+                }
+                // v305 (card t_34178526): a layout restore mid-session
+                // writes rects into the store, but the float builder's
+                // default_* is ignored once the Area/Resize state exists —
+                // stage the forced rect for windows that end up FLOATING
+                // (docked geometry stays drag-owned: out of this class).
+                if d.dock[0] == 0 && d.rect[2] > 8.0 && d.rect[3] > 8.0 {
+                    app.request_float_rect(4 + n, d.rect);
+                }
             }
             None => match app.dyn_seed.iter_mut().find(|(sk, ..)| *sk == k) {
                 Some(slot) => *slot = (k, d.dock, d.rect, d.tab_act),
                 None => app.dyn_seed.push((k, d.dock, d.rect, d.tab_act)),
             },
+        }
+    }
+    // v305: the primaries follow the same rule (side_wins was replaced
+    // wholesale at the top of this fn).
+    for i in 0..4 {
+        let r = win_rect(app, i);
+        if app.side_wins.dock[i][0] == 0 && r[2] > 8.0 && r[3] > 8.0 {
+            app.request_float_rect(i, r);
         }
     }
     app.side_dirty = true;
@@ -28442,6 +28640,12 @@ fn undock_to(app: &mut App, idx: usize, at: [f32; 2]) {
     set_tab_act(app, idx, false);
     app.dock_rects[idx] = [0.0; 4];
     app.side_dirty = true;
+    // v305 (card t_34178526): force the float frame to land here — a
+    // previous float session's Area/Resize state would otherwise win
+    // (re-undocking a window that floated before floated at the STALE
+    // rect; the mouse float-out of a docked-then-floated window did the
+    // same). The store rect is the post-undock rect (normalized above).
+    app.request_float_rect(idx, win_rect(app, idx));
 }
 
 /// Track a header/title-bar grab across frames: press on a header starts
@@ -29720,6 +29924,91 @@ const COL_DOCK_TAB_BG: egui::Color32 = egui::Color32::from_rgb(24, 26, 30);
 /// window is carried — same chrome family, one shared value.
 const COL_CARRY_CHIP: egui::Color32 = COL_DOCK_TAB_BG;
 
+/// v305 (card t_34178526): convert a staged forced float rect
+/// ([x, y, w, h]) into the ONLY two public egui levers that can move an
+/// ALREADY-DRAWN window:
+/// - `current_pos` overwrites `AreaState.pivot_pos` (position) every frame
+///   it is applied;
+/// - `min_size == max_size == target` forces `resize::State.desired_size`
+///   (size): `Resize::begin`'s live clamp runs AFTER the
+///   `max(last_content_size)` auto-expand, so it wins over stale state.
+///   The frame after this one is stable — `body_clipped` registers
+///   min(content, offered) as the content size, so `desired_size` stays at
+///   the target and the window remains user-resizable. No window-id
+///   salting, so descendant ids never churn (scroll/focus survive).
+fn apply_forced_rect(w: egui::Window, r: [f32; 4]) -> egui::Window {
+    w.current_pos(egui::pos2(r[0], r[1]))
+        // v305: the default drag mode resolves to TitleBar on non-touch
+        // inputs, and the title-bar path re-applies the PRE-BEGIN pivot
+        // after `Area::begin` — which would clobber `current_pos` back to
+        // the stale position. `Off` for the one forced frame lifts the
+        // clobber (and the constrain that rides with it); the next frame
+        // is a normal title-bar window again.
+        .drag_area(egui::WindowDrag::Off)
+        .min_size(egui::vec2(r[2], r[3]))
+        .max_size(egui::vec2(r[2], r[3]))
+}
+
+/// v305 (card t_34178526): run the window body, then — while a forced
+/// rect is HELD — fill the offered rect. The window frame is CONTENT-
+/// sized (`Frame::outer_rect` = content min_rect + margins), so a body
+/// shorter than the target would let the window shrink back off it on the
+/// next frame; filling makes the content register the full size. Hover
+/// sense only — no interaction, and a no-op once the body already fills
+/// the offered rect (the phase-2 hold; the phase-1 clamp lives in
+/// `apply_forced_rect`).
+fn forced_body<R>(
+    holding: bool,
+    ui: &mut egui::Ui,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let out = body(ui);
+    if holding {
+        // The window frame is CONTENT-sized, so a body SHORTER than the
+        // forced rect would let the window shrink back off it on the next
+        // frame. Fill the genuine gap — but measure the gap against the
+        // content's real extent (`min_rect().max`), NOT the cursor: the
+        // cursor is the next-item position and wraps to the left edge
+        // after full-width content, so a cursor-based gap is nonsense.
+        // When the body already fills the offered rect (the common case —
+        // roll/drums/chain bodies fill it) there is no gap and NOTHING is
+        // allocated: an allocate — even zero-size — rides the item spacing
+        // into `min_rect`, which re-offers +spacing px EVERY frame (the
+        // ratchet this pin caught).
+        let offer = ui.max_rect();
+        let used = ui.min_rect().max;
+        let gap = (offer.max - used).max(egui::vec2(0.0, 0.0));
+        if gap.x > 0.0 || gap.y > 0.0 {
+            // The rect ENDS at the offered edge, so min_rect.max lands on
+            // it and the next frame re-offers the same rect (stable).
+            ui.allocate_rect(
+                egui::Rect::from_min_size(used, gap),
+                egui::Sense::hover(),
+            );
+        }
+    }
+    out
+}
+
+/// v305: the per-window size floor the FLOAT builders enforce — ONE home:
+/// the builders read it and `windows.resize` clamps with it, so an acked
+/// rect is always one the window can HOLD (a request below the builder's
+/// own min would be popped back up on the next frame → list ≠ ack). The
+/// values are the ones the chrome shipped with: the 80x70 sliver floors
+/// (v35 R6) for primaries/params/drums/master/auto/roll/synthwin, 240x120
+/// for the chain window + SYNTHS picker, 240x140 for the script-FX editor
+/// (header + preset strip).
+fn win_min_size(app: &App, idx: usize) -> [f32; 2] {
+    if idx < 4 {
+        return [80.0, 70.0];
+    }
+    match app.dyn_wins.get(idx.saturating_sub(4)).map(|w| &w.kind) {
+        Some(DynKind::Chain(_) | DynKind::Synths(_)) => [240.0, 120.0],
+        Some(DynKind::Fx(_, _)) => [240.0, 140.0],
+        _ => [80.0, 70.0],
+    }
+}
+
 fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     let old = win_rect(app, idx);
     let known = old[2] > 80.0 && old[3] > 60.0;
@@ -29762,6 +30051,7 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     let avail = size[0] - 2.0 * band - 2.0 * ui.spacing().item_spacing.x;
     // egui paints Window titles in the HEADING style.
     let title = fit_title(ui.ctx(), &win_title(app, idx), avail, egui::TextStyle::Heading);
+    let ms = win_min_size(app, idx);
     let mut w = egui::Window::new(RichText::new(title).strong())
         .id(egui::Id::new(("sidewin", idx as u8)))
         .open(&mut vis)
@@ -29774,8 +30064,10 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         .fade_in(false)
         // v35: shrink far below the content width — a docked stack must
         // be squeezable to a sliver; clipped body beats locked size.
-        .min_width(80.0)
-        .min_height(70.0);
+        // v305: the floor rides win_min_size — the ONE home windows.resize
+        // clamps with, so an acked rect is always one the window holds.
+        .min_width(ms[0])
+        .min_height(ms[1]);
     if dragging {
         // The docking pass owns the drag — pin the window under the
         // pointer so egui's own drag cannot fight it.
@@ -29785,7 +30077,23 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
             .default_pos(egui::pos2(pos[0], pos[1]))
             .default_size(egui::vec2(size[0], size[1]));
     }
-    let resp = w.show(ui.ctx(), |ui| window_body(ui, app, idx));
+    // v305 (card t_34178526): a geometry writer (windows.move/resize,
+    // undock, layout restore) staged a forced rect — default_* is ignored
+    // once the Area/Resize state exists, so consume the request through
+    // the two public levers. Skipped while the user carries the window
+    // (the request survives to the next float frame).
+    let forced = if dragging {
+        None
+    } else {
+        app.take_float_rect_req(idx)
+    };
+    if let Some(p) = forced {
+        w = apply_forced_rect(w, p);
+    }
+    // v305 phase 2: while a forced rect is HELD the body fills the
+    // offered rect — the window frame is CONTENT-sized.
+    let holding = app.float_rect_hold_get(idx).is_some();
+    let resp = w.show(ui.ctx(), |ui| forced_body(holding, ui, |ui| window_body(ui, app, idx)));
     set_visible(app, idx, vis);
     if let Some(out) = resp.map(|r| r.response.rect) {
         // Remember the live rect so the next launch (or window toggle)
@@ -34833,12 +35141,13 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
     }
     let dragging = app.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
     let mut open = true;
+    let ms = win_min_size(app, idx);
     let mut w =
         egui::Window::new(RichText::new(format!("SYNTHS \u{2014} track {}", t + 1)).strong())
             .id(egui::Id::new(("dynwin-synthpick", t)))
             .open(&mut open)
-            .min_width(240.0)
-            .min_height(120.0)
+            .min_width(ms[0])
+            .min_height(ms[1])
             .default_height(460.0);
     if let Some(r) = app.dyn_rect(idx) {
         w = w
@@ -34849,7 +35158,23 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
     if dragging {
         w = w.current_pos(egui::pos2(app.drag_pos[0], app.drag_pos[1]));
     }
-    let resp = w.show(ui, |ui| body_clipped(ui, |ui| synth_pick_body(ui, app, t)));
+    // v305 (card t_34178526): a geometry writer (windows.move/resize,
+    // undock, layout restore) staged a forced rect — default_* is
+    // ignored once the Area/Resize state exists, so consume the
+    // request through the two public levers. Skipped while the user
+    // carries the window (the request survives to the next frame).
+    let forced = if dragging {
+        None
+    } else {
+        app.take_float_rect_req(idx)
+    };
+    if let Some(p) = forced {
+        w = apply_forced_rect(w, p);
+    }
+    // v305 phase 2: while a forced rect is HELD the body fills the
+    // offered rect — the window frame is CONTENT-sized.
+    let holding = app.float_rect_hold_get(idx).is_some();
+    let resp = w.show(ui, |ui| forced_body(holding, ui, |ui| body_clipped(ui, |ui| synth_pick_body(ui, app, t))));
     if !open {
         app.synth_pick = None;
     }
@@ -39115,11 +39440,12 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App) {
     }
     let dragging = app.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
     let mut open = true;
+    let ms = win_min_size(app, idx);
     let mut w = egui::Window::new(RichText::new(title).strong())
             .id(egui::Id::new(("dynwin-chain", loop_i)))
             .open(&mut open)
-            .min_width(240.0)
-            .min_height(120.0)
+            .min_width(ms[0])
+            .min_height(ms[1])
             // v44: HEAD auto-sized this window to its content's DESIRED
             // extent (measured 617x630 fresh: slot list + add-row + rescan);
             // the clipped body propagates only mins, so pin the natural
@@ -39134,9 +39460,25 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App) {
     if dragging {
         w = w.current_pos(egui::pos2(app.drag_pos[0], app.drag_pos[1]));
     }
-    let resp = w.show(ui, |ui| {
+    // v305 (card t_34178526): a geometry writer (windows.move/resize,
+    // undock, layout restore) staged a forced rect — default_* is
+    // ignored once the Area/Resize state exists, so consume the
+    // request through the two public levers. Skipped while the user
+    // carries the window (the request survives to the next frame).
+    let forced = if dragging {
+        None
+    } else {
+        app.take_float_rect_req(idx)
+    };
+    if let Some(p) = forced {
+        w = apply_forced_rect(w, p);
+    }
+    // v305 phase 2: while a forced rect is HELD the body fills the
+    // offered rect — the window frame is CONTENT-sized.
+    let holding = app.float_rect_hold_get(idx).is_some();
+    let resp = w.show(ui, |ui| forced_body(holding, ui, |ui| {
         body_clipped(ui, |ui| chain_win_body(ui, app, loop_i))
-    });
+    }));
     if !open {
         app.fx_window = None;
     }
@@ -97442,5 +97784,173 @@ mod tests {
         let b = prod.find("\"Routing Graph\"").unwrap();
         let i = prod.find(concat!("port_list(ui, \"INPUTS\"", ", \"remote output")).unwrap();
         assert!(b < i && i - b < 1100, "button source sits immediately above port_list(INPUTS)");
+    }
+
+    // ---------------- v305 (card t_34178526) ----------------
+    //
+    // MCP windows.move/resize acked the requested rect while floating
+    // windows never changed: the builders apply the remembered rect via
+    // default_pos/default_size, which egui 0.36 honours ONLY while the
+    // window's Area/Resize state is empty. The fix stages the rect
+    // (request_float_rect) and consumes it through the two public levers
+    // (apply_forced_rect). The behavior pins live in
+    // ui::mcp_windows::tests; these carry the mechanism + source laws.
+
+    /// Forced-rect staging lifecycle: request → take returns it exactly
+    /// once → take again is None; a second request replaces the first
+    /// (last writer wins); out-of-range indices are safe no-ops.
+    #[test]
+    fn v305_float_rect_req_set_take_once() {
+        let mut app = headless_app("v305req");
+        let idx = app.dyn_reg(DynKind::Roll, "roll".into());
+        assert_eq!(app.take_float_rect_req(idx), None, "fresh: nothing staged");
+        app.request_float_rect(idx, [10.0, 20.0, 300.0, 200.0]);
+        assert_eq!(
+            app.take_float_rect_req(idx),
+            Some([10.0, 20.0, 300.0, 200.0])
+        );
+        assert_eq!(app.take_float_rect_req(idx), None, "consumed exactly once");
+        // Out-of-range staging is a no-op (a stale writer can't poison).
+        app.request_float_rect(99, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(app.take_float_rect_req(99), None);
+        // Last writer wins within one frame.
+        app.request_float_rect(idx, [5.0, 6.0, 70.0, 80.0]);
+        app.request_float_rect(idx, [7.0, 8.0, 90.0, 100.0]);
+        assert_eq!(app.take_float_rect_req(idx), Some([7.0, 8.0, 90.0, 100.0]));
+    }
+
+    /// win_min_size is the ONE floor home (the float builders read it and
+    /// windows.resize clamps with it): the 80x70 sliver chrome (v35 R6),
+    /// chain + SYNTHS picker 240x120, script-FX editor 240x140.
+    #[test]
+    fn v305_win_min_size_floors() {
+        let mut app = headless_app("v305min");
+        assert_eq!(win_min_size(&app, 0), [80.0, 70.0], "primary rack");
+        let chain = app.dyn_reg(DynKind::Chain(0), "c".into());
+        assert_eq!(win_min_size(&app, chain), [240.0, 120.0]);
+        let pick = app.dyn_reg(DynKind::Synths(0), "s".into());
+        assert_eq!(win_min_size(&app, pick), [240.0, 120.0]);
+        let fx = app.dyn_reg(DynKind::Fx(0, 1), "f".into());
+        assert_eq!(win_min_size(&app, fx), [240.0, 140.0]);
+        let roll = app.dyn_reg(DynKind::Roll, "r".into());
+        assert_eq!(win_min_size(&app, roll), [80.0, 70.0]);
+        let params = app.dyn_reg(DynKind::Params, "p".into());
+        assert_eq!(win_min_size(&app, params), [80.0, 70.0]);
+    }
+
+    /// v305 source law: EVERY floating-window builder consumes the staged
+    /// forced rect and reads the ONE floor home. The card's bug class was
+    /// "builders apply default_* only, which egui ignores once the state
+    /// exists" — a builder that forgets the adoption silently reverts.
+    /// The embed-chrome (WM-managed plugin chrome, not MCP-addressable)
+    /// deliberately does NOT adopt — its size belongs to the plugin.
+    /// Regions are the builder fns (each hosts exactly one float window);
+    /// needles are concat!-split so this pin's own source can never
+    /// satisfy the scan (W12e), and the prod-window truncation at the
+    /// column-0 `mod tests` keeps the pin out of its own scan.
+    #[test]
+    fn v305_float_rect_adoption_in_every_float_builder() {
+        let src = include_str!("ui.rs");
+        let prod: String = src
+            .split("\nmod tests")
+            .next()
+            .unwrap()
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("///")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let flat: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+        // Polarity floor: the truncation must not have emptied the window.
+        assert!(
+            flat.len() > 100_000,
+            "prod window vacated ({} flat chars)",
+            flat.len()
+        );
+        let needle = concat!("apply_forced_rect", "(w,p)");
+        let self_floor = concat!("win_min_size", "(self,idx)");
+        let app_floor = concat!("win_min_size", "(app,idx)");
+        // (builder fn, expected floor receiver shape)
+        let builders = [
+            ("fnparams_window", self_floor),
+            ("fnfx_editor_window", self_floor),
+            ("fndrum_window", self_floor),
+            ("fnmaster_out_window", self_floor),
+            ("fnauto_pass", self_floor),
+            ("fnroll_pass", self_floor),
+            ("fnsynth_sliders_window", self_floor),
+            ("fnsynth_pick_window", app_floor),
+            ("fneffects_window", app_floor),
+            ("fndraw_float", app_floor),
+        ];
+        for (fname, floor) in builders {
+            let fs = flat
+                .find(fname)
+                .unwrap_or_else(|| panic!("{fname} vanished from the prod window"));
+            let rest = &flat[fs..];
+            let show = rest
+                .find("w.show(")
+                .unwrap_or_else(|| panic!("{fname}: no float show call"));
+            let region = &rest[..show];
+            assert!(
+                region.contains(needle),
+                "{fname}: the float builder must consume the staged rect"
+            );
+            assert!(
+                region.contains(floor),
+                "{fname}: the builder must read win_min_size (the one floor home)"
+            );
+        }
+        // Total adoption sites: exactly the ten builders.
+        assert_eq!(
+            flat.matches(needle).count(),
+            10,
+            "adoption call sites drifted from 10"
+        );
+        // The embed-chrome does NOT adopt (WM-managed size).
+        let ea = flat
+            .find("(\"embed-chrome\",kind.key())")
+            .expect("embed-chrome anchor");
+        let esub = &flat[ea..];
+        let eregion = &esub[..esub.find("w.show(").expect("embed show")];
+        assert!(
+            !eregion.contains(needle),
+            "embed-chrome must not adopt — its size belongs to the plugin"
+        );
+    }
+
+    /// v305 source law: windows.resize clamps with the ONE floor home —
+    /// exactly one win_min_size call site in the tool family, and the old
+    /// tool-floor-only clamp is gone (a forked floor would let an acked
+    /// rect below the builder min pop back up on the next frame).
+    #[test]
+    fn v305_resize_floor_single_source() {
+        // ui/mcp_windows.rs — this pin lives in src/ui.rs, so the include
+        // path is relative to src/.
+        let src = include_str!("ui/mcp_windows.rs");
+        let prod: String = src
+            .split("\nmod tests")
+            .next()
+            .unwrap()
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("///")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let flat: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(flat.len() > 10_000, "mcp prod window vacated");
+        assert_eq!(
+            flat.matches("win_min_size(app,idx)").count(),
+            1,
+            "windows.resize must clamp with win_min_size exactly once"
+        );
+        assert!(
+            !flat.contains("clamp(MIN_W,"),
+            "the tool-floor-only clamp is gone (builder floor now leads)"
+        );
     }
 }
