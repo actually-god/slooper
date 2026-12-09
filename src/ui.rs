@@ -95658,7 +95658,9 @@ mod tests {
         let (mut app, ctx) = v301_app("v301-btn");
         let sh = v301_tall(&mut app, &ctx, vec![]);
         let btn_at = v301_galleys(&sh, "Routing Graph");
-        let inputs = v301_galleys(&sh, "INPUTS");
+        // "INPUTS  (" is the port_list header; bare "INPUTS" also matches the
+        // Windows-only "MIDI INPUTS" section title (CI-caught, MSVC run).
+        let inputs = v301_galleys(&sh, "INPUTS  (");
         assert_eq!(btn_at.len(), 1, "exactly one Routing Graph button");
         assert_eq!(inputs.len(), 1, "the INPUTS header is still there");
         assert!(btn_at[0].y < inputs[0].y, "button ABOVE the INPUTS header: {btn_at:?} vs {inputs:?}");
