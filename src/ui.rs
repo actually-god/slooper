@@ -40273,12 +40273,12 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             ui.horizontal_wrapped(|ui| {
                 ui.label("theme:");
                 // THEME-3 (v304, design D4): while a valid theme is active the
-                // EFFECTIVE variant is the theme's base — the combo shows it
-                // DISABLED (greyed, popup closed) and its hover names the
+                // EFFECTIVE variant is the theme's base — the combo renders
+                // DISABLED (greyed, popup closed) with the hover naming the
                 // fixing theme; the user's `theme` config value is never
                 // overwritten, so deselecting the theme restores full control.
-                // The enabled path keeps the legacy combo's exact lines (the
-                // v25 pin + its coverage skip rows key on them).
+                // The enabled path below is the legacy combo's exact shape
+                // (the v25 pin + its coverage skip rows key on it).
                 let themed_id = crate::theme::active_id();
                 let variant_text = match crate::theme::active_base() {
                     Some(crate::theme::Base::Light) => "light",
@@ -40291,7 +40291,17 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 };
-                let variant_resp = ui.add_enabled_ui(themed_id.is_none(), |ui| {
+                if let Some(id) = &themed_id {
+                    let resp = ui.add_enabled_ui(false, |ui| {
+                        egui::ComboBox::from_id_salt("theme_cb")
+                            .selected_text(variant_text)
+                            .show_ui(ui, |_| {})
+                    });
+                    resp.response.on_hover_text(format!(
+                        "Set by theme '{id}' — the theme's base fixes the variant; \
+                         pick \"built-in\" in the ui theme combo to take control back."
+                    ));
+                } else {
                     egui::ComboBox::from_id_salt("theme_cb")
                         .selected_text(variant_text)
                         .show_ui(ui, |ui| {
@@ -40307,14 +40317,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                             {
                                 app.save_config();
                             }
-                        })
-                        .response
-                });
-                if let Some(id) = &themed_id {
-                    variant_resp.response.on_hover_text(format!(
-                        "Set by theme '{id}' — the theme's base fixes the variant; \
-                         pick \"built-in\" in the ui theme combo to take control back."
-                    ));
+                        });
                 }
                 ui.label("ui theme:");
                 let cur = if app.ui_theme.trim().is_empty()
