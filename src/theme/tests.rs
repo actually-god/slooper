@@ -204,7 +204,9 @@ fn v302_theme_apply_then_restore_style_equal() {
     let d = default_dir();
     std::fs::write(
         d.join("flat.theme.jsonc"),
-        r##"{"slooper-theme":1,"name":"Flat","spacing":{"item_spacing":[10,9]}}"##,
+        // v304 retarget (law 10): [10,9] → [4,3] — the FINAL item_spacing
+        // range is 2–4 (design § 3.1 / § 6 Wire item 5; v30 alignment law).
+        r##"{"slooper-theme":1,"name":"Flat","spacing":{"item_spacing":[4,3]}}"##,
     )
     .unwrap();
     let entries = rescan(&d);
@@ -216,7 +218,7 @@ fn v302_theme_apply_then_restore_style_equal() {
     let mut ts = ThemeState::default();
     assert!(ts.sync(&ctx, false, "flat").is_none(), "valid theme applies silently");
     assert_ne!(*ctx.global_style(), before, "the theme changed the style");
-    assert!(ctx.global_style().spacing.item_spacing.x > 9.0);
+    assert!(ctx.global_style().spacing.item_spacing.x > 3.5);
     // Deselect → byte-identical restore.
     assert!(ts.sync(&ctx, false, "builtin").is_none());
     assert_eq!(*ctx.global_style(), before, "restore must be byte-identical (law 9)");
@@ -518,12 +520,15 @@ fn v302_theme_hot_reload_poll() {
     let mut ts = ThemeState::default();
     ts.sync(&ctx, false, "hot");
     assert!(ctx.global_style().spacing.item_spacing.x < 5.0);
-    // Edit the file (different length → a different stamp).
-    std::fs::write(&f, r##"{"slooper-theme":1,"spacing":{"item_spacing":[10,9]}}"##).unwrap();
+    // Edit the file (different length → a different stamp). v304 retarget
+    // (law 10): [10,9] → [3.5,2] — the FINAL item_spacing range is 2–4
+    // (design § 3.1 / § 6 Wire item 5); the new value still differs in
+    // length from [4,3] so the (mtime, len) stamp changes.
+    std::fs::write(&f, r##"{"slooper-theme":1,"spacing":{"item_spacing":[3.5,2]}}"##).unwrap();
     let now = std::time::Instant::now();
     assert!(ts.poll(now), "poll must notice the change");
     ts.sync(&ctx, false, "hot");
-    assert!(ctx.global_style().spacing.item_spacing.x > 9.0, "re-resolved");
+    assert!(ctx.global_style().spacing.item_spacing.x < 4.0, "re-resolved");
     kit::set_active_palette(None);
 }
 
@@ -539,7 +544,9 @@ fn v302_theme_no_theme_env() {
     let d = default_dir();
     std::fs::write(
         d.join("x.theme.jsonc"),
-        r##"{"slooper-theme":1,"spacing":{"item_spacing":[10,9]}}"##,
+        // v304 retarget (law 10): [10,9] → [4,3] — FINAL item_spacing range
+        // 2–4 (design § 3.1 / § 6 Wire item 5).
+        r##"{"slooper-theme":1,"spacing":{"item_spacing":[4,3]}}"##,
     )
     .unwrap();
     rescan(&d);
@@ -579,7 +586,9 @@ fn v302_theme_mcp_ui_theme() {
     let d = default_dir();
     std::fs::write(
         d.join("flat.theme.jsonc"),
-        r##"{"slooper-theme":1,"name":"Flat","spacing":{"item_spacing":[10,9]}}"##,
+        // v304 retarget (law 10): [10,9] → [4,3] — FINAL item_spacing range
+        // 2–4 (design § 3.1 / § 6 Wire item 5).
+        r##"{"slooper-theme":1,"name":"Flat","spacing":{"item_spacing":[4,3]}}"##,
     )
     .unwrap();
 
