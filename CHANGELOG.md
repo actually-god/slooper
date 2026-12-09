@@ -550,6 +550,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Pitch-bent notes no longer tank performance, and bends land on the right
+  note in hosted instruments like Ultra.** A bent note used to push a bend
+  event for every moving sample into a hosted VST/CLAP even when the plugin's
+  14-bit wheel hadn't changed; repeated identical wheel values are now
+  dropped at the host (the native sampler path is untouched). Plugins that
+  ignore the bend-range announcement and scale by their own "Bend Range"
+  control (Ultra) used to detune every bend deeper or shallower than their
+  default 2 st; the host now finds that control and drives it to the track's
+  bend range. When a bend is deeper than the plugin can bend, the piano roll
+  says so instead of silently landing on the wrong note.
+
 - **Dragging a note in the piano roll now previews the right pitch.** Holding the mouse and dragging a note up or down could leave the previous pitch ringing underneath the new one (a C sounding as a B-flat); a fresh click was always right. The held preview note is now always released when the drag moves it.
 - **The master spectrum now moves at the same speed across the whole
   axis.** Low frequencies used to crawl (each band was one raw window of
