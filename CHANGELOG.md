@@ -25,6 +25,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   to your themes, with a worked `hello.theme.jsonc`); routing every painted
   surface through the tokens, the minimal example theme and the full guide
   land in the follow-up cards.
+- **Instance routing window.** Settings ▸ AUDIO PORTS gains a **Routing
+  Graph** button above the INPUTS list. It opens a floating "Instance
+  routing" window: one column per slooper instance (this one in the accent
+  tone) with its connected slots, and a wire per server connection between
+  them (external clients appear as dimmed stub labels; hover a wire for the
+  full port names). Refresh, a MIDI-wires toggle (off by default, MIDI is
+  always auto-connected) and an all-slots toggle sit in the window's top
+  row. With no other instance running it says so; on Windows WASAPI, which
+  has no server-side graph, it lists the sibling instances and explains
+  why no graph exists. Read-only; the server is read only while the window
+  is open.
 - **Dock corner priority.** Where the left/right dock strips meet the
   top/bottom strips, you can now choose which strip owns each of the four
   screen corners: the Windows menu grows a **dock corners** panel with a
