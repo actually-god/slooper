@@ -94187,18 +94187,10 @@ mod tests {
     /// "visibly distinct" law of the user report ((L1+0.05)/(L2+0.05),
     /// sRGB-linearized).
     fn v280_contrast(a: Color32, b: Color32) -> f32 {
-        let lin = |c: u8| {
-            let c = c as f32 / 255.0;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let lum = |c: Color32| 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
-        let (l1, l2) = (lum(a), lum(b));
-        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
-        (hi + 0.05) / (lo + 0.05)
+        // THEME-2 (v302): the formula was hoisted to the non-test
+        // `kit::contrast_ratio` (the theme resolver's law-8 floor uses the
+        // SAME function) — this pin helper now delegates, numbers unchanged.
+        crate::kit::contrast_ratio(a, b)
     }
 
     #[test]
