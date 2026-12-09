@@ -526,7 +526,7 @@ pub(crate) fn detect_bend_range_cell(
         let full = intercept + slope;
         // A real bend-range control spans a plausible width and increases
         // with the knob. Reject degenerate / reversed / tiny spans.
-        if !(slope > 0.25) || !(0.5..=96.0).contains(&full) {
+        if slope.is_nan() || slope <= 0.25 || !(0.5..=96.0).contains(&full) {
             continue;
         }
         // Linearity: every middle sample must sit on the end-to-end line
@@ -3682,6 +3682,7 @@ struct RtParts {
     program_param: Option<usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble(
     name: String,
     parts: RtParts,
@@ -9479,7 +9480,7 @@ mod tests {
         let mut bm = BendMirror::new(range.clone());
         bm.adopt(|_| true);
         let mut got: Vec<[u8; 3]> = Vec::new();
-        let mut push = |bm: &mut BendMirror, msg: [u8; 3], got: &mut Vec<[u8; 3]>| {
+        let push = |bm: &mut BendMirror, msg: [u8; 3], got: &mut Vec<[u8; 3]>| {
             bm.apply(msg, |q| {
                 got.push(q);
                 true
