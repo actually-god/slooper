@@ -541,6 +541,13 @@ pub struct SideWins {
     /// body is painted. (Dynamic windows carry the same flag in `DynDock`.)
     #[serde(default)]
     pub prim_tab: [bool; 4],
+    /// v299: which edge OWNS each screen corner — the strip that runs
+    /// corner-to-corner where the left/right and top/bottom docks meet.
+    /// Index 0=TL 1=TR 2=BL 3=BR; value = the owning edge (0 left /
+    /// 1 right / 2 bottom / 3 top). Default = the side strips win every
+    /// corner (the pre-v299 behavior — `default_corners`).
+    #[serde(default = "default_corners")]
+    pub corners: [i16; 4],
 }
 
 /// v35: dock/rect state for ONE dynamic window class instance — the
@@ -606,6 +613,7 @@ impl Default for SideWins {
             // left of the mixer, monitor along the bottom — ALL DOCKED.
             dock: default_dock(),
             prim_tab: [false; 4],
+            corners: default_corners(),
         }
     }
 }
@@ -620,6 +628,17 @@ pub fn default_dock() -> [[i16; 3]; 4] {
     // and monitor share the BOTTOM edge side by side. Same-edge panels
     // stack ALONG the edge (ranks order them); the canvas keeps 348..1152.
     [[1, 0, 0], [1, 2, 1], [1, 2, 0], [1, 1, 0]]
+}
+
+/// v299: the stock corner-priority table — the SIDE strips win every
+/// corner (the pre-v299 fixed reservation order 0,1,2,3, so an untouched
+/// config lays out byte-identically). A FN, not a const: design_audit's
+/// v176 geometry tripwire rosters `const` decls, and this is dock TABLE
+/// data like `default_dock` above — same idiom.
+pub fn default_corners() -> [i16; 4] {
+    // 0=TL 1=TR 2=BL 3=BR; value = owning edge (0 left / 1 right / 2
+    // bottom / 3 top). [TL=left, TR=right, BL=left, BR=right] = sides win.
+    [0, 1, 0, 1]
 }
 
 /// Everything Settings persists.
@@ -1856,6 +1875,7 @@ mod tests {
                 mixer: [5.0, 6.0, 250.0, 600.0],
                 dock: [[0, 0, 0], [1, 1, 1], [1, 2, 0], [0, 1, 0]],
                 prim_tab: [false, true, false, false],
+                corners: crate::config::default_corners(),
             },
             dyn_docks: vec![crate::config::DynDock {
                 kind: "chain:1".into(),

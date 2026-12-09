@@ -26091,6 +26091,21 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 reset_window_layout(app);
                                 ui.close();
                             }
+                            ui.separator();
+                            // v299 (DOCK-CORNERS): per-corner priority —
+                            // which of the two meeting strips runs
+                            // corner-to-corner where the docks overlap.
+                            // The 2x2 grid MIRRORS the screen corners
+                            // (TL/TR on top, BL/BR below).
+                            ui.label(RichText::new("dock corners").weak());
+                            ui.horizontal(|ui| {
+                                corner_combo(ui, app, 0);
+                                corner_combo(ui, app, 1);
+                            });
+                            ui.horizontal(|ui| {
+                                corner_combo(ui, app, 2);
+                                corner_combo(ui, app, 3);
+                            });
                         });
                     // v182 (TS-026): the More… hub carries what the narrow
                     // tiers folded away — grid controls always (fold tier),
@@ -27655,6 +27670,99 @@ fn snap_zone(vp: egui::Rect, pt: egui::Pos2) -> Option<i16> {
     }
 }
 
+/// v299 (DOCK-CORNERS): the order `side_frames` reserves the four dock
+/// edges in, derived from `SideWins::corners`. An edge reserved EARLIER
+/// spans its band FULL LENGTH and therefore owns the corners where it
+/// meets a later edge; a later edge is inset by the earlier one's
+/// thickness at those corners (the panel idiom: whoever reserves first
+/// keeps the corner). The stock corners (side strips win) resolve to
+/// 0,1,2,3 — the pre-v299 fixed order — so an untouched config lays out
+/// byte-identically.
+///
+/// The two PINWHEEL configurations (every corner owned by the next edge
+/// around the band: TL=T,TR=R,BR=B,BL=L and its mirror) form a directed
+/// cycle: a strip would need DIFFERENT insets at its two ends, which one
+/// uniform `Panel` cannot express. The cycle is broken deterministically
+/// (constraints are considered TL,TR,BL,BR in order; the constraint that
+/// would close a cycle is skipped), so exactly one corner falls back to
+/// the order-implied owner — `corner_owner_at` exposes the EFFECTIVE
+/// ownership so ghost, control readout and landing never disagree.
+fn dock_reserve_order(app: &App) -> [i16; 4] {
+    // The edges meeting at each corner: TL=(L,T) TR=(R,T) BL=(L,B)
+    // BR=(R,B). Edge ids as everywhere in the dock model: 0 left,
+    // 1 right, 2 bottom, 3 top.
+    const MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
+    // Is there a reservation chain x -> ... -> y in `edges`?
+    let reaches = |edges: &[(i16, i16)], x: i16, y: i16| -> bool {
+        let mut stack = vec![x];
+        let mut seen = [false; 4];
+        while let Some(p) = stack.pop() {
+            if p == y {
+                return true;
+            }
+            if seen[p as usize] {
+                continue;
+            }
+            seen[p as usize] = true;
+            for &(a, b) in edges {
+                if a == p {
+                    stack.push(b);
+                }
+            }
+        }
+        false
+    };
+    let mut edges: Vec<(i16, i16)> = Vec::new();
+    for corner in 0..4usize {
+        let (a, b) = MEET[corner];
+        // The owner reserves FIRST at this corner (else the other edge).
+        let (x, y) = if app.side_wins.corners[corner] == a {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        // x -> y would close a cycle iff y already reaches x: skip it
+        // (the pinwheel break — exactly one corner falls back).
+        if reaches(&edges, y, x) {
+            continue;
+        }
+        edges.push((x, y));
+    }
+    // Kahn topological sort, tie-break by edge id — stable, and the
+    // stock corners resolve to [0, 1, 2, 3] (today's fixed order).
+    let mut order = [0i16; 4];
+    let mut placed = [false; 4];
+    for slot in 0..4 {
+        let pick = (0..4i16)
+            .find(|&e| {
+                !placed[e as usize]
+                    && !edges.iter().any(|&(a, b)| b == e && !placed[a as usize])
+            })
+            .expect("acyclic by construction (cycle breaks are skipped)");
+        placed[pick as usize] = true;
+        order[slot] = pick;
+    }
+    order
+}
+
+/// v299: EFFECTIVE corner ownership — the corner is owned by whichever
+/// meeting edge `dock_reserve_order` reserves FIRST. ONE home shared by
+/// the ghost predictor (`dock_slot_rect`) and the corner selectors, so
+/// preview, control readout and landing can never disagree (the v243
+/// mirror law, corner half).
+fn corner_owner_at(app: &App, corner: usize) -> i16 {
+    const MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
+    let order = dock_reserve_order(app);
+    let (a, b) = MEET[corner];
+    let pa = order.iter().position(|&e| e == a).unwrap_or(usize::MAX);
+    let pb = order.iter().position(|&e| e == b).unwrap_or(usize::MAX);
+    if pa <= pb {
+        a
+    } else {
+        b
+    }
+}
+
 /// v43 R1: the rect window `idx` WOULD occupy if released at `edge` NOW.
 /// This is a dry-run of the REAL layout: `dock_at`'s rank logic decides
 /// the insertion order, then the edge wrapper's own fair-share packing
@@ -27703,43 +27811,93 @@ fn dock_slot_rect(app: &App, idx: usize, edge: i16, pt: egui::Pos2, vp: egui::Re
 
     // Band limits: the top bar and the OTHER edges' live strips claim
     // band corners (the carried window's own old strip is excluded — it is
-    // about to vacate). v243: the inset order MUST match `side_frames`,
-    // which reserves edges 0,1,2,3 — LEFT/RIGHT wrappers claim their
-    // thickness FIRST and then span the full bar-to-bottom band (the
-    // bottom/top strips squeeze in BETWEEN them afterwards), while a
-    // bottom/top band is inset by BOTH side strips only. The old model
-    // also subtracted the bottom/top strips from a side band — that
-    // shortened the side prediction by the whole bottom-stack height
-    // (578 vs the real 805) and made the ghost disagree with the landing
-    // even after the v98 fair-share was mirrored.
+    // about to vacate). v299 (DOCK-CORNERS): the insets are
+    // OWNERSHIP-AWARE — the mirror of `side_frames`, which reserves the
+    // edges in `dock_reserve_order`: an edge reserved FIRST spans its band
+    // FULL LENGTH and owns the corners where it meets a later edge; a
+    // later edge is inset by the earlier one's thickness THERE. The two
+    // pre-v299 rules survive as the DEFAULT-corner reduction: a side band
+    // never subtracts the bottom/top strips (they own no corner of it),
+    // and a horizontal band is inset by BOTH side strips (they own both of
+    // its corners) — v243's registration-order law, corner half. The
+    // CROSS-axis caps (a band's thickness cannot exceed the perpendicular
+    // free space) keep the v243 rule verbatim.
     let mut top = vp.min.y + TOPBAR_H;
     let mut bot = vp.max.y;
     let mut left = vp.min.x;
     let mut right = vp.max.x;
     // One SHARED strip per edge: the inset is that edge's strip CROSS max,
     // never a sum (windows stacked on one edge tile along it, not in depth).
+    let mut cross = [0.0f32; 4];
     for e in 0..4i16 {
-        if e == edge {
-            continue;
+        cross[e as usize] = (0..n)
+            .filter(|i| {
+                *i != idx
+                    && is_docked(app, *i)
+                    && dock_edge(app, *i) == e
+                    && app.dock_rects[*i][2] > 8.0
+            })
+            .map(|i| {
+                if e == 0 || e == 1 {
+                    app.dock_rects[i][2]
+                } else {
+                    app.dock_rects[i][3]
+                }
+            })
+            .fold(0.0f32, f32::max);
+    }
+    // EFFECTIVE ownership (order-derived, pinwheel fallback included):
+    // ghost, corner selectors and painter share ONE source.
+    let owns = |corner: usize, e: i16| corner_owner_at(app, corner) == e;
+    if horiz {
+        // Along-axis = horizontal: the SIDE strips inset the band at the
+        // corners THEY own (the top/bottom strip runs corner-to-corner
+        // where it owns the corner).
+        if edge == 3 {
+            if owns(0, 0) {
+                left += cross[0];
+            } // TL owned by left
+            if owns(1, 1) {
+                right -= cross[1];
+            } // TR owned by right
+        } else {
+            if owns(2, 0) {
+                left += cross[0];
+            } // BL owned by left
+            if owns(3, 1) {
+                right -= cross[1];
+            } // BR owned by right
         }
-        let mem = (0..n).filter(|i| {
-            *i != idx
-                && is_docked(app, *i)
-                && dock_edge(app, *i) == e
-                && app.dock_rects[*i][2] > 8.0
-        });
-        if e == 0 {
-            left += mem.map(|i| app.dock_rects[i][2]).fold(0.0f32, f32::max);
-        } else if e == 1 {
-            right -= mem.map(|i| app.dock_rects[i][2]).fold(0.0f32, f32::max);
-        } else if horiz {
-            // Only a bottom/top BAND is inset by the opposite horizontal
-            // edge — a side band runs the full height under this order.
-            if e == 3 {
-                top += mem.map(|i| app.dock_rects[i][3]).fold(0.0f32, f32::max);
-            } else {
-                bot -= mem.map(|i| app.dock_rects[i][3]).fold(0.0f32, f32::max);
-            }
+        // Cross-axis cap (v243): the opposite horizontal strip.
+        if edge == 3 {
+            bot -= cross[2];
+        } else {
+            top += cross[3];
+        }
+    } else {
+        // Along-axis = vertical: the horizontal strips inset the band at
+        // the corners THEY own; where a side strip owns the corner the
+        // band keeps its full height (the v243 default reduction).
+        if edge == 0 {
+            if owns(0, 3) {
+                top += cross[3];
+            } // TL owned by top
+            if owns(2, 2) {
+                bot -= cross[2];
+            } // BL owned by bottom
+        } else {
+            if owns(1, 3) {
+                top += cross[3];
+            } // TR owned by top
+            if owns(3, 2) {
+                bot -= cross[2];
+            } // BR owned by bottom
+        }
+        // Cross-axis cap (v243): the opposite side strip.
+        if edge == 0 {
+            right -= cross[1];
+        } else {
+            left += cross[0];
         }
     }
     // Shared strip cross size (thickness): the wrapper takes the members'
@@ -28030,6 +28188,57 @@ fn reset_window_layout(app: &mut App) {
 }
 
 // ---- v47 R2: named window-layout templates --------------------------------
+/// v299 (DOCK-CORNERS): ONE corner-priority selector — which of the two
+/// strips meeting at this corner runs corner-to-corner where the docks
+/// overlap. The choices are the corner's MEETING edges only (TL: left vs
+/// top, …); the stored value is the user's raw pick, the geometry follows
+/// `dock_reserve_order` (effective ownership — the pinwheel fallback is
+/// documented in USAGE.md and the hover). Combo family + v72 status echo
+/// + save_config: the existing window-layout-area idioms, no new chrome.
+fn corner_combo(ui: &mut egui::Ui, app: &mut App, corner: usize) {
+    // Edges meeting at each corner: TL=(L,T) TR=(R,T) BL=(L,B) BR=(R,B).
+    const MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
+    const EDGE_NAME: [&str; 4] = ["left", "right", "bottom", "top"];
+    const CORNER_TAG: [&str; 4] = ["TL", "TR", "BL", "BR"];
+    let (a, b) = MEET[corner];
+    let tag = CORNER_TAG[corner];
+    // A corrupt/foreign value heals to the first meeting edge (the pick
+    // must be one of the two — any other edge would own nothing here).
+    let cur = if app.side_wins.corners[corner] == b { b } else { a };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tag).weak());
+        let combo = egui::ComboBox::from_id_salt(("dock-corner", corner))
+            .selected_text(EDGE_NAME[cur as usize])
+            .show_ui(ui, |ui| {
+                for &e in &[a, b] {
+                    if ui
+                        .selectable_label(
+                            app.side_wins.corners[corner] == e,
+                            format!("{} strip", EDGE_NAME[e as usize]),
+                        )
+                        .clicked()
+                    {
+                        app.side_wins.corners[corner] = e;
+                        app.save_config();
+                        app.status = format!(
+                            "dock corner {tag}: {} strip on top",
+                            EDGE_NAME[e as usize]
+                        );
+                    }
+                }
+            });
+        combo.response.on_hover_text(format!(
+            "Which strip runs corner-to-corner where the {} and {} docks \
+             meet. Per corner — the side strips win by default. (A full \
+             pinwheel — all four corners owned by the next edge around — \
+             cannot be honoured by nested panels; one corner falls back \
+             to the side strip.)",
+            EDGE_NAME[a as usize],
+            EDGE_NAME[b as usize],
+        ));
+    });
+}
+
 /// Capture the ENTIRE arrangement — all float rects, dock slots, tab
 /// groups and visibility (primaries live inside `side_wins`) — into a
 /// named view template. Re-capturing a name replaces.
@@ -29477,7 +29686,13 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
     // v47 R1: tab strips hit-test through `tab_rects`, refreshed every
     // frame the dock draws (cleared first so a stale tab can never steal).
     app.tab_rects.clear();
-    for edge in 0..4i16 {
+    // v299 (DOCK-CORNERS): reservation order is corner-aware — an edge
+    // reserved FIRST owns the corners where it meets a later edge (its
+    // strip spans the full band; the later one is inset there). The stock
+    // corners resolve to 0,1,2,3 = the pre-v299 fixed order (byte-identical
+    // layout for an untouched config); `dock_slot_rect` mirrors the SAME
+    // order through `corner_owner_at`.
+    for &edge in &dock_reserve_order(app) {
         let mut ids: Vec<usize> = (0..n)
             .filter(|i| {
                 // v213 (DOCK-HOLD): NO carried exclusion — the carried
@@ -88573,9 +88788,13 @@ mod tests {
     /// `strip_def` float footprint may leak back into the wants source);
     /// `strip_def` stays only as the cross-thickness fallback; the
     /// fresh-panel realized clamp chain appears exactly once; and the
-    /// band-inset orientation gate is present (side bands must NOT
-    /// subtract the bottom/top strips — `side_frames` reserves edges
-    /// 0,1,2,3, so side wrappers span the full bar-to-bottom band).
+    /// band-inset orientation law — RETARGETED by v299 (DOCK-CORNERS):
+    /// the pre-v299 fixed-order gate (`} else if horiz {`, "side bands
+    /// never subtract the bottom/top strips") is REPLACED by ownership-
+    /// aware insets. The painter reserves edges in `dock_reserve_order`
+    /// (corner-derived) and the ghost consults `corner_owner_at` — ONE
+    /// order home, one ownership home; the old gate must be GONE and both
+    /// new homes present exactly once.
     #[test]
     fn v243_fairshare_mirror_source_law() {
         let srcs = include_str!("ui.rs");
@@ -88608,16 +88827,35 @@ mod tests {
             1,
             "the ghost must mirror the fresh-panel realized clamp once"
         );
-        // The band inset must be orientation-gated: side bands span the
-        // full bar-to-bottom band (side_frames reserves edges 0,1,2,3).
+        // v299 RETARGET (mirror rule, same commit): the pre-v299
+        // fixed-order gate encoded "side bands never subtract the
+        // bottom/top strips" (side_frames reserved 0,1,2,3). Corner
+        // ownership replaces it: the OLD gate must be GONE, and the two
+        // new homes must each exist exactly once — the painter reserves
+        // edges in dock_reserve_order, the ghost consults corner_owner_at.
         assert_eq!(
             prod.matches(concat!("} else if horiz ", "{")).count(),
-            1,
-            "side bands must NOT subtract the bottom/top strips (registration-order gate)"
+            0,
+            "the pre-v299 fixed-order orientation gate must be GONE (corner ownership replaces it)"
         );
         assert!(
-            prod.contains(concat!("// Only a bottom/top BAND is ", "inset")),
-            "the orientation gate must sit at the bottom/top inset branch"
+            !prod.contains(concat!("// Only a bottom/top BAND is ", "inset")),
+            "the retired gate's comment must not survive next to new code"
+        );
+        assert_eq!(
+            prod.matches(concat!("fn corner_owner", "_at(app: &App, corner: usize) -> i16")).count(),
+            1,
+            "corner ownership must live in ONE home (ghost + selectors + painter mirror it)"
+        );
+        assert_eq!(
+            prod.matches(concat!("corner_owner_at(app", ", corner) == e")).count(),
+            1,
+            "the ghost must consult the ONE ownership home (its owns closure)"
+        );
+        assert_eq!(
+            prod.matches(concat!("for &edge in &dock_reserve", "_order(app)")).count(),
+            1,
+            "the painter must reserve edges in the ONE corner-derived order"
         );
     }
 
