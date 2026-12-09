@@ -14,7 +14,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   declarative JSON-with-comments, a small pure expression language
   (`mix`, `lighten`, `ensure_contrast`, …), and per-token defaults that
   inherit the built-in variant, so a theme can be three lines long. Settings
-  ▸ GUI gains an **ui theme** picker and a **reload themes** button; MCP
+  ▸ GUI gains a **ui theme** picker and a **reload** button beside the
+  existing theme choice; MCP
   `settings.set ui_theme` switches it live (choices list the installed
   themes). A theme that fails validation — syntax error with `file:line:col`,
   a text tone below the 3:1 contrast floor, an over-budget or cyclic
