@@ -131,13 +131,17 @@
   // SPACING TOKENS (px). Out-of-range = token rejection (never a clamp).
   // ---------------------------------------------------------------------
   "spacing": {
-    // spacing.item_spacing   [x, y] 2–12   default [8, 3]   example: [6, 5]
-    // spacing.button_padding [x, y] 2–10   default [4, 1] (the floor is 2, so the
+    // spacing.item_spacing   [x, y] 2–4    default [8, 3]   example: [4, 3]
+    //   v304 FINAL range (design § 3.1 / § 6 Wire item 5): the v30 mixer-
+    //   alignment law bounds the stacked envelope — the built-in x=8 sits
+    //   ABOVE the settable range exactly like button_padding's y=1 below
+    //   its floor; omit the token to keep the built-in.
+    // spacing.button_padding [x, y] 2–3    default [4, 1] (the floor is 2, so the
     //                  built-in y=1 is the fallback, not settable)
     // spacing.window_margin  0–12 px       default 6
     // spacing.menu_margin    0–12 px       default 6
     // spacing.indent         0–24 px       default 18
-    "item_spacing": [8, 3],
+    "item_spacing": [4, 3],
     "window_margin": 6,
     "menu_margin": 6,
     "indent": 18
@@ -147,8 +151,8 @@
   // TEXT TOKENS (multiplier on the built-in sizes).
   // ---------------------------------------------------------------------
   "text": {
-    // text.scale       0.9–1.15 ×  — every text style size
-    // text.mono_scale  0.9–1.15 ×  — the monospace style only
+    // text.scale       0.9–1.05 ×  — every text style size (v304 FINAL:
+    // text.mono_scale  0.9–1.05 ×  — the monospace style only   the v30 alignment law)
     "scale": 1.0,
     "mono_scale": 1.0
   },

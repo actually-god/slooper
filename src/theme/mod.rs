@@ -1088,10 +1088,12 @@ fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
             style.visuals.widgets.open.corner_radius = r;
         }
         ("spacing.item_spacing", TokenValue::Vec2(x, y)) => {
-            style.spacing.item_spacing = egui::vec2(x.clamp(2.0, 12.0) as f32, y.clamp(2.0, 12.0) as f32);
+            // v304 FINAL clamp (design § 3.1 / § 6 Wire item 5 — the
+            // layout-extremes pin owns the numbers; v30 alignment law).
+            style.spacing.item_spacing = egui::vec2(x.clamp(2.0, 4.0) as f32, y.clamp(2.0, 4.0) as f32);
         }
         ("spacing.button_padding", TokenValue::Vec2(x, y)) => {
-            style.spacing.button_padding = egui::vec2(x.clamp(2.0, 10.0) as f32, y.clamp(2.0, 10.0) as f32);
+            style.spacing.button_padding = egui::vec2(x.clamp(2.0, 3.0) as f32, y.clamp(2.0, 3.0) as f32);
         }
         ("spacing.window_margin", TokenValue::Num(m)) => {
             style.spacing.window_margin = Margin::same(m.clamp(0.0, 12.0) as i8);
@@ -1103,14 +1105,14 @@ fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
             style.spacing.indent = m.clamp(0.0, 24.0) as f32;
         }
         ("text.scale", TokenValue::Num(k)) => {
-            let k = k.clamp(0.9, 1.15) as f32;
+            let k = k.clamp(0.9, 1.05) as f32;
             for f in style.text_styles.values_mut() {
                 f.size *= k;
             }
         }
         ("text.mono_scale", TokenValue::Num(k)) => {
             if let Some(f) = style.text_styles.get_mut(&TextStyle::Monospace) {
-                f.size *= k.clamp(0.9, 1.15) as f32;
+                f.size *= k.clamp(0.9, 1.05) as f32;
             }
         }
         ("animation_time", TokenValue::Num(t)) => {
