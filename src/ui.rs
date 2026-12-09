@@ -40172,7 +40172,19 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     float_all_windows(app);
                 }
             });
-            ui.horizontal(|ui| {
+            // THEME-2 (card t_f90cff4d): the custom-theme picker + reload
+            // share THIS row so Settings gains ZERO height. (First cut gave
+            // the picker its own rows: Linux stayed green but the Windows
+            // CI lane failed v25_reset_clears_axis_calibration /
+            // v181_reset_bindings_confirm / v184_scroll_toggle_header — their
+            // targets fell below the 853-px fold. Cause on Windows not
+            // reproduced locally; the OS-independent fix is no added height,
+            // pinned by v302_theme_picker_adds_no_settings_height.) The row is
+            // kept short ("reload", not "reload themes") so it cannot wrap;
+            // horizontal_wrapped is the safety net, not the plan. Choices come
+            // from the published registry snapshot; a rejected theme stays
+            // listed so its error remains visible.
+            ui.horizontal_wrapped(|ui| {
                 ui.label("theme:");
                 egui::ComboBox::from_id_salt("theme_cb")
                     .selected_text(if app.light_theme { "light" } else { "dark" })
@@ -40190,20 +40202,6 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                             app.save_config();
                         }
                     });
-            });
-            ui.label(
-                RichText::new(
-                    "Panels and windows switch immediately. The arrangement canvas \
-                     and piano roll keep their fixed studio palette for contrast \
-                     either way.",
-                )
-                .weak()
-                .small(),
-            );
-            // THEME-2 (card t_f90cff4d): the custom-theme picker. Choices
-            // come from the published registry snapshot (boot scan + reload);
-            // a rejected theme stays listed so its error remains visible.
-            ui.horizontal(|ui| {
                 ui.label("ui theme:");
                 let cur = if app.ui_theme.trim().is_empty()
                     || app.ui_theme == crate::theme::BUILTIN_ID
@@ -40243,18 +40241,27 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                          themes folder). \"built-in\" is the compiled-in look; a \
                          theme that fails validation falls back to it and says so.",
                     );
+                if ui
+                    .button("reload")
+                    .on_hover_text(
+                        "Re-scan the themes folder now (also happens automatically \
+                         when the active theme file is saved).",
+                    )
+                    .clicked()
+                {
+                    let entries = crate::theme::rescan(&crate::theme::default_dir());
+                    app.status = crate::theme::echo(&entries);
+                }
             });
-            if ui
-                .button("reload themes")
-                .on_hover_text(
-                    "Re-scan the themes folder now (also happens automatically \
-                     when the active theme file is saved).",
+            ui.label(
+                RichText::new(
+                    "Panels and windows switch immediately. The arrangement canvas \
+                     and piano roll keep their fixed studio palette for contrast \
+                     either way.",
                 )
-                .clicked()
-            {
-                let entries = crate::theme::rescan(&crate::theme::default_dir());
-                app.status = crate::theme::echo(&entries);
-            }
+                .weak()
+                .small(),
+            );
 
             // ---- latency compensation -------------------------------------
             ui.add_space(4.0);
@@ -53666,6 +53673,65 @@ mod tests {
         );
         theme_sandbox_restore(dir, saved);
         crate::kit::set_active_palette(None);
+    }
+
+    /// THEME-2 (CI-caught, Windows): the custom-theme picker must add NO
+    /// Settings height — the Windows runner's taller font metrics pushed the
+    /// "Reset to Defaults" footer and the mixer-scroll mirror below the
+    /// 853-px fold when the picker took its own rows (v25/v181/v184 pins
+    /// went red there only). OS-independent form of the law: the picker's
+    /// "ui theme:" label shares the y of the legacy "theme:" label.
+    #[test]
+    fn v302_theme_picker_adds_no_settings_height() {
+        let mut app = headless_app("v302row");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_settings = true;
+        for _ in 0..2 {
+            theme_frame(&mut app, &ctx);
+        }
+        let a = label_center(&mut app, &ctx, "theme:").expect("legacy theme: label");
+        let b = label_center(&mut app, &ctx, "ui theme:").expect("ui theme: label");
+        assert!(
+            (a.y - b.y).abs() < 2.0,
+            "the picker shares the legacy theme row (y {} vs {})",
+            a.y,
+            b.y
+        );
+        assert!(b.x > a.x, "the picker sits to the right of the legacy combo");
+        // Slack law: the whole row (through the reload button) must leave
+        // >= 20 % of the panel width spare — i.e. it tolerates ~25 % wider
+        // text metrics before horizontal_wrapped would push it onto a second
+        // row (measured on Linux: 0.73 used; the Settings panel is ~515 px).
+        let r = painted_text_rect(&ctx, &mut app, "reload").expect("reload button text");
+        assert!((r.center().y - a.y).abs() < 2.0, "reload shares the row (y {} vs {})", r.center().y, a.y);
+        let panel_right = {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut w = 0.0f32;
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    if t.galley.text() == "Reset to Defaults" {
+                        w = cs.clip_rect.right();
+                    }
+                }
+            }
+            let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            out.textures_delta.clear();
+            w
+        };
+        assert!(panel_right > 0.0, "settings clip rect found");
+        let used = r.right() + 8.0 - a.x; // + button padding
+        let avail = panel_right - a.x;
+        eprintln!("DIAG v302row: used={used} avail={avail} ratio={}", used / avail);
+        assert!(used < avail * 0.80, "row uses {used} of {avail} px — can wrap");
     }
 
     /// THEME-2: selecting back to "built-in" restores the compiled-in look
