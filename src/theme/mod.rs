@@ -429,10 +429,8 @@ const BUDGET_MARK: &str = "\u{1}budget";
 fn fatal_err(e: &str) -> Option<String> {
     if let Some(rest) = e.strip_prefix(CYCLE) {
         Some(format!("var cycle{rest}"))
-    } else if let Some(rest) = e.strip_prefix(BUDGET_MARK) {
-        Some(rest.trim_start().to_string())
     } else {
-        None
+        e.strip_prefix(BUDGET_MARK).map(|rest| rest.trim_start().to_string())
     }
 }
 
@@ -1106,7 +1104,7 @@ fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
         }
         ("text.scale", TokenValue::Num(k)) => {
             let k = k.clamp(0.9, 1.15) as f32;
-            for (_, f) in style.text_styles.iter_mut() {
+            for f in style.text_styles.values_mut() {
                 f.size *= k;
             }
         }
@@ -1235,7 +1233,7 @@ impl ThemeState {
         }
         let entry = crate::theme::registry().into_iter().find(|e| e.id == id);
         let Some(e) = entry else { return false };
-        let stamp = crate::theme::stamp_of_path(&std::path::Path::new(&e.file));
+        let stamp = crate::theme::stamp_of_path(std::path::Path::new(&e.file));
         self.last_poll = Some((now, stamp));
         if stamp != e.stamp {
             crate::theme::rescan(&crate::theme::default_dir());
