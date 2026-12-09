@@ -9621,7 +9621,7 @@ mod tests {
         let clap = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/claphost.rs"));
         let vcode = v242_prod_vst(vst);
         let ccode = v242_prod_clap(clap);
-        let nf = format!("{}_for(", "norm");
+        let nf = format!(".{}_for(", "norm");
         let sbr = "fn set_bend_range(&self, st: u8)";
         let vset = v227_fn_body(&vcode, sbr);
         assert!(vset.contains(&nf), "v297: vsthost set_bend_range must drive the plugin's own cell");
