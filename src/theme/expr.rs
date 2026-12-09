@@ -93,7 +93,7 @@ pub fn parse(src: &str, budget: &mut usize) -> Result<Ex, ExprErr> {
     let e = p.expr(0)?;
     p.skip();
     if p.i < p.s.len() {
-        return Err(format!("unexpected `{}` in expression", &src[p.i..].chars().next().unwrap_or('?')).into());
+        return Err(format!("unexpected `{}` in expression", src[p.i..].chars().next().unwrap_or('?')).into());
     }
     Ok(e)
 }

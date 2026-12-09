@@ -216,7 +216,7 @@ fn v302_theme_apply_then_restore_style_equal() {
     let mut ts = ThemeState::default();
     assert!(ts.sync(&ctx, false, "flat").is_none(), "valid theme applies silently");
     assert_ne!(*ctx.global_style(), before, "the theme changed the style");
-    assert!((*ctx.global_style()).spacing.item_spacing.x > 9.0);
+    assert!(ctx.global_style().spacing.item_spacing.x > 9.0);
     // Deselect → byte-identical restore.
     assert!(ts.sync(&ctx, false, "builtin").is_none());
     assert_eq!(*ctx.global_style(), before, "restore must be byte-identical (law 9)");
@@ -517,13 +517,13 @@ fn v302_theme_hot_reload_poll() {
     let ctx = Context::default();
     let mut ts = ThemeState::default();
     ts.sync(&ctx, false, "hot");
-    assert!((*ctx.global_style()).spacing.item_spacing.x < 5.0);
+    assert!(ctx.global_style().spacing.item_spacing.x < 5.0);
     // Edit the file (different length → a different stamp).
     std::fs::write(&f, r##"{"slooper-theme":1,"spacing":{"item_spacing":[10,9]}}"##).unwrap();
     let now = std::time::Instant::now();
     assert!(ts.poll(now), "poll must notice the change");
     ts.sync(&ctx, false, "hot");
-    assert!((*ctx.global_style()).spacing.item_spacing.x > 9.0, "re-resolved");
+    assert!(ctx.global_style().spacing.item_spacing.x > 9.0, "re-resolved");
     kit::set_active_palette(None);
 }
 
