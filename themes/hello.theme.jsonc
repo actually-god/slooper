@@ -1,0 +1,58 @@
+// hello theme — the worked example slooper seeds into a brand-new themes
+// folder. Copy it, rename the file to `<your-id>.theme.jsonc` (id =
+// [a-z0-9_-], max 32 chars) and edit. Every key is OPTIONAL except
+// "slooper-theme"; anything you omit inherits the built-in variant.
+//
+// Full contract for every token, surface and expression function:
+// theme_schema.jsonc (same folder — the app rewrites it on every release).
+{
+  "slooper-theme": 1,        // REQUIRED: the ABI major this build speaks
+  "name": "Hello",           // shown in the Settings ▸ GUI picker
+  "base": "dark",            // the built-in variant this theme patches
+
+  // Named values you can reference with $name (or derive with =expr).
+  "vars": {
+    "bg": "#1b1c20",
+    "fg": "#d6d8de",
+    "hi": "#8fb8ff"
+  },
+
+  // Chrome tokens: the app's accent / text / indicator colors.
+  "chrome": {
+    "accent": "$hi",
+    "text": "$fg",
+    // Derived: 45% toward the background, then forced to stay readable
+    // (3:1 minimum — law 8 rejects anything below it).
+    "muted": "=ensure_contrast(mix($fg, $bg, 0.45), $bg, 3.0)"
+  },
+
+  // Visuals tokens: the egui surface colors, rounding and strokes.
+  "visuals": {
+    "panel_fill": "$bg",
+    "button_frame": false,
+    "window_corner_radius": 4,
+    "widget_stroke": 0
+  },
+
+  // Spacing tokens (px; ranges are enforced — out-of-range is a warning,
+  // the token keeps the built-in value).
+  "spacing": {
+    "item_spacing": [6, 5]
+  },
+
+  // Surface flags: fold, never delete — every hidden control stays
+  // reachable somewhere else (the contract names where).
+  "surfaces": {
+    "topbar.tier": "fold",
+    "topbar.version_row": false
+  },
+
+  // Window suggestions: a STARTING point only — Settings ▸ Windows runs
+  // them through the normal toggles; a theme never moves your panels.
+  "suggest": {
+    "windows": {
+      "show_binds": false,
+      "show_midi": false
+    }
+  }
+}

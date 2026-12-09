@@ -1,0 +1,183 @@
+// ===========================================================================
+// slooper theme contract — the AUTHOR-FACING API (docs/THEMING-DESIGN.md).
+// ===========================================================================
+//
+// A theme is ONE JSONC file: `<id>.theme.jsonc` in the themes folder
+//   Linux   ~/.local/share/slooper/themes
+//   Windows %LOCALAPPDATA%\slooper\themes
+//   (SLOOPER_THEMES_DIR overrides for tests; SLOOPER_NO_THEME=1 forces
+//    the built-in look at boot).
+// id = [a-z0-9_-], 1..=32 chars; reserved: builtin dark light default
+// minimal. JSONC = JSON + // and /* */ comments + trailing commas; a
+// leading BOM and CRLF line endings are accepted.
+//
+// FILE SHAPE — every key below is OPTIONAL except "slooper-theme":
+//   {
+//     "slooper-theme": 1,        // REQUIRED — the ABI major. A build
+//                                //   speaks exactly the majors it lists;
+//                                //   an unsupported major rejects the file.
+//     "name": "…",               // picker label (default: the file id)
+//     "base": "dark"|"light",    // the built-in variant patched (default dark)
+//     "vars": { "n…": value },   // named values, ≤ 512 (see EXPRESSIONS)
+//     "chrome":  { … },          // CHROME TOKENS below
+//     "visuals": { … },          // VISUALS TOKENS below
+//     "spacing": { … },          // SPACING TOKENS below
+//     "text":    { … },          // TEXT TOKENS below
+//     "animation_time": s,       // top-level (0–0.5 s)
+//     "surfaces": { … },         // SURFACE FLAGS below
+//     "suggest": { "windows": { … } }  // window suggestions (explicit apply)
+//   }
+// Unknown keys are IGNORED WITH A WARNING (forward compatible).
+//
+// VALUES: "#rgb" | "#rrggbb" | "#rrggbbaa" hex, number, boolean,
+// [x, y] pair, one of the listed strings, or an expression:
+//   "$name"  — a vars entry (a cycle is fatal: "var cycle a → b → a")
+//   "=expr"  — a pure expression (below)
+//
+// EXPRESSIONS — small, total, pure; no loops, no I/O, no state:
+//   expr := number | #hex | $name | fn(expr,…) | expr (+|-|*|/) expr | (expr)
+//   mix(a,b,t)          lerp two colors (gamma space) or two numbers
+//   lighten(c,k)/darken(c,k)   mix toward white / black (k = 0..1)
+//   alpha(c,a)          set opacity (a = 0..1)
+//   rgb(r,g,b)/rgba(r,g,b,a)   build a color (channels 0..255, a 0..1)
+//   min(a,b)/max(a,b)/clamp(x,lo,hi)
+//   contrast(a,b)       WCAG ratio of two colors (number)
+//   ensure_contrast(fg,bg,ratio)  nudge fg toward white/black until the
+//                       ratio holds — the one-call fix for law 8
+//   Budgets (work limits, deterministic): ≤ 4096 expression nodes per
+//   theme, nesting ≤ 16, ≤ 512 vars, file ≤ 256 KiB.
+//
+// LAW 8 (contrast floor): every text/indicator token is checked ≥ 3:1
+// against BOTH surfaces it sits on (panel_fill, window_fill) at resolve
+// time. A violating tone is REJECTED with "ratio X.XX < 3.00 vs <surface>
+// (line:col)" and inherits the built-in value — never silently. Decorative
+// hairlines (chrome.sep, chrome.sep_soft, chrome.edge), the knob family and
+// chrome.sb_track are exempt. Use ensure_contrast to author floors that
+// always hold.
+//
+// ERRORS: one format everywhere — theme "<id>": <file>:<line>:<col>: <msg>.
+// Fatal (whole theme rejected, built-in stays): syntax, bad ABI/base, var
+// cycle, budget exceeded, internal error. Token-level (this token rejected,
+// theme loads): unknown key, wrong type, out-of-range value, floor violation,
+// protected surface set false. The Settings ▸ GUI picker and the status
+// echo show them; a theme can never brick the app.
+// ===========================================================================
+{
+  "slooper-theme": 1,
+  "name": "Schema (reference)",
+  "base": "dark",
+
+  // ---------------------------------------------------------------------
+  // CHROME TOKENS — the app's chrome colors (kit::Palette). Each line is
+  // one token: its key, what it paints, the built-in dark default, and the
+  // surfaces it is floored against (— = decorative/exempt).
+  // ---------------------------------------------------------------------
+  "chrome": {
+    // chrome.accent      — selection frames, drag highlights, kit readouts,
+    //                      knob needle.        default #96c8ff  floor: panel, window
+    // example: "accent": "#8fb8ff"
+    // chrome.text        — bridge captions, noninteractive text.
+    //                      default gray170      floor: panel, window, selection_bg
+    // chrome.muted       — secondary text.      default gray110  floor: panel, window, selection_bg
+    // chrome.danger      — "broken or bypassed" labels.       default (220,120,120)  floor: panel, window
+    // chrome.destroy     — irreversible-action labels.        default (255,120,120)  floor: panel, window
+    // chrome.warn        — amber warning text.                 default (220,180,120) floor: panel, window
+    // chrome.rec_on      — record / rec-arm lamp.              default (255,90,90)   floor: panel, window
+    // chrome.auto        — automation-active tint.             default (120,210,140) floor: panel, window
+    // chrome.caption     — dim master-panel captions.          default (150,150,158) floor: panel
+    // chrome.readout     — bright readout headers.             default (178,178,186) floor: panel
+    // chrome.sep         — hairline separator.   default gray64  — (decorative, exempt)
+    // chrome.sep_soft    — inner rule.           default gray48  — (decorative, exempt)
+    // chrome.edge        — canvas frame edge.    default gray58  — (decorative, exempt)
+    // chrome.sb_track    — scrollbar bed.        default black@90 — (exempt)
+    // chrome.sb_thumb    — scrollbar thumb.      default gray120  floor: vs track over panel
+    // chrome.sb_thumb_hi — thumb hover/press.    default gray155  floor: vs track over panel
+    // chrome.knob_fill      — bridge knob face.        default (48,52,60)   — (exempt)
+    // chrome.knob_fill_hover— knob face, hovered.      default (60,64,74)   — (exempt)
+    // chrome.knob_ring      — knob ring stroke.        default gray110      — (exempt)
+    // chrome.knob_ring_hover— knob ring, hovered.      default gray170      — (exempt)
+  },
+
+  // ---------------------------------------------------------------------
+  // VISUALS TOKENS — egui surface colors, rounding, strokes, flags.
+  // ---------------------------------------------------------------------
+  "visuals": {
+    // visuals.panel_fill   — the main panel surface.   default gray27
+    // visuals.window_fill  — floating windows.         default gray27
+    // visuals.faint_bg     — barely-visible fill.      default near-black
+    // visuals.extreme_bg   — TextEdit background.      default gray10
+    // example: "panel_fill": "#1b1c20"
+    // visuals.selection_bg / visuals.selection_stroke
+    //                      — text-selection colors.    example: "selection_bg": "#2b4a7a"
+    // visuals.widget_inactive_bg / visuals.widget_hover_bg / visuals.widget_active_bg
+    //                      — button / slider fills.    example: "widget_inactive_bg": "#26282e"
+    // visuals.widget_stroke (0–2.5 px)
+    //                      — every widget outline width. example: "widget_stroke": 0
+    // visuals.button_frame (bool) / visuals.striped (bool)
+    //                      — framed buttons / striped rows. example: "button_frame": false
+    // visuals.window_stroke (color)
+    //                      — window outline color.     example: "window_stroke": "#3a3d45"
+    // visuals.window_corner_radius / visuals.menu_corner_radius / visuals.widget_corner_radius
+    //                      (0–12 px) — rounding.       example: "window_corner_radius": 4
+    "window_corner_radius": 6,
+    "menu_corner_radius": 6,
+    "widget_corner_radius": 2,
+    "button_frame": true,
+    "striped": false,
+    "widget_stroke": 1.0
+  },
+
+  // ---------------------------------------------------------------------
+  // SPACING TOKENS (px). Out-of-range = token rejection (never a clamp).
+  // ---------------------------------------------------------------------
+  "spacing": {
+    // spacing.item_spacing   [x, y] 2–12   default [8, 3]   example: [6, 5]
+    // spacing.button_padding [x, y] 2–10   default [4, 1] (the floor is 2, so the
+    //                  built-in y=1 is the fallback, not settable)
+    // spacing.window_margin  0–12 px       default 6
+    // spacing.menu_margin    0–12 px       default 6
+    // spacing.indent         0–24 px       default 18
+    "item_spacing": [8, 3],
+    "window_margin": 6,
+    "menu_margin": 6,
+    "indent": 18
+  },
+
+  // ---------------------------------------------------------------------
+  // TEXT TOKENS (multiplier on the built-in sizes).
+  // ---------------------------------------------------------------------
+  "text": {
+    // text.scale       0.9–1.15 ×  — every text style size
+    // text.mono_scale  0.9–1.15 ×  — the monospace style only
+    "scale": 1.0,
+    "mono_scale": 1.0
+  },
+
+  // animation_time (top level, 0–0.5 s): egui fade-in time. 0 disables it.
+  //   // example: "animation_time": 0.0
+
+  // ---------------------------------------------------------------------
+  // SURFACE FLAGS (T2) — "hide" only ever FOLDS: the control stays
+  // reachable elsewhere (the note below). PROTECTED surfaces refuse false
+  // with a warning ("… is protected").
+  // ---------------------------------------------------------------------
+  // surfaces: {
+  //   "topbar.tier": "auto"|"fold"|"compact"   — force the top-bar fold tier
+  //       at any width (still reachable: the More… hub)
+  //   "topbar.version_row": false              — hide the version line
+  //       (still reachable: the Settings footer)
+  //   "topbar.applied_label": false            — hide the I/O suffix
+  //       (still reachable: the status strip)
+  //   "settings.dev_chain_row": false          — hide the dev-chain footer row
+  //   // PROTECTED (refuse false): topbar.xruns, topbar.status,
+  //   // topbar.transport, topbar.auto_miss, mixer.rows, mixer.master
+  // }
+
+  // ---------------------------------------------------------------------
+  // SUGGEST WINDOWS — a starting point only; the Settings ▸ Windows button
+  // applies them through the normal toggles and saves config. Never
+  // automatic. Keys: show_rack, show_mixer, show_midi, show_binds,
+  // show_drums, show_master.
+  // ---------------------------------------------------------------------
+  // suggest: { "windows": { "show_binds": false } }
+}

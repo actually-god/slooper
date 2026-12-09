@@ -107,10 +107,193 @@ pub(crate) const SPEC_TRACE: Color32 = Color32::from_rgb(220, 220, 220);
 /// exempt color home; the design-audit tripwire never scans this file).
 pub(crate) const SPEC_PK_HOLD: Color32 = Color32::from_rgb(255, 190, 80);
 
+/// THEME-2 (v302): the themable CHROME palette — one field per `chrome.*`
+/// theme token (docs/THEMING-DESIGN.md § 3.1). `Palette::BUILTIN` is built
+/// FROM the consts above (no new literal anywhere but the four knob values
+/// that `Kit::of` always owned), so the compiled-in look is the default of
+/// every field and stays byte-identical when no theme is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub accent: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub danger: Color32,
+    pub destroy: Color32,
+    pub warn: Color32,
+    pub rec_on: Color32,
+    pub auto: Color32,
+    pub caption: Color32,
+    pub readout: Color32,
+    pub sep: Color32,
+    pub sep_soft: Color32,
+    pub edge: Color32,
+    pub sb_track: Color32,
+    pub sb_thumb: Color32,
+    pub sb_thumb_hi: Color32,
+    pub knob_fill: Color32,
+    pub knob_fill_hover: Color32,
+    pub knob_ring: Color32,
+    pub knob_ring_hover: Color32,
+}
+
+impl Palette {
+    pub const BUILTIN: Palette = Palette {
+        accent: ACCENT,
+        text: TEXT,
+        muted: MUTED,
+        danger: DANGER,
+        destroy: DESTROY,
+        warn: WARN,
+        rec_on: REC_ON,
+        auto: AUTO,
+        caption: CAPTION,
+        readout: READOUT,
+        sep: SEP,
+        sep_soft: SEP_SOFT,
+        edge: EDGE,
+        sb_track: SB_TRACK,
+        sb_thumb: SB_THUMB,
+        sb_thumb_hi: SB_THUMB_HI,
+        knob_fill: Color32::from_rgb(48, 52, 60),
+        knob_fill_hover: Color32::from_rgb(60, 64, 74),
+        knob_ring: MUTED,
+        knob_ring_hover: TEXT,
+    };
+}
+
+/// The theme overlay currently installed for this (GUI) thread: the fully
+/// resolved palette plus the `chrome.*` keys the theme actually SUPPLIED.
+/// Rule (law 7): painters READ it, only `theme::install` WRITES it, and with
+/// no theme the answer is `Palette::BUILTIN`.
+struct ActivePalette {
+    palette: Palette,
+    supplied: Vec<&'static str>,
+}
+
+thread_local! {
+    static ACTIVE: std::cell::RefCell<Option<ActivePalette>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install (`Some`) or clear (`None`) the active theme palette. Called by
+/// the apply seam only.
+pub(crate) fn set_active_palette(p: Option<(Palette, Vec<&'static str>)>) {
+    ACTIVE.with(|a| {
+        *a.borrow_mut() = p.map(|(palette, supplied)| ActivePalette { palette, supplied });
+    });
+}
+
+/// A `Palette` = `BUILTIN` + the theme-supplied `chrome.*` overlay (law 7:
+/// the consts stay the defaults; a theme value never becomes a second
+/// constant anywhere). `chrome` maps token key → unmultiplied RGBA.
+pub fn palette_from_chrome(chrome: &std::collections::BTreeMap<&'static str, [u8; 4]>) -> Palette {
+    let c = |k: &str| chrome.get(k).map(|x| Color32::from_rgba_unmultiplied(x[0], x[1], x[2], x[3]));
+    let mut p = Palette::BUILTIN;
+    if let Some(v) = c("chrome.accent") {
+        p.accent = v;
+    }
+    if let Some(v) = c("chrome.text") {
+        p.text = v;
+    }
+    if let Some(v) = c("chrome.muted") {
+        p.muted = v;
+    }
+    if let Some(v) = c("chrome.danger") {
+        p.danger = v;
+    }
+    if let Some(v) = c("chrome.destroy") {
+        p.destroy = v;
+    }
+    if let Some(v) = c("chrome.warn") {
+        p.warn = v;
+    }
+    if let Some(v) = c("chrome.rec_on") {
+        p.rec_on = v;
+    }
+    if let Some(v) = c("chrome.auto") {
+        p.auto = v;
+    }
+    if let Some(v) = c("chrome.caption") {
+        p.caption = v;
+    }
+    if let Some(v) = c("chrome.readout") {
+        p.readout = v;
+    }
+    if let Some(v) = c("chrome.sep") {
+        p.sep = v;
+    }
+    if let Some(v) = c("chrome.sep_soft") {
+        p.sep_soft = v;
+    }
+    if let Some(v) = c("chrome.edge") {
+        p.edge = v;
+    }
+    if let Some(v) = c("chrome.sb_track") {
+        p.sb_track = v;
+    }
+    if let Some(v) = c("chrome.sb_thumb") {
+        p.sb_thumb = v;
+    }
+    if let Some(v) = c("chrome.sb_thumb_hi") {
+        p.sb_thumb_hi = v;
+    }
+    if let Some(v) = c("chrome.knob_fill") {
+        p.knob_fill = v;
+    }
+    if let Some(v) = c("chrome.knob_fill_hover") {
+        p.knob_fill_hover = v;
+    }
+    if let Some(v) = c("chrome.knob_ring") {
+        p.knob_ring = v;
+    }
+    if let Some(v) = c("chrome.knob_ring_hover") {
+        p.knob_ring_hover = v;
+    }
+    p
+}
+
+/// The palette painters read: the active theme's, else `BUILTIN`.
+/// THEME-3 migrates the ~150 themable painter sites onto this reader;
+/// until then it has no in-tree caller (the engine lands the read side).
+#[allow(dead_code)]
+pub fn active_palette() -> Palette {
+    ACTIVE.with(|a| a.borrow().as_ref().map_or(Palette::BUILTIN, |x| x.palette))
+}
+
+/// Did the active theme supply this `chrome.*` key itself?
+fn active_supplied(key: &str) -> Option<Palette> {
+    ACTIVE.with(|a| {
+        a.borrow()
+            .as_ref()
+            .filter(|x| x.supplied.contains(&key))
+            .map(|x| x.palette)
+    })
+}
+
+/// WCAG 2.x contrast ratio between two opaque colors
+/// ((L1+0.05)/(L2+0.05), sRGB-linearized; alpha is ignored). The ONE
+/// formula behind law 8's 3:1 floor: the theme resolver, `ensure_contrast`
+/// and the v280 pins all call this (hoisted from the v280 test helper).
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let lin = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = |c: Color32| 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
+    let (l1, l2) = (lum(a), lum(b));
+    let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 /// Theme-resolved kit chrome for the bridge widgets. Dark mode returns
 /// the historical constants byte-for-byte (pins freeze them); light mode
 /// derives from the active egui `Visuals`, so a light-themed host never
-/// paints gray-170 captions or dark knob blobs onto white panels.
+/// paints gray-170 captions or dark knob blobs onto white panels. An
+/// installed theme overlays ONLY the keys it supplied (THEME-2).
 pub(crate) struct Kit {
     /// Knob face fill, idle / hovered-or-dragged.
     pub knob_fill: Color32,
@@ -126,14 +309,15 @@ pub(crate) struct Kit {
 
 impl Kit {
     pub(crate) fn of(v: &Visuals) -> Kit {
-        if v.dark_mode {
+        let mut k = if v.dark_mode {
+            let b = Palette::BUILTIN;
             Kit {
-                knob_fill: Color32::from_rgb(48, 52, 60),
-                knob_fill_hover: Color32::from_rgb(60, 64, 74),
-                ring: MUTED,
-                ring_hover: TEXT,
-                text: TEXT,
-                accent: ACCENT,
+                knob_fill: b.knob_fill,
+                knob_fill_hover: b.knob_fill_hover,
+                ring: b.knob_ring,
+                ring_hover: b.knob_ring_hover,
+                text: b.text,
+                accent: b.accent,
             }
         } else {
             // Light theme: the knob is a slightly-shaded disc on the
@@ -148,7 +332,26 @@ impl Kit {
                 text: v.weak_text_color(),
                 accent: v.hyperlink_color,
             }
+        };
+        if let Some(p) = active_supplied("chrome.accent") {
+            k.accent = p.accent;
         }
+        if let Some(p) = active_supplied("chrome.text") {
+            k.text = p.text;
+        }
+        if let Some(p) = active_supplied("chrome.knob_fill") {
+            k.knob_fill = p.knob_fill;
+        }
+        if let Some(p) = active_supplied("chrome.knob_fill_hover") {
+            k.knob_fill_hover = p.knob_fill_hover;
+        }
+        if let Some(p) = active_supplied("chrome.knob_ring") {
+            k.ring = p.knob_ring;
+        }
+        if let Some(p) = active_supplied("chrome.knob_ring_hover") {
+            k.ring_hover = p.knob_ring_hover;
+        }
+        k
     }
 }
 
