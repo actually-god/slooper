@@ -2032,6 +2032,10 @@ pub struct App {
     sample_rate: u32,
     avail_in: Vec<PortInfo>,
     avail_out: Vec<PortInfo>,
+    /// v298 (IGRAPH-1): the latest inter-instance routing-graph snapshot
+    /// (docs/INTER-INSTANCE.md § 6), mirrored from `Evt::Graph` while the
+    /// graph window is open (IGRAPH-2 renders it). None = never read yet.
+    igraph: Option<crate::igraph::GraphSnapshot>,
     sel_in: HashSet<String>,
     /// Selected outputs with their stereo routing (bit 0 = L, bit 1 = R);
     /// absent / 0 = not selected.
@@ -3341,6 +3345,7 @@ impl App {
             sample_rate: 0,
             avail_in: Vec::new(),
             avail_out: Vec::new(),
+            igraph: None,
             sel_in,
             sel_out,
             applied: None,
@@ -23927,6 +23932,12 @@ impl App {
                 self.avail_in = ins;
                 self.avail_out = outs;
             }
+            Evt::Graph(snap) => {
+                // v298 (IGRAPH-1, Law 6.5): the routing-graph window's data
+                // source. The window itself is IGRAPH-2's; this is the
+                // transport half landing in the App mirror.
+                self.igraph = Some(snap);
+            }
             Evt::Applied { ins, outs } => {
                 // v25: the fixed top-bar readout below already shows this
                 // live — writing it into `status` too painted "applied: 1
@@ -41992,6 +42003,47 @@ mod tests {
         assert!(
             app.win_midi.is_empty(),
             "receiving the list applies nothing"
+        );
+    }
+
+    /// v298 (IGRAPH-1, R13 / Law 6.5): `Evt::Graph` lands in the App
+    /// mirror verbatim and a later snapshot REPLACES it whole (the graph
+    /// shows what IS — no merge, no tombstones, Law 5.5). The window that
+    /// renders it is IGRAPH-2's; this pins the transport half.
+    #[test]
+    fn v298_igraph_evt_lands_in_app_mirror() {
+        use crate::igraph::{GraphNode, GraphSnapshot, NodeKind};
+        let mut app = headless_app("v298-igraph-evt");
+        assert!(app.igraph.is_none(), "no snapshot before the backend talks");
+        let node = |name: &str, kind| GraphNode {
+            client: name.into(),
+            pid: Some(1),
+            kind,
+            version: None,
+            backend: None,
+        };
+        let snap1 = GraphSnapshot {
+            nodes: vec![
+                node("slooper", NodeKind::Self_),
+                node("slooper-115", NodeKind::Sibling),
+            ],
+            edges: Vec::new(),
+            self_client: "slooper".into(),
+            taken_at_ms: 10,
+        };
+        app.handle_evt(crate::audio::Evt::Graph(snap1.clone()));
+        assert_eq!(app.igraph.as_ref(), Some(&snap1), "verbatim mirror");
+        let snap2 = GraphSnapshot {
+            nodes: vec![node("slooper", NodeKind::Self_)],
+            edges: Vec::new(),
+            self_client: "slooper".into(),
+            taken_at_ms: 20,
+        };
+        app.handle_evt(crate::audio::Evt::Graph(snap2.clone()));
+        assert_eq!(
+            app.igraph.as_ref(),
+            Some(&snap2),
+            "a later snapshot replaces the earlier one whole (sibling gone)"
         );
     }
 
