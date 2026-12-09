@@ -1,6 +1,6 @@
 # Custom-theme framework — design (THEME-1)
 
-Status: **DESIGN** — no product code in this doc's PR. Filed by feature-creator
+Status: **DESIGN** — no product code in this doc's PR. **THEME-2 engine landed** (v302, card `t_f90cff4d`): `src/theme/`, `themes/theme_schema.jsonc`, `Config.ui_theme`, MCP `ui_theme`, the `ui_root` apply seam and a minimal Settings picker; painter migration (THEME-3), the minimal theme (THEME-4) and the guide (THEME-5) remain. Filed by feature-creator
 2026-12-09 from card `t_0b753966`, quoting the user verbatim:
 
 > *"Add support and documentation for custom theming. Essentially, the user
