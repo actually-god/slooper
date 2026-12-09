@@ -5692,3 +5692,154 @@ fn e2e_v295_held_audition_swap_kills_old_pitch() {
     );
     b.engine.stop_audition();
 }
+
+// ---- v298 (IGRAPH-1): inter-instance graph against the LIVE server -------
+//
+// The design's spike re-verification (docs/INTER-INSTANCE.md § 11, IGRAPH-1
+// gate): remote `get_connections`, the client-uuid marker and the registry
+// all exercised against real pipewire-jack. TWO full slooper backends run
+// in this one test process — same pid, so the pid-keyed registry carries
+// only the LAST writer's name, which is deterministic here (A readies
+// first, B overwrites) and exercises both identity paths at once: A finds
+// B via the registry, B finds A via the marker. The test writes its
+// registry entries into the REAL data dir (the manager thread reads the
+// env at bring-up; set_var while manager threads run would race) — the
+// entries are pid-keyed, atomic and swept by the next instance's startup
+// sweep, and no shipped build reads them until IGRAPH-2 lands.
+
+#[test]
+fn v298_igraph_live_sibling_detection_and_edges() {
+    use slooper::igraph::NodeKind;
+    let Some((_g, a, name_a, _sr)) = e2e_backend() else {
+        eprintln!("skipping: no JACK server");
+        return;
+    };
+    let b2 = Backend::start();
+    let name_b = match wait_for(
+        &b2,
+        |e| matches!(e, Evt::Ready { .. }),
+        Duration::from_secs(5),
+    ) {
+        Some(Evt::Ready { client_name, .. }) => client_name,
+        other => {
+            eprintln!("skipping: second backend not ready ({other:?})");
+            return;
+        }
+    };
+    assert_ne!(name_a, name_b, "the server must rename the second client");
+
+    // Patch B's master out into A's input slot 0: a real server connection
+    // between two slooper instances (the user's exact ask).
+    e2e_apply(&a, vec![format!("{name_b}:out0")], vec![]);
+
+    // Both sides watch; each must classify the other as a Sibling.
+    a.cmd(Cmd::SetGraphWatch(true));
+    b2.cmd(Cmd::SetGraphWatch(true));
+    let snap_a = wait_for(&a, |e| matches!(e, Evt::Graph(_)), Duration::from_secs(5))
+        .and_then(|e| match e {
+            Evt::Graph(s) => Some(s),
+            _ => None,
+        })
+        .expect("A pushed a graph snapshot");
+    let self_a = snap_a
+        .nodes
+        .iter()
+        .find(|n| n.client == name_a)
+        .expect("self node present");
+    assert_eq!(self_a.kind, NodeKind::Self_);
+    let b_node = snap_a
+        .nodes
+        .iter()
+        .find(|n| n.client == name_b)
+        .unwrap_or_else(|| {
+            panic!(
+                "B ({name_b}) missing from A's graph: {:?}",
+                snap_a.nodes.iter().map(|n| &n.client).collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        b_node.kind,
+        NodeKind::Sibling,
+        "a registry/marker-verified slooper is a Sibling"
+    );
+    assert_eq!(b_node.pid, Some(std::process::id()));
+    eprintln!(
+        "DIAG snap_a nodes: {:?} edges: {:?}",
+        snap_a
+            .nodes
+            .iter()
+            .map(|n| (&n.client, n.kind))
+            .collect::<Vec<_>>(),
+        snap_a
+            .edges
+            .iter()
+            .map(|e| (
+                snap_a.nodes[e.src.node].client.clone(),
+                e.src.short.clone(),
+                snap_a.nodes[e.dst.node].client.clone(),
+                e.dst.short.clone(),
+                e.kind
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        snap_a.edges.iter().any(|e| {
+            snap_a.nodes[e.src.node].client == name_b
+                && e.src.short == "out0"
+                && snap_a.nodes[e.dst.node].client == name_a
+                && e.dst.short == "in0"
+        }),
+        "the patched {name_b}:out0 -> {name_a}:in0 wire appears, output->input (remote get_connections works)"
+    );
+
+    // B's view: A's name left the registry when B overwrote the pid-keyed
+    // entry, so B must find A through the MARKER (Law 5.4's second path).
+    let snap_b = wait_for(&b2, |e| matches!(e, Evt::Graph(_)), Duration::from_secs(5))
+        .and_then(|e| match e {
+            Evt::Graph(s) => Some(s),
+            _ => None,
+        })
+        .expect("B pushed a graph snapshot");
+    let a_node = snap_b
+        .nodes
+        .iter()
+        .find(|n| n.client == name_a)
+        .unwrap_or_else(|| {
+            panic!(
+                "A ({name_a}) missing from B's graph: {:?}",
+                snap_b.nodes.iter().map(|n| &n.client).collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        a_node.kind,
+        NodeKind::Sibling,
+        "marker-verified sibling (the other user / registry-miss path)"
+    );
+
+    // Law 8.1: a CLOSED window produces zero graph reads. Close, settle
+    // (drain whatever was queued before the close landed), then measure a
+    // window longer than two read intervals: any Graph event = a leak.
+    a.cmd(Cmd::SetGraphWatch(false));
+    let mut quiet = 0;
+    let settle_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < settle_deadline {
+        match a.evt_rx.recv_timeout(Duration::from_millis(400)) {
+            Ok(_) => quiet = 0,
+            Err(_) => {
+                quiet += 1;
+                if quiet >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(2300);
+    let mut leaked = false;
+    while Instant::now() < deadline {
+        if let Ok(Evt::Graph(_)) = a.evt_rx.recv_timeout(Duration::from_millis(200)) {
+            leaked = true;
+            break;
+        }
+    }
+    assert!(!leaked, "Law 8.1: a closed window must not read the graph");
+}

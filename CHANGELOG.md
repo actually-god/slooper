@@ -8,6 +8,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Inter-instance graph, engine half (no UI yet).** Running several slooper
+  instances now detects its siblings: each instance announces itself in a
+  per-user registry (pid-liveness swept, stale entries vanish) and a
+  server-side marker on its JACK/PipeWire-JACK client, and the new
+  manager-thread graph reader returns a snapshot of slooper nodes (self,
+  siblings, external clients) and the wires between their ports. Reads only
+  happen while a graph view is watching (zero when closed), at most once
+  per second, never on the realtime thread. See docs/INTER-INSTANCE.md.
 - **Piano roll: a movable playback bar.** Click or drag the roll's ruler
   strip (the bar-number band) to set where the preview starts: the green
   bar parks there (snapping like note edits), the preview button and SPACE
