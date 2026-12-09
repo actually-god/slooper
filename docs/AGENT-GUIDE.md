@@ -325,6 +325,8 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
                 (series design spines — binding law for their card series;
                 INTER-INSTANCE = the multi-instance routing-graph series),
+                THEMING-DESIGN.md = the custom-theme framework series
+                (THEME-1..5: declarative JSONC themes, law-bound tiers),
                 WINDOWS-PORT.md (the W-series port log), host-notes.md
                 (maintainer-machine plugin lore — NOT user docs), this file.
                 Tutorials live in the GitHub wiki
