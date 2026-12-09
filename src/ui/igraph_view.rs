@@ -497,7 +497,7 @@ fn body(ui: &mut egui::Ui, app: &mut App) {
             }
             if let Some(s) = &app.igraph {
                 let (txt, stale) = age_label(s.taken_at_ms, crate::instances::now_ms());
-                let col = if stale { kit::WARN } else { kit::CAPTION };
+                let col = if stale { kit::active_palette().warn } else { kit::active_palette().caption };
                 ui.label(egui::RichText::new(txt).small().color(col))
                     .on_hover_text("age of the snapshot drawn below");
             }
@@ -584,7 +584,7 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
     let (resp, painter) = ui.allocate_painter(size, Sense::hover());
     let o = resp.rect.min.to_vec2();
     painter.rect_filled(resp.rect, 0.0, kit::KIT_BG);
-    painter.rect_stroke(resp.rect, 0.0, Stroke::new(1.0, kit::EDGE), StrokeKind::Inside);
+    painter.rect_stroke(resp.rect, 0.0, Stroke::new(1.0, kit::active_palette().edge), StrokeKind::Inside);
     let small = egui::TextStyle::Small.resolve(ui.style());
     let body = egui::TextStyle::Body.resolve(ui.style());
     let mono = egui::TextStyle::Monospace.resolve(ui.style());
@@ -603,10 +603,10 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
         let n = &snap.nodes[p.col.node];
         let r = p.rect.translate(o);
         let is_self = n.kind == NodeKind::Self_;
-        let edge = if is_self { kit::ACCENT } else { kit::MUTED };
+        let edge = if is_self { kit::active_palette().accent } else { kit::active_palette().muted };
         painter.rect_stroke(r, 2.0, Stroke::new(1.0, edge), StrokeKind::Inside);
         let clip = painter.with_clip_rect(r);
-        let name_col = if is_self { kit::ACCENT } else { kit::TEXT };
+        let name_col = if is_self { kit::active_palette().accent } else { kit::active_palette().text };
         clip.text(
             r.min + vec2(8.0, 4.0),
             egui::Align2::LEFT_TOP,
@@ -625,11 +625,11 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
             egui::Align2::LEFT_TOP,
             ident,
             small.clone(),
-            kit::CAPTION,
+            kit::active_palette().caption,
         );
         painter.line_segment(
             [r.min + vec2(0.0, HEAD_H), r.min + vec2(COL_W, HEAD_H)],
-            Stroke::new(1.0, kit::SEP),
+            Stroke::new(1.0, kit::active_palette().sep),
         );
         if p.col.rows.is_empty() {
             clip.text(
@@ -637,7 +637,7 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
                 egui::Align2::LEFT_CENTER,
                 "(no connected ports)",
                 small.clone(),
-                kit::MUTED,
+                kit::active_palette().muted,
             );
         }
         for (i, row) in p.col.rows.iter().enumerate() {
@@ -647,9 +647,9 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
             } else {
                 (r.min.x + 8.0, egui::Align2::LEFT_CENTER)
             };
-            clip.text(pos2(x, y), al, &row.short, mono.clone(), kit::TEXT);
+            clip.text(pos2(x, y), al, &row.short, mono.clone(), kit::active_palette().text);
             let ax = if row.is_out { r.max.x } else { r.min.x };
-            painter.circle_filled(pos2(ax, y), ROW_H * 0.2, if is_self { kit::ACCENT } else { kit::MUTED });
+            painter.circle_filled(pos2(ax, y), ROW_H * 0.2, if is_self { kit::active_palette().accent } else { kit::active_palette().muted });
         }
     }
 
@@ -657,11 +657,11 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
     for g in geos {
         let hot = hover == Some(g.idx);
         let col = if hot {
-            kit::ACCENT
+            kit::active_palette().accent
         } else if g.midi {
-            kit::MUTED
+            kit::active_palette().muted
         } else {
-            kit::AUTO
+            kit::active_palette().auto
         };
         let w = if hot { 2.5 } else { 1.5 };
         let stroke = Stroke::new(w, col);
@@ -690,7 +690,7 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
                 label_left,
             } => {
                 let (a, b) = (*a + o, *b + o);
-                painter.line_segment([a, b], Stroke::new(w, if hot { kit::ACCENT } else { kit::MUTED }));
+                painter.line_segment([a, b], Stroke::new(w, if hot { kit::active_palette().accent } else { kit::active_palette().muted }));
                 let (al, dx) = if *label_left {
                     (egui::Align2::RIGHT_CENTER, -3.0)
                 } else {
@@ -701,7 +701,7 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
                     al,
                     elide(label, 20),
                     small.clone(),
-                    kit::MUTED,
+                    kit::active_palette().muted,
                 );
             }
         }
