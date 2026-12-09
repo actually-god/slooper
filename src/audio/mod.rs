@@ -421,6 +421,14 @@ impl Default for AutoOut {
 pub enum Cmd {
     /// Re-enumerate remote audio ports and send them back.
     Refresh,
+    /// v298 (IGRAPH-1): the inter-instance routing-graph window opened
+    /// (true) or closed (false). While open, the JACK manager reads the
+    /// graph at most once per second and pushes [`Evt::Graph`]
+    /// (docs/INTER-INSTANCE.md § 8); closed = zero graph reads (Law 8.1).
+    SetGraphWatch(bool),
+    /// v298: read the graph NOW (the window's Refresh button). No-op
+    /// while the window is closed.
+    GraphRead,
     /// Connect the selected external ports to mix slots 0..n-1 (disconnecting
     /// whatever was there before). Empty lists stop all audio; MIDI monitoring
     /// keeps running. Selections beyond `MAX_SLOTS` are ignored (with an error).
@@ -630,6 +638,10 @@ pub enum Evt {
         ins: Vec<PortInfo>,
         outs: Vec<PortInfo>,
     },
+    /// v298 (IGRAPH-1): the inter-instance routing-graph snapshot
+    /// (docs/INTER-INSTANCE.md § 6). Pushed while the graph window is
+    /// open; the GUI mirrors it into `App::igraph` (Law 6.5).
+    Graph(crate::igraph::GraphSnapshot),
     Applied {
         ins: usize,
         outs: usize,
@@ -886,6 +898,14 @@ trait ManagerBackend {
     fn is_self_output(&self, _name: &str) -> bool {
         false
     }
+    /// v298 (IGRAPH-1): the routing-graph window opened (true) or closed
+    /// (false). The JACK backend starts/stops its ≤1 Hz graph reads here
+    /// (docs/INTER-INSTANCE.md § 8); backends without a server graph keep
+    /// the no-op (WASAPI's degraded view is IGRAPH-3's).
+    fn set_graph_watch(&mut self, _on: bool, _tx: &EvtTx) {}
+    /// v298: read the graph now (the window's Refresh button); no-op
+    /// while unwatched (Law 8.1: closed window = zero reads).
+    fn graph_read(&mut self, _tx: &EvtTx) {}
 }
 
 /// v216: True when a full port name (`client:port` in any of JACK's
@@ -3674,6 +3694,8 @@ fn manager_loop(
         };
         match cmd_rx.recv_timeout(tick) {
             Ok(Cmd::Refresh) => session.refresh(evt_tx),
+            Ok(Cmd::SetGraphWatch(on)) => session.set_graph_watch(on, evt_tx),
+            Ok(Cmd::GraphRead) => session.graph_read(evt_tx),
             Ok(Cmd::SetMidiInputs(sel)) => session.set_midi_inputs(&sel, evt_tx),
             Ok(Cmd::Apply { ins, outs }) => {
                 session.apply(&ins, &outs, evt_tx);
