@@ -1224,7 +1224,6 @@ const COL_AUTO_GRID: Color32 = Color32::from_gray(35);
 const COL_AUTO_BAR_LINE: Color32 = Color32::from_gray(52);
 const COL_AUTO_BEAT_LINE: Color32 = Color32::from_gray(32);
 /// Axis tick text — the exact kit MUTED value (ts-028 exact-token rule).
-const COL_AUTO_TICK_TXT: Color32 = crate::kit::MUTED;
 const COL_AUTO_BAR_TXT: Color32 = Color32::from_gray(130);
 /// Curve stroke + unselected node dots (one ink, one meaning).
 const COL_AUTO_LINE: Color32 = Color32::from_rgb(255, 120, 120);
@@ -9267,7 +9266,7 @@ impl App {
                     [egui::pos2(rect.min.x, mid), egui::pos2(rect.max.x, mid)],
                     // v178 (ts-028 exact-token adoption): the zero axis IS
                     // the kit separator gray.
-                    egui::Stroke::new(1.0, crate::kit::SEP_SOFT),
+                    egui::Stroke::new(1.0, crate::kit::active_palette().sep_soft),
                 );
                 // fades as translucent curves ON the waveform
                 let fin_s = (ed.fade_in_ms.max(0.0) as f64 * sr / 1000.0).min(out_len as f64);
@@ -9323,7 +9322,7 @@ impl App {
                 }
                 // ---- stretch strip ----------------------------------------
                 p.rect_filled(strip, 0.0, COL_SE_STRIP_BG);
-                p.rect_stroke(strip, 0.0, egui::Stroke::new(1.0, crate::kit::SEP_SOFT), egui::StrokeKind::Inside);
+                p.rect_stroke(strip, 0.0, egui::Stroke::new(1.0, crate::kit::active_palette().sep_soft), egui::StrokeKind::Inside);
                 let src_x = x_of(src_len as f64);
                 p.line_segment(
                     [egui::pos2(src_x, strip.min.y + 2.0), egui::pos2(src_x, strip.max.y - 2.0)],
@@ -12588,7 +12587,7 @@ impl App {
                     RichText::new("peak L / R (dBFS)")
                         .small()
                         .weak()
-                        .color(crate::kit::CAPTION),
+                        .color(crate::kit::active_palette().caption),
                 )
                 .on_hover_text(
                     "Sample peak hold per channel, post master gain (dBFS). \
@@ -12663,7 +12662,7 @@ impl App {
                     RichText::new("LUFS \u{b7} live master")
                         .small()
                         .strong()
-                        .color(crate::kit::READOUT),
+                        .color(crate::kit::active_palette().readout),
                 )
                 .on_hover_text(
                     "BS.1770-4 loudness of the live master output \
@@ -12908,7 +12907,7 @@ impl App {
             align,
             &line1,
             f9.clone(),
-            crate::kit::READOUT,
+            crate::kit::active_palette().readout,
         );
         if let Some(l2) = &line2 {
             p.text(
@@ -12925,7 +12924,7 @@ impl App {
                 egui::Align2::RIGHT_TOP,
                 d,
                 f9,
-                crate::kit::READOUT,
+                crate::kit::active_palette().readout,
             );
         }
     }
@@ -13687,7 +13686,7 @@ impl App {
                     egui::Align2::LEFT_CENTER,
                     format!("{:.2}s", gt / sr),
                     egui::FontId::proportional(9.0),
-                    COL_AUTO_TICK_TXT,
+                    crate::kit::active_palette().muted,
                 );
             }
         }
@@ -13703,7 +13702,7 @@ impl App {
                 egui::Align2::LEFT_CENTER,
                 format_gv(gv),
                 egui::FontId::proportional(9.0),
-                COL_AUTO_TICK_TXT,
+                crate::kit::active_palette().muted,
             );
         }
         // the curve
@@ -16250,7 +16249,7 @@ impl App {
                 egui::pos2(rect.max.x - SB, rect.min.y + ROLL_RULER_H),
             ),
             0.0,
-            crate::kit::SB_TRACK,
+            crate::kit::active_palette().sb_track,
         );
         let x_of = |t: f64| grid_x0 + ((t - roll.scroll_sec) * px_per_sec) as f32;
         // vscroll_px counts keyboard pixels scrolled up from the
@@ -16324,7 +16323,7 @@ impl App {
                 } else {
                     // v177: natural-key strip = the ONE edge token (ts-028
                     // filed row drained: gray(58) was a re-fork of kit::EDGE).
-                    crate::kit::EDGE
+                    crate::kit::active_palette().edge
                 },
             );
             // v37: key separators. Adjacent naturals (B|C) drew as
@@ -16376,7 +16375,7 @@ impl App {
                     let col = if lab.anchor {
                         Color32::from_gray(225)
                     } else {
-                        crate::kit::MUTED
+                        crate::kit::active_palette().muted
                     };
                     paint_edo_label(
                         &painter,
@@ -16481,7 +16480,7 @@ impl App {
             let is_sel = sel_note_set.contains(&idx);
             let dragging = matches!(roll.gesture, RollGesture::Move { idx: d, .. } if d == idx);
             let col = if dragging {
-                crate::kit::ACCENT
+                crate::kit::active_palette().accent
             } else if is_sel {
                 COL_NOTE_SEL
             } else {
@@ -16580,7 +16579,7 @@ impl App {
                             painter.circle_stroke(
                                 q,
                                 6.5,
-                                egui::Stroke::new(1.5f32, crate::kit::ACCENT),
+                                egui::Stroke::new(1.5f32, crate::kit::active_palette().accent),
                             );
                         }
                         nb_painted.push((idx, k, q));
@@ -16616,13 +16615,13 @@ impl App {
                     if let Some(p) = prev {
                         painter.line_segment(
                             [p, q],
-                            egui::Stroke::new(1.8f32, crate::kit::ACCENT),
+                            egui::Stroke::new(1.8f32, crate::kit::active_palette().accent),
                         );
                     }
                     prev = Some(q);
                 }
                 if let Some(q) = prev {
-                    painter.circle_filled(q, 3.5, crate::kit::ACCENT);
+                    painter.circle_filled(q, 3.5, crate::kit::active_palette().accent);
                 }
             }
         }
@@ -16633,7 +16632,7 @@ impl App {
                 painter.rect_stroke(
                     egui::Rect::from_two_pos(from, hp),
                     0.0,
-                    egui::Stroke::new(1.2f32, crate::kit::ACCENT),
+                    egui::Stroke::new(1.2f32, crate::kit::active_palette().accent),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -20131,7 +20130,7 @@ impl App {
                     egui::FontId::proportional(10.0),
                     // v178 (TS-023): exact-token adoption (ts-028 audit):
                     // this gray IS kit::TEXT.
-                    crate::kit::TEXT,
+                    crate::kit::active_palette().text,
                 );
                 let bresp = ui.interact(
                     block.expand(4.0),
@@ -20332,7 +20331,7 @@ impl App {
                     let col = if lab.anchor {
                         COL_SMAP_KEY_LBL
                     } else {
-                        crate::kit::MUTED
+                        crate::kit::active_palette().muted
                     };
                     paint_edo_label(
                         ui.painter(),
@@ -20695,7 +20694,7 @@ impl App {
                         // lights the zone too (winit feeds hovered files).
                         || ui.input(|i| !i.raw.hovered_files.is_empty());
             let col = if dragging {
-                crate::kit::ACCENT
+                crate::kit::active_palette().accent
             } else {
                 Color32::from_gray(75)
             };
@@ -26309,11 +26308,11 @@ fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
                 // tokens (v174 token doc names REC idle
                 // button text as WARN scope; identical
                 // values — zero visual drift).
-                crate::kit::MUTED
+                crate::kit::active_palette().muted
             } else if any_rec {
-                crate::kit::REC_ON
+                crate::kit::active_palette().rec_on
             } else {
-                crate::kit::WARN
+                crate::kit::active_palette().warn
             })
             .strong()
             .small(),
@@ -26812,7 +26811,7 @@ fn bind_fader_cell(
             [egui::pos2(gx, r.min.y + 2.0), egui::pos2(gx, r.max.y - 2.0)],
             // v177: the rail is the ONE soft-separator tone (ts-028 filed
             // gray-48 re-fork drained into kit::SEP_SOFT).
-            egui::Stroke::new(3.0, crate::kit::SEP_SOFT),
+            egui::Stroke::new(3.0, crate::kit::active_palette().sep_soft),
         );
         let y = r.max.y - 4.0 - f * (r.height() - 8.0);
         p.rect_filled(
@@ -29907,7 +29906,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     let lid =
                         egui::LayerId::new(egui::Order::Foreground, egui::Id::new("dock-zone-hl"));
                     let p = ui.ctx().layer_painter(lid);
-                    let ghost = crate::kit::ACCENT;
+                    let ghost = crate::kit::active_palette().accent;
                     p.rect_filled(g, 3.0, ghost.linear_multiply(0.22));
                     p.rect_stroke(
                         g,
@@ -29936,12 +29935,12 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                         p.rect_filled(
                             g,
                             3.0,
-                            crate::kit::ACCENT.linear_multiply(0.22),
+                            crate::kit::active_palette().accent.linear_multiply(0.22),
                         );
                         p.rect_stroke(
                             g,
                             3.0,
-                            egui::Stroke::new(2.0, crate::kit::ACCENT),
+                            egui::Stroke::new(2.0, crate::kit::active_palette().accent),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -29968,12 +29967,12 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                             egui::pos2(dr[0] + dr[2], dr[1] + dr[3]),
                         ),
                         3.0,
-                        egui::Stroke::new(1.0, crate::kit::ACCENT),
+                        egui::Stroke::new(1.0, crate::kit::active_palette().accent),
                         egui::StrokeKind::Inside,
                     );
                 }
                 let fid = ui.style().text_styles[&egui::TextStyle::Small].clone();
-                let galley = p.layout_no_wrap(win_title(app, ci), fid, crate::kit::ACCENT);
+                let galley = p.layout_no_wrap(win_title(app, ci), fid, crate::kit::active_palette().accent);
                 let csz = galley.size() + egui::vec2(12.0, 6.0);
                 let mut cmin = pt + egui::vec2(12.0, 16.0);
                 if cmin.x + csz.x > vp.max.x - 4.0 {
@@ -29987,10 +29986,10 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                 p.rect_stroke(
                     chip,
                     3.0,
-                    egui::Stroke::new(1.0, crate::kit::ACCENT),
+                    egui::Stroke::new(1.0, crate::kit::active_palette().accent),
                     egui::StrokeKind::Inside,
                 );
-                p.galley(chip.min + egui::vec2(6.0, 3.0), galley, crate::kit::ACCENT);
+                p.galley(chip.min + egui::vec2(6.0, 3.0), galley, crate::kit::active_palette().accent);
             }
         }
     }
@@ -30016,11 +30015,11 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             let br = win_dock_btn_rect(&r);
             let hot = hover.map(|h| br.expand(2.0).contains(h)).unwrap_or(false);
             let (fill, stroke) = if hot {
-                (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::ACCENT))
+                (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::active_palette().accent))
             } else {
                 (
                     COL_DOCK_BTN,
-                    egui::Stroke::new(1.0, crate::kit::MUTED),
+                    egui::Stroke::new(1.0, crate::kit::active_palette().muted),
                 )
             };
             p.rect_filled(br, 3.0, fill);
@@ -30039,7 +30038,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             p.rect_filled(
                 egui::Rect::from_min_max(egui::pos2(ic.max.x - bar_w, ic.min.y), ic.max),
                 0.0,
-                crate::kit::ACCENT,
+                crate::kit::active_palette().accent,
             );
             if hot {
                 let msg = "dock into the last slot";
@@ -30079,9 +30078,9 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                 let follow = app.mixer_follow_tracks;
                 let selected = !follow;
                 let (fill, stroke) = if selected || chip_hot {
-                    (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::ACCENT))
+                    (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::active_palette().accent))
                 } else {
-                    (COL_DOCK_BTN, egui::Stroke::new(1.0, crate::kit::MUTED))
+                    (COL_DOCK_BTN, egui::Stroke::new(1.0, crate::kit::active_palette().muted))
                 };
                 p.rect_filled(cr, 3.0, fill);
                 p.rect_stroke(cr, 3.0, stroke, egui::StrokeKind::Inside);
@@ -30090,7 +30089,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     egui::Align2::CENTER_CENTER,
                     mixer_link_label(follow),
                     fid.clone(),
-                    crate::kit::TEXT,
+                    crate::kit::active_palette().text,
                 );
                 if chip_hot {
                     // The manual tooltip has no egui layout to wrap it —
@@ -30137,7 +30136,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     p.rect_stroke(
                         tr,
                         3.0,
-                        egui::Stroke::new(1.0, crate::kit::MUTED),
+                        egui::Stroke::new(1.0, crate::kit::active_palette().muted),
                         egui::StrokeKind::Inside,
                     );
                     for (i, ln) in lines.iter().enumerate() {
@@ -30146,7 +30145,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                             egui::Align2::LEFT_CENTER,
                             ln,
                             fid.clone(),
-                            crate::kit::TEXT,
+                            crate::kit::active_palette().text,
                         );
                     }
                 }
@@ -30866,7 +30865,7 @@ fn rack_file_row(
             }
         }
         if ui
-            .button(RichText::new("delete file").color(crate::kit::DESTROY))
+            .button(RichText::new("delete file").color(crate::kit::active_palette().destroy))
             .on_hover_text("Removes every clip using this asset AND deletes the file on disk")
             .clicked()
         {
@@ -30902,7 +30901,7 @@ fn rack_file_row(
 /// kind identity vs "this button deletes" — do not merge.
 fn rack_kind_color(kind: u8) -> Color32 {
     match kind {
-        1 => crate::kit::ACCENT,
+        1 => crate::kit::active_palette().accent,
         2 => Color32::from_rgb(255, 120, 120),
         3 => Color32::from_rgb(190, 150, 255),
         _ => Color32::from_rgb(210, 175, 120),
@@ -31329,7 +31328,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         if let Some(e) = err {
                             ui.label(
                                 RichText::new(format!("\u{d7} {}", e))
-                                    .color(crate::kit::DANGER)
+                                    .color(crate::kit::active_palette().danger)
                                     .small(),
                             );
                         }
@@ -31599,7 +31598,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         && !key_tail.starts_with('#')
                                         && ui
                                             .button(RichText::new("delete folder").color(
-                                                crate::kit::DESTROY,
+                                                crate::kit::active_palette().destroy,
                                             ))
                                             .on_hover_text(
                                                 "Delete this sub-folder \u{2014} only when it \
@@ -32170,7 +32169,7 @@ fn rack_project_row(
                 }
                 if ui
                     .button(RichText::new("delete file").color(
-                        crate::kit::DESTROY,
+                        crate::kit::active_palette().destroy,
                     ))
                     .on_hover_text(
                         "permanently remove this file \u{b7} clips using it go silent",
@@ -32233,7 +32232,7 @@ fn lufs_row(ui: &mut egui::Ui, cap: &str, val: Option<f64>, unit: &str, tip: &st
             egui::Label::new(
                 RichText::new(cap)
                     .small()
-                    .color(crate::kit::CAPTION),
+                    .color(crate::kit::active_palette().caption),
             )
             .selectable(false),
         )
@@ -33098,9 +33097,9 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         ui.spacing_mut().item_spacing.x = 4.0;
         // v174 (TS-020): kit indicator tokens (values byte-frozen).
         let rec_btn = egui::Button::new(RichText::new(rec_lbl).color(if any_rec {
-            crate::kit::REC_ON
+            crate::kit::active_palette().rec_on
         } else {
-            crate::kit::WARN
+            crate::kit::active_palette().warn
         }))
         .small()
         .min_size(egui::vec2(56.0, 0.0));
@@ -33174,7 +33173,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // Fader labels above (auto-state marker parity with the strip).
     let (vshow, vauto) = level_shown(app, t, KIND_VOL);
     let (gshow, gauto) = level_shown(app, t, KIND_GAIN);
-    let auto_col = crate::kit::AUTO;
+    let auto_col = crate::kit::active_palette().auto;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_sized(
@@ -33548,7 +33547,7 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         ui.painter().hline(
             band.x_range(),
             band.bottom() - 0.5,
-            egui::Stroke::new(1.0, crate::kit::SEP),
+            egui::Stroke::new(1.0, crate::kit::active_palette().sep),
         );
     }
     // Track strips may only paint BELOW the band — their absolute
@@ -33621,7 +33620,7 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
                 // partway out of the panel edge with it).
                 base.x_range(),
                 y + th + TRACK_SEP_HIT * 0.5,
-                egui::Stroke::new(1.0, crate::kit::SEP_SOFT),
+                egui::Stroke::new(1.0, crate::kit::active_palette().sep_soft),
             );
         }
         y += th + TRACK_SEP_HIT;
@@ -33754,12 +33753,12 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         let ty = vbar.min.y + (scroll / v_max) * (bar_h - thumb_h);
         if track_a > 0.0 {
             ui.painter()
-                .rect_filled(band, 0.0, crate::kit::SB_TRACK.gamma_multiply(track_a));
+                .rect_filled(band, 0.0, crate::kit::active_palette().sb_track.gamma_multiply(track_a));
         }
         let thumb = if bar_hover {
-            crate::kit::SB_THUMB_HI
+            crate::kit::active_palette().sb_thumb_hi
         } else {
-            crate::kit::SB_THUMB
+            crate::kit::active_palette().sb_thumb
         };
         // The v254 1.5 px inset scales with the animated width so the
         // thumb never degenerates while the bar is thin.
@@ -34378,9 +34377,9 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // frozen byte-identical by kit::v174_kit_signal_tokens_frozen).
         let rec_btn =
             egui::Button::new(RichText::new(rec_lbl).color(if any_rec {
-                crate::kit::REC_ON
+                crate::kit::active_palette().rec_on
             } else {
-                crate::kit::WARN
+                crate::kit::active_palette().warn
             }))
             .small();
         if ui
@@ -34620,7 +34619,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 // text + its own explanation (v54 standard).
                 .add_sized(
                     [MIX_STRIP_LANE_W, row_h],
-                    egui::Button::new(RichText::new("-").color(crate::kit::DANGER).small()),
+                    egui::Button::new(RichText::new("-").color(crate::kit::active_palette().danger).small()),
                 )
                 .on_hover_text(
                     "Remove the last child lane \u{2014} clips on it are \
@@ -34990,7 +34989,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 "{failed} plugin file(s) failed to open \u{2014} the MIXER CHAIN \
                  window\u{2019}s \"+ VST plugin\" list names them"
             ))
-            .color(crate::kit::DANGER)
+            .color(crate::kit::active_palette().danger)
             .small(),
         );
     }
@@ -35483,7 +35482,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                 ui.painter().rect_stroke(
                     band,
                     0.0,
-                    egui::Stroke::new(1.2f32, crate::kit::ACCENT),
+                    egui::Stroke::new(1.2f32, crate::kit::active_palette().accent),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -36207,7 +36206,7 @@ fn lane_row(
         egui::Align2::LEFT_TOP,
         format!("T{} {}", t + 1, if k == 0 { "track" } else { "child" }),
         egui::FontId::proportional(9.0),
-        crate::kit::MUTED,
+        crate::kit::active_palette().muted,
     );
     for (ci, (c, name)) in clips.iter().enumerate() {
         let alen = app.asset_len(c.asset);
@@ -36483,7 +36482,7 @@ fn lane_row(
                 ui.painter().rect_stroke(
                     gres,
                     2.0,
-                    egui::Stroke::new(1.5, crate::kit::REC_ON),
+                    egui::Stroke::new(1.5, crate::kit::active_palette().rec_on),
                     egui::StrokeKind::Inside,
                 );
                 // Peak columns: a bounded scan (>=1 sample per column,
@@ -36581,7 +36580,7 @@ fn lane_row(
         ui.painter().rect_stroke(
             rect.shrink(1.0),
             2.0,
-            egui::Stroke::new(1.5, crate::kit::ACCENT),
+            egui::Stroke::new(1.5, crate::kit::active_palette().accent),
             egui::StrokeKind::Inside,
         );
     }
@@ -38335,7 +38334,7 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
                     .monospace()
                     .small()
                     .color(if automated {
-                        crate::kit::AUTO
+                        crate::kit::active_palette().auto
                     } else {
                         egui::Visuals::dark().noninteractive().text_color()
                     }),
@@ -38534,7 +38533,7 @@ fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize, h: f32) {
             "not loaded — open the FX chain window (FX button) to rescan or remove"
         });
         let color = if ok {
-            crate::kit::ACCENT
+            crate::kit::active_palette().accent
         } else {
             Color32::from_gray(140)
         };
@@ -39357,19 +39356,19 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                         // never silently wrong (v76 honesty doctrine).
                         ui.label(
                             RichText::new("× bridge lost — firewall-muted (remove or replace)")
-                                .color(crate::kit::DANGER)
+                                .color(crate::kit::active_palette().danger)
                                 .small(),
                         );
                     } else if matches!(row, ChainRow::Vst { entry: None, .. }) {
                         ui.label(
                             RichText::new("× not loaded (Rescan Plugins below)")
-                                .color(crate::kit::DANGER)
+                                .color(crate::kit::active_palette().danger)
                                 .small(),
                         );
                     } else if !loaded {
                         ui.label(
                             RichText::new("× script missing (Rescan effects below)")
-                                .color(crate::kit::DANGER)
+                                .color(crate::kit::active_palette().danger)
                                 .small(),
                         );
                     } else if bypassed {
@@ -39667,7 +39666,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             let short: String = t.chars().take(140).collect();
             ui.label(
                 RichText::new(format!("× {}", short.replace('\n', " · ")))
-                    .color(crate::kit::DANGER)
+                    .color(crate::kit::active_palette().danger)
                     .small(),
             )
             .on_hover_text(t);
@@ -39949,7 +39948,7 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
         };
         let r = ui.label(RichText::new(state).weak().small().color(if warn {
             // v177: the ONE warning-indicator token (ts-028 filed row).
-            crate::kit::WARN
+            crate::kit::active_palette().warn
         } else {
             Color32::from_gray(160)
         }));
@@ -65591,9 +65590,11 @@ mod tests {
             if file == "ui.rs" {
                 // Polarity guard: v54 unified 18 sites in this file; an
                 // empty window would silently vacuate the absence check.
+                // v304 retarget (THEME-3 law 10): the unified sites ARE the
+                // palette reads now — same polarity, same floor, new needle.
                 assert!(
-                    srcs.matches("kit::ACCENT").count() >= 18,
-                    "ui.rs production window must carry the unified kit sites"
+                    srcs.matches("kit::active_palette().accent").count() >= 18,
+                    "ui.rs production window must carry the unified palette reads"
                 );
             }
             let ns: String = srcs.chars().filter(|c| !c.is_whitespace()).collect();
@@ -65694,9 +65695,10 @@ mod tests {
              project-row edit chip must share the home"
         );
         assert_eq!(
-            rack.matches("kit::DESTROY").count(),
+            // v304 retarget (THEME-3): the delete sites read the palette now.
+            rack.matches("kit::active_palette().destroy").count(),
             3,
-            "both delete-file buttons + delete-folder must use kit::DESTROY"
+            "both delete-file buttons + delete-folder must use the destroy palette read"
         );
     }
 
@@ -71716,8 +71718,9 @@ mod tests {
         let e = prod.find("fn arrow_button(").expect("arrow helper");
         assert!(s < e);
         assert!(
-            prod[s..e].matches("kit::DANGER").count() >= 3,
-            "the chain body must color its three failure labels with kit::DANGER"
+            // v304 retarget (THEME-3): the chain body reads the palette now.
+            prod[s..e].matches("kit::active_palette().danger").count() >= 3,
+            "the chain body must color its three failure labels with the danger palette read"
         );
     }
 
@@ -79944,7 +79947,8 @@ mod tests {
             "// pattern end + playhead",
         );
         assert_eq!(
-            roll.matches("crate::kit::MUTED").count(),
+            // v304 retarget (THEME-3): palette read is the kit token's home now.
+            roll.matches("crate::kit::active_palette().muted").count(),
             1,
             "roll intermediate tint is the kit token"
         );
@@ -79955,7 +79959,8 @@ mod tests {
         );
         let strip = grab("let lab = crate::tune::label_live(wn);", "// Black keys straddle");
         assert_eq!(
-            strip.matches("crate::kit::MUTED").count(),
+            // v304 retarget (THEME-3): palette read is the kit token's home now.
+            strip.matches("crate::kit::active_palette().muted").count(),
             1,
             "strip intermediate tint is the kit token"
         );
@@ -81290,7 +81295,9 @@ mod tests {
                     // render inline; the tail lane hover carries the strip's
                     // explanation contract now.
                     "stacked lanes play ADDITIVELY",
-                    "kit::DANGER",
+                    // v304 retarget (THEME-3): the destructive read is the
+                    // palette read now (THEMING-DESIGN § 6 Wire item 1).
+                    "kit::active_palette().danger",
                     "clips on this track",
                 ],
             ),
@@ -81424,17 +81431,19 @@ mod tests {
             if l.contains("RichText::new(\"+\").small())") {
                 plus = Some(i);
             }
-            if l.contains("RichText::new(\"-\").color(crate::kit::DANGER).small()") {
+            if l.contains("RichText::new(\"-\").color(crate::kit::active_palette().danger).small())")
+            {
                 minus = Some(i);
             }
         }
         let m = minus.expect("lane remove button exists");
         let win: String = lines[m..m + 8].join("\n");
-        assert!(win.contains("kit::DANGER"), "destructive '-' must ride kit::DANGER");
+        // v304 retarget (THEME-3): the destructive read is the palette read now.
+        assert!(win.contains("kit::active_palette().danger"), "destructive '-' must ride the danger palette read");
         assert!(win.contains("on_hover"), "destructive '-' must explain itself");
         let p = plus.expect("lane add button exists");
         let win: String = lines[p..p + 8].join("\n");
-        assert!(!win.contains("kit::DANGER"), "the '+' sibling must NOT wear DANGER");
+        assert!(!win.contains("kit::active_palette().danger"), "the '+' sibling must NOT wear DANGER");
     }
 
     /// v174 runtime: the source checkboxes round-trip through real UI and
@@ -82259,8 +82268,9 @@ mod tests {
             "grid lane bg must read kit::SPEC_BG"
         );
         let lane = v86_fn_region(prod, "fn lane_row(");
-        assert!(lane.contains("crate::kit::MUTED"), "lane tag text -> kit::MUTED");
-        assert!(lane.contains("crate::kit::REC_ON"), "lane rec stroke -> kit::REC_ON");
+        // v304 retarget (THEME-3): palette reads are the kit tokens' home now.
+        assert!(lane.contains("crate::kit::active_palette().muted"), "lane tag text -> kit::MUTED");
+        assert!(lane.contains("crate::kit::active_palette().rec_on"), "lane rec stroke -> kit::REC_ON");
         // (d) Grab-edge tolerances: ONE home, divergence deliberate, and no
         // call site may re-declare its own value again.
         assert!(prod.contains("const GRAB_EDGE_LANE: f32 = 7.0;"));
@@ -82446,12 +82456,13 @@ mod tests {
             assert!(!roll.contains(b), "roll_inner still forks literal {b}");
         }
         // (c) Where KIT owns the value, the roll calls kit.
+        // v304 retarget (THEME-3): palette reads are the kit tokens' home now.
         assert!(
-            roll.contains("crate::kit::EDGE"),
+            roll.contains("crate::kit::active_palette().edge"),
             "natural-key strip rows must read kit::EDGE"
         );
         assert!(
-            roll.contains("crate::kit::ACCENT"),
+            roll.contains("crate::kit::active_palette().accent"),
             "the drag accent stays kit::ACCENT"
         );
     }
@@ -82581,7 +82592,8 @@ mod tests {
             }
         }
         assert!(
-            fader.contains("crate::kit::SEP_SOFT"),
+            // v304 retarget (THEME-3): palette read is the token's home now.
+            fader.contains("crate::kit::active_palette().sep_soft"),
             "the fader rail reads the ONE soft-separator token"
         );
         for (name, val) in [
