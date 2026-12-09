@@ -1868,6 +1868,12 @@ pub struct ClapStageEntry {
     host_slot: std::sync::Arc<HostSlot>,
     /// v103: per-track pitch-bend range (see vsthost::StageEntry).
     bend_range: std::sync::Arc<AtomicU8>,
+    /// v297 (card t_3ae5cef9): the plugin's OWN bend-range control,
+    /// calibrated at open (None = none / not confidently identified). When
+    /// present `set_bend_range` drives it to the track range so an
+    /// RPN0-ignoring plugin still scales its wheel correctly. Control-plane
+    /// only; the RT thread never reads it.
+    bend_cell: Option<crate::vsthost::BendRangeCell>,
     /// v259 (amends v34): plugin side of `clap.gui` (null = the plugin
     /// ships no window at all). Captured once at open; `open_clap_editor`
     /// is the only consumer, always on the shared GUI thread.
@@ -2420,10 +2426,21 @@ impl StageEntry for ClapStageEntry {
         self.midi_drops.load(Ordering::Relaxed)
     }
     fn set_bend_range(&self, st: u8) {
-        self.bend_range.store(st.min(24), Ordering::Relaxed);
+        let st = st.min(24);
+        self.bend_range.store(st, Ordering::Relaxed);
+        // v297 (card t_3ae5cef9): drive the plugin's OWN bend-range control
+        // to the announced range (see the vsthost twin) — rides the normal
+        // param mirror, which fill_events pushes at the next block head.
+        if let Some(cell) = self.bend_cell {
+            self.set_param_cell(cell.index, cell.norm_for(st as f32));
+        }
     }
     fn bend_range(&self) -> u8 {
         self.bend_range.load(Ordering::Relaxed)
+    }
+    fn bend_range_limit(&self) -> Option<u8> {
+        self.bend_cell
+            .map(|c| c.full_scale_st().round().clamp(0.0, 24.0) as u8)
     }
 
     fn take_preset_report(&self) -> Option<crate::vsthost::PresetLoadEvent> {
@@ -2553,6 +2570,9 @@ impl StageEntry for ClapStageEntry {
         s.echo.clear();
         s.pending.clear();
         s.deliver.clear();
+        // v297: queued wheel values never reached the plugin — drop the
+        // dedup memory so the next bend always re-pushes.
+        s.bend.reset_wheel();
         s.abs_fed = 0;
         s.abs_processed = 0;
     }
@@ -2658,11 +2678,12 @@ impl ClapStageEntry {
                 // BendMirror::adopt; this twin's closure keeps the historic
                 // count-every-message behavior (always returns true).
                 let bpos = s.abs_processed;
+                let adopted: Option<u8>;
                 {
                     let RtState {
                         bend, pending, ..
                     } = s;
-                    bend.adopt(|m| {
+                    adopted = bend.adopt(|m| {
                         if pending.len() >= MIDI_QUEUE_CAP {
                             self.midi_drops.fetch_add(1, Ordering::Relaxed);
                         } else {
@@ -2670,6 +2691,12 @@ impl ClapStageEntry {
                         }
                         true
                     });
+                }
+                // v297: drive the plugin's own bend-range cell with the
+                // adopted range (covers the RT auto-widen); the param
+                // mirror is pushed by fill_events inside process_block.
+                if let (Some(r), Some(cell)) = (adopted, self.bend_cell) {
+                    self.set_param_cell(cell.index, cell.norm_for(r as f32));
                 }
                 // SAFETY: audio thread only; `s` is the single live RtState.
                 unsafe { self.process_block(s) };
@@ -2987,6 +3014,37 @@ fn open_inner(
         }
     }
 
+    // v297 (card t_3ae5cef9): calibrate the plugin's OWN bend-range control
+    // (if any) from its own value_to_text — the same detector the VST3 path
+    // uses. CLAP's plain↔norm map is the documented linear one, so a sample
+    // at norm n asks the plugin about plain = min + n*(max-min). Plugin code
+    // under the already-held loader lock, control thread, once at open.
+    let bend_cell = if params_ext.is_null() {
+        None
+    } else {
+        crate::vsthost::detect_bend_range_cell(&descs, |k, norm| {
+            let (lo, hi) = ranges[k];
+            let mut buf = [0 as c_char; 256];
+            let ok = unsafe {
+                ((*params_ext).value_to_text)(
+                    plugin,
+                    ids[k],
+                    lo + norm * (hi - lo),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                )
+            };
+            if !ok {
+                return None;
+            }
+            let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            (!s.is_empty()).then_some(s)
+        })
+    };
+
     // ---- audio ports: first input/output port shapes the buffers ----
     let mut in_ports = 0u32;
     // v261 (docs/SIDECHAIN.md § HOST SC BUS): the side-chain feed port
@@ -3169,6 +3227,7 @@ fn open_inner(
         midi_drops: std::sync::Arc::new(AtomicU64::new(0)),
         host_slot,
         bend_range,
+        bend_cell,
         gui: gui_ext,
         gui_api_ok: AtomicBool::new(gui_api_ok),
         params_ext,
