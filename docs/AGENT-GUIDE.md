@@ -322,8 +322,9 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 SIDECHAIN.md, SAMPLER-PITCH.md, MCP.md (human docs),
                 LATENCY.md (the v281 latency audit: budget + rig),
                 MCP-DESIGN.md (the MCP series design spine),
-                MIXER-ROUTING.md / SAMPLER-XFADE.md (series design
-                spines — binding law for their card series),
+                MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
+                (series design spines — binding law for their card series;
+                INTER-INSTANCE = the multi-instance routing-graph series),
                 WINDOWS-PORT.md (the W-series port log), host-notes.md
                 (maintainer-machine plugin lore — NOT user docs), this file.
                 Tutorials live in the GitHub wiki
