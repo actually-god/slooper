@@ -644,6 +644,23 @@ mod tests {
         assert_eq!(e.dst.short, "in0");
     }
 
+    /// A degenerate port listed as connected to ITSELF is not a wire
+    /// (guard in phase 1) — it must produce no edge.
+    #[test]
+    fn v298_igraph_self_loop_is_not_a_wire() {
+        let o = obs(
+            "slooper",
+            vec![client(
+                "slooper",
+                Some(7),
+                vec![port("out0", true, false, &["slooper:out0"])],
+            )],
+        );
+        let snap = build_snapshot(&o);
+        assert!(snap.edges.is_empty(), "self-loop dropped: {:?}", snap.edges);
+        assert_eq!(snap.nodes.len(), 1);
+    }
+
     #[test]
     fn v298_igraph_stale_sibling_vanishes_law_5_5() {
         let full = obs(
@@ -900,9 +917,14 @@ mod tests {
             1,
             "one marker writer"
         );
+        assert_eq!(
+            j.matches("crate::igraph::MARKER_KEY").count(),
+            2,
+            "writer + reader both use the frozen igraph constant"
+        );
         assert!(
-            j.contains("crate::igraph::MARKER_KEY"),
-            "the marker key is the frozen igraph constant, never a literal copy"
+            !j.contains(concat!("slooper.app/", "ns#instance")),
+            "the marker key is never a literal copy in the transport"
         );
     }
 }
