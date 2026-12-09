@@ -1038,6 +1038,14 @@ pub struct Config {
     /// either way (contrast for editing is intentional).
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// THEME-2 (card t_f90cff4d): the active custom-theme id — "" (or
+    /// "builtin") = the compiled-in look, byte-identical to a pre-theme
+    /// build (docs/THEMING-DESIGN.md D4: a SECOND field, never an overload
+    /// of `theme`, so old configs and downgrades stay trivially safe).
+    /// Names a `<id>.theme.jsonc` in the themes folder; an id that no
+    /// longer resolves falls back to the built-in and is KEPT here.
+    #[serde(default)]
+    pub ui_theme: String,
     /// v42/MPE: MIDI Polyphonic Expression. When set, pitch-bend (0xEx)
     /// and per-note aftertouch (0xAx) from the input port drive track
     /// instruments per channel/voice. Default OFF — classic single-channel
@@ -1183,6 +1191,7 @@ impl Default for Config {
             dyn_docks: Vec::new(),
             win_layouts: Vec::new(),
             theme: default_theme(),
+            ui_theme: String::new(),
             mpe: false,
             win_editor_embed: false,
             win_midi_inputs: Vec::new(),
