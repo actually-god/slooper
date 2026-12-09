@@ -275,14 +275,26 @@ mod tests {
     #[test]
     fn v298_registry_sweep_deletes_dead_pids_keeps_live() {
         let d = tmpdir("sweep");
-        let me = ent(std::process::id(), Some("slooper"));
+        #[allow(unused_mut)] // mutated on unix only (Windows probe is the IGRAPH-3 stub)
+        let mut me = ent(std::process::id(), Some("slooper"));
+        // The live entry must carry the REAL start time: the pid-reuse
+        // guard (±60 s) rightly rejects a "started just now" claim for a
+        // test process that has been running for minutes (CI: 800 s).
+        #[cfg(unix)]
+        {
+            me.started_at_ms = self_start_ms().expect("self starttime readable");
+        }
         // A pid that can never be alive: near the top of the pid space,
-        // and (on unix) guaranteed absent — 2^31-2 is never a live pid
-        // in practice; belt-and-braces: also verify via pid_alive first.
+        // 2^31-2 is never a live pid in practice. The Windows liveness
+        // probe is the IGRAPH-3 stub (always alive), so the dead-pid half
+        // of this pin is unix-only; the shape-sweep half runs everywhere.
         let dead_pid = 0x7FFF_FFFE_u32;
-        assert!(!pid_alive(dead_pid, now_ms()));
         write_entry(&d, &me).unwrap();
-        write_entry(&d, &ent(dead_pid, Some("slooper-1"))).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(!pid_alive(dead_pid, now_ms()));
+            write_entry(&d, &ent(dead_pid, Some("slooper-1"))).unwrap();
+        }
         std::fs::write(d.join("garbage.txt"), b"nope").unwrap();
         // Foreign shapes (non-numeric stem): NEVER ours to delete.
         std::fs::write(d.join("junk-note.json"), b"{not json").unwrap();
@@ -293,7 +305,9 @@ mod tests {
         let me_pid = me.pid;
         assert_eq!(alive, vec![me], "only the live pid survives");
         assert!(d.join(format!("{me_pid}.{ENTRY_EXT}")).exists(), "live entry kept");
+        #[cfg(unix)]
         assert!(!d.join(format!("{dead_pid}.{ENTRY_EXT}")).exists(), "dead pid swept");
+        let _ = dead_pid;
         assert!(d.join("garbage.txt").is_file(), "foreign files untouched");
         assert!(
             d.join("junk-note.json").is_file(),
