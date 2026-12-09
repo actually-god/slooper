@@ -64,6 +64,11 @@ pub(crate) mod mcp_windows;
 /// tools ride the App's private transport/save/load seams, one authority.
 pub(crate) mod mcp_transport;
 
+/// v301/IGRAPH-2 (card t_96fc12ea): the inter-instance routing-graph
+/// window (docs/INTER-INSTANCE.md § 9) — a child module so the Settings
+/// button and the window share ONE open/close seam on App.
+pub(crate) mod igraph_view;
+
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
 /// in no binary. NO `#[cfg(test)]` attr HERE — a top-level `\n#[cfg(test)]`
@@ -2036,6 +2041,18 @@ pub struct App {
     /// (docs/INTER-INSTANCE.md § 6), mirrored from `Evt::Graph` while the
     /// graph window is open (IGRAPH-2 renders it). None = never read yet.
     igraph: Option<crate::igraph::GraphSnapshot>,
+    /// v301 (IGRAPH-2): the routing-graph window's open flag — written ONLY
+    /// through `set_igraph_open` (it also arms/disarms the manager's reads).
+    igraph_open: bool,
+    /// v301: "MIDI wires" toggle (doc § 6.3 — DEFAULT OFF) and "all slots".
+    igraph_show_midi: bool,
+    igraph_show_all: bool,
+    /// v301: WASAPI degraded view's cached sibling list (re-read <= 1 Hz).
+    igraph_peers: Vec<crate::instances::InstanceEntry>,
+    igraph_peers_at: Option<std::time::Instant>,
+    /// v301: `cfg!(windows)` — a field only so Linux pins can reach the
+    /// WASAPI degraded branch (doc § 10).
+    igraph_os_windows: bool,
     sel_in: HashSet<String>,
     /// Selected outputs with their stereo routing (bit 0 = L, bit 1 = R);
     /// absent / 0 = not selected.
@@ -3346,6 +3363,12 @@ impl App {
             avail_in: Vec::new(),
             avail_out: Vec::new(),
             igraph: None,
+            igraph_open: false,
+            igraph_show_midi: false,
+            igraph_show_all: false,
+            igraph_peers: Vec::new(),
+            igraph_peers_at: None,
+            igraph_os_windows: cfg!(windows),
             sel_in,
             sel_out,
             applied: None,
@@ -25250,6 +25273,9 @@ impl App {
         if self.show_export {
             export_window(ui, self);
         }
+        if self.igraph_open {
+            igraph_view::window(ui, self);
+        }
         save_prompt_window(ui, self);
         load_window(ui, self);
         track_template_window(ui, self);
@@ -40513,9 +40539,24 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "AUDIO PORTS",
-                "audio ports jack input output apply stop refresh disconnect xrun server",
+                "audio ports jack input output apply stop refresh disconnect xrun server routing graph instances siblings",
             ) {
                 any = true;
+            // v301 (IGRAPH-2, doc § 9.1): the routing-graph button sits at the
+            // TOP of the selection, directly above the INPUTS list. A toggle
+            // through the ONE open/close seam (window X routes there too).
+            if ui
+                .button("Routing Graph")
+                .on_hover_text(
+                    "open the instance routing window \u{2014} which slooper instances are \
+                     wired to which, read from the audio server",
+                )
+                .clicked()
+            {
+                let want = !app.igraph_open;
+                app.set_igraph_open(want);
+            }
+            ui.add_space(4.0);
             port_list(ui, "INPUTS", "remote output ports (sources)", &app.avail_in, &mut app.sel_in);
             ui.add_space(8.0);
             port_list_lr(
@@ -95562,5 +95603,200 @@ mod tests {
              0.36 clicked_elsewhere layer trap) — the segmented toggle must \
              stay"
         );
+    }
+
+    // ───────────── v301 (IGRAPH-2, card t_96fc12ea) ─────────────
+
+    /// One tall-viewport frame (AUDIO PORTS is below the 853-px fold —
+    /// probe AND click through the same tall screen, v50 trap (a)).
+    fn v301_tall(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 2600.0))),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let shapes = std::mem::take(&mut out.shapes);
+        let prims = ctx.tessellate(shapes.clone(), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        shapes
+    }
+    fn v301_galleys(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Vec<egui::Pos2> {
+        shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    Some(t.pos + (t.galley.rect.center() - t.galley.rect.min))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    fn v301_click(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
+        v301_tall(app, ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
+        v301_tall(app, ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
+    }
+    fn v301_app(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        // fade-in premultiplies shape colours (egui 0.36 Area trap)
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        // explicit "jack" survives a missing DLL => the Live view on EVERY
+        // OS (Windows CI has no JACK DLL, auto would degrade).
+        app.win_backend = "jack".into();
+        app.show_settings = true;
+        v301_tall(&mut app, &ctx, vec![]);
+        (app, ctx)
+    }
+
+    /// AC1: the button is above the INPUTS header and ONLY adds that row —
+    /// it opens the window (and a second click closes it again).
+    #[test]
+    fn v301_igraph_button_sits_above_inputs_and_opens_window() {
+        let (mut app, ctx) = v301_app("v301-btn");
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        let btn_at = v301_galleys(&sh, "Routing Graph");
+        let inputs = v301_galleys(&sh, "INPUTS");
+        assert_eq!(btn_at.len(), 1, "exactly one Routing Graph button");
+        assert_eq!(inputs.len(), 1, "the INPUTS header is still there");
+        assert!(btn_at[0].y < inputs[0].y, "button ABOVE the INPUTS header: {btn_at:?} vs {inputs:?}");
+        let ports_hdr = v301_galleys(&sh, "AUDIO PORTS");
+        assert!(!ports_hdr.is_empty() && ports_hdr[0].y < btn_at[0].y, "inside the AUDIO PORTS section");
+        assert!(inputs[0].y - btn_at[0].y < 60.0, "directly above, not stranded elsewhere");
+        assert!(!app.igraph_open, "closed by default");
+        assert!(v301_galleys(&sh, "Instance routing").is_empty(), "no window while closed");
+        v301_click(&mut app, &ctx, btn_at[0]);
+        assert!(app.igraph_open, "click opens the window");
+        assert!(app.status.contains("routing graph: window opened"), "status echo: {}", app.status);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(!v301_galleys(&sh, "Instance routing").is_empty(), "window title painted");
+        // close + reopen cycle (the seam: X, button toggle, pins all route here)
+        app.set_igraph_open(false);
+        assert!(app.status.contains("window closed"), "{}", app.status);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(v301_galleys(&sh, "Instance routing").is_empty(), "closed window paints nothing");
+        app.set_igraph_open(true);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(!v301_galleys(&sh, "Instance routing").is_empty(), "reopens");
+    }
+
+    /// Law 8.1 end to end: opening arms the manager's reads, closing
+    /// disarms them, redundant calls send nothing.
+    #[test]
+    fn v301_igraph_open_close_seam_echoes() {
+        let (mut app, _ctx) = v301_app("v301-seam");
+        app.set_igraph_open(true);
+        assert_eq!(app.status, "routing graph: window opened \u{2014} reading the server (\u{2264} 1 read/s while open)");
+        app.status = "x".into();
+        app.set_igraph_open(true);
+        assert_eq!(app.status, "x", "idempotent: no second echo/command");
+        app.set_igraph_open(false);
+        assert!(app.status.contains("graph reads stopped"));
+    }
+
+    /// AC2: a mocked snapshot renders one column per instance, the port
+    /// rows, the pool legend — and the hover tooltip names a wire.
+    #[test]
+    fn v301_igraph_renders_nodes_and_edges_from_a_mocked_snapshot() {
+        use super::igraph_view::tests::mock_snapshot;
+        let (mut app, ctx) = v301_app("v301-render");
+        app.handle_evt(crate::audio::Evt::Graph(mock_snapshot()));
+        app.set_igraph_open(true);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        let sh = if v301_galleys(&sh, "slooper-115").is_empty() { v301_tall(&mut app, &ctx, vec![]) } else { sh };
+        assert_eq!(v301_galleys(&sh, "slooper-115").len(), 1, "sibling column header");
+        assert!(!v301_galleys(&sh, "self \u{b7} pid 100").is_empty(), "self identity line");
+        assert!(!v301_galleys(&sh, "sibling \u{b7} pid 200").is_empty(), "sibling identity line");
+        for r in ["out0", "in3", "out2", "in0", "out1"] {
+            assert!(!v301_galleys(&sh, r).is_empty(), "row {r} painted");
+        }
+        assert!(!v301_galleys(&sh, "carla:in_1").is_empty(), "external appears only as a stub label");
+        assert!(v301_galleys(&sh, "kbd").is_empty(), "MIDI wires default OFF: midi external hidden");
+        assert!(v301_galleys(&sh, "midi_in").is_empty(), "no MIDI rows by default");
+        assert!(!v301_galleys(&sh, "capture pool").is_empty(), "pool-semantics legend (Law 6.4)");
+        assert!(v301_galleys(&sh, "No other slooper").is_empty(), "not the empty state");
+        // wires: 2 curves + 1 stub segment = bezier shapes for the 2 slooper<->slooper edges
+        let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
+        assert_eq!(curves, 2, "one cubic per instance-to-instance connection");
+        // MIDI toggle through the window's checkbox: wires + rows appear, echo says so.
+        let p = v301_galleys(&sh, "MIDI wires")[0];
+        v301_click(&mut app, &ctx, p);
+        assert!(app.igraph_show_midi, "checkbox toggled");
+        assert!(app.status.contains("MIDI wires shown"), "{}", app.status);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(!v301_galleys(&sh, "midi_in").is_empty(), "MIDI rows now listed");
+        assert!(!v301_galleys(&sh, "kbd:out").is_empty(), "MIDI external stub now drawn");
+    }
+
+    /// AC3: zero peers => the honest empty state, no fake graph; before
+    /// the first read lands the window says so and draws nothing.
+    #[test]
+    fn v301_igraph_empty_states_are_honest() {
+        use crate::igraph::{GraphNode, GraphSnapshot, NodeKind};
+        let (mut app, ctx) = v301_app("v301-empty");
+        app.set_igraph_open(true);
+        v301_tall(&mut app, &ctx, vec![]); // a new Window sizes itself on its first pass
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(!v301_galleys(&sh, "reading the audio server").is_empty(), "no snapshot yet");
+        assert!(v301_galleys(&sh, "No other slooper").is_empty());
+        app.handle_evt(crate::audio::Evt::Graph(GraphSnapshot {
+            nodes: vec![GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None }],
+            edges: vec![],
+            self_client: "slooper".into(),
+            taken_at_ms: crate::instances::now_ms(),
+        }));
+        v301_tall(&mut app, &ctx, vec![]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(!v301_galleys(&sh, "No other slooper instances detected on this server").is_empty());
+        assert!(!v301_galleys(&sh, "start another slooper instance").is_empty(), "hint line");
+        let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
+        assert_eq!(curves, 0, "no fake wires");
+    }
+
+    /// AC4: the WASAPI degraded view (reached on Linux via the OS field):
+    /// explanation + honest sibling list, NO graph controls, no wires.
+    #[test]
+    fn v301_igraph_wasapi_degraded_view_is_honest() {
+        let (mut app, ctx) = v301_app("v301-degraded");
+        app.igraph_os_windows = true;
+        app.win_backend = "wasapi".into();
+        app.handle_evt(crate::audio::Evt::Graph(super::igraph_view::tests::mock_snapshot()));
+        app.igraph_peers = vec![crate::instances::InstanceEntry {
+            pid: 4242,
+            name: None,
+            backend: "wasapi".into(),
+            version: "0.9.9".into(),
+            started_at_ms: 1,
+        }];
+        app.igraph_peers_at = Some(std::time::Instant::now());
+        app.set_igraph_open(true);
+        app.igraph_peers_at = Some(std::time::Instant::now());
+        v301_tall(&mut app, &ctx, vec![]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(!v301_galleys(&sh, "WASAPI shared mode mixes at the OS level").is_empty(), "honest explanation");
+        assert!(!v301_galleys(&sh, "pid 4242").is_empty(), "sibling list from the registry");
+        assert!(v301_galleys(&sh, "all slots").is_empty(), "no graph controls without a graph");
+        assert!(v301_galleys(&sh, "MIDI wires").is_empty());
+        let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
+        assert_eq!(curves, 0, "no fake graph even though a snapshot is mirrored");
+    }
+
+    /// Pixel-unchanged guard: the settings AUDIO PORTS section keeps every
+    /// existing control; the only new galley is the button.
+    #[test]
+    fn v301_igraph_settings_section_otherwise_unchanged() {
+        let (mut app, ctx) = v301_app("v301-unchanged");
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        for needle in ["INPUTS", "OUTPUTS", "Apply Selection", "Stop", "Refresh"] {
+            assert!(!v301_galleys(&sh, needle).is_empty(), "{needle} still painted");
+        }
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").unwrap()];
+        assert_eq!(prod.matches("\"Routing Graph\"").count(), 1, "ONE button, one home");
+        let b = prod.find("\"Routing Graph\"").unwrap();
+        let i = prod.find(concat!("port_list(ui, \"INPUTS\"", ", \"remote output")).unwrap();
+        assert!(b < i && i - b < 1100, "button source sits immediately above port_list(INPUTS)");
     }
 }
