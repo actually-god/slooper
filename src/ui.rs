@@ -25748,14 +25748,19 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // edge (probe: 58.0 vs the plain label's 56.0 at the
                     // same cursor) — the v91 pin demands ONE left edge for
                     // the name+version stack, so the version row nudges.
-                    ui.horizontal(|ui| {
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .weak()
-                                .small(),
-                        );
-                    });
+                    // THEME-3: `topbar.version_row` folds this line (design
+                    // § 3.2 — still reachable via the Settings footer
+                    // "version: v…" row; v304_surfaces_all_reachable pins it).
+                    if crate::theme::surface_bool("topbar.version_row", true) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .weak()
+                                    .small(),
+                            );
+                        });
+                    }
                 })
                 .response
                 .on_hover_text(title);
@@ -25775,8 +25780,21 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // within a frame the LAST write wins (single `status` field,
                 // freshness detected at frame top — see the status_seen seam).
                 let avail = ui.available_width();
-                let fold = avail < TOPBAR_FOLD_AVAIL;
-                let compact = avail < TOPBAR_COMPACT_AVAIL;
+                // THEME-3 (v304, card t_fdd2a34f): the `topbar.tier` surface
+                // hook forces an EXISTING tier at any width (design § 3.2 —
+                // "auto" keeps the width-derived math). Paint/visibility only:
+                // the fold/compact tiers and the More… hub are the same render
+                // fns either way (law 1); the tail-width math below follows the
+                // tier exactly as the v182 pins freeze it.
+                let tier = crate::theme::surface_str("topbar.tier");
+                let fold = match tier.as_deref() {
+                    Some("fold") | Some("compact") => true,
+                    _ => avail < TOPBAR_FOLD_AVAIL,
+                };
+                let compact = match tier.as_deref() {
+                    Some("compact") => true,
+                    _ => avail < TOPBAR_COMPACT_AVAIL,
+                };
                 let age_s = app.status_at.elapsed().as_secs_f64();
                 let xruns = app.backend.xruns.load(Ordering::Relaxed);
                 // Narrow tiers fold the standalone xrun/notice side-labels —
@@ -25838,12 +25856,17 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 )
                 .on_hover_text(tip);
                 if age_s <= STATUS_TTL_S && !fold {
-                    if let Some((i, o)) = app.applied.filter(|(i, o)| *i + *o > 0) {
-                        // v25: zero is shown by the idle summary instead — after
-                        // "Stop" the bar reads honestly, not "applied: 0 in / 0
-                        // out"; and once the notice behind it has aged out, the
-                        // suffix goes with it.
-                        ui.label(RichText::new(format!("applied: {} in / {} out", i, o)).weak());
+                    // THEME-3: `topbar.applied_label` folds the informational
+                    // suffix (design § 3.2 — the status strip's idle summary
+                    // still carries the engine state; v304_surfaces_all_reachable).
+                    if crate::theme::surface_bool("topbar.applied_label", true) {
+                        if let Some((i, o)) = app.applied.filter(|(i, o)| *i + *o > 0) {
+                            // v25: zero is shown by the idle summary instead — after
+                            // "Stop" the bar reads honestly, not "applied: 0 in / 0
+                            // out"; and once the notice behind it has aged out, the
+                            // suffix goes with it.
+                            ui.label(RichText::new(format!("applied: {} in / {} out", i, o)).weak());
+                        }
                     }
                 }
                 if xruns > 0 && !fold {
@@ -41125,15 +41148,20 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                  metadata). The public version also shows under the \
                  project name at the top of the window.",
             );
-            ui.label(
-                RichText::new(format!("dev chain: {}", crate::INTERNAL_VERSION))
-                    .weak()
-                    .small(),
-            )
-            .on_hover_text(
-                "Internal development chain stamp (docs / PR chain) — \
-                 NOT the release version; the row above is authoritative.",
-            );
+            // THEME-3: `settings.dev_chain_row` folds the SECONDARY footer row
+            // only — the primary "version: v…" row above stays (design § 3.2;
+            // v304_surfaces_all_reachable pins the reachability).
+            if crate::theme::surface_bool("settings.dev_chain_row", true) {
+                ui.label(
+                    RichText::new(format!("dev chain: {}", crate::INTERNAL_VERSION))
+                        .weak()
+                        .small(),
+                )
+                .on_hover_text(
+                    "Internal development chain stamp (docs / PR chain) — \
+                     NOT the release version; the row above is authoritative.",
+                );
+            }
         });
     });
 }
