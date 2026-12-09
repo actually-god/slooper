@@ -29,15 +29,22 @@
   // Visuals tokens: the egui surface colors, rounding and strokes.
   "visuals": {
     "panel_fill": "$bg",
+    // The floor table checks chrome.text / chrome.muted against the
+    // selection surface too — pin it so the derived muted keeps every
+    // pair at or above 3:1 (a theme that leaves selection_bg at the
+    // built-in value fails that pair and its muted is rejected).
+    "selection_bg": "#2a2c33",
     "button_frame": false,
     "window_corner_radius": 4,
     "widget_stroke": 0
   },
 
   // Spacing tokens (px; ranges are enforced — out-of-range is a warning,
-  // the token keeps the built-in value).
+  // the token keeps the built-in value). v304: the item_spacing range is
+  // 2–4 (the v30 mixer-alignment law bounds the stacked envelope — design
+  // § 3.1), so the example sits at the top of it.
   "spacing": {
-    "item_spacing": [6, 5]
+    "item_spacing": [4, 3]
   },
 
   // Surface flags: fold, never delete — every hidden control stays
