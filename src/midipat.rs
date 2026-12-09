@@ -725,9 +725,17 @@ impl Pattern {
     pub fn quantize_grid(&mut self, step_ticks: u32, snap: bool) {
         let step = step_ticks.max(1);
         if snap {
+            // v303: NEAREST grid line (ties up), like the audio
+            // quantizer's `.round()` — the old `div_euclid` floored, so a
+            // note played late was pulled a whole step EARLY. Lengths snap
+            // to the nearest multiple, never below one step. u64 math: no
+            // overflow for any u32 tick.
+            let nearest = |x: u32| -> u32 {
+                ((2 * x as u64 + step as u64) / (2 * step as u64) * step as u64) as u32
+            };
             for n in &mut self.notes {
-                n.start = n.start.div_euclid(step) * step;
-                n.len = (n.len.div_euclid(step).max(1)) * step;
+                n.start = nearest(n.start);
+                n.len = nearest(n.len).max(step);
             }
         }
         let end = self
@@ -1438,6 +1446,42 @@ mod tests {
         assert_eq!(n.start % (PPQ as u32 / 4), 0);
         assert_eq!(n.len % (PPQ as u32 / 4), 0);
         assert_eq!(p.len_ticks % (4 * PPQ as u32), 0);
+    }
+
+    /// v303: quantize snaps to the NEAREST line (ties up), lengths to the
+    /// nearest multiple (>= one step) — values on BOTH sides of the midpoint.
+    #[test]
+    fn v303_quantize_grid_snaps_to_nearest_not_floor() {
+        let step = PPQ as u32 / 4; // 16th grid
+        assert_eq!(step, 120);
+        // (start, len) -> (start', len')
+        let cases = [
+            (110, 100, 120, 120),
+            (59, 70, 0, 120),
+            (61, 70, 120, 120),
+            (60, 179, 120, 120), // tie start rounds UP; len 179 < 180 -> 1 step
+            (180, 180, 240, 240), // tie len rounds up too
+            (959, 959, 960, 960),
+            (0, 0, 0, 120), // zero length never below one step
+        ];
+        let mut p = Pattern::new(120);
+        for &(s, l, _, _) in &cases {
+            p.notes.push(Note { ch: 0, note: 60, vel: 90, press: 0, start: s, len: l, bend: None });
+        }
+        p.quantize_grid(step, true);
+        for (n, &(s, l, es, el)) in p.notes.iter().zip(cases.iter()) {
+            assert_eq!((n.start, n.len), (es, el), "start {s} len {l}");
+        }
+        // bar round-up unchanged: furthest end 1920 = exactly one 4/4 bar
+        // at 480 PPQ is NOT assumed here — derive from the snapped notes.
+        let end = p.notes.iter().map(|n| n.start + n.len).max().unwrap();
+        let bar = 4 * PPQ as u32;
+        assert_eq!(p.len_ticks, end.div_ceil(bar).max(1) * bar);
+        // snap=false leaves notes alone
+        let mut q = Pattern::new(120);
+        q.notes.push(Note { ch: 0, note: 60, vel: 90, press: 0, start: 110, len: 100, bend: None });
+        q.quantize_grid(step, false);
+        assert_eq!((q.notes[0].start, q.notes[0].len), (110, 100));
     }
 
     #[test]
