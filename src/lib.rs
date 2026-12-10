@@ -69,29 +69,31 @@ pub mod wake;
 
 pub use midi::{MidiAction, MidiBind, MidiMsg};
 
-/// Single source of truth for the internal series stamp (vNN). The public
-/// release version is Cargo.toml's version — read through
-/// `env!("CARGO_PKG_VERSION")` (header, host reports, crash reports).
-/// This constant is the ONLY place the internal series number lives:
-/// one line here (FROZEN at v130 since v217 — per-build freshness moved
-/// to BUILD_STAMP below). Never rendered in the header (pins v91_* hold
-/// that seam). v262 (card t_4680e9bf): the settings-panel footer shows
-/// it ONLY as a clearly-labeled SECONDARY row (`dev chain: vNN`) — a
-/// user must never read the chain number as THE version; the footer's
-/// PRIMARY row is the public version (same single-source rule as the
-/// header).
-pub const INTERNAL_VERSION: &str = "v130";
-
+/// The public release version is Cargo.toml's version — read through
+/// `env!("CARGO_PKG_VERSION")` (header, host reports, crash reports, the
+/// settings footer's primary row). Single-source law: only the env! macro
+/// may read it (pins v91_* hold the seam).
+///
+/// v325 (card t_3b671b9d): the internal series stamp (the `INTERNAL_VERSION`
+/// constant, frozen at "v130" since v217) is RETIRED. It rendered under a
+/// `dev chain:` label that promised the current chain while the freeze made
+/// it ~191 passes stale — three user reports read it as "the app is old".
+/// The chain number has no git source and keeping it accurate would mean
+/// every pass editing this one line (the churn v217 froze it over);
+/// per-build provenance is BUILD_STAMP's job alone. The settings footer now
+/// shows exactly one version row.
+///
 /// v217 (card t_e894ae51): per-build provenance stamp — `git describe
-/// --always --dirty --abbrev=7` of the checkout this binary was compiled
-/// from, or the sentinel `nogit` when git metadata was unavailable at
-/// build time (release tarballs, hosts without git). Baked by build.rs;
-/// unlike the frozen chain stamp above this CHANGES with every commit, so
-/// one Settings-footer screenshot proves which build is running (desktop
-/// freshness triage). v262 (card t_4680e9bf): the footer's PRIMARY row
-/// leads with the public version and carries this stamp (`version:
-/// v<semver> · build <stamp>`); the chain stamp rides a secondary
-/// `dev chain:` row. Pins v91_*/v217_* hold the wiring, sentinel, format.
+/// --tags --match 'v[0-9]*' --always --dirty --abbrev=7` of the checkout
+/// this binary was compiled from, or the sentinel `nogit` when git metadata
+/// was unavailable at build time (release tarballs, hosts without git).
+/// Baked by build.rs; it CHANGES with every commit, so one Settings-footer
+/// screenshot proves which build is running (desktop freshness triage).
+/// v325: the base is the latest RELEASE tag (v0.24.0 — the plain invocation
+/// saw only annotated tags and pinned the base at v0.8.0). The footer's
+/// PRIMARY row leads with the public version and carries this stamp
+/// (`version: v<semver> · build <stamp>`). Pins v91_*/v217_*/v325_* hold
+/// the wiring, sentinel, format.
 pub const BUILD_STAMP: &str = env!("SLOOPER_BUILD_SHA");
 
 /// Arm the vendor-teardown hush (v73/S8, shared body): SIGTRAP becomes
