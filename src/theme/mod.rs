@@ -1371,15 +1371,7 @@ impl ThemeState {
                     windows: theme.windows.clone(),
                 }));
                 self.applied = Some(id.to_string());
-                // v323: a VALID theme that carries warnings says so on apply
-                // (the retired Settings list was their only other home).
-                e.diags.first().map(|_| {
-                    format!(
-                        "ui theme: {id} — {} warning(s) — {}",
-                        e.diags.len(),
-                        e.first_error().unwrap_or_default()
-                    )
-                })
+                None
             }
             Some(e) => {
                 // Rejected/missing active theme: built-in base, config id
