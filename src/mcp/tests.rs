@@ -983,6 +983,23 @@ fn mcp_docs_cover_live_tool_table() {
     }
 }
 
+/// v311 (card t_1006bee6): the v291-v293 MCP families (clips / export /
+/// automation / bindings) were stranded on main while staging shipped to the
+/// desktop slot with 50 tools. This pin fails if a back-merge ever drops one.
+#[test]
+fn v311_staging_registry_carries_main_mcp_families() {
+    let names: Vec<String> = super::tools::table().iter().map(|t| t.name.to_string()).collect();
+    for want in [
+        "automation.get", "automation.list", "automation.record", "automation.write",
+        "bindings.list", "bindings.remove", "bindings.set",
+        "clips.delete", "clips.list", "clips.move", "clips.split", "clips.trim",
+        "export.render", "export.status", "backend.stats",
+    ] {
+        assert!(names.iter().any(|n| n == want), "registry lost `{want}`");
+    }
+    assert_eq!(names.len(), 65, "registry = 50 slot + 14 main-only + backend.stats");
+}
+
 // ── v154: testkit single-source tripwires (board t_e65b9296) ────────────
 //
 // These pins guard the REPO, not the app: MCP tool-family suites must keep
