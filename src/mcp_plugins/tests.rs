@@ -966,7 +966,7 @@ fn v309_midi_note_set_growth_is_echoed_and_capped() {
     assert_eq!(a["grew"], true, "{a}");
     assert_eq!(a["len_ticks_before"], before);
     let after = a["len_ticks_after"].as_u64().unwrap();
-    assert!(after > before && after % 1920 == 0, "whole bars: {a}");
+    assert!(after > before && after.is_multiple_of(1920), "whole bars: {a}");
     let st = a["status"].as_str().unwrap();
     assert!(st.contains("pattern grew") && st.contains(&after.to_string()), "{a}");
     assert!(app.status.contains("pattern grew"), "status line names growth: {}", app.status);
