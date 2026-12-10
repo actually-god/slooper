@@ -1080,15 +1080,45 @@ for the engine card's reference; not a PR, never merged.
 - **Rig:** headless `frame()` (`ctx.run_ui` + tessellate, `src/ui.rs:43071`),
   `app.n_tracks = 64` (precedent: the 128-track pin at `:49707`),
   `app.mix_tab = true`, 8 SC edges between tracks < 64; the overlay pass runs
-  at the end of `ui_root` behind a spike-only bool; timing = `Instant` around
-  `frame()`, warmup discarded, baseline vs overlay, **citest profile** (CI
-  parity) with `RUST_TEST_THREADS=1`.
-- **Numbers:** NUMBERS-PENDING-SPIKE-RUN (appended after the run, same PR).
-- **Rebuild recipe:** the spike branch touches exactly three places — the
-  `overlay_spike` module (spec parse + anchor resolve + cable/skin paint),
-  one gated call at the end of `ui_root`, one timing test. The engine card
-  rebuilds the real thing inside `src/theme/` with the full schema; the spike
-  is deliberately minimal and its code is NOT the implementation.
+  at the end of `mix_page` (after the final layout allocation — the frame
+  that just recorded the anchor rects) behind a spike-only bool; timing =
+  `Instant` around `frame()`, warmup discarded, baseline vs overlay,
+  **citest profile** (CI parity) with `RUST_TEST_THREADS=1`.
+- **Numbers (two runs, 150 frames per phase, 30-frame warmup discarded;
+  mean/p95/max in ms):**
+  - run 1: baseline 0.702/0.853/1.114 · overlay 0.712/0.818/1.252 ·
+    **delta mean +0.010 ms**;
+  - run 2: baseline 0.630/0.765/0.955 · overlay 0.656/0.776/0.781 ·
+    **delta mean +0.027 ms**;
+  - `drawn/dropped = 7/2` on BOTH runs — 6 visible bezier cables + 1 skinned
+    fader drawn, and the 2 cables whose endpoint columns scrolled off-screen
+    DROPPED through the `Rect::NOTHING` anchor path (§ 11.5 row 18 exercised
+    for real); the topology assert (`extract_cables == 8`, read back from
+    `Engine::sc_send` after real `set_sc_send` calls) passed on both runs;
+  - **verdict vs the § 11.5 budget:** worst observed delta **+0.027 ms/frame
+    (≈ 27 µs)** against the **2 ms** cap at 64 tracks — ~75× headroom; the
+    p95/max deltas sit inside run-to-run jitter (one run's overlay p95 came
+    in BELOW baseline). The overlay's share of the frame is ~20 paint shapes
+    (6× 25-point polylines + 12 plug circles + 4 skin shapes) against the
+    thousands the 64-track mix page already paints. The mechanism is
+    confirmed: declarative data → anchored beziers over REAL routing state,
+    skinned slider, sub-0.03 ms at the worst track count the app allows.
+- **Traps hit (for the engine card):** (1) JSON carrying `"#rrggbb"` colors
+  needs `r##"…"##` — a `r#"…"#` raw string terminates at the first `"#` (the
+  skill's documented trap, re-confirmed); (2) egui 0.36 `Rect` has NO
+  `is_finished()` — filter recorded rects with
+  `is_finite() && width() > 1.0` (covers `Rect::NOTHING` whether it lands
+  degenerate or infinite).
+- **Rebuild recipe:** the spike branch touches exactly two files —
+  `src/ui/overlay_spike.rs` (new, ~190 lines: SPEC JSON → cable extraction
+  from `sc_send` masks → cubic-bezier tessellation + plug circles on an
+  `Order::Foreground` layer painter → fader groove/cap painted over
+  `mix_geom.fader[0]` at the slider's own `trk_vol` value) and `src/ui.rs`
+  (four seams: `mod overlay_spike;` beside `mod design_audit;`, an App field
+  `t4_spike_on` + its init, the one gated call at the end of `mix_page`, one
+  timing test at the tail of `mod tests`). The engine card rebuilds the real
+  thing inside `src/theme/` with the full schema; the spike's code is
+  deliberately minimal and is NOT the implementation.
 
 ### 11.10 Engine-card delta list (card item 10 — `t_943c0c14` implements THIS, its body is the delta)
 
