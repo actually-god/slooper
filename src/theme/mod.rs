@@ -215,6 +215,52 @@ pub const EXAMPLES: &[(&str, &str)] = &[(
     include_str!("../../themes/hello.theme.jsonc"),
 )];
 
+/// v307 (THEME-4, card t_2e04a33a): the BUNDLED themes — compiled into the
+/// binary like the bundled scripts (`fx::EXAMPLES`), listed first in every
+/// published registry, resolved from the EMBEDDED copy so they work with no
+/// themes folder at all and survive a deleted disk copy. (id, source). The
+/// ids are in [`RESERVED_IDS`], so a user file can never shadow one.
+pub const BUNDLED: &[(&str, &str)] =
+    &[("minimal", include_str!("../../themes/minimal.theme.jsonc"))];
+
+/// The `file` label a bundled theme's diagnostics carry (never a real path:
+/// the hot-reload stat of it is `(0, 0)` = unchanged).
+pub fn bundled_file(id: &str) -> String {
+    format!("{id}.theme.jsonc (bundled)")
+}
+
+/// Resolve every bundled theme into registry entries (pure; no I/O).
+pub fn bundled_entries() -> Vec<Entry> {
+    BUNDLED
+        .iter()
+        .map(|(id, src)| {
+            let file = bundled_file(id);
+            match resolve(&file, id, src) {
+                Ok(theme) => Entry {
+                    id: (*id).to_string(),
+                    file,
+                    stamp: (0, 0),
+                    name: theme.name.clone(),
+                    base: theme.base,
+                    valid: true,
+                    diags: theme.warnings.clone(),
+                    theme: Some(theme),
+                },
+                Err(diags) => Entry {
+                    id: (*id).to_string(),
+                    file,
+                    stamp: (0, 0),
+                    name: String::new(),
+                    base: Base::Dark,
+                    valid: false,
+                    theme: None,
+                    diags,
+                },
+            }
+        })
+        .collect()
+}
+
 /// Create the folder and seed the contract + worked example (the `seed_api`
 /// content-compare rule: the schema is ALWAYS rewritten when stale, the
 /// example is written once and then belongs to the user).
@@ -239,6 +285,23 @@ pub fn prepare(dir: &Path) {
             let _ = std::fs::write(&p, src);
         }
     }
+    // v307: the bundled themes' REFERENCE copies (design D7) — content-
+    // compared like the schema (`.bak` on a stale copy). They are never
+    // loaded from disk (`scan` skips their stems; the registry carries the
+    // embedded copy), so an edit here changes nothing: copy it to your own id.
+    for (id, src) in BUNDLED {
+        let p = dir.join(format!("{id}.theme.jsonc"));
+        match std::fs::read_to_string(&p) {
+            Ok(cur) if cur == *src => {}
+            Ok(cur) => {
+                let _ = std::fs::write(p.with_extension("jsonc.bak"), cur.as_bytes());
+                let _ = std::fs::write(&p, src);
+            }
+            Err(_) => {
+                let _ = std::fs::write(&p, src);
+            }
+        }
+    }
 }
 
 /// Scan a themes folder: ≤ [`MAX_FILES`] files, each size-capped, ids
@@ -260,6 +323,12 @@ pub fn scan(dir: &Path) -> Vec<Entry> {
                 .and_then(|s| s.to_str())
                 .map(|s| s.ends_with(".theme"))
                 .unwrap_or(false)
+        })
+        // v307: a bundled theme's seeded reference copy is not a user theme.
+        .filter(|p| {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            let id = stem.strip_suffix(".theme").unwrap_or(stem);
+            !BUNDLED.iter().any(|(b, _)| *b == id)
         })
         .collect();
     files.sort();
@@ -364,7 +433,9 @@ fn valid_id(id: &str) -> bool {
 /// published snapshot (the caller renders [`echo`] of it).
 pub fn rescan(dir: &Path) -> Vec<Entry> {
     prepare(dir);
-    let entries = scan(dir);
+    // v307: bundled themes lead the registry (embedded, no disk needed).
+    let mut entries = bundled_entries();
+    entries.extend(scan(dir));
     set_registry(entries.clone());
     entries
 }
@@ -1074,6 +1145,9 @@ fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
         ("visuals.button_frame", TokenValue::Bool(b)) => style.visuals.button_frame = *b,
         ("visuals.striped", TokenValue::Bool(b)) => style.visuals.striped = *b,
         ("visuals.window_stroke", TokenValue::Color(c)) => style.visuals.window_stroke.color = c32(*c),
+        ("visuals.separator", TokenValue::Color(c)) => {
+            style.visuals.widgets.noninteractive.bg_stroke.color = c32(*c);
+        }
         ("visuals.window_corner_radius", TokenValue::Num(r)) => {
             style.visuals.window_corner_radius = CornerRadius::same(r.clamp(0.0, 12.0) as u8);
         }
