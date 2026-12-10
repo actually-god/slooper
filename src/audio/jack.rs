@@ -43,6 +43,7 @@ pub fn run(
     meter: Arc<crate::meter::MeterRing>,
     xruns: Arc<AtomicU64>,
     midi_drops: Arc<AtomicU64>,
+    rt: Arc<RtStats>,
     engine: Arc<Engine>,
 ) -> ManagerExit {
     // Test-only kill switch: headless GUI tests must not open PipeWire-JACK
@@ -96,6 +97,7 @@ pub fn run(
         meter,
         midi_drops,
         xruns,
+        rt,
         engine: engine.clone(),
         mask_in: mask_in.clone(),
         mask_out_l: mask_out_l.clone(),
@@ -168,6 +170,9 @@ struct RecoverCtx {
     meter: Arc<crate::meter::MeterRing>,
     midi_drops: Arc<AtomicU64>,
     xruns: Arc<AtomicU64>,
+    /// v306: served-block timing counters for `backend.stats` (into the
+    /// ProcessHandler; survives server-loss rebuilds — same Arc).
+    rt: Arc<RtStats>,
     engine: Arc<Engine>,
     mask_in: Arc<AtomicU64>,
     mask_out_l: Arc<AtomicU64>,
@@ -202,6 +207,7 @@ fn bring_up(
         meter,
         midi_drops,
         xruns,
+        rt,
         engine,
         mask_in,
         mask_out_l,
@@ -285,6 +291,7 @@ fn bring_up(
         },
         midi_ev_scratch: Vec::new(),
         liveness: liveness.clone(),
+        rt: rt.clone(),
     };
     // The death flag is per-client: a fresh client starts alive. Store
     // BEFORE activate so a death racing activation can only set it after.
@@ -1266,6 +1273,8 @@ struct JackProc {
     midi_ev_scratch: Vec<(u32, Vec<u8>)>,
     // v118: blocks-served counter shared with the session (see run()).
     liveness: Arc<AtomicU64>,
+    /// v306: served-block timing counters (backend.stats seam).
+    rt: Arc<RtStats>,
 }
 
 /// JACK shim (WINDOWS-PORT W4): the ONLY job left here is JACK plumbing —
@@ -1275,6 +1284,11 @@ struct JackProc {
 /// entry point and `crate::backend::BlockIo`.
 impl ProcessHandler for JackProc {
     fn process(&mut self, _client: &Client, ps: &ProcessScope) -> Control {
+        // v306: served-block timing — the wall time of the WHOLE callback
+        // (the quantity an xrun overruns). Two clock reads + four relaxed
+        // atomic stores per block: RT-safe, and the MCP backend.stats tool
+        // reads them on the frame thread.
+        let t0 = std::time::Instant::now();
         // Liveness beat for the manager's idle tick: an active client whose
         // server is alive receives this callback even with zero connections
         // and no traffic (measured on PipeWire-JACK: 47 blocks/s @
@@ -1294,6 +1308,7 @@ impl ProcessHandler for JackProc {
         };
         self.proc.process_block(n, &mut evs, &io);
         self.midi_ev_scratch = evs;
+        self.rt.note_block(t0.elapsed().as_nanos() as u64, n as u64);
         Control::Continue
     }
 }
