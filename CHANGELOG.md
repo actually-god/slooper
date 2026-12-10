@@ -8,37 +8,24 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
-- **Bundled `minimal` UI theme** (v307): a second, quieter look that ships
-  inside the binary next to the baked-in UI — flat buttons, one accent, calm
-  neutrals, hairline separators, a roomier 4/8/16-px rhythm, and the secondary
-  chrome folded (top-bar fold tier, version line, I/O suffix, dev-chain row,
-  parenthetical hints, the mixer strip's clip/lane counter, the piano roll's
-  zoom buttons, the plugin editor's preset caption). Nothing is removed — every
-  folded control keeps a path that reaches it (`docs/themes/minimal.md`).
-  Select it in Settings ▸ GUI ▸ ui theme, Ctrl+K, or `settings.set ui_theme
-  minimal`; choose built-in to restore the original look exactly. Written only
-  with public theme hooks, which grew additively: token `visuals.separator`
-  and surfaces `hints.inline`, `mixer.strip_readout`, `roll.zoom_buttons`,
-  `fx.preset_label`.
-
-- **Custom-theme engine (backend; no new look yet).** A theme is one
-  `<id>.theme.jsonc` file in the new `themes/` data folder (Linux
-  `~/.local/share/slooper/themes`, Windows `%LOCALAPPDATA%\slooper\themes`):
-  declarative JSON-with-comments, a small pure expression language
-  (`mix`, `lighten`, `ensure_contrast`, …), and per-token defaults that
-  inherit the built-in variant, so a theme can be three lines long. Settings
-  ▸ GUI gains a **ui theme** picker and a **reload** button beside the
-  existing theme choice; MCP
-  `settings.set ui_theme` switches it live (choices list the installed
-  themes). A theme that fails validation — syntax error with `file:line:col`,
-  a text tone below the 3:1 contrast floor, an over-budget or cyclic
-  definition, a missing required key — is rejected with a stated message and
-  the compiled-in look stays active; the built-in UI is unchanged and
-  byte-identical when no theme is selected. `SLOOPER_NO_THEME=1` forces the
-  built-in. The author contract is `themes/theme_schema.jsonc` (seeded next
-  to your themes, with a worked `hello.theme.jsonc`); routing every painted
-  surface through the tokens, the minimal example theme and the full guide
-  land in the follow-up cards.
+- **Custom themes** — the built-in UI stays compiled in and byte-identical
+  unless you pick a theme; a theme is one `<id>.theme.jsonc` data file in the
+  `themes/` folder (Linux `~/.local/share/slooper/themes`, Windows
+  `%LOCALAPPDATA%\slooper\themes`): chrome/surface colors, spacing, rounding,
+  text scale, a small pure expression language (`mix`, `lighten`,
+  `ensure_contrast`, …) and surface flags that FOLD secondary chrome away —
+  never delete it. Select one in Settings ▸ GUI ▸ **ui theme** (with a
+  **reload** button and a `theme issues` list), in `Ctrl+K`, or with
+  `settings.set ui_theme`; the bundled **`minimal`** theme ships inside the
+  binary as the worked example (flat buttons, one accent, hairline
+  separators, 4/8/16-px rhythm, quieter chrome — `docs/themes/minimal.md`).
+  A theme that fails validation — syntax error with `file:line:col`, a text
+  tone below the 3:1 contrast floor, a cyclic or over-budget definition — is
+  rejected with a stated message and the built-in look stays active; the
+  active theme's own file hot-reloads, `SLOOPER_NO_THEME=1` forces built-in.
+  The contract seeds itself next to your themes
+  (`theme_schema.jsonc` + a worked `hello.theme.jsonc`); the author guide is
+  `docs/THEMING.md`.
 - **Instance routing window.** Settings ▸ AUDIO PORTS gains a **Routing
   Graph** button above the INPUTS list. It opens a floating "Instance
   routing" window: one column per slooper instance (this one in the accent
