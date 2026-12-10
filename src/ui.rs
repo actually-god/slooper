@@ -25606,7 +25606,21 @@ impl App {
     /// egui stored for it (the forced frame wrote that rect into egui's
     /// state).
     fn take_float_rect_req(&mut self, idx: usize) -> Option<[f32; 4]> {
-        self.float_rect_req.get_mut(idx)?.take()
+        let staged = self.float_rect_req.get_mut(idx)?.take()?;
+        // The STORE is the source of truth, the staged request only the
+        // one-shot TRIGGER: every writer updates the store in the same
+        // breath it stages, but anything that rewrites the store between
+        // the stage and the first float frame (a config/layout load, a
+        // pin parking a window) must win over the stale staged copy —
+        // forcing the stale rect would also write it back into the store
+        // (v284 float-title pin caught exactly that). Fall back to the
+        // staged rect only when the store holds no sane rect yet.
+        let live = win_rect(self, idx);
+        if live[2] > 8.0 && live[3] > 8.0 {
+            Some(live)
+        } else {
+            Some(staged)
+        }
     }
 
     /// v305: the phase-2 hold target (builder side) — while `Some`, the
@@ -97817,6 +97831,18 @@ mod tests {
         app.request_float_rect(idx, [5.0, 6.0, 70.0, 80.0]);
         app.request_float_rect(idx, [7.0, 8.0, 90.0, 100.0]);
         assert_eq!(app.take_float_rect_req(idx), Some([7.0, 8.0, 90.0, 100.0]));
+        // The STORE wins over a stale staged copy: a rewrite between the
+        // stage and the consume (config/layout load, a parked window) is
+        // what the window must land on — forcing the stale rect would also
+        // write it back into the store.
+        app.dyn_wins[idx - 4].rect = [30.0, 40.0, 250.0, 150.0];
+        app.request_float_rect(idx, [1.0, 2.0, 900.0, 700.0]);
+        app.dyn_wins[idx - 4].rect = [60.0, 70.0, 270.0, 160.0];
+        assert_eq!(
+            app.take_float_rect_req(idx),
+            Some([60.0, 70.0, 270.0, 160.0]),
+            "the live store rect, not the stale staged one"
+        );
     }
 
     /// win_min_size is the ONE floor home (the float builders read it and
