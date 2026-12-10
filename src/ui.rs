@@ -98642,6 +98642,55 @@ mod tests {
         assert_eq!(curves, 0, "no fake graph even though a snapshot is mirrored");
     }
 
+    /// v318 (IGRAPH-3): the WASAPI degraded view lists siblings from the
+    /// REAL registry dir (sandboxed data root): a live sibling process
+    /// is listed with its pid/version, a dead-pid entry and this process
+    /// itself are NOT, and no graph is fabricated from any of it.
+    #[test]
+    fn v318_wasapi_degraded_lists_live_registry_siblings_only() {
+        let (mut app, ctx) = v301_app("v318-peers");
+        app.igraph_os_windows = true;
+        app.win_backend = "wasapi".into();
+        // A genuinely live sibling pid: a child process we own.
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().expect("spawn child");
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().expect("spawn child");
+        let live_pid = child.id();
+        let dir = crate::instances::instances_dir();
+        let entry = |pid: u32, started: u64| crate::instances::InstanceEntry {
+            pid,
+            name: None,
+            backend: "wasapi".into(),
+            version: "7.7.7".into(),
+            started_at_ms: started,
+        };
+        let live_start = crate::instances::proc_start_ms(live_pid).expect("child start readable");
+        crate::instances::write_entry(&dir, &entry(live_pid, live_start)).unwrap();
+        crate::instances::announce("wasapi", None); // this process: must NOT list itself
+        // Written AFTER announce's sweep so the VIEW's own liveness filter is
+        // what hides it (first draft swept it first and sabotage-passed).
+        crate::instances::write_entry(&dir, &entry(0x7FFF_FFFE, crate::instances::now_ms())).unwrap();
+        app.handle_evt(crate::audio::Evt::Graph(super::igraph_view::tests::mock_snapshot()));
+        app.set_igraph_open(true); // clears the peers cache => the window reads the registry
+        v301_tall(&mut app, &ctx, vec![]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        let live_txt = format!("pid {live_pid}");
+        assert!(!v301_galleys(&sh, &live_txt).is_empty(), "live sibling listed");
+        assert!(!v301_galleys(&sh, "v7.7.7").is_empty(), "its version listed");
+        assert!(v301_galleys(&sh, "pid 2147483646").is_empty(), "dead-pid entry never listed");
+        assert!(
+            v301_galleys(&sh, &format!("pid {}", std::process::id())).is_empty(),
+            "this process is not its own sibling"
+        );
+        assert!(!v301_galleys(&sh, "1 other slooper instance(s)").is_empty(), "exactly one sibling counted");
+        let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
+        assert_eq!(curves, 0, "siblings never conjure wires");
+        let _ = std::fs::remove_file(dir.join("2147483646.json"));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     /// Pixel-unchanged guard: the settings AUDIO PORTS section keeps every
     /// existing control; the only new galley is the button.
     #[test]
