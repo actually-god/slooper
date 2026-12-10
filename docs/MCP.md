@@ -260,34 +260,36 @@ No arguments.
 
 ### chain.* — FX chains
 
+**Addressing (v313).** `chain.list` / `chain.pick` / `chain.remove` take `track` as a 0-based integer (a track's chain) **or the string `"master"` (case-insensitive) for the MASTER OUT chain** — the same row table the MASTER OUT window's FX row edits, persisted as the project's `master_chain`. The master bus hosts **script effects only** (v272): `chain.pick {track:"master", plugin:<plugin path/name>}` is refused `wrong_kind` naming the track-chain route. Every ack/echo is the track contract unchanged, except the echoed `track` field is `"master"` instead of an integer. An out-of-range or malformed `track` is refused with the supported spellings named.
+
 #### `chain.catalog`
 *read.* What chain.pick can place: effect scripts (id = stem) and scanned plugins (id = file path; name also accepted), with kind, instrument flag and scan errors — the same two combos the MIXER CHAIN window shows. The first call starts the plugin scan itself (no window needed); `scanning`/`scanned`/`count`/`failed`/`scan_note` report the true scan state — poll until `scanned=true`. Read-only.
 
 No arguments.
 
 #### `chain.list`
-*read.* One track's live effect chain: every slot with kind, name, id, status (loading | ready | failed | dead), bypass and editor_open. Read-only.
+*read.* One track's live effect chain: every slot with kind, name, id, status (loading | ready | failed | dead), bypass and editor_open. track:"master" addresses the MASTER OUT chain (script effects only). Read-only.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
-| `track` | integer | yes | 0-based track index |
+| `track` | integer \| string | yes | 0-based track index, or "master" for the MASTER OUT chain |
 
 #### `chain.pick`
-*write, not idempotent.* Append an effect to a track's chain — the exact “+ effect” / “+ VST plugin” combo code path. `plugin` is an id or exact name from chain.catalog. Scripts ack status=“added”; plugins ack status=“loading” (async probe on the plugin thread — poll chain.list until status=“ready”). Optional `slot` relocates the new row (insert semantics). Instruments are refused — they bind via ♪. A plugin needle starts the plugin scan itself when none has run; while it is still in flight the answer is the retryable `busy` (never `not_found`) — retry in a few seconds.
+*write, not idempotent.* Append an effect to a track's chain — the exact “+ effect” / “+ VST plugin” combo code path. `plugin` is an id or exact name from chain.catalog. Scripts ack status=“added”; plugins ack status=“loading” (async probe on the plugin thread — poll chain.list until status=“ready”). Optional `slot` relocates the new row (insert semantics). Instruments are refused — they bind via ♪. A plugin needle starts the plugin scan itself when none has run; while it is still in flight the answer is the retryable `busy` (never `not_found`) — retry in a few seconds. track:"master" addresses the MASTER OUT chain, which hosts script effects only (a plugin needle is refused with wrong_kind).
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `plugin` | string | yes | script stem or plugin path/name from chain.catalog |
 | `slot` | integer | no | optional final slot index (default: append) |
-| `track` | integer | yes | 0-based track index |
+| `track` | integer \| string | yes | 0-based track index, or "master" for the MASTER OUT chain |
 
 #### `chain.remove`
-*write, destructive, not idempotent.* Remove one chain slot (the row's ✕ button seam: rebuild + persist + echo; a hosted plugin instance is held and reaped on the UI thread exactly as the GUI path does).
+*write, destructive, not idempotent.* Remove one chain slot (the row's ✕ button seam: rebuild + persist + echo; a hosted plugin instance is held and reaped on the UI thread exactly as the GUI path does). track:"master" removes from the MASTER OUT chain.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `slot` | integer | yes | slot index from chain.list |
-| `track` | integer | yes | 0-based track index |
+| `track` | integer \| string | yes | 0-based track index, or "master" for the MASTER OUT chain |
 
 ### assets.* — the asset rack
 
