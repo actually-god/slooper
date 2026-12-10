@@ -28,9 +28,10 @@
 //! stems `project.list` returns.
 //!
 //! Deferred to the next slices of the card (documented in docs/MCP.md):
-//! `project.new` (the GUI has no New button — nothing to mirror), per-track
-//! solo/mute/arm, arrangement clip list/move/split/delete, track
-//! add/remove/rename, export/render, automation lanes, bindings.
+//! `project.new` (the GUI has no New button — nothing to mirror). (Per-track
+//! solo/mute/arm landed in v292, arrangement clips in v291 —
+//! `ui/mcp_clips.rs`, export/automation/bindings in v293; track
+//! add/remove/rename have no GUI seam.)
 
 use serde_json::{Value, json};
 

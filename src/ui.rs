@@ -73,6 +73,22 @@ pub(crate) mod mcp_backend;
 /// window (docs/INTER-INSTANCE.md § 9) — a child module so the Settings
 /// button and the window share ONE open/close seam on App.
 pub(crate) mod igraph_view;
+/// v291/MCP-08: the `clips.*` arrangement tool family (card t_2775f909) —
+/// rides the grid's own private mutation seams (delete_clips /
+/// split_clips_at / apply_clip_edge / arr.move_clip*).
+pub(crate) mod mcp_clips;
+
+/// v293/MCP-09: `export.render` / `export.status` (card t_48c356ad, slice 4a)
+/// — drives the EXPORT window's own bools + `do_export`, async job state.
+pub(crate) mod mcp_export;
+
+/// v293/MCP-09: automation lanes over MCP (`automation.*`, card t_48c356ad
+/// slice 4b) — rides the manager's save bodies + `toggle_auto_rec`.
+pub(crate) mod mcp_automation;
+
+/// v293/MCP-09: the MIDI-bindings table over MCP (`bindings.*`, slice 4c) —
+/// rides the learn-commit / cell-clear bodies.
+pub(crate) mod mcp_bindings;
 
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
@@ -500,6 +516,18 @@ struct RecSrc {
 struct LiveTake {
     at: u64,
     frames: Vec<f32>,
+}
+
+/// v293: state of the newest export. `Rendering` is set by the two seams that
+/// spawn the render worker (`do_export`, `do_export_tracks`) and settled by
+/// `drain_events` when the worker's completion line lands — so a job started
+/// from the EXPORT window and one started over MCP are the same thing.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum ExportJob {
+    #[default]
+    Idle,
+    Rendering { id: u64, target: String },
+    Done { id: u64, target: String, ok: bool, message: String },
 }
 
 /// v0.11 R5: the automation manager window's editing state.
@@ -1062,6 +1090,11 @@ struct Clipboard {
     items: Vec<ClipboardItem>,
 }
 
+/// v291: what [`App::split_clips_at`] returns: `done` = (old id, right-half
+/// id) per clip really split, `remapped` = every input id on the post-insert
+/// table.
+type SplitOutcome = (Vec<(ClipId, ClipId)>, Vec<ClipId>);
+
 /// An in-progress clip edge drag (trim/extend). `edge` 0 = left (moves the
 /// start, adjusting the source `cut`), 1 = right (moves the end, adjusting
 /// `play_len`). The asset itself is never touched.
@@ -1495,7 +1528,7 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
             ui.label(
                 RichText::new(
                     "no custom presets \u{2014} draw and save one in the \
-                     sampler map window",
+                     sampler's KEY MAP section",
                 )
                 .weak()
                 .small(),
@@ -1506,7 +1539,7 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 .selectable_label(cur_id == 255 && &cur_name == nm, nm.as_str())
                 .on_hover_text(
                     "use this crossfade preset for clip overlaps \
-                     (edit curves in the sampler map window)",
+                     (edit curves in the sampler's KEY MAP section)",
                 )
                 .clicked()
             {
@@ -2657,6 +2690,9 @@ pub struct App {
     /// ran, and the queued snapshot could lag the GUI state on screen).
     export_tx: std::sync::mpsc::Sender<String>,
     export_rx: std::sync::mpsc::Receiver<String>,
+    /// v293: the observable state of the newest export (GUI button, bound
+    /// key or MCP `export.render` — ONE seam). `export.status` polls it.
+    export_job: ExportJob,
     /// Text override for the projects folder ("" = `~/slooper-projects`).
     project_dir: String,
     show_save_prompt: bool,
@@ -3632,6 +3668,7 @@ impl App {
             show_load_opts: false,
             export_tx: __se_tx,
             export_rx: __se_rx,
+            export_job: ExportJob::default(),
             project_dir: cfg.project_dir.clone(),
             show_save_prompt: false,
             save_draft: String::new(),
@@ -3868,7 +3905,22 @@ impl App {
             self.handle_evt(evt);
         }
         // v34 R10: off-thread export completions land in the status bar.
+        self.drain_export_results();
+    }
+
+    /// v293: settle the export job + status echo from the worker's
+    /// completion lines (`drain_events` runs it every frame; `export.status`
+    /// calls it so a poll never reads a state older than the channel).
+    pub(crate) fn drain_export_results(&mut self) {
         while let Ok(m) = self.export_rx.try_recv() {
+            if let ExportJob::Rendering { id, target } = &self.export_job {
+                self.export_job = ExportJob::Done {
+                    id: *id,
+                    target: target.clone(),
+                    ok: m.starts_with("exported"),
+                    message: m.clone(),
+                };
+            }
             self.status = m;
         }
     }
@@ -4051,6 +4103,28 @@ impl App {
                 ", rescaled to full range"
             }
         );
+    }
+
+    /// v293: the ONE commit body of a plain MIDI-learn bind (the learn arm
+    /// of `Evt::Midi` and the MCP `bindings.set` both land here). A plain
+    /// rebind replaces the axis: any stale min/max calibration is dropped.
+    pub(crate) fn commit_midi_bind(&mut self, slot: usize, bind: MidiBind) {
+        self.midi_binds[slot] = Some(bind);
+        self.knob_cal[slot] = None;
+        self.save_config();
+        self.status = format!(
+            "bound {} to {}",
+            MidiAction::ALL[slot].label(),
+            bind.label()
+        );
+    }
+
+    /// v293: the ONE clear body of a MIDI binding cell (Delete while the
+    /// cell listens, and MCP `bindings.clear`).
+    pub(crate) fn clear_midi_bind(&mut self, slot: usize) {
+        self.midi_binds[slot] = None;
+        self.save_config();
+        self.status = format!("cleared MIDI binding: {}", MidiAction::ALL[slot].label());
     }
 
     /// Arm the keyboard "press a key" slot for `idx` (cancels any MIDI cell
@@ -4352,11 +4426,8 @@ impl App {
                 } else if k == egui::Key::Delete {
                     // Delete clears this MIDI cell's binding (the knob
                     // wizard is handled in its own branch above).
-                    self.midi_binds[slot] = None;
                     self.midi_learning_slot = None;
-                    self.save_config();
-                    self.status =
-                        format!("cleared MIDI binding: {}", MidiAction::ALL[slot].label());
+                    self.clear_midi_bind(slot);
                 }
             }
             return; // swallow all keys while a MIDI cell is listening
@@ -4941,7 +5012,7 @@ impl App {
         if skipped > 0 {
             self.status = format!(
                 "master chain: {skipped} plugin row(s) skipped \u{2014} \
-                 the master bus is script-only in v272"
+                 the master bus takes script effects only"
             );
         }
         // v272: the master live row keeps the track law — row/instance
@@ -7768,6 +7839,97 @@ impl App {
         ids
     }
 
+    /// v291 (MCP clips.trim): the edge-resize math of the grid's drag gesture,
+    /// extracted so the mouse path (`lane_row`'s `clip_resize` arm) and the
+    /// agent path share ONE body — cannot drift. `r` carries the clip's
+    /// state at gesture start, `cand` is the already-SNAPPED timeline sample
+    /// the dragged edge lands on, `unit` the snap unit (>= 1). Edge 0 = left
+    /// (pos / cut / pre_pad), 1 = right (play_len).
+    fn apply_clip_edge(&mut self, r: ClipResize, cand: u64, unit: u64) {
+        let mut cand = cand;
+        let asset = self.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset;
+        let alen = self.asset_len(asset);
+        // Guaranteed snap at the asset's ORIGINAL boundaries,
+        // regardless of the snap setting.
+        if r.edge == 1 {
+            // `play_len` counts AUDIO; the left pad rides in
+            // front of it untouched (v34 R14).
+            let a0 = r.pos0 + r.pre_pad0;
+            let orig_data_end = a0 + alen.saturating_sub(r.cut0);
+            if (cand as i64 - orig_data_end as i64).abs() <= (unit / 2).max(1) as i64 {
+                cand = orig_data_end;
+            }
+            // Never smaller than one subdivision of audio.
+            cand = cand.max(a0 + unit);
+            let new_len = cand - a0;
+            let avail = alen.saturating_sub(r.cut0);
+            let cl = &mut self.arr.tracks[r.t].lanes[r.lane].clips[r.c];
+            cl.play_len = if new_len == avail {
+                None
+            } else {
+                Some(new_len)
+            };
+        } else {
+            // v34 R14: the LEFT edge works in BOTH directions
+            // now. The AUDIO start stays pinned at
+            // pos0+pre_pad0 while the pointer is at or left of
+            // it (moving left simply prepends silence), and
+            // moving right eats the pad first, then the
+            // source (the classic trim). MIDI/automation
+            // clips have no left source edge to pad, so they
+            // keep the hard floor at the data start.
+            let paddable = self
+                .assets
+                .get(self.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset as usize)
+                .map(|a| a.pattern.is_none() && a.automation.is_none())
+                .unwrap_or(false);
+            let audio0 = r.pos0 + r.pre_pad0;
+            let orig_start = if paddable {
+                0
+            } else {
+                audio0.saturating_sub(r.cut0)
+            };
+            if (cand as i64 - (audio0 - r.cut0) as i64).abs()
+                <= (unit / 2).max(1) as i64
+            {
+                cand = audio0.saturating_sub(r.cut0);
+            }
+            cand = cand.max(orig_start).min(r.end0.saturating_sub(unit));
+            // Moving right eats the pad, then the source;
+            // moving left reveals hidden source first (a real
+            // trim-in) and only then prepends silence.
+            let (new_pad, new_cut) = if cand >= audio0 {
+                // Edge is past the audio start: silence gone,
+                // audio skipped from the front.
+                (0u64, r.cut0 + (cand - audio0))
+            } else {
+                let gap = audio0 - cand;
+                if gap <= r.pre_pad0 {
+                    // Still inside the pad: pure silence edit.
+                    (gap, r.cut0)
+                } else {
+                    // Pad gone: reveal hidden source first;
+                    // anything past full reveal becomes new
+                    // silence again (R14 both-ends extend).
+                    let reveal = (gap - r.pre_pad0).min(r.cut0);
+                    (gap - reveal, r.cut0 - reveal)
+                }
+            };
+            let new_len = r.end0 - cand;
+            let avail = alen.saturating_sub(new_cut);
+            let cl = &mut self.arr.tracks[r.t].lanes[r.lane].clips[r.c];
+            cl.pos = cand;
+            cl.pre_pad = new_pad;
+            cl.cut = new_cut;
+            let audio_len = new_len.saturating_sub(new_pad);
+            cl.play_len = if audio_len >= avail {
+                None
+            } else {
+                Some(audio_len)
+            };
+        }
+    }
+
     /// Remove every selected clip (assets stay in the rack).
     /// v18: every grid gesture (clip drag, edge resize, marquee) is
     /// index-based, so anything that REMOVES clips must disarm them — a
@@ -7793,17 +7955,33 @@ impl App {
         if self.sel_clips.is_empty() {
             return;
         }
-        self.cancel_grid_gestures();
         let n = self.sel_clips.len();
-        let mut ids = self.sel_clips.clone();
+        let ids = self.sel_clips.clone();
+        self.delete_clips(&ids);
+        self.status = format!("{n} clip(s) removed (assets stay in the rack)");
+    }
+
+    /// v291 (MCP clips.delete): the ONE delete body — the grid's
+    /// Delete/Ctrl+X path (`delete_selection`) and the agent path both run
+    /// it, so they cannot drift. Every id is resolved against the SAME
+    /// pre-state (removal runs descending so earlier indices stay valid);
+    /// gestures disarm and the selection clears (its ids are table indices
+    /// that a removal shifts). Returns how many clips were really removed.
+    fn delete_clips(&mut self, ids: &[(usize, usize, usize)]) -> usize {
+        self.cancel_grid_gestures();
+        let mut ids = ids.to_vec();
         ids.sort();
+        ids.dedup();
+        let mut n = 0usize;
         for (t, k, c) in ids.into_iter().rev() {
-            self.arr.remove_clip(t, k, c);
+            if self.arr.remove_clip(t, k, c).is_some() {
+                n += 1;
+            }
         }
         self.sel_clips.clear();
         self.sel_anchor = None;
         self.push_project();
-        self.status = format!("{n} clip(s) removed (assets stay in the rack)");
+        n
     }
 
     /// S / toolbar: split every selected clip at the playhead. Clips the
@@ -7819,8 +7997,39 @@ impl App {
             return;
         }
         let ph = self.backend.engine.pos();
-        let mut ids = self.sel_clips.clone();
+        let ids = self.sel_clips.clone();
+        let (done, remapped) = self.split_clips_at(&ids, ph);
+        if done.is_empty() {
+            self.status = "split: the playhead is not inside any selected clip".into();
+            return;
+        }
+        // v120: rebuild the selection on the RIGHT halves.
+        let mut sel = remapped;
+        sel.sort();
+        sel.dedup();
+        self.sel_clips = sel;
+        self.sel_anchor = self.sel_clips.first().copied();
+        self.status = format!("split {} clip(s) at the playhead", done.len());
+    }
+
+    /// v291 (MCP clips.split): the ONE split body behind `split_selection`
+    /// (S / toolbar, `at` = the playhead) and the agent's `clips.split`
+    /// (`at` = an explicit sample). Splits every id whose clip strictly
+    /// contains `at` (`Clip::split_at`), all decided BEFORE applying so
+    /// each id can be remapped afterwards. Returns `(done, remapped)`:
+    /// `done` = (old id, right-half id) for each clip really split (the
+    /// left half keeps `old` shifted only by earlier same-lane splits, i.e.
+    /// `right.c - 1`), `remapped` = every INPUT id mapped onto the
+    /// post-insert table (split ids land on their right half, v120).
+    /// Pushes the project when anything split; selection untouched here.
+    fn split_clips_at(
+        &mut self,
+        ids: &[(usize, usize, usize)],
+        at: u64,
+    ) -> SplitOutcome {
+        let mut ids = ids.to_vec();
         ids.sort();
+        ids.dedup();
         // v120: decide every split BEFORE applying so each kept id can be
         // remapped afterwards (the halves are returned by value, the scan
         // does not mutate the lane).
@@ -7837,14 +8046,12 @@ impl App {
                 continue;
             };
             let alen = self.asset_len(cl.asset);
-            if let Some((l, r)) = cl.split_at(ph, alen) {
+            if let Some((l, r)) = cl.split_at(at, alen) {
                 splits.push((t, k, c, l, r));
             }
         }
-        let n = splits.len();
-        if n == 0 {
-            self.status = "split: the playhead is not inside any selected clip".into();
-            return;
+        if splits.is_empty() {
+            return (Vec::new(), ids);
         }
         // Reverse order: inserting at c+1 never disturbs earlier indices.
         for &(t, k, c, ref l, ref r) in splits.iter().rev() {
@@ -7852,10 +8059,9 @@ impl App {
             lane.clips[c] = *l;
             lane.clips.insert(c + 1, *r);
         }
-        // v120: rebuild the selection on the RIGHT halves. A split id
-        // (t,k,c) lands at c+1, then each EARLIER split in the same lane
-        // (c' < c) shifted it once more; an unsplit id stays put but is
-        // shifted by those same earlier insertions (c' + 1 <= c).
+        // v120: a split id (t,k,c) lands at c+1, then each EARLIER split in
+        // the same lane (c' < c) shifted it once more; an unsplit id stays
+        // put but is shifted by those same earlier insertions (c' + 1 <= c).
         let remap = |id: &(usize, usize, usize)| -> (usize, usize, usize) {
             let (t, k, c) = *id;
             let shift = splits
@@ -7867,13 +8073,13 @@ impl App {
             });
             (t, k, c + shift + usize::from(right))
         };
-        let mut sel: Vec<(usize, usize, usize)> = ids.iter().map(remap).collect();
-        sel.sort();
-        sel.dedup();
-        self.sel_clips = sel;
-        self.sel_anchor = self.sel_clips.first().copied();
+        let remapped: Vec<(usize, usize, usize)> = ids.iter().map(remap).collect();
+        let done: Vec<_> = splits
+            .iter()
+            .map(|(t, k, c, _, _)| ((*t, *k, *c), remap(&(*t, *k, *c))))
+            .collect();
         self.push_project();
-        self.status = format!("split {n} clip(s) at the playhead");
+        (done, remapped)
     }
 
     /// Ctrl+D (documented): copy + paste the selection at the playhead.
@@ -12655,7 +12861,7 @@ impl App {
                             "The MASTER channel's chain: the sum of every track \
                              routed to MASTER passes through these effects \
                              before the master fader \u{b7} click to open the \
-                             chain window (script effects only in v272)",
+                             chain window (script effects only \u{2014} plugin hosting on the master bus is not available yet)",
                         )
                         .clicked()
                     {
@@ -14368,17 +14574,7 @@ impl App {
                         .position(|a| a.id == id && a.automation.is_some())
                 });
             }
-            let mut saved_name: Option<String> = None;
-            if let Some(k) = target {
-                if let Some(a) = self.assets.get_mut(k) {
-                    a.automation = Some(std::sync::Arc::new(auto.clone()));
-                    if std::fs::write(&a.path, &json).is_ok() {
-                        a.dirty = false;
-                        saved_name = Some(a.name.clone());
-                        self.last_auto_asset = Some(a.id);
-                    }
-                }
-            }
+            let saved_name = target.and_then(|k| self.write_auto_asset_over(k, &auto, &json));
             match saved_name {
                 Some(nm) => {
                     ed.changed = false;
@@ -14397,6 +14593,28 @@ impl App {
         ed.changed = false;
     }
 
+    /// v293: overwrite automation asset `k` in place (curve + its `.slauto`
+    /// file) — the body of the manager's "Save (overwrite asset)" and of
+    /// MCP `automation.write` with an `asset`. Returns the asset name when
+    /// the file write succeeded.
+    pub(crate) fn write_auto_asset_over(
+        &mut self,
+        k: usize,
+        auto: &crate::automation::Automation,
+        json: &str,
+    ) -> Option<String> {
+        let a = self.assets.get_mut(k)?;
+        a.automation = Some(std::sync::Arc::new(auto.clone()));
+        if std::fs::write(&a.path, json).is_ok() {
+            a.dirty = false;
+            let name = a.name.clone();
+            self.last_auto_asset = Some(a.id);
+            Some(name)
+        } else {
+            None
+        }
+    }
+
     fn create_auto_asset_named(
         &mut self,
         auto: &crate::automation::Automation,
@@ -14404,6 +14622,22 @@ impl App {
         name: &str,
         track: usize,
     ) {
+        self.create_auto_asset_at(auto, json, name, track, None);
+    }
+
+    /// v293: the manager's "Save as new asset + clip" body with an optional
+    /// explicit clip start (`None` = the playhead snapped to the grid, the
+    /// GUI's own rule; MCP `automation.write` passes the agent's position).
+    /// Returns `(asset id, lane)` when the file was written and the clip
+    /// placed.
+    pub(crate) fn create_auto_asset_at(
+        &mut self,
+        auto: &crate::automation::Automation,
+        json: &str,
+        name: &str,
+        track: usize,
+        at: Option<u64>,
+    ) -> Option<(u32, usize)> {
         let dir = self.record_dir();
         let base: String = name
             .chars()
@@ -14435,7 +14669,7 @@ impl App {
         };
         if let Err(e) = std::fs::write(&path, json) {
             self.status = format!("automation: {e}");
-            return;
+            return None;
         }
         let id = self.assets.len() as u32;
         let name = path
@@ -14450,7 +14684,7 @@ impl App {
             false,
         ));
         self.last_auto_asset = Some(id); // v34 R1: newest curve = overwrite fallback
-        let pos = snap_start(self.backend.engine.pos(), self.snap_unit());
+        let pos = at.unwrap_or_else(|| snap_start(self.backend.engine.pos(), self.snap_unit()));
         let lane = self
             .arr
             .place_auto(
@@ -14466,6 +14700,7 @@ impl App {
             track + 1,
             lane + 1,
         );
+        Some((id, lane))
     }
 
     /// Arm/disarm MIDI pattern recording on a track. Arming starts the
@@ -20153,7 +20388,7 @@ impl App {
         ui.label(
             RichText::new(
                 "drag a lane block onto a piano key \u{b7} or select a lane and click a key \
-                 \u{b7} key clicks preview the sample \u{b7} full range C-1\u{2026}G8 (scroll \
+                 \u{b7} key clicks preview the sample \u{b7} all 128 MIDI notes (scroll \
                  below) \u{b7} cutoff: zones switch at the midpoint, ties go DOWN \u{b7} \
                  crossfade: the two nearest samples mix by inverse distance \u{b7} several \
                  lanes on ONE key = velocity layers (the v value) \u{b7} drag a RACK sample \
@@ -23286,7 +23521,7 @@ impl App {
             if skipped > 0 {
                 self.status = format!(
                     "project: {skipped} master-chain plugin row(s) skipped \u{2014} \
-                     the master bus is script-only in v272"
+                     the master bus takes script effects only"
                 );
             }
             self.rebuild_master_fx();
@@ -23803,6 +24038,17 @@ impl App {
         }
     }
 
+    /// v293: mark a render worker as started (called by the two spawning
+    /// seams right beside their "exporting: …" status echo). Ids only grow,
+    /// so a poller can tell its job from a later one.
+    fn begin_export_job(&mut self, target: String) {
+        let id = match &self.export_job {
+            ExportJob::Idle => 0,
+            ExportJob::Rendering { id, .. } | ExportJob::Done { id, .. } => *id,
+        } + 1;
+        self.export_job = ExportJob::Rendering { id, target };
+    }
+
     fn do_export(&mut self) {
         // v34 R10: the render happens on a WORKER thread against a
         // snapshot the GUI applies to the engine SYNCHRONOUSLY first.
@@ -23879,6 +24125,7 @@ impl App {
         let done = self.export_tx.clone();
         let label = path.display().to_string();
         self.status = format!("exporting: {label} …");
+        self.begin_export_job(label.clone());
         // Mirror the snapshot synchronously: the queue may still hold
         // older SetProject copies from this frame's edits, and the worker
         // must see exactly the arrangement the user is looking at.
@@ -24028,6 +24275,7 @@ impl App {
         let label = folder.display().to_string();
         let ntr = self.n_tracks;
         self.status = format!("exporting: {label} (one file per track) …");
+        self.begin_export_job(label.clone());
         let worker = std::thread::Builder::new()
             .name("slooper-export".into())
             .spawn(move || {
@@ -24294,16 +24542,7 @@ impl App {
                             );
                         } else if let Some(slot) = self.midi_learning_slot {
                             if self.midi_binds[slot] != Some(bind) {
-                                self.midi_binds[slot] = Some(bind);
-                                // A plain rebind replaces the axis: drop any
-                                // stale min/max calibration for the slot.
-                                self.knob_cal[slot] = None;
-                                self.save_config();
-                                self.status = format!(
-                                    "bound {} to {}",
-                                    MidiAction::ALL[slot].label(),
-                                    bind.label()
-                                );
+                                self.commit_midi_bind(slot, bind);
                             }
                             self.midi_learning_slot = None;
                         } else if let Some(kl) = self.knob_learn.as_mut() {
@@ -26560,7 +26799,7 @@ fn file_buttons(ui: &mut egui::Ui, app: &mut App) {
 fn view_buttons(ui: &mut egui::Ui, app: &mut App) {
     if ui
         .button("Export")
-        .on_hover_text("open the export dialog (Ctrl+E)")
+        .on_hover_text("open the export dialog (default key: E, rebindable in Settings)")
         .clicked()
     {
         app.show_export = true;
@@ -31469,8 +31708,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
         ui.label(
             RichText::new(
                 "Add a folder: its audio files become clips you can \
-                         drag onto tracks. The FIRST folder also receives \
-                         every recording as a WAV.",
+                         drag onto tracks. New recordings land in the folder marked \
+                         \"use for recordings\" (right-click a folder), else in the \
+                         top sub-folder of the first folder.",
             )
             .weak()
             .small(),
@@ -35444,8 +35684,8 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
     ui.label(
         RichText::new(
             "[rust] native synth script (compiled Rust, in the script folder) \u{2014} \
-                     [vst2] / [vst3] plugin instrument (a `.so` in a plugin folder). A border \
-                     marks the synth this track is playing.",
+                     [vst2] / [vst3] / [clap] plugin instrument (a plugin file in one of the plugin \
+                     folders). A border marks the synth this track is playing.",
         )
         .weak()
         .small(),
@@ -35520,7 +35760,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         if ui
             .button(RichText::new("Automation").strong())
             .on_hover_text(
-                "Open the automation manager (curve editor). With a red                  automation clip selected (or an AUTO asset picked in the                  rack) it OPENS THAT curve; otherwise it starts a fresh one                  \u{2014} save creates a new asset + clip. Right-click any                  automatable control to record or create one.",
+                "Open the automation manager (curve editor). With a red automation clip selected (or an AUTO asset picked in the rack) it OPENS THAT curve; otherwise it starts a fresh one \u{2014} save creates a new asset + clip. Right-click any automatable control to record or create one.",
             )
             .clicked()
             && app.auto_edit.is_none()
@@ -37367,90 +37607,10 @@ fn lane_row(
                 if !alive {
                     app.clip_resize = None;
                 } else if rect.contains(pt) {
-                    let asset = app.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset;
-                    let alen = app.asset_len(asset);
                     let unit = (snapu as u64).max(1);
                     let raw = s_at(x0, pt.x, sr, px);
-                    let mut cand = snap_start(raw, unit as f64);
-                    // Guaranteed snap at the asset's ORIGINAL boundaries,
-                    // regardless of the snap setting.
-                    if r.edge == 1 {
-                        // `play_len` counts AUDIO; the left pad rides in
-                        // front of it untouched (v34 R14).
-                        let a0 = r.pos0 + r.pre_pad0;
-                        let orig_data_end = a0 + alen.saturating_sub(r.cut0);
-                        if (cand as i64 - orig_data_end as i64).abs() <= (unit / 2).max(1) as i64 {
-                            cand = orig_data_end;
-                        }
-                        // Never smaller than one subdivision of audio.
-                        cand = cand.max(a0 + unit);
-                        let new_len = cand - a0;
-                        let avail = alen.saturating_sub(r.cut0);
-                        let cl = &mut app.arr.tracks[r.t].lanes[r.lane].clips[r.c];
-                        cl.play_len = if new_len == avail {
-                            None
-                        } else {
-                            Some(new_len)
-                        };
-                    } else {
-                        // v34 R14: the LEFT edge works in BOTH directions
-                        // now. The AUDIO start stays pinned at
-                        // pos0+pre_pad0 while the pointer is at or left of
-                        // it (moving left simply prepends silence), and
-                        // moving right eats the pad first, then the
-                        // source (the classic trim). MIDI/automation
-                        // clips have no left source edge to pad, so they
-                        // keep the hard floor at the data start.
-                        let paddable = app
-                            .assets
-                            .get(app.arr.tracks[r.t].lanes[r.lane].clips[r.c].asset as usize)
-                            .map(|a| a.pattern.is_none() && a.automation.is_none())
-                            .unwrap_or(false);
-                        let audio0 = r.pos0 + r.pre_pad0;
-                        let orig_start = if paddable {
-                            0
-                        } else {
-                            audio0.saturating_sub(r.cut0)
-                        };
-                        if (cand as i64 - (audio0 - r.cut0) as i64).abs()
-                            <= (unit / 2).max(1) as i64
-                        {
-                            cand = audio0.saturating_sub(r.cut0);
-                        }
-                        cand = cand.max(orig_start).min(r.end0.saturating_sub(unit));
-                        // Moving right eats the pad, then the source;
-                        // moving left reveals hidden source first (a real
-                        // trim-in) and only then prepends silence.
-                        let (new_pad, new_cut) = if cand >= audio0 {
-                            // Edge is past the audio start: silence gone,
-                            // audio skipped from the front.
-                            (0u64, r.cut0 + (cand - audio0))
-                        } else {
-                            let gap = audio0 - cand;
-                            if gap <= r.pre_pad0 {
-                                // Still inside the pad: pure silence edit.
-                                (gap, r.cut0)
-                            } else {
-                                // Pad gone: reveal hidden source first;
-                                // anything past full reveal becomes new
-                                // silence again (R14 both-ends extend).
-                                let reveal = (gap - r.pre_pad0).min(r.cut0);
-                                (gap - reveal, r.cut0 - reveal)
-                            }
-                        };
-                        let new_len = r.end0 - cand;
-                        let avail = alen.saturating_sub(new_cut);
-                        let cl = &mut app.arr.tracks[r.t].lanes[r.lane].clips[r.c];
-                        cl.pos = cand;
-                        cl.pre_pad = new_pad;
-                        cl.cut = new_cut;
-                        let audio_len = new_len.saturating_sub(new_pad);
-                        cl.play_len = if audio_len >= avail {
-                            None
-                        } else {
-                            Some(audio_len)
-                        };
-                    }
+                    let cand = snap_start(raw, unit as f64);
+                    app.apply_clip_edge(r, cand, unit);
                 }
             } else if let Some((tt, kk, cc, idx)) = app.auto_node {
                 // v34 R13: a grabbed node rides the pointer; release
@@ -37475,7 +37635,7 @@ fn lane_row(
                     app.auto_node = None;
                     app.push_project();
                     app.status = (
-                        "automation: node edited \u{b7} drag dots, click to add,                          RMB deletes, wheel bends"
+                        "automation: node edited \u{b7} drag dots, click to add, RMB deletes, wheel bends"
                     )
                     .into();
                 } else if tt == t && kk == k && cc < clips.len() {
@@ -38756,7 +38916,7 @@ fn level_shown(app: &App, i: usize, kind: u8) -> (u8, bool) {
 /// dock strip rows and the mix-page columns (goal 2: one design voice).
 fn level_hover(kind: u8) -> &'static str {
     match kind {
-        KIND_VOL => "Track playback volume: -inf…+6 dB (0 dB = three-quarters). Right-click for exact entry and automation.",
+        KIND_VOL => "Track playback volume: -inf…+6 dB (0 dB sits at 115 of 127 on the slider). Right-click for exact entry and automation.",
         KIND_GAIN => "Track gain trim: 0 = silence, 80 = 0 dB, 127 = +10 dB. Right-click creates an automation asset; double-click sets an exact value.",
         _ => "Track pan: -100 = hard left, 0 = centre, +100 = hard right. Right-click for exact entry and automation.",
     }
@@ -39452,7 +39612,7 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             }
             if app.export_whole {
                 ui.label(
-                    RichText::new("Whole project = every sounding track, all lanes, mixer trims, pans and effects.")
+                    RichText::new("Whole project = every sounding track, all lanes, mixer trims, pans, effects and the master chain. Per-track and selection exports skip the master chain.")
                         .weak()
                         .small(),
                 );
@@ -39922,8 +40082,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         // reading a track table slot that does not exist.
         ui.label(
             RichText::new(
-                "Sidechain in \u{2014} the master chain reads silence (no SC on \
-                 the master bus in v272)",
+                "Sidechain in \u{2014} the master chain reads silence (the \
+                 master bus has no sidechain source)",
             )
             .weak()
             .small(),
@@ -40206,7 +40366,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     ui.label(
         RichText::new(
             "Chain slots run top-down on this track's signal, after gain and volume, \
-                     before pan. Effects scripts and VST2 (`.so`) / VST3 (`.vst3`) plugins mix \
+                     before pan. Effects scripts and VST2 / VST3 / CLAP plugins mix \
                      freely in any order; click a slot to open its controls.",
         )
         .weak()
@@ -99427,5 +99587,114 @@ mod tests {
         q.notes = vec![mk(60, 0, 480), b];
         assert!(!q.resolve_same_pitch_overlaps().any(), "other channel is another voice");
         assert_eq!(fix.echo(), "trimmed/replaced 2 overlapping C3 notes");
+    }
+
+    // ---- DOCS-INAPP (card t_2c3ed81c): in-app copy freshness pins ----------
+    //
+    // Source-scan half: every needle is assembled with `concat!` so this
+    // test module never matches its own literals, and the scan is cut at
+    // the column-0 `mod tests` anchor (prod text only).
+
+    fn inapp_prod_src() -> String {
+        let src = include_str!("ui.rs").replace("\r\n", "\n");
+        let cut = src.find("\nmod tests").expect("mod tests at column 0");
+        // Comment lines are not user-visible: drop them so a historical
+        // note naming the old wording cannot trip the stale-copy scan.
+        src[..cut]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Stale claims are gone from prod strings; each fresh replacement
+    /// exists exactly once.
+    #[test]
+    fn inapp_copy_stale_claims_retired() {
+        let prod = inapp_prod_src();
+        let gone: [(&str, &str); 9] = [
+            // Export hover advertised Ctrl+E; the bound key is a bare E
+            // (keybound actions never fire with Ctrl/Cmd held).
+            (concat!("export dialog (Ctrl", "+E)"), "export hover"),
+            // vol 0 dB sits at 115/127 (VOL_UNITY_MIDI), not 3/4.
+            (concat!("0 dB = three", "-quarters"), "volume hover"),
+            // internal chain numbers must not leak into user copy.
+            (concat!("script-only in ", "v272"), "master-chain copy"),
+            (concat!("the master bus in ", "v272"), "master SC copy"),
+            (concat!("effects only in ", "v272"), "master FX chip hover"),
+            // plugin formats: CLAP is hosted; no `.so`-only wording.
+            (concat!("(a `.so` in a ", "plugin folder)"), "synth picker legend"),
+            (concat!("VST2 (`.so`) / VST3 (`.vst3`)", " plugins"), "chain footer"),
+            // recordings: not 'the first folder' - the use-for-recordings
+            // target wins (record_dir).
+            (concat!("The FIRST folder also receives ", "every recording"), "rack hint"),
+            // the sampler map is an inline KEY MAP section, not a window.
+            (concat!("sampler map ", "window"), "sampler map window"),
+        ];
+        for (needle, what) in gone {
+            assert!(!prod.contains(needle), "{what}: stale copy {needle:?} is back");
+        }
+        let fresh: [&str; 5] = [
+            "default key: E, rebindable in Settings",
+            "0 dB sits at 115 of 127 on the slider",
+            "[vst2] / [vst3] / [clap] plugin instrument",
+            "VST2 / VST3 / CLAP plugins mix",
+            "sampler's KEY MAP section",
+        ];
+        for needle in fresh {
+            assert!(
+                prod.matches(needle).count() >= 1,
+                "fresh copy {needle:?} missing from prod ui.rs"
+            );
+        }
+    }
+
+    /// No tooltip / hint literal carries a run of padding spaces (a
+    /// `\<newline>` continuation inside a string eats leading whitespace;
+    /// a backslash-less line break keeps the indent in the shown text).
+    #[test]
+    fn inapp_copy_no_padding_runs_in_user_strings() {
+        let prod = inapp_prod_src();
+        let mut bad = Vec::new();
+        for (ln, line) in prod.lines().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") || !t.contains('"') {
+                continue;
+            }
+            // text between the first and last quote of a one-line literal
+            let (a, b) = (t.find('"').unwrap(), t.rfind('"').unwrap());
+            if b > a && t[a..b].contains("                ") {
+                bad.push(ln + 1);
+            }
+        }
+        assert!(bad.is_empty(), "padding runs inside string literals at lines {bad:?}");
+    }
+
+    /// Painted half: the export dialog's Whole-project explanation names
+    /// the master chain (what the render really runs) and the rack's
+    /// empty-state hint names the recordings target rule.
+    #[test]
+    fn inapp_copy_export_and_rack_hints_paint() {
+        let mut app = headless_app("inappcopy");
+        clear_canvas(&mut app);
+        app.show_export = true;
+        app.export_sel = false;
+        app.export_tracks = false;
+        app.export_whole = true;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "effects and the master chain").is_some(),
+            "Whole-project explanation must name the master chain"
+        );
+        app.show_export = false;
+        app.show_rack = true;
+        app.rack.clear();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "New recordings land in the folder marked").is_some(),
+            "empty-rack hint must state the recordings target rule"
+        );
     }
 }

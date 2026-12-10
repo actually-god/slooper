@@ -74,14 +74,51 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   the rest of its length, and pitch-wheel/CC state set earlier is carried
   over. Dragging mid-play re-seeks the preview on release; STOP returns the
   bar to the marker.
+- **An agent can export audio, edit automation lanes and map MIDI controls
+  (MCP).** Nine new tools (the registry is now 64). `export.render` runs the
+  EXPORT window's own button body — whole project, one track, every track
+  (one file each) or a clip selection, WAV / FLAC / MP3 / OGG — and answers at
+  once with `rendering`; `export.status` is polled for the result (the
+  worker's own line plus the file size on disk), and a render started from the
+  GUI shows up there too. Existing files are never overwritten unless asked.
+  `automation.list` / `get` / `write` read and write curves through the
+  automation manager's own save bodies (new lane + clip, or overwrite in
+  place; node values are refused outside the target's range rather than
+  clamped) and `automation.record` arms / stops write-automation on a track —
+  stopping bounces each moved control into its own lane. `bindings.list` /
+  `set` / `remove` give the Settings MIDI-bindings table the learn commit
+  without the learning. The GUI's MIDI-learn commit, binding-cell Delete, and
+  the automation manager's save buttons were refactored to share one body
+  with these tools, so mouse and agent cannot drift.
+
+- **An agent can solo, mute and record-arm tracks (MCP).** `mixer.list` /
+  `mixer.get` rows now carry the strip's three gates — `solo`, `mute` (the
+  on/mute button's inverse) and `arm` (the REC/STOP button state) — and
+  `mixer.set` takes them as booleans, riding the exact button seams: the
+  v215 additive multi-solo, the track-on setter the mute button dispatches
+  to, and the record button's ticked-sources arming (recording means
+  playback — the transport rolls, and stopping commits the take and ends
+  the pass). The gates persist with the project save, like the buttons.
+
+- **An agent can arrange clips (MCP).** Five new tools: `clips.list` (every
+  clip by track and lane — position, length, source trim, gain, fades,
+  color), `clips.move` (new start, another lane, another track, or a new child
+  lane), `clips.split`, `clips.delete` (one clip or an atomic batch) and
+  `clips.trim` (left/right edge). They run the same code as the S key, the
+  Delete key, the edge-resize drag and the *Move to track* menu — those paths
+  were refactored to share one body each, so mouse and agent cannot drift.
+  Clip numbers shift after a delete or split, so every write re-checks its
+  address, accepts optional `expect_asset` / `expect_pos` guards, and answers
+  with the clip's NEW address. The registry is now 55 tools.
+
 - **An agent can play, seek and save what it builds (MCP).** Five new
   tools: `transport.get` / `transport.set` (play, stop, playhead by sample,
   second or bar, loop, bpm, beats per measure, metronome — validated as a
   whole, applied through the same code the PLAY, METRO and bpm boxes use) and
   `project.list` / `project.save` / `project.load` (save, save-as with an
   explicit `overwrite` yes, load with optional setup slices). The registry is
-  now 50 tools; `docs/MCP.md` lists what is still hand-only (track
-  solo/mute/arm, clip editing, export).
+  now 50 tools; `docs/MCP.md` lists what is still hand-only (clip editing,
+  export).
 
 - **The master spectrum can be inspected.** Hold **left click** anywhere
   on the spectrum and the panel reads out the **frequency** at the cursor
