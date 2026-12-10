@@ -183,7 +183,9 @@ src/            application source (Rust 2021 edition)
                   → patch → restore). Spec: docs/THEMING-DESIGN.md; author
                   contract: themes/theme_schema.jsonc. `kit::Palette` +
                   `Palette::BUILTIN` (built FROM the consts) is the overlay
-                  base — painters migrate to `kit::active_palette()` in THEME-3.
+                  base — painters read `kit::active_palette()` (THEME-3).
+                  THEME-4 bundles the `minimal` theme; THEME-5 is the author
+                  guide docs/THEMING.md (pin: v315_theming_guide_*).
   presetbar.rs    v77 ONE preset/persistence bar shared by the five preset
                   surfaces (hosted plugin params, sampler key map, track
                   templates, script-synth sliders, drum kits): a surface
@@ -346,8 +348,10 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
                 (series design spines — binding law for their card series;
                 INTER-INSTANCE = the multi-instance routing-graph series),
-                THEMING-DESIGN.md = the custom-theme framework series
-                (THEME-1..5: declarative JSONC themes, law-bound tiers),
+                THEMING.md = the custom-theme AUTHOR guide (tokens, surfaces,
+                error catalogue, cookbook), THEMING-DESIGN.md = the design
+                spine (THEME-1..5: declarative JSONC themes, law-bound tiers),
+                themes/minimal.md = the bundled example theme's ledger,
                 WINDOWS-PORT.md (the W-series port log), host-notes.md
                 (maintainer-machine plugin lore — NOT user docs), this file.
                 Tutorials live in the GitHub wiki

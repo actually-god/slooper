@@ -91,6 +91,12 @@ and a Linux tarball.
 - **Export** — a single track, every track as its own file, the whole
   project, or just the current selection as WAV/FLAC (built in) or MP3/OGG
   (via ffmpeg).
+- **Custom themes** — the built-in UI stays compiled in; a one-file
+  `<id>.theme.jsonc` in your themes folder restyles it (colors, spacing,
+  rounding, text scale) and folds secondary chrome away — flat buttons, one
+  accent, quieter hairlines. Pick one in Settings ▸ GUI ▸ ui theme (a bundled
+  `minimal` theme ships with it); invalid files are rejected with a stated
+  reason and the built-in look stays — [docs/THEMING.md](docs/THEMING.md).
 - **Bundled TR-808 pack** — 24 one-shots plus an 808-Kit preset, so a drum
   track makes sound on first launch.
 
@@ -131,6 +137,7 @@ troubleshooting: **[docs/INSTALL.md](docs/INSTALL.md)**.
 | [docs/MCP.md](docs/MCP.md) | driving slooper from an AI agent over MCP — enable flow, token, bridge, tool reference |
 | [docs/PLUGINS.md](docs/PLUGINS.md) | binary plugin hosting (VST2/VST3/CLAP): scan folders, editors, plugin patches; scripted-synth authoring |
 | [docs/EFFECT-SUITE.md](docs/EFFECT-SUITE.md) | the 23 bundled effects, and writing your own |
+| [docs/THEMING.md](docs/THEMING.md) | custom themes: writing a `<id>.theme.jsonc`, the token/surface reference, the bundled `minimal` theme |
 | [docs/MIXER-ROUTING.md](docs/MIXER-ROUTING.md) | per-track routing, the master channel |
 | [docs/SIDECHAIN.md](docs/SIDECHAIN.md) | sidechain routing |
 | [docs/SAMPLER-XFADE.md](docs/SAMPLER-XFADE.md) | sampler and clip crossfade curves, loop seams |
