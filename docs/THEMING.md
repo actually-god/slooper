@@ -213,7 +213,6 @@ whose function would be unreachable cannot ship. Setting a PROTECTED surface to
 | `topbar.tier` | `"auto"` \| `"fold"` \| `"compact"` | forces the top-bar fold tier at any width (controls stay in the **More…** hub) |
 | `topbar.version_row` | bool | the `v…` line under the project name (Settings footer keeps it) |
 | `topbar.applied_label` | bool | the `applied: N in / M out` I/O suffix (status strip echoes it) |
-| `settings.dev_chain_row` | bool | the secondary `dev chain: …` footer row |
 | `hints.inline` | bool | parenthetical hints such as `(off: 1 sample)` / `(drag the ruler handles)` |
 | `mixer.strip_readout` | bool | the strip's `0c/1L` clip/lane counter (arrangement lane rows remain) |
 | `roll.zoom_buttons` | bool | the piano roll's `−` / `+` pair (Ctrl+wheel and `zoom time` remain) |

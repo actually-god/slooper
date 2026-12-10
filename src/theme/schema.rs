@@ -155,7 +155,6 @@ pub const SURFACES: &[Surface] = &[
     },
     Surface { key: "topbar.version_row", kind: Kind::Bool, protect: false },
     Surface { key: "topbar.applied_label", kind: Kind::Bool, protect: false },
-    Surface { key: "settings.dev_chain_row", kind: Kind::Bool, protect: false },
     // v307 (THEME-4, ABI-minor additive): four more FOLDABLE surfaces so a
     // theme can declutter the arrangement toolbar, the mixer strip, the piano
     // roll and the plugin editor. Each hides purely informational chrome whose
