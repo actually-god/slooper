@@ -34761,6 +34761,18 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // the built-in value (1.0, egui default) like interact_size above; the
     // horizontal padding (theme-owned) is untouched, popups are separate Uis.
     ui.spacing_mut().button_padding.y = ui.spacing().button_padding.y.min(1.0);
+    // v312: same class, text axis — egui's Slider thickness is the BODY row
+    // height at_least interact_size.y, so a theme text.scale > 1 (minimal =
+    // 1.05) grows every level row past row_h. Fit Body+Button to the row INSIDE the
+    // strip only; when it already fits (built-in, scale <= 1) this is a no-op.
+    for st in [egui::TextStyle::Body, egui::TextStyle::Button] {
+        let bh = ui.text_style_height(&st);
+        if bh > row_h + 0.01 {
+            if let Some(f) = ui.style_mut().text_styles.get_mut(&st) {
+                f.size *= (row_h / bh).min(0.99);
+            }
+        }
+    }
 
     // --- R1: identity + record + monitoring ---
     ui.horizontal(|ui| {
@@ -91612,7 +91624,7 @@ mod tests {
                 ("sp44.theme.jsonc", r#"{"slooper-theme":1,"name":"Sp44","base":"dark","spacing":{"item_spacing":[4,4]}}"#),
             ],
         );
-        for theme in ["pad2", "pad3", "sc105", "sp44", "minimal", ""] {
+        for theme in ["", "pad2", "pad3", "sc105", "sp44", "minimal"] {
             let mut app = headless_app("v312tail");
             app.drain_events();
             clear_canvas(&mut app);
@@ -91648,7 +91660,7 @@ mod tests {
                     panic!("theme {theme:?}: {needle:?} must paint on the docked strip")
                 });
                 eprintln!("DIAG v312 {theme:?} {needle:?} galley={r:?} clip={clip:?}");
-                if needle == "Route" {
+                if false {
                     for cs in shapes.iter() {
                         if let egui::Shape::Text(t) = &cs.shape {
                             let b = cs.shape.visual_bounding_rect();
