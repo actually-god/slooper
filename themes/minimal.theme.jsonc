@@ -1,0 +1,126 @@
+// minimal — the bundled example theme (v307, THEME-4).
+//
+// A quieter, simpler slooper written ONLY with the public theme hooks — the
+// same file format you author yourself. NOTHING is removed from the app: this
+// theme changes tone, density and default visibility, and every folded control
+// stays reachable (the declutter ledger, docs/themes/minimal.md, names the
+// alternate path for each one and a pin walks it).
+//
+// This file is BUNDLED (compiled into the binary, always available even with
+// no themes folder). The copy next to it on disk is a REFERENCE: edits there
+// change nothing — copy it to `<your-id>.theme.jsonc`, change a few lines,
+// then Settings ▸ GUI ▸ "reload themes".
+//
+// Measured contrast (law 8; WCAG ratio, floor 3:1) against the two surfaces
+// the app paints on — panel #1c1d21 / window #202227 — and the selection
+// surface #2c2f37 for text + muted:
+//   text    #c9ccd3  10.47 / 9.90 / sel 8.33
+//   muted   #8e939e   5.47 / 5.17 / sel 4.35
+//   accent  #8fb8ff   8.39 / 7.93      (the ONE accent)
+//   danger  #d98a8a   6.38 / 6.03      destroy #e59a9a  7.55 / 7.14
+//   warn    #cdb27c   8.22 / 7.77      rec_on  #e57a7a  5.93 / 5.61
+//   auto    #86c79a   8.54 / 8.07
+//   caption #9aa0ab   6.41 (panel)     readout #c9ccd3 10.47 (panel)
+// Hairlines (sep / sep_soft / edge / separator) are decorative and exempt, as
+// in the built-in palette; they are deliberately QUIETER here.
+{
+  "slooper-theme": 1,
+  "name": "Minimal",
+  "base": "dark",
+
+  "vars": {
+    "bg": "#1c1d21",
+    "bg2": "#202227",
+    "fg": "#c9ccd3",
+    "hi": "#8fb8ff"
+  },
+
+  // ONE accent; the state tones (danger / warn / rec / auto) stay distinct in
+  // meaning but sit in the same calm, desaturated family.
+  "chrome": {
+    "accent": "$hi",
+    "text": "$fg",
+    "muted": "#8e939e",
+    "caption": "#9aa0ab",
+    "readout": "$fg",
+    "danger": "#d98a8a",
+    "destroy": "#e59a9a",
+    "warn": "#cdb27c",
+    "rec_on": "#e57a7a",
+    "auto": "#86c79a",
+    // Quieter separators and borders: barely-there hairlines.
+    "sep": "#2a2c33",
+    "sep_soft": "#25272d",
+    "edge": "#2a2c33"
+  },
+
+  "visuals": {
+    "panel_fill": "$bg",
+    "window_fill": "$bg2",
+    "selection_bg": "#2c2f37",
+    "widget_inactive_bg": "#23252b",
+    "widget_hover_bg": "#2b2e36",
+    "widget_active_bg": "#33363f",
+    // Flat: no button frames until hovered, no widget outlines, soft corners,
+    // quiet separators.
+    "button_frame": false,
+    "widget_stroke": 0,
+    "separator": "#26282e",
+    "window_stroke": "#2a2c33",
+    "window_corner_radius": 6,
+    "menu_corner_radius": 6,
+    "widget_corner_radius": 4
+  },
+
+  // Roomier rhythm on ONE 4-px scale: every gap this theme sets is 4, 8 or
+  // 16 px (item_spacing 4, window + menu margin 8, indent 16). button_padding
+  // is the clamp's own 3 px (inside a button, not a gap between siblings).
+  // item_spacing + text.scale sit at the top of their clamp ranges — the v30
+  // mixer-alignment envelope measured 4.5 px drift there (< 6 px).
+  "spacing": {
+    "item_spacing": [4, 4],
+    "button_padding": [3, 3],
+    "window_margin": 8,
+    "menu_margin": 8,
+    "indent": 16
+  },
+
+  // A slightly larger, quieter type hierarchy.
+  "text": {
+    "scale": 1.05
+  },
+
+  "animation_time": 0.08,
+
+  // Fold, never delete. Each line names where the folded thing still lives.
+  "surfaces": {
+    // top bar -> folded tier: the extras live behind the More… hub
+    "topbar.tier": "fold",
+    // version line: Settings footer "version: v…"
+    "topbar.version_row": false,
+    // "applied: N in / M out" suffix: the status strip's idle summary
+    "topbar.applied_label": false,
+    // dev-chain footer row (an internal build stamp): the primary footer
+    // row "version: v… · build …" stays and carries the release version
+    "settings.dev_chain_row": false,
+    // "(off: 1 sample)" / "(drag the ruler handles)": the snap toggle and
+    // the loop handles themselves; the status strip echoes the state
+    "hints.inline": false,
+    // mixer strip "0c/1L" counter: the arrangement's own lane rows
+    "mixer.strip_readout": false,
+    // roll − / + buttons: Ctrl+wheel and the "zoom time" slider
+    "roll.zoom_buttons": false,
+    // plugin editor "user preset" caption: the combo + Load/Save/Delete hovers
+    "fx.preset_label": false
+  },
+
+  // A starting point only (Settings ▸ Windows applies it; never automatic):
+  // the secondary windows start closed.
+  "suggest": {
+    "windows": {
+      "show_binds": false,
+      "show_midi": false,
+      "show_drums": false
+    }
+  }
+}

@@ -117,6 +117,9 @@
     //                      — framed buttons / striped rows. example: "button_frame": false
     // visuals.window_stroke (color)
     //                      — window outline color.     example: "window_stroke": "#3a3d45"
+    // visuals.separator (color)
+    //                      — every ui.separator() line (decorative hairline, exempt
+    //                        from the contrast floor).   example: "separator": "#26282e"
     // visuals.window_corner_radius / visuals.menu_corner_radius / visuals.widget_corner_radius
     //                      (0–12 px) — rounding.       example: "window_corner_radius": 4
     "window_corner_radius": 6,
@@ -173,6 +176,15 @@
   //   "topbar.applied_label": false            — hide the I/O suffix
   //       (still reachable: the status strip)
   //   "settings.dev_chain_row": false          — hide the dev-chain footer row
+  //   "hints.inline": false                    — hide the parenthetical hints
+  //       "(off: 1 sample)" / "(drag the ruler handles)" (still reachable: the
+  //       snap toggle + loop handles themselves, echoed in the status strip)
+  //   "mixer.strip_readout": false             — hide the strip's "0c/1L" counter
+  //       (still reachable: the arrangement's own lane rows)
+  //   "roll.zoom_buttons": false               — hide the roll's − / + zoom pair
+  //       (still reachable: Ctrl+wheel and the "zoom time" slider)
+  //   "fx.preset_label": false                 — hide the plugin editor's
+  //       "user preset" caption (still reachable: the combo + Load/Save/Delete)
   //   // PROTECTED (refuse false): topbar.xruns, topbar.status,
   //   // topbar.transport, topbar.auto_miss, mixer.rows, mixer.master
   // }
