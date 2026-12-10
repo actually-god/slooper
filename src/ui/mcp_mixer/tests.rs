@@ -667,6 +667,47 @@ fn v289_pick_until_settled(app: &mut App, args: serde_json::Value, secs: u64) ->
     }
 }
 
+/// v310 (card t_5a939624): chain.pick by NAME with several DISTINCT copies
+/// resolves deterministically (first scan root wins) and ECHOES the rule +
+/// the chosen/other paths. Pre-fix: `invalid_params` "matches 2 plugins".
+#[test]
+fn v310_chain_pick_ambiguous_name_first_wins_echoed() {
+    let mut app = headless_app("v310pick");
+    let a = v289_scan_folder("v310a");
+    let b = v289_scan_folder("v310b");
+    app.vst_dirs = vec![a.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()];
+    let t0 = std::time::Instant::now();
+    loop {
+        let c = structured(&mut app, "chain.catalog", json!({}));
+        if c["scanning"] == json!(false) && c["scanned"] == json!(true) {
+            break;
+        }
+        assert!(t0.elapsed().as_secs() < 60, "scan never landed");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let cat = structured(&mut app, "chain.catalog", json!({}));
+    let rows: Vec<&serde_json::Value> = cat["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["id"].as_str().is_some_and(|i| i.contains("v289fx")))
+        .collect();
+    assert_eq!(rows.len(), 2, "two distinct copies stay listed: {cat}");
+    let name = rows[0]["name"].as_str().unwrap().to_string();
+    assert_eq!(rows[1]["name"], json!(name), "same plugin name on both copies");
+    let ids: Vec<String> = rows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+    let pick = structured(&mut app, "chain.pick", json!({"track":0,"plugin":name}));
+    assert_eq!(pick["status"], "loading", "{pick}");
+    assert_eq!(pick["name_match"]["chosen"], json!(ids[0]), "first scan root wins: {pick}");
+    assert_eq!(pick["name_match"]["others"], json!([ids[1].clone()]), "{pick}");
+    assert!(pick["name_match"]["rule"].as_str().is_some_and(|r| r.contains("first")), "{pick}");
+    // Exact path id still addresses the second copy, with no ambiguity echo.
+    let pick2 = structured(&mut app, "chain.pick", json!({"track":0,"plugin":ids[1].clone()}));
+    assert!(pick2.get("name_match").is_none(), "{pick2}");
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
 /// AC1+AC3: no window ever opened -> chain.catalog starts the scan itself
 /// and reports its true state, then the scanned plugin resolves in
 /// chain.pick. Pre-fix: scanned:false/plugins:[] forever, pick not_found.
