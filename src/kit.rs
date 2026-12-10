@@ -289,6 +289,106 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// v317 (card t_ec6abdf8): the LIGHT builtin/base visuals. Identical to
+/// `Visuals::light()` except `weak_text_alpha` 0.6 -> 0.75: egui's default
+/// dims gray80 text to gray147 on the gray248 panel (2.89:1) and gray174 on
+/// the gray230 button (2.1:1) — below law 8's 3:1 floor. At 0.75 every
+/// `.weak()` caption (rack hints, strip counter, version row) measures
+/// 4.0:1 on the panel / 3.7:1 on a button / 3.5:1 on a hovered button
+/// (pin `v317_light_theme_tones_clear_the_3to1_floor`). The ONE home — the
+/// theme seam, `Base::Light` and the legacy no-theme path all call it;
+/// dark visuals are untouched (law 9).
+pub(crate) fn light_visuals() -> Visuals {
+    let mut v = Visuals::light();
+    v.weak_text_alpha = 0.75;
+    v
+}
+
+/// v317: the piano-roll preview button's two states, hoisted from ui.rs
+/// literals (values byte-frozen; idle green / running red). Painters read
+/// them through [`legible`] so light visuals stay >= 3:1.
+pub(crate) const PREVIEW_GO: Color32 = Color32::from_rgb(120, 220, 160);
+pub(crate) const PREVIEW_STOP: Color32 = Color32::from_rgb(240, 110, 90);
+
+/// v317: dark-mode idle tone of top-bar glyph icons (the hamburger) — moved
+/// here from a ui.rs literal, value byte-frozen (law 9).
+pub(crate) const ICON_IDLE: Color32 = Color32::from_rgb(200, 200, 205);
+
+/// v317: tone of a top-bar glyph icon (the hamburger's three bars). DARK keeps
+/// the historical pair byte-for-byte (idle `ICON_IDLE`, hover unchanged,
+/// active WHITE); LIGHT follows the visuals — idle = the normal text colour
+/// (gray80 on gray248 = 6.7:1), hover/active = the hovered/strong text
+/// colour (black, 17.5:1) — so the glyph can no longer vanish on the light
+/// panel (the old fixed gray200 measured 1.57:1).
+pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
+    if v.dark_mode {
+        if active {
+            Color32::WHITE
+        } else {
+            ICON_IDLE
+        }
+    } else if active {
+        v.strong_text_color()
+    } else if hovered {
+        v.widgets.hovered.fg_stroke.color
+    } else {
+        v.widgets.noninteractive.fg_stroke.color
+    }
+}
+
+/// v317 (card t_ec6abdf8): theme-resolve a fixed dark-tuned TONE so it
+/// clears law 8's 3:1 floor on a LIGHT surface. Dark visuals return `tone`
+/// UNCHANGED (law 9: the dark palette is byte-identical, including its known
+/// sub-3 captions). Light visuals darken the tone toward black — hue kept,
+/// bisected to the smallest step that reaches `LEGIBLE_TARGET` (3.1, a hair
+/// over the floor so rounding never lands under it) against EVERY light
+/// surface a tone can sit on: the panel, the window, a button and a hovered
+/// button. A tone that already clears the target is returned as is.
+pub(crate) fn legible(v: &Visuals, tone: Color32) -> Color32 {
+    legible_faded(v, tone, 1.0)
+}
+
+/// [`legible`] for text painted inside `ui.disable()`d scope, where egui
+/// fades the whole painter by `fade` (= `disabled_alpha`): the button fill
+/// fades toward the panel and the text toward that faded fill, so the
+/// contrast that counts is of the EFFECTIVE colours. `fade == 1.0` is plain
+/// `legible`.
+pub(crate) fn legible_faded(v: &Visuals, tone: Color32, fade: f32) -> Color32 {
+    const LEGIBLE_TARGET: f32 = 3.1;
+    if v.dark_mode {
+        return tone;
+    }
+    let panel = v.panel_fill;
+    let surfaces = [
+        v.panel_fill,
+        v.window_fill,
+        v.widgets.inactive.weak_bg_fill,
+        v.widgets.hovered.weak_bg_fill,
+    ];
+    let ok = |c: Color32| {
+        surfaces.iter().all(|&s| {
+            let eff_s = if fade < 1.0 { panel.lerp_to_gamma(s, fade) } else { s };
+            let eff_t = if fade < 1.0 { eff_s.lerp_to_gamma(c, fade) } else { c };
+            contrast_ratio(eff_t, eff_s) >= LEGIBLE_TARGET
+                && contrast_ratio(eff_t, panel) >= LEGIBLE_TARGET
+        })
+    };
+    if ok(tone) {
+        return tone;
+    }
+    let at = |t: f32| tone.lerp_to_gamma(Color32::BLACK, t);
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..8 {
+        let mid = (lo + hi) * 0.5;
+        if ok(at(mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    at(hi)
+}
+
 /// Theme-resolved kit chrome for the bridge widgets. Dark mode returns
 /// the historical constants byte-for-byte (pins freeze them); light mode
 /// derives from the active egui `Visuals`, so a light-themed host never
@@ -938,6 +1038,44 @@ mod tests {
         let v = Visuals::light();
         assert_eq!(light.text, v.weak_text_color());
         assert_eq!(light.accent, v.hyperlink_color);
+    }
+
+    /// v317 (card t_ec6abdf8): `legible` is the identity on dark visuals
+    /// (law 9) and lifts EVERY dark-tuned tone to >= 3:1 on all four light
+    /// surfaces; `icon_tone`'s dark pair is frozen; `light_visuals` only
+    /// changes weak_text_alpha.
+    #[test]
+    fn v317_legible_identity_dark_and_floor_light() {
+        let (dark, light) = (Visuals::dark(), light_visuals());
+        let tones = [
+            WARN, REC_ON, DANGER, DESTROY, ACCENT, AUTO, CAPTION, PREVIEW_GO, PREVIEW_STOP,
+            Color32::from_rgb(210, 175, 120),
+            Color32::from_rgb(190, 150, 255),
+            Color32::from_rgb(255, 120, 120),
+        ];
+        for t in tones {
+            assert_eq!(legible(&dark, t), t, "dark tone {t:?} must be untouched");
+            let l = legible(&light, t);
+            for (n, s) in [
+                ("panel", light.panel_fill),
+                ("window", light.window_fill),
+                ("button", light.widgets.inactive.weak_bg_fill),
+                ("hovered", light.widgets.hovered.weak_bg_fill),
+            ] {
+                let r = contrast_ratio(l, s);
+                assert!(r >= 3.0, "{t:?} -> {l:?} on {n} {s:?} = {r:.2} < 3:1");
+            }
+        }
+        assert_eq!(icon_tone(&dark, false, false), Color32::from_rgb(200, 200, 205));
+        assert_eq!(icon_tone(&dark, true, false), Color32::from_rgb(200, 200, 205));
+        assert_eq!(icon_tone(&dark, false, true), Color32::WHITE);
+        for (h, a) in [(false, false), (true, false), (false, true)] {
+            assert!(contrast_ratio(icon_tone(&light, h, a), light.panel_fill) >= 3.0);
+        }
+        let mut stock = Visuals::light();
+        stock.weak_text_alpha = light.weak_text_alpha;
+        assert_eq!(format!("{stock:?}"), format!("{light:?}"), "only weak_text_alpha differs");
+        assert_eq!(light.weak_text_alpha, 0.75);
     }
 
     // ---- v152: the ONE armed-popup dismissal predicate (t_5bd4fc33) ----
