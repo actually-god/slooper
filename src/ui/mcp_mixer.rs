@@ -749,6 +749,7 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         .any(|s| s == needle);
     // 2) otherwise resolve against the scan list exactly as the plugin combo
     //    offers them (path id wins; unique-name match as the ergonomic alias).
+    let mut ambiguous: Option<Value> = None;
     let entry = if is_script {
         None
     } else if let Some(e) = app.vst_scan.iter().find(|e| e.path.to_string_lossy() == needle) {
@@ -765,10 +766,28 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
                 )));
             }
             1 => Some(hits[0].clone()),
-            n => {
-                return Err(ToolError::invalid(format!(
-                    "\"{needle}\" matches {n} plugins \u{2014} give the exact path id from chain.catalog"
-                )));
+            _ => {
+                // v310: several DISTINCT copies of one plugin (the same
+                // bundle behind symlinked roots was already collapsed by
+                // the scan). Deterministic rule, echoed in the ack: the
+                // first USABLE copy (no scan error, not an instrument) in
+                // scan-root order wins; else the first copy (its own
+                // refusal then explains itself).
+                let pick = hits
+                    .iter()
+                    .find(|e| e.error.is_none() && !e.instrument)
+                    .unwrap_or(&hits[0]);
+                ambiguous = Some(json!({
+                    "rule": "name matched several copies: first usable copy in scan-root \
+                             order wins (pass the exact path id to choose another)",
+                    "chosen": pick.path.to_string_lossy(),
+                    "others": hits
+                        .iter()
+                        .filter(|e| e.path != pick.path)
+                        .map(|e| e.path.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>(),
+                }));
+                Some((*pick).clone())
             }
         }
     };
@@ -851,6 +870,9 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
     if ack_status == "loading" {
         // v108 echo-inventory contract: the started-echo lives in the seam.
         out["loading_note"] = json!(app.vst_note);
+    }
+    if let Some(a) = ambiguous {
+        out["name_match"] = a;
     }
     Ok(out)
 }
