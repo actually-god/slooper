@@ -8,7 +8,7 @@ key map, drum kits, MIDI patterns, the transport (play / stop / seek / tempo)
 and project save / load, plus live backend health (xruns / DSP load). It is
 off by default — no socket is opened until you tick it in Settings.
 
-The registry today exposes **51 tools**; every one is documented below,
+The registry today exposes **65 tools**; every one is documented below,
 generated from the live registry itself.
 
 ## Enable it
@@ -238,25 +238,25 @@ No arguments.
 ### mixer.* — track levels and gates
 
 #### `mixer.list`
-*read.* Every track's live mixer state (vol/gain/pan/color/sidechain sends) plus the master-out volume, in the seams' native units. Read-only.
+*read.* Every track's live mixer state (vol/gain/pan/color/sidechain sends, plus the solo / mute / record-arm gates) plus the master-out volume, in the seams' native units. Read-only.
 
 No arguments.
 
 #### `mixer.get`
-*read.* One track's mixer state (omit `track` for the master-out entry). Read-only.
+*read.* One track's mixer state — levels, gates (solo / mute / arm) included (omit `track` for the master-out entry). Read-only.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `track` | integer | no | 0-based track index |
 
 #### `mixer.set`
-*write.* Write one mixer control through the GUI's own setter seams. Controls: vol | gain | pan | color | sc_send | route (needs track) and master_vol (no track). Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = array of destination track indices; route = array of destinations ("master", 255, or 0-based track index; empty = master-only · cycle-closing destinations are refused · the set lives in the project save). Echoes the observed post-change state.
+*write.* Write one mixer control through the GUI's own setter seams. Controls: vol | gain | pan | color | sc_send | route | solo | mute | arm (need track) and master_vol (no track). Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = array of destination track indices; route = array of destinations ("master", 255, or 0-based track index; empty = master-only · cycle-closing destinations are refused · the set lives in the project save). solo / mute / arm take BOOLEANS: solo = the v215 solo button (additive multi-solo; mute still wins); mute = the track_on inverse (the strip's on/mute button); arm = the REC/STOP button · arming rolls the transport (v169) and arms the track's ticked sources, the audio-take flag lands on the audio manager thread (a fraction of a second) while MIDI/auto arming is immediate — poll mixer.get to confirm. Echoes the observed post-change state.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
-| `control` | string | yes | vol \| gain \| pan \| color \| sc_send \| route \| master_vol |
+| `control` | string | yes | vol \| gain \| pan \| color \| sc_send \| route \| solo \| mute \| arm \| master_vol |
 | `track` | integer | no | 0-based track index (omit only for master_vol) |
-| `value` | any JSON | yes | MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of "master"/255/track-index entries |
+| `value` | any JSON | yes | MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of "master"/255/track-index entries; solo/mute/arm: boolean |
 
 ### chain.* — FX chains
 
@@ -579,10 +579,169 @@ No arguments.
 | `path` | string | no | absolute path of a .slooper file (alternative to name) |
 | `slices` | object | no | optional {instruments, synth_setup, bindings, mixer, fx, drum, tempo: bool} — false skips that setup slice |
 
-> **Not yet reachable over MCP** (tracked on the board as follow-up slices): track
-> solo / mute / record-arm writes, arrangement clip list / move / split / delete,
-> track add / remove / rename, export / render, automation lanes, the MIDI-bindings
-> table. There is no `project.new` because the GUI has no *New* button to mirror.
+### clips.* — arrangement clips: list, move, split, delete, trim
+
+Clips are addressed `(track, lane, index)` — all 0-based, `index` = the clip's position in the lane as `clips.list` returns it. **Addresses are table indices and shift**: a delete or split moves every later clip of the lane, and a lane/track move re-appends the clip at the end of the destination lane. So: every write re-validates its address against the live arrangement (`not_found` naming the real lane/clip counts), every ack returns the OBSERVED new row(s) — never an echo of the request — and each addressed write accepts optional stale guards `expect_asset` / `expect_pos` that refuse when the clip there is no longer the one you listed. Prefer `clips.delete`'s batch form (`clips: [...]`) over repeated single deletes. All writes go through the arrangement grid's own code (the S key, Delete key, edge-resize drag, vertical drag and the *Move to track* menu share their bodies with these tools) and honour the read-only latch.
+
+#### `clips.list`
+*read.* The arrangement: per track and lane, every clip with its address (track, lane, index) and its asset, kind (audio | midi | automation), timeline position/length/end in samples, source trim (`cut` = source samples skipped at the start, `pre_pad` = silence prepended, `play_len` = bounded length or null = open to the source end), gain, fades, color and whether the clip is GUI-selected. Optional `track` / `lane` filters. Addresses are table indices — re-list after any write that names a shift. Read-only.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `lane` | integer | no | only this 0-based lane (needs track) |
+| `track` | integer | no | only this 0-based track |
+
+#### `clips.move`
+*write.* Move one clip through the grid's own seams: a new start (`position` | `seconds` | `bar`), another lane (`to_lane`) and/or another track (`to_track`). All inputs validated BEFORE any is applied. Overlaps are allowed (additive; same-lane overlaps crossfade). A lane/track move re-appends the clip at the END of the destination lane, so the ack names its NEW address — and later clips of the source lane shift down by one. Echoes the observed row, its crossfades, and the status line.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `bar` | integer | no | new clip start = the start of this 1-based bar (alternative to position) |
+| `expect_asset` | integer | no | optional stale guard: refuse unless the clip there still places this asset id |
+| `expect_pos` | integer | no | optional stale guard: refuse unless the clip there still starts at this sample |
+| `index` | integer | yes | 0-based clip index within the lane, as clips.list returned it — SHIFTS after a delete/split/move |
+| `lane` | integer | yes | 0-based lane index within the track (0 = the track itself, 1.. = child lanes) |
+| `position` | integer | no | new clip start in engine samples (>= 0) |
+| `seconds` | number | no | new clip start in seconds (alternative to position) |
+| `to_lane` | integer | no | destination lane: 0..lane-count of the destination track; == lane count appends a NEW child lane ('new child lane'). Default = keep the lane slot |
+| `to_track` | integer | no | move the clip to this 0-based track (the 'Move to track' menu / vertical drag) |
+| `track` | integer | yes | 0-based track index (clips.list) |
+
+#### `clips.split`
+*write.* Split one clip in two at a timeline sample (the S key's body, v120 semantics): the left half keeps the clip's index and its fade-in, the right half is inserted at index+1 (every later clip of the lane shifts by one) and keeps the fade-out. Works on audio and MIDI clips. Refused when the cut is not strictly inside the clip. The ack names BOTH halves' observed rows. Clears the GUI selection (its ids shift).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `bar` | integer | no | cut at the start of this 1-based bar (alternative to position) |
+| `expect_asset` | integer | no | optional stale guard: refuse unless the clip there still places this asset id |
+| `expect_pos` | integer | no | optional stale guard: refuse unless the clip there still starts at this sample |
+| `index` | integer | yes | 0-based clip index within the lane, as clips.list returned it — SHIFTS after a delete/split/move |
+| `lane` | integer | yes | 0-based lane index within the track (0 = the track itself, 1.. = child lanes) |
+| `position` | integer | no | cut point in engine samples; must lie STRICTLY inside the clip (default = the playhead, the S key's rule) |
+| `seconds` | number | no | cut point in seconds (alternative to position) |
+| `track` | integer | yes | 0-based track index (clips.list) |
+
+#### `clips.delete`
+*write.* Remove clips from the arrangement (the Delete key's body; the assets STAY in the rack). One clip by flat `track`/`lane`/`index`, or several via `clips` — all validated first, then removed against one consistent listing (a bad or stale address removes NOTHING). Later clips of each lane shift down; the ack returns the affected lanes' fresh rows. Clears the GUI selection. Destructive (replaces/overwrites state).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `clips` | array | no | batch form: several addresses {track, lane, index[, expect_asset, expect_pos]} resolved against the SAME listing and removed together (use this instead of N calls — single deletes shift indices). Alternative to the flat track/lane/index |
+| `expect_asset` | integer | no | optional stale guard: refuse unless the clip there still places this asset id |
+| `expect_pos` | integer | no | optional stale guard: refuse unless the clip there still starts at this sample |
+| `index` | integer | no | 0-based clip index within the lane, as clips.list returned it — SHIFTS after a delete/split/move |
+| `lane` | integer | no | 0-based lane index within the track (0 = the track itself, 1.. = child lanes) |
+| `track` | integer | no | 0-based track index (clips.list) |
+
+#### `clips.trim`
+*write.* Trim one clip's edges through the edge-resize drag's own math: `start` (new left edge) and/or `end` (new right edge), absolute timeline samples, at least one. The asset itself is never touched. The index does not change. Edges the grid would clamp (e.g. a MIDI clip's left edge past its source origin) are clamped identically and the ack says `clamped`. Echoes the observed row.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `end` | integer | no | new RIGHT edge: absolute timeline sample (play_len; past the source end pads silence — the right-edge drag) |
+| `expect_asset` | integer | no | optional stale guard: refuse unless the clip there still places this asset id |
+| `expect_pos` | integer | no | optional stale guard: refuse unless the clip there still starts at this sample |
+| `index` | integer | yes | 0-based clip index within the lane, as clips.list returned it — SHIFTS after a delete/split/move |
+| `lane` | integer | yes | 0-based lane index within the track (0 = the track itself, 1.. = child lanes) |
+| `start` | integer | no | new LEFT edge: absolute timeline sample (moves pos, eats/reveals source via cut, or prepends silence via pre_pad — the left-edge drag). MIDI/automation clips cannot reach left of their own source start |
+| `track` | integer | yes | 0-based track index (clips.list) |
+
+> **Track add / remove / rename are not tools:** there is no GUI seam to mirror. The track count is the persisted setting `n_tracks` (change it with `settings.set`), and tracks carry no names — the UI paints *Track N*. A new child lane is made by moving a clip to `to_lane` = the destination's lane count (`clips.move`). Lane removal is hand-only for now.
+
+### export.* — render audio to disk
+
+Rendering is **asynchronous**: `export.render` validates everything, starts the same worker the EXPORT window's *Export* button starts, and answers at once with `state: "rendering"` and a job id. Poll `export.status` until `state` is `done` (`ok`, the worker's result line — what, where, how long — and, for a single file, the observed size in bytes). One render at a time: a second `export.render` while one runs is `busy`. Existing destination files are refused unless `overwrite:true`. An export started from the GUI shows up in `export.status` too (one seam).
+
+#### `export.render`
+*write.* Render audio to disk through the EXPORT window's own seam. `scope`: “whole” (default — every sounding track, lanes, mixer, effects and the master chain, one file), “track” (needs `track`, 0-based: that track alone, no master chain), “tracks” (every track that has clips, ONE FILE EACH named track-<N>.<ext> in the folder `path`), “selection” (needs `clips`: [{track,lane,index}] addresses from clips.list — the grid selection becomes exactly them). `format`: wav (default) | flac | mp3 | ogg (mp3/ogg need ffmpeg on PATH). `path`: destination file (the extension is added/corrected for the format) or, for scope tracks, the folder; omitted = the project's folder under the projects dir. ASYNC: returns immediately with state “rendering” and a job id — poll export.status for the result. Refuses an existing destination unless `overwrite:true`, and refuses while another render runs (busy).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `clips` | array | no | scope=selection: clip addresses (clips.list) to render; replaces the grid selection |
+| `format` | string | no | output format (default wav) (wav \| flac \| mp3 \| ogg) |
+| `overwrite` | boolean | no | allow replacing existing destination file(s) (default false) |
+| `path` | string | no | destination file, or the destination FOLDER for scope=tracks |
+| `scope` | string | no | what to render (default whole) (whole \| track \| tracks \| selection) |
+| `track` | integer | no | 0-based track for scope=track (also becomes the GUI's selected track, like the Track N radio) |
+
+#### `export.status`
+*read.* Poll the newest export job: state idle (nothing started yet) | rendering | done. `done` carries `ok`, the worker's own result line (what / where / how long, or the error) and, for a single-file export, the observed file size in bytes. The job id grows with every export (GUI button or export.render), so compare it with the id export.render returned. Read-only.
+
+No arguments.
+
+### automation.* — automation lanes and write-automation
+
+A lane is a `.slauto` asset (target + length + nodes) placed on a track as a clip; move / split / trim / delete the clip with `clips.*`, drop the asset with `assets.remove`. Node value `v` is in the target's native unit (volume 0..2 linear, gain 0..3.162 linear, pan -1..1, mute 0..1, tempo 20..300 bpm, plugin params normalized 0..1) — out-of-range is refused, not clamped. `automation.write` and `automation.record` run the automation manager's own save / strip bodies.
+
+#### `automation.list`
+*read.* Every automation asset (`.slauto` lane): id, name, target id + human label, length, node count and WHERE it is placed (clip addresses track/lane/index/position). Also the write-automation recorders: which tracks are armed and how many controls each has captured so far. Read-only.
+
+No arguments.
+
+#### `automation.get`
+*read.* One automation asset in full: target, length, and every node {t samples, v native unit, c curvature} plus the unit range of its target and its clip placements. Read-only.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `asset` | integer | yes | automation asset id (automation.list) |
+
+#### `automation.write`
+*write.* Write an automation curve through the manager's own save bodies. With `asset`: OVERWRITE that automation asset in place (curve + its .slauto file; `target` optional, defaults to the asset's own). Without: create a NEW asset (`name`, `target` and `track` required) and place it as a clip on `track` at `position` | `seconds` | `bar` (default: the playhead, snapped). `nodes`: [{t samples, v native unit, c curvature -1..1 optional}] (>= 2, strictly increasing t within 0..length). `target`: track.vol | track.gain | track.pan | track.mute | master.vol | master.tempo | synth:<param> | fx:<row>:<param>; node values must sit inside the target's range (vol 0..2, gain 0..3.162, pan -1..1, mute 0..1, tempo 20..300, plugin params 0..1). Length: `len_samples` | `len_seconds` | `len_bars`. Everything is validated BEFORE anything is written; the ack is the asset re-read from the table.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `asset` | integer | no | overwrite this automation asset (omit to create a new one) |
+| `bar` | integer | no | new clip start = this 1-based bar (alternative to position) |
+| `len_bars` | number | no | curve length in bars of the metronome grid (alternative) |
+| `len_samples` | integer | no | curve length in samples |
+| `len_seconds` | number | no | curve length in seconds (alternative) |
+| `name` | string | no | new asset name (file stem; required when creating) |
+| `nodes` | array | yes | curve nodes, t strictly increasing |
+| `position` | integer | no | new clip start in samples (default: playhead, snapped) |
+| `seconds` | number | no | new clip start in seconds (alternative to position) |
+| `target` | string | no | automation target id (required when creating) |
+| `track` | integer | no | 0-based track the new clip is placed on (required when creating) |
+
+#### `automation.record`
+*write.* Arm / stop write-automation recording on one track (the strip's `auto` source: set `armed` true | false). Arming starts the transport; every core mixer control moved while armed (mixer.set vol / gain / pan / mute, the master controls, GUI) is captured, and STOPPING bounces each moved control into its own automation asset + clip at the take's start — the ack names the new asset ids. Set semantics: arming an armed track or stopping an idle one is a no-op that says so. Stopping leaves the transport running (transport.set to stop it).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `armed` | boolean | yes | true = arm (starts the transport), false = stop + bounce |
+| `track` | integer | yes | 0-based track |
+
+### bindings.* — the MIDI-bindings table
+
+Rows are addressed by **slot** — the index in the action table, which is position-persistent (actions are only ever appended), so a slot is a stable id. `bindings.set` is the MIDI-learn commit without the learning: it runs the learn arm's own body (store, drop the knob calibration, persist, republish the realtime bound-message set, echo). Several actions may share one message (as in the GUI); the ack lists them as `also_fires`.
+
+#### `bindings.list`
+*read.* The MIDI-bindings table (Settings → MIDI BINDINGS): one row per bindable action with its `slot` (the stable index in the action table — the id bindings.set / bindings.remove take), the action label, whether it is `continuous` (a knob action that owns its whole message axis) and its binding {type NOTE|CC|PC, channel 1..16, number 0..127, label} or null. Optional `bound_only:true` lists just the bound rows. Read-only.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `bound_only` | boolean | no | only rows that currently have a binding |
+
+#### `bindings.set`
+*write.* Bind a controller message to an action slot — the MIDI-learn commit without the learning: `slot` (bindings.list), `type` NOTE | CC | PC, `channel` 1..16, `number` 0..127 (note / controller / program). Replaces the slot's previous binding and its knob calibration, persists to the config, republishes the realtime bound-message set. The ack is the row re-read from the table plus `also_fires`: other slots that share the same message (allowed, as in the GUI).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `channel` | integer | yes | MIDI channel 1..16 |
+| `number` | integer | yes | note / controller / program number 0..127 |
+| `slot` | integer | yes | action slot (bindings.list) |
+| `type` | string | yes | message kind (NOTE \| CC \| PC) |
+
+#### `bindings.remove`
+*write.* Clear the MIDI binding of one action slot (the table cell's Delete). A slot that has no binding is a no-op that says so. Persists to the config; the ack is the row re-read from the table. Destructive (replaces/overwrites state).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `slot` | integer | yes | action slot (bindings.list) |
+
+> **Not yet reachable over MCP:** child-lane removal. There is no
+> `project.new` because the GUI has no *New* button to mirror, and no track
+> add / remove / rename (see `clips.*`).
+
 
 ### backend.* — audio health
 
