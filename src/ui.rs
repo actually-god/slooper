@@ -34763,9 +34763,14 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     ui.spacing_mut().button_padding.y = ui.spacing().button_padding.y.min(1.0);
     // v312: same class, text axis — egui's Slider thickness is the BODY row
     // height at_least interact_size.y, so a theme text.scale > 1 (minimal =
-    // 1.05) grows every level row past row_h. Fit Body+Button to the row INSIDE the
+    // 1.05) grows every level row past row_h. Fit Body/Button/Monospace/Small to the row INSIDE the
     // strip only; when it already fits (built-in, scale <= 1) this is a no-op.
-    for st in [egui::TextStyle::Body, egui::TextStyle::Button] {
+    for st in [
+        egui::TextStyle::Body,
+        egui::TextStyle::Button,
+        egui::TextStyle::Monospace,
+        egui::TextStyle::Small,
+    ] {
         let bh = ui.text_style_height(&st);
         if bh > row_h + 0.01 {
             if let Some(f) = ui.style_mut().text_styles.get_mut(&st) {
