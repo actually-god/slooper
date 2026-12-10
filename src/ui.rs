@@ -100058,7 +100058,9 @@ mod tests {
 
     /// (galley text, text rect, fill of the smallest painted Rect containing
     /// the text centre, that Rect) for the top-bar Save / Save as / Load row.
-    fn v320_topbar_buttons(theme: &str, tag: &str) -> (Vec<(String, egui::Rect, Option<(egui::Color32, egui::Rect)>)>, egui::Visuals) {
+    type V320Row = (String, egui::Rect, Option<(egui::Color32, egui::Rect)>);
+
+    fn v320_topbar_buttons(theme: &str, tag: &str) -> (Vec<V320Row>, egui::Visuals) {
         let (mut app, ctx) = v307_rig(tag, theme);
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
