@@ -107,9 +107,6 @@
     "topbar.version_row": false,
     // "applied: N in / M out" suffix: the status strip's idle summary
     "topbar.applied_label": false,
-    // dev-chain footer row (an internal build stamp): the primary footer
-    // row "version: v… · build …" stays and carries the release version
-    "settings.dev_chain_row": false,
     // "(off: 1 sample)" / "(drag the ruler handles)": the snap toggle and
     // the loop handles themselves; the status strip echoes the state
     "hints.inline": false,
