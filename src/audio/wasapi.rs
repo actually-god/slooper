@@ -603,6 +603,8 @@ struct RtCfg {
     in_planes: Vec<Vec<f32>>,
     out_planes: Vec<Vec<f32>>,
     xruns: Arc<AtomicU64>,
+    /// v306: served-block timing counters (backend.stats seam).
+    rt_stats: Arc<RtStats>,
     /// W9: WinMM callbacks push here; drained into `evs` every render cycle.
     midi: Arc<MidiInQueue>,
     /// W12b: the stream's sample rate — the clock `midiin::spread` converts
@@ -670,6 +672,10 @@ impl RtCfg {
         evs: &mut Vec<(u32, Vec<u8>)>,
         midi_ts: &mut Vec<u64>,
     ) -> Result<(), RtFault> {
+        // v306: served-cycle timing — the wall time of the whole cycle work
+        // (the quantity an overrun/xrun busts). Relaxed atomics only; fault
+        // paths (`?` returns) serve no block and so never note.
+        let t0 = std::time::Instant::now();
         let pad = unsafe { self.render.0.GetCurrentPadding() }.map_err(rt_fault)?;
         let ring = self.render_ring as u32;
         if pad >= ring {
@@ -735,6 +741,7 @@ impl RtCfg {
                 .ReleaseBuffer(n as u32, 0)
                 .map_err(rt_fault)?;
         }
+        self.rt_stats.note_block(t0.elapsed().as_nanos() as u64, n as u64);
         Ok(())
     }
 }
@@ -755,6 +762,7 @@ pub fn run(
     meter: Arc<crate::meter::MeterRing>,
     xruns: Arc<AtomicU64>,
     midi_drops: Arc<AtomicU64>,
+    rt: Arc<RtStats>,
     engine: Arc<Engine>,
 ) -> ManagerExit {
     if std::env::var("SLOOPER_NULL_AUDIO").is_ok() {
@@ -805,6 +813,7 @@ pub fn run(
     let mut session = WasapiSession {
         en: Some(en),
         xruns,
+        rt_stats: rt,
         com_ok,
         engine,
         gain,
@@ -836,6 +845,9 @@ struct WasapiSession {
     /// `None` after `teardown` (COM objects must die before CoUninitialize).
     en: Option<IMMDeviceEnumerator>,
     xruns: Arc<AtomicU64>,
+    /// v306: served-block timing counters (backend.stats seam); cloned into
+    /// every `RtCfg` the RT thread runs with.
+    rt_stats: Arc<RtStats>,
     com_ok: bool,
     engine: Arc<Engine>,
     gain: Arc<AtomicU32>,
@@ -1239,6 +1251,7 @@ impl ManagerBackend for WasapiSession {
             in_planes,
             out_planes,
             xruns: self.xruns.clone(),
+            rt_stats: self.rt_stats.clone(),
             midi: self.midi_q.clone(),
             sr: rstream.mix.sr,
             fault: self.fault.clone(),
