@@ -91624,6 +91624,8 @@ mod tests {
             &[
                 ("pad2.theme.jsonc", PAD2),
                 ("pad3.theme.jsonc", PAD3),
+                // text.scale 1.05 alone ALSO overflowed (Slider thickness /
+                // Button height ride the Body/Button font height).
                 ("sc105.theme.jsonc", r#"{"slooper-theme":1,"name":"Sc105","base":"dark","text":{"scale":1.05}}"#),
                 ("sp44.theme.jsonc", r#"{"slooper-theme":1,"name":"Sp44","base":"dark","spacing":{"item_spacing":[4,4]}}"#),
             ],
@@ -91663,17 +91665,6 @@ mod tests {
                 let (clip, r) = hit.unwrap_or_else(|| {
                     panic!("theme {theme:?}: {needle:?} must paint on the docked strip")
                 });
-                eprintln!("DIAG v312 {theme:?} {needle:?} galley={r:?} clip={clip:?}");
-                if false {
-                    for cs in shapes.iter() {
-                        if let egui::Shape::Text(t) = &cs.shape {
-                            let b = cs.shape.visual_bounding_rect();
-                            if b.min.x > 1059.0 && b.max.x < 1432.0 && b.min.y > clip.min.y - 20.0 && b.max.y < clip.max.y + 30.0 {
-                                eprintln!("DIAGROW {theme:?} {:?} {b:?}", t.galley.text());
-                            }
-                        }
-                    }
-                }
                 assert!(
                     clip.expand(0.5).contains_rect(r),
                     "theme {theme:?}: {needle:?} galley {r:?} is clipped by the strip fence {clip:?}"
