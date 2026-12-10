@@ -316,23 +316,9 @@ fn bring_up(
 /// ASSIGNED name (post-rename — Law 5.1/5.2); the marker is the identity
 /// a sibling on ANOTHER user's data dir can still see (Law 5.4).
 fn announce_identity(client: &Client) {
-    #[cfg(unix)]
-    let started = crate::instances::self_start_ms().unwrap_or_else(crate::instances::now_ms);
-    #[cfg(not(unix))]
-    let started = crate::instances::now_ms();
-    let entry = crate::instances::InstanceEntry {
-        pid: std::process::id(),
-        name: Some(client.name().to_string()),
-        backend: "jack".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        started_at_ms: started,
-    };
-    let dir = crate::instances::instances_dir();
-    if let Err(e) = crate::instances::write_entry(&dir, &entry) {
-        eprintln!("[slooper] instance registry write failed: {e}");
-    }
-    // Law 5.2: sweep dead entries at startup (and after every rebuild).
-    crate::instances::sweep(&dir);
+    // v318: the shared announce path (registry write + sweep) lives in
+    // `instances::announce`, used by the WASAPI entry too (Law 10.1).
+    crate::instances::announce("jack", Some(client.name().to_string()));
     set_instance_marker(client);
 }
 
