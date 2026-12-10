@@ -16932,6 +16932,28 @@ impl App {
         // WRITE in roll_inner happens after both loops (gesture handlers), so the
         // set equals the Vec throughout the paint (the Vec stays the source of truth).
         let sel_note_set: HashSet<usize> = roll.sel_notes.iter().copied().collect();
+        // v319 (card t_02e5426a): selection DECORATION (the two end-cap rects per
+        // selected note) is capped by the number of selected notes actually on
+        // screen. Select-all over a dense 10k view doubled the frame (every cap
+        // is a second/third overdrawn shape on a ~1 px-pitch note); past the cap
+        // the COL_NOTE_SEL body colour alone carries the selection (sub-8 px
+        // notes are fully covered by their caps anyway). A normal selection
+        // (a few notes, far below the cap) paints byte-identically.
+        // (a count, not a layout geometry const: kept local so the v176 tripwire stays honest)
+        let sel_decor_cap: usize = 1500; // max SELECTED+VISIBLE notes still given end caps
+        let sel_decor_on = roll
+            .sel_notes
+            .iter()
+            .filter(|&&i| {
+                roll.pat.notes.get(i).is_some_and(|nt| {
+                    let a = x_of(t_of(nt.start));
+                    let b = x_of(t_of(nt.start + nt.len.max(1)));
+                    b >= grid_x0 && a <= rect.max.x
+                })
+            })
+            .take(sel_decor_cap + 1)
+            .count()
+            <= sel_decor_cap;
         // v264 (card t_0dc36e26): curve-dot centers painted THIS pass —
         // registered into roll.nb_pts after the loop (roll is borrowed by
         // it) for the wheel-over-dot/hold amount law.
@@ -17004,7 +17026,7 @@ impl App {
                     col,
                 );
             }
-            if is_sel {
+            if is_sel && sel_decor_on {
                 // End caps RIDE the curve ends (resize handles stay on the bar).
                 for (ex, cc) in [(x0, bend_c(x0)), (x1, bend_c(x1))] {
                     let ycc = y_of_c(n, cc) - roll.row_h * 0.5;
@@ -100534,5 +100556,94 @@ mod tests {
             galley_at(&mut app, &ctx, "New recordings land in the folder marked").is_some(),
             "empty-rack hint must state the recordings target rule"
         );
+    }
+
+    /// v319 (card t_02e5426a, SWEEP-R2 roll perf): a 10k-note pattern with
+    /// EVERY note on screen (ppb 30) and select-all must keep the frame
+    /// budget. The probe rig measured select-all ~6x the unselected dense view.
+    fn v319_dense_roll(app: &mut App, ctx: &egui::Context) -> egui::Rect {
+        let c = v52_roll_rig(app, ctx);
+        let r = app.piano_roll.as_mut().unwrap();
+        r.pat.bpm = 120;
+        r.pat.len_ticks = 480 * 4 * 64;
+        r.row_h = 9.0;
+        r.px_per_beat = 30.0;
+        r.scroll_sec = 0.0;
+        r.pat.notes.clear();
+        for i in 0..10_000u32 {
+            r.pat.notes.push(crate::midipat::Note { ch: 0, note: 24 + (i * 7 % 84) as u8, vel: 60 + (i % 60) as u8, press: 0, start: i * 3, len: 120, bend: None });
+        }
+        c
+    }
+
+    fn v319_ms_per_frame(app: &mut App, ctx: &egui::Context, n: usize, mv: Option<egui::Pos2>) -> f64 {
+        for _ in 0..2 {
+            frame(app, ctx, vec![]);
+        }
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            let ev = mv.map(|p| vec![moved(egui::pos2(p.x + i as f32, p.y))]).unwrap_or_default();
+            frame(app, ctx, ev);
+        }
+        t.elapsed().as_secs_f64() * 1000.0 / n as f64
+    }
+
+    #[test]
+    fn v319_roll_dense_10k_select_all_keeps_the_frame_budget() {
+        let mut app = headless_app("v319dense");
+        let ctx = egui::Context::default();
+        let c = v319_dense_roll(&mut app, &ctx);
+        let plain = v319_ms_per_frame(&mut app, &ctx, 10, None);
+        let hover = v319_ms_per_frame(&mut app, &ctx, 10, Some(egui::pos2(c.min.x + 400.0, c.min.y + 150.0)));
+        app.piano_roll.as_mut().unwrap().sel_notes = (0..10_000usize).collect();
+        let sel = v319_ms_per_frame(&mut app, &ctx, 10, None);
+        eprintln!("V319 plain={plain:.1} hover={hover:.1} select-all={sel:.1} ms/frame");
+        // Absolute CI-safe wall-clock guard (release-class measure ~15-20 ms here,
+        // pre-v319 ~37 ms; debug ~340 ms never runs this tier). The STRUCTURAL pin
+        // for the cap is v319_roll_selection_caps_* (timing alone cannot be tight
+        // on a shared CI box).
+        assert!(sel <= 250.0, "select-all 10k frame {sel:.1} ms (plain {plain:.1}) exceeds the budget");
+    }
+
+    /// v319 AC2/AC3: selection decoration is capped on a dense select-all
+    /// (no end-cap rects once more than the decoration cap (1500) selected notes are
+    /// on screen) but a normal selection keeps its two caps per note.
+    /// RED on a removed cap (sabotage: `sel_decor_on` forced true).
+    #[test]
+    fn v319_roll_selection_caps_capped_on_dense_select_all_kept_for_few() {
+        let mut app = headless_app("v319caps");
+        let ctx = egui::Context::default();
+        let _c = v319_dense_roll(&mut app, &ctx);
+        let caps = |app: &mut App, ctx: &egui::Context| -> usize {
+            frame(app, ctx, vec![]);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let n = out
+                .shapes
+                .iter()
+                .filter(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(r) => {
+                        r.fill == COL_ROLL_SEL && r.rect.width() > 1.0 && (r.rect.height() - 7.0).abs() < 0.01
+                    }
+                    _ => false,
+                })
+                .count();
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            n
+        };
+        assert_eq!(caps(&mut app, &ctx), 0, "nothing selected: no caps");
+        // 300 notes (< cap): whichever of them sit in the visible pitch window
+        // paint BOTH caps (even, non-zero count; a note's caps are never split).
+        app.piano_roll.as_mut().unwrap().sel_notes = (0..300usize).collect();
+        let few = caps(&mut app, &ctx);
+        assert!(few > 0 && few % 2 == 0, "a normal selection keeps two caps per note (got {few})");
+        app.piano_roll.as_mut().unwrap().sel_notes = (0..10_000usize).collect();
+        assert_eq!(caps(&mut app, &ctx), 0, "dense select-all drops the per-note caps");
     }
 }
