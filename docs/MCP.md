@@ -513,7 +513,7 @@ No arguments.
 | `asset` | integer | yes | 0-based rack id of a MIDI pattern asset; min 0 |
 
 #### `midi.note.set`
-*write.* Add/overwrite ONE note (pitch+start is the key) in a pattern asset and commit through the piano roll's in-place seam (.mid save + engine pattern table) — every clip already pointing at the asset plays the update.
+*write.* Add/overwrite ONE note (pitch+start is the key) in a pattern asset and commit through the piano roll's in-place seam (.mid save + engine pattern table) — every clip already pointing at the asset plays the update. Same-pitch notes never overlap (a .mid cannot hold that): the note that starts later wins, an earlier same-pitch note running past its start is TRIMMED to end there, and the ack reports trimmed/replaced.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |

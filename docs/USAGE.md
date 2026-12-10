@@ -525,6 +525,14 @@ new asset:
   each length to the nearest step, never below one step), **▶ preview**, **clear**, and
   **save**. The status shows `notes · bars · bpm` — the tempo **is** the
   metronome's; change the bpm up top and the roll follows.
+- **Same-pitch notes never overlap** (a `.mid` file cannot hold two
+  overlapping notes of one pitch): when a **paste**, a **move/resize** drag, an
+  **octave nudge** or the `midi.note.set` MCP tool lands a note on top of
+  another note of the same pitch, the note that starts **later wins** and the
+  earlier one is **trimmed** to end where it starts (two notes starting on
+  the same tick collapse to the newest). The status line says so —
+  `trimmed 1 overlapping C3 note` — so what you see and hear is exactly what
+  a save + reload gives back.
 - **save** on a fresh pattern writes `roll.mid` (unique name) into the
   **primary folder**, adds it as an asset, and places a clip on the
   playhead of the selected track. On an **opened asset** it overwrites that
