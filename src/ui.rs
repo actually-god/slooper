@@ -2097,6 +2097,12 @@ struct RackIndexJob {
     echo: RackIndexEcho,
 }
 
+/// v322 (card t_f69fcfb4): the injected Enable-action runner — a boxed
+/// `fn(&[String]) -> Result<String, String>` closure (production:
+/// [`crate::ports::run_enable`]; pins swap in an argv recorder so tests
+/// never exec a real `pactl`).
+type EnableRunner = std::sync::Arc<dyn Fn(&[String]) -> Result<String, String> + Send + Sync>;
+
 pub struct App {
     backend: Backend,
 
@@ -2106,6 +2112,21 @@ pub struct App {
     sample_rate: u32,
     avail_in: Vec<PortInfo>,
     avail_out: Vec<PortInfo>,
+    /// v322 (card t_f69fcfb4): ALSA cards the hidden-device filter removed
+    /// (profile `off`), mirrored from `Evt::IoHealth` — the AUDIO PORTS
+    /// panel turns them into the honest "N disabled devices hidden" row.
+    disabled_devices: Vec<crate::ports::DisabledCard>,
+    /// v322: true when every visible port belongs to a dummy/null client
+    /// (the status line says so on the flip only — never every 2 s refresh).
+    io_dummy_only: bool,
+    /// v322: the Enable action's off-thread result channel (the
+    /// `export_tx`/`export_rx` idiom — `pactl` never runs on the UI thread).
+    enable_tx: std::sync::mpsc::Sender<String>,
+    enable_rx: std::sync::mpsc::Receiver<String>,
+    /// v322: the injected runner behind every Enable click (production:
+    /// [`crate::ports::run_enable`]; pins swap in a recorder — tests never
+    /// exec a real `pactl`).
+    enable_runner: EnableRunner,
     /// v298 (IGRAPH-1): the latest inter-instance routing-graph snapshot
     /// (docs/INTER-INSTANCE.md § 6), mirrored from `Evt::Graph` while the
     /// graph window is open (IGRAPH-2 renders it). None = never read yet.
@@ -3316,6 +3337,9 @@ impl App {
     pub fn new(backend: Backend) -> Self {
         // v34 R10: export-status channel for the off-thread render.
         let (__se_tx, __se_rx) = std::sync::mpsc::channel();
+        // v322 (card t_f69fcfb4): Enable-action result channel (off-thread
+        // pactl, same idiom as the export worker).
+        let (__io_tx, __io_rx) = std::sync::mpsc::channel();
         let cfg = Config::load();
         // v164 (card t_0c73850c): publish the saved EDO tuning into the
         // live atomic before anything can read it — the engine feeds, the
@@ -3462,6 +3486,11 @@ impl App {
             sample_rate: 0,
             avail_in: Vec::new(),
             avail_out: Vec::new(),
+            disabled_devices: Vec::new(),
+            io_dummy_only: false,
+            enable_tx: __io_tx,
+            enable_rx: __io_rx,
+            enable_runner: std::sync::Arc::new(crate::ports::run_enable),
             igraph: None,
             igraph_open: false,
             igraph_show_midi: false,
@@ -3917,6 +3946,16 @@ impl App {
         }
         // v34 R10: off-thread export completions land in the status bar.
         self.drain_export_results();
+        // v322: off-thread Enable-action verdicts land in the status bar.
+        self.drain_enable_results();
+    }
+
+    /// v322 (card t_f69fcfb4): settle the Enable-action echo from the
+    /// worker thread (`drain_events` runs it every frame).
+    pub(crate) fn drain_enable_results(&mut self) {
+        while let Ok(m) = self.enable_rx.try_recv() {
+            self.status = m;
+        }
     }
 
     /// v293: settle the export job + status echo from the worker's
@@ -24525,8 +24564,28 @@ impl App {
                 self.push_project();
             }
             Evt::Ports { ins, outs } => {
+                // v322 (card t_f69fcfb4): when EVERY visible port belongs
+                // to a dummy/null client, say so in the status line — on
+                // the flip only (the port list re-arrives every ~2 s and
+                // must not stomp other status messages).
+                let clients: Vec<String> = ins
+                    .iter()
+                    .chain(outs.iter())
+                    .map(|p| p.client.clone())
+                    .collect();
+                let dummy = crate::ports::io_dummy_only(&clients);
+                if dummy && !self.io_dummy_only {
+                    self.status =
+                        "only a dummy device is available — your sound cards are switched off (Settings → AUDIO PORTS lists them)".into();
+                }
+                self.io_dummy_only = dummy;
                 self.avail_in = ins;
                 self.avail_out = outs;
+            }
+            Evt::IoHealth(disabled) => {
+                // v322: the hidden-filter's shadow list — the AUDIO PORTS
+                // panel turns it into the "N disabled devices hidden" row.
+                self.disabled_devices = disabled;
             }
             Evt::Graph(snap) => {
                 // v298 (IGRAPH-1, Law 6.5): the routing-graph window's data
@@ -25138,6 +25197,8 @@ impl eframe::App for App {
             self.handle_evt(evt);
             changed = true;
         }
+        // v322: Enable-action verdicts from the worker thread.
+        self.drain_enable_results();
 
         // v259 (card t_de9809a4): CLAP editor windows; v266 (card
         // t_f7c0d075): their state machines are OWNED AND PUMPED by the
@@ -40688,6 +40749,88 @@ pub fn backend_options(cfg_val: &str, jack_found: bool) -> Vec<(&'static str, St
     opts
 }
 
+/// v322 (card t_f69fcfb4): the AUDIO PORTS panel's honest-empty-state row.
+/// Two signals, one renderer (law 6 — the existing row/empty-state kit):
+///   * every visible port belongs to a dummy/null client → a banner saying
+///     "only a dummy device is available" (the status line carries the same
+///     words, set on the flip in `handle_evt`);
+///   * the hidden-device filter removed ≥1 card → a collapsed
+///     "N disabled devices hidden" row whose hover text names WHY (card
+///     profile `off`) and whose expanded body offers a per-card Enable
+///     button (off-thread `pactl set-card-profile`, verdict via the status
+///     line — never panics, never runs on the UI thread).
+///
+/// Paints NOTHING when nothing is hidden and a real port is visible.
+fn io_health_rows(ui: &mut egui::Ui, app: &mut App) {
+    if app.io_dummy_only {
+        ui.label(
+            RichText::new("only a dummy device is available")
+                .color(crate::kit::active_palette().warn)
+                .strong(),
+        );
+        ui.label(
+            RichText::new("your sound cards are switched off in the system audio settings — enable one below, or in the system sound settings, then Refresh")
+                .weak()
+                .small(),
+        );
+    }
+    let n = app.disabled_devices.len();
+    if n == 0 {
+        return;
+    }
+    let head = if n == 1 {
+        "1 disabled device hidden".to_string()
+    } else {
+        format!("{n} disabled devices hidden")
+    };
+    let mut clicked: Option<usize> = None;
+    let list = app.disabled_devices.clone();
+    let header = egui::CollapsingHeader::new(RichText::new(head).weak()).show(ui, |ui| {
+        ui.label(
+            RichText::new(
+                "these sound cards have their profile set to \"off\", so their ports are hidden here",
+            )
+            .weak()
+            .small(),
+        );
+        for (i, d) in list.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&d.name).strong().small());
+                ui.label(
+                    RichText::new(format!("  {}", d.card))
+                        .weak()
+                        .small()
+                        .monospace(),
+                );
+                if ui
+                    .small_button("Enable")
+                    .on_hover_text(format!(
+                        "runs: pactl {} — switches the card on with profile \"{}\"",
+                        d.card, d.profile
+                    ))
+                    .clicked()
+                {
+                    clicked = Some(i);
+                }
+            });
+        }
+    });
+    header.header_response.on_hover_text(format!(
+        "{n} device{} switched off (card profile \"off\") — expanded below with a one-click Enable",
+        if n == 1 { "" } else { "s" }
+    ));
+    if let Some(i) = clicked {
+        if let Some(d) = app.disabled_devices.get(i).cloned() {
+            let tx = app.enable_tx.clone();
+            let runner = app.enable_runner.clone();
+            std::thread::spawn(move || {
+                let msg = crate::ports::enable_card(&d, &*runner).unwrap_or_else(|e| e);
+                let _ = tx.send(msg);
+            });
+        }
+    }
+}
+
 fn port_list(
     ui: &mut egui::Ui,
     title: &str,
@@ -41670,6 +41813,12 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 "audio ports jack input output apply stop refresh disconnect xrun server routing graph instances siblings",
             ) {
                 any = true;
+            // v322 (card t_f69fcfb4): the honest-empty-state row — the
+            // dummy-only banner and the "N disabled devices hidden"
+            // collapsed row with per-card Enable. Paints NOTHING when
+            // nothing is hidden and a real port is visible (negative
+            // control pin v322_io_negative_control_*).
+            io_health_rows(ui, app);
             // v301 (IGRAPH-2, doc § 9.1): the routing-graph button sits at the
             // TOP of the selection, directly above the INPUTS list. A toggle
             // through the ONE open/close seam (window X routes there too).
@@ -99249,6 +99398,166 @@ mod tests {
         let b = prod.find("\"Routing Graph\"").unwrap();
         let i = prod.find(concat!("port_list(ui, \"INPUTS\"", ", \"remote output")).unwrap();
         assert!(b < i && i - b < 1100, "button source sits immediately above port_list(INPUTS)");
+    }
+
+    // ---------------- v322 (card t_f69fcfb4) ----------------
+    //
+    // The INPUTS/OUTPUTS pickers must never present a dummy-only world
+    // silently: the dummy-only banner + the "N disabled devices hidden"
+    // collapsed row with a per-card Enable (off-thread pactl through the
+    // INJECTED runner) live in the EXISTING AUDIO PORTS section.
+
+    /// AC1: dummy-only world → the banner paints, the collapsed row counts
+    /// the hidden cards, and the Enable click builds exactly
+    /// `pactl set-card-profile <card> pro-audio` through the injected
+    /// runner (never a real pactl) with the verdict on the status line.
+    #[test]
+    fn v322_io_dummy_banner_and_enable_action() {
+        let (mut app, ctx) = v301_app("v322-dummy");
+        app.disabled_devices = vec![crate::ports::DisabledCard {
+            card: "alsa_card.usb-MOTU_M2_M2MA08B8XA-00".into(),
+            name: "M Series".into(),
+            profile: "pro-audio".into(),
+        }];
+        let rec: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec2 = rec.clone();
+        app.enable_runner = std::sync::Arc::new(move |argv| {
+            rec2.lock().unwrap().push(argv.to_vec());
+            Ok("sound card enabled on pro-audio".into())
+        });
+        // The dummy-only status line rides the real event path.
+        app.handle_evt(crate::audio::Evt::Ports {
+            ins: vec![PortInfo {
+                name: "auto_null:playback_FL".into(),
+                client: "auto_null".into(),
+            }],
+            outs: vec![],
+        });
+        assert!(
+            app.status.contains("only a dummy device is available"),
+            "status line says so: {}",
+            app.status
+        );
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(
+            !v301_galleys(&sh, "only a dummy device is available").is_empty(),
+            "banner paints in the AUDIO PORTS section"
+        );
+        assert!(
+            !v301_galleys(&sh, "1 disabled device hidden").is_empty(),
+            "collapsed row counts the hidden card"
+        );
+        // Expand the row (real click on the header galley), then Enable.
+        let head = v301_galleys(&sh, "1 disabled device hidden");
+        assert_eq!(head.len(), 1, "exactly one such row");
+        v301_click(&mut app, &ctx, head[0]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        let en = v301_galleys(&sh, "Enable");
+        assert!(!en.is_empty(), "expanded row offers Enable");
+        v301_click(&mut app, &ctx, en[0]);
+        // The worker thread lands the verdict on the status line.
+        let mut ok = false;
+        for _ in 0..200 {
+            app.drain_enable_results();
+            if app.status.contains("sound card enabled") {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ok, "Enable verdict echoed: {}", app.status);
+        assert_eq!(
+            *rec.lock().unwrap(),
+            vec![vec![
+                "set-card-profile".to_string(),
+                "alsa_card.usb-MOTU_M2_M2MA08B8XA-00".to_string(),
+                "pro-audio".to_string()
+            ]],
+            "the injected runner saw exactly the pactl argv, once"
+        );
+    }
+
+    /// AC2 (negative control): with ≥1 real port visible and nothing
+    /// hidden, neither the dummy-only banner nor the hidden row paints —
+    /// the filter stays silent for the healthy world.
+    #[test]
+    fn v322_io_negative_control_real_ports_paint_nothing() {
+        let (mut app, ctx) = v301_app("v322-neg");
+        app.handle_evt(crate::audio::Evt::Ports {
+            ins: vec![PortInfo {
+                name: "M Series 0:capture_MONO".into(),
+                client: "M Series 0".into(),
+            }],
+            outs: vec![PortInfo {
+                name: "alsa_output.usb-MOTU:playback_FL".into(),
+                client: "alsa_output.usb-MOTU".into(),
+            }],
+        });
+        assert!(!app.io_dummy_only, "real ports clear the dummy verdict");
+        assert!(
+            !app.status.contains("only a dummy device"),
+            "no status line: {}",
+            app.status
+        );
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(
+            v301_galleys(&sh, "only a dummy device is available").is_empty(),
+            "no banner in the healthy world"
+        );
+        assert!(
+            v301_galleys(&sh, "disabled device").is_empty(),
+            "no hidden row when nothing is hidden"
+        );
+        // The existing controls are untouched by the new row.
+        for needle in ["INPUTS", "OUTPUTS", "Apply Selection", "Refresh"] {
+            assert!(!v301_galleys(&sh, needle).is_empty(), "{needle} still painted");
+        }
+    }
+
+    /// AC2: the status line fires on the FLIP only — a second dummy-only
+    /// port push must not stomp a newer status message.
+    #[test]
+    fn v322_io_dummy_status_fires_on_flip_only() {
+        let (mut app, ctx) = v301_app("v322-flip");
+        let _ = ctx;
+        let dummy_in = || vec![PortInfo {
+            name: "auto_null:playback_FL".into(),
+            client: "auto_null".into(),
+        }];
+        app.handle_evt(crate::audio::Evt::Ports {
+            ins: dummy_in(),
+            outs: vec![],
+        });
+        assert!(app.status.contains("only a dummy device"));
+        app.status = "audio: applied 1 in / 0 out".into();
+        app.handle_evt(crate::audio::Evt::Ports {
+            ins: dummy_in(),
+            outs: vec![],
+        });
+        assert_eq!(
+            app.status, "audio: applied 1 in / 0 out",
+            "the repeat push does not stomp the newer status"
+        );
+        // A real port clears the latch: the NEXT dummy world re-announces.
+        app.handle_evt(crate::audio::Evt::Ports {
+            ins: vec![PortInfo {
+                name: "M Series 0:capture_MONO".into(),
+                client: "M Series 0".into(),
+            }],
+            outs: vec![],
+        });
+        assert!(!app.io_dummy_only);
+        app.status = "ready".into();
+        app.handle_evt(crate::audio::Evt::Ports {
+            ins: dummy_in(),
+            outs: vec![],
+        });
+        assert!(
+            app.status.contains("only a dummy device"),
+            "re-arms after a real port: {}",
+            app.status
+        );
     }
 
     // ---------------- v305 (card t_34178526) ----------------
