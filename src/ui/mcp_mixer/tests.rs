@@ -1074,3 +1074,125 @@ fn v292_mcp_gates_persist_project() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── v313 (card t_5dfd74f9): chain.* addresses the MASTER OUT chain ────────
+
+/// chain.list/pick/remove accept track:"master": the SAME ack/observed-echo
+/// contract as a track chain, riding the master row table + its persist seam.
+#[test]
+fn v313_chain_master_roundtrip_list_pick_remove() {
+    let mut app = headless_app("v313rt");
+    let empty = structured(&mut app, "chain.list", json!({"track":"master"}));
+    assert_eq!(empty["track"], json!("master"), "the echo names the address: {empty}");
+    assert_eq!(empty["count"], json!(0));
+
+    let pick = structured(&mut app, "chain.pick", json!({"track":"master","plugin":"chorus"}));
+    assert_eq!(pick["track"], json!("master"), "{pick}");
+    assert_eq!(pick["status"], "added", "{pick}");
+    assert_eq!(pick["rows"][0]["id"], "chorus");
+    assert_eq!(pick["rows"][0]["status"], "ready");
+    assert_eq!(app.master_fx_rows.len(), 1, "the master add seam ran");
+    assert!(app.fx_rows.iter().all(|r| r.is_empty()), "no TRACK chain was touched");
+    assert!(
+        pick["status_line"].as_str().is_some_and(|s| s.contains("MASTER chain")),
+        "the GUI echo rides along: {pick}"
+    );
+    let cfg: Config = serde_json::from_str(&cfg_text()).unwrap();
+    assert_eq!(cfg.master_chain.len(), 1, "master chain persisted on pick");
+
+    let l = structured(&mut app, "chain.list", json!({"track":"master"}));
+    assert_eq!(l["count"], json!(1));
+    assert_eq!(l["rows"][0]["kind"], "script");
+    let t0 = structured(&mut app, "chain.list", json!({"track":0}));
+    assert_eq!(t0["count"], json!(0), "master rows never leak into track 0: {t0}");
+    assert_eq!(t0["track"], json!(0), "integer addresses echo as integers");
+
+    let e = is_error(&mut app, "chain.remove", json!({"track":"master","slot":5}));
+    assert_eq!(e["error"], "out_of_range");
+    assert!(e["message"].as_str().is_some_and(|m| m.contains("MASTER OUT")), "{e}");
+    assert_eq!(app.master_fx_rows.len(), 1, "refusal changed nothing");
+
+    let rm = structured(&mut app, "chain.remove", json!({"track":"master","slot":0}));
+    assert_eq!(rm["track"], json!("master"));
+    assert_eq!(rm["removed"], "chorus");
+    assert_eq!(rm["rows"].as_array().unwrap().len(), 0);
+    assert!(app.master_fx_rows.is_empty());
+    let cfg: Config = serde_json::from_str(&cfg_text()).unwrap();
+    assert!(cfg.master_chain.is_empty(), "removal persisted");
+}
+
+/// `slot` relocation works on the master table (insert semantics, order
+/// observed through the echoed rows).
+#[test]
+fn v313_chain_master_pick_slot_relocates() {
+    let mut app = headless_app("v313slot");
+    structured(&mut app, "chain.pick", json!({"track":"master","plugin":"chorus"}));
+    structured(&mut app, "chain.pick", json!({"track":"master","plugin":"parametric_eq"}));
+    let p = structured(
+        &mut app,
+        "chain.pick",
+        json!({"track":"master","plugin":"flanger","slot":0}),
+    );
+    let ids: Vec<&str> =
+        p["rows"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["flanger", "chorus", "parametric_eq"], "{p}");
+    let e = is_error(&mut app, "chain.pick", json!({"track":"master","plugin":"chorus","slot":9}));
+    assert_eq!(e["error"], "out_of_range");
+    assert_eq!(app.master_fx_rows.len(), 3);
+}
+
+/// The master bus is script-only (v272): a plugin needle is refused up
+/// front with wrong_kind naming the supported route, nothing added.
+#[test]
+fn v313_chain_master_refuses_plugin_naming_the_route() {
+    let mut app = headless_app("v313plug");
+    app.vst_scan.push(crate::vsthost::VstEntry {
+        path: std::path::PathBuf::from("/fake/fx.vst3"),
+        kind: crate::vsthost::VstKind::V3,
+        name: "FakeFx".into(),
+        vendor: "test".into(),
+        instrument: false,
+        plugin_id: None,
+        error: None,
+    });
+    let e = is_error(&mut app, "chain.pick", json!({"track":"master","plugin":"FakeFx"}));
+    assert_eq!(e["error"], "wrong_kind", "{e}");
+    let m = e["message"].as_str().unwrap();
+    assert!(m.contains("MASTER OUT") && m.contains("script") && m.contains("track chain"), "{m}");
+    assert!(app.master_fx_rows.is_empty());
+}
+
+/// Refusals name the supported address; track chains are unchanged.
+#[test]
+fn v313_chain_address_refusals_name_master() {
+    let mut app = headless_app("v313ref");
+    let n = app.n_tracks;
+    let e = is_error(&mut app, "chain.list", json!({"track": n}));
+    assert_eq!(e["error"], "out_of_range");
+    assert!(e["message"].as_str().is_some_and(|m| m.contains("\"master\"")), "{e}");
+    for bad in [json!({"track":"mastr"}), json!({"track":-1}), json!({}), json!({"track":true})] {
+        let e = is_error(&mut app, "chain.list", bad.clone());
+        assert_eq!(e["error"], "invalid_params", "{bad}: {e}");
+        assert!(e["message"].as_str().is_some_and(|m| m.contains("master")), "{bad}: {e}");
+    }
+    let ok = structured(&mut app, "chain.list", json!({"track":"Master"}));
+    assert_eq!(ok["track"], json!("master"));
+    let pick = structured(&mut app, "chain.pick", json!({"track":1,"plugin":"chorus"}));
+    assert_eq!(pick["track"], json!(1));
+    assert_eq!(app.fx_rows[1].len(), 1);
+    assert!(app.master_fx_rows.is_empty());
+}
+
+/// Docs pin: docs/MCP.md's chain.* section documents the master address.
+#[test]
+fn v313_docs_mcp_md_documents_master_address() {
+    let md = include_str!("../../../docs/MCP.md");
+    let at = md.find("### chain.* \u{2014} FX chains").expect("chain section");
+    let end = md[at..].find("### assets.*").map(|e| at + e).expect("section end");
+    let sec = &md[at..end];
+    assert!(sec.contains("track:\"master\""), "section documents the master address");
+    assert!(sec.contains("script effects only"), "and its script-only law");
+    let tool = crate::mcp::tools::table();
+    let pick = tool.iter().find(|t| t.name == "chain.pick").unwrap();
+    assert!(pick.description.contains("master"), "the tool description names it too");
+}
