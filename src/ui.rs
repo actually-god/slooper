@@ -31648,9 +31648,6 @@ pub(crate) static RACK_SET_BUILDS: std::sync::atomic::AtomicU64 =
 pub(crate) static RACK_TREE_BUILDS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(test)]
-pub(crate) static RACK_SNAP_CLONES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
 /// v316: rack file rows really painted / culled (test-only counters).
 #[cfg(test)]
 pub(crate) static RACK_ROWS_PAINTED: std::sync::atomic::AtomicU64 =
