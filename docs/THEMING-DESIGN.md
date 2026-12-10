@@ -1,6 +1,6 @@
 # Custom-theme framework — design (THEME-1)
 
-Status: **DESIGN** — no product code in this doc's PR. **THEME-2 engine landed** (v302, card `t_f90cff4d`): `src/theme/`, `themes/theme_schema.jsonc`, `Config.ui_theme`, MCP `ui_theme`, the `ui_root` apply seam and a minimal Settings picker; painter migration (THEME-3), the minimal theme (THEME-4) and the guide (THEME-5) remain. Filed by feature-creator
+Status: **DESIGN** — no product code in this doc's PR. **THEME-2 engine landed** (v302, card `t_f90cff4d`): `src/theme/`, `themes/theme_schema.jsonc`, `Config.ui_theme`, MCP `ui_theme`, the `ui_root` apply seam and a minimal Settings picker. **THEME-3 wire (v304), THEME-4 minimal (v307) and the THEME-5 guide (`docs/THEMING.md`) have since landed too.** **THEME-6 (T4 custom elements) is DESIGNED in § 11** (2026-12-10, card `t_1d2e9636`, docs-only; engine build = card `t_943c0c14`). Filed by feature-creator
 2026-12-09 from card `t_0b753966`, quoting the user verbatim:
 
 > *"Add support and documentation for custom theming. Essentially, the user
@@ -101,6 +101,16 @@ but cannot add a widget or compute from live state. That limit is the price of
 compiled hook behind ABI major 2 without breaking major-1 files. The user may
 overrule this by asking for T4 sooner (see the NO-OPERATOR-GATE note, § 9).
 
+> **AMENDED 2026-12-10 — THEME-6 (§ 11, card `t_1d2e9636`).** The user asked
+> explicitly for custom UI elements on top of the base GUI ("Ensure custom UI
+> themes have the ability to add custom UI elements on top of the base GUI…"),
+> which this doc read as the operator confirmation to design T4. The
+> reservation is RE-SPECIFIED, not lifted into code: **T4 ships as declarative
+> overlay DATA** (bounded drawing primitives + skins + a read-only view-model,
+> § 11), ABI major stays 1. The rustc-cdylib hook stays REJECTED for the
+> reasons in (a) below — unchanged — and D1's "no code executes" law is now
+> the load-bearing basis of § 11, not a deferral placeholder.
+
 **Rejected:**
 - (a) **rustc-cdylib themes** (same as effects/synths). Pro: one authoring
   model, ABI + dlopen policy exist. Con: needs a Rust toolchain (INSTALL.md:121
@@ -133,6 +143,14 @@ overrule this by asking for T4 sooner (see the NO-OPERATOR-GATE note, § 9).
 | **T2** visibility + density | named surface flags; top-bar fold tier; `suggest.windows` (explicit apply) | **YES** | catalogue § 3.2; hiding = FOLDING (reachable elsewhere), protected set never hideable |
 | **T3** layout | panel arrangement / default dock / window templates | **DEFERRED** | window + dock state is persisted USER data (`win_layouts`, `dyn_docks`, restart-tier in MCP); a theme owning it would clobber user work and brush law 1 (structure). `suggest.windows` covers the "start with fewer panels" ask through the normal setters |
 | **T4** custom-painted widgets / hook script | per-frame code, new widgets | **DEFERRED** | reserved: ABI major 2 = optional `hook` (rustc-cdylib, D1-(a)); needs its own design + operator confirm |
+
+> **AMENDED 2026-12-10 — THEME-6 (§ 11, card `t_1d2e9636`).** The T4 row is
+> **DESIGNED**: custom-painted elements ship as declarative overlay data +
+> widget skins (§ 11), engine card `t_943c0c14`; ABI major stays **1** (the
+> overlay/skin keys are additive). The "hook script / ABI major 2 cdylib"
+> reservation in that row is **WITHDRAWN** — see the D1 amendment; T3 (layout)
+> remains DEFERRED unchanged, and § 11 keeps it that way (a theme must never
+> move user panels; overlays anchor to painted rects, they never own layout).
 
 Also deferred inside T1 ("T1b"): **data palettes** (`COL_*` clip/note/grid/
 automation/velocity, meters, spectrum, clip LED, `KIT_BG`) and **custom fonts**
@@ -250,6 +268,13 @@ loads with warnings. Everything falls back to the built-in base. Table § 3.3.
   Last resort for a user who cannot see: `SLOOPER_NO_THEME=1` (env, read at
   boot only) forces the built-in — the same env-override idiom as
   `SLOOPER_FORCE_X11`.
+- **T4 addition (2026-12-10, card `t_1d2e9636`):** overlay/skin/asset failures
+  extend this table — rows 16–22 in § 11.5. Policy is unchanged (block-level
+  budget/schema faults reject the overlay BLOCK with an error diag while the
+  rest of the theme still loads; per-element faults drop that element with a
+  warning diag; every failure falls back to the built-in decoration and echoes
+  through the STATUS strip — the Settings theme-issues list is being removed by
+  card `t_ee4574f7`, so T4 diagnostics must not depend on it).
 
 ### D6 — Safety / trust
 
@@ -265,6 +290,17 @@ CAN make the UI ugly; it cannot make it unreadable (floors), cannot remove a
 protected surface (§ 3.2), cannot persist anything except through the normal
 config path when the user picks it. If T4 ever adds code, THAT card owns a
 real sandbox story; this doc grants none.
+
+> **AMENDED 2026-12-10 — THEME-6 (§ 11, card `t_1d2e9636`).** T4 has been
+> designed and it adds **no code**: overlays, skins and theme images are DATA
+> resolved by the same pure loader, painted by the same bounded painter calls.
+> The only new read surface is the read-only view-model snapshot (§ 11.3):
+> POD fields (indices, colors as painted, rects, normalized values, levels,
+> bool flags, edge topology) — no names, no paths, no handles, no project
+> data, no setter path — plus size-capped PNG assets read from the ACTIVE
+> theme's own subfolder of the themes dir (no traversal, decode failure
+> degrades to flat fill). D6's "theme is DATA" law is strengthened, not
+> weakened; the sandbox sentence above still governs any FUTURE code tier.
 
 ### D7 — Surfaces & ownership
 
@@ -671,3 +707,437 @@ themes, that is T4: a separate, operator-confirmed design card.
 | `src/scriptbuild.rs` | module doc (pool measurements) | 1 |
 | `src/claphost.rs` | `catch_unwind` precedent | 744 |
 | `Cargo.toml` | `serde_json = "1"` / `skrifa = "0.44"` / `panic = "unwind"` | 37 / 35 / 135 |
+
+## 11. T4 — custom elements (THEME-6 amendment, 2026-12-10, card `t_1d2e9636`)
+
+> User, verbatim (2026-12-10, scrum-master intake):
+> *"Ensure custom UI themes have the ability to add custom UI elements on top
+> of the base GUI. With that, create tasks to create a new UI theme called
+> 'analog', which mimics as much analog functionality as possible (patching
+> wires for sidechain/mixer boards, knobs and/or sliders with analog-looking
+> textures, etc)."*
+>
+> This section is the design T4 waited for (D1/D2 amendments above). It is
+> **docs-only** — no engine code ships in this card's PR; the engine build is
+> card `t_943c0c14` (§ 11.10 is its delta list). T3 (layout) stays DEFERRED:
+> an overlay anchors to painted rects and must never own layout. What T4 adds
+> is three things: **overlays** (decorative drawing primitives anchored to
+> named base-GUI surfaces), **skins** (paint-only re-skins of the existing
+> slider/knob/toggle/meter family) and the **read-only view-model** that lets
+> them follow live state. No code executes; ABI major stays 1.
+
+### 11.0 Interaction designs considered (authoring + layering)
+
+- **Chosen — (A) `overlay` + `skins` blocks inside the single theme JSONC.**
+  One artifact per look, one loader pass, the existing hot-reload / echo /
+  diag machinery untouched; the author edits with the same editor loop the
+  T1 tokens already use (save → alt-tab → it's in).
+- **Rejected — (B) sidecar `<id>.overlay.jsonc`.** Two files per theme drift
+  apart, and the scan/seed/identity surface doubles for zero benefit — the
+  theme file IS the per-id artifact.
+- **Rejected — (C) in-app overlay editor (place cables by dragging).** A
+  product in itself (§ 5 rejected the in-app editor for tokens on the same
+  grounds), and it needs an input-capture surface on the base UI that a theme
+  file could abuse.
+- **Rejected — one flat "above everything" overlay layer.** Skins must sit
+  UNDER widget text while cables must sit ABOVE panels; a single layer cannot
+  be both, and a topmost-only layer would cover text (law 8 / protected
+  surfaces). The three-layer model (§ 11.2) is the smallest that serves both.
+- **Rejected — per-widget child windows for decoration.** Windows are user
+  surface (dock state is persisted user data; T3 deferred); a theme placing
+  windows is layout ownership.
+
+### 11.1 Mechanism (card item 1)
+
+**Decision: (a) declarative OVERLAY DATA in the theme file.** A theme gains
+two optional blocks: `overlay` — a bounded list of elements, each a set of
+drawing primitives (`rect` / `line` / `circle` / `arc` / `bezier` / `polyline`
+/ `text` / `image`) anchored to named base-GUI surfaces, with primitive
+parameters allowed to be `"=expr"` bindings over a READ-ONLY once-per-frame
+view-model (§ 11.3) evaluated by the EXISTING pure expression language
+(§ 4 — same closed function set, same budgets, no time, no randomness, no
+I/O); and `skins` — paint recipes for the existing control family (§ 11.4).
+Everything resolves at load into the `Resolved` theme; the per-frame work is
+bounded painter calls, nothing more.
+
+**Rejected — (b) rustc-cdylib hook (ABI major 2).** D1-(a)'s rejections stand
+verbatim and none of them changed with the user's ask: a Rust toolchain would
+become mandatory for a *look*; a rustc round-trip per edit; native code on the
+GUI thread takes the whole app down on a segfault with no `catch_unwind`
+possible across `extern "C"`; a binary theme cannot be contrast-validated;
+per-frame FFI paint callbacks are a new perf surface against the v251/v269
+paint-tier laws. The D2 reservation of this route is WITHDRAWN, not deferred.
+
+**Rejected — (c) embedded interpreter (`rhai`/`mlua`/`wasmi`).** A new
+crates.io tree on BOTH OS builds against the 13 MB release budget, plus an
+in-process sandbox whose op/stack limits must be maintained forever. Not
+needed: every analog-theme requirement in § 11.7 is expressible in (a).
+
+**What (a) cannot express (stated, with the sufficiency verdict):**
+1. *Stateful/custom widget logic and animation* — the grammar has no time or
+   randomness (§ 4), so a cable cannot wiggle; cable sag is a static
+   per-edge control point. Suffices: the analog brief asks for looks, not
+   motion.
+2. *Arbitrary input capture / new gestures* — by design (§ 11.2 input policy).
+   Suffices: the brief is decorative; the deferred interactive contract is
+   specified there for later.
+3. *Procedural texture synthesis* — no per-pixel shaders or noise functions;
+   textures are PNG images from the theme folder or vector primitives.
+   Suffices: "analog-looking textures" = images or gradients/scratches drawn
+   as primitives.
+4. *Layout ownership* (T3) — anchors follow painted rects. Suffices, and is
+   the point: decoration FOLLOWS the base layout.
+5. *Per-instance targeting* — skins are kind-level in v1 (`fader`, `knob`,
+   `toggle`, `led`). Suffices for the brief; per-instance selectors are an
+   additive future key.
+
+### 11.2 "On top of the base GUI": layers, anchors, input (card item 2)
+
+**Z-order — three layers, all existing painter calls, no new egui machinery:**
+
+| Layer | Painted | Clips | Holds |
+| --- | --- | --- | --- |
+| **L0 `skin`** | INSIDE the base widget's own paint call (§ 11.4) | the widget rect | fader caps, knob faces, LED lamps — under the widget's own text, never over it |
+| **L1 `surface`** | after the panel's content, same painter | the anchor surface's rect; floating windows and popups paint ABOVE it | cheeks, scribble strips, panel textures, VU faces |
+| **L2 `canvas`** | `ctx.layer_painter(LayerId::new(Order::Foreground, …))` — the app's EXISTING foreground precedent (dock-ghost / carry-chip painting, `src/ui.rs:30686` region) | union of the element's anchor rects, MINUS every protected rect; windows and popups paint BELOW it within the clip | patch cables |
+
+**Anchors — a named-surface registry, single home = the `MixGeom` family.**
+`MixGeom` (`src/ui.rs:33635`) already records per-column `head` / `fader` /
+`gain` / `pan` rects EVERY frame (reset at `mix_page` start, asserted
+one-per-track by the v184-era pins) — the anchor registry EXTENDS that
+precedent instead of inventing a second geometry source:
+
+- exists today: `mixer.column[t]`, `mixer.head[t]`, `mixer.fader[t]`,
+  `mixer.gain[t]`, `mixer.pan[t]`;
+- engine-card additions (same record-at-paint pattern): `mixer.strip[t]`
+  (docked strip rect, recorded in `mixer_strip`), `master.meter` (meter face
+  rect), `master.fader`, and `param.row[t,k]` for rendered plugin-parameter
+  rows (feeds the view-model's `params[]`, § 11.3);
+- anchor semantics: `{ surface, track?, point? }` with `point` =
+  `center|top|bottom|left|right` or a fixed xy offset; resolved AT PAINT TIME
+  from the frame's recorded rects. A surface hidden by a T2 flag, scrolled
+  out, or absent → the element is DROPPED with a warning diag (§ 11.5 row 18);
+- **window-frame anchoring is NOT in v1**: windows move/resize as user data
+  and decorating their frames brushes T3; the analog brief's cables live in
+  the mixer. Deferred, not forbidden — a future additive anchor key.
+
+Because anchors resolve from LIVE rects, decoration follows the base layout
+in every mode — including whichever `layout.scale_interactables` mode the
+sibling card ships (§ 11.6). A theme never computes geometry.
+
+**Input policy: overlays are NON-INTERACTIVE, always, in the T4 engine.**
+L0 skins paint over widget rects but never allocate a response — the base
+widget keeps hit-testing, drag, keyboard, hover and the value computation.
+L1/L2 paint via painter / layer-painter calls, which allocate no widgets and
+receive no input. Rationale: input capture from theme data is the largest
+attack-surface expansion a data theme could get (a file could shadow the
+whole UI), and the user's ask is decorative — the simplest design that fully
+serves the goal is paint-only.
+
+**The deferred interactive contract (specified now so the analog cards never
+re-invent it; NOT shipped by the T4 engine):** an element may carry
+`on: { click: "<action>" }` where `<action>` is drawn from a CLOSED table
+mapped 1:1 onto EXISTING setters/commands — `mixer.solo[t]`, `mixer.mute[t]`,
+`mixer.rec_arm[t]`, `sc.toggle[src,dst]`, `transport.play`, `transport.stop`,
+`window.toggle<name>`. A theme can thereby invoke ONLY existing capability,
+never new capability: unknown action → element rejected at resolve
+(`overlay action "<x>" is not in the closed set`); when this tier ever ships,
+a base-widget response at the same point always wins the pointer, and
+protected surfaces refuse interactive anchors.
+
+### 11.3 The read-only view-model (card item 3)
+
+One snapshot struct `OverlayVm`, built ONCE per frame on the UI thread after
+layout and before the paint passes; every field POD (`Copy`), no
+`String`/`PathBuf`/handles; caps enforced at build time:
+
+- `tracks[0..n_tracks]` (≤ `MAX_LOOPS` = 128): `idx u16`; `color Color32`
+  (the track color the base UI ALREADY paints — reading it to draw is fine,
+  the theme cannot write it); `flags u8` bitset (selected, mute, solo,
+  rec_arm); `norm` f32 ×3 (fader, gain, pan→0..1, derived through the SAME
+  `vol_amp` the dB readouts use); rects ×6 (column/head/fader/gain/pan/strip).
+- `edges[0..n_edges]` (cap 512; truncation → warning diag): `(src u16,
+  dst u16, kind {Master, Sc, Slot})`, built from the REAL routing topology:
+  `Engine::sc_send(t)` (exists, `src/audio/mod.rs:2155` — a direct atomic
+  read, observable without an RT drain), per-slot `sc_slot_src(t,k)`, and the
+  route destination masks + `master_on` (per-track dest getter = engine-card
+  item, mirroring the existing `routes_all_master`). INDICES ONLY — never
+  names.
+- `master`: `level f32` + `peak f32` (the v39 master-meter state,
+  `src/audio/mod.rs:2863`, published-table read once per frame) and fader
+  norm.
+- `params[0..n_params]` (cap 512): the plugin-parameter rows RENDERED this
+  frame (track idx, kind slider/knob/toggle/meter, norm 0..1, rect) —
+  recorded by `fxgui::param_row` (engine card), so the VM only ever knows
+  about what is actually painted, never the whole project.
+
+**Label rule:** the expression language NEVER sees text. A `text` primitive
+may declare `source: "anchor"`, and the engine copies the base widget's OWN
+painted label into that rect at paint time (scribble strips, § 11.7 row 5) —
+a paint-time copy with no VM field and no expression exposure.
+
+**Safe vs hidden (the card's question, answered explicitly):**
+
+| SAFE (exposed to bindings) | HIDDEN (never in the VM) |
+| --- | --- |
+| track/param indices, edge topology (src/dst/kind) | track, asset and plugin NAMES |
+| colors as already painted (`Color32` reads) | file paths, rack paths |
+| painted rects (anchor registry) | clip/note/MIDI contents, automation data |
+| normalized values (fader/gain/pan/param), levels (master) | sample rate, project name |
+| bool flags (selected/mute/solo/rec_arm) | engine handles, any setter path — the VM has no `&mut` and no command channel; read-only BY CONSTRUCTION |
+
+### 11.4 Widget skins + the knob decision (card item 4)
+
+**`skins` block, kind-level keys (v1 set: `fader`, `knob`, `toggle`, `led`).**
+A skin is a paint recipe the SHARED renderer consults at its own paint seam —
+law 6's homes: `fxgui::param_row`, the `mix_column` vol/gain faders, the
+docked-strip fader, the master fader. One seam per control kind; stock and
+themed paint through the same code; no twin renderers.
+
+**Paint-only contract.** The base widget keeps EVERYTHING functional:
+response allocation, hit-test, drag axis, ranges, keyboard behavior, hover
+text, value computation. The skin changes only what is painted inside the
+widget rect:
+
+- `chrome` — replaces the chrome zone (track groove / knob face / switch
+  plate) with a vector recipe (fill/stroke/radius) or an `image` from the
+  theme folder (fit/tile);
+- `indicator` — `cap` (fader: a cap rect at the value position) or `pointer`
+  (knob: a line at `angle(value)`), computed by the engine from the SAME
+  normalized value the base widget uses, clamped 0..1;
+- `hide_base_indicator: bool` — suppresses the base fill/handle ONLY when an
+  indicator is present. Numeric/dB readouts are NEVER suppressible: a skin
+  may replace how a value LOOKS on the control, never that it is readable.
+
+**Knob decision: paint-only re-skin of the existing slider.** The drag axis
+stays linear-vertical; the knob visual is a round face with a pointer at
+`angle(value)`. *User-visible tradeoff, stated:* a true rotary drag (angle
+delta, wrap-around, fine mode) would feel more console-like, but it is a new
+gesture class — a new input contract, wrap/fine semantics, and a hit geometry
+that must stay stable under the fixed-interactables law — and law 5 says new
+resizable/gesture surfaces join an existing family, not a fresh one. The
+brief asks for *textures* ("knobs and/or sliders with analog-looking
+textures"), which paint satisfies; rotation is conveyed by the pointer. True
+rotary drag = a future opt-in token (`skins.knob.interaction: "rotary"`) with
+its own card IF the user asks — deferred by decision, not by capability.
+
+**LED / toggle skins** bind indicator color to existing state
+(`$vm.track[i].rec_arm` etc.) — honest because real state drives the lamp;
+adjacent data-palette elements keep their fixed colors (§ 11.8).
+
+### 11.5 Safety + budget (card item 5)
+
+Caps are WORK limits, deterministic — the D5 philosophy:
+
+- ≤ **256** overlay elements per theme; ≤ **64** primitives per element;
+  ≤ **256** expression nodes per element binding (existing evaluator, depth
+  ≤ 16); overlay block total ≤ **1024** primitives.
+- **Images:** PNG only — the `image` crate with its `png` feature is ALREADY
+  a runtime dependency (bundled-icon decode, `Cargo.toml`), so this adds
+  ZERO new crates on both OS builds. ≤ 512 KiB per file, ≤ 2048×2048 px,
+  ≤ 4 MiB total per theme; read ONLY from `<themes dir>/<active-id>/`
+  (a theme-scoped subfolder: the scanner ignores subdirectories, the asset
+  loader reads the ACTIVE theme's own folder only, file names
+  `[a-z0-9_.-]{1,64}` with no `..`, size-capped reads; decode failure
+  degrades to flat fill + warning diag). JPEG is not in v1 (enabling the
+  crate's `jpeg` feature is a one-word change, not a new crate — an engine
+  decision, not a dependency one).
+- **Per-frame cost:** the pass is O(elements × primitives); budget
+  **≤ 2 ms/frame at 64 tracks** (§ 11.9 measures; the engine card pins the
+  cap). The overlay pass NEVER calls `request_repaint`: the v251 law
+  (event-driven wakes + 1 s idle backstop) and the v269 law (focused window
+  = 20 ms tier always) are untouched — an idle UI stays on the backstop tier
+  painting the same static snapshot, and meter-driven repaint already exists
+  while `scene_live` (the VU needle inherits it and adds no wake).
+- **Law-8 floor:** text-carrying primitives (scribble strips) are checked
+  ≥ 3:1 at resolve time against the resolved surface they sit on — the
+  existing floor machinery. Decorative strokes (cables, textures, cheeks) are
+  exempt like hairlines, BUT an exemption is not a licence to hide meaning:
+  an overlay may never be the SOLE carrier of routing/state information —
+  the SC badge, route rows, meters and numeric readouts stay authoritative
+  and are never suppressed by an overlay.
+- **Protected surfaces:** an element anchored to a protected surface is
+  rejected at resolve (`overlay anchored to protected surface "topbar.status"`);
+  the L2 clip is the union of anchor rects MINUS every protected rect
+  (belt-and-suspenders — the Foreground layer paints above windows). Overlays
+  never interact, so "obscuring" is visual-only, and the clip contract
+  guarantees protected rects are never painted over.
+- **D5 failure-table extension (rows 16–22 of § 3.3):**
+
+| # | Failure | Detection | Response | Surfaced |
+| --- | --- | --- | --- | --- |
+| 16 | overlay budget exceeded (elements / primitives / nodes) | resolver | overlay BLOCK rejected; tokens+skins survive | `overlay budget exceeded: 257 > 256 elements` (error) |
+| 17 | unknown anchor surface name | resolver | element dropped | `overlay element "c1": unknown anchor "mixer.colun"` (warning) |
+| 18 | anchor surface hidden (T2 flag) or absent this frame | paint | element dropped this frame | `overlay element "c1": anchor "mixer.strip_readout" is hidden` (warning, once per reload) |
+| 19 | anchor on a protected surface | resolver | element rejected | `overlay anchored to protected surface "topbar.status"` (warning) |
+| 20 | image missing / oversize / decode failure | asset load | flat-fill fallback | `overlay image "wood.png": decode failed — flat fill` (warning) |
+| 21 | text primitive below the floor | resolver floor | element rejected | `overlay text ratio 2.10 < 3.00 vs panel_fill` (warning) |
+| 22 | panic inside the overlay pass | `catch_unwind` | pass skipped this frame, app continues | `internal error painting overlays` (error + stderr) |
+
+Every failure falls back to the built-in decoration and echoes through the
+STATUS strip — NOT through the Settings theme-issues list, which sibling card
+`t_ee4574f7` removes (§ D5 amendment).
+
+### 11.6 Back-compat + reconciliation with `scale_interactables` (card item 6)
+
+- **`"slooper-theme": 1` files keep loading byte-identically.** `overlay` and
+  `skins` are ADDITIVE top-level keys; absent = today's behavior bit for
+  bit. **No ABI bump** — D7's rule ("adding tokens/surfaces/functions = no
+  bump") covers this exactly. An older build meeting a T4 file warns on the
+  keys it does not know and ignores them — the EXACT text is the existing
+  unknown-key warning, `unknown key "overlay"` / `unknown key "skins"`
+  (theme loads, tokens apply, decoration absent). No new error text exists
+  for a too-old build because none is needed; a major bump is warranted only
+  if a meaning changes or a key is removed — stated so nobody "helpfully"
+  bumps the ABI for additive data.
+- **Reconciliation with `layout.scale_interactables`** (card
+  `t_ef7c20a4`, same schema, same loader pass): both are additive top-level
+  keys validated in ONE loader pass; overlays anchor to LIVE recorded rects
+  (the `MixGeom` family), never to theme-computed geometry, so decoration
+  follows the fixed-interactables law automatically in EITHER mode the theme
+  picks. The series manifest sequences `t_943c0c14` AFTER `t_ef7c20a4`; if
+  the order ever inverts, the registry records whatever rects the base
+  layout paints — zero overlay rework either way. There is no ordering
+  coupling in the schema itself.
+
+### 11.7 The analog theme's needs (card item 7)
+
+Derived from the user's words; each row carries the required verdict form
+("deliverable by <mechanism> because <reason>" / "needs <extra>"):
+
+| # | Need | Tier | Verdict |
+| --- | --- | --- | --- |
+| 1 | Sidechain patch wires between strips, from the REAL SC/route edges, incl. cable sag/bezier + plug ends | **MUST** | **Deliverable by L2 canvas overlays (§ 11.2) because** `edges[]` carries the real engine topology (`sc_send` masks, § 11.3) and `bezier` + `circle`/`arc` primitives draw sag and plug ends between two anchor points; spike § 11.9 proves it end-to-end. Needs nothing beyond engine card `t_943c0c14`. |
+| 2 | Sliders/faders with analog-looking textures | **MUST** | **Deliverable by `skins.fader` (§ 11.4) because** the chrome zone takes an image or vector groove and `indicator: cap` rides the base slider's own normalized value; hit-test, range and keyboard stay in the base widget. |
+| 3 | Knobs with analog-looking textures | **MUST** | **Deliverable by `skins.knob` as a paint-only re-skin of the slider (§ 11.4) because** the brief asks for texture; the pointer at `angle(value)` conveys rotation while drag stays linear. True rotary drag **needs extra** (a new gesture contract + its own card) — deferred by decision, not by capability. |
+| 4 | Mixer-board look: channel-strip cheeks | STRETCH | **Deliverable by L1 `rect`/`line` primitives anchored to `mixer.column[t]` (§ 11.2) because** cheeks are decoration beside the column, clipped to it; vector wood tones or PNG. |
+| 5 | Mixer-board look: scribble-strip labels | STRETCH | **Deliverable by a `text` primitive with `source: "anchor"` (§ 11.3 label rule) because** the engine copies the strip's own painted label at paint time; names never enter the view-model. |
+| 6 | Toggle/switch and LED-lamp skins | STRETCH | **Deliverable by `skins.toggle` / `skins.led` with state bindings (§ 11.4) because** the mute/solo/rec-arm bools are in the VM and the indicator color is driven by real state. |
+| 7 | Optional VU needle on MASTER OUT as a decoration of the existing meter (never replacing the numeric readouts) | STRETCH | **Deliverable by an L1 needle (`line`/bezier) anchored to `master.meter` because** the VM carries the published master level (§ 11.3); the needle reads the SAME value the numeric readout shows and never replaces it (readouts stay authoritative + protected). Honesty per § 11.8. |
+| 8 | Panel textures | STRETCH | **Deliverable by L1 image fills on named panel rects (§ 11.5 assets) because** assets are theme-scoped PNGs with the flat-fill fallback. |
+
+**Out of reach in T4 v1 (stated, not hidden):** animated cables (the grammar
+has no time — static sag per edge; animation would be a NEW additive
+expression function, a future decision); rotary drag (row 3); per-instance
+skin targets (kind-level v1); procedural texture synthesis (images or vector
+primitives only).
+
+### 11.8 Doctrine reading + palette honesty + Windows parity (card item 8)
+
+- **Law 1 (paint-only):** overlays and skins ONLY paint. No control moves,
+  resizes or re-parents; anchors follow painted rects (including whichever
+  fixed-interactables mode ships). The single structure-adjacent act —
+  suppressing the base indicator — is bounded (§ 11.4) and never touches
+  readouts.
+- **Law 5 (gesture families):** no new resizable surface; the rotary deferral
+  keeps this true.
+- **Law 6 (shared renderers):** skins hook the law-6 homes
+  (`fxgui::param_row`, mix-column/strip/master fader paint seams) — one seam
+  per control kind; stock and themed paint through ONE renderer.
+- **Law 7 (kit single source):** overlay/skin colors come from the theme's
+  resolved palette/vars through the existing expression machinery; the anchor
+  registry EXTENDS `MixGeom`'s single home; no new chrome constants, no
+  second geometry source.
+- **Law 8 (3:1 floor):** applies to every text-carrying overlay primitive at
+  resolve time; exemptions (cables, textures, cheeks) are stated, and the
+  "never the sole carrier of meaning" rule keeps exempt decoration honest.
+- **Law 9 (frozen rosters):** the new budget constants (256/64/256/512/1024,
+  4 MiB, 2 ms …) each get ONE `GEOM_BASE` row with a justification comment
+  in the engine commit (the D3 pattern); `COLOR_BASE` gains ZERO rows —
+  overlay colors are theme-supplied/computed, painted through
+  `Color32::from_rgba_unmultiplied` at runtime.
+- **Law 10 (pins in the same commit):** the engine card ships every
+  user-visible behavior with its `vNN_` pins in the same commit (§ 11.10
+  item 9). This card is docs-only; the AC waives pins HERE — the waiver is
+  recorded, not exercised.
+- **Data palettes stay fixed (THEMING.md "Not themable"):** an overlay may
+  DRAW over a data-palette surface but never recolor it. The analog theme's
+  "VU" stays honest three ways: (1) the needle angle reads the SAME published
+  master level the numeric readout uses — one source, no hidden smoothing
+  beyond what the meter already applies; (2) the meter's own `METER_*` bars
+  keep their fixed colors underneath; (3) the needle decorates the meter
+  FACE — readouts are never replaced or suppressed.
+- **Windows parity:** the mechanism is pure Rust + egui painters + the
+  already-linked `image` (png) crate — zero unix-only deps, zero new crates.
+  The spike (§ 11.9) proves it on Linux; the engine card's CI windows-native
+  FULL suite (MSVC) + gnullvm check is the parity arbiter per the standing
+  both-OS order.
+
+### 11.9 Spike evidence (throwaway — NEVER merged; card item 9)
+
+Branch **`spike/t4-overlay`** off `origin/staging @ 2f01a66` — kept LOCAL on
+HunterPC (worktree `~/Projects/slooper-t4`, `git branch spike/t4-overlay`)
+for the engine card's reference; not a PR, never merged.
+
+- **What it proves:** (1) a declarative JSON overlay list (serde_json — the
+  same shape the `overlay` block will take) renders BEZIER PATCH CABLES
+  between two mix-page columns, anchors from the LIVE `MixGeom` head rects,
+  edges from REAL `Engine::set_sc_send` masks read back through
+  `Engine::sc_send()`, with plug ends; (2) ONE skinned fader — a vector
+  groove + cap painted over the real track-0 vertical `Slider`'s rect, cap
+  position from the same `trk_vol` value the slider uses, base hit-test
+  untouched; (3) the frame-time cost at 64 tracks.
+- **Rig:** headless `frame()` (`ctx.run_ui` + tessellate, `src/ui.rs:43071`),
+  `app.n_tracks = 64` (precedent: the 128-track pin at `:49707`),
+  `app.mix_tab = true`, 8 SC edges between tracks < 64; the overlay pass runs
+  at the end of `ui_root` behind a spike-only bool; timing = `Instant` around
+  `frame()`, warmup discarded, baseline vs overlay, **citest profile** (CI
+  parity) with `RUST_TEST_THREADS=1`.
+- **Numbers:** NUMBERS-PENDING-SPIKE-RUN (appended after the run, same PR).
+- **Rebuild recipe:** the spike branch touches exactly three places — the
+  `overlay_spike` module (spec parse + anchor resolve + cable/skin paint),
+  one gated call at the end of `ui_root`, one timing test. The engine card
+  rebuilds the real thing inside `src/theme/` with the full schema; the spike
+  is deliberately minimal and its code is NOT the implementation.
+
+### 11.10 Engine-card delta list (card item 10 — `t_943c0c14` implements THIS, its body is the delta)
+
+1. **Primitives (closed set):** `rect`, `line`, `circle`, `arc`, `bezier`
+   (cubic; control points = expressions over anchor geometry + optional
+   static offset), `polyline` (the tessellated paint form), `text`
+   (`source: "anchor"` label copy | literal), `image` (theme-folder PNG;
+   fit/tile/stretch).
+2. **Schema keys:** `overlay: { elements: [ { id, layer: "surface"|"canvas",
+   anchors: [...], when (optional visibility expression), primitives: [...] }
+   ] }` and `skins: { fader|knob|toggle|led: { chrome: {...}, indicator:
+   "cap"|"pointer"|null, hide_base_indicator: bool } }` — additive top-level
+   keys, no ABI bump (§ 11.6); `theme_schema.jsonc` gains both blocks with
+   `// example:` lines (the D8 single-source rule: every key appears in the
+   schema AND `docs/THEMING.md` — a pin enforces it).
+3. **Bindings:** `$vm.track[i].{color,selected,mute,solo,rec_arm,fader,gain,
+   pan,rect.*}`, `$vm.edges[k].{src,dst}`, `$vm.master.{level,peak,fader}`,
+   `$vm.params[j].{norm,…}` — evaluated by the EXISTING expression language;
+   no new functions (time/random stay out).
+4. **Validation:** § 11.5 caps + protected-anchor rejection + hidden-anchor
+   drop + image rules + text floor; diags = D5 rows 16–22; echo through the
+   STATUS strip (never the Settings list `t_ee4574f7` removes).
+5. **Paint seams:** L0 inside the shared-renderer homes (`fxgui::param_row`,
+   `mix_column` faders, strip fader, master fader); L1 after panel content,
+   clipped to the surface rect; L2 via
+   `layer_painter(LayerId::new(Order::Foreground, …))` (precedent
+   `src/ui.rs:30686`), clip = anchor union minus protected rects.
+6. **Anchor registry:** extend `MixGeom` (`src/ui.rs:33635` —
+   column/head/fader/gain/pan exist) with `strip[t]` (recorded in
+   `mixer_strip`), `master.meter` face, `master.fader`; param-row recording
+   in `fxgui::param_row` feeds `params[]`.
+7. **View-model:** `OverlayVm` builder in `src/theme/` — once per frame, POD,
+   caps (§ 11.3); topology getters: `sc_send` exists; the per-track route
+   destination-mask getter is a new engine getter (mirroring
+   `routes_all_master`).
+8. **Assets:** PNG loader from `<themes>/<active-id>/`, capped, flat-fill
+   fallback; the theme scanner ignores subdirectories.
+9. **Pins** (the engine card claims the next free `vNN` at pickup — § 6
+   rule; NOT claimed here): cable follows real SC edges (`set_sc_send` →
+   cable appears/moves/disappears); skin preserves hit-test (a click at the
+   skinned fader still drags the base slider, value unchanged by painting);
+   cap/pointer track the value (move the fader → indicator moves, same
+   normalized value); budget pins at the exact caps (N and N+1);
+   protected-anchor refusal; hidden-anchor drop; decode failure → flat fill;
+   no-repaint-wake source pin (the overlay pass never calls
+   `request_repaint`); frame-budget pin at 64 tracks; back-compat pins (an
+   ABI-1 file without overlay/skins loads byte-identically; unknown-key
+   warning pins for old-build behavior); sabotage-prove each polarity (§ 6
+   doctrine — concat-split needles, hand-edit the call site only).
+10. **Docs:** `THEMING.md` overlay/skins sections + `theme_schema.jsonc`
+    blocks + a `docs/themes/analog` worked example — engine card or the docs
+    sweep card `t_17b1db96` (sequence per the series manifest).
