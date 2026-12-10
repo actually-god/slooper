@@ -431,7 +431,6 @@ honesty laws: warnings are never silent).
 | `topbar.tier` (`"auto"\|"fold"\|"compact"`) | `top_bar` `let fold` / `let compact` (`src/ui.rs:25732-25733`; consts `TOPBAR_FOLD_AVAIL`/`COMPACT_AVAIL` `:25635-6`) | force the existing fold/compact tier at any width | the More… hub (same render fns) |
 | `topbar.version_row` | `top_bar` `format!("v{}", env!(..))` `:25708` | hide the small version line under the title | Settings footer `version: v…` `:40993` |
 | `topbar.applied_label` | `top_bar` `applied: {} in / {} out` `:25800` | hide the informational suffix | status strip idle summary |
-| `settings.dev_chain_row` | `settings_panel` `dev chain: …` `:41006` | hide the secondary footer row | primary footer row stays |
 | **PROTECTED** `topbar.xruns`, `topbar.status`, `topbar.transport`, `mixer.*` rows (v218 "none tooltip-only" law), `topbar.auto_miss` | `:25804`, status echo, play button, `mixer_strip` `:34161`, `:25812` | `false` → warning "protected surface" | — |
 | `suggest.windows` (map of `show_*` → bool) | the live-apply seam `App::apply_live_setting` family (`:8674-8751`) | an explicit Settings button "apply this theme's window layout" runs the SAME setter path as MCP `settings.set` and saves config — NEVER automatic | every window toggle stays in the Windows menu |
 
