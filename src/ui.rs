@@ -97848,10 +97848,10 @@ mod tests {
                         rects.push(r);
                     }
                 }
-                egui::epaint::Shape::LineSegment { points, .. } => {
-                    if inside(egui::Rect::from_two_pos(points[0], points[1])) {
-                        seps += 1;
-                    }
+                egui::epaint::Shape::LineSegment { points, .. }
+                    if inside(egui::Rect::from_two_pos(points[0], points[1])) =>
+                {
+                    seps += 1;
                 }
                 _ => {}
             }
