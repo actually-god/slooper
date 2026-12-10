@@ -64,6 +64,11 @@ pub(crate) mod mcp_windows;
 /// tools ride the App's private transport/save/load seams, one authority.
 pub(crate) mod mcp_transport;
 
+/// v306 (card t_e6a5b12f): the `backend.stats` audio-health tool — the
+/// programmatic seam for the xrun count + DSP/RT load (before this, a
+/// perf sweep could measure neither without a topbar screenshot).
+pub(crate) mod mcp_backend;
+
 /// v301/IGRAPH-2 (card t_96fc12ea): the inter-instance routing-graph
 /// window (docs/INTER-INSTANCE.md § 9) — a child module so the Settings
 /// button and the window share ONE open/close seam on App.

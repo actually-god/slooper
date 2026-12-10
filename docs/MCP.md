@@ -5,10 +5,10 @@ you enable it, an MCP client (Claude Desktop, Cline, coding agents…) talks
 to **the running instance** and drives it live: settings, subwindow
 arrangement, mixer, FX chains, the asset rack, plugin params, the sampler
 key map, drum kits, MIDI patterns, the transport (play / stop / seek / tempo)
-and project save / load. It is off by default — no socket is
-opened until you tick it in Settings.
+and project save / load, plus live backend health (xruns / DSP load). It is
+off by default — no socket is opened until you tick it in Settings.
 
-The registry today exposes **50 tools**; every one is documented below,
+The registry today exposes **51 tools**; every one is documented below,
 generated from the live registry itself.
 
 ## Enable it
@@ -583,6 +583,15 @@ No arguments.
 > solo / mute / record-arm writes, arrangement clip list / move / split / delete,
 > track add / remove / rename, export / render, automation lanes, the MIDI-bindings
 > table. There is no `project.new` because the GUI has no *New* button to mirror.
+
+### backend.* — audio health
+
+#### `backend.stats`
+*read.* Live audio backend health: cumulative xrun and MIDI-drop counts since start (a window count = the delta between two reads), served-block count (0 = the backend is not running), sample rate, current block size (frames + the quantum budget in ms), and the DSP/RT load: last + peak served-block render time in ms and as percent of that budget (peak is since start). Read-only.
+
+No arguments.
+
+The response carries `xruns`, `midi_drops`, `blocks`, `sample_rate`, `block_frames`, `block_ms`, `dsp_last_ms`, `dsp_peak_ms`, `dsp_last_load_pct`, `dsp_peak_load_pct`. A perf sweep can assert e.g. "0 xruns over N minutes of heavy play" by reading the counter before and after the window; `blocks` advancing between two reads proves the RT thread is actually serving.
 
 ## Troubleshooting
 
