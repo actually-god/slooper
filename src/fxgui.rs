@@ -1021,7 +1021,12 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
 
 fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("user preset").weak().small());
+        // v307 (THEME-4): `fx.preset_label` folds the caption — the combo's
+        // own text ("select…" / "— none saved —") and the Load/Save/Delete
+        // hovers still name what the row is.
+        if crate::theme::surface_bool("fx.preset_label", true) {
+            ui.label(RichText::new("user preset").weak().small());
+        }
         let status = if ed.preset_list.is_empty() {
             "— none saved —".to_string()
         } else {

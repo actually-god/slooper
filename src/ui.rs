@@ -15960,29 +15960,33 @@ impl App {
                                 }
                             });
                     });
-                    if !self.snap_on {
+                    if !self.snap_on && crate::theme::surface_bool("hints.inline", true) {
                         ui.label(RichText::new("(off: 1 sample)").weak().small());
                     }
                     // v52 R6: discoverable zoom (Ctrl+wheel kept too).
-                    if ui
-                        .small_button("\u{2212}")
-                        .on_hover_text("Zoom the roll OUT (same as Ctrl+wheel)")
-                        .clicked()
-                    {
-                        roll.px_per_beat = (roll.px_per_beat / 1.25).clamp(30.0, 400.0);
-                        // v177: the state change answers — a click that only
-                        // moves pixels left the toolbar silent.
-                        self.status =
-                            format!("roll zoom \u{b7} {:.0} px per beat", roll.px_per_beat);
-                    }
-                    if ui
-                        .small_button("+")
-                        .on_hover_text("Zoom the roll IN (same as Ctrl+wheel)")
-                        .clicked()
-                    {
-                        roll.px_per_beat = (roll.px_per_beat * 1.25).clamp(30.0, 400.0);
-                        self.status =
-                            format!("roll zoom \u{b7} {:.0} px per beat", roll.px_per_beat);
+                    // v307 (THEME-4): `roll.zoom_buttons` folds the pair —
+                    // Ctrl+wheel and the "zoom time" slider still zoom.
+                    if crate::theme::surface_bool("roll.zoom_buttons", true) {
+                        if ui
+                            .small_button("\u{2212}")
+                            .on_hover_text("Zoom the roll OUT (same as Ctrl+wheel)")
+                            .clicked()
+                        {
+                            roll.px_per_beat = (roll.px_per_beat / 1.25).clamp(30.0, 400.0);
+                            // v177: the state change answers — a click that only
+                            // moves pixels left the toolbar silent.
+                            self.status =
+                                format!("roll zoom \u{b7} {:.0} px per beat", roll.px_per_beat);
+                        }
+                        if ui
+                            .small_button("+")
+                            .on_hover_text("Zoom the roll IN (same as Ctrl+wheel)")
+                            .clicked()
+                        {
+                            roll.px_per_beat = (roll.px_per_beat * 1.25).clamp(30.0, 400.0);
+                            self.status =
+                                format!("roll zoom \u{b7} {:.0} px per beat", roll.px_per_beat);
+                        }
                     }
                     // v52 R6: how much ONE wheel tick trims a note's
                     // velocity (was hard-wired \u{b1}5).
@@ -34677,11 +34681,15 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             app.request_lane_removal(t);
         }
         // v174 (TS-020): the readout explains itself.
-        ui.label(RichText::new(format!("{clips}c/{nl}L")).weak().small())
-            .on_hover_text(
-                "clips on this track / stacked lane count \u{b7} '+' adds a \
-                 child lane, '-' removes the last one",
-            );
+        // v307 (THEME-4): `mixer.strip_readout` folds this secondary counter
+        // (the lane count is the arrangement's own lane rows).
+        if crate::theme::surface_bool("mixer.strip_readout", true) {
+            ui.label(RichText::new(format!("{clips}c/{nl}L")).weak().small())
+                .on_hover_text(
+                    "clips on this track / stacked lane count \u{b7} '+' adds a \
+                     child lane, '-' removes the last one",
+                );
+        }
     });
 }
 
@@ -35250,7 +35258,9 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                  to this grid",
             );
         });
-        if !app.snap_on {
+        // v307 (THEME-4): `hints.inline` folds the parenthetical state hints
+        // — the snap toggle + its status echo still say "off".
+        if !app.snap_on && crate::theme::surface_bool("hints.inline", true) {
             ui.label(RichText::new("(off: 1 sample)").weak().small());
         }
         ui.separator();
@@ -35288,7 +35298,10 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             app.send_loop_region();
             app.save_config();
         }
-        if app.loop_tl && app.loop_mode == 0 {
+        if app.loop_tl
+            && app.loop_mode == 0
+            && crate::theme::surface_bool("hints.inline", true)
+        {
             ui.label(RichText::new("(drag the ruler handles)").weak().small());
         }
         // v35 R3: skip to the beginning / end of the selection, loop, or
