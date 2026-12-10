@@ -60,10 +60,15 @@ fn main() {
         .compile("slooper_ffiguard");
 }
 
-/// v217 (card t_e894ae51): bake `git describe --always --dirty --abbrev=7`
-/// of the checkout being built into `SLOOPER_BUILD_SHA` (read at compile
-/// time as `crate::BUILD_STAMP`, painted by the settings footer). A fixed
-/// `--abbrev` length keeps releases byte-deterministic per commit — a
+/// v217 (card t_e894ae51): bake `git describe` of the checkout being built
+/// into `SLOOPER_BUILD_SHA` (read at compile time as `crate::BUILD_STAMP`,
+/// painted by the settings footer). v325 (card t_3b671b9d): `--tags --match
+/// 'v[0-9]*'` — the base is the latest RELEASE tag (v0.24.0), not the only
+/// annotated tag the plain invocation saw (v0.8.0 — 29 of the 30 release
+/// tags are lightweight), and non-release tags (rollback markers like
+/// `pre-v311-backmerge`, measured CLOSER to HEAD than v0.24.0) never become
+/// the base. A fixed `--abbrev` length keeps releases byte-deterministic
+/// per commit — a
 /// byte-identical checkout must produce a byte-identical binary, that is
 /// exactly how the desktop-freshness triage (skill Triage-1) proves a
 /// rebuild matches an install. ANY failure (no git binary, not a repo,
@@ -103,7 +108,7 @@ fn emit_build_stamp() {
         }
     }
     let stamp = match std::process::Command::new("git")
-        .args(["describe", "--always", "--dirty", "--abbrev=7"])
+        .args(["describe", "--tags", "--match", "v[0-9]*", "--always", "--dirty", "--abbrev=7"])
         .current_dir(&dir)
         .output()
     {

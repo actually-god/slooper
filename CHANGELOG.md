@@ -640,6 +640,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Settings version footer now shows the truth.** The footer previously
+  rendered three version-ish numbers at once — the public version
+  (`v0.24.0`), a build stamp based at the wrong release (`v0.8.0-…`), and a
+  `dev chain: v130` row that was ~191 passes stale (the internal chain stamp
+  was frozen at v130 in v217, but the label promised the current chain) —
+  and reports kept reading the v130 row as "the app is old". The footer now
+  carries exactly ONE version row (`version: v0.24.0 · build v0.24.0-…`):
+  the stale dev-chain row is removed, and the build stamp's base is the
+  latest release tag (git describe only considered annotated tags before;
+  29 of the 30 release tags are lightweight, so the base stuck at v0.8.0).
 - Piano roll / MCP: same-pitch notes can no longer overlap in memory — a paste, a move/resize drag, an octave nudge or `midi.note.set` over a same-pitch note now trims the earlier note (the later one wins) and says so in the status line, so a save + reload no longer silently shortens the earlier note.
 
 

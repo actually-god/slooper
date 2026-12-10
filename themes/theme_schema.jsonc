@@ -175,7 +175,6 @@
   //       (still reachable: the Settings footer)
   //   "topbar.applied_label": false            — hide the I/O suffix
   //       (still reachable: the status strip)
-  //   "settings.dev_chain_row": false          — hide the dev-chain footer row
   //   "hints.inline": false                    — hide the parenthetical hints
   //       "(off: 1 sample)" / "(drag the ruler handles)" (still reachable: the
   //       snap toggle + loop handles themselves, echoed in the status strip)
