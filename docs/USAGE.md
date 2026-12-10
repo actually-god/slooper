@@ -198,6 +198,14 @@ either **docked** into a screen edge or a **free-floating** window:
 - **Settings** has a search box and category chips: type (e.g. `theme`)
   or tap a chip to hide everything unrelated.
 
+**Custom themes** sit in the same GUI section: the **ui theme** combo picks
+the active theme (a `<id>.theme.jsonc` file in `~/.local/share/slooper/themes`,
+Windows `%LOCALAPPDATA%\slooper\themes`; `built-in` is the compiled-in look,
+and the bundled `minimal` theme ships with slooper). **reload** rescans the
+folder; a theme that fails validation is rejected with a stated reason and the
+built-in look stays active. Writing one:
+[docs/THEMING.md](THEMING.md).
+
 ## The asset rack
 
 A fresh install ships a **bundled TR-808 pack** — 24 one-shots sampled
