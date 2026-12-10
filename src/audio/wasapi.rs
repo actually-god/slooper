@@ -805,6 +805,10 @@ pub fn run(
     };
     engine.set_sample_rate(sr);
     eprintln!("[slooper] {dev_name} @ {sr} Hz");
+    // v318 (IGRAPH-3, Law 10.1): siblings are detected out-of-band through
+    // the instance registry — WASAPI has no server-side client graph.
+    // Same module/format as the JACK path; there is no client name.
+    crate::instances::announce("wasapi", None);
     let _ = evt_tx.send(Evt::Ready {
         client_name: dev_name,
         sample_rate: sr,
