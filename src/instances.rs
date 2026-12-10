@@ -15,8 +15,9 @@
 //!   suffix is server-chosen and unpredictable (design spike 3);
 //! - the liveness probe is cfg-split (Law 5.3): `/proc` on unix (pid
 //!   existence + the stat starttime as the PID-reuse guard); Windows
-//!   gets an honest stub until IGRAPH-3 lands the OpenProcess probe
-//!   (§ 10.2) — the seam is this one function.
+//!   (v318, IGRAPH-3 § 10.2) `OpenProcess` + `GetExitCodeProcess` +
+//!   `GetProcessTimes` creation time — both through the one
+//!   [`start_matches`] verdict; the seam is `pid_alive`.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ pub const START_TOLERANCE_MS: u64 = 60_000;
 pub struct InstanceEntry {
     pub pid: u32,
     /// The ASSIGNED JACK client name (after the server rename), or None
-    /// for a non-JACK backend (WASAPI — IGRAPH-3 fills it in).
+    /// for a non-JACK backend (WASAPI has no client name).
     pub name: Option<String>,
     /// `"jack"` or `"wasapi"`.
     pub backend: String,
@@ -67,12 +68,34 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// This process's start time in wall-clock millis (`/proc/self/stat`
-/// field 22 + boot time), or None when unreadable. Recorded INTO
-/// entries so the liveness probe is an exact comparison, not a guess.
-#[cfg(unix)]
+/// This process's start time in wall-clock millis (unix: `/proc/self/stat`
+/// field 22 + boot time; Windows: `GetProcessTimes` creation time), or
+/// None when unreadable. Recorded INTO entries so the liveness probe is an
+/// exact comparison, not a guess.
 pub fn self_start_ms() -> Option<u64> {
     proc_start_ms(std::process::id())
+}
+
+/// The ONE liveness verdict shared by both OSes (Law 5.3): the process
+/// exists (checked by the caller) and — when its start time is readable —
+/// agrees with the recorded one within [`START_TOLERANCE_MS`] (the
+/// PID-reuse guard). An unreadable start time is ALIVE: never crash the UI
+/// over a probe.
+pub fn start_matches(actual: Option<u64>, recorded: u64) -> bool {
+    match actual {
+        Some(t) => t.abs_diff(recorded) <= START_TOLERANCE_MS,
+        None => true,
+    }
+}
+
+/// 100-ns ticks between 1601-01-01 (FILETIME epoch) and 1970-01-01.
+const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+
+/// A Windows FILETIME (100-ns ticks since 1601) as unix wall-clock millis;
+/// 0 for a value before the unix epoch (never a panic). Pure + cfg-free so
+/// the conversion is pinned on every OS.
+pub fn filetime_to_unix_ms(ticks: u64) -> u64 {
+    ticks.saturating_sub(FILETIME_UNIX_EPOCH_TICKS) / 10_000
 }
 
 /// Parse one entry file's body. Malformed / foreign files are `None`
@@ -138,37 +161,87 @@ pub fn write_entry(dir: &Path, e: &InstanceEntry) -> std::io::Result<()> {
 
 /// Liveness of one pid (Law 5.3).
 ///
-/// Unix: `/proc/<pid>` exists AND — when the starttime is readable — it
-/// agrees with the recorded `started_at_ms` within [`START_TOLERANCE_MS`]
-/// (the PID-reuse guard). An unreadable starttime is treated as ALIVE:
-/// never crash the UI over a probe.
-///
-/// Windows: honest stub — pid existence cannot be probed without the
-/// `windows` crate's threading feature; IGRAPH-3 (§ 10.2) replaces this
-/// with `OpenProcess` + creation-time comparison. Until then entries are
-/// kept (the registry self-heals when that lands).
+/// Unix: `/proc/<pid>` exists AND the starttime agrees ([`start_matches`]).
+/// Windows (v318, IGRAPH-3 / § 10.2): `OpenProcess` +
+/// `GetExitCodeProcess == STILL_ACTIVE` + the `GetProcessTimes` creation
+/// time through the SAME [`start_matches`] verdict. A process we cannot
+/// open for a reason other than "no such pid" (access denied: another
+/// user's instance) exists, so it is ALIVE.
 pub fn pid_alive(pid: u32, started_at_ms: u64) -> bool {
     #[cfg(unix)]
     {
         if !Path::new(&format!("/proc/{pid}")).exists() {
             return false;
         }
-        match proc_start_ms(pid) {
-            Some(t) => t.abs_diff(started_at_ms) <= START_TOLERANCE_MS,
-            None => true,
-        }
+        start_matches(proc_start_ms(pid), started_at_ms)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        win_pid_alive(pid, started_at_ms)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pid, started_at_ms);
-        true // IGRAPH-3: OpenProcess + GetProcessTimes creation-time check
+        true
     }
+}
+
+/// Windows probe body (the seam of § 10.2).
+#[cfg(windows)]
+fn win_pid_alive(pid: u32, started_at_ms: u64) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let h = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => h,
+        // Exists but not ours to open => alive (cannot verify start time).
+        Err(e) => return e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    };
+    let mut code = 0u32;
+    let running = unsafe { GetExitCodeProcess(h, &mut code) }.is_ok()
+        && code == STILL_ACTIVE.0 as u32;
+    let start = if running { win_start_ms(h) } else { None };
+    let _ = unsafe { CloseHandle(h) };
+    running && start_matches(start, started_at_ms)
+}
+
+/// Creation time of an open process handle in unix millis.
+#[cfg(windows)]
+fn win_start_ms(h: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let (mut c, mut x, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    unsafe { GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u) }.ok()?;
+    let ticks = ((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64;
+    Some(filetime_to_unix_ms(ticks))
+}
+
+/// Windows: creation time of `pid` in unix millis. None when unreadable.
+#[cfg(windows)]
+pub(crate) fn proc_start_ms(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let t = win_start_ms(h);
+    let _ = unsafe { CloseHandle(h) };
+    t
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn proc_start_ms(_pid: u32) -> Option<u64> {
+    None
 }
 
 /// Unix: starttime of `pid` in wall-clock millis — `/proc/<pid>/stat`
 /// field 22 (ticks since boot) + boot wall time. None when unreadable.
 #[cfg(unix)]
-fn proc_start_ms(pid: u32) -> Option<u64> {
+pub(crate) fn proc_start_ms(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The comm field can contain spaces and parens: cut at the LAST ") ".
     let rest = stat.rsplit_once(") ").map(|(_, r)| r)?;
@@ -182,6 +255,30 @@ fn proc_start_ms(pid: u32) -> Option<u64> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
     let boot_ms = now.saturating_sub((up_s * 1000.0) as u64);
     Some(boot_ms.saturating_add(ticks * 1000 / hz))
+}
+
+/// v318 (IGRAPH-3, Law 10.1): write THIS process's registry entry and
+/// sweep dead ones — the ONE announce path for every backend (JACK passes
+/// its assigned client name, WASAPI has none: `name: None`). Failures
+/// log and move on; the registry never blocks audio startup.
+pub fn announce(backend: &str, name: Option<String>) -> InstanceEntry {
+    let entry = InstanceEntry {
+        pid: std::process::id(),
+        name,
+        backend: backend.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        started_at_ms: self_start_ms().unwrap_or_else(now_ms),
+    };
+    announce_in(&instances_dir(), &entry);
+    entry
+}
+
+/// [`announce`] against an explicit dir (pins use a scratch dir).
+pub fn announce_in(dir: &Path, entry: &InstanceEntry) {
+    if let Err(e) = write_entry(dir, entry) {
+        eprintln!("[slooper] instance registry write failed: {e}");
+    }
+    sweep(dir);
 }
 
 /// Sweep: delete entries whose pid is dead plus malformed own-named
@@ -275,26 +372,19 @@ mod tests {
     #[test]
     fn v298_registry_sweep_deletes_dead_pids_keeps_live() {
         let d = tmpdir("sweep");
-        #[allow(unused_mut)] // mutated on unix only (Windows probe is the IGRAPH-3 stub)
         let mut me = ent(std::process::id(), Some("slooper"));
         // The live entry must carry the REAL start time: the pid-reuse
         // guard (±60 s) rightly rejects a "started just now" claim for a
         // test process that has been running for minutes (CI: 800 s).
-        #[cfg(unix)]
-        {
-            me.started_at_ms = self_start_ms().expect("self starttime readable");
-        }
+        me.started_at_ms = self_start_ms().expect("self starttime readable");
         // A pid that can never be alive: near the top of the pid space,
-        // 2^31-2 is never a live pid in practice. The Windows liveness
-        // probe is the IGRAPH-3 stub (always alive), so the dead-pid half
-        // of this pin is unix-only; the shape-sweep half runs everywhere.
+        // 2^31-2 is never a live pid in practice. v318: the Windows probe
+        // is real (OpenProcess -> invalid-parameter => dead), so the
+        // dead-pid half of this pin runs on BOTH OSes.
         let dead_pid = 0x7FFF_FFFE_u32;
         write_entry(&d, &me).unwrap();
-        #[cfg(unix)]
-        {
-            assert!(!pid_alive(dead_pid, now_ms()));
-            write_entry(&d, &ent(dead_pid, Some("slooper-1"))).unwrap();
-        }
+        assert!(!pid_alive(dead_pid, now_ms()));
+        write_entry(&d, &ent(dead_pid, Some("slooper-1"))).unwrap();
         std::fs::write(d.join("garbage.txt"), b"nope").unwrap();
         // Foreign shapes (non-numeric stem): NEVER ours to delete.
         std::fs::write(d.join("junk-note.json"), b"{not json").unwrap();
@@ -305,9 +395,7 @@ mod tests {
         let me_pid = me.pid;
         assert_eq!(alive, vec![me], "only the live pid survives");
         assert!(d.join(format!("{me_pid}.{ENTRY_EXT}")).exists(), "live entry kept");
-        #[cfg(unix)]
         assert!(!d.join(format!("{dead_pid}.{ENTRY_EXT}")).exists(), "dead pid swept");
-        let _ = dead_pid;
         assert!(d.join("garbage.txt").is_file(), "foreign files untouched");
         assert!(
             d.join("junk-note.json").is_file(),
@@ -333,14 +421,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!((e.pid, e.name.as_deref()), (7, Some("slooper-115")));
-        // A name-less (WASAPI-shaped) entry still parses (IGRAPH-3).
+        // A name-less (WASAPI-shaped) entry still parses (v318 writes them).
         assert!(parse_entry(
             r#"{"pid":7,"name":null,"backend":"wasapi","version":"0.22.0","started_at_ms":9}"#
         )
         .is_some());
     }
 
-    #[cfg(unix)]
     #[test]
     fn v298_registry_pid_reuse_guard() {
         // The recorded start time IS /proc/self/stat's starttime, so the
@@ -355,4 +442,97 @@ mod tests {
         // with a real starttime on file it can never match -> stale.
         assert!(!pid_alive(std::process::id(), 0));
     }
+    // ---------------- v318 (IGRAPH-3, card t_d73a6666) ----------------
+    //
+    // Windows adaptation: sibling detection through the registry for the
+    // WASAPI backend (no server graph exists), a real OpenProcess liveness
+    // probe, and honest degradation (the view itself is pinned by the
+    // v301_igraph_wasapi_* family).
+
+    /// The FILETIME -> unix-ms conversion the Windows probe leans on is
+    /// pure, so it is pinned on every OS.
+    #[test]
+    fn v318_filetime_converts_to_unix_millis() {
+        assert_eq!(filetime_to_unix_ms(FILETIME_UNIX_EPOCH_TICKS), 0, "the unix epoch");
+        // 2001-09-09 01:46:40 UTC = unix 1_000_000_000 s.
+        assert_eq!(
+            filetime_to_unix_ms(FILETIME_UNIX_EPOCH_TICKS + 1_000_000_000 * 10_000_000),
+            1_000_000_000_000
+        );
+        // 100-ns ticks truncate to whole millis.
+        assert_eq!(filetime_to_unix_ms(FILETIME_UNIX_EPOCH_TICKS + 19_999), 1);
+        // Pre-epoch / zero never underflows or panics.
+        assert_eq!(filetime_to_unix_ms(0), 0);
+    }
+
+    /// The shared PID-reuse verdict: unreadable start = alive (never crash
+    /// the UI over a probe); inside tolerance = alive; beyond = reused pid.
+    #[test]
+    fn v318_start_matches_is_the_one_reuse_verdict() {
+        assert!(start_matches(None, 123), "unreadable => alive");
+        assert!(start_matches(Some(1_000_000), 1_000_000));
+        assert!(start_matches(Some(1_000_000 + START_TOLERANCE_MS), 1_000_000));
+        assert!(!start_matches(Some(1_000_000 + START_TOLERANCE_MS + 1), 1_000_000));
+        assert!(!start_matches(Some(1_000_000), 1_000_000 + START_TOLERANCE_MS + 1));
+    }
+
+    /// Liveness on the REAL OS probe (unix /proc, Windows OpenProcess):
+    /// this very process is alive against its own start time, dead against
+    /// a start time minutes off (pid reuse), and an impossible pid is dead.
+    #[test]
+    fn v318_pid_alive_probe_is_real_on_both_os() {
+        let t = self_start_ms().expect("own start time readable on this OS");
+        assert!(pid_alive(std::process::id(), t), "self is alive");
+        assert!(!pid_alive(std::process::id(), t.saturating_sub(10 * 60_000)), "reused (older record)");
+        assert!(!pid_alive(std::process::id(), t.saturating_add(10 * 60_000)), "reused (newer record)");
+        assert!(!pid_alive(0x7FFF_FFFE, t), "impossible pid is dead");
+        // The recorded start of a live process is wall-clock-sane (after
+        // 2020, not in the future): a mis-scaled FILETIME would fail this.
+        assert!(t > 1_577_836_800_000 && t <= now_ms() + START_TOLERANCE_MS, "start {t} is a real wall-clock time");
+    }
+
+    /// A WASAPI instance announces itself: name-less entry, backend
+    /// "wasapi", real pid/version — and a sibling reading the registry
+    /// sees exactly that (no fabricated name or graph data).
+    #[test]
+    fn v318_wasapi_announce_writes_a_nameless_entry() {
+        let d = tmpdir("wasapi");
+        let e = InstanceEntry {
+            pid: std::process::id(),
+            name: None,
+            backend: "wasapi".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            started_at_ms: self_start_ms().unwrap(),
+        };
+        announce_in(&d, &e);
+        let seen = sweep(&d);
+        assert_eq!(seen, vec![e], "the live wasapi entry survives the sweep and reads back");
+        assert!(seen[0].name.is_none() && seen[0].backend == "wasapi");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The announce path is wired into BOTH backends' entry points (Law
+    /// 10.1) — ACTIVE call lines only (a commented call keeps a contains
+    /// pin green), needles split so this literal is not its own hit.
+    #[test]
+    fn v318_both_backends_announce_through_the_one_registry_path() {
+        fn active(src: &str, needle: &str) -> bool {
+            src.lines().any(|l| {
+                let t = l.trim_start();
+                l.contains(needle) && !t.starts_with("//")
+            })
+        }
+        let w = include_str!("audio/wasapi.rs");
+        let j = include_str!("audio/jack.rs");
+        assert!(active(w, concat!("instances::announce(", "\"wasapi\", None)")), "WASAPI run entry announces");
+        assert!(active(j, concat!("instances::announce(", "\"jack\"")), "JACK activation announces");
+        // The WASAPI announce sits after Evt::Ready's sample-rate setup but
+        // before the manager loop state is built (once per run entry).
+        let a = w.find(concat!("instances::announce(", "\"wasapi\"")).unwrap();
+        let s = w.find("let mut session = WasapiSession").unwrap();
+        assert!(a < s, "announced before the session loop starts");
+        // No jack vocabulary leaked into the Windows backend file by this seam.
+        assert!(!w[a.saturating_sub(300)..a + 200].to_lowercase().contains("jack_"));
+    }
+
 }

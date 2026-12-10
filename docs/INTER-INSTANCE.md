@@ -456,6 +456,24 @@ gate that catches the seam).
 follow the in-repo precedent (`mcp-endpoint.json`), carry identity data a
 mutex cannot, and need no kernel cleanup on crash.
 
+**IGRAPH-3 status (v318, shipped):** the WASAPI branch is implemented as
+designed. `instances::announce(backend, name)` is the ONE registry-write
+path — JACK activation passes its assigned client name, the WASAPI run
+entry (`wasapi::run`, right after `Evt::Ready` setup) passes `None`. The
+Windows liveness probe is real: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
++ `GetExitCodeProcess == STILL_ACTIVE` + the `GetProcessTimes` creation time
+(FILETIME -> unix ms, `filetime_to_unix_ms`) through the same
+`start_matches` PID-reuse verdict as unix; an access-denied open (another
+user's process) counts as ALIVE, an unreadable start time never kills an
+entry. No new crate feature was needed (`Win32_System_Threading` was
+already enabled). The view was already honest from IGRAPH-2
+(`graph_mode(os_windows, Wasapi) == NoGraph`: explanation copy + the live
+sibling list, no controls, no wires); v318 pins that list against the real
+registry. Native JACK-on-Windows keeps the full reader (§ 10.2 branch).
+Known limit (stated, not hidden): the registry is per-user
+(`%LOCALAPPDATA%\\slooper\\instances`), so a sibling run by ANOTHER Windows
+user is not listed under WASAPI.
+
 ## 11. Implementation split (card decision 6) — the gates this doc sets
 
 | card | id | scope | gate from this doc |
