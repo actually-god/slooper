@@ -68,6 +68,10 @@ pub(crate) mod mcp_transport;
 /// programmatic seam for the xrun count + DSP/RT load (before this, a
 /// perf sweep could measure neither without a topbar screenshot).
 pub(crate) mod mcp_backend;
+/// v315 (card t_3b5e2c10): `instrument.list/bind/unbind` — the ♪ synth
+/// picker as an MCP family (before this no agent could instantiate a synth
+/// or VSTi on a fresh project).
+pub(crate) mod mcp_instrument;
 
 /// v301/IGRAPH-2 (card t_96fc12ea): the inter-instance routing-graph
 /// window (docs/INTER-INSTANCE.md § 9) — a child module so the Settings
@@ -6314,7 +6318,7 @@ impl App {
         // v0.19 belt-and-braces: instruments never enter a mixer chain
         // (their entry point is the ♪ synth picker on the track header).
         if e.instrument {
-            self.vst_note = format!("{} is an instrument — bind it with ♪", e.name);
+            self.vst_note = format!("{} is an instrument — bind it with the ♪ picker", e.name);
             return;
         }
         let sr = self.sample_rate.max(48_000);
@@ -10953,6 +10957,11 @@ impl App {
     /// The fully synchronous rebuild — required by callers whose result
     /// must be audible on the NEXT sample (preset harvest) and by tests.
     fn rebuild_track_synth_sync(&mut self, t: usize) -> bool {
+        // v315: a synchronous (re)bind supersedes any in-flight async
+        // plugin load for this track — left armed, a slow VSTi landing
+        // later would silently overwrite the script synth / default piano
+        // the caller just bound (rebind-before-land, reachable from MCP).
+        self.vst_synth_open[t] = None;
         // v33: owned stem — `synth_saved_and_patch` needs &mut self.
         let stem = self.track_synth[t].clone().filter(|s| !s.is_empty());
         let inst = match stem.as_deref() {
@@ -11035,7 +11044,18 @@ impl App {
     }
 
     /// Bind a synth stem (or "" = default piano) to a track; persistent.
+    /// The ♪ picker's click: a hosted plugin opens its own GUI when the
+    /// async load lands (the v0.10 standard).
     fn set_track_synth_stem(&mut self, t: usize, stem: &str) {
+        let is_vst = !stem.is_empty() && vst_synth_decode(stem).is_some();
+        self.set_track_synth_stem_opt(t, stem, is_vst);
+    }
+
+    /// v315: the ♪ bind seam with the auto-GUI choice explicit — the picker
+    /// click passes `open_gui_on_land = is_vst` (via `set_track_synth_stem`),
+    /// the MCP `instrument.bind` tool passes false (an agent call must never
+    /// spawn a native editor window; `windows.*` owns window state).
+    fn set_track_synth_stem_opt(&mut self, t: usize, stem: &str, open_gui_on_land: bool) {
         self.track_synth[t] = if stem.is_empty() {
             None
         } else {
@@ -11047,7 +11067,7 @@ impl App {
         // the moment it is bound) now fires when the async load LANDS
         // (`poll_vst_opens`); VST binds never block the UI to open it.
         let is_vst = !stem.is_empty() && vst_synth_decode(stem).is_some();
-        self.rebuild_track_synth_bind(t, is_vst);
+        self.rebuild_track_synth_bind(t, is_vst && open_gui_on_land);
         self.save_config();
         let bind_msg = format!(
             "track {}: synth {}",
@@ -74353,7 +74373,7 @@ mod tests {
                 ],
             ),
             ("fn toggle_fx_bypass(", &["self.status = ", "unmuted \\u{201c}"]),
-            ("fn set_track_synth_stem(", &["self.status = ", "track {}: synth"]),
+            ("fn set_track_synth_stem_opt(", &["self.status = ", "track {}: synth"]),
             ("fn vst_rescan(", &["self.status = ", "scanning"]),
             ("fn poll_vst_opens(", &["self.status = ", "loader gone"]),
             ("fn poll_editor_probes(", &["self.status = ", "crash guard"]),

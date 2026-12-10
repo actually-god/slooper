@@ -472,9 +472,10 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
             }
             if app.track_synth_inst[t].is_none() {
                 return Err(ToolError::not_found(format!(
-                    "track {} has no instrument bound — open the ♪ synth \
-                     picker (id synths:{}) to bind one; instruments bind \
-                     outside chain.* (chain rows are FX)",
+                    "track {} has no instrument bound — bind one with \
+                     instrument.bind (the ♪ synth picker's seam; the \
+                     picker window itself is id synths:{}); instruments \
+                     bind outside chain.* (chain rows are FX)",
                     t + 1,
                     t
                 )));
