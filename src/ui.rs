@@ -15467,9 +15467,12 @@ impl App {
         // wheel-y vertical). The global filter left the ctrl/alt events
         // alone while over the roll; claim them before anything else reads
         // the deltas (window content paints after the panels).
+        // v305: bind the hover once — the zoom anchors below need the
+        // same pointer reading the over_canvas gate used.
+        let hover = ui.ctx().pointer_hover_pos();
         let over_canvas = roll
             .canvas_rect
-            .is_some_and(|r| ui.ctx().pointer_hover_pos().is_some_and(|p| r.contains(p)));
+            .is_some_and(|r| hover.is_some_and(|p| r.contains(p)));
         let mut wheel_dx = 0.0f32;
         let mut wheel_dy = 0.0f32;
         if over_canvas {
@@ -15504,10 +15507,46 @@ impl App {
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
             });
             if tz != 0.0 {
-                roll.px_per_beat = (roll.px_per_beat * tz.exp()).clamp(30.0, 400.0);
+                // v305 (card t_2f922cf4): POINTER-ANCHORED time zoom —
+                // the time under the cursor survives the zoom step (DAW
+                // convention; the old left-edge anchor slid the pointed-at
+                // bar away on every notch). Exact inverse of roll_inner's
+                // x_of: keep t(pointer) fixed while px_per_sec changes. At
+                // a ppb clamp nothing moved, so scroll must not drift.
+                let old = roll.px_per_beat;
+                let new = (old * tz.exp()).clamp(30.0, 400.0);
+                roll.px_per_beat = new;
+                if new != old {
+                    if let (Some(cv), Some(p)) = (roll.canvas_rect, hover) {
+                        // Key strip 58 px — the router-side mirror of
+                        // roll_inner's grid origin (v38 velocity-trim idiom).
+                        let dx = (p.x - cv.min.x - 58.0) as f64;
+                        let t = roll.scroll_sec + dx / (old as f64 / sec_per_beat);
+                        roll.scroll_sec = (t - dx / (new as f64 / sec_per_beat)).max(0.0);
+                    }
+                }
             }
             if rz != 0.0 {
-                roll.row_h = (roll.row_h * rz.exp()).clamp(6.0, 22.0);
+                // v305: POINTER-ANCHORED row zoom — the row under the
+                // cursor stays put. roll_inner's row law: row n's BOTTOM
+                // sits at B + s - n*r (B = canvas.max.y - 10 scrollbar
+                // band), so the continuous row under the pointer is
+                // (B + s - y)/r; keeping it fixed gives s' = (y - B) +
+                // n_cont*r'. The clamp bound mirrors roll_inner's v_max
+                // so the anchor holds to the true edge.
+                let old = roll.row_h;
+                let new = (old * rz.exp()).clamp(6.0, 22.0);
+                roll.row_h = new;
+                if new != old {
+                    if let (Some(cv), Some(p)) = (roll.canvas_rect, hover) {
+                        let b = cv.max.y - 10.0;
+                        let n_cont = (b + roll.vscroll_px - p.y) / old;
+                        let s = (p.y - b) + n_cont * new;
+                        let view_h = (cv.height() - 10.0).max(40.0);
+                        let v_max = (128.0 * new - view_h).max(0.0);
+                        roll.vscroll_px = s.clamp(0.0, v_max);
+                    }
+                }
             }
         }
         if wheel_dx != 0.0 {
@@ -97977,6 +98016,243 @@ mod tests {
         assert!(
             !flat.contains("clamp(MIN_W,"),
             "the tool-floor-only clamp is gone (builder floor now leads)"
+        );
+    }
+
+    /// v305 AC1+AC2 (card t_2f922cf4): Ctrl+wheel time zoom is
+    /// pointer-anchored — the time under the cursor moves <1 px per
+    /// notch until the ppb clamp, and at a clamp scroll does not drift.
+    /// Real MouseWheel events through frame() (the v08/v38 roll-wheel
+    /// idiom); the invariant reads live state through roll_inner's
+    /// documented x_of/sec_at mapping (dx = 600 px, the pointer never
+    /// moves between frames).
+    #[test]
+    fn v305_roll_ctrl_wheel_zoom_stays_pointer_anchored() {
+        let mut app = headless_app("v305zoom");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let canvas = open_roll_headless(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.px_per_beat = 160.0;
+            r.scroll_sec = 4.0;
+            r.vscroll_px = 0.0;
+            // Content headroom: no scrollbar boundary interferes.
+            r.pat.len_ticks = 15360; // 32 beats
+        }
+        frame(&mut app, &ctx, vec![]);
+        // Pointer 600 px into the grid (key strip 58 px — roll_inner mirror).
+        let p = egui::pos2(canvas.min.x + 58.0 + 600.0, canvas.center().y);
+        frame(&mut app, &ctx, vec![moved(p)]);
+        let pps_of = |r: &PianoRoll| r.px_per_beat as f64 / (60.0 / r.pat.bpm.max(20) as f64);
+        let time_at = |app: &App| {
+            let r = app.piano_roll.as_ref().unwrap();
+            r.scroll_sec + 600.0 / pps_of(r)
+        };
+        let t0 = time_at(&app);
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let wheel = |dy: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: ctrl,
+        };
+        // AC1: four notches IN, one frame each — per-notch drift <1 px,
+        // and the anchor must actually REPOSITION scroll_sec (the old
+        // left-edge code froze it at 4.0 — anti-vacuity).
+        let mut s_prev = app.piano_roll.as_ref().unwrap().scroll_sec;
+        assert_eq!(s_prev, 4.0, "baseline scroll survives the paint frames");
+        for i in 0..4 {
+            frame(&mut app, &ctx, vec![wheel(1.0)]);
+            let r = app.piano_roll.as_ref().unwrap();
+            let ppb = r.px_per_beat;
+            assert!(ppb > 160.0, "notch {i} did not zoom in (ppb {ppb})");
+            let drift_px = ((time_at(&app) - t0) * pps_of(r)).abs();
+            assert!(
+                drift_px < 1.0,
+                "notch {i}: the time under the pointer moved {drift_px:.3} px"
+            );
+            assert_ne!(
+                r.scroll_sec, s_prev,
+                "notch {i}: the anchor never repositioned scroll_sec"
+            );
+            s_prev = r.scroll_sec;
+        }
+        // Drive to the 400 clamp; AT the clamp scroll must freeze (AC2).
+        let mut guard_in = 0;
+        while app.piano_roll.as_ref().unwrap().px_per_beat < 399.999 && guard_in < 60 {
+            frame(&mut app, &ctx, vec![wheel(1.0)]);
+            guard_in += 1;
+        }
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(
+            r.px_per_beat, 400.0,
+            "reached the top clamp (got {})",
+            r.px_per_beat
+        );
+        let s_top = r.scroll_sec;
+        frame(&mut app, &ctx, vec![wheel(1.0)]);
+        frame(&mut app, &ctx, vec![wheel(1.0)]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.px_per_beat, 400.0, "still clamped");
+        assert_eq!(r.scroll_sec, s_top, "top clamp: scroll drifted");
+        // Zoom OUT to the 30 clamp (scroll may ride onto the 0 content
+        // boundary on the way — that is the pre-existing edge, plain-wheel
+        // scroll clamps the same way), then the clamp itself must be silent.
+        let mut guard_out = 0;
+        while app.piano_roll.as_ref().unwrap().px_per_beat > 30.0001 && guard_out < 80 {
+            frame(&mut app, &ctx, vec![wheel(-1.0)]);
+            guard_out += 1;
+        }
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(
+            r.px_per_beat, 30.0,
+            "reached the bottom clamp (got {})",
+            r.px_per_beat
+        );
+        let s_bot = r.scroll_sec;
+        frame(&mut app, &ctx, vec![wheel(-1.0)]);
+        frame(&mut app, &ctx, vec![wheel(-1.0)]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.px_per_beat, 30.0, "still clamped");
+        assert_eq!(r.scroll_sec, s_bot, "bottom clamp: scroll drifted");
+    }
+
+    /// v305 AC1+AC2 (card t_2f922cf4): Alt+wheel row zoom is
+    /// pointer-anchored — the continuous pitch row under the cursor (and
+    /// the discrete painted row) survive every notch until the row_h
+    /// clamp; at a clamp vscroll does not drift. The (vscroll, pointer)
+    /// geometry is SOLVED from the measured canvas so the anchor stays
+    /// interior at BOTH clamps: s'(r) = -d + n_cont*r is linear in r, so
+    /// interior at the endpoints {6, 12, 22} means interior across the
+    /// whole sweep — no conditional asserts.
+    #[test]
+    fn v305_roll_alt_wheel_row_zoom_stays_pointer_anchored() {
+        let mut app = headless_app("v305rowzoom");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let canvas = open_roll_headless(&mut app, &ctx);
+        let b = canvas.max.y - 10.0; // roll_inner's B (scrollbar band)
+        let view_h = (canvas.height() - 10.0).max(40.0);
+        let v_max6 = (128.0 * 6.0 - view_h).max(0.0);
+        let v_max22 = (128.0 * 22.0 - view_h).max(0.0);
+        assert!(
+            v_max6 > 60.0,
+            "test geometry needs scroll range at row_h 6 (got {v_max6})"
+        );
+        // s0 = starting vscroll; the pointer sits d px above the grid
+        // bottom. n_cont = (s0 + d)/12 and s'(6) = (s0 - d)/2 — pick d
+        // so the low-clamp anchor lands at 35% of v_max6, then VERIFY
+        // the top-clamp anchor stays interior too.
+        let s0 = 600.0f32;
+        let d = s0 - 2.0 * (0.35 * v_max6);
+        let n_cont = (s0 + d) / 12.0;
+        let s22 = -d + n_cont * 22.0;
+        assert!(
+            d > 20.0 && d < canvas.height() - 20.0,
+            "pointer inside the canvas (d {d}, h {})",
+            canvas.height()
+        );
+        assert!(
+            s22 > 0.0 && s22 < 0.9 * v_max22,
+            "top-clamp anchor interior (s22 {s22}, v_max22 {v_max22})"
+        );
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.px_per_beat = 160.0;
+            r.scroll_sec = 4.0;
+            r.row_h = 12.0;
+            r.vscroll_px = s0;
+        }
+        frame(&mut app, &ctx, vec![]);
+        let p = egui::pos2(canvas.center().x, b - d);
+        frame(&mut app, &ctx, vec![moved(p)]);
+        // roll_inner's exact row_at inverse + the continuous anchor.
+        let inv = |app: &App| {
+            let r = app.piano_roll.as_ref().unwrap();
+            let n = (b + r.vscroll_px - p.y) / r.row_h;
+            let row = ((((b + r.vscroll_px - p.y - r.row_h) / r.row_h).ceil()) as i32).clamp(0, 127);
+            (n, row)
+        };
+        let (n0, row0) = inv(&app);
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let wheel = |dy: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: alt,
+        };
+        let rh0 = app.piano_roll.as_ref().unwrap().row_h;
+        for &(dy, label) in &[
+            (1.0f32, "in1"),
+            (1.0, "in2"),
+            (1.0, "in3"),
+            (-1.0, "out1"),
+            (-1.0, "out2"),
+        ] {
+            frame(&mut app, &ctx, vec![wheel(dy)]);
+            let r = app.piano_roll.as_ref().unwrap();
+            let (n1, row1) = inv(&app);
+            assert!(
+                (n1 - n0).abs() < 0.01,
+                "{label}: continuous row drifted {:.3} -> {:.3}",
+                n0,
+                n1
+            );
+            assert_eq!(row0, row1, "{label}: the painted row under the cursor changed");
+            let v_max = (128.0 * r.row_h - view_h).max(0.0);
+            assert!(
+                r.vscroll_px > 0.0 && r.vscroll_px < v_max,
+                "{label}: vscroll {} left the interior (v_max {v_max})",
+                r.vscroll_px
+            );
+        }
+        assert!(
+            (app.piano_roll.as_ref().unwrap().row_h - rh0).abs() > 1.0,
+            "row_h actually zoomed across the sweep"
+        );
+        // Top clamp 22: drive up, then notches must not drift vscroll (AC2).
+        let mut guard = 0;
+        while app.piano_roll.as_ref().unwrap().row_h < 21.999 && guard < 40 {
+            frame(&mut app, &ctx, vec![wheel(1.0)]);
+            guard += 1;
+        }
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.row_h, 22.0, "reached the top row clamp (got {})", r.row_h);
+        let s_top = r.vscroll_px;
+        frame(&mut app, &ctx, vec![wheel(1.0)]);
+        frame(&mut app, &ctx, vec![wheel(1.0)]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.row_h, 22.0, "still clamped");
+        assert_eq!(r.vscroll_px, s_top, "top clamp: vscroll drifted");
+        // Bottom clamp 6 likewise.
+        let mut guard = 0;
+        while app.piano_roll.as_ref().unwrap().row_h > 6.0001 && guard < 60 {
+            frame(&mut app, &ctx, vec![wheel(-1.0)]);
+            guard += 1;
+        }
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(
+            r.row_h, 6.0,
+            "reached the bottom row clamp (got {})",
+            r.row_h
+        );
+        let s_bot = r.vscroll_px;
+        frame(&mut app, &ctx, vec![wheel(-1.0)]);
+        frame(&mut app, &ctx, vec![wheel(-1.0)]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.row_h, 6.0, "still clamped");
+        assert_eq!(r.vscroll_px, s_bot, "bottom clamp: vscroll drifted");
+        // The anchor was REAL, not a no-op: vscroll was repositioned.
+        assert!(
+            (s_bot - s0).abs() > 1.0,
+            "vscroll repositioned by the anchor ({s0} -> {s_bot})"
         );
     }
 }
