@@ -34994,6 +34994,29 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // matter what add_sized asks for — inside a 6-row strip the floor
     // alone overflows the 96pt strip. Lower the floor to the row.
     ui.spacing_mut().interact_size.y = row_h;
+    // v312 (card t_171f4c92): a theme's spacing.button_padding.y (2..=3) makes
+    // every strip button taller than its row_h cell, so the 6-row stack
+    // overflows the clip-fenced strip rect and the whole tail row (synth chip /
+    // Route / SC / +) vanishes at the 96pt floor. Pin the vertical padding to
+    // the built-in value (1.0, egui default) like interact_size above; the
+    // horizontal padding (theme-owned) is untouched, popups are separate Uis.
+    ui.spacing_mut().button_padding.y = ui.spacing().button_padding.y.min(1.0);
+    // v312: same class, text axis — egui's Slider thickness is the BODY row
+    // height at_least interact_size.y, so a theme text.scale > 1 (minimal =
+    // 1.05) grows every level row past row_h. Fit Body/Button/Monospace to the row INSIDE the
+    // strip only; when it already fits (built-in, scale <= 1) this is a no-op.
+    for st in [
+        egui::TextStyle::Body,
+        egui::TextStyle::Button,
+        egui::TextStyle::Monospace,
+    ] {
+        let bh = ui.text_style_height(&st);
+        if bh > row_h + 0.01 {
+            if let Some(f) = ui.style_mut().text_styles.get_mut(&st) {
+                f.size *= (row_h / bh).min(0.99);
+            }
+        }
+    }
 
     // --- R1: identity + record + monitoring ---
     ui.horizontal(|ui| {
@@ -91744,6 +91767,73 @@ mod tests {
             !texts.iter().any(|t| t.contains("\u{2026} more")),
             "the fold control is retired"
         );
+    }
+
+    /// v312 (card t_171f4c92): the REAL docked strip at the 96pt floor under
+    /// a theme that sets spacing.button_padding (y 2 and 3) keeps its whole
+    /// tail row - synth chip, Route, SC, "+" - INSIDE the strip clip fence.
+    /// The v218 presence pin only proved the galleys paint; this one reads
+    /// each galley's own clip_rect (the strip fence) and demands the
+    /// painted bounds lie wholly inside it (a clipped sliver fails).
+    #[test]
+    fn v312_strip_tail_row_inside_fence_under_button_padding() {
+        const PAD2: &str = r#"{"slooper-theme":1,"name":"Pad2","base":"dark","spacing":{"button_padding":[2,2]}}"#;
+        const PAD3: &str = r#"{"slooper-theme":1,"name":"Pad3","base":"dark","spacing":{"button_padding":[3,3]}}"#;
+        let (dir, saved) = theme_sandbox_files(
+            "v312",
+            &[
+                ("pad2.theme.jsonc", PAD2),
+                ("pad3.theme.jsonc", PAD3),
+                // text.scale 1.05 alone ALSO overflowed (Slider thickness /
+                // Button height ride the Body/Button font height).
+                ("sc105.theme.jsonc", r#"{"slooper-theme":1,"name":"Sc105","base":"dark","text":{"scale":1.05}}"#),
+                ("sp44.theme.jsonc", r#"{"slooper-theme":1,"name":"Sp44","base":"dark","spacing":{"item_spacing":[4,4]}}"#),
+            ],
+        );
+        for theme in ["", "pad2", "pad3", "sc105", "sp44", "minimal"] {
+            let mut app = headless_app("v312tail");
+            app.drain_events();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            app.ui_theme = theme.to_string();
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            for _ in 0..4 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            if !theme.is_empty() {
+                assert_eq!(crate::theme::active_id().as_deref(), Some(theme));
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let shapes = std::mem::take(&mut out.shapes);
+            out.textures_delta.clear();
+            for needle in ["Route", "SC", "+"] {
+                let hit = shapes.iter().find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some((cs.clip_rect, cs.shape.visual_bounding_rect()))
+                    }
+                    _ => None,
+                });
+                let (clip, r) = hit.unwrap_or_else(|| {
+                    panic!("theme {theme:?}: {needle:?} must paint on the docked strip")
+                });
+                assert!(
+                    clip.expand(0.5).contains_rect(r),
+                    "theme {theme:?}: {needle:?} galley {r:?} is clipped by the strip fence {clip:?}"
+                );
+            }
+        }
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
     }
 
     /// The chain-slot list can never reach the v30 silent-drop: loaded
