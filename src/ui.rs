@@ -92103,12 +92103,7 @@ mod tests {
         // them BEFORE planting, or the worker can walk the folder AFTER
         // the plant and index the file before the pin's first assert (the
         // old synchronous tick could not race; the async lane can).
-        for _ in 0..120 {
-            if app.rack_index_jobs.is_empty() {
-                break;
-            }
-            frame(&mut app, &ctx, vec![]);
-        }
+        v316_pump_until(&mut app, &ctx, 30, |a| a.rack_index_jobs.is_empty());
         assert!(app.rack_index_jobs.is_empty(), "the rig settles first");
         v28_wav(&lib, "extra.wav"); // planted AFTER the rack scan
         let _ke = app.ensure_asset(&lib.join("extra.wav")).unwrap();
@@ -92124,14 +92119,7 @@ mod tests {
         // v286: the scan rides a worker thread — pump to the landing
         // (bounded; the rig is a one-file folder). The start echo is
         // "scanning …", which must not satisfy the needle below.
-        let mut echoed = false;
-        for _ in 0..120 {
-            frame(&mut app, &ctx, vec![]);
-            if app.status.contains("scanned") {
-                echoed = true;
-                break;
-            }
-        }
+        let echoed = v316_pump_until(&mut app, &ctx, 30, |a| a.status.contains("scanned"));
         assert!(echoed, "the scan echoes: {:?}", app.status);
         assert!(
             !galley_centers(&mut app, &ctx, "project assets \u{b7} empty", true).is_empty(),
@@ -92167,15 +92155,26 @@ mod tests {
         // v286: the index rides a worker thread — the echo AND the
         // un-pin land with it (bounded pump; a one-file folder). The
         // start echo is "rack: indexing …", not the landing needle.
-        let mut echoed = false;
-        for _ in 0..120 {
-            frame(&mut app, &ctx, vec![]);
-            if app.status.contains("added folder") {
-                echoed = true;
-                break;
-            }
-        }
-        assert!(echoed, "drop echoes on landing: {:?}", app.status);
+        // v316: wait on the LANDED STATE, not on the status string. The
+        // drop job's "added folder" echo and rack[0]'s seed Live-scan echo
+        // ("rack updated · …") can land in ONE poll when a loaded runner
+        // deschedules the frame thread; the Live job is processed second
+        // and overwrites the status before the pin looks (CI Linux lane,
+        // PR #314 run 1). The echo contract itself is pinned by the gated
+        // v286_dropped_folder_indexes_off_thread_and_echoes; THIS pin's
+        // contract is the un-pin that lands with the index.
+        let lib_s = lib.to_string_lossy().into_owned();
+        let landed = v316_pump_until(&mut app, &ctx, 30, |a| {
+            a.rack.get(1).is_some_and(|f| f.files.len() == 1)
+                && !a.rack_index_jobs.iter().any(|j| j.path == lib_s)
+        });
+        assert!(landed, "the drop's index lands: {:?}", app.status);
+        assert!(
+            app.status.contains("added folder") || app.status.contains("rack updated"),
+            "a landing echo was set (never left at the start echo): {:?}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![]);
         assert!(
             !galley_centers(&mut app, &ctx, "project assets \u{b7} empty", true).is_empty(),
             "the indexed folder's path un-pins the asset"
@@ -92320,6 +92319,30 @@ mod tests {
         assert_eq!(mcp.matches(concat!("rack_index_start", "(")).count(), 2);
     }
 
+    /// v316 (card t_f19e15eb): pump frames until `done` holds, bounded by
+    /// WALL-CLOCK (not a frame count). Worker-lane pins used to wait
+    /// `for _ in 0..120 { frame(..) }` — a frame budget. Rack row culling
+    /// makes frames MUCH cheaper, so 120 frames now span less wall time than
+    /// a worker walk needs on a slow runner (CI windows-native lane failed
+    /// v286 + both v316 pins exactly this way). Between unsatisfied frames
+    /// the pump yields briefly so the worker can run on busy boxes.
+    fn v316_pump_until(
+        app: &mut App,
+        ctx: &egui::Context,
+        secs: u64,
+        mut done: impl FnMut(&App) -> bool,
+    ) -> bool {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < secs {
+            frame(app, ctx, vec![]);
+            if done(app) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    }
+
     // ================= v286 (card t_8fc836c2) =================
     // The rack-folder freeze: a 16k-file import used to walk the tree
     // inline on the UI thread (and `assets.list` walked it AGAIN per
@@ -92401,14 +92424,7 @@ mod tests {
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(1, std::sync::atomic::Ordering::Relaxed);
         let batch = crate::assets::RACK_SCAN_BATCH;
-        let mut got = false;
-        for _ in 0..120 {
-            frame(&mut app, &ctx, vec![]);
-            if app.rack[fi].files.len() >= batch {
-                got = true;
-                break;
-            }
-        }
+        let got = v316_pump_until(&mut app, &ctx, 30, |a| a.rack[fi].files.len() >= batch);
         assert!(got, "the first batch must land while the index flies");
         assert_eq!(
             app.rack[fi].files.len(),
@@ -92426,14 +92442,7 @@ mod tests {
 
         // ── release the rest: full install + the historic echo ──
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
-        let mut landed = false;
-        for _ in 0..120 {
-            frame(&mut app, &ctx, vec![]);
-            if app.status.contains("added folder") {
-                landed = true;
-                break;
-            }
-        }
+        let landed = v316_pump_until(&mut app, &ctx, 30, |a| a.status.contains("added folder"));
         assert!(landed, "the index must complete + echo: {:?}", app.status);
         assert_eq!(app.rack[fi].files.len(), 2048, "the full listing lands");
         assert!(app.rack[fi].err.is_none());
@@ -92495,14 +92504,7 @@ mod tests {
         }
         assert!(app.rack[fi].files.is_empty(), "frames drain, nothing lands");
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
-        let mut landed = false;
-        for _ in 0..120 {
-            frame(&mut app, &ctx, vec![]);
-            if app.status.contains("added folder") {
-                landed = true;
-                break;
-            }
-        }
+        let landed = v316_pump_until(&mut app, &ctx, 30, |a| a.status.contains("added folder"));
         assert!(landed, "the drop echoes on landing: {:?}", app.status);
         assert_eq!(app.rack[fi].files.len(), 300, "the full listing lands");
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -92548,6 +92550,13 @@ mod tests {
         let fi = app.rack.len() - 1;
         let lib_str = lib.to_string_lossy().into_owned();
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Deterministic progressive fill: park the worker after TWO batches,
+        // observe the partial listing, then release the rest.
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(2, std::sync::atomic::Ordering::Relaxed);
+        let two = 2 * crate::assets::RACK_SCAN_BATCH;
+        let mut partial_seen = v316_pump_until(&mut app, &ctx, 30, |a| a.rack[fi].files.len() >= two);
+        assert!(partial_seen, "the first two batches land while the worker is parked");
+        assert_eq!(app.rack[fi].files.len(), two, "permits park the worker after two batches");
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
 
         let mut painted_max = 0u64;
@@ -92555,8 +92564,13 @@ mod tests {
         let mut worst_frame = 0f64;
         let mut partials = Vec::new();
         let mut landed = false;
-        let frames = 200;
-        for n in 0..frames {
+        // Wall-clock bounded (NOT a frame count): culling makes frames cheap,
+        // so a count budget can be shorter than the worker walk on a slow
+        // runner (the CI windows lane lost exactly this race).
+        let t_start = std::time::Instant::now();
+        let mut n = 0usize;
+        while t_start.elapsed().as_secs() < 60 {
+            n += 1;
             let (p0, c0) = (
                 RACK_ROWS_PAINTED.load(std::sync::atomic::Ordering::Relaxed),
                 RACK_ROWS_CULLED.load(std::sync::atomic::Ordering::Relaxed),
@@ -92581,6 +92595,7 @@ mod tests {
                 landed = true;
                 break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let _ = std::fs::remove_dir_all(&lib);
         assert!(landed, "the index must land complete: {:?}", app.status);
@@ -92597,10 +92612,8 @@ mod tests {
                 .any(|j| j.path == lib_str && j.kind == crate::assets::IndexKind::Scan),
             "the scan job left the table"
         );
-        assert!(
-            !partials.is_empty(),
-            "the rack filled PROGRESSIVELY (no partial listings observed in {frames} frames)"
-        );
+        partial_seen &= !partials.is_empty() || app.rack[fi].files.len() == const_n;
+        assert!(partial_seen, "the rack filled PROGRESSIVELY (frames: {n})");
         assert!(
             culled_total > const_n as u64,
             "rows outside the viewport must be culled, not built (painted_total={painted_max}, culled={culled_total})"
@@ -92656,7 +92669,12 @@ mod tests {
         }
         let _ = structured(&mut app, "assets.import", json!({"path": lib}));
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
-        for _ in 0..20 {
+        let fi = app.rack.len() - 1;
+        let landed = v316_pump_until(&mut app, &ctx, 60, |a| {
+            a.rack[fi].files.len() == n && a.status.contains("added folder")
+        });
+        assert!(landed, "the 2000-file index lands before the extent is measured");
+        for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
         let folder = app.rack[app.rack.len() - 1].path.clone();
@@ -92710,12 +92728,7 @@ mod tests {
         app.rack_rescan(0); // the sync home still serves test setup
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        for _ in 0..120 {
-            if app.rack_index_jobs.is_empty() {
-                break;
-            }
-            frame(&mut app, &ctx, vec![]);
-        }
+        v316_pump_until(&mut app, &ctx, 30, |a| a.rack_index_jobs.is_empty());
         assert!(app.rack_index_jobs.is_empty(), "the rig settles first");
         assert_eq!(app.rack[0].files.len(), 300);
         crate::assets::RACK_WORKER_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -92725,12 +92738,7 @@ mod tests {
 
     fn v288_release(app: &mut App, ctx: &egui::Context) {
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
-        for _ in 0..240 {
-            frame(app, ctx, vec![]);
-            if app.rack_index_jobs.is_empty() {
-                break;
-            }
-        }
+        v316_pump_until(app, ctx, 30, |a| a.rack_index_jobs.is_empty());
         assert!(app.rack_index_jobs.is_empty(), "the index landed");
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
     }
