@@ -506,14 +506,14 @@ No arguments.
 ### midi.* — MIDI pattern assets (piano-roll data)
 
 #### `midi.get`
-*read.* Read a MIDI pattern asset: bpm, length, and its notes {note, vel, start, len, ch, press} (start/len in ticks, PPQ 480). Read-only.
+*read.* Read a MIDI pattern asset: bpm, length, and its notes {note, vel, start, len, ch, press} (start/len in ticks; the reply carries the numeric `ppq`, 480). Read-only.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `asset` | integer | yes | 0-based rack id of a MIDI pattern asset; min 0 |
 
 #### `midi.note.set`
-*write.* Add/overwrite ONE note (pitch+start is the key) in a pattern asset and commit through the piano roll's in-place seam (.mid save + engine pattern table) — every clip already pointing at the asset plays the update. Same-pitch notes never overlap (a .mid cannot hold that): the note that starts later wins, an earlier same-pitch note running past its start is TRIMMED to end there, and the ack reports trimmed/replaced.
+*write.* Add/overwrite ONE note (pitch+start is the key) in a pattern asset and commit through the piano roll's in-place seam (.mid save + engine pattern table) — every clip already pointing at the asset plays the update. Same-pitch notes never overlap (a .mid cannot hold that): the note that starts later wins, an earlier same-pitch note running past its start is TRIMMED to end there, and the ack reports trimmed/replaced. A note past the pattern end GROWS it (whole bars; ack carries len_ticks_before/len_ticks_after, status names the growth); growth beyond 64 bars is refused out_of_range.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
