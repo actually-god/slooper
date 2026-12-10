@@ -8,7 +8,7 @@ key map, drum kits, MIDI patterns, the transport (play / stop / seek / tempo)
 and project save / load, plus live backend health (xruns / DSP load). It is
 off by default — no socket is opened until you tick it in Settings.
 
-The registry today exposes **65 tools**; every one is documented below,
+The registry today exposes **68 tools**; every one is documented below,
 generated from the live registry itself.
 
 ## Enable it
@@ -273,7 +273,7 @@ No arguments.
 | `track` | integer | yes | 0-based track index |
 
 #### `chain.pick`
-*write, not idempotent.* Append an effect to a track's chain — the exact “+ effect” / “+ VST plugin” combo code path. `plugin` is an id or exact name from chain.catalog. Scripts ack status=“added”; plugins ack status=“loading” (async probe on the plugin thread — poll chain.list until status=“ready”). Optional `slot` relocates the new row (insert semantics). Instruments are refused — they bind via ♪. A plugin needle starts the plugin scan itself when none has run; while it is still in flight the answer is the retryable `busy` (never `not_found`) — retry in a few seconds.
+*write, not idempotent.* Append an effect to a track's chain — the exact “+ effect” / “+ VST plugin” combo code path. `plugin` is an id or exact name from chain.catalog. Scripts ack status=“added”; plugins ack status=“loading” (async probe on the plugin thread — poll chain.list until status=“ready”). Optional `slot` relocates the new row (insert semantics). Instruments are refused — they bind via `instrument.bind` (the ♪ picker's seam). A plugin needle starts the plugin scan itself when none has run; while it is still in flight the answer is the retryable `busy` (never `not_found`) — retry in a few seconds.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
@@ -287,6 +287,32 @@ No arguments.
 | argument | type | required | notes |
 | --- | --- | --- | --- |
 | `slot` | integer | yes | slot index from chain.list |
+| `track` | integer | yes | 0-based track index |
+
+### instrument.* — binding instruments (♪)
+
+Binding a synth or plugin instrument to a track was GUI-only until v315 (the "♪" combo on the track header / mixer strip). These tools are that combo's own code path (`set_track_synth_stem_opt`: stem → rebuild → engine `SetTrackSynth` → persist → status echo), so agents can instantiate synths/VSTi on a fresh project without fixture smuggling. An agent call never opens the plugin's editor window (`windows.*` owns window state); the picker's own click does.
+
+#### `instrument.list`
+*read.* The ♪ picker as data: every bindable instrument (bundled script synths: `id` = stem; scanned plugin instruments: `id` = file path, plus `bind` = the exact stem string, e.g. `vst3:/path/x.vst3`) and each track's current binding (`binding`, `kind` none|script|plugin|default, `name`, `status` none|loading|ready|failed, `live`, `native`). Optional `track` narrows the binding rows to one track. The first call starts the plugin scan itself (no window needed); `scanning`/`scanned`/`count`/`scan_note` report the true scan state — poll until `scanned=true`. Read-only.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `track` | integer | no | optional 0-based track index (narrows `tracks` to that row) |
+
+#### `instrument.bind`
+*write, idempotent.* Bind an instrument to a track — the ♪ picker's own click path. `instrument` is a script synth stem (piano, sampler, drums, …), a scanned plugin instrument's file path or exact name, or the exact `bind` string from `instrument.list`. Script synths ack `status:"bound"` with the observed live instance row; hosted plugins ack `status:"loading"` (async load on the plugin thread — poll `instrument.list` until the track's status is `"ready"`, or `"failed"`: the binding persists either way, exactly like the GUI picker). Effects and non-instrument plugins are refused `wrong_kind` (they go on `chain.pick`); a re-bind of the already-active instrument acks `status:"already_bound"` and changes nothing (a re-bind would reset the synth's parameters). A plugin needle starts the plugin scan itself when none has run; while it is still in flight the answer is the retryable `busy`.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `track` | integer | yes | 0-based track index |
+| `instrument` | string | yes | script stem, plugin path/name, or `bind` string from instrument.list |
+
+#### `instrument.unbind`
+*write, destructive, idempotent.* Unbind a track's instrument — the picker's "piano — default" row: the track returns to the default (a MIDI-carrying track plays through its own default piano instance; a track with no MIDI clips holds no instance). A hosted plugin instance is held and reaped on the UI thread exactly as the GUI path does; an in-flight plugin load is superseded. Acks the observed post-state plus the pre-state under `was`; an already-unbound track acks `status:"already_unbound"`.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
 | `track` | integer | yes | 0-based track index |
 
 ### assets.* — the asset rack
