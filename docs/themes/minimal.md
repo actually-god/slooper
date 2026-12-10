@@ -1,0 +1,76 @@
+# The `minimal` theme — declutter ledger
+
+`minimal` is the bundled example theme (v307, THEME-4). It is a plain theme
+file — [`themes/minimal.theme.jsonc`](../../themes/minimal.theme.jsonc) —
+written only with the public hooks in
+[`themes/theme_schema.jsonc`](../../themes/theme_schema.jsonc); the app has
+no `minimal`-specific code (a pin proves it). Select it in **Settings ▸ GUI ▸
+ui theme**, with Ctrl+K `ui theme: minimal`, or over MCP
+(`settings.set ui_theme minimal`). Choosing **built-in** restores the baked-in
+look exactly (pinned: `v307_minimal_deselect_restores_builtin_look`).
+
+Nothing is removed from the app. The theme changes **tone, density and the
+default visibility** of secondary chrome; every folded element keeps a path
+that still reaches its function. The pins `v307_ledger_matches_theme_surfaces`
+and `v307_ledger_paths_reachable` walk the tables below against the real UI.
+
+## Surface ledger
+
+Every surface the theme folds (`surfaces` block). Each row: the hook, what it
+hides, and the alternate path that still reaches it.
+
+| surface | hidden / folded element | alternate path (still reaches it) |
+|---|---|---|
+| `topbar.tier` | the top bar's inline grid / REC cluster (forced to the *fold* tier at any width) | the **More…** hub carries the same controls through the same render functions |
+| `topbar.version_row` | the small `v…` line under the project name | Settings footer row `version: v… · build …` |
+| `topbar.applied_label` | the `applied: N in / M out` I/O suffix | the status strip's live idle summary |
+| `settings.dev_chain_row` | the secondary footer row `dev chain: …` (internal build stamp) | the primary footer row `version: v… · build …` (release version) |
+| `hints.inline` | the parenthetical hints `(off: 1 sample)` and `(drag the ruler handles)` | the snap toggle and the loop handles themselves; the status strip echoes the state |
+| `mixer.strip_readout` | the strip's `0c/1L` clip / lane counter | the strip's `+` / `−` lane buttons (the status line names the lane count); the arrangement's own lane rows |
+| `roll.zoom_buttons` | the piano roll's `−` / `+` zoom buttons | Ctrl+wheel (pointer-anchored) and the `zoom time` slider |
+| `fx.preset_label` | the plugin editor's `user preset` caption | the preset combo's own text plus the Load / Save / Delete buttons and their hovers |
+
+Window suggestions (`suggest.windows`: `show_midi`, `show_binds`,
+`show_drums` → off) are a *starting point only*: they run through the normal
+toggles when you press **Settings ▸ apply theme windows** and never move a
+panel by themselves. Every window stays one click away in **Windows**.
+
+## Restyled (paint-only, nothing hidden)
+
+| area | change | token |
+|---|---|---|
+| palette | one accent (`#8fb8ff`); state tones desaturated into the same calm family | `chrome.*` |
+| separators / borders | quieter hairlines; no widget outlines | `chrome.sep`, `chrome.sep_soft`, `chrome.edge`, `visuals.separator`, `visuals.window_stroke`, `visuals.widget_stroke` |
+| buttons | flat until hovered | `visuals.button_frame` |
+| surfaces | calm neutrals, softer corners | `visuals.panel_fill`, `visuals.window_fill`, `visuals.*_corner_radius` |
+| rhythm | one 4-px scale: gaps 4 / 8 / 16 | `spacing.*` |
+| type | one notch larger, quieter hierarchy | `text.scale` |
+| motion | shorter fades | `animation_time` |
+
+Contrast (law 8): every tone clears 3:1 against the panel *and* window
+surfaces; the measured ratios are in the theme file's header and re-computed
+by `v307_minimal_tones_clear_the_floor`.
+
+## Census
+
+Measured by a headless widget census on one project state at 1440×853
+(snap off, loop on, 4 tracks, stock `chorus` editor open; **controls** =
+painted non-empty text galleys, **separators** = painted line segments), the
+built-in UI vs `minimal`. `v307_minimal_census_reduction_every_surface`
+re-measures it and fails if a surface does not shrink (and, on Linux, if these
+numbers drift).
+
+| surface | built-in (controls / separators) | minimal (controls / separators) |
+|---|---|---|
+| arrangement + topbar | 22 / 4 | 15 / 4 |
+| mixer | 103 / 103 | 96 / 88 |
+| plugin editor | 24 / 4 | 21 / 4 |
+| piano roll (config rows) | 35 / 72 | 31 / 69 |
+
+## Writing your own
+
+Copy `minimal.theme.jsonc` from your themes folder (the app keeps a reference
+copy next to `theme_schema.jsonc`), rename it `<your-id>.theme.jsonc`, change a
+few lines, then **Settings ▸ GUI ▸ reload themes**. Edits to the reference
+copy itself change nothing — `minimal` always loads from the copy embedded in
+the binary.
