@@ -178,6 +178,198 @@ fn run(prog: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+// ---- v322 (card t_f69fcfb4): honest I/O health --------------------------------
+//
+// The hidden-clients filter above is CORRECT for users who switched a card
+// off on purpose — but on a host whose cards are ALL `off` (a stale
+// WirePlumber `default-profile` asking for a profile the card no longer
+// offers) it silently leaves exactly the dummy sink, and nothing in the UI
+// ever said so. These helpers make that world visible and recoverable:
+// `disabled_cards` lists the off cards with the best profile to re-enable
+// them on, `io_dummy_only` says when the visible ports are a null sink, and
+// `enable_card` runs the recovery through an INJECTED runner so tests never
+// exec a real `pactl`.
+
+/// One ALSA card whose active profile is `off` — hidden from the pickers by
+/// [`compute_hidden`] — plus the profile the Enable action would switch it
+/// to. `name` is the card's friendly description (`device.description`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisabledCard {
+    pub card: String,
+    pub name: String,
+    pub profile: String,
+}
+
+/// Cards whose `Active Profile` is `off` but that offer at least one usable
+/// profile, each paired with the best one (see [`best_profile`]). Pure: the
+/// captured `pactl list cards` text is the only input.
+pub fn disabled_cards(text: &str) -> Vec<DisabledCard> {
+    let mut out = Vec::new();
+    let mut block = String::new();
+    let mut blocks = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("Card #") && !block.is_empty() {
+            blocks.push(std::mem::take(&mut block));
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    if !block.is_empty() {
+        blocks.push(block);
+    }
+    for block in blocks {
+        let card = match find_key(&block, "device.name") {
+            Some(n) if !n.is_empty() => n,
+            // Older pactl prints the card name as `Name: alsa_card...`
+            // (the form `parse_pactl_cards` reads) — accept both.
+            _ => match find_key(&block, "Name") {
+                Some(n) if !n.is_empty() => n,
+                _ => continue,
+            },
+        };
+        let active = block
+            .lines()
+            .map(|l| l.trim())
+            .find_map(|t| t.strip_prefix("Active Profile: "))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if active != "off" {
+            continue;
+        }
+        let name = find_key(&block, "device.description").unwrap_or_else(|| card.clone());
+        // Profiles: section — `<name>: <desc> (sinks: …, priority: P, available: yes)`
+        let mut best: Option<(String, u32)> = None;
+        let mut in_profiles = false;
+        for line in block.lines() {
+            let t = line.trim();
+            if t == "Profiles:" {
+                in_profiles = true;
+                continue;
+            }
+            if t.starts_with("Active Profile:") {
+                in_profiles = false;
+                continue;
+            }
+            if !in_profiles {
+                continue;
+            }
+            let Some((pname, rest)) = t.split_once(": ") else {
+                continue;
+            };
+            if pname == "off" || !rest.contains("available: yes") {
+                continue;
+            }
+            let prio = rest
+                .split("priority: ")
+                .nth(1)
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let better = match &best {
+                None => true,
+                Some((bp, bpp)) => rank(pname) > rank(bp) || (rank(pname) == rank(bp) && prio > *bpp),
+            };
+            if better {
+                best = Some((pname.to_string(), prio));
+            }
+        }
+        if let Some((profile, _)) = best {
+            out.push(DisabledCard {
+                card,
+                name,
+                profile,
+            });
+        }
+    }
+    out
+}
+
+/// Profile preference for the Enable action (card t_f69fcfb4: "prefer
+/// `pro-audio`/`HiFi`"): pro-audio first, then the HiFi family, then
+/// anything else.
+fn rank(profile: &str) -> u8 {
+    if profile == "pro-audio" {
+        2
+    } else if profile.starts_with("HiFi") {
+        1
+    } else {
+        0
+    }
+}
+
+/// The exact argv the Enable action runs (one testable home — the UI pins
+/// it through [`enable_card`]'s injected runner).
+pub fn enable_argv(card: &str, profile: &str) -> Vec<String> {
+    vec![
+        "set-card-profile".to_string(),
+        card.to_string(),
+        profile.to_string(),
+    ]
+}
+
+/// Real runner: `pactl <argv>`. `Ok` carries the success line, `Err` the
+/// first stderr line (never panics — a missing binary or a refused profile
+/// is an echo, not a crash).
+pub fn run_enable(argv: &[String]) -> Result<String, String> {
+    let out = Command::new("pactl")
+        .args(argv)
+        .output()
+        .map_err(|e| format!("pactl failed to start: {e}"))?;
+    if out.status.success() {
+        Ok(format!("sound card enabled on {}", argv.get(2).map(String::as_str).unwrap_or("?")))
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(format!(
+            "pactl: {}",
+            err.lines().next().unwrap_or("card profile refused").trim()
+        ))
+    }
+}
+
+/// The Enable action with the runner INJECTED (tests record the argv; the
+/// UI passes [`run_enable`]). Returns the runner's verdict verbatim.
+pub fn enable_card(
+    d: &DisabledCard,
+    runner: impl FnOnce(&[String]) -> Result<String, String>,
+) -> Result<String, String> {
+    runner(&enable_argv(&d.card, &d.profile))
+}
+
+/// True for the null/dummy audio clients (`auto_null`, `Dummy-Driver`,
+/// `Dummy Output`, …) — the only ports a fully-disabled host shows.
+pub fn is_dummy_client(client: &str) -> bool {
+    let c = client.to_ascii_lowercase();
+    c == "auto_null" || c.starts_with("dummy") || c.contains("dummy output")
+}
+
+/// The panel's dummy-only verdict: at least one visible port AND every
+/// visible client is a dummy/null client. Pure — the UI feeds it the client
+/// names of [`crate::audio::PortInfo`] lists.
+pub fn io_dummy_only(clients: &[String]) -> bool {
+    !clients.is_empty() && clients.iter().all(|c| is_dummy_client(c))
+}
+
+/// [`disabled_cards`] with the same 2 s cache discipline as the
+/// hidden-clients lookup (one `pactl` spawn per refresh burst, manager
+/// thread only). Unix-only callers; on other platforms this is never
+/// reached (the JACK manager's `send_ports` gates it).
+pub fn disabled_cards_cached() -> Vec<DisabledCard> {
+    use std::time::{Duration, Instant};
+    static CACHE: std::sync::Mutex<Option<(Instant, Vec<DisabledCard>)>> =
+        std::sync::Mutex::new(None);
+    if let Some((t, list)) = CACHE.lock().unwrap().as_ref() {
+        if t.elapsed() < Duration::from_secs(2) {
+            return list.clone();
+        }
+    }
+    let fresh = run("pactl", &["list", "cards"])
+        .map(|t| disabled_cards(&t))
+        .unwrap_or_default();
+    *CACHE.lock().unwrap() = Some((Instant::now(), fresh.clone()));
+    fresh
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +483,137 @@ Card #46
         assert!(hidden.contains("M Series Mic In 1L"));
         assert!(hidden.contains("M Series 0"));
         assert!(!hidden.contains("Easy Effects Sink"));
+    }
+
+    /// v322 (card t_f69fcfb4) AC1: the CAPTURED 2026-12-10 host state —
+    /// every card `off`, the MOTU offering only `off` + `pro-audio` —
+    /// through the panel model: the disabled list carries the MOTU with
+    /// `pro-audio` as the recovery profile, and the dummy-only verdict is
+    /// true for the null sink's clients.
+    #[test]
+    fn v322_disabled_cards_and_dummy_only_from_captured_pactl() {
+        const ALL_OFF: &str = r#"Card #43
+	Properties:
+		device.name = "alsa_card.pci-0000_11_00.1"
+		device.description = "Radeon High Definition Audio Controller"
+	Profiles:
+		off: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+		pro-audio: Pro Audio (sinks: 4, sources: 0, priority: 1, available: yes)
+	Active Profile: off
+
+Card #44
+	Properties:
+		device.name = "alsa_card.usb-MOTU_M2_M2MA08B8XA-00"
+		device.description = "M Series"
+	Profiles:
+		off: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+		pro-audio: Pro Audio (sinks: 1, sources: 1, priority: 1, available: yes)
+	Active Profile: off
+
+Card #45
+	Properties:
+		device.name = "alsa_card.pci-0000_11_00.6"
+		device.description = "Ryzen HD Audio Controller"
+	Profiles:
+		off: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+		pro-audio: Pro Audio (sinks: 2, sources: 1, priority: 1, available: yes)
+	Active Profile: off
+
+Card #46
+	Properties:
+		device.name = "alsa_card.usb-EMEET_EMEET_SmartCam_Nova_4K_A260407000400682-02"
+		device.description = "EMEET SmartCam Nova 4K"
+	Profiles:
+		off: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+		pro-audio: Pro Audio (sinks: 0, sources: 1, priority: 1, available: yes)
+	Active Profile: off
+
+Card #47
+	Properties:
+		device.name = "alsa_card.pci-0000_03_00.1"
+		device.description = "Navi 21/23 HDMI/DP Audio Controller"
+	Profiles:
+		off: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+		pro-audio: Pro Audio (sinks: 6, sources: 0, priority: 1, available: yes)
+	Active Profile: off
+"#;
+        let disabled = disabled_cards(ALL_OFF);
+        assert_eq!(disabled.len(), 5, "every off card with a usable profile is listed");
+        let motu = disabled
+            .iter()
+            .find(|d| d.card == "alsa_card.usb-MOTU_M2_M2MA08B8XA-00")
+            .expect("MOTU listed");
+        assert_eq!(motu.profile, "pro-audio", "the only usable MOTU profile");
+        assert_eq!(motu.name, "M Series", "friendly device.description");
+
+        // The panel model: dummy-only = the visible ports are all null-sink.
+        let clients: Vec<String> = ["auto_null", "auto_null"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(io_dummy_only(&clients), "null-sink-only world is flagged");
+        // A real port among them clears the verdict (negative control half).
+        let mut mixed = clients.clone();
+        mixed.push("Firefox".to_string());
+        assert!(!io_dummy_only(&mixed));
+        assert!(!io_dummy_only(&[]), "no ports is NOT the dummy-only case");
+    }
+
+    /// v322 AC: the Enable action builds exactly
+    /// `pactl set-card-profile <card> pro-audio` through the INJECTED
+    /// runner (tests never exec real pactl), and a runner failure echoes
+    /// its error verbatim instead of panicking.
+    #[test]
+    fn v322_enable_action_builds_pactl_argv_via_injected_runner() {
+        let d = DisabledCard {
+            card: "alsa_card.usb-MOTU_M2_M2MA08B8XA-00".to_string(),
+            name: "M Series".to_string(),
+            profile: "pro-audio".to_string(),
+        };
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        let ok = enable_card(&d, |argv| {
+            seen.push(argv.to_vec());
+            Ok("enabled".into())
+        });
+        assert_eq!(ok.as_deref(), Ok("enabled"));
+        assert_eq!(
+            seen,
+            vec![vec![
+                "set-card-profile".to_string(),
+                "alsa_card.usb-MOTU_M2_M2MA08B8XA-00".to_string(),
+                "pro-audio".to_string()
+            ]],
+            "the exact argv, once"
+        );
+        let err = enable_card(&d, |_| Err("pactl: No such profile".into()));
+        assert_eq!(err, Err("pactl: No such profile".to_string()), "stderr echoes, no panic");
+
+        // HiFi preference: a card offering both picks pro-audio; one
+        // offering only HiFi picks the highest-priority HiFi.
+        const BOTH: &str = r#"Card #1
+	Properties:
+		device.name = "alsa_card.pci-0000_11_00.6"
+		device.description = "Ryzen HD Audio"
+	Profiles:
+		off: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+		HiFi (Line, Mic1): Analog Stereo (sinks: 1, sources: 1, priority: 8400, available: yes)
+		pro-audio: Pro Audio (sinks: 2, sources: 1, priority: 1, available: yes)
+	Active Profile: off
+"#;
+        let both = disabled_cards(BOTH);
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].profile, "pro-audio", "pro-audio outranks HiFi (card preference)");
+    }
+
+    /// v322 AC: dummy-client naming — the three shapes a null/dummy sink
+    /// presents as a JACK client name.
+    #[test]
+    fn v322_dummy_client_names() {
+        assert!(is_dummy_client("auto_null"));
+        assert!(is_dummy_client("Dummy-Driver"));
+        assert!(is_dummy_client("Dummy Output"));
+        assert!(!is_dummy_client("M Series 0"));
+        assert!(!is_dummy_client("Firefox"));
+        assert!(!is_dummy_client("easyeffects_sink"));
     }
 }

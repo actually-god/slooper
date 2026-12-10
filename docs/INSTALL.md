@@ -166,6 +166,10 @@ On launch, slooper prints `JACK client 'slooper' active @ <rate> Hz` and
 shows `JACK ready` in the top bar. If no server is up, you'll see a connection
 error instead — start your server, then relaunch.
 
+If the server is up but INPUTS/OUTPUTS only offer a dummy device, your sound
+cards are switched off at the OS level — see the troubleshooting row
+"INPUTS/OUTPUTS list only a dummy device" in [USAGE.md](USAGE.md).
+
 ## Optional runtime packages
 
 - **rustc** — every effect and synth script, the bundled ones included, is
