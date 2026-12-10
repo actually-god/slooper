@@ -41193,49 +41193,11 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     app.status = crate::theme::echo(&entries);
                 }
             });
-            // THEME-3 (design § 6 Wire item 3): the resolver's per-theme
-            // warnings/errors — shown ONLY when the registry holds diagnostics
-            // (zero added height with no theme: the v302 Windows-fold law).
-            // Open by default (warnings are never silent) and collapsible;
-            // every row owns the hover + click-echo contract, so NO new
-            // coverage_audit exemption row is needed. The short label is
-            // char-capped so it cannot overflow the 410-px panel (v30 trap);
-            // the full file:line:col text rides the hover and the echo.
-            let diag_rows: Vec<(String, crate::theme::Diag)> = crate::theme::registry()
-                .into_iter()
-                .flat_map(|e| {
-                    let id = e.id.clone();
-                    e.diags.into_iter().map(move |d| (id.clone(), d))
-                })
-                .collect();
-            if !diag_rows.is_empty() {
-                egui::CollapsingHeader::new(RichText::new(format!(
-                    "theme issues ({})",
-                    diag_rows.len()
-                )))
-                .default_open(true)
-                .id_salt("theme_diag_list")
-                .show(ui, |ui| {
-                    for (id, d) in &diag_rows {
-                        let full = d.render(id);
-                        let stem = std::path::Path::new(&d.file)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| d.file.clone());
-                        let mut short = format!("{stem}:{}:{} {}", d.line, d.col, d.msg);
-                        if short.chars().count() > 56 {
-                            short = format!("{}…", short.chars().take(55).collect::<String>());
-                        }
-                        if ui
-                            .small_button(RichText::new(short).weak())
-                            .on_hover_text(&full)
-                            .clicked()
-                        {
-                            app.status = full;
-                        }
-                    }
-                });
-            }
+            // v323 (card t_ee4574f7): the per-theme diagnostics list that sat
+            // here (above the latency row) is RETIRED — diagnostics reach the
+            // user through the status echo only (`reload` -> theme::echo,
+            // selecting/hot-reloading a theme -> ThemeState::sync), each naming
+            // `<file>:<line>:<col>: <msg>`. Never relocated into Settings.
             // THEME-3 (design § 3.2 suggest.windows): EXPLICIT apply only —
             // this button runs the SAME setter path as MCP settings.set (the
             // show_* arms of apply_live_setting) and saves config; a theme
@@ -55547,48 +55509,98 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
-    /// v304 (R3): the resolver's diagnostics surface in Settings — header +
-    /// row with file:line:col; a click echoes the full rendered diag. A clean
-    /// registry adds ZERO height (the v302 Windows-fold law).
+    /// v323 (card t_ee4574f7; RETARGETS the v304 error-list pin, law 10): the
+    /// per-theme "theme issues (N)" list is RETIRED from Settings. (a) with
+    /// diagnostics in the registry Settings paints no "theme issues" text and
+    /// no diag row, and the latency row sits at EXACTLY the y it has with a
+    /// clean registry (nothing sits between the theme rows and it any more);
+    /// (b) the diagnostics are not silent: `reload` and selecting the failing
+    /// theme both echo `<file>:<line>:<col>: <msg>` into `app.status`, and a
+    /// valid theme's warning is named on apply.
     #[test]
-    fn v304_theme_settings_error_list() {
-        // Clean registry: no header at all.
+    fn v323_theme_issues_list_gone_status_echo_names_diag() {
+        // Baseline: clean registry -> where the latency row paints.
         let (dir0, saved0) = theme_sandbox_files("errclean", &[("flat.theme.jsonc", T3_FLAT)]);
-        let mut app = headless_app("v304errclean");
+        let mut app = headless_app("v323errclean");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         app.show_settings = true;
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
+        let lat0 = galley_centers(&mut app, &ctx, "latency (ms):", false);
+        assert_eq!(lat0.len(), 1, "latency row paints once: {lat0:?}");
         assert!(
-            galley_at(&mut app, &ctx, "theme issues").is_none(),
-            "a clean registry adds no height"
+            galley_centers(&mut app, &ctx, "theme issues", false).is_empty(),
+            "no theme issues text with a clean registry"
         );
         theme_sandbox_restore(dir0, saved0);
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
-        // One rejected token: header + row + click echo.
-        let (dir, saved) = theme_sandbox_files("errlist", &[("broken.theme.jsonc", T3_BROKEN)]);
-        let mut app = headless_app("v304errlist");
+
+        // `broken` = VALID theme with one rejected token (a WARNING, § 3.3);
+        // `syn` = syntax error (a REJECTED theme -> built-in fallback). The
+        // pin's focus is the REJECTED path (the card's "failing theme");
+        // the warning-only reload summary is unit-covered by
+        // theme::tests::v302_theme_echo_contract.
+        const T3_SYN: &str = r#"{"slooper-theme":1,"name":"Syn","base":"dark","#;
+        let (dir, saved) = theme_sandbox_files(
+            "errlist",
+            &[("broken.theme.jsonc", T3_BROKEN), ("syn.theme.jsonc", T3_SYN)],
+        );
+        let mut app = headless_app("v323errlist");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         app.show_settings = true;
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
-        let hdr = galley_at(&mut app, &ctx, "theme issues (1)").expect("diag header paints");
-        let _ = hdr;
-        let row = galley_at(&mut app, &ctx, "broken.theme.jsonc:")
-            .expect("the diag row carries file:line:col");
-        click_pt(&mut app, &ctx, row.center());
+        let reg = crate::theme::registry();
+        assert!(
+            reg.iter().any(|e| e.id == "syn" && !e.valid && !e.diags.is_empty())
+                && reg.iter().any(|e| e.id == "broken" && e.valid && !e.diags.is_empty()),
+            "fixture: one rejected + one warning theme"
+        );
+        // (a) the retired list paints NOTHING and moves NOTHING.
+        for needle in ["theme issues", "broken.theme.jsonc:", "syn.theme.jsonc:", "outside"] {
+            assert!(
+                galley_centers(&mut app, &ctx, needle, false).is_empty(),
+                "Settings must not paint {needle:?}"
+            );
+            assert!(galley_at(&mut app, &ctx, needle).is_none(), "{needle:?} (853 viewport)");
+        }
+        let lat1 = galley_centers(&mut app, &ctx, "latency (ms):", false);
+        assert_eq!(lat1.len(), 1, "latency row paints once: {lat1:?}");
+        assert!(
+            (lat1[0].y - lat0[0].y).abs() < 0.5,
+            "latency row y unchanged by diagnostics: clean {} vs diag {}",
+            lat0[0].y,
+            lat1[0].y
+        );
+        // `file:line:col:` with numeric line/col right after the file name.
+        let located = |st: &str, file: &str| -> bool {
+            let loc = st.split(file).nth(1).unwrap_or("");
+            let mut it = loc.trim_start_matches(':').split(':');
+            let num = |x: Option<&str>| {
+                x.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            };
+            num(it.next()) && num(it.next())
+        };
+        // (b1) `reload` echoes the first REJECTION with file:line:col.
+        let rl = galley_at(&mut app, &ctx, "reload").expect("reload button paints");
+        click_pt(&mut app, &ctx, rl.center());
         frame(&mut app, &ctx, vec![]);
         assert!(
-            app.status.contains("[40, 3] outside"),
-            "click echoes the full diag: {}",
+            app.status.contains("rejected") && app.status.contains("syn.theme.jsonc:"),
+            "reload echo names the rejected file: {}",
             app.status
         );
+        assert!(located(&app.status, "syn.theme.jsonc"), "file:line:col: {}", app.status);
+        // (b2) selecting the REJECTED theme: unavailable + file:line:col + msg.
+        app.status.clear();
+        app.ui_theme = "syn".to_string();
+        frame(&mut app, &ctx, vec![]);
         assert!(
-            app.status.contains("broken.theme.jsonc:"),
-            "the echo names the file: {}",
+            app.status.contains("unavailable") && located(&app.status, "syn.theme.jsonc"),
+            "select echo (rejected): {}",
             app.status
         );
         theme_sandbox_restore(dir, saved);

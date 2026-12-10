@@ -15,7 +15,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   text scale, a small pure expression language (`mix`, `lighten`,
   `ensure_contrast`, …) and surface flags that FOLD secondary chrome away —
   never delete it. Select one in Settings ▸ GUI ▸ **ui theme** (with a
-  **reload** button and a `theme issues` list), in `Ctrl+K`, or with
+  **reload** button; theme errors and warnings are named in the status line), in `Ctrl+K`, or with
   `settings.set ui_theme`; the bundled **`minimal`** theme ships inside the
   binary as the worked example (flat buttons, one accent, hairline
   separators, 4/8/16-px rhythm, quieter chrome — `docs/themes/minimal.md`).
