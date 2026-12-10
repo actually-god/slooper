@@ -739,13 +739,14 @@ fn run_backend(
     meter: Arc<crate::meter::MeterRing>,
     xruns: Arc<AtomicU64>,
     midi_drops: Arc<AtomicU64>,
+    rt: Arc<RtStats>,
     engine: Arc<Engine>,
 ) {
     // W12g: the verdict is Linux-inert — the Linux manager is never sent
     // `SwitchBackend`, and the thread exits exactly when `jack::run`
     // returns, byte-for-byte the pre-W12g lifecycle.
     let _ = jack::run(
-        &cmd_rx, &evt_tx, gain, peak, meter, xruns, midi_drops, engine,
+        &cmd_rx, &evt_tx, gain, peak, meter, xruns, midi_drops, rt, engine,
     );
 }
 
@@ -787,6 +788,7 @@ fn run_backend(
     meter: Arc<crate::meter::MeterRing>,
     xruns: Arc<AtomicU64>,
     midi_drops: Arc<AtomicU64>,
+    rt: Arc<RtStats>,
     engine: Arc<Engine>,
 ) {
     // W12f: Settings ▸ AUDIO BACKEND decides; auto = JACK iff discovery
@@ -818,6 +820,7 @@ fn run_backend(
                 meter.clone(),
                 xruns.clone(),
                 midi_drops.clone(),
+                rt.clone(),
                 engine.clone(),
             ),
             BackendKind::Wasapi => wasapi::run(
@@ -828,6 +831,7 @@ fn run_backend(
                 meter.clone(),
                 xruns.clone(),
                 midi_drops.clone(),
+                rt.clone(),
                 engine.clone(),
             ),
         };
@@ -949,6 +953,55 @@ impl ManagerBackend for NullSession {
     fn teardown(&mut self) {}
 }
 
+/// v306 (card t_e6a5b12f): live RT block timing counters — the DSP/RT
+/// load seam behind the MCP `backend.stats` tool. Written ONCE per SERVED
+/// block by the OS shims (jack `JackProc::process`, WASAPI
+/// `RtCfg::render_cycle`) with four relaxed atomic ops — no allocation, no
+/// locks, RT-safe on both OSes; read on the frame thread by the tool
+/// handler. `blocks == 0` means the backend never served a block (null
+/// audio / parked / not up yet), so every timing figure is honestly 0.
+#[derive(Default)]
+pub struct RtStats {
+    /// Wall time (ns) of the most recent served block callback.
+    pub last_ns: AtomicU64,
+    /// Peak served-block wall time (ns) since start.
+    pub peak_ns: AtomicU64,
+    /// Served blocks since start (the liveness counter).
+    pub blocks: AtomicU64,
+    /// Frames of the most recent served block (the quantum).
+    pub last_frames: AtomicU64,
+}
+
+impl RtStats {
+    /// Record one served block: `ns` = callback wall time, `frames` = the
+    /// block's frame count. Relaxed stores/max — the reader wants "latest",
+    /// not a coherent snapshot across the four counters.
+    #[inline]
+    pub fn note_block(&self, ns: u64, frames: u64) {
+        self.last_ns.store(ns, Ordering::Relaxed);
+        self.peak_ns.fetch_max(ns, Ordering::Relaxed);
+        self.blocks.fetch_add(1, Ordering::Relaxed);
+        self.last_frames.store(frames, Ordering::Relaxed);
+    }
+
+    /// (last, peak) block load as PERCENT of the quantum budget — the most
+    /// recent `last_frames` at `sample_rate`. (0.0, 0.0) until a block has
+    /// been served or the rate is unknown; may exceed 100 (that IS the
+    /// overload an xrun follows).
+    #[inline]
+    pub fn load_pct(&self, sample_rate: u32) -> (f64, f64) {
+        let frames = self.last_frames.load(Ordering::Relaxed);
+        if frames == 0 || sample_rate == 0 {
+            return (0.0, 0.0);
+        }
+        let budget_ns = frames as f64 / sample_rate as f64 * 1e9;
+        (
+            self.last_ns.load(Ordering::Relaxed) as f64 / budget_ns * 100.0,
+            self.peak_ns.load(Ordering::Relaxed) as f64 / budget_ns * 100.0,
+        )
+    }
+}
+
 /// Handle kept by the GUI.
 pub struct Backend {
     pub cmd_tx: Sender<Cmd>,
@@ -964,6 +1017,10 @@ pub struct Backend {
     pub xruns: Arc<AtomicU64>,
     /// MIDI events dropped because the GUI event queue was full.
     pub midi_drops: Arc<AtomicU64>,
+    /// v306: live RT block timing (last/peak served-block wall time, served
+    /// block count, quantum) — written by the OS shims, read by MCP
+    /// `backend.stats`.
+    pub rt: Arc<RtStats>,
     /// Shared engine (GUI reads atomics for transport display).
     pub engine: Arc<Engine>,
     /// v63: count of `Cmd::SetProject` pushes (the engine-table refresh
@@ -995,14 +1052,16 @@ impl Backend {
         let meter = Arc::new(crate::meter::MeterRing::new());
         let xruns = Arc::new(AtomicU64::new(0));
         let midi_drops = Arc::new(AtomicU64::new(0));
+        let rt = Arc::new(RtStats::default());
         let set_project_pushes = Arc::new(AtomicU64::new(0));
         let engine = Engine::new();
-        let (t_gain, t_peak, t_meter, t_xruns, t_midi_drops, t_engine) = (
+        let (t_gain, t_peak, t_meter, t_xruns, t_midi_drops, t_rt, t_engine) = (
             gain.clone(),
             peak.clone(),
             meter.clone(),
             xruns.clone(),
             midi_drops.clone(),
+            rt.clone(),
             engine.clone(),
         );
 
@@ -1017,6 +1076,7 @@ impl Backend {
                     t_meter,
                     t_xruns,
                     t_midi_drops,
+                    t_rt,
                     t_engine,
                 );
             })
@@ -1030,6 +1090,7 @@ impl Backend {
             meter,
             xruns,
             midi_drops,
+            rt,
             engine,
             set_project_pushes,
             evt_wake,
