@@ -494,7 +494,8 @@ fn pattern_json(app: &App, id: usize) -> Result<Value, ToolError> {
         "asset": id,
         "bpm": pat.bpm,
         "len_ticks": pat.len_ticks,
-        "tick": "start/len are MIDI ticks (PPQ = {PPQ})",
+        "tick": format!("start/len are MIDI ticks (PPQ = {PPQ})"),
+        "ppq": PPQ,
         "note_count": pat.notes.len(),
         "notes": notes,
         "truncated": pat.notes.len() > 4096,
@@ -1161,6 +1162,9 @@ fn midi_get(app: &mut App, args: &Value) -> ToolResult {
     pattern_json(app, id)
 }
 
+/// v309: the most bars `midi.note.set` may grow a pattern to (refused beyond).
+pub const MIDI_MAX_GROW_BARS: u64 = 64;
+
 fn midi_note_set(app: &mut App, args: &Value) -> ToolResult {
     let id = pattern_target(app, args)?;
     let note = req_u64(args, "note")?;
@@ -1182,6 +1186,27 @@ fn midi_note_set(app: &mut App, args: &Value) -> ToolResult {
     let mut pat = app.mcp05_pattern(id).ok_or_else(|| {
         ToolError::wrong_kind(format!("asset {id} has no pattern in memory"))
     })?;
+    // v309 (card t_0a8ebd86): a note past the pattern end GROWS the pattern
+    // (whole bars, what a .mid reload does). Cap the resulting length and
+    // echo the before/after so the growth is never silent.
+    let len_before = pat.len_ticks;
+    let bar = 4 * PPQ as u64;
+    let end = start + len;
+    let len_after = if end > len_before as u64 {
+        end.div_ceil(bar) * bar
+    } else {
+        len_before as u64
+    };
+    if len_after > len_before as u64 && len_after > MIDI_MAX_GROW_BARS * bar {
+        return Err(ToolError::out_of_range(format!(
+            "note {note}@{start} len {len} would grow pattern asset {id} from {} to {} bars; \
+             the cap is {MIDI_MAX_GROW_BARS} bars ({} ticks at PPQ {PPQ}) — pick an earlier start",
+            len_before as u64 / bar,
+            len_after / bar,
+            MIDI_MAX_GROW_BARS * bar
+        )));
+    }
+    pat.len_ticks = len_after as u32;
     // ONE note per (pitch, start): an overwrite replaces (idempotent).
     pat.notes.retain(|n| !(n.note as u64 == note && n.start as u64 == start));
     pat.notes.push(Note {
@@ -1212,10 +1237,20 @@ fn midi_note_set(app: &mut App, args: &Value) -> ToolResult {
     if !adj.is_empty() {
         echo.push_str(&format!(" \u{b7} {adj}"));
     }
+    let grew = after.len_ticks > len_before;
+    if grew {
+        echo.push_str(&format!(
+            " \u{b7} pattern grew {} \u{2192} {} bars ({len_before} \u{2192} {} ticks)",
+            len_before as u64 / bar,
+            after.len_ticks as u64 / bar,
+            after.len_ticks
+        ));
+    }
     app.status = echo.clone();
     Ok(json!({
         "asset": id, "note": note, "start": start, "len": n.len, "vel": n.vel,
         "note_count": after.notes.len(), "trimmed": fix.trimmed, "replaced": fix.removed,
+        "len_ticks_before": len_before, "len_ticks_after": after.len_ticks, "grew": grew,
         "status": echo,
     }))
 }
@@ -1477,7 +1512,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
     push(
         "midi.get",
         "Read a MIDI pattern asset: bpm, length, and its notes {note, vel, start, len, ch, \
-         press} (start/len in ticks, PPQ 480). Read-only.",
+         press} (start/len in ticks; the reply carries the numeric `ppq`, 480). Read-only.",
         schema(json!({"asset": {"type": "integer", "minimum": 0,
                                 "description": "0-based rack id of a MIDI pattern asset"}}), &["asset"]),
         true, false, true,
@@ -1489,7 +1524,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
          through the piano roll's in-place seam (.mid save + engine pattern table) — every \
          clip already pointing at the asset plays the update. Same-pitch notes never overlap \
          (a .mid cannot hold that): the note that starts later wins, an earlier same-pitch note \
-         running past its start is TRIMMED to end there, and the ack reports trimmed/replaced.",
+         running past its start is TRIMMED to end there, and the ack reports trimmed/replaced. A note \
+         past the pattern end GROWS it (whole bars; ack carries len_ticks_before/len_ticks_after, \
+         status names the growth); growth beyond 64 bars is refused out_of_range.",
         schema(json!({
             "asset": {"type": "integer", "minimum": 0},
             "note": {"type": "integer", "minimum": 0, "maximum": 127},

@@ -921,3 +921,67 @@ fn v308_midi_note_set_same_pitch_overlap_matches_reload() {
     assert_eq!(mem, disk, "midi.get == what the saved .mid reloads");
     assert_eq!(mem, vec![(64, 100, 200), (64, 300, 100), (64, 480, 240)]);
 }
+
+// ── v309 (card t_0a8ebd86): midi.get ppq + midi.note.set growth echo/cap ─
+
+/// Every string in a tool result, recursively.
+fn v309_strings(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(a) => a.iter().for_each(|x| v309_strings(x, out)),
+        Value::Object(o) => o.values().for_each(|x| v309_strings(x, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn v309_midi_get_reports_real_ppq_and_no_placeholder_in_prose() {
+    let (mut app, dir) = fixture("v309ppq");
+    let pid = app.mcp05_test_add_pattern_asset("p.mid", dir.join("p.mid"));
+    let got = structured(&mut app, "midi.get", json!({"asset": pid}));
+    assert_eq!(got["ppq"], 480, "numeric ppq: {got}");
+    assert!(got["tick"].as_str().unwrap().contains("PPQ = 480"), "{got}");
+    let ack = structured(&mut app, "midi.note.set", json!({"asset": pid, "note": 60, "start": 5000}));
+    let mut prose = Vec::new();
+    v309_strings(&got, &mut prose);
+    v309_strings(&ack, &mut prose);
+    for s in &prose {
+        assert!(!s.contains('{') && !s.contains('}'), "unformatted placeholder in prose: {s:?}");
+    }
+}
+
+#[test]
+fn v309_midi_note_set_growth_is_echoed_and_capped() {
+    let (mut app, dir) = fixture("v309grow");
+    let mid = dir.join("g.mid");
+    let pid = app.mcp05_test_add_pattern_asset("g.mid", mid.clone());
+    // in-bounds note: no growth
+    let a = structured(&mut app, "midi.note.set", json!({"asset": pid, "note": 60, "start": 0, "len": 480}));
+    assert_eq!(a["grew"], false, "{a}");
+    assert_eq!(a["len_ticks_before"], a["len_ticks_after"]);
+    assert!(!a["status"].as_str().unwrap().contains("grew"), "{a}");
+    let before = a["len_ticks_after"].as_u64().unwrap();
+    // a note two bars past the end grows by whole bars, loudly
+    let a = structured(&mut app, "midi.note.set", json!({"asset": pid, "note": 62, "start": before + 1920, "len": 480}));
+    assert_eq!(a["grew"], true, "{a}");
+    assert_eq!(a["len_ticks_before"], before);
+    let after = a["len_ticks_after"].as_u64().unwrap();
+    assert!(after > before && after % 1920 == 0, "whole bars: {a}");
+    let st = a["status"].as_str().unwrap();
+    assert!(st.contains("pattern grew") && st.contains(&after.to_string()), "{a}");
+    assert!(app.status.contains("pattern grew"), "status line names growth: {}", app.status);
+    // reload parity: the saved .mid carries the grown length
+    let back = crate::midipat::Pattern::load_mid(&mid).expect("mid parses");
+    assert_eq!(back.len_ticks as u64, after);
+    // cap: the card's repro (start 99999) is refused, pattern untouched
+    let msg = is_error(&mut app, "midi.note.set", json!({"asset": pid, "note": 61, "start": 99999, "len": 100, "vel": 100}), "out_of_range");
+    assert!(msg.contains("64 bars"), "{msg}");
+    let g = structured(&mut app, "midi.get", json!({"asset": pid}));
+    assert_eq!(g["len_ticks"].as_u64().unwrap(), after, "refused request left the pattern alone");
+    assert_eq!(g["note_count"], 2);
+    // boundary: exactly 64 bars is allowed, one tick past is refused
+    let cap = 64 * 1920u64;
+    let a = structured(&mut app, "midi.note.set", json!({"asset": pid, "note": 64, "start": cap - 480, "len": 480}));
+    assert_eq!(a["len_ticks_after"].as_u64().unwrap(), cap, "{a}");
+    is_error(&mut app, "midi.note.set", json!({"asset": pid, "note": 65, "start": cap, "len": 1}), "out_of_range");
+}
