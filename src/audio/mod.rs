@@ -638,6 +638,11 @@ pub enum Evt {
         ins: Vec<PortInfo>,
         outs: Vec<PortInfo>,
     },
+    /// v322 (card t_f69fcfb4): the ALSA cards whose profile is `off` (and
+    /// therefore hidden from the pickers by `crate::ports`), each with the
+    /// profile the Enable action would switch it to. Linux-only: the WASAPI
+    /// backend never sends it, so Windows paints nothing new.
+    IoHealth(Vec<crate::ports::DisabledCard>),
     /// v298 (IGRAPH-1): the inter-instance routing-graph snapshot
     /// (docs/INTER-INSTANCE.md § 6). Pushed while the graph window is
     /// open; the GUI mirrors it into `App::igraph` (Law 6.5).
