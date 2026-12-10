@@ -31703,10 +31703,10 @@ pub(crate) fn rack_mark_bottom(path: &str, y: f32) {
     }
 }
 #[cfg(test)]
-pub(crate) fn rack_arm_extent(paths: &[String]) {
+pub(crate) fn rack_arm_extent(paths: &[&str]) {
     let mut m = std::collections::HashMap::new();
     for p in paths {
-        m.insert(p.clone(), (0.0, 0.0));
+        m.insert(p.to_string(), (0.0, 0.0));
     }
     *rack_extent() = m;
 }
@@ -92662,7 +92662,7 @@ mod tests {
         let folder = app.rack[app.rack.len() - 1].path.clone();
         let measure = |app: &mut App, suppress: bool| -> (f32, f32) {
             rack_set_cull_suppressed(suppress);
-            rack_arm_extent(&[folder.clone()]);
+            rack_arm_extent(&[folder.as_str()]);
             frame(app, &ctx, vec![]);
             let e = rack_extent()
                 .get(&folder)
