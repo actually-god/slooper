@@ -13478,7 +13478,13 @@ impl App {
                     for s in 0..self.drum.steps {
                         let v = self.drum.grid[p][s];
                         let fill = if v == 0 {
-                            if s % sub == 0 { COL_PAD_DOWN } else { COL_PAD_STEP }
+                            // v314: dark visuals keep the frozen palette
+                            // byte-for-byte; light visuals follow the window.
+                            if ui.visuals().dark_mode {
+                                if s % sub == 0 { COL_PAD_DOWN } else { COL_PAD_STEP }
+                            } else {
+                                drum_step_light_fill(ui.visuals(), s % sub == 0)
+                            }
                         } else {
                             // velocity ramp (computed, not a palette member)
                             egui::Color32::from_rgb(90 + v / 2, 55 + v / 4, 55)
@@ -13493,6 +13499,11 @@ impl App {
                             ),
                         )
                         .fill(fill)
+                        // v314: an explicit fill paints ONLY on a framed
+                        // button; themes with visuals.button_frame=false
+                        // (minimal) swallowed the whole grid. Force the
+                        // frame: a step cell IS its fill.
+                        .frame(true)
                         .min_size(egui::vec2(INSTR_STEP_W, INSTR_ROW_H));
                         if cur == s {
                             b = b.stroke(egui::Stroke::new(1.5, ui.visuals().hyperlink_color));
@@ -42672,6 +42683,20 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
 // tool surface cannot drift from the mouse path and ui.rs stays untouched
 // beyond the two shared homes (set_master_midi / set_sc_send_mask).
 pub(crate) mod mcp_mixer;
+
+/// v314 (card t_b516be0d): unlit drum step-cell fill for LIGHT visuals —
+/// derived from the active window fill toward the widget text colour so the
+/// grid follows the theme instead of painting the fixed dark-gray slabs.
+/// Dark visuals never call this (they keep COL_PAD_STEP / COL_PAD_DOWN).
+/// Mixes 0.24 (off-beat) / 0.40 (downbeat) reproduce the built-in dark
+/// grid's own cell-vs-window ratios (1.47 / 1.94) on the light side: stock
+/// light window gray248 -> cells gray208 / gray181 = 1.45:1 / 1.95:1 vs the
+/// window, downbeat vs off-beat 1.34:1. Cells are a fill field, not text;
+/// the lit velocity ramp + the hit glyph carry the signal. Measured by
+/// `v314_drum_step_grid_paints_under_minimal_and_light`.
+pub(crate) fn drum_step_light_fill(v: &egui::Visuals, downbeat: bool) -> egui::Color32 {
+    v.window_fill.lerp_to_gamma(v.noninteractive().fg_stroke.color, if downbeat { 0.40 } else { 0.24 })
+}
 
 // v107: headless_app re-export — mcp pins need it, but the ui tests module
 // MUST stay column-0 `mod tests` (a dozen source-scan pins anchor on it).
@@ -91829,6 +91854,111 @@ mod tests {
                     clip.expand(0.5).contains_rect(r),
                     "theme {theme:?}: {needle:?} galley {r:?} is clipped by the strip fence {clip:?}"
                 );
+            }
+        }
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v314 (card t_b516be0d): the drum step cells paint their explicit fill
+    /// even when the theme sets visuals.button_frame=false (minimal) — egui
+    /// drops a Button fill on a frameless button, so the whole grid was a
+    /// blank area. Real window, real frame(): every unlit step cell's rect
+    /// must carry a Rect shape whose fill differs from the window fill, with
+    /// the two-tone beat/off-beat pattern; dark themes keep the frozen
+    /// palette byte-for-byte; the light base follows the window fill.
+    #[test]
+    fn v314_drum_step_grid_paints_under_minimal_and_light() {
+        const LIGHT: &str = r#"{"slooper-theme":1,"name":"Lightfx","base":"light"}"#;
+        const NOFRAME: &str = r#"{"slooper-theme":1,"name":"Noframe","base":"dark","visuals":{"button_frame":false}}"#;
+        let (dir, saved) = theme_sandbox_files(
+            "v314",
+            &[("lightfx.theme.jsonc", LIGHT), ("noframe.theme.jsonc", NOFRAME)],
+        );
+        for theme in ["", "minimal", "noframe", "lightfx"] {
+            let mut app = headless_app("v314drum");
+            app.drain_events();
+            clear_canvas(&mut app);
+            app.ui_theme = theme.to_string();
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            app.show_drums = true;
+            for _ in 0..4 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            if !theme.is_empty() {
+                assert_eq!(crate::theme::active_id().as_deref(), Some(theme));
+            }
+            // An applied theme re-installs its Style (animation_time too):
+            // zero it again so the Area fade-in cannot premultiply the cell
+            // colours, then let the fade settle.
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            for _ in 0..4 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let shapes = std::mem::take(&mut out.shapes);
+            out.textures_delta.clear();
+            let vis = ctx.global_style().visuals.clone();
+            let sub = app.drum.sub.max(1) as usize;
+            let mut seen = (0usize, std::collections::BTreeSet::new());
+            let probe = app.drum_probe.clone();
+            assert!(!probe.is_empty(), "theme {theme:?}: the grid must lay out");
+            for (p, s, r) in probe {
+                // The default window is narrower than the full 16-step bar:
+                // egui culls the trailing cells (is_rect_visible), so only
+                // the cells inside the first 12 columns are asserted.
+                if app.drum.grid[p][s] != 0 || s >= 12 {
+                    continue;
+                }
+                let fill = shapes.iter().find_map(|cs| match &cs.shape {
+                    egui::Shape::Rect(rs)
+                        if (rs.rect.min - r.min).abs().max_elem() < 1.0
+                            && (rs.rect.max - r.max).abs().max_elem() < 1.0 =>
+                    {
+                        Some(rs.fill)
+                    }
+                    _ => None,
+                });
+                let fill = fill.unwrap_or_else(|| {
+                    panic!("theme {theme:?}: unlit step ({p},{s}) {r:?} painted NO frame rect")
+                });
+                assert!(
+                    fill != vis.window_fill && fill.a() > 0,
+                    "theme {theme:?}: step ({p},{s}) fill {fill:?} == window fill {:?}",
+                    vis.window_fill
+                );
+                if p == 0 {
+                    seen.1.insert((s % sub == 0, (fill.r(), fill.g(), fill.b())));
+                }
+                seen.0 += 1;
+            }
+            assert!(seen.0 > 8, "theme {theme:?}: only {} unlit cells checked", seen.0);
+            // two-tone: exactly one downbeat tone and one off-beat tone
+            let down: Vec<_> = seen.1.iter().filter(|(d, _)| *d).collect();
+            let off: Vec<_> = seen.1.iter().filter(|(d, _)| !*d).collect();
+            assert_eq!((down.len(), off.len()), (1, 1), "theme {theme:?}: two-tone {:?}", seen.1);
+            assert_ne!(down[0].1, off[0].1, "theme {theme:?}: beat vs off-beat tones differ");
+            if vis.dark_mode {
+                // law 9: the dark palette is byte-identical.
+                assert_eq!(down[0].1, (74, 74, 74), "theme {theme:?}: downbeat gray74");
+                assert_eq!(off[0].1, (56, 56, 56), "theme {theme:?}: off-beat gray56");
+            } else {
+                let w = vis.window_fill;
+                let c = |t: (u8, u8, u8)| egui::Color32::from_rgb(t.0, t.1, t.2);
+                // AC3 measured: cells read against the light window.
+                assert!(crate::kit::contrast_ratio(c(off[0].1), w) >= 1.4);
+                assert!(crate::kit::contrast_ratio(c(down[0].1), w) >= 1.9);
+                assert!(c(off[0].1).r() > 100, "light cells are not dark slabs");
             }
         }
         theme_sandbox_restore(dir, saved);
