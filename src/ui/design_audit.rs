@@ -524,6 +524,9 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/mod.rs", "const MIDI_QUIET_BLOCKS: u32 = 6;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("audio/mod.rs", "const MIDI_SILENCE_FLOOR: f32 = 1e-4;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("ui/mcp_windows.rs", "const MIN_H: f32 = 80.0;", 1), // non-UI file ui/mcp_windows.rs: ABI/plumbing const
+    // v321 (card t_0e25f705): the ONE header-carry arming predicate — travel/hold thresholds shared by the ghost and the release decision (no second constant allowed).
+    ("ui.rs", "const DOCK_CARRY_ARM_PX: f32 = 6.0;", 1),
+    ("ui.rs", "const DOCK_CARRY_ARM_S: f64 = 0.25;", 1),
     ("ui.rs", "const MIN_SHARE: f32 = 56.0;", 1), // v182 ts-026: hoisted to one home (was declared twice)
     ("ui/mcp_windows.rs", "const MIN_VIS: f32 = 60.0;", 1), // non-UI file ui/mcp_windows.rs: ABI/plumbing const
     ("ui/mcp_windows.rs", "const MIN_W: f32 = 120.0;", 1), // non-UI file ui/mcp_windows.rs: ABI/plumbing const

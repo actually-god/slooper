@@ -2191,6 +2191,12 @@ pub struct App {
     /// code turned every header click into a snap decision, which made
     /// double-click-to-toggle impossible and taps feel slippery.
     drag_press_pt: [f32; 2],
+    /// v321 (card t_0e25f705): a header/tab PRESS that has not yet earned
+    /// the right to be a carry — (window, grab offset, press time). A bare
+    /// press is a TAP (tab switch / button / double-click) and shows NO dock
+    /// ghost; it promotes to `free_drag` only once `dock_carry_armed` says
+    /// the user is really dragging or holding.
+    drag_pending: Option<(usize, [f32; 2], f64)>,
     /// v44 R3: whether the carried window lived in the dock at grab time.
     /// A docked window released OUTSIDE any snap band simply returns to
     /// its slot — carrying a docked window can never accidentally undock
@@ -3490,6 +3496,7 @@ impl App {
             free_drag: None,
             drag_pos: [0.0; 2],
             drag_press_pt: [0.0; 2],
+            drag_pending: None,
             carry_was_docked: false,
             dock_rects: vec![[0.0; 4]; 4],
             dock_collapsed: vec![false; 4],
@@ -27898,6 +27905,40 @@ const WIN_BTN_STRIP: f32 = 64.0;
 /// (egui owns only collapse+close, so this one rides on the Foreground
 /// layer with its own geometry hit-test, same mechanism as the carry).
 const WIN_DOCK_BTN_W: f32 = 22.0;
+/// v321 (card t_0e25f705): the ONE arming predicate of a header carry. A
+/// press on a window header / tab is a TAP until the pointer travels more
+/// than `DOCK_CARRY_ARM_PX` OR the button has been held `DOCK_CARRY_ARM_S`
+/// seconds ("hold/drag", user words) — only then does the dock ghost (and
+/// every other carry visual) appear. Single home; the release decision and
+/// the ghost both read `dock_carry_armed`, there is no second constant.
+const DOCK_CARRY_ARM_PX: f32 = 6.0;
+const DOCK_CARRY_ARM_S: f64 = 0.25;
+
+/// v321: has a header press earned the carry? `travel_px` = pointer travel
+/// since the press, `held_s` = seconds the button has been down.
+fn dock_carry_armed(travel_px: f32, held_s: f64) -> bool {
+    travel_px > DOCK_CARRY_ARM_PX || held_s >= DOCK_CARRY_ARM_S
+}
+
+/// v321 (card t_0e25f705): the part of window `idx`'s header (`r` = its
+/// docked/floating rect) a press may GRAB for a carry — the title band
+/// minus every header-hosted interactable: the x / – / float group (egui's
+/// collapse+close for floats, the v44 dock button) and, for the mixer
+/// (idx 3), the v277 link chip. ONE helper so a new header control is
+/// carved out in exactly one place; the double-click/menu hit-test shares
+/// the same subtractions through `header_hit`.
+fn header_grab_rect(idx: usize, r: &[f32; 4]) -> egui::Rect {
+    let mut head = egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], WIN_HEAD_H));
+    head.max.x -= WIN_BTN_STRIP + WIN_DOCK_BTN_W + 6.0; // buttons
+    // v277 (card t_e780ec9c): the mixer's link toggle rides the header
+    // strip — a press on it must never grab the window (the tap-vs-drag
+    // law, BOTH placements).
+    if idx == 3 {
+        head.max.x -= MIX_LINK_CHIP_W + 6.0;
+    }
+    head
+}
+
 /// Height of the main-GUI header (`top_bar`); docked strips and the v43
 /// drop-slot ghost both start below it.
 const TOPBAR_H: f32 = 44.0;
@@ -29102,26 +29143,13 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             if r[2] < 8.0 {
                 continue;
             }
-            let mut head =
-                egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], WIN_HEAD_H));
-            // v277 (card t_e780ec9c): the FLOAT window buttons are never
-            // stealable, and the mixer's header (idx 3) gets the SAME band
-            // exclusion even when DOCKED — its link toggle sits LEFT of the
-            // x/–/float group, so the exclusion must span the button group
-            // AND the toggle; without this the double-click→float handler
-            // would steal the toggle's clicks (a quick double-click would
-            // float the window instead of re-linking — bit v253 pin). The
-            // carry pass below excludes the same band.
-            if floats_only || idx == 3 {
-                // never steal collapse/close or the v44 dock button
-                head.max.x -= WIN_BTN_STRIP + WIN_DOCK_BTN_W + 6.0;
-            }
-            // v277 (card t_e780ec9c): the toggle's own reserved slot —
-            // never stealable for the carry/menu/double-click in EITHER
-            // placement (docked widget + floating chip).
-            if idx == 3 {
-                head.max.x -= MIX_LINK_CHIP_W + 6.0;
-            }
+            // v321 (card t_0e25f705): ONE carve-out home — the same
+            // `header_grab_rect` the carry press uses (v277 history: the
+            // float buttons and the mixer's link chip are never stealable
+            // for the carry / slot menu / double-click→float; a quick
+            // double-click on x / – / float must act on the BUTTON, not
+            // toggle the window). `floats_only` keeps its older meaning.
+            let head = header_grab_rect(idx, &r);
             if head.contains(pt) {
                 return Some(idx);
             }
@@ -29166,6 +29194,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         {
             app.dbl_dock_lock = now + 0.35;
             app.free_drag = None;
+            app.drag_pending = None;
             if is_docked(app, idx) {
                 float_out(app, idx);
             } else {
@@ -29212,7 +29241,19 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             }
         }
     }
+    let now = ui.ctx().input(|i| i.time);
     if pressed && down && app.free_drag.is_none() && !dbl && !btn_hit {
+        // v321: a press held across frames KEEPS its pending record and
+        // its original t0 — the hold timer must not restart every frame a
+        // press event is present (the real app gets ONE press event;
+        // re-injection is the pins' idiom). A press more than
+        // DOCK_CARRY_ARM_PX away from the pending press point is a NEW
+        // press and replaces the record.
+        let same_pending = app.drag_pending.is_some_and(|(_, _, _)| {
+            let a = egui::pos2(app.drag_press_pt[0], app.drag_press_pt[1]);
+            press_pos.distance(a) <= DOCK_CARRY_ARM_PX
+        });
+        if app.drag_pending.is_none() || !same_pending {
         // v47 R1: pressing a TAB carries THAT window — the tab is its
         // title bar; the grab offset comes from the group's shared header
         // so a float-out lands under the pointer like any title drag.
@@ -29221,7 +29262,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             let rep = group_rep(app, &grp).unwrap_or(m);
             let r = app.dock_rects[rep];
             if r[2] > 8.0 {
-                app.free_drag = Some((m, [press_pos.x - r[0], press_pos.y - r[1]]));
+                app.drag_pending = Some((m, [press_pos.x - r[0], press_pos.y - r[1]], now));
                 app.drag_pos = [r[0], r[1]];
                 app.drag_press_pt = [press_pos.x, press_pos.y];
                 app.carry_was_docked = true;
@@ -29241,23 +29282,43 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 if r[2] < 8.0 {
                     continue;
                 }
-                let mut head =
-                    egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], WIN_HEAD_H));
-                head.max.x -= WIN_BTN_STRIP + WIN_DOCK_BTN_W + 6.0; // buttons
-                // v277 (card t_e780ec9c): the mixer's link toggle rides the
-                // header strip — a press on it must never grab the window
-                // (the :2013 tap-vs-drag law, BOTH placements).
-                if idx == 3 {
-                    head.max.x -= MIX_LINK_CHIP_W + 6.0;
-                }
-                if head.contains(press_pos) {
-                    app.free_drag = Some((idx, [press_pos.x - r[0], press_pos.y - r[1]]));
+                if header_grab_rect(idx, &r).contains(press_pos) {
+                    app.drag_pending = Some((idx, [press_pos.x - r[0], press_pos.y - r[1]], now));
                     app.drag_pos = [r[0], r[1]];
                     app.drag_press_pt = [press_pos.x, press_pos.y];
                     app.carry_was_docked = is_docked(app, idx);
                     break;
                 }
             }
+        }
+        }
+    }
+    // v321 (card t_0e25f705): resolve a pending press. Released unarmed =
+    // a TAP (a tap on a tab switches the group, VSCode-style; everything
+    // else does nothing — v43 R3) with NO ghost ever painted; armed =
+    // promote to the real carry the same frame so the ghost, the DOCK-HOLD
+    // chip and the float follow all start together.
+    if let Some((idx, grab, t0)) = app.drag_pending {
+        let travel = pos
+            .map(|p| (p - egui::pos2(app.drag_press_pt[0], app.drag_press_pt[1])).length())
+            .unwrap_or(0.0);
+        if !down {
+            app.drag_pending = None;
+            if let Some(m) = pos.and_then(|p| tab_hit(app, p)) {
+                if is_docked(app, m) {
+                    set_group_active(app, m);
+                }
+            }
+        } else if dock_carry_armed(travel, now - t0) {
+            app.drag_pending = None;
+            app.free_drag = Some((idx, grab));
+            if let Some(p) = pos {
+                app.drag_pos = [p.x - grab[0], p.y - grab[1]];
+            }
+        } else {
+            let left = (t0 + DOCK_CARRY_ARM_S - now).max(0.0);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(left + 0.005));
         }
     }
     if let Some((idx, grab)) = app.free_drag {
@@ -29267,10 +29328,14 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             // v43 R3: a TAP (release at the grab point) does nothing —
             // only real carrying snaps or floats. Taps belong to the
             // double-click toggle, not to the drop logic.
-            let far = (app.drag_pos[0] - app.drag_press_pt[0]).abs()
-                + (app.drag_pos[1] - app.drag_press_pt[1]).abs()
-                > 3.0;
-            if !far {
+            // v321: the carry now only EXISTS once armed (travel or hold);
+            // a HOLD released without travelling is still no drop — `moved`
+            // reads the same `DOCK_CARRY_ARM_PX` the arming used (the old
+            // drag_pos-vs-press_pt `far` 3 px test compared a window origin
+            // to a pointer and was true for nearly every press).
+            let moved = (pt - egui::pos2(app.drag_press_pt[0], app.drag_press_pt[1])).length()
+                > DOCK_CARRY_ARM_PX;
+            if !moved {
                 // v47 R1: … EXCEPT a tap on a tab: that switches the
                 // group's active window (the press started the member's
                 // carry; a tap is the switch gesture, VSCode-style).
@@ -51342,10 +51407,16 @@ mod tests {
             vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
         );
         assert_eq!(
-            app.free_drag.map(|(i, _)| i),
+            app.drag_pending.map(|(i, _, _)| i),
             Some(4),
-            "press on a dynamic window title arms the carry"
+            "press on a dynamic window title starts a pending carry"
         );
+        assert!(app.free_drag.is_none(), "v321: a bare press is a TAP, not a carry yet");
+        // v321: arm the carry by travelling past DOCK_CARRY_ARM_PX (the held
+        // pointer moves a few px; the pins below then drive the real drag).
+        let held_pt = app.drag_press_pt;
+        frame(&mut app, &ctx, vec![moved(egui::pos2(held_pt[0] + 2.0 * DOCK_CARRY_ARM_PX, held_pt[1]))]);
+        assert!(app.free_drag.is_some(), "travel arms the carry");
 
         // Mid-air over the right zone: the predicted-slot ghost must paint
         // (v44 R2: it is the ONLY overlay — the full-edge band highlight
@@ -53991,10 +54062,16 @@ mod tests {
             vec![btn(title, egui::PointerButton::Primary, true)],
         );
         assert_eq!(
-            app.free_drag.map(|(i, _)| i),
+            app.drag_pending.map(|(i, _, _)| i),
             Some(idx),
-            "press on the editor title arms the carry"
+            "press on the editor title starts a pending carry"
         );
+        assert!(app.free_drag.is_none(), "v321: a bare press is a TAP, not a carry yet");
+        // v321: arm the carry by travelling past DOCK_CARRY_ARM_PX (the held
+        // pointer moves a few px; the pins below then drive the real drag).
+        let held_pt = app.drag_press_pt;
+        frame(&mut app, &ctx, vec![moved(egui::pos2(held_pt[0] + 2.0 * DOCK_CARRY_ARM_PX, held_pt[1]))]);
+        assert!(app.free_drag.is_some(), "travel arms the carry");
         // Drag to the right zone and release.
         let dst = egui::pos2(1380.0, 400.0);
         frame(&mut app, &ctx, vec![moved(title + (dst - title) * 0.5)]);
@@ -61371,7 +61448,17 @@ mod tests {
             &ctx,
             vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
         );
-        assert_eq!(app.free_drag.map(|(i, _)| i), Some(3));
+        assert_eq!(
+            app.drag_pending.map(|(i, _, _)| i),
+            Some(3),
+            "press on the mixer title starts a pending carry"
+        );
+        assert!(app.free_drag.is_none(), "v321: a bare press is a TAP, not a carry yet");
+        // v321: arm the carry by travelling past DOCK_CARRY_ARM_PX (the held
+        // pointer moves a few px; the pins below then drive the real drag).
+        let held_pt = app.drag_press_pt;
+        frame(&mut app, &ctx, vec![moved(egui::pos2(held_pt[0] + 2.0 * DOCK_CARRY_ARM_PX, held_pt[1]))]);
+        assert!(app.free_drag.is_some(), "travel arms the carry");
         let dst = egui::pos2(
             r1[0] + r1[2] + (r2[0] - r1[0] - r1[2]) * 0.5 + 4.0,
             r3[1] + r3[3] - 20.0,
@@ -61450,7 +61537,8 @@ mod tests {
             &ctx,
             vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
         );
-        assert!(app.free_drag.is_some(), "header grab carried the mixer");
+        assert!(app.free_drag.is_none(), "v321: bare press = tap");
+        assert_eq!(app.drag_pending.map(|(i, _, _)| i), Some(3), "header press pends the mixer");
         let to = egui::pos2(70.0, 200.0);
         frame(&mut app, &ctx, vec![moved(egui::pos2(700.0, 300.0))]);
         frame(&mut app, &ctx, vec![moved(to)]);
@@ -62637,6 +62725,210 @@ mod tests {
         );
     }
 
+    /// v321 (card t_0e25f705): carry-visual probe — runs ONE frame with
+    /// `events` and returns (thick accent rects = the predicted-slot /
+    /// merge ghosts on the dock-zone-hl layer, carry-chip title galleys).
+    /// The probe re-injects whatever events the caller passes, so a held
+    /// press stays held across frames.
+    fn v321_carry_visuals(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::Rect>, Vec<String>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut thick = Vec::new();
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    if r.stroke.color == crate::kit::ACCENT && r.stroke.width > 1.0 {
+                        thick.push(r.rect);
+                    }
+                }
+                egui::epaint::Shape::Text(t) => {
+                    let txt = t.galley.text().to_string();
+                    if txt == win_title(app, 3) || txt == win_title(app, 0) {
+                        texts.push(txt);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        (thick, texts)
+    }
+
+    /// v321 R1: a press + release IN PLACE (no travel, no hold) on a
+    /// header — docked or floating — is a TAP: the blue dock ghost (and
+    /// every carry visual) NEVER paints, and nothing but the control's
+    /// own action changes. The old code armed the carry on press and the
+    /// ghost gated only on "carried", so every header touch flashed the
+    /// blue block.
+    #[test]
+    fn v321_header_press_does_not_flash_dock_ghost() {
+        let mut app = headless_app("v321flash");
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // (a) DOCKED header (rack, left dock): press, hold one frame, release in place.
+        let h = app.dock_rects[0];
+        assert!(h[2] > 8.0, "rack header rect recorded");
+        let p = egui::pos2(h[0] + 40.0, h[1] + 12.0);
+        let (thick, _) = v321_carry_visuals(
+            &mut app,
+            &ctx,
+            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
+        );
+        assert!(thick.is_empty(), "press alone painted a ghost: {thick:?}");
+        assert!(
+            app.drag_pending.map(|(i, _, _)| i) == Some(0) && app.free_drag.is_none(),
+            "the press is a PENDING tap, not a carry"
+        );
+        let (thick, _) = v321_carry_visuals(
+            &mut app,
+            &ctx,
+            vec![moved(p), btn(p, egui::PointerButton::Primary, false)],
+        );
+        assert!(thick.is_empty(), "release painted a ghost: {thick:?}");
+        assert!(app.free_drag.is_none() && app.drag_pending.is_none(), "tap left no carry");
+        assert!(is_docked(&app, 0) && dock_edge(&app, 0) == 0, "the tap never moved the rack");
+
+        // (b) FLOATING header: float the rack, press its title in place.
+        app.side_wins.dock[0] = [0, 0, 0];
+        app.side_wins.rack = [300.0, 200.0, 360.0, 240.0];
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let fp = label_center(&mut app, &ctx, "ASSET RACK").expect("float title");
+        let (thick, _) = v321_carry_visuals(
+            &mut app,
+            &ctx,
+            vec![moved(fp), btn(fp, egui::PointerButton::Primary, true)],
+        );
+        assert!(thick.is_empty(), "float press painted a ghost: {thick:?}");
+        let (thick, _) = v321_carry_visuals(
+            &mut app,
+            &ctx,
+            vec![moved(fp), btn(fp, egui::PointerButton::Primary, false)],
+        );
+        assert!(thick.is_empty(), "float release painted a ghost: {thick:?}");
+        assert!(
+            (app.side_wins.rack[0] - 300.0).abs() < 1.0 && (app.side_wins.rack[1] - 200.0).abs() < 1.0,
+            "the tap never moved the float: {:?}",
+            app.side_wins.rack
+        );
+
+        // (c) TAB tap: switches the group, never ghosts.
+        app.side_wins.dock[0] = [1, 0, 0];
+        app.side_wins.dock[1] = [1, 0, 0];
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let tr = app
+            .tab_rects
+            .iter()
+            .find(|(m, _)| *m == 1)
+            .map(|(_, q)| *q)
+            .expect("bindings tab painted");
+        let tp = egui::pos2(tr[0] + tr[2] * 0.5, tr[1] + tr[3] * 0.5);
+        let (thick, _) = v321_carry_visuals(
+            &mut app,
+            &ctx,
+            vec![moved(tp), btn(tp, egui::PointerButton::Primary, true)],
+        );
+        assert!(thick.is_empty(), "tab press painted a ghost: {thick:?}");
+        let (thick, _) = v321_carry_visuals(
+            &mut app,
+            &ctx,
+            vec![moved(tp), btn(tp, egui::PointerButton::Primary, false)],
+        );
+        assert!(thick.is_empty(), "tab release painted a ghost: {thick:?}");
+        assert!(get_tab_act(&app, 1), "the tab tap still switched the group");
+        assert!(app.free_drag.is_none() && app.drag_pending.is_none(), "tab tap left no carry");
+    }
+
+    /// v321 R2: press + travel past the threshold arms the carry — the
+    /// ghost paints from the frame the pointer passes
+    /// `DOCK_CARRY_ARM_PX`; a press + hold without travel arms at
+    /// `DOCK_CARRY_ARM_S` (the user words "hold/drag"). Drop semantics are
+    /// the ones the ghost showed.
+    #[test]
+    fn v321_drag_and_hold_arm_the_ghost() {
+        let mut app = headless_app("v321arm");
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let h = app.dock_rects[0];
+        let p = egui::pos2(h[0] + 40.0, h[1] + 12.0);
+        // PRESS: no ghost. TRAVEL 40 px in ONE frame: armed -> ghost (the
+        // left band is a snap zone, so a predicted slot exists).
+        let to = egui::pos2(p.x + 40.0, p.y);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
+        );
+        let (thick, _) = v321_carry_visuals(&mut app, &ctx, vec![moved(to)]);
+        assert!(!thick.is_empty(), "travel armed the carry but no ghost painted");
+        assert!(app.free_drag.map(|(i, _)| i) == Some(0), "travel promoted the carry");
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(to, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(is_docked(&app, 0) && dock_edge(&app, 0) == 0, "the armed drag re-docked the rack");
+
+        // HOLD: press in the middle of the viewport (no snap zone) and
+        // stay down without travelling: nothing paints below the hold
+        // time, the carry-chip (title galley on the carry layer) rides
+        // the pointer at/above it.
+        let h2 = app.dock_rects[0];
+        let p2 = egui::pos2(h2[0] + 40.0, h2[1] + 12.0);
+        let down = vec![moved(p2), btn(p2, egui::PointerButton::Primary, true)];
+        v321_carry_visuals(&mut app, &ctx, down.clone());
+        // ~19 idle frames at the 1/64 s test tick = 0.29 s > 0.25 s.
+        for _ in 0..6 {
+            let (thick, _) = v321_carry_visuals(&mut app, &ctx, down.clone());
+            assert!(thick.is_empty(), "hold below the arm time ghosted: {thick:?}");
+        }
+        assert!(app.free_drag.is_none(), "hold below the arm time did not carry");
+        for _ in 0..14 {
+            v321_carry_visuals(&mut app, &ctx, down.clone());
+        }
+        assert!(
+            app.free_drag.map(|(i, _)| i) == Some(0),
+            "hold past DOCK_CARRY_ARM_S armed the carry (no travel)"
+        );
+        let (_, texts) = v321_carry_visuals(&mut app, &ctx, down.clone());
+        assert!(!texts.is_empty(), "the armed carry shows its title chip: {texts:?}");
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(p2, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.free_drag.is_none(), "the hold release ended the carry");
+        assert!(is_docked(&app, 0), "a no-travel hold release never drops");
+    }
+
     /// R1 A4: the docked float button takes only the ACTIVE member out.
     #[test]
     fn v47_tab_float_detaches_only_active() {
@@ -62680,10 +62972,16 @@ mod tests {
             vec![moved(tp), btn(tp, egui::PointerButton::Primary, true)],
         );
         assert_eq!(
-            app.free_drag.map(|(i, _)| i),
+            app.drag_pending.map(|(i, _, _)| i),
             Some(1),
-            "pressing a tab carries THAT window, not the active one"
+            "pressing a tab pends THAT window, not the active one"
         );
+        assert!(app.free_drag.is_none(), "v321: a bare press is a TAP, not a carry yet");
+        // v321: arm the carry by travelling past DOCK_CARRY_ARM_PX (the held
+        // pointer moves a few px; the pins below then drive the real drag).
+        let held_pt = app.drag_press_pt;
+        frame(&mut app, &ctx, vec![moved(egui::pos2(held_pt[0] + 2.0 * DOCK_CARRY_ARM_PX, held_pt[1]))]);
+        assert!(app.free_drag.is_some(), "travel arms the carry");
         let to = egui::pos2(60.0, 600.0);
         frame(&mut app, &ctx, vec![moved(egui::pos2(120.0, 400.0))]);
         frame(&mut app, &ctx, vec![moved(to)]);
@@ -91217,10 +91515,16 @@ mod tests {
             vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
         );
         assert_eq!(
-            app.free_drag.map(|(i, _)| i),
+            app.drag_pending.map(|(i, _, _)| i),
             Some(1),
-            "press arms the carry (unchanged v37/v43 state semantics)"
+            "press pends the carry (v321: arms on travel/hold)"
         );
+        assert!(app.free_drag.is_none(), "v321: a bare press is a TAP, not a carry yet");
+        // v321: arm the carry by travelling past DOCK_CARRY_ARM_PX (the held
+        // pointer moves a few px; the pins below then drive the real drag).
+        let held_pt = app.drag_press_pt;
+        frame(&mut app, &ctx, vec![moved(egui::pos2(held_pt[0] + 2.0 * DOCK_CARRY_ARM_PX, held_pt[1]))]);
+        assert!(app.free_drag.is_some(), "travel arms the carry");
         let mid = egui::pos2(700.0, 400.0);
         frame(&mut app, &ctx, vec![moved(mid)]);
         // The dock is FROZEN mid-carry: every slot exactly where it was.
