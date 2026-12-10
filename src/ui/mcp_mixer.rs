@@ -149,7 +149,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
                       plugins ack status=\u{201c}loading\u{201d} (async probe on the plugin \
                       thread \u{2014} poll chain.list until status=\u{201c}ready\u{201d}). \
                       Optional `slot` relocates the new row (insert semantics). \
-                      Instruments are refused \u{2014} they bind via \u{266a}. A plugin \
+                      Instruments are refused \u{2014} they bind via instrument.bind (the \u{266a} picker's seam). A plugin \
                       needle starts the plugin scan itself when none has run; while it is \
                       still in flight the answer is the retryable `busy` (never \
                       `not_found`) \u{2014} retry in a few seconds."
@@ -759,7 +759,7 @@ fn chain_catalog_json(app: &App) -> (Vec<Value>, Vec<Value>) {
 
 /// v289: the catalog's TRUE scan state (it used to echo `vst_note`, the
 /// last unrelated status line — "MVerb: loaded" forever on a fresh boot).
-fn scan_state_json(app: &App) -> Value {
+pub(super) fn scan_state_json(app: &App) -> Value {
     let scanning = app.vst_scan_rx.is_some();
     let ready = app.vst_scan.iter().filter(|e| e.error.is_none()).count();
     let failed = app.vst_scan.len() - ready;
@@ -780,7 +780,7 @@ fn scan_state_json(app: &App) -> Value {
 /// `vst_scan` stayed empty forever and chain.pick answered not_found for
 /// an installed plugin. Idempotent: starts the async scan when none has
 /// landed and none is in flight (the one seam the windows also use).
-fn ensure_plugin_scan(app: &mut App) {
+pub(super) fn ensure_plugin_scan(app: &mut App) {
     if !app.vst_scanned && app.vst_scan_rx.is_none() {
         app.vst_rescan();
     }
@@ -791,7 +791,7 @@ fn ensure_plugin_scan(app: &mut App) {
 /// safe; the budget stays well under the 5 s -32002 worker wait and a
 /// cold ~70-plugin scan outlasts it by design — the caller then answers
 /// the retryable `busy`, never `not_found`.
-fn wait_plugin_scan(app: &mut App, budget: std::time::Duration) {
+pub(super) fn wait_plugin_scan(app: &mut App, budget: std::time::Duration) {
     let t0 = std::time::Instant::now();
     while app.vst_scan_rx.is_some() {
         app.poll_vst_opens();
@@ -812,8 +812,8 @@ fn chain_catalog(app: &mut App, _args: &Value) -> ToolResult {
         "scripts": scripts,
         "plugins": plugins,
         "note": "chain.pick accepts a script id or a plugin id/name; entries with an \
-                 error or instrument=true are refused (instruments bind via the \u{266a} \
-                 synth picker). The plugin scan starts on the first catalog/pick call \
+                 error or instrument=true are refused (instruments bind via instrument.bind, the \u{266a} \
+                 synth picker's seam). The plugin scan starts on the first catalog/pick call \
                  (no window needed): while scanning=true the plugin list is still filling.",
     });
     if let (Some(o), Some(st)) = (out.as_object_mut(), scan_state_json(app).as_object()) {
@@ -922,8 +922,8 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         }
         if e.instrument {
             return Err(ToolError::invalid(format!(
-                "{} is an instrument \u{2014} bind it with the \u{266a} synth picker \
-                 (the mixer chain never hosts instruments)",
+                "{} is an instrument \u{2014} bind it with instrument.bind \
+                 (the \u{266a} synth picker's seam; the mixer chain never hosts instruments)",
                 e.name
             )));
         }
@@ -1277,7 +1277,7 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
             if !scripted {
                 return Err(ToolError::wrong_kind(format!(
                     "track {} has no script synth bound \u{2014} the sampler assignment \
-                     needs the sampler/drum script synth (bind it with the \u{266a} picker)",
+                     needs the sampler/drum script synth (bind it with instrument.bind)",
                     t + 1
                 )));
             }
