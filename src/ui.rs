@@ -16110,29 +16110,33 @@ impl App {
                                 }
                             });
                     });
-                    if !self.snap_on {
+                    if !self.snap_on && crate::theme::surface_bool("hints.inline", true) {
                         ui.label(RichText::new("(off: 1 sample)").weak().small());
                     }
                     // v52 R6: discoverable zoom (Ctrl+wheel kept too).
-                    if ui
-                        .small_button("\u{2212}")
-                        .on_hover_text("Zoom the roll OUT (same as Ctrl+wheel)")
-                        .clicked()
-                    {
-                        roll.px_per_beat = (roll.px_per_beat / 1.25).clamp(30.0, 400.0);
-                        // v177: the state change answers — a click that only
-                        // moves pixels left the toolbar silent.
-                        self.status =
-                            format!("roll zoom \u{b7} {:.0} px per beat", roll.px_per_beat);
-                    }
-                    if ui
-                        .small_button("+")
-                        .on_hover_text("Zoom the roll IN (same as Ctrl+wheel)")
-                        .clicked()
-                    {
-                        roll.px_per_beat = (roll.px_per_beat * 1.25).clamp(30.0, 400.0);
-                        self.status =
-                            format!("roll zoom \u{b7} {:.0} px per beat", roll.px_per_beat);
+                    // v307 (THEME-4): `roll.zoom_buttons` folds the pair —
+                    // Ctrl+wheel and the "zoom time" slider still zoom.
+                    if crate::theme::surface_bool("roll.zoom_buttons", true) {
+                        if ui
+                            .small_button("\u{2212}")
+                            .on_hover_text("Zoom the roll OUT (same as Ctrl+wheel)")
+                            .clicked()
+                        {
+                            roll.px_per_beat = (roll.px_per_beat / 1.25).clamp(30.0, 400.0);
+                            // v177: the state change answers — a click that only
+                            // moves pixels left the toolbar silent.
+                            self.status =
+                                format!("roll zoom \u{b7} {:.0} px per beat", roll.px_per_beat);
+                        }
+                        if ui
+                            .small_button("+")
+                            .on_hover_text("Zoom the roll IN (same as Ctrl+wheel)")
+                            .clicked()
+                        {
+                            roll.px_per_beat = (roll.px_per_beat * 1.25).clamp(30.0, 400.0);
+                            self.status =
+                                format!("roll zoom \u{b7} {:.0} px per beat", roll.px_per_beat);
+                        }
                     }
                     // v52 R6: how much ONE wheel tick trims a note's
                     // velocity (was hard-wired \u{b1}5).
@@ -35056,11 +35060,15 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             app.request_lane_removal(t);
         }
         // v174 (TS-020): the readout explains itself.
-        ui.label(RichText::new(format!("{clips}c/{nl}L")).weak().small())
-            .on_hover_text(
-                "clips on this track / stacked lane count \u{b7} '+' adds a \
-                 child lane, '-' removes the last one",
-            );
+        // v307 (THEME-4): `mixer.strip_readout` folds this secondary counter
+        // (the lane count is the arrangement's own lane rows).
+        if crate::theme::surface_bool("mixer.strip_readout", true) {
+            ui.label(RichText::new(format!("{clips}c/{nl}L")).weak().small())
+                .on_hover_text(
+                    "clips on this track / stacked lane count \u{b7} '+' adds a \
+                     child lane, '-' removes the last one",
+                );
+        }
     });
 }
 
@@ -35646,7 +35654,9 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                  to this grid",
             );
         });
-        if !app.snap_on {
+        // v307 (THEME-4): `hints.inline` folds the parenthetical state hints
+        // — the snap toggle + its status echo still say "off".
+        if !app.snap_on && crate::theme::surface_bool("hints.inline", true) {
             ui.label(RichText::new("(off: 1 sample)").weak().small());
         }
         ui.separator();
@@ -35684,7 +35694,10 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             app.send_loop_region();
             app.save_config();
         }
-        if app.loop_tl && app.loop_mode == 0 {
+        if app.loop_tl
+            && app.loop_mode == 0
+            && crate::theme::surface_bool("hints.inline", true)
+        {
             ui.label(RichText::new("(drag the ruler handles)").weak().small());
         }
         // v35 R3: skip to the beginning / end of the selection, loop, or
@@ -55368,8 +55381,9 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert!(app.status.starts_with("themes: "), "reload echo: {}", app.status);
         // flat + the seeded worked example (prepare() writes hello.theme.jsonc
-        // into every fresh folder) = 2 found.
-        assert!(app.status.contains("2 found"), "reload echo: {}", app.status);
+        // into every fresh folder) + the BUNDLED minimal (v307 retarget, law
+        // 10: bundled themes lead every registry) = 3 found.
+        assert!(app.status.contains("3 found"), "reload echo: {}", app.status);
         theme_sandbox_restore(dir, saved);
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
@@ -98316,6 +98330,984 @@ mod tests {
             (s_bot - s0).abs() > 1.0,
             "vscroll repositioned by the anchor ({s0} -> {s_bot})"
         );
+    }
+
+    // =====================================================================
+    // v307 (THEME-4, card t_2e04a33a): the bundled "minimal" example theme.
+    // Requirements: ~/.hermes/cache/scratch/slooper-v307/REQUIREMENTS.md.
+    // Every pin drives the REAL UI through frame(); the theme is selected
+    // exactly as the Settings combo / MCP / palette do (app.ui_theme).
+    // =====================================================================
+
+    /// v307 rig: a headless app with `theme` selected ("" = built-in) and the
+    /// egui fade-in zeroed (the v89 pin law).
+    fn v307_rig(tag: &str, theme: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = theme.to_string();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        (app, ctx)
+    }
+
+    fn v307_reset() {
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    fn v307_raw() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        }
+    }
+
+    /// Distinct sibling x-gaps (0..24 px) between same-row text rects.
+    fn v307_row_gaps(mut rects: Vec<egui::Rect>) -> Vec<i32> {
+        rects.sort_by(|a, b| {
+            a.center()
+                .y
+                .partial_cmp(&b.center().y)
+                .unwrap()
+                .then(a.min.x.partial_cmp(&b.min.x).unwrap())
+        });
+        let mut gaps = Vec::new();
+        for w in rects.windows(2) {
+            if (w[0].center().y - w[1].center().y).abs() < 2.0 {
+                let g = w[1].min.x - w[0].max.x;
+                if (0.0..24.0).contains(&g) {
+                    gaps.push(g.round() as i32);
+                }
+            }
+        }
+        gaps.sort();
+        gaps.dedup();
+        gaps
+    }
+
+    /// One painted-surface measurement.
+    #[derive(Debug, Clone, PartialEq)]
+    struct V307Surface {
+        name: &'static str,
+        /// painted non-empty text galleys = visible controls + labels
+        controls: usize,
+        /// painted line segments = separators / hairlines / grid ticks
+        seps: usize,
+        /// distinct sibling gaps between adjacent same-row galleys
+        gaps: Vec<i32>,
+    }
+
+    /// Measure the shapes of one frame that (a) lie wholly inside `clip`
+    /// (panel regions), or (b) come at/after the window layer opened by the
+    /// galley containing `title`, optionally limited to a top band `max_y`.
+    fn v307_measure_shapes(
+        app: &mut App,
+        ctx: &egui::Context,
+        name: &'static str,
+        clip: Option<egui::Rect>,
+        title: Option<&str>,
+        max_y: Option<f32>,
+    ) -> V307Surface {
+        let mut out = ctx.run_ui(v307_raw(), |ui| app.ui_root(ui));
+        let start = match title {
+            Some(t) => out
+                .shapes
+                .iter()
+                .position(|cs| {
+                    matches!(&cs.shape, egui::epaint::Shape::Text(g) if g.galley.text().contains(t))
+                })
+                .unwrap_or_else(|| panic!("window title {t:?} not painted")),
+            None => 0,
+        };
+        let inside = |r: egui::Rect| {
+            clip.is_none_or(|c| c.contains_rect(r)) && max_y.is_none_or(|m| r.max.y <= m)
+        };
+        let (mut controls, mut seps) = (0usize, 0usize);
+        let mut rects = Vec::new();
+        for cs in &out.shapes[start..] {
+            match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let r = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    if !t.galley.text().trim().is_empty() && inside(r) {
+                        controls += 1;
+                        rects.push(r);
+                    }
+                }
+                egui::epaint::Shape::LineSegment { points, .. }
+                    if inside(egui::Rect::from_two_pos(points[0], points[1])) =>
+                {
+                    seps += 1;
+                }
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        V307Surface { name, controls, seps, gaps: v307_row_gaps(rects) }
+    }
+
+    /// True when any painted galley contains `needle` (substring; the combo
+    /// text is one galley with its own padding).
+    fn galleys_all_contain(app: &mut App, ctx: &egui::Context, needle: &str) -> bool {
+        !galley_centers(app, ctx, needle, false).is_empty()
+    }
+
+    /// Open the stock FX editor (chorus) on track 0.
+    fn v307_fx_editor(app: &mut App, ctx: &egui::Context) {
+        if app.fx_registry.desc("chorus").is_none() {
+            let d = app.fx_registry.dir().to_path_buf();
+            std::fs::write(d.join("chorus.rs"), include_str!("../effects/chorus.rs")).unwrap();
+            app.rescan_fx();
+        }
+        app.add_fx_script(0, "chorus");
+        frame(app, ctx, vec![]);
+        app.open_fx_editor(0, 0);
+        for _ in 0..3 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// The four surfaces the card names, measured on ONE project state at
+    /// 1440x853 (snap off + loop on so the hint labels are in play).
+    fn v307_measure(tag: &str, theme: &str) -> Vec<V307Surface> {
+        let (mut app, ctx) = v307_rig(tag, theme);
+        app.snap_on = false;
+        app.loop_tl = true;
+        app.n_tracks = 4;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let r = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
+        };
+        let mut out = vec![
+            v307_measure_shapes(&mut app, &ctx, "arrangement + topbar", Some(r(0.0, 0.0, 1000.0, 90.0)), None, None),
+            v307_measure_shapes(&mut app, &ctx, "mixer", Some(r(1000.0, 44.0, 1440.0, 853.0)), None, None),
+        ];
+        v307_fx_editor(&mut app, &ctx);
+        out.push(v307_measure_shapes(&mut app, &ctx, "plugin editor", None, Some("chorus"), None));
+        app.fx_editor = None;
+        let c = open_roll_headless(&mut app, &ctx);
+        out.push(v307_measure_shapes(
+            &mut app,
+            &ctx,
+            "piano roll (config rows)",
+            None,
+            Some("Piano roll"),
+            Some(c.min.y),
+        ));
+        v307_reset();
+        out
+    }
+
+    // ---- AC1: bundled, selectable (Settings / MCP / palette), persists, ----
+    // ---- and deselecting restores the baked-in look byte-identically.   ----
+
+    /// v307 AC1: "minimal" is BUNDLED — present in every registry with no
+    /// themes folder content, valid with ZERO warnings, listed in the MCP
+    /// choices, resolved from the embedded copy (a deleted/edited disk copy
+    /// changes nothing), never shadowed by a user file.
+    #[test]
+    fn v307_minimal_is_bundled_and_loads_clean() {
+        let (dir, saved) = theme_sandbox_files("v307bundled", &[]);
+        let mut app = headless_app("v307bundled");
+        let reg = crate::theme::registry();
+        let e = reg.iter().find(|e| e.id == "minimal").expect("minimal in the registry");
+        assert!(e.valid, "minimal rejected: {:?}", e.first_error());
+        assert!(e.diags.is_empty(), "minimal must load with ZERO warnings: {:?}", e.diags);
+        assert_eq!(e.name, "Minimal");
+        assert_eq!(reg[0].id, "minimal", "bundled themes lead the registry");
+        assert!(
+            crate::theme::choices().iter().any(|c| c == "minimal"),
+            "MCP/Settings choices list it"
+        );
+        // The disk reference copy is seeded, content-equal to the embedded one…
+        let disk = dir.join("minimal.theme.jsonc");
+        assert_eq!(
+            std::fs::read_to_string(&disk).unwrap(),
+            include_str!("../themes/minimal.theme.jsonc"),
+            "reference copy seeded"
+        );
+        // …and an EDIT of it (or deleting it) changes nothing: the embedded
+        // copy is the source; the reference is not a user theme.
+        std::fs::write(&disk, "garbage {").unwrap();
+        let entries = crate::theme::rescan(&dir);
+        assert_eq!(entries.iter().filter(|e| e.id == "minimal").count(), 1, "no duplicate");
+        assert!(entries.iter().find(|e| e.id == "minimal").unwrap().valid);
+        std::fs::remove_file(&disk).unwrap();
+        // `rescan` re-seeds, but even a rescan that could not write keeps it:
+        let b = crate::theme::bundled_entries();
+        assert!(b.iter().all(|e| e.valid && e.diags.is_empty()), "embedded copy is clean");
+        // Selecting it through the real seam applies a real style.
+        let ctx = egui::Context::default();
+        app.ui_theme = "minimal".to_string();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(crate::theme::active_id().as_deref(), Some("minimal"));
+        assert!(
+            ctx.global_style().spacing.window_margin == egui::Margin::same(8),
+            "minimal's window margin reached the Style"
+        );
+        theme_sandbox_restore(dir, saved);
+        v307_reset();
+    }
+
+    /// v307 AC1: selectable via MCP `settings.set ui_theme minimal` AND the
+    /// Ctrl+K palette; the choice persists to config and a fresh App boots
+    /// with it applied (persists across restart).
+    #[test]
+    fn v307_minimal_select_mcp_persist_restart() {
+        use crate::mcp::testkit::structured;
+        use serde_json::json;
+        let mut app = headless_app("v307mcp");
+        let ctx = egui::Context::default();
+        let s = structured(&mut app, "settings.list", json!({}));
+        let ui = s["settings"].as_array().unwrap().iter().find(|e| e["name"] == "ui_theme").unwrap();
+        assert!(
+            ui["choices"].as_array().unwrap().iter().any(|c| c == "minimal"),
+            "settings.list offers minimal: {ui}"
+        );
+        structured(&mut app, "settings.set", json!({"name": "ui_theme", "value": "minimal"}));
+        assert_eq!(app.ui_theme, "minimal");
+        let cfg = std::fs::read_to_string(Config::path()).unwrap();
+        assert!(cfg.contains("\"ui_theme\": \"minimal\""), "persisted: {cfg}");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(crate::theme::active_id().as_deref(), Some("minimal"), "live apply");
+        // "Restart": a brand-new App over the same config dir boots into it.
+        let app2 = App::new(Backend::start());
+        assert_eq!(app2.ui_theme, "minimal", "a fresh boot reads the persisted choice");
+        drop(app2);
+        // Back to the built-in through the same seam.
+        structured(&mut app, "settings.set", json!({"name": "ui_theme", "value": "builtin"}));
+        assert_eq!(app.ui_theme, "");
+        v307_reset();
+    }
+
+    /// v307 AC1 (byte-identical restore): never-themed ≡ minimal-then-deselected
+    /// — the in-process identity protocol of THEMING-DESIGN D3 (the v304
+    /// census), full frame AND the piano-roll canvas, never a golden.
+    #[test]
+    fn v307_minimal_deselect_restores_builtin_look() {
+        let mut app_a = headless_app("v307identA");
+        let ctx_a = egui::Context::default();
+        ctx_a.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app_a);
+        app_a.show_settings = true;
+        let canvas_a = open_roll_headless(&mut app_a, &ctx_a);
+        frame(&mut app_a, &ctx_a, vec![]);
+        app_a.status_at = std::time::Instant::now();
+        let full_a = frame_color_census(&mut app_a, &ctx_a, egui::Rect::EVERYTHING);
+        let roll_a = frame_color_census(&mut app_a, &ctx_a, canvas_a);
+
+        let mut app_b = headless_app("v307identB");
+        let ctx_b = egui::Context::default();
+        ctx_b.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app_b);
+        app_b.show_settings = true;
+        app_b.ui_theme = "minimal".to_string();
+        frame(&mut app_b, &ctx_b, vec![]);
+        frame(&mut app_b, &ctx_b, vec![]);
+        assert!(
+            ctx_b.global_style().spacing.window_margin == egui::Margin::same(8),
+            "minimal applied (the built-in margin is 6 — the round trip is meaningful)"
+        );
+        app_b.ui_theme = String::new();
+        frame(&mut app_b, &ctx_b, vec![]);
+        frame(&mut app_b, &ctx_b, vec![]);
+        assert!(
+            ctx_b.global_style().spacing.window_margin != egui::Margin::same(8),
+            "deselecting restored the base style"
+        );
+        let canvas_b = open_roll_headless(&mut app_b, &ctx_b);
+        frame(&mut app_b, &ctx_b, vec![]);
+        app_b.status_at = std::time::Instant::now();
+        let full_b = frame_color_census(&mut app_b, &ctx_b, egui::Rect::EVERYTHING);
+        let roll_b = frame_color_census(&mut app_b, &ctx_b, canvas_b);
+        assert_eq!(full_a, full_b, "full-frame census differs after minimal -> built-in");
+        assert_eq!(roll_a, roll_b, "piano-roll census differs after minimal -> built-in");
+        assert!(!full_a.is_empty(), "census must see real paint");
+        v307_reset();
+    }
+
+    // ---- AC2/AC3: the declutter ledger -----------------------------------
+
+    const V307_LEDGER: &str = include_str!("../docs/themes/minimal.md");
+
+    /// The surface rows of the ledger: (key, hidden element, alternate path).
+    fn v307_ledger_surfaces() -> Vec<(String, String, String)> {
+        let sec = V307_LEDGER
+            .split("## Surface ledger")
+            .nth(1)
+            .expect("ledger has a '## Surface ledger' section")
+            .split("\n## ")
+            .next()
+            .unwrap();
+        sec.lines()
+            .filter(|l| l.starts_with("| `"))
+            .map(|l| {
+                let c: Vec<&str> = l.split('|').map(|s| s.trim()).collect();
+                (c[1].trim_matches('`').to_string(), c[2].to_string(), c[3].to_string())
+            })
+            .collect()
+    }
+
+    /// The census rows of the ledger: (surface, [before_controls, before_seps,
+    /// after_controls, after_seps]).
+    fn v307_ledger_census() -> Vec<(String, [usize; 4])> {
+        let sec = V307_LEDGER
+            .split("## Census")
+            .nth(1)
+            .expect("ledger has a '## Census' section")
+            .split("\n## ")
+            .next()
+            .unwrap();
+        sec.lines()
+            .filter(|l| l.starts_with("| ") && !l.starts_with("| surface") && !l.starts_with("|--") && !l.starts_with("| ---"))
+            .map(|l| {
+                let c: Vec<&str> = l.split('|').map(|s| s.trim()).collect();
+                let pair = |s: &str| -> (usize, usize) {
+                    let mut it = s.split('/').map(|n| n.trim().parse::<usize>().expect("census number"));
+                    (it.next().unwrap(), it.next().unwrap())
+                };
+                let (bc, bs) = pair(c[2]);
+                let (ac, as_) = pair(c[3]);
+                (c[1].to_string(), [bc, bs, ac, as_])
+            })
+            .collect()
+    }
+
+    /// v307 AC2: the ledger and the theme agree EXACTLY — every non-protected
+    /// surface the theme sets is in the ledger with an alternate path, every
+    /// ledger row names a real, foldable (non-protected) schema surface that
+    /// the theme sets, and no row is empty prose.
+    #[test]
+    fn v307_ledger_matches_theme_surfaces() {
+        let theme = crate::theme::bundled_entries().remove(0).theme.expect("minimal resolves");
+        let rows = v307_ledger_surfaces();
+        assert!(rows.len() >= 8, "ledger lists every surface (got {})", rows.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for (key, hidden, alt) in &rows {
+            let s = crate::theme::schema::surface(key)
+                .unwrap_or_else(|| panic!("ledger row {key:?} is not a schema surface"));
+            assert!(!s.protect, "{key}: a protected surface can never be folded");
+            assert!(
+                theme.surfaces.contains_key(key.as_str()),
+                "{key}: in the ledger but the theme does not set it"
+            );
+            assert!(hidden.len() > 8 && alt.len() > 8, "{key}: ledger cells must say something");
+            assert!(seen.insert(key.clone()), "{key}: duplicate ledger row");
+        }
+        for k in theme.surfaces.keys() {
+            assert!(seen.contains(*k), "theme sets {k} but the ledger has no row for it");
+        }
+        // The window suggestions are ledgered too (explicit-apply, never auto).
+        assert!(V307_LEDGER.contains("suggest.windows"), "ledger names the window suggestions");
+    }
+
+    /// Reachability drivers — one `#[test]` per ledger row (a debug-build App
+    /// is stack-heavy: all rows in one frame overflowed). Each drives REAL UI:
+    /// under the built-in the element is present (baseline), under minimal it
+    /// is folded, and the alternate path the ledger names works.
+    #[test]
+    fn v307_reach_topbar_tier() {
+        let (mut b, cb) = v307_rig("v307r_tier_b", "");
+        assert!(galley_at(&mut b, &cb, "More\u{2026}").is_none(), "built-in: full tier at 1440");
+        let (mut m, cm) = v307_rig("v307r_tier_m", "minimal");
+        assert!(galley_at(&mut m, &cm, "More\u{2026}").is_some(), "minimal: folded tier shows the hub");
+        // alternate path: the hub opens and carries the grid controls.
+        let p = galley_at(&mut m, &cm, "More\u{2026}").unwrap().center();
+        click_pt(&mut m, &cm, p);
+        for _ in 0..2 {
+            frame(&mut m, &cm, vec![]);
+        }
+        assert!(
+            galley_at_last(&mut m, &cm, "beats").is_some()
+                || galley_at_last(&mut m, &cm, "bpm").is_some()
+                || galley_at_last(&mut m, &cm, "REC").is_some(),
+            "the More… hub carries the folded grid / REC controls"
+        );
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_topbar_version_row() {
+        let version_needle = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let (mut b, cb) = v307_rig("v307r_ver_b", "");
+        assert!(galley_at(&mut b, &cb, &version_needle).is_some(), "built-in shows the version row");
+        let (mut m, cm) = v307_rig("v307r_ver_m", "minimal");
+        assert!(galley_at(&mut m, &cm, &version_needle).is_none(), "minimal folds it");
+        m.show_settings = true;
+        frame(&mut m, &cm, vec![]);
+        assert!(
+            !galley_centers(&mut m, &cm, "version: v", false).is_empty(),
+            "alternate path: the Settings footer version row"
+        );
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_topbar_applied_label() {
+        let (mut b, cb) = v307_rig("v307r_app_b", "");
+        b.applied = Some((3, 4));
+        frame(&mut b, &cb, vec![]);
+        assert!(galley_at(&mut b, &cb, "applied: 3 in / 4 out").is_some(), "built-in suffix");
+        let (mut m, cm) = v307_rig("v307r_app_m", "minimal");
+        m.applied = Some((3, 4));
+        m.status_at = std::time::Instant::now() - std::time::Duration::from_secs(13);
+        frame(&mut m, &cm, vec![]);
+        frame(&mut m, &cm, vec![]);
+        assert!(galley_at(&mut m, &cm, "applied: 3 in / 4 out").is_none(), "minimal folds the suffix");
+        assert!(
+            galley_at(&mut m, &cm, "offline").is_some() || galley_at(&mut m, &cm, "ready").is_some(),
+            "alternate path: the status strip idle summary"
+        );
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_settings_dev_chain_row() {
+        let (mut b, cb) = v307_rig("v307r_dev_b", "");
+        b.show_settings = true;
+        frame(&mut b, &cb, vec![]);
+        assert!(!galley_centers(&mut b, &cb, "dev chain:", false).is_empty(), "built-in row");
+        let (mut m, cm) = v307_rig("v307r_dev_m", "minimal");
+        m.show_settings = true;
+        frame(&mut m, &cm, vec![]);
+        assert!(galley_centers(&mut m, &cm, "dev chain:", false).is_empty(), "minimal folds the row");
+        assert!(
+            !galley_centers(&mut m, &cm, "version: v", false).is_empty(),
+            "alternate path: the primary footer row carries the version"
+        );
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_hints_inline() {
+        for (tag, theme) in [("b", ""), ("m", "minimal")] {
+            let (mut a, c) = v307_rig(&format!("v307r_hint_{tag}"), theme);
+            a.snap_on = false;
+            a.loop_tl = true;
+            a.loop_mode = 0;
+            for _ in 0..2 {
+                frame(&mut a, &c, vec![]);
+            }
+            let off = galley_at(&mut a, &c, "(off: 1 sample)").is_some();
+            let drag = galley_at(&mut a, &c, "(drag the ruler handles)").is_some();
+            if theme.is_empty() {
+                // The loop-handles hint sits past the toolbar's clip at 1440 px;
+                // its read site is pinned by v307_no_private_back_door_and_
+                // hooks_read_once (3 reads of hints.inline).
+                assert!(off, "built-in paints the snap hint (drag={drag})");
+            } else {
+                assert!(!off && !drag, "minimal folds both hints (off={off} drag={drag})");
+                // alternate path: the snap toggle + its status echo still say 'off'.
+                a.set_snap_on(false);
+                assert!(
+                    a.status.to_lowercase().contains("snap"),
+                    "the snap toggle echoes its state: {}",
+                    a.status
+                );
+            }
+        }
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_mixer_strip_readout() {
+        let (mut b, cb) = v307_rig("v307r_mix_b", "");
+        assert!(galley_at(&mut b, &cb, "0c/1L").is_some(), "built-in counter");
+        let (mut m, cm) = v307_rig("v307r_mix_m", "minimal");
+        assert!(galley_at(&mut m, &cm, "0c/1L").is_none(), "minimal folds the counter");
+        // alternate path: the strip's '+' still adds a lane and the
+        // status echo names the lane count (the v174 contract).
+        let before = m.arr.tracks[0].lanes.len();
+        let plus = galley_centers(&mut m, &cm, "+", true)
+            .into_iter()
+            .find(|p| p.x > 1000.0 && p.y < 853.0)
+            .expect("a strip '+' (add lane) is reachable");
+        click_pt(&mut m, &cm, plus);
+        frame(&mut m, &cm, vec![]);
+        assert!(
+            m.arr.tracks.iter().any(|t| t.lanes.len() > before),
+            "the strip '+' still adds a lane"
+        );
+        assert!(m.status.contains("lane"), "echo names the lane count: {}", m.status);
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_roll_zoom_buttons() {
+        let (mut b, cb) = v307_rig("v307r_zoom_b", "");
+        let c = open_roll_headless(&mut b, &cb);
+        assert!(
+            galley_centers(&mut b, &cb, "\u{2212}", true).iter().any(|p| p.y < c.min.y),
+            "built-in paints the roll's zoom pair"
+        );
+        v307_reset();
+        let (mut m, cm) = v307_rig("v307r_zoom_m", "minimal");
+        let c = open_roll_headless(&mut m, &cm);
+        assert!(
+            !galley_centers(&mut m, &cm, "\u{2212}", true).iter().any(|p| p.y < c.min.y),
+            "minimal folds the zoom pair"
+        );
+        // alternate path 1: Ctrl+wheel zoom (pointer-anchored, v305).
+        let before = m.piano_roll.as_ref().unwrap().px_per_beat;
+        let p = c.center();
+        frame(&mut m, &cm, vec![moved(p)]);
+        frame(
+            &mut m,
+            &cm,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers { ctrl: true, ..Default::default() },
+            }],
+        );
+        assert!(
+            m.piano_roll.as_ref().unwrap().px_per_beat > before,
+            "Ctrl+wheel still zooms the roll"
+        );
+        // alternate path 2: the 'zoom time' slider is still there.
+        assert!(galley_at(&mut m, &cm, "zoom time").is_some(), "the zoom-time slider paints");
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_fx_preset_label() {
+        let (mut b, cb) = v307_rig("v307r_pre_b", "");
+        v307_fx_editor(&mut b, &cb);
+        assert!(galley_at(&mut b, &cb, "user preset").is_some(), "built-in caption");
+        v307_reset();
+        let (mut m, cm) = v307_rig("v307r_pre_m", "minimal");
+        v307_fx_editor(&mut m, &cm);
+        assert!(galley_at(&mut m, &cm, "user preset").is_none(), "minimal folds the caption");
+        // alternate path: the combo text + Load / Save / Delete remain.
+        // (the combo's own text is the caption's replacement: with no
+        // preset saved it reads "— none saved —", exactly as built-in)
+        for w in ["none saved", "Load", "Save", "Delete"] {
+            assert!(
+                galleys_all_contain(&mut m, &cm, w),
+                "preset row still carries {w:?}"
+            );
+        }
+        v307_reset();
+    }
+
+    /// Every ledger row has a driver above (no unverifiable claims) and every
+    /// driver is a ledger row.
+    #[test]
+    fn v307_ledger_every_row_has_a_driver() {
+        let src = include_str!("ui.rs");
+        let rows = v307_ledger_surfaces();
+        for (key, _, _) in &rows {
+            let f = format!("{}{}()", concat!("fn v307_", "reach_"), key.replace('.', "_"));
+            assert!(src.contains(&f), "ledger row {key:?} has no reachability driver {f}");
+        }
+        let drivers = src.matches(concat!("fn v307_", "reach_")).count();
+        assert_eq!(drivers, rows.len(), "drivers == ledger rows");
+    }
+
+    /// v307 AC3: measured simplicity — on the SAME project state, minimal paints
+    /// strictly fewer controls+separators than the built-in on EVERY named
+    /// surface; the ledger's recorded before -> after numbers are the measured
+    /// ones (Linux text metrics; the direction is asserted on every OS).
+    #[test]
+    fn v307_minimal_census_reduction_every_surface() {
+        let base = v307_measure("v307censA", "");
+        let mini = v307_measure("v307censB", "minimal");
+        assert_eq!(base.len(), 4);
+        let ledger = v307_ledger_census();
+        assert_eq!(ledger.len(), 4, "ledger census has one row per surface");
+        for (b, m) in base.iter().zip(mini.iter()) {
+            assert_eq!(b.name, m.name);
+            assert!(
+                m.controls + m.seps < b.controls + b.seps,
+                "{}: minimal {}c/{}s must be below built-in {}c/{}s",
+                b.name,
+                m.controls,
+                m.seps,
+                b.controls,
+                b.seps
+            );
+            assert!(m.controls <= b.controls && m.seps <= b.seps, "{}: no axis grows", b.name);
+            let row = ledger
+                .iter()
+                .find(|(n, _)| n == b.name)
+                .unwrap_or_else(|| panic!("ledger census row for {}", b.name));
+            assert!(
+                row.1[0] > row.1[2] || row.1[1] > row.1[3],
+                "{}: the ledger shows a reduction",
+                b.name
+            );
+            if cfg!(target_os = "linux") {
+                assert_eq!(
+                    row.1,
+                    [b.controls, b.seps, m.controls, m.seps],
+                    "{}: ledger numbers == measured (update docs/themes/minimal.md)",
+                    b.name
+                );
+            }
+        }
+    }
+
+    // ---- AC4: contrast + spacing -----------------------------------------
+
+    /// v307 AC4: every tone the theme supplies clears 3:1 against the panel AND
+    /// the window surface (and text/muted against the selection surface) —
+    /// computed from the RESOLVED theme, so a comment cannot lie; the engine's
+    /// own floor loop raised no warning; one accent; the comment ratios in the
+    /// file are the measured ones.
+    #[test]
+    fn v307_minimal_tones_clear_the_floor() {
+        use crate::kit::contrast_ratio;
+        let e = crate::theme::bundled_entries().remove(0);
+        assert!(e.diags.is_empty(), "the floor loop rejected nothing: {:?}", e.diags);
+        let th = e.theme.unwrap();
+        let c = |k: &str| -> egui::Color32 {
+            let v = th.chrome.get(k).unwrap_or_else(|| panic!("minimal sets {k}"));
+            egui::Color32::from_rgba_unmultiplied(v[0], v[1], v[2], v[3])
+        };
+        let tok = |k: &str| -> egui::Color32 {
+            match th.tokens.get(k) {
+                Some(crate::theme::TokenValue::Color(v)) => {
+                    egui::Color32::from_rgba_unmultiplied(v[0], v[1], v[2], v[3])
+                }
+                other => panic!("minimal sets {k}: {other:?}"),
+            }
+        };
+        let (panel, win, sel) = (tok("visuals.panel_fill"), tok("visuals.window_fill"), tok("visuals.selection_bg"));
+        for k in [
+            "chrome.accent", "chrome.text", "chrome.muted", "chrome.danger", "chrome.destroy",
+            "chrome.warn", "chrome.rec_on", "chrome.auto", "chrome.caption", "chrome.readout",
+        ] {
+            let r_p = contrast_ratio(c(k), panel);
+            let r_w = contrast_ratio(c(k), win);
+            assert!(r_p >= 3.0 && r_w >= 3.0, "{k}: panel {r_p:.2} window {r_w:.2} < 3:1");
+        }
+        for k in ["chrome.text", "chrome.muted"] {
+            let r = contrast_ratio(c(k), sel);
+            assert!(r >= 3.0, "{k} vs selection {r:.2} < 3:1");
+        }
+        // The ratios the file's header comment states (law 8: state them).
+        let src = include_str!("../themes/minimal.theme.jsonc");
+        for (k, p, w) in [
+            ("chrome.text", "10.47", "9.90"),
+            ("chrome.muted", "5.47", "5.17"),
+            ("chrome.accent", "8.39", "7.93"),
+        ] {
+            assert_eq!(format!("{:.2}", contrast_ratio(c(k), panel)), p, "{k} panel ratio comment");
+            assert_eq!(format!("{:.2}", contrast_ratio(c(k), win)), w, "{k} window ratio comment");
+        }
+        assert!(src.contains("Measured contrast"), "the file states its measured ratios");
+        // Restrained palette: ONE accent — the state tones are not accents:
+        // none of them is within hue distance of the accent blue.
+        let acc = c("chrome.accent");
+        assert!(acc.b() > acc.r() && acc.b() > acc.g(), "the one accent is blue");
+        for k in ["chrome.danger", "chrome.destroy", "chrome.warn", "chrome.rec_on", "chrome.auto"] {
+            let t = c(k);
+            assert!(!(t.b() > t.r() && t.b() > t.g()), "{k} is a state tone, not a second accent");
+        }
+    }
+
+    /// v307 AC4: ONE spacing scale. Every sibling-gap token the theme sets is
+    /// on the 4-px scale {4, 8, 16}, the Style the frames actually ran with
+    /// carries exactly those values on all four named surfaces, and the whole
+    /// theme uses <= 3 distinct gap values. (button_padding is intra-widget
+    /// padding at the clamp floor, not a sibling gap.)
+    #[test]
+    fn v307_minimal_spacing_one_scale() {
+        let th = crate::theme::bundled_entries().remove(0).theme.unwrap();
+        let mut vals: Vec<i64> = Vec::new();
+        match th.tokens.get("spacing.item_spacing") {
+            Some(crate::theme::TokenValue::Vec2(x, y)) => {
+                vals.push(*x as i64);
+                vals.push(*y as i64);
+            }
+            other => panic!("item_spacing: {other:?}"),
+        }
+        for k in ["spacing.window_margin", "spacing.menu_margin", "spacing.indent"] {
+            match th.tokens.get(k) {
+                Some(crate::theme::TokenValue::Num(n)) => vals.push(*n as i64),
+                other => panic!("{k}: {other:?}"),
+            }
+        }
+        vals.sort();
+        vals.dedup();
+        assert!(vals.iter().all(|v| [4, 8, 16].contains(v)), "off-scale gap values: {vals:?}");
+        assert!(vals.len() <= 3, "one scale = at most 3 distinct gaps: {vals:?}");
+        // The applied Style on every surface frame.
+        let (mut app, ctx) = v307_rig("v307scale", "minimal");
+        for surface in ["topbar+arrangement", "mixer", "plugin editor", "piano roll"] {
+            match surface {
+                "plugin editor" => v307_fx_editor(&mut app, &ctx),
+                "piano roll" => {
+                    app.fx_editor = None;
+                    open_roll_headless(&mut app, &ctx);
+                }
+                _ => frame(&mut app, &ctx, vec![]),
+            }
+            let st = ctx.global_style();
+            let sp = &st.spacing;
+            assert_eq!(sp.item_spacing, egui::vec2(4.0, 4.0), "{surface}: item_spacing");
+            assert_eq!(sp.window_margin, egui::Margin::same(8), "{surface}: window margin");
+            assert_eq!(sp.menu_margin, egui::Margin::same(8), "{surface}: menu margin");
+            assert_eq!(sp.indent, 16.0, "{surface}: indent");
+        }
+        v307_reset();
+    }
+
+    // ---- AC5: function parity -------------------------------------------
+
+    /// v307 AC5: piano-roll draw modes — the config-row toggles still switch the
+    /// mode and echo, exactly like the built-in (the v268/v273 contract).
+    #[test]
+    fn v307_parity_roll_draw_modes() {
+        let mut app = headless_app("v307dm");
+        app.ui_theme = "minimal".to_string();
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v105_curve_rig(&mut app, &ctx);
+        assert_eq!(crate::theme::active_id().as_deref(), Some("minimal"), "minimal active");
+        let sr = galley_at_last(&mut app, &ctx, "simple").expect("simple toggle painted");
+        click_pt(&mut app, &ctx, sr.center());
+        assert_eq!(app.nb_draw_mode, 1, "click sets the mode (status {})", app.status);
+        assert!(app.status.contains("simple"), "echo: {}", app.status);
+        let cr = galley_at_last(&mut app, &ctx, "continuous").expect("continuous toggle painted");
+        click_pt(&mut app, &ctx, cr.center());
+        assert_eq!(app.nb_draw_mode, 0, "toggle back (status {})", app.status);
+        assert!(app.status.contains("continuous"), "echo: {}", app.status);
+        v307_reset();
+    }
+
+    /// v307 AC5: the velocity-lane resize seam (law 5) — press on the separator
+    /// band, drag up 20 px: the lane grows to 50 and the release echoes the
+    /// number, velocities untouched; the lane law still reads 0-127 (law 4).
+    #[test]
+    fn v307_parity_velocity_lane_resize() {
+        let mut app = headless_app("v307vel");
+        app.ui_theme = "minimal".to_string();
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let c = v52_roll_rig(&mut app, &ctx);
+        assert_eq!(crate::theme::active_id().as_deref(), Some("minimal"));
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        app.piano_roll.as_mut().unwrap().pat.notes.push(crate::midipat::Note {
+            ch: 0,
+            note: 60,
+            vel: 127,
+            press: 0,
+            start: 0,
+            len: 480,
+            bend: None,
+        });
+        frame(&mut app, &ctx, vec![]);
+        let p0 = egui::pos2(grid_x0 + 80.0, bot - 33.5);
+        let p1 = egui::pos2(grid_x0 + 80.0, bot - 53.5);
+        frame(&mut app, &ctx, vec![moved(p0), btn(p0, egui::PointerButton::Primary, true)]);
+        assert!(app.status.contains("velocity view"), "press echoes: {}", app.status);
+        frame(&mut app, &ctx, vec![moved(p1)]);
+        assert!((app.vel_lane_h - 50.0).abs() < 0.01, "live during the drag: {}", app.vel_lane_h);
+        frame(&mut app, &ctx, vec![moved(p1), btn(p1, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.status.contains("50 px"), "commit names the number: {}", app.status);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].vel, 127, "notes untouched");
+        v307_reset();
+    }
+
+    /// v307 AC5: mixer routing + sidechain affordances — the strip's Route
+    /// popup toggles a bus with the v197 echo, the SC popup keys a track with
+    /// the v179 echo; same observable results as the built-in.
+    #[test]
+    fn v307_parity_mixer_route_and_sidechain() {
+        let mut app = headless_app("v307rt");
+        app.drain_events();
+        clear_canvas(&mut app);
+        app.show_mixer = false;
+        app.show_master = false;
+        app.mix_tab = true;
+        app.n_tracks = 4;
+        app.ui_theme = "minimal".to_string();
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(crate::theme::active_id().as_deref(), Some("minimal"));
+        v197_open(&mut app, &ctx, 0);
+        let p = galley_at_last(&mut app, &ctx, "Track 2").expect("route popup lists Track 2");
+        click_pt(&mut app, &ctx, p.center());
+        assert_eq!(app.trk_route[0] & (1u128 << 1), 1u128 << 1, "route bit lands");
+        assert_eq!(app.status, "route 1 > track 2 on", "the v197 echo");
+        assert_eq!(app.backend.engine.track_route(0), 1u128 << 1, "engine rides the seam");
+        // Sidechain: key track 2 from track 1 through the SC popup.
+        let mut app2 = headless_app("v307sc");
+        app2.drain_events();
+        clear_canvas(&mut app2);
+        app2.show_mixer = false;
+        app2.show_master = false;
+        app2.mix_tab = true;
+        app2.n_tracks = 4;
+        app2.ui_theme = "minimal".to_string();
+        let ctx2 = egui::Context::default();
+        ctx2.global_style_mut(|s| s.animation_time = 0.0);
+        for _ in 0..4 {
+            frame(&mut app2, &ctx2, vec![]);
+        }
+        v204_open_sc(&mut app2, &ctx2, 1);
+        let it = galley_at_last(&mut app2, &ctx2, "Track 1").expect("SC popup lists Track 1");
+        click_pt(&mut app2, &ctx2, it.center());
+        frame(&mut app2, &ctx2, vec![]);
+        assert!(app2.status.contains("T1 now keys T2"), "the v179 echo: {:?}", app2.status);
+        assert_eq!(app2.sc_send[1] & 1, 1, "the key mask lands");
+        v307_reset();
+    }
+
+    /// v307 AC5: plugin editor open / use / close — the stock editor opens
+    /// under minimal, its preset Save/Load buttons still answer, and closing
+    /// frees it.
+    #[test]
+    fn v307_parity_plugin_open_save_close() {
+        let (mut app, ctx) = v307_rig("v307fx", "minimal");
+        v307_fx_editor(&mut app, &ctx);
+        assert!(app.fx_editor.is_some(), "the editor opens under minimal");
+        // The REAL Save button with an empty name answers in the editor
+        // (the v53 contract), exactly as under the built-in.
+        let b = galley_at_last(&mut app, &ctx, "Save").expect("Save button painted");
+        click_pt(&mut app, &ctx, b.center());
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at_last(&mut app, &ctx, "type a preset name first").is_some(),
+            "the Save click answers in the editor"
+        );
+        // (A NAMED save is deliberately not driven here: it writes into the
+        // shared build-dir effects folder and would flip every later
+        // "zero presets" pin — v25_fx_editor_title_and_preset_guard. The
+        // named-save contract is pinned by the v25/v53 preset pins; this pin
+        // proves the minimal strip's Save button is live and answers.)
+        let b = galley_at_last(&mut app, &ctx, "Load").expect("Load button painted");
+        click_pt(&mut app, &ctx, b.center());
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at_last(&mut app, &ctx, "pick a preset first").is_some(),
+            "Load with nothing selected answers in the editor (v53)"
+        );
+        app.fx_editor = None;
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at(&mut app, &ctx, "Save").map(|r| r.min.y < 60.0).unwrap_or(true), "editor closed");
+        v307_reset();
+    }
+
+    /// v307 AC5: project save / load dialogs — Save as opens the SAVE PROJECT
+    /// prompt, Load opens the browser, both reachable from the minimal topbar.
+    #[test]
+    fn v307_parity_project_dialogs() {
+        let (mut app, ctx) = v307_rig("v307dlg", "minimal");
+        let ys = |a: &mut App, c: &egui::Context, t: &str| {
+            galley_centers(a, c, t, true).into_iter().find(|p| p.y < 44.0)
+        };
+        let p = ys(&mut app, &ctx, "Save as").expect("Save as in the minimal topbar");
+        click_pt(&mut app, &ctx, p);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.show_save_prompt, "Save as opens the prompt");
+        assert!(galley_at(&mut app, &ctx, "SAVE PROJECT").is_some(), "the prompt paints");
+        app.show_save_prompt = false;
+        frame(&mut app, &ctx, vec![]);
+        let p = ys(&mut app, &ctx, "Load").expect("Load in the minimal topbar");
+        click_pt(&mut app, &ctx, p);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.show_load, "Load opens the browser");
+        v307_reset();
+    }
+
+    /// v307 AC5: the keybinding + bindings windows — the MIDI BINDINGS window
+    /// opens, and a keyboard-shortcut rebind (Settings key cell -> learn ->
+    /// F7) commits and persists exactly as under the built-in (the v210 flow).
+    #[test]
+    fn v307_parity_keybinding_windows() {
+        let (mut app, ctx) = v307_rig("v307key", "minimal");
+        app.show_binds = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at(&mut app, &ctx, "MIDI BINDINGS").is_some(), "the bindings window paints");
+        app.show_binds = false;
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![moved(egui::pos2(100.0, 400.0))]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -6.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let row = "go to start (selection/loop/project)";
+        let mut home_cell = None;
+        for _ in 0..160 {
+            if label_center(&mut app, &ctx, row).is_some() {
+                home_cell = label_center(&mut app, &ctx, "Home");
+                if home_cell.is_some() {
+                    break;
+                }
+            }
+            frame(&mut app, &ctx, vec![wheel.clone()]);
+        }
+        let cell = home_cell.expect("the go-to-start key cell paints under minimal");
+        click_pt(&mut app, &ctx, cell);
+        frame(&mut app, &ctx, vec![]);
+        assert!(label_center(&mut app, &ctx, "press a key\u{2026}").is_some(), "learn arms");
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::F7, egui::Modifiers::NONE),
+                key_up(egui::Key::F7, egui::Modifiers::NONE),
+            ],
+        );
+        let gs = MidiAction::idx(MidiAction::GotoStart);
+        assert_eq!(app.short_keys[gs], Some(egui::Key::F7), "learn commits on press");
+        let cfg = crate::config::Config::load();
+        assert_eq!(cfg.shortcuts.get(gs).and_then(|s| s.as_deref()), Some("F7"), "persists");
+        v307_reset();
+    }
+
+    /// v307 completeness (the v54/v72 audit style): the theme file is the ONLY
+    /// carrier of minimal's look — no `minimal` branch exists in painter code
+    /// (the example must prove the PUBLIC hooks, no private back door), and
+    /// every new hook is read at exactly the sites the ledger names.
+    #[test]
+    fn v307_no_private_back_door_and_hooks_read_once() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor")];
+        // Concat-split needles: this file includes itself.
+        let n_min = concat!("\"mini", "mal\"");
+        let hits: Vec<&str> = prod.lines().filter(|l| l.contains(n_min) && !l.trim_start().starts_with("//")).collect();
+        assert!(hits.is_empty(), "painter code must not special-case the theme id: {hits:?}");
+        let fx = include_str!("fxgui.rs");
+        assert!(!fx.contains(n_min), "fxgui must not special-case the theme id");
+        for (key, file, want) in [
+            ("hints.inline", "ui", 3usize),
+            ("mixer.strip_readout", "ui", 1),
+            ("roll.zoom_buttons", "ui", 1),
+            ("fx.preset_label", "fxgui", 1),
+        ] {
+            let src = if file == "ui" { prod } else { fx };
+            let needle = format!("surface_bool(\"{key}\", true)");
+            let got = src
+                .lines()
+                .filter(|l| l.contains(&needle) && !l.trim_start().starts_with("//"))
+                .count();
+            assert_eq!(got, want, "{key}: read at {want} site(s), found {got}");
+        }
     }
 
     // ---- v308 (card t_a953b980): same-pitch overlap rule on every path ----

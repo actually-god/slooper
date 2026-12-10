@@ -8,6 +8,19 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Bundled `minimal` UI theme** (v307): a second, quieter look that ships
+  inside the binary next to the baked-in UI — flat buttons, one accent, calm
+  neutrals, hairline separators, a roomier 4/8/16-px rhythm, and the secondary
+  chrome folded (top-bar fold tier, version line, I/O suffix, dev-chain row,
+  parenthetical hints, the mixer strip's clip/lane counter, the piano roll's
+  zoom buttons, the plugin editor's preset caption). Nothing is removed — every
+  folded control keeps a path that reaches it (`docs/themes/minimal.md`).
+  Select it in Settings ▸ GUI ▸ ui theme, Ctrl+K, or `settings.set ui_theme
+  minimal`; choose built-in to restore the original look exactly. Written only
+  with public theme hooks, which grew additively: token `visuals.separator`
+  and surfaces `hints.inline`, `mixer.strip_readout`, `roll.zoom_buttons`,
+  `fx.preset_label`.
+
 - **Custom-theme engine (backend; no new look yet).** A theme is one
   `<id>.theme.jsonc` file in the new `themes/` data folder (Linux
   `~/.local/share/slooper/themes`, Windows `%LOCALAPPDATA%\slooper\themes`):
