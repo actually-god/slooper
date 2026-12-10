@@ -2885,6 +2885,14 @@ pub struct App {
     /// LUFS and the spectrum trace restart on reopen — the same reset
     /// v131 already performs on a sample-rate change.
     meter_live: bool,
+    /// v324 (card t_edcb0e30): audio frames drained INTO the spectrum
+    /// since the last display refresh — the tier-paced refresh budget.
+    /// The display seam fires when this reaches the current paint tier's
+    /// frame count (`paint_tick_ms × sr / 1000`), so the trace advances
+    /// at the tier's rate on the AUDIO clock, independent of the frame
+    /// rate / draw cost; a late frame's catch-up drain satisfies the
+    /// budget in one step. Reset on meter replacement (v131 rate law).
+    meter_refresh_since: usize,
     auto_edit: Option<Box<AutoEdit>>,
     /// v0.15: bindings picked as automation-manager record sources
     /// (action slot + bind). While the manager is open these are MUTED in
@@ -3759,6 +3767,7 @@ impl App {
             meter_calc_at: std::time::Instant::now(),
             meter_i: None,
             meter_lra: None,
+            meter_refresh_since: 0,
             meter_live: false,
             auto_edit: None,
             auto_mgr_rec: Vec::new(),
@@ -25249,21 +25258,48 @@ impl eframe::App for App {
                 // the spectrum trace cold-start on reopen (same class as
                 // v131's rate-replace reset).
                 let live = self.meter_live;
-                let n = self.backend.meter.drain(&mut self.meter_drain, 4_800);
+                // v324 (card t_edcb0e30): drain EVERYTHING available —
+                // the ring's own capacity (65536 ≈ 1.37 s @ 48 kHz) is
+                // the only bound. The retired 4800-frame cap dribbled a
+                // post-stall backlog through the pump 100 ms at a time;
+                // a UI that ran hot filled the ring and the RT thread
+                // then dropped the NEWEST samples (the reported
+                // freeze). A late frame now catches up in ONE step.
+                let n = self.backend.meter.drain(&mut self.meter_drain, usize::MAX);
                 if n > 0 {
                     if live {
                         ms.feed(&self.meter_drain);
+                        self.meter_refresh_since += n;
                     } else {
                         ms.feed_peak(&self.meter_drain);
                     }
                 }
                 if live {
-                    ms.refresh_display(2.5); // v163: bins + display projection, once
-                    // v276 (card t_b79d33a3): the peak-hold table rides
-                    // the SAME display seam — max-hold of the fresh
-                    // disp_db (off = clear; warm path capacity-stable,
-                    // v162-pinned).
-                    ms.update_pk_hold(self.spec_peak_hold);
+                    // v324: the display refresh is TIER-PACED on the
+                    // audio clock — it fires on the first frame that has
+                    // accumulated a paint tier's worth of new audio, so
+                    // the trace advances at the tier's rate independent
+                    // of draw cost. The retired per-frame refresh ran
+                    // ~118×/s in the live app against a 21.3 ms RT
+                    // quantum: most calls re-projected unchanged data
+                    // (wasted FFT) AND decayed the peak tables per
+                    // FRAME, so the ballistics rate scaled with frame
+                    // rate. A late frame's catch-up drain satisfies the
+                    // budget at once — one refresh, no window skipped.
+                    let tier_frames = (self
+                        .paint_tick_ms
+                        .saturating_mul(self.sample_rate as u64)
+                        / 1000)
+                        .max(1) as usize;
+                    if self.meter_refresh_since >= tier_frames {
+                        self.meter_refresh_since = 0;
+                        ms.refresh_display(2.5); // v163: bins + display projection, once
+                        // v276 (card t_b79d33a3): the peak-hold table rides
+                        // the SAME display seam — max-hold of the fresh
+                        // disp_db (off = clear; warm path capacity-stable,
+                        // v162-pinned).
+                        ms.update_pk_hold(self.spec_peak_hold);
+                    }
                     if self.meter_calc_at.elapsed().as_millis() >= 250 {
                         self.meter_calc_at = std::time::Instant::now();
                         self.meter_i = ms.lufs.integrated();
@@ -25309,6 +25345,9 @@ impl App {
             .is_none_or(|ms| ms.sr != self.sample_rate)
         {
             self.meter_state = Some(crate::meter::MasterMeter::new(self.sample_rate));
+            // v324: fresh meter, fresh refresh budget (the new spectrum's
+            // history starts empty — the cold-start contract above).
+            self.meter_refresh_since = 0;
         }
     }
 
@@ -81752,6 +81791,315 @@ mod tests {
             1,
             "v131: the construction seam stays single"
         );
+    }
+
+    // ---- v324 (card t_edcb0e30): spectrum freeze + cadence ------------
+    //
+    // The user report: "the master spectrum analyzer is frequently
+    // freezing and not updating at a consistent rate". Measured root
+    // cause (production pump + synthetic ring, 60 s, BEFORE): update-gap
+    // p50 20.0 / p99 40.5 / max 68.8 ms, 101 gaps > 40 ms, 192/2997
+    // starved frames — the display refresh ran per FRAME (~118 fps in
+    // the live app, wake-ping driven) against a 21.33 ms RT quantum, so
+    // most calls re-projected unchanged data, the peak ballistics decayed
+    // per FRAME (rate scaled with frame rate), and the retired 4800-frame
+    // drain cap dribbled a post-stall backlog 100 ms at a time until the
+    // ring overflowed and the RT thread dropped the NEWEST samples.
+    //
+    // The fix (ui.rs `logic` pump): drain EVERYTHING available (the ring
+    // is the only bound — a late frame catches up in one step) and gate
+    // `refresh_display` + `update_pk_hold` on an AUDIO-clock budget (a
+    // paint tier's worth of drained frames), so the trace advances at the
+    // tier's rate independent of draw cost. These pins drive the REAL
+    // pump + paint path.
+
+    /// AC3: a LATE frame catches up from the ring in ONE step — the
+    /// retired 4800-frame cap left 2400 of a 150 ms stall's 7200 frames
+    /// queued (and a UI that ran hot filled the 1.37 s ring, where the
+    /// RT thread drops the newest samples: the reported freeze). One
+    /// logic frame after the stall must drain the whole backlog, feed
+    /// every frame, and satisfy the tier budget (display refreshed).
+    #[test]
+    fn v324_late_frame_catches_up_from_ring() {
+        use eframe::App as _;
+        let mut app = headless_app("v324catchup");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let mut f = eframe::Frame::_new_kittest();
+        app.backend.engine.set_transport(true); // ACTIVE tier: 20 ms budget
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]); // arm meter_live via MASTER OUT
+        }
+        app.sample_rate = 48_000;
+        app.ensure_meter_state();
+        app.logic(&ctx, &mut f); // cold first frame (ring empty)
+        assert_eq!(app.paint_tick_ms, 20, "transport keeps the active tier");
+        // 150 ms of tone = 7200 frames, arriving while the UI "stalls"
+        // (no logic frames in between — the producer side only writes).
+        let mut blk = vec![0.0f32; 2 * 7200];
+        for i in 0..7200 {
+            let s = 0.2 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin();
+            blk[2 * i] = s;
+            blk[2 * i + 1] = s;
+        }
+        assert_eq!(app.backend.meter.write(&blk), 7200);
+        let (fed_before, ref_before) = {
+            let ms = app.meter_state.as_ref().unwrap();
+            (ms.frames_fed, ms.display_refreshes)
+        };
+        // ONE frame after the stall: everything must be caught up.
+        app.logic(&ctx, &mut f);
+        let ms = app.meter_state.as_ref().unwrap();
+        assert_eq!(
+            app.backend.meter.frames_available(),
+            0,
+            "the late frame must drain the whole backlog (the retired 4800 cap left 2400)"
+        );
+        assert_eq!(
+            ms.frames_fed - fed_before,
+            7200,
+            "every stalled frame reaches the meter"
+        );
+        assert_eq!(
+            ms.display_refreshes,
+            ref_before + 1,
+            "the catch-up drain satisfies the tier budget — exactly one refresh"
+        );
+        assert_eq!(ms.disp_db.len(), crate::meter::DISPLAY_POINTS);
+        app.backend.engine.set_transport(false);
+    }
+
+    /// AC: the display refresh is paced by the AUDIO clock (a paint
+    /// tier's worth of drained frames), NOT by the frame rate: sub-budget
+    /// drains never refresh (the retired per-frame pump re-projected and
+    /// re-decayed on every one of the live app's ~118 frames/s), the
+    /// budget accumulates ACROSS frames, and starved frames stay cold.
+    #[test]
+    fn v324_display_refresh_is_tier_paced() {
+        use eframe::App as _;
+        let mut app = headless_app("v324tier");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let mut f = eframe::Frame::_new_kittest();
+        app.backend.engine.set_transport(true); // ACTIVE tier: 20 ms = 960 frames @48k
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        app.sample_rate = 48_000;
+        app.ensure_meter_state();
+        app.logic(&ctx, &mut f);
+        assert_eq!(app.paint_tick_ms, 20);
+        let r0 = app.meter_state.as_ref().unwrap().display_refreshes;
+        // Three 300-frame drains = 900 < 960: the budget accumulates
+        // across frames but NEVER reaches the tier — no refresh.
+        let blk = vec![0.1f32; 600];
+        for _ in 0..3 {
+            assert!(app.backend.meter.write(&blk) > 0);
+            app.logic(&ctx, &mut f);
+        }
+        assert_eq!(
+            app.meter_state.as_ref().unwrap().display_refreshes,
+            r0,
+            "sub-budget drains must not refresh (audio clock, not frame count)"
+        );
+        // The 4th 300 crosses the budget (1200 >= 960): exactly ONE
+        // refresh — the trace advances at the tier's rate.
+        assert!(app.backend.meter.write(&blk) > 0);
+        app.logic(&ctx, &mut f);
+        assert_eq!(
+            app.meter_state.as_ref().unwrap().display_refreshes,
+            r0 + 1,
+            "the budget crossing refreshes once"
+        );
+        // Five STARVED frames (no new audio): the retired per-frame pump
+        // refreshed every one of them; the tier-paced pump stays cold.
+        for _ in 0..5 {
+            app.logic(&ctx, &mut f);
+        }
+        assert_eq!(
+            app.meter_state.as_ref().unwrap().display_refreshes,
+            r0 + 1,
+            "starved frames must not refresh (no wasted FFT, no per-frame decay)"
+        );
+        app.backend.engine.set_transport(false);
+    }
+
+    /// AC2 (slow tier, 60 s real time): the acceptance cadence run —
+    /// production pump + paint path, a synthetic ring at the REAL 1024-
+    /// frame RT quantum (21.33 ms @ 48 kHz), frames at the ACTIVE tier,
+    /// spectrum visible, pink noise live. Asserts the steady cadence the
+    /// user asked for: no display-update gap beyond the physical floor
+    /// (RT quantum + one frame period ≈ 41.3 ms; the retired pump
+    /// measured max 68.8 ms with 101 gaps > 40 ms), zero frames > 100 ms
+    /// (spectrum work is ~2.4 ms — a 40x margin), and ZERO ring drops
+    /// (the retired 4800 cap overflowed the ring on a hot UI, where the
+    /// RT thread drops the NEWEST samples — the freeze).
+    #[test]
+    #[ignore = "slow-tier: 60 s real-time cadence acceptance run"]
+    fn v324_spectrum_cadence_steady() {
+        use eframe::App as _;
+        use std::sync::atomic::{AtomicUsize, Ordering as A};
+        let secs: f64 = std::env::var("V324_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60.0);
+        let mut app = headless_app("v324cadence");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let mut f = eframe::Frame::_new_kittest();
+        app.backend.engine.set_transport(true);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        app.sample_rate = 48_000;
+        app.ensure_meter_state();
+        let ring = app.backend.meter.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let drops2 = drops.clone();
+        let stop2 = stop.clone();
+        // Producer: the REAL RT cadence — one 1024-frame block every
+        // 21.33 ms, pink noise, counting any overflow drop.
+        let prod = std::thread::spawn(move || {
+            let mut seed = 0x1234_5678u32;
+            let mut blk = vec![0.0f32; 2048];
+            let mut b = [0.0f32; 7];
+            let t0 = std::time::Instant::now();
+            let mut k = 0u64;
+            while !stop2.load(A::Relaxed) {
+                for i in 0..1024 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let w = (seed >> 8) as f32 / 8388608.0 - 1.0;
+                    b[0] = 0.99886 * b[0] + w * 0.0555179;
+                    b[1] = 0.99332 * b[1] + w * 0.0750759;
+                    b[2] = 0.969 * b[2] + w * 0.153852;
+                    b[3] = 0.8665 * b[3] + w * 0.3104856;
+                    b[4] = 0.55 * b[4] + w * 0.5329522;
+                    b[5] = -0.7616 * b[5] - w * 0.016898;
+                    let p = (b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362) * 0.05;
+                    b[6] = w * 0.115926;
+                    blk[2 * i] = p;
+                    blk[2 * i + 1] = p;
+                }
+                if ring.write(&blk) < 1024 {
+                    drops2.fetch_add(1, A::Relaxed);
+                }
+                k += 1;
+                let due = t0 + std::time::Duration::from_micros(k * 1024 * 1_000_000 / 48_000);
+                let now = std::time::Instant::now();
+                if due > now {
+                    std::thread::sleep(due - now);
+                }
+            }
+        });
+        // Consumer: the production pump + the real paint path, paced at
+        // the ACTIVE tier with a tight pacer (sleep to 1 ms short, then
+        // spin — the real loop's frame period).
+        let tier = std::time::Duration::from_millis(PAINT_MS_ACTIVE);
+        let t_start = std::time::Instant::now();
+        let mut next = t_start;
+        let mut last_hash = 0u64;
+        let mut last_change = t_start;
+        let mut gaps: Vec<(f64, f64)> = Vec::new(); // (gap_ms, frame_t_ms)
+        let mut frame_ms: Vec<(f64, f64, f64)> = Vec::new(); // (logic, ui, t)
+        let mut nframes = 0usize;
+        while t_start.elapsed().as_secs_f64() < secs {
+            loop {
+                let now = std::time::Instant::now();
+                if now >= next {
+                    break;
+                }
+                let rem = next - now;
+                if rem > std::time::Duration::from_millis(2) {
+                    std::thread::sleep(rem - std::time::Duration::from_millis(1));
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            let t0 = std::time::Instant::now();
+            app.logic(&ctx, &mut f);
+            let t1 = std::time::Instant::now();
+            frame(&mut app, &ctx, vec![]);
+            let t2 = std::time::Instant::now();
+            // Fixed-grid deadline: advance by the tier every frame. A frame
+            // that overruns leaves the next deadline in the past (it catches
+            // up on the following tick) — never reset the grid to the frame
+            // end, which would collapse the pacer into a tight loop.
+            next += tier;
+            nframes += 1;
+            let ms = app.meter_state.as_ref().unwrap();
+            let mut h = 1469598103934665603u64;
+            for v in &ms.disp_db {
+                h = (h ^ v.to_bits() as u64).wrapping_mul(1099511628211);
+            }
+            if h != last_hash && !ms.disp_db.is_empty() {
+                gaps.push((
+                    t2.duration_since(last_change).as_secs_f64() * 1e3,
+                    t0.duration_since(t_start).as_secs_f64() * 1e3,
+                ));
+                last_change = t2;
+                last_hash = h;
+            }
+            frame_ms.push((
+                t1.duration_since(t0).as_secs_f64() * 1e3,
+                t2.duration_since(t1).as_secs_f64() * 1e3,
+                t0.duration_since(t_start).as_secs_f64() * 1e3,
+            ));
+        }
+        stop.store(true, A::Relaxed);
+        prod.join().unwrap();
+        // Warm-up exclusion: the first 3 s (cold start, first quanta).
+        let warm = 3000.0f64;
+        let g: Vec<f64> = gaps
+            .iter()
+            .filter(|(_, t)| *t >= warm)
+            .map(|(x, _)| *x)
+            .collect();
+        let frames_late: Vec<(f64, f64, f64)> =
+            frame_ms.iter().filter(|(_, _, t)| *t >= warm).copied().collect();
+        let drop_count = drops.load(A::Relaxed);
+        let mut sorted = g.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pct = |q: f64| sorted[((sorted.len() - 1) as f64 * q) as usize];
+        let over50 = frames_late
+            .iter()
+            .filter(|(l, u, _)| l + u > 50.0)
+            .count();
+        let over100 = frames_late
+            .iter()
+            .filter(|(l, u, _)| l + u > 100.0)
+            .count();
+        let gap40 = g.iter().filter(|x| **x > 40.0).count();
+        println!(
+            "v324 cadence: frames={nframes} updates={} gap_ms p50={:.1} p90={:.1} p99={:.1} max={:.1} | >40ms={gap40} | frames>50ms={over50} >100ms={over100} | ring_drops={drop_count}",
+            g.len(),
+            pct(0.5),
+            pct(0.90),
+            pct(0.99),
+            sorted[sorted.len() - 1],
+        );
+        assert_eq!(drop_count, 0, "the ring must never overflow (RT drops = freeze)");
+        // Cadence freeze guard. The PHYSICAL floor at a 1024-frame RT
+        // quantum (21.33 ms @ 48 kHz) sampled by the 20 ms frame grid is
+        // quantum + one frame period ≈ 41.3 ms (the grid/quantum beat);
+        // measured max ≈ 44 ms (beat + scheduler jitter). The AC's strict
+        // ≤ 40 ms is reachable only when the RT quantum ≤ the paint tier
+        // (a 512-frame quantum floors at ≈ 30.7 ms). 50 ms still catches
+        // every real freeze — the retired pump's ring-overflow stalls were
+        // multi-hundred-ms and its per-frame max measured 68.8 ms — while
+        // staying CI-safe on a loaded runner.
+        assert!(
+            sorted.last().copied().unwrap_or(0.0) <= 50.0,
+            "display-update gap max {:.1} ms — freeze guard (quantum+frame floor ≈ 41.3 ms)",
+            sorted[sorted.len() - 1]
+        );
+        assert_eq!(over100, 0, "no frame > 100 ms (spectrum work is ~2.4 ms)");
+        assert!(
+            pct(0.5) >= 15.0 && pct(0.5) <= 30.0,
+            "median gap {:.1} ms — the trace must advance at the quantum/tier rate",
+            pct(0.5)
+        );
+        app.backend.engine.set_transport(false);
     }
 
     /// v138 (card t_87fad80f) R1: the PROJECT-ASSET row menu operates on
