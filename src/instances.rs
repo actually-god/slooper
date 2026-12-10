@@ -224,7 +224,7 @@ fn win_start_ms(h: windows::Win32::Foundation::HANDLE) -> Option<u64> {
 
 /// Windows: creation time of `pid` in unix millis. None when unreadable.
 #[cfg(windows)]
-fn proc_start_ms(pid: u32) -> Option<u64> {
+pub(crate) fn proc_start_ms(pid: u32) -> Option<u64> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
@@ -234,14 +234,14 @@ fn proc_start_ms(pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn proc_start_ms(_pid: u32) -> Option<u64> {
+pub(crate) fn proc_start_ms(_pid: u32) -> Option<u64> {
     None
 }
 
 /// Unix: starttime of `pid` in wall-clock millis — `/proc/<pid>/stat`
 /// field 22 (ticks since boot) + boot wall time. None when unreadable.
 #[cfg(unix)]
-fn proc_start_ms(pid: u32) -> Option<u64> {
+pub(crate) fn proc_start_ms(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The comm field can contain spaces and parens: cut at the LAST ") ".
     let rest = stat.rsplit_once(") ").map(|(_, r)| r)?;
