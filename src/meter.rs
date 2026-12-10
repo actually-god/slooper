@@ -1158,6 +1158,14 @@ pub struct MasterMeter {
     /// update_pk_hold) from the UI pump, beside `refresh_display`; EMPTY
     /// until the first call — the same cold-start contract as `disp_db`.
     pub pk_hold_db: Vec<f32>,
+    /// v324 (card t_edcb0e30): telemetry — how many times
+    /// [`refresh_display`](Self::refresh_display) has run. The display
+    /// seam is the ONLY writer of the projection tables, so this counter
+    /// is the pump's cadence record: the tier-paced pump (ui.rs `logic`)
+    /// advances it once per paint tier's worth of drained audio, and the
+    /// `v324_` pins read it to prove the refresh is audio-clock-paced
+    /// instead of frame-rate-paced.
+    pub display_refreshes: u64,
 }
 
 impl MasterMeter {
@@ -1177,6 +1185,7 @@ impl MasterMeter {
             line_db: Vec::new(),
             line_pk: Vec::new(),
             pk_hold_db: Vec::new(),
+            display_refreshes: 0,
         }
     }
 
@@ -1189,6 +1198,7 @@ impl MasterMeter {
     /// kernel home [`Spectrum::smooth_log`]); the raw projection stays
     /// POINTS data. Still ONE seam, still warm-allocation-free.
     pub fn refresh_display(&mut self, decay_db: f32) {
+        self.display_refreshes += 1; // v324: cadence telemetry (pins)
         self.spectrum.refresh(decay_db);
         self.spectrum.resample_log(
             DISPLAY_POINTS,
