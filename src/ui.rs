@@ -34754,6 +34754,13 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // matter what add_sized asks for — inside a 6-row strip the floor
     // alone overflows the 96pt strip. Lower the floor to the row.
     ui.spacing_mut().interact_size.y = row_h;
+    // v312 (card t_171f4c92): a theme's spacing.button_padding.y (2..=3) makes
+    // every strip button taller than its row_h cell, so the 6-row stack
+    // overflows the clip-fenced strip rect and the whole tail row (synth chip /
+    // Route / SC / +) vanishes at the 96pt floor. Pin the vertical padding to
+    // the built-in value (1.0, egui default) like interact_size above; the
+    // horizontal padding (theme-owned) is untouched, popups are separate Uis.
+    ui.spacing_mut().button_padding.y = ui.spacing().button_padding.y.min(1.0);
 
     // --- R1: identity + record + monitoring ---
     ui.horizontal(|ui| {
