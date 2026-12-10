@@ -1067,11 +1067,26 @@ pub fn scan_with(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
     scan_inner(dirs, skip_bridged)
 }
 
+/// v310: the scan's identity key for a path — `canonicalize` (resolves
+/// symlinked scan roots), verbatim fallback when the path cannot resolve.
+/// Same recipe as the editor-probe `probe_key`.
+pub(crate) fn scan_canon_key(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
     let mut out = Vec::new();
-    let mut seen: Vec<PathBuf> = Vec::new();
+    // v310: de-duplicate by CANONICAL path (symlinked scan roots such as
+    // `/usr/lib64 -> lib` reach one bundle through several verbatim paths);
+    // the entry keeps the FIRST-seen verbatim path (scan-root order wins).
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut seen_roots: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for root in dirs {
         if !root.is_dir() {
+            continue;
+        }
+        // A root that canonicalizes onto an already-walked root adds nothing.
+        if !seen_roots.insert(scan_canon_key(root)) {
             continue;
         }
         let subdirs = std::fs::read_dir(root)
@@ -1087,7 +1102,8 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
             };
             for e in entries.flatten() {
                 let p = e.path();
-                if seen.iter().any(|s| s == &p) {
+                let key = scan_canon_key(&p);
+                if seen.contains(&key) {
                     continue;
                 }
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1107,7 +1123,7 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                 // a live library tears down the toolkit singletons the live
                 // instance still uses (the Vitalium crash). Reuse its identity.
                 if let Some(cached) = cached_entry(&p) {
-                    seen.push(p.clone());
+                    seen.insert(key.clone());
                     out.push(cached);
                     continue;
                 }
@@ -1139,7 +1155,7 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                         repair_looped_companion(&p, dirs);
                     }
                     if let Err(why) = bridge_ok(bridge_needs32(&p)) {
-                        seen.push(p.clone());
+                        seen.insert(key.clone());
                         out.push(bridge_error_entry(&p, why));
                         continue;
                     }
@@ -1174,7 +1190,7 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                         None
                     };
                 if let Some((lib, kind)) = target {
-                    seen.push(p.clone());
+                    seen.insert(key.clone());
                     out.extend(probe_isolated(&lib, kind));
                 }
             }
@@ -5287,6 +5303,79 @@ mod tests {
             assert_eq!(VstKind::parse(k.tag()), Some(k));
         }
         assert_eq!(VstKind::parse("LV2"), None);
+    }
+
+    /// v310 fixture dir: `<tmp>/sp-v310-<tag>-<pid>`; chained
+    /// single-component joins (Windows mixed-separator rule).
+    fn v310_fixture_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("sp-v310-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The committed CLAP fixture copied to `<dir>/v310fx.clap`.
+    fn v310_put_clap(dir: &std::path::Path) -> std::path::PathBuf {
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("v270")
+            .join(if cfg!(windows) { "v270-slow-win.clap" } else { "v270-slow.clap" });
+        std::fs::create_dir_all(dir).unwrap();
+        let dst = dir.join("v310fx.clap");
+        std::fs::copy(&src, &dst).unwrap();
+        dst
+    }
+
+    /// v310 (card t_5a939624): the SAME bundle reached through two scan
+    /// roots (`/usr/lib64 -> lib` on the user's host) lists ONCE; the first
+    /// root's verbatim path wins. Pre-fix: 2 rows for 1 plugin.
+    #[cfg(unix)]
+    #[test]
+    fn v310_scan_symlinked_root_lists_bundle_once() {
+        let base = v310_fixture_dir("sym");
+        let real = base.join("lib").join("clap");
+        v310_put_clap(&real);
+        std::os::unix::fs::symlink(base.join("lib"), base.join("lib64")).unwrap();
+        let alias = base.join("lib64").join("clap");
+        // alias root listed FIRST: its verbatim path must be the one kept.
+        let got = scan_with(&[alias.clone(), real.clone()], true);
+        assert_eq!(got.len(), 1, "one bundle, two roots -> one row: {got:?}");
+        assert!(got[0].path.starts_with(&alias), "first root wins: {:?}", got[0].path);
+        // And a symlinked ENTRY inside a second root collapses onto its target.
+        let linkdir = base.join("links");
+        std::fs::create_dir_all(&linkdir).unwrap();
+        std::os::unix::fs::symlink(real.join("v310fx.clap"), linkdir.join("alias.clap")).unwrap();
+        let got2 = scan_with(&[real.clone(), linkdir.clone()], true);
+        assert_eq!(got2.len(), 1, "symlinked entry collapses onto its target: {got2:?}");
+        assert!(got2[0].path.starts_with(&real));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// v310, cross-OS twin (no symlink privilege needed): a root reached
+    /// through a `sub/..` alias is the same directory — one row.
+    #[test]
+    fn v310_scan_aliased_root_lists_bundle_once() {
+        let base = v310_fixture_dir("alias");
+        let real = base.join("clap");
+        v310_put_clap(&real);
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        let alias = real.join("sub").join("..");
+        let got = scan_with(&[real.clone(), alias], true);
+        assert_eq!(got.len(), 1, "aliased root must not double-list: {got:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// v310: GENUINELY distinct copies (different files) both stay listed.
+    #[test]
+    fn v310_scan_distinct_copies_both_kept() {
+        let base = v310_fixture_dir("dist");
+        v310_put_clap(&base.join("a"));
+        v310_put_clap(&base.join("b"));
+        let got = scan_with(&[base.join("a"), base.join("b")], true);
+        assert_eq!(got.len(), 2, "two real copies stay distinguishable: {got:?}");
+        assert_ne!(got[0].path, got[1].path);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
