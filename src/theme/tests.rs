@@ -618,3 +618,116 @@ fn v302_theme_mcp_ui_theme() {
     structured(&mut app, "settings.set", json!({"name": "ui_theme", "value": "builtin"}));
     assert_eq!(app.ui_theme, "");
 }
+// THEME-5 (card t_f71d844f) — the docs cannot drift from the engine.
+//
+//   AC2 doc-coverage → v315_theming_guide_documents_every_hook
+//   AC1 no invented behavior → v315_theming_guide_examples_all_resolve
+
+/// THEME-5 (card t_f71d844f): `docs/THEMING.md` is the author guide. Every
+/// public token, surface, top-level key, window key, reserved id and
+/// expression function must appear in it — a hook that ships without a doc
+/// row fails here (docs cannot drift from the engine).
+#[test]
+fn v315_theming_guide_documents_every_hook() {
+    let doc = include_str!("../../docs/THEMING.md");
+    let missing: Vec<&str> = schema::TOKENS
+        .iter()
+        .map(|t| t.key)
+        .chain(schema::SURFACES.iter().map(|s| s.key))
+        .chain(schema::TOP_KEYS.iter().copied())
+        .chain(schema::WINDOW_KEYS.iter().copied())
+        .chain(super::RESERVED_IDS.iter().copied())
+        .filter(|k| !doc.contains(k))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "docs/THEMING.md is missing hooks: {missing:?}"
+    );
+
+    // Every expression function: documented AND actually dispatched by the
+    // engine (both directions — a renamed/removed function cannot linger in
+    // the guide either).
+    let src = include_str!("expr.rs");
+    let eval = src
+        .split("Ex::Call(name, args) =>")
+        .nth(1)
+        .expect("expr.rs has the call dispatcher");
+    let end = eval
+        .find("unknown function")
+        .map(|i| i + 16)
+        .expect("dispatcher end");
+    let dispatch = &eval[..end];
+    let expected = [
+        "mix", "lighten", "darken", "alpha", "rgb", "rgba", "min", "max", "clamp", "contrast",
+        "ensure_contrast",
+    ];
+    for f in expected {
+        assert!(
+            doc.contains(&format!("`{f}`")),
+            "expression function {f}() is undocumented in docs/THEMING.md"
+        );
+        assert!(
+            dispatch.contains(&format!("\"{f}\"")),
+            "{f}() is no longer dispatched — remove it from docs/THEMING.md"
+        );
+    }
+    // No dispatcher arm may go undocumented: every quoted name in the match
+    // arms must be one of the documented set.
+    let mut seen: Vec<String> = Vec::new();
+    for (at, _) in dispatch.match_indices('"') {
+        let rest = &dispatch[at + 1..];
+        let Some(close) = rest.find('"') else { break };
+        let name = &rest[..close];
+        let after = &rest[close + 1..];
+        if !after.starts_with(" =>") && !after.starts_with(" | \"") {
+            continue;
+        }
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphabetic() || c == '_') {
+            continue;
+        }
+        if !seen.iter().any(|s: &String| s == name) {
+            seen.push(name.to_string());
+        }
+    }
+    assert!(!seen.is_empty(), "no dispatcher arms parsed — the scan is broken");
+    for name in &seen {
+        assert!(
+            expected.contains(&name.as_str()),
+            "expression function {name}() dispatches but is undocumented in docs/THEMING.md"
+        );
+    }
+}
+
+/// Every `jsonc` block the guide shows as a theme must resolve with ZERO
+/// warnings — the guide cannot teach a snippet the engine rejects.
+#[test]
+fn v315_theming_guide_examples_all_resolve() {
+    let doc = include_str!("../../docs/THEMING.md");
+    let mut n = 0usize;
+    let mut parts = doc.split("```jsonc\n");
+    parts.next();
+    for part in parts {
+        let body = part.split("```").next().expect("closed fence");
+        let trimmed = body.trim();
+        if !trimmed.starts_with('{') {
+            continue; // the expression-grammar fence
+        }
+        n += 1;
+        match resolve("THEMING.md", "guide", body) {
+            Ok(r) => {
+                let w: Vec<String> = r.warnings.iter().map(|d| d.render("guide")).collect();
+                assert!(
+                    w.is_empty(),
+                    "docs/THEMING.md example #{n} warns: {w:?}\n---\n{body}"
+                );
+            }
+            Err(e) => {
+                let m: Vec<String> = e.iter().map(|d| d.render("guide")).collect();
+                panic!(
+                    "docs/THEMING.md example #{n} does not resolve: {m:?}\n---\n{body}"
+                );
+            }
+        }
+    }
+    assert!(n >= 5, "expected the guide's theme examples, found {n}");
+}

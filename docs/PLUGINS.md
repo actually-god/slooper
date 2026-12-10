@@ -4,6 +4,10 @@ Slooper hosts two kinds of plugin: **scripted synth plugins** (plain Rust
 files in `synths/`, compiled on first load into `~/.local/share/slooper/synths`)
 and **binary VST2/VST3/CLAP plugins** loaded from the scan folders.
 
+Restyling the app is NOT a plugin: the look is a data file, not code — see
+[THEMING.md](THEMING.md) for custom themes (colors, spacing, folding chrome)
+and the bundled `minimal` example.
+
 ## VST loading
 
 - Scan folders: `vst_dirs` in the config (default `~/.vst`, `~/.vst3`,
