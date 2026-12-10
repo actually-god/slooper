@@ -91593,6 +91593,67 @@ mod tests {
         );
     }
 
+    /// v312 (card t_171f4c92): the REAL docked strip at the 96pt floor under
+    /// a theme that sets spacing.button_padding (y 2 and 3) keeps its whole
+    /// tail row - synth chip, Route, SC, "+" - INSIDE the strip clip fence.
+    /// The v218 presence pin only proved the galleys paint; this one reads
+    /// each galley's own clip_rect (the strip fence) and demands the
+    /// painted bounds lie wholly inside it (a clipped sliver fails).
+    #[test]
+    fn v312_strip_tail_row_inside_fence_under_button_padding() {
+        const PAD2: &str = r#"{"slooper-theme":1,"name":"Pad2","base":"dark","spacing":{"button_padding":[2,2]}}"#;
+        const PAD3: &str = r#"{"slooper-theme":1,"name":"Pad3","base":"dark","spacing":{"button_padding":[3,3]}}"#;
+        let (dir, saved) = theme_sandbox_files(
+            "v312",
+            &[("pad2.theme.jsonc", PAD2), ("pad3.theme.jsonc", PAD3)],
+        );
+        for theme in ["pad2", "pad3", "minimal", ""] {
+            let mut app = headless_app("v312tail");
+            app.drain_events();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            app.ui_theme = theme.to_string();
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            for _ in 0..4 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            if !theme.is_empty() {
+                assert_eq!(crate::theme::active_id().as_deref(), Some(theme));
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let shapes = std::mem::take(&mut out.shapes);
+            out.textures_delta.clear();
+            for needle in ["Route", "SC", "+"] {
+                let hit = shapes.iter().find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => {
+                        Some((cs.clip_rect, cs.shape.visual_bounding_rect()))
+                    }
+                    _ => None,
+                });
+                let (clip, r) = hit.unwrap_or_else(|| {
+                    panic!("theme {theme:?}: {needle:?} must paint on the docked strip")
+                });
+                eprintln!("DIAG v312 {theme:?} {needle:?} galley={r:?} clip={clip:?}");
+                assert!(
+                    clip.expand(0.5).contains_rect(r),
+                    "theme {theme:?}: {needle:?} galley {r:?} is clipped by the strip fence {clip:?}"
+                );
+            }
+        }
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
     /// The chain-slot list can never reach the v30 silent-drop: loaded
     /// slots flow until the row runs out, and ONE "+N" chip (real click
     /// -> chain window) replaces the rest.
