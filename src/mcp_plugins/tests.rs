@@ -973,8 +973,8 @@ fn v309_midi_note_set_growth_is_echoed_and_capped() {
     // reload parity: the saved .mid carries the grown length
     let back = crate::midipat::Pattern::load_mid(&mid).expect("mid parses");
     assert_eq!(back.len_ticks as u64, after);
-    // cap: the card's repro (start 99999) is refused, pattern untouched
-    let msg = is_error(&mut app, "midi.note.set", json!({"asset": pid, "note": 61, "start": 99999, "len": 100, "vel": 100}), "out_of_range");
+    // cap: a request past 64 bars is refused, pattern untouched
+    let msg = is_error(&mut app, "midi.note.set", json!({"asset": pid, "note": 61, "start": 200000, "len": 100, "vel": 100}), "out_of_range");
     assert!(msg.contains("64 bars"), "{msg}");
     let g = structured(&mut app, "midi.get", json!({"asset": pid}));
     assert_eq!(g["len_ticks"].as_u64().unwrap(), after, "refused request left the pattern alone");
@@ -984,4 +984,11 @@ fn v309_midi_note_set_growth_is_echoed_and_capped() {
     let a = structured(&mut app, "midi.note.set", json!({"asset": pid, "note": 64, "start": cap - 480, "len": 480}));
     assert_eq!(a["len_ticks_after"].as_u64().unwrap(), cap, "{a}");
     is_error(&mut app, "midi.note.set", json!({"asset": pid, "note": 65, "start": cap, "len": 1}), "out_of_range");
+    // the card's repro (start 99999 => 53 bars) is within the cap but NEVER silent
+    let (mut app2, dir2) = fixture("v309repro");
+    let p2 = app2.mcp05_test_add_pattern_asset("r.mid", dir2.join("r.mid"));
+    let a = structured(&mut app2, "midi.note.set", json!({"asset": p2, "note": 61, "start": 99999, "len": 100, "vel": 100}));
+    assert_eq!(a["grew"], true);
+    assert_eq!(a["len_ticks_after"], 101760);
+    assert!(a["status"].as_str().unwrap().contains("pattern grew"), "{a}");
 }
