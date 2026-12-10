@@ -100054,6 +100054,89 @@ mod tests {
         }
     }
 
+    // ---- v320 (card t_7088e9b2): minimal buttons keep a resting affordance ----
+
+    /// (galley text, text rect, fill of the smallest painted Rect containing
+    /// the text centre, that Rect) for the top-bar Save / Save as / Load row.
+    fn v320_topbar_buttons(theme: &str, tag: &str) -> (Vec<(String, egui::Rect, Option<(egui::Color32, egui::Rect)>)>, egui::Visuals) {
+        let (mut app, ctx) = v307_rig(tag, theme);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(v307_raw(), |ui| app.ui_root(ui));
+        let shapes = std::mem::take(&mut out.shapes);
+        out.textures_delta.clear();
+        let mut rows = Vec::new();
+        for want in ["Save", "Save as", "Load"] {
+            let (txt, r) = shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text().trim() == want && t.pos.y < 60.0 => {
+                        Some((want.to_string(), egui::Rect::from_min_size(t.pos, t.galley.size())))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("theme {theme:?}: top-bar {want:?} not painted"));
+            let frame_rect = shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Rect(rs)
+                        if rs.fill.a() > 0 && rs.rect.contains_rect(r.shrink(0.5)) && rs.rect.height() < 30.0 =>
+                    {
+                        Some((rs.fill, rs.rect))
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.1.area().total_cmp(&b.1.area()));
+            rows.push((txt, r, frame_rect));
+        }
+        let vis = ctx.global_style().visuals.clone();
+        v307_reset();
+        (rows, vis)
+    }
+
+    /// v320 AC1-AC4: under `minimal` the plain top-bar buttons paint a faint
+    /// resting fill (so "Save Save as Load" never fuses into one phrase), the
+    /// fill is the theme's own widget_inactive_bg (a pure theme-token fix: the
+    /// token also drives the Button frame, no ui.rs special case), it is
+    /// visibly calmer than the built-in button fill, and the same buttons are
+    /// never closer than the gap/overlap budget. The built-in baseline stays.
+    #[test]
+    fn v320_minimal_buttons_keep_a_resting_affordance() {
+        use crate::kit::contrast_ratio;
+        let (base, bvis) = v320_topbar_buttons("", "v320b");
+        let (mini, mvis) = v320_topbar_buttons("minimal", "v320m");
+        // Built-in baseline: framed buttons (unchanged by v320).
+        for (t, _, f) in &base {
+            assert!(f.is_some(), "built-in {t:?} paints a frame");
+        }
+        let th = crate::theme::bundled_entries().remove(0).theme.expect("minimal resolves");
+        let want = match th.tokens.get("visuals.widget_inactive_bg") {
+            Some(crate::theme::TokenValue::Color(v)) => egui::Color32::from_rgba_unmultiplied(v[0], v[1], v[2], v[3]),
+            o => panic!("minimal sets widget_inactive_bg: {o:?}"),
+        };
+        for (t, r, f) in &mini {
+            let (fill, fr) = f.unwrap_or_else(|| panic!("minimal {t:?} {r:?}: NO painted fill rect (fuses into run-on text)"));
+            assert_eq!(fill, want, "{t:?}: the resting fill is the theme token");
+            assert!(fill != mvis.panel_fill && fill != mvis.window_fill, "{t:?}: fill differs from the surface");
+            assert!(
+                contrast_ratio(mvis.widgets.inactive.fg_stroke.color, fill) >= 3.0,
+                "{t:?}: label on its resting fill clears 3:1"
+            );
+            assert!(fr.width() >= r.width() + 4.0, "{t:?}: the fill frames the label with padding");
+        }
+        // Calmer than built-in: resting fill sits closer to the surface.
+        let calm = |v: &egui::Visuals, f: egui::Color32| contrast_ratio(f, v.panel_fill);
+        let (bf, mf) = (base[0].2.unwrap().0, mini[0].2.unwrap().0);
+        assert!(calm(&mvis, mf) < calm(&bvis, bf), "minimal rest fill is quieter than built-in");
+        // Neighbours: adjacent frames never merge (gap > 0) so each reads as its own button.
+        for w in mini.windows(2) {
+            let (a, b) = (w[0].2.unwrap().1, w[1].2.unwrap().1);
+            assert!(b.min.x - a.max.x >= 3.0 || a.min.x > b.max.x, "{:?} -> {:?}: frames gap < 3 px", a, b);
+        }
+    }
+
     // ---- v308 (card t_a953b980): same-pitch overlap rule on every path ----
 
     fn v308_note(app: &mut App, note: u8, start: u32, len: u32) {
