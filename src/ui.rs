@@ -534,6 +534,34 @@ struct AutoEdit {
     len_bars: bool,
 }
 
+/// v308 (card t_a953b980): the roll's ONE same-pitch overlap seam — every
+/// edit that can land a note on top of a same-(ch,pitch) neighbour (paste,
+/// move/resize commit, octave nudge) runs this so the in-memory pattern
+/// equals what a `.mid` save+reload yields. `newest` (the pasted / dragged
+/// notes) win equal-start ties. Takes the roll's fields DISJOINTLY (the
+/// roll body holds closures borrowing other fields). Remaps the selection
+/// across removals and returns the status clause (empty = nothing adjusted).
+fn roll_fix_overlaps(
+    pat: &mut Pattern,
+    sel_notes: &mut Vec<usize>,
+    sel_anchor: &mut Option<usize>,
+    drag_notes: &mut Vec<(usize, crate::midipat::Note)>,
+    changed: &mut bool,
+    newest: &[usize],
+) -> String {
+    let fix = pat.resolve_same_pitch_overlaps_pref(newest);
+    if !fix.any() {
+        return String::new();
+    }
+    if !fix.remap.is_empty() {
+        *sel_notes = sel_notes.iter().filter_map(|i| fix.remap.get(*i).copied().flatten()).collect();
+        *sel_anchor = sel_anchor.and_then(|i| fix.remap.get(i).copied().flatten());
+        drag_notes.clear();
+    }
+    *changed = true;
+    fix.echo()
+}
+
 /// Floating piano-roll editor (the top-bar "Piano roll" window). Notes are
 /// drawn on the metronome grid exactly like the timeline: drag on empty
 /// space draws a note, drag on a note moves its whole selection, drag a
@@ -15444,12 +15472,16 @@ impl App {
                     }
                 }
                 roll.changed = true;
+                let adj = { let nw = roll.sel_notes.clone(); roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_anchor, &mut roll.drag_notes, &mut roll.changed, &nw) };
                 self.status = format!(
                     "octave {} \u{b7} {} note(s){}",
                     if octave > 0 { "up" } else { "down" },
                     moved,
                     if edge { " \u{b7} clamped at the keybed" } else { "" }
                 );
+                if !adj.is_empty() {
+                    self.status.push_str(&format!(" \u{b7} {adj}"));
+                }
             }
             // v37 R3: while the roll owns the keyboard, SPACE is the
             // PREVIEW transport — start/stop the roll's own playback,
@@ -18292,13 +18324,24 @@ impl App {
                         }
                     }
                 } else if was_move && roll.changed {
+                    // v308: the dropped notes win same-pitch ties.
+                    let newest = roll.sel_notes.clone();
+                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_anchor, &mut roll.drag_notes, &mut roll.changed, &newest);
                     self.status = if was_fresh {
                         "note placed \u{b7} wheel over it = velocity".into()
                     } else {
                         format!("moved {} note(s)", roll.sel_notes.len().max(1))
                     };
+                    if !adj.is_empty() {
+                        self.status.push_str(&format!(" \u{b7} {adj}"));
+                    }
                 } else if was_resize && roll.changed {
+                    let newest = roll.sel_notes.clone();
+                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_anchor, &mut roll.drag_notes, &mut roll.changed, &newest);
                     self.status = "note length changed \u{b7} drag the yellow caps".into();
+                    if !adj.is_empty() {
+                        self.status.push_str(&format!(" \u{b7} {adj}"));
+                    }
                 } else if was_vel_resize {
                     // v271: the track idiom's commit — the new number in
                     // the status echo + the persist (t_66272336 lesson:
@@ -18598,6 +18641,9 @@ impl App {
     /// from (file + in-memory pattern), refresh the engine. No new asset,
     /// no new clip — every clip already pointing at it plays the update.
     fn update_piano_roll_asset(&mut self, pat: &mut Pattern, id: u32) {
+        // v308: the persisted pattern must equal the reloaded one — the
+        // safety net behind every edit path (paste, MCP, imports).
+        let fixed = pat.resolve_same_pitch_overlaps().echo();
         pat.sort();
         let a = match self.assets.get_mut(id as usize) {
             Some(a) => a,
@@ -18615,6 +18661,9 @@ impl App {
         a.dirty = false;
         self.push_project();
         self.status = format!("piano roll: updated \u{201c}{name}\u{201d} in place");
+        if !fixed.is_empty() {
+            self.status.push_str(&format!(" \u{b7} {fixed}"));
+        }
     }
 
     /// v64 (S10): ONE source for the roll's Ctrl+C (keyboard path and the
@@ -18660,9 +18709,13 @@ impl App {
             roll.pat.notes.push(n);
             idxs.push(roll.pat.notes.len() - 1);
         }
-        roll.sel_notes = idxs;
+        roll.sel_notes = idxs.clone();
         roll.changed = true;
+        let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_anchor, &mut roll.drag_notes, &mut roll.changed, &idxs);
         self.status = format!("pasted {} note(s) at the playhead", clip.len());
+        if !adj.is_empty() {
+            self.status.push_str(&format!(" \u{b7} {adj}"));
+        }
     }
 
     /// v64 (S10): open the piano roll, or — when it is already open —
@@ -18821,6 +18874,10 @@ impl App {
     /// Bounce the piano roll: unique .mid in the primary folder, new asset,
     /// clip on `track` at the playhead (snapped), rack refreshed.
     fn save_piano_roll(&mut self, pat: &mut Pattern, track: usize) {
+        // v308: the persisted pattern must equal the reloaded one — the
+        // safety net behind every edit path (paste, MCP, imports).
+        // v308: silent safety net (the roll buffer is cleared on save).
+        let _ = pat.resolve_same_pitch_overlaps();
         pat.sort();
         let dir = self.record_dir();
         let mut n = 1u32;
@@ -98259,5 +98316,124 @@ mod tests {
             (s_bot - s0).abs() > 1.0,
             "vscroll repositioned by the anchor ({s0} -> {s_bot})"
         );
+    }
+
+    // ---- v308 (card t_a953b980): same-pitch overlap rule on every path ----
+
+    fn v308_note(app: &mut App, note: u8, start: u32, len: u32) {
+        let r = app.piano_roll.as_mut().unwrap();
+        r.pat.notes.push(crate::midipat::Note { ch: 0, note, vel: 100, press: 0, start, len, bend: None });
+        r.sel_notes.clear();
+    }
+
+    /// Sorted (note,start,len) triples — the comparable image of a pattern.
+    fn v308_img(p: &crate::midipat::Pattern) -> Vec<(u8, u32, u32)> {
+        let mut v: Vec<_> = p.notes.iter().map(|n| (n.note, n.start, n.len)).collect();
+        v.sort();
+        v
+    }
+
+    fn v308_roundtrip(p: &crate::midipat::Pattern, tag: &str) -> Vec<(u8, u32, u32)> {
+        let f = std::env::temp_dir().join(format!("v308_{tag}.mid"));
+        p.save_mid(&f).unwrap();
+        let back = crate::midipat::Pattern::load_mid(&f).unwrap();
+        let _ = std::fs::remove_file(&f);
+        v308_img(&back)
+    }
+
+    /// Repro A through the REAL keyboard path: Ctrl+C, playhead (start
+    /// marker) at tick 240, Ctrl+V.
+    #[test]
+    fn v308_roll_paste_same_pitch_overlap_matches_reload() {
+        let mut app = headless_app("v308paste");
+        let ctx = egui::Context::default();
+        app.sample_rate = 48000;
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.bpm = 120;
+            r.start_tick = 240;
+            r.focused = true;
+        }
+        v308_note(&mut app, 48, 0, 480);
+        app.piano_roll.as_mut().unwrap().sel_notes = vec![0];
+        frame(&mut app, &ctx, vec![]);
+        let cmd = egui::Modifiers::COMMAND;
+        frame_keys(&mut app, &ctx, vec![egui::Event::ModifiersChanged(cmd), key_ev(egui::Key::C, cmd)]);
+        assert!(app.roll_clip.is_some(), "Ctrl+C copied the note");
+        frame_keys(&mut app, &ctx, vec![egui::Event::ModifiersChanged(cmd), key_ev(egui::Key::V, cmd)]);
+        let r = app.piano_roll.as_ref().unwrap();
+        let mem = v308_img(&r.pat);
+        assert_eq!(mem, vec![(48, 0, 240), (48, 240, 480)], "earlier note trimmed at the paste");
+        assert_eq!(mem, v308_roundtrip(&r.pat, "paste"), "memory == save+reload");
+        assert!(app.status.contains("trimmed 1 overlapping C3 note"), "echo names the adjustment: {}", app.status);
+        assert_eq!(r.sel_notes.len(), 1, "the pasted note stays selected");
+    }
+
+    /// Drag-resize PAST the next same-pitch note: trimmed to the neighbour
+    /// (never overlapping), survives reload, echo says so.
+    #[test]
+    fn v308_roll_resize_past_neighbour_never_overlaps() {
+        let mut app = headless_app("v308rsz");
+        let ctx = egui::Context::default();
+        app.sample_rate = 48000;
+        let c = v52_roll_rig(&mut app, &ctx);
+        app.set_snap_on(false);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.bpm = 120;
+            r.pat.len_ticks = 3840;
+            r.px_per_beat = 400.0;
+            r.row_h = 9.0;
+            r.scroll_sec = 0.0;
+            r.vscroll_px = 0.0;
+        }
+        v308_note(&mut app, 48, 0, 480);
+        v308_note(&mut app, 48, 960, 480);
+        frame(&mut app, &ctx, vec![]);
+        let gx0 = c.min.x + 58.0;
+        let x_of = |t: u32| gx0 + (t as f32 / 480.0 * 400.0);
+        let yc = c.max.y - 10.0 - 48.0 * 9.0 - 4.5;
+        let e = x_of(480);
+        let p0 = egui::pos2(e - 1.5, yc);
+        frame(&mut app, &ctx, vec![moved(p0), btn(p0, egui::PointerButton::Primary, true)]);
+        for i in 1..=6 {
+            frame(&mut app, &ctx, vec![moved(egui::pos2(e - 1.5 + 600.0 * i as f32 / 6.0, yc))]);
+        }
+        let pe = egui::pos2(e - 1.5 + 600.0, yc);
+        frame(&mut app, &ctx, vec![moved(pe), btn(pe, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        let mem = v308_img(&r.pat);
+        assert_eq!(mem, vec![(48, 0, 960), (48, 960, 480)], "resize clamped at the neighbour: {mem:?}");
+        assert_eq!(mem, v308_roundtrip(&r.pat, "rsz"), "memory == save+reload");
+        assert!(app.status.contains("trimmed 1 overlapping C3 note"), "echo: {}", app.status);
+    }
+
+    /// The pure rule: later start wins, equal start = newest, other pitches
+    /// and channels untouched, idempotent, and always == the reload image.
+    #[test]
+    fn v308_resolve_rule_is_the_reload_image() {
+        use crate::midipat::{Note, Pattern};
+        let mk = |note, start, len| Note { ch: 0, note, vel: 90, press: 0, start, len, bend: None };
+        let mut p = Pattern::new(120);
+        p.notes = vec![mk(48, 0, 480), mk(48, 240, 480), mk(50, 0, 960), mk(48, 240, 100), mk(48, 1000, 50)];
+        p.len_ticks = 1920;
+        let fix = p.resolve_same_pitch_overlaps();
+        // 48@0 trimmed to 240; 48@240(480) replaced by the newer 48@240(100);
+        // 48@240(100) ends 340 < 1000 so it is untouched.
+        assert_eq!(fix.trimmed, 1);
+        assert_eq!(fix.removed, 1);
+        assert_eq!(fix.remap, vec![Some(0), None, Some(1), Some(2), Some(3)]);
+        assert_eq!(v308_img(&p), vec![(48, 0, 240), (48, 240, 100), (48, 1000, 50), (50, 0, 960)]);
+        assert_eq!(v308_img(&p), v308_roundtrip(&p, "rule"));
+        assert!(!p.resolve_same_pitch_overlaps().any(), "idempotent");
+        // different channel: same pitch + overlap is legal and untouched
+        let mut q = Pattern::new(120);
+        let mut b = mk(60, 100, 480);
+        b.ch = 1;
+        q.notes = vec![mk(60, 0, 480), b];
+        assert!(!q.resolve_same_pitch_overlaps().any(), "other channel is another voice");
+        assert_eq!(fix.echo(), "trimmed/replaced 2 overlapping C3 notes");
     }
 }

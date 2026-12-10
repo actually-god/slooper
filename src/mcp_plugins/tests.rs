@@ -891,3 +891,33 @@ fn v128_mcp_socket_plugins_surface_e2e() {
     assert_eq!(v["result"]["isError"], true);
     assert_eq!(v["result"]["structuredContent"]["error"], "out_of_range");
 }
+
+/// v308 (card t_a953b980): midi.note.set follows the ONE same-pitch rule —
+/// the later note wins, the earlier is trimmed, memory == post-reload, the
+/// ack + status name the adjustment.
+#[test]
+fn v308_midi_note_set_same_pitch_overlap_matches_reload() {
+    let (mut app, dir) = fixture("v308set");
+    let mid = dir.join("ovl.mid");
+    let pid = app.mcp05_test_add_pattern_asset("ovl.mid", mid.clone());
+    structured(&mut app, "midi.note.set", json!({"asset": pid, "note": 64, "start": 480, "len": 240, "vel": 80}));
+    // the card's repro B: a long note starting EARLIER that runs over it
+    let ack = structured(&mut app, "midi.note.set", json!({"asset": pid, "note": 64, "start": 100, "len": 2000, "vel": 80}));
+    // 64@100 (len 2000) overlaps 64@480 — the LATER start (480) wins, so the
+    // new note is the one trimmed to end at 480.
+    assert_eq!(ack["len"], 380, "earlier-starting note trimmed to the later start: {ack}");
+    assert_eq!(ack["trimmed"], 1);
+    assert!(ack["status"].as_str().unwrap().contains("trimmed 1 overlapping E4 note"), "{ack}");
+    // a LATER note over an existing one trims the existing (earlier) note
+    let ack = structured(&mut app, "midi.note.set", json!({"asset": pid, "note": 64, "start": 300, "len": 100}));
+    assert_eq!(ack["trimmed"], 1, "{ack}");
+    let out = structured(&mut app, "midi.get", json!({"asset": pid}));
+    let mut mem: Vec<(u64, u64, u64)> = out["notes"].as_array().unwrap().iter()
+        .map(|n| (n["note"].as_u64().unwrap(), n["start"].as_u64().unwrap(), n["len"].as_u64().unwrap())).collect();
+    mem.sort();
+    let back = crate::midipat::Pattern::load_mid(&mid).expect("saved mid parses");
+    let mut disk: Vec<(u64, u64, u64)> = back.notes.iter().map(|n| (n.note as u64, n.start as u64, n.len as u64)).collect();
+    disk.sort();
+    assert_eq!(mem, disk, "midi.get == what the saved .mid reloads");
+    assert_eq!(mem, vec![(64, 100, 200), (64, 300, 100), (64, 480, 240)]);
+}
