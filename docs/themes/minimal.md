@@ -41,7 +41,7 @@ panel by themselves. Every window stays one click away in **Windows**.
 |---|---|---|
 | palette | one accent (`#8fb8ff`); state tones desaturated into the same calm family | `chrome.*` |
 | separators / borders | quieter hairlines; no widget outlines | `chrome.sep`, `chrome.sep_soft`, `chrome.edge`, `visuals.separator`, `visuals.window_stroke`, `visuals.widget_stroke` |
-| buttons | flat until hovered | `visuals.button_frame` |
+| buttons | a faint resting fill, no outline (neighbours never fuse into one phrase); hover / press step the tone up | `visuals.button_frame`, `visuals.widget_*_bg` |
 | surfaces | calm neutrals, softer corners | `visuals.panel_fill`, `visuals.window_fill`, `visuals.*_corner_radius` |
 | rhythm | one 4-px scale: gaps 4 / 8 / 16 | `spacing.*` |
 | type | one notch larger, quieter hierarchy | `text.scale` |

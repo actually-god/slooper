@@ -21,6 +21,11 @@
 //   warn    #cdb27c   8.22 / 7.77      rec_on  #e57a7a  5.93 / 5.61
 //   auto    #86c79a   8.54 / 8.07
 //   caption #9aa0ab   6.41 (panel)     readout #c9ccd3 10.47 (panel)
+//   button fill (v320, resting affordance; vs panel / window — decorative
+//   surface tones, exempt like the hairlines, the 3:1 floor binds the TEXT):
+//     rest   #2a2d35  1.22 / 1.16   text 8.56  muted 4.47  accent 6.86
+//     hover  #353944  1.46 / 1.38   text 7.18  muted 3.75  accent 5.75
+//     press  #3f4350  1.71 / 1.61   text 6.13  muted 3.20  accent 4.91
 // Hairlines (sep / sep_soft / edge / separator) are decorative and exempt, as
 // in the built-in palette; they are deliberately QUIETER here.
 {
@@ -58,12 +63,14 @@
     "panel_fill": "$bg",
     "window_fill": "$bg2",
     "selection_bg": "#2c2f37",
-    "widget_inactive_bg": "#23252b",
-    "widget_hover_bg": "#2b2e36",
-    "widget_active_bg": "#33363f",
-    // Flat: no button frames until hovered, no widget outlines, soft corners,
-    // quiet separators.
-    "button_frame": false,
+    "widget_inactive_bg": "#2a2d35",
+    "widget_hover_bg": "#353944",
+    "widget_active_bg": "#3f4350",
+    // Calm, not bare: every plain button keeps a faint resting fill (no
+    // outline) so neighbours never fuse into one run-on phrase ("Save Save
+    // as Load"); hover / press step the tone up. No widget outlines, soft
+    // corners, quiet separators.
+    "button_frame": true,
     "widget_stroke": 0,
     "separator": "#26282e",
     "window_stroke": "#2a2c33",
