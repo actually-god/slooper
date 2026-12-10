@@ -41017,9 +41017,12 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     })
                     .response
                     .on_hover_text(
-                        "The active custom theme (a <id>.theme.jsonc file in the \
-                         themes folder). \"built-in\" is the compiled-in look; a \
-                         theme that fails validation falls back to it and says so.",
+                        "The active custom theme: one <id>.theme.jsonc file in the \
+                         themes folder (~/.local/share/slooper/themes on Linux, \
+                         %LOCALAPPDATA%\\slooper\\themes on Windows — theme_schema.jsonc \
+                         in there is the full contract). \"built-in\" is the compiled-in \
+                         look; a theme that fails validation falls back to it and says so. \
+                         Full guide: docs/THEMING.md.",
                     );
                 if ui
                     .button("reload")
@@ -54671,6 +54674,57 @@ mod tests {
         assert!(used < avail * 0.80, "row uses {used} of {avail} px — can wrap");
     }
 
+    /// THEME-5 (card t_f71d844f): the Settings ▸ GUI theme row must say
+    /// WHERE themes live on BOTH OSes and name the guide — the in-app copy
+    /// and docs/THEMING.md cannot drift (hover + status-echo doctrine).
+    /// Source-scan with the needles built by `concat!` (a literal in this
+    /// pin would satisfy a naive scan) and comment lines dropped.
+    #[test]
+    fn v315_theme_settings_copy_matches_the_guide() {
+        // PROD half only: everything before the test module (this pin's own
+        // needles live after it and would satisfy a naive whole-file scan).
+        let whole = include_str!("ui.rs");
+        let prod_src = whole
+            .split("\nmod tests {")
+            .next()
+            .expect("ui.rs has the test module");
+        // Comments dropped, \-continuations rejoined; needles are path
+        // fragments built with `concat!` so this pin's own literals (which
+        // live AFTER `mod tests`, outside the scan) cannot satisfy them.
+        let mut active = String::new();
+        for line in prod_src.lines() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            active.push_str(line.trim_end());
+            if !line.trim_end().ends_with('\\') {
+                active.push('\n');
+            }
+        }
+        let linux = concat!("~/.local/share/slooper/the", "mes");
+        // Windows paths are written with escaped backslashes in the
+        // Rust literal, so the needle carries the same escapes.
+        let win = concat!("%LOCALAPPDATA%\\\\sloope", "r");
+        let guide = concat!("docs/THEMING.md", ".");
+        assert!(
+            active.contains(linux),
+            "the ui theme hover must name the Linux themes folder"
+        );
+        assert!(active.contains(win), "the ui theme hover must name the Windows themes folder");
+        assert!(active.contains(guide), "the ui theme hover must point at the guide");
+        // The docs side of the same law: both paths + the reload step.
+        let doc = include_str!("../docs/THEMING.md");
+        assert!(doc.contains("~/.local/share/slooper/themes"), "guide lost the Linux path");
+        assert!(doc.contains(r"%LOCALAPPDATA%\slooper\themes"), "guide lost the Windows path");
+        assert!(doc.contains("theme_schema.jsonc"), "guide lost the contract file");
+        assert!(doc.contains("reload themes"), "guide lost the reload step");
+        // The status echo the app prints when a theme cannot load is quoted
+        // verbatim in the guide's error catalogue.
+        assert!(
+            doc.contains("unavailable — using built-in"),
+            "guide must quote the unavailable echo"
+        );
+    }
     /// THEME-2: selecting back to "built-in" restores the compiled-in look
     /// and persists the empty id. A FRESH app presets the theme (the
     /// post-restart state) so the combo anchor is still opened once.
