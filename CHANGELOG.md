@@ -603,6 +603,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **MCP `windows.resize` / `windows.move` now actually move and resize
+  floating windows.** The calls acknowledged the new rectangle, but the
+  piano roll, drum machine, master out, chain and the other floating windows
+  never changed on screen, so `windows.list` kept reporting the old rect and
+  disagreed with the ack. The window toolkit only honours a requested size or
+  position the first time a window is drawn, so every later request was
+  silently ignored. Moves, resizes, undocking and layout restore now land the
+  window on the requested rect, and a request below a window's minimum or
+  beyond the viewport answers with the clamped rect the window really takes.
+  Docked-window refusals are unchanged.
 - **Pitch-bent notes no longer tank performance, and bends land on the right
   note in hosted instruments like Ultra.** A bent note used to push a bend
   event for every moving sample into a hosted VST/CLAP even when the plugin's

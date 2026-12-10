@@ -705,8 +705,22 @@ fn wmove(app: &mut App, args: &Value) -> ToolResult {
     let r = win_rect(app, idx);
     let f = float_footprint(app, idx);
     let (w, h) = if r[2] > 8.0 { (r[2], r[3]) } else { (f[2], f[3]) };
-    let [nx, ny] = clamp_pos(app, idx, x, y);
+    let [mut nx, mut ny] = clamp_pos(app, idx, x, y);
+    // v305 (card t_34178526): owner floats are egui-constrained into the
+    // viewport (the primary draw_float is NOT — it keeps the loose MIN_VIS
+    // reachability clamp). Stage the position egui will ACCEPT so the ack
+    // IS the landing: a viewport-wide window at x=16 would be pulled to
+    // x=0 by the constrain on the very next frame (list ≠ ack).
+    if idx >= 4 {
+        let vp = app.vp_rect;
+        nx = nx.clamp(vp[0], (vp[0] + vp[2] - w).max(vp[0]));
+        ny = ny.clamp(vp[1], (vp[1] + vp[3] - h).max(vp[1]));
+    }
     set_float_rect(app, idx, [nx, ny, w, h]);
+    // v305 (card t_34178526): the store write alone never reaches the
+    // screen — egui ignores default_* once the Area/Resize state exists.
+    // Stage the forced rect so the next floating frame LANDS on it.
+    app.request_float_rect(idx, [nx, ny, w, h]);
     commit(
         app,
         format!("window \"{id}\" moved to ({}, {})", nx.round(), ny.round()),
@@ -730,8 +744,16 @@ fn wresize(app: &mut App, args: &Value) -> ToolResult {
     }
     let idx = resolve(app, id)?;
     // Argument parsing BEFORE state checks (see windows.move).
-    let w = need_num(args, "w")?.clamp(MIN_W, app.vp_rect[2]);
-    let h = need_num(args, "h")?.clamp(MIN_H, app.vp_rect[3]);
+    // v305 (card t_34178526): clamp to the floor the BUILDER enforces
+    // (win_min_size — the one home the float chrome reads), not just the
+    // tool floor: an acked rect below the builder's own min would be
+    // popped back up on the next frame (list ≠ ack). clamp() panics when
+    // lo > hi — a viewport narrower than the floor caps at the floor.
+    let [mw, mh] = win_min_size(app, idx);
+    let (lo_w, lo_h) = (mw.max(MIN_W), mh.max(MIN_H));
+    let (hi_w, hi_h) = (app.vp_rect[2].max(lo_w), app.vp_rect[3].max(lo_h));
+    let w = need_num(args, "w")?.clamp(lo_w, hi_w);
+    let h = need_num(args, "h")?.clamp(lo_h, hi_h);
     if is_docked(app, idx) {
         return Err(ToolError::wrong_kind(format!(
             "window \"{id}\" is docked — docked thickness is set by dock drags; \
@@ -740,8 +762,18 @@ fn wresize(app: &mut App, args: &Value) -> ToolResult {
     }
     let r = win_rect(app, idx);
     let f = float_footprint(app, idx);
-    let (x, y) = if r[2] > 8.0 { (r[0], r[1]) } else { (f[0], f[1]) };
+    let (mut x, mut y) = if r[2] > 8.0 { (r[0], r[1]) } else { (f[0], f[1]) };
+    // v305: same owner-window constrain rule as windows.move — a resize
+    // that makes the window viewport-wide must also pull the kept position
+    // inside, or the next frame's constrain would drift it (list ≠ ack).
+    if idx >= 4 {
+        let vp = app.vp_rect;
+        x = x.clamp(vp[0], (vp[0] + vp[2] - w).max(vp[0]));
+        y = y.clamp(vp[1], (vp[1] + vp[3] - h).max(vp[1]));
+    }
     set_float_rect(app, idx, [x, y, w, h]);
+    // v305: stage the forced rect — see windows.move.
+    app.request_float_rect(idx, [x, y, w, h]);
     commit(
         app,
         format!("window \"{id}\" resized to {}x{}", w.round(), h.round()),
@@ -1647,5 +1679,358 @@ mod tests {
 
         drop(app); // McpServer::Drop closes the listener + endpoint file
         testkit::clear_data_dir();
+    }
+
+    // ── v305 (card t_34178526): MCP float geometry must actually LAND ─────
+    //
+    // Card symptom: `windows.resize`/`windows.move` ack the requested rect
+    // while the floating window never changes. Root cause class: every
+    // float builder applies the remembered rect through
+    // `default_pos`/`default_size`, which egui 0.36 honours ONLY while the
+    // window's Area/Resize state is empty — after the first drawn frame the
+    // frame paints the old rect and the rect write-back rolls the store
+    // back, so the ack (read pre-frame) and the screen disagree forever.
+    // The v111 pins stayed green because they assert the ack only.
+    //
+    // These pins drive the REAL dispatcher + REAL frames and hold the ack
+    // to what `windows.list` reports afterwards (AC1/AC2/AC3).
+
+    /// Rect components equal within 1 px (round_ui lands on whole physical
+    /// pixels; the bug class is off-by-hundreds).
+    fn rect_near(a: &[Value], b: &[Value]) -> bool {
+        a.len() == 4
+            && b.len() == 4
+            && a.iter()
+                .zip(b.iter())
+                .all(|(x, y)| (x.as_f64().unwrap_or(f64::NAN) - y.as_f64().unwrap_or(f64::NAN)).abs() <= 1.0)
+    }
+
+    /// AC1+AC2: after resize/move the acked rect IS the listed rect within
+    /// 2 frames — for every floating dynamic kind on the card plus one
+    /// primary (the draw_float path). RED pre-fix.
+    #[test]
+    fn v305_mcp_float_rect_ack_equals_listed_rect() {
+        for (i, id) in ["roll", "drums", "master", "chain:0", "auto", "rack"]
+            .iter()
+            .enumerate()
+        {
+            let mut app = headless_app(&format!("v305land{i}"));
+            let ctx = egui::Context::default();
+            for _ in 0..4 {
+                tick(&mut app, &ctx);
+            }
+            sc(&mut app, "windows.open", json!({"id": id}));
+            for _ in 0..4 {
+                tick(&mut app, &ctx);
+            }
+            sc(&mut app, "windows.undock", json!({"id": id}));
+            for _ in 0..4 {
+                tick(&mut app, &ctx);
+            }
+            // RESIZE — ack, then the listed rect must be the acked one.
+            let ack = sc(
+                &mut app,
+                "windows.resize",
+                json!({"id": id, "w": 500.0, "h": 380.0}),
+            );
+            let ack_rect = ack["window"]["rect"].as_array().unwrap().clone();
+            for _ in 0..2 {
+                tick(&mut app, &ctx);
+            }
+            let l = wins(&mut app);
+            let listed = find(&l, id)["rect"].as_array().unwrap().clone();
+            eprintln!("V305 {id} resize: ack={ack_rect:?} listed={listed:?}");
+            assert!(
+                rect_near(&listed, &ack_rect),
+                "{id}: resize ack {ack_rect:?} must BE the listed rect {listed:?} \
+                 (default_pos/default_size are ignored once the Area/Resize state exists)"
+            );
+            // MOVE — same contract on position.
+            let ack = sc(
+                &mut app,
+                "windows.move",
+                json!({"id": id, "x": 120.0, "y": 140.0}),
+            );
+            let ack_rect = ack["window"]["rect"].as_array().unwrap().clone();
+            for _ in 0..2 {
+                tick(&mut app, &ctx);
+            }
+            let l = wins(&mut app);
+            let listed = find(&l, id)["rect"].as_array().unwrap().clone();
+            eprintln!("V305 {id} move: ack={ack_rect:?} listed={listed:?}");
+            assert!(
+                rect_near(&listed, &ack_rect),
+                "{id}: move ack {ack_rect:?} must BE the listed rect {listed:?}"
+            );
+        }
+    }
+
+    /// AC3: a clamped request acks the CLAMPED rect and the window lands on
+    /// it — below the floor (tool floor AND the per-window builder floor)
+    /// and above the viewport. RED pre-fix (the ack is right, the landing
+    /// is not).
+    #[test]
+    fn v305_mcp_float_rect_clamp_acks_and_lands() {
+        // (id, floor w, floor h): drums rides the tool floor (builder 80x70
+        // < tool 120x80); chain:0 rides its BUILDER floor (240x120) — the
+        // tool must clamp to the floor the builder actually enforces or the
+        // next frame pops the window back up (list ≠ ack).
+        for (i, (id, fw, fh)) in [
+            ("drums", 120.0f32, 80.0f32),
+            ("chain:0", 240.0, 120.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut app = headless_app(&format!("v305clamp{i}"));
+            let ctx = egui::Context::default();
+            for _ in 0..4 {
+                tick(&mut app, &ctx);
+            }
+            sc(&mut app, "windows.open", json!({"id": id}));
+            for _ in 0..4 {
+                tick(&mut app, &ctx);
+            }
+            sc(&mut app, "windows.undock", json!({"id": id}));
+            for _ in 0..4 {
+                tick(&mut app, &ctx);
+            }
+            // Below the floor.
+            let ack = sc(
+                &mut app,
+                "windows.resize",
+                json!({"id": id, "w": 10.0, "h": 10.0}),
+            );
+            let ack_rect = ack["window"]["rect"].as_array().unwrap().clone();
+            assert!(
+                (ack_rect[2].as_f64().unwrap() - (*fw as f64)).abs() <= 1.0
+                    && (ack_rect[3].as_f64().unwrap() - (*fh as f64)).abs() <= 1.0,
+                "{id}: 10x10 must ack the floor {fw}x{fh}, got {ack_rect:?}"
+            );
+            for _ in 0..2 {
+                tick(&mut app, &ctx);
+            }
+            let l = wins(&mut app);
+            let listed = find(&l, id)["rect"].as_array().unwrap().clone();
+            eprintln!("V305 {id} floor: ack={ack_rect:?} listed={listed:?}");
+            assert!(
+                rect_near(&listed, &ack_rect),
+                "{id}: floor ack {ack_rect:?} must BE the listed rect {listed:?}"
+            );
+            // Above the viewport.
+            let ack = sc(
+                &mut app,
+                "windows.resize",
+                json!({"id": id, "w": 99999.0, "h": 99999.0}),
+            );
+            let ack_rect = ack["window"]["rect"].as_array().unwrap().clone();
+            assert!(
+                (ack_rect[2].as_f64().unwrap() - 1440.0).abs() <= 1.0
+                    && (ack_rect[3].as_f64().unwrap() - 853.0).abs() <= 1.0,
+                "{id}: 99999 must ack the viewport cap 1440x853, got {ack_rect:?}"
+            );
+            for _ in 0..2 {
+                tick(&mut app, &ctx);
+            }
+            let l = wins(&mut app);
+            let listed = find(&l, id)["rect"].as_array().unwrap().clone();
+            eprintln!("V305 {id} vp: ack={ack_rect:?} listed={listed:?}");
+            assert!(
+                rect_near(&listed, &ack_rect),
+                "{id}: viewport-cap ack {ack_rect:?} must BE the listed rect {listed:?}"
+            );
+        }
+    }
+
+    /// v305 sibling (same class as the card): undocking a window that
+    /// FLOATED BEFORE must land at the undock rect — the previous float
+    /// session's Area/Resize state would otherwise win (the re-undock
+    /// floated at the stale spot; the mouse float-out path did the same).
+    #[test]
+    fn v305_undock_after_redock_lands_at_the_undock_rect() {
+        let mut app = headless_app("v305redock");
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            tick(&mut app, &ctx);
+        }
+        sc(&mut app, "windows.open", json!({"id": "drums"}));
+        for _ in 0..4 {
+            tick(&mut app, &ctx);
+        }
+        // Float at a known rect (this seeds the stale-state winner), dock.
+        sc(&mut app, "windows.move", json!({"id": "drums", "x": 100.0, "y": 90.0}));
+        sc(&mut app, "windows.resize", json!({"id": "drums", "w": 400.0, "h": 300.0}));
+        for _ in 0..3 {
+            tick(&mut app, &ctx);
+        }
+        sc(&mut app, "windows.dock", json!({"id": "drums", "edge": "bottom", "rank": 0}));
+        for _ in 0..3 {
+            tick(&mut app, &ctx);
+        }
+        // Re-undock ELSEWHERE: the stale [100,90] float state must lose.
+        let ack = sc(
+            &mut app,
+            "windows.undock",
+            json!({"id": "drums", "x": 250.0, "y": 160.0}),
+        );
+        let ack_rect = ack["window"]["rect"].as_array().unwrap().clone();
+        for _ in 0..2 {
+            tick(&mut app, &ctx);
+        }
+        let l = wins(&mut app);
+        let listed = find(&l, "drums")["rect"].as_array().unwrap().clone();
+        eprintln!("V305 redock-undock: ack={ack_rect:?} listed={listed:?}");
+        // The sibling fix's contract is the POSITION: a previous float
+        // session's stale Area/Resize state must NOT win — the undock
+        // target lands. (Remove `request_float_rect` from `undock_to` and
+        // this goes red: the window re-floats at the stale [100,90].)
+        assert!(
+            (listed[0].as_f64().unwrap() - 250.0).abs() <= 1.0
+                && (listed[1].as_f64().unwrap() - 160.0).abs() <= 1.0,
+            "re-undock must land at the requested (250,160), got {listed:?}"
+        );
+        // The forced float frame must also be STABLE — two more frames may
+        // not drift it (the ratchet this version's filler caught). The WIDTH
+        // is not asserted against the ack: a lone bottom dock leaks a
+        // sub-content-minimum width into the store, and a window can never
+        // render narrower than its content (drum grid floor), so the acked
+        // width is physically unlandable here — that is the dock-leak's
+        // pre-existing quirk, not this card's resize/move contract (AC2
+        // covers resize/move, where the fit-clamp guarantees ack==listed).
+        for _ in 0..2 {
+            tick(&mut app, &ctx);
+        }
+        let l2 = wins(&mut app);
+        let listed2 = find(&l2, "drums")["rect"].as_array().unwrap().clone();
+        assert!(
+            rect_near(&listed, &listed2),
+            "undocked rect must be stable across frames: {listed:?} vs {listed2:?}"
+        );
+    }
+
+    /// v305 sibling: a mid-session layout restore must MOVE the live float
+    /// windows — the store write alone is invisible once the Area/Resize
+    /// state exists (the card's class). The wreck below makes the stale
+    /// state diverge from the saved rect, so a restore that only writes
+    /// the store lands on the STALE rect (red).
+    #[test]
+    fn v305_layout_restore_moves_live_float_windows() {
+        let mut app = headless_app("v305lay");
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            tick(&mut app, &ctx);
+        }
+        sc(&mut app, "windows.open", json!({"id": "drums"}));
+        for _ in 0..4 {
+            tick(&mut app, &ctx);
+        }
+        sc(&mut app, "windows.move", json!({"id": "drums", "x": 100.0, "y": 90.0}));
+        sc(&mut app, "windows.resize", json!({"id": "drums", "w": 400.0, "h": 300.0}));
+        for _ in 0..3 {
+            tick(&mut app, &ctx);
+        }
+        sc(&mut app, "windows.layout.save", json!({"name": "v305odd"}));
+        // Wreck the live state: float drums SOMEWHERE ELSE (the stale
+        // Area/Resize state diverges from the saved rect), then dock it.
+        sc(&mut app, "windows.move", json!({"id": "drums", "x": 600.0, "y": 400.0}));
+        for _ in 0..3 {
+            tick(&mut app, &ctx);
+        }
+        sc(&mut app, "windows.dock", json!({"id": "drums", "edge": "bottom", "rank": 0}));
+        for _ in 0..3 {
+            tick(&mut app, &ctx);
+        }
+        // Restore: the saved floating arrangement must come back ON SCREEN.
+        sc(&mut app, "windows.layout.restore", json!({"name": "v305odd"}));
+        for _ in 0..2 {
+            tick(&mut app, &ctx);
+        }
+        let l = wins(&mut app);
+        let r = find(&l, "drums")["rect"].as_array().unwrap().clone();
+        eprintln!("V305 layout-restore: {r:?}");
+        assert!(
+            (r[0].as_f64().unwrap() - 100.0).abs() <= 1.0
+                && (r[1].as_f64().unwrap() - 90.0).abs() <= 1.0,
+            "layout restore must land drums at the SAVED (100,90), not the stale state: {r:?}"
+        );
+    }
+
+    /// AC1 params coverage: the stand-in params window (the banned-editor
+    /// surface, v23 doctrine) must LAND a resize/move like every other
+    /// float builder. Fixture-gated like v23 (skip when wolf-shaper is
+    /// absent — the source pins carry params coverage on CI).
+    #[test]
+    fn v305_params_window_rect_lands() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let wolf = format!("{home}/.vst3/wolf-shaper.vst3");
+        if !std::path::Path::new(&wolf).is_dir() {
+            eprintln!("skip: no wolf-shaper");
+            return;
+        }
+        let mut app = headless_app("v305params");
+        let ctx = egui::Context::default();
+        let load = crate::vsthost::open(
+            std::path::Path::new(&wolf),
+            crate::vsthost::VstKind::V3,
+            48_000,
+            None,
+        )
+        .expect("wolf-shaper opens");
+        let entry = load.entry;
+        app.fx_rows[0].push(ChainRow::Vst {
+            bypass: false,
+            sc_srcs: 0,
+            path: wolf.clone(),
+            kind: crate::vsthost::VstKind::V3,
+            plugin_id: None,
+            name: "wolf".into(),
+            params: vec![0.0; entry.descs().len()],
+            entry: Some(entry.clone()),
+            state: None,
+            open_rx: None,
+            program: None,
+        });
+        // The stand-in window: the banned-editor surface (v23 doctrine).
+        app.params_win = Some(GuiTarget::Chain(0, 0));
+        for _ in 0..4 {
+            tick(&mut app, &ctx);
+        }
+        let pid = "params:chain:0:0";
+        sc(&mut app, "windows.undock", json!({"id": "params"}));
+        for _ in 0..4 {
+            tick(&mut app, &ctx);
+        }
+        let ack = sc(
+            &mut app,
+            "windows.resize",
+            json!({"id": "params", "w": 480.0, "h": 360.0}),
+        );
+        let ack_rect = ack["window"]["rect"].as_array().unwrap().clone();
+        for _ in 0..2 {
+            tick(&mut app, &ctx);
+        }
+        let l = wins(&mut app);
+        let listed = find(&l, pid)["rect"].as_array().unwrap().clone();
+        eprintln!("V305 params resize: ack={ack_rect:?} listed={listed:?}");
+        assert!(
+            rect_near(&listed, &ack_rect),
+            "params: resize ack {ack_rect:?} must BE the listed rect {listed:?}"
+        );
+        let ack = sc(
+            &mut app,
+            "windows.move",
+            json!({"id": "params", "x": 130.0, "y": 150.0}),
+        );
+        let ack_rect = ack["window"]["rect"].as_array().unwrap().clone();
+        for _ in 0..2 {
+            tick(&mut app, &ctx);
+        }
+        let l = wins(&mut app);
+        let listed = find(&l, pid)["rect"].as_array().unwrap().clone();
+        eprintln!("V305 params move: ack={ack_rect:?} listed={listed:?}");
+        assert!(
+            rect_near(&listed, &ack_rect),
+            "params: move ack {ack_rect:?} must BE the listed rect {listed:?}"
+        );
     }
 }
