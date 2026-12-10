@@ -67843,7 +67843,9 @@ mod tests {
         app.light_theme = true;
         frame(&mut app, &ctx, vec![]); // ui_root applies set_visuals same-frame
         let (fill, ring, needle, caps) = knob_paint(&mut app, &ctx, knob);
-        let v = egui::Visuals::light();
+        // v317 retarget: the light base is kit::light_visuals() (weak text
+        // alpha .75 for the 3:1 floor) — the caption follows ITS weak colour.
+        let v = crate::kit::light_visuals();
         assert_eq!(fill, egui::Color32::from_gray(214), "light knob face");
         assert_eq!(ring, egui::Color32::from_gray(120), "light ring");
         assert_eq!(needle, v.hyperlink_color, "light needle follows theme");
@@ -92158,11 +92160,13 @@ mod tests {
     /// v317 helper: one settled light/dark frame -> (every painted text's
     /// first-section colour + abs rect, every filled Rect). Opacity is baked
     /// into the shape colours already, so (text, fill) pairs are EFFECTIVE.
+    type V317Paint = (Vec<(String, egui::Color32, egui::Rect)>, Vec<(egui::Rect, egui::Color32)>);
+
     fn v317_paint(
         app: &mut App,
         ctx: &egui::Context,
         events: Vec<egui::Event>,
-    ) -> (Vec<(String, egui::Color32, egui::Rect)>, Vec<(egui::Rect, egui::Color32)>) {
+    ) -> V317Paint {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
