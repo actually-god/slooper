@@ -273,8 +273,9 @@ loads with warnings. Everything falls back to the built-in base. Table § 3.3.
   budget/schema faults reject the overlay BLOCK with an error diag while the
   rest of the theme still loads; per-element faults drop that element with a
   warning diag; every failure falls back to the built-in decoration and echoes
-  through the STATUS strip — the Settings theme-issues list is being removed by
-  card `t_ee4574f7`, so T4 diagnostics must not depend on it).
+  through the STATUS strip — card `t_ee4574f7` (v323, PR #319) RETIRED the
+  Settings theme-issues list, so T4 diagnostics ride the status echo and must
+  not depend on any Settings list).
 
 ### D6 — Safety / trust
 
@@ -975,8 +976,9 @@ Caps are WORK limits, deterministic — the D5 philosophy:
 | 22 | panic inside the overlay pass | `catch_unwind` | pass skipped this frame, app continues | `internal error painting overlays` (error + stderr) |
 
 Every failure falls back to the built-in decoration and echoes through the
-STATUS strip — NOT through the Settings theme-issues list, which sibling card
-`t_ee4574f7` removes (§ D5 amendment).
+STATUS strip — NOT through a Settings list: card `t_ee4574f7` (v323, PR #319)
+retired the Settings theme-issues list, so the status echo is the only
+diagnostic surface T4 may use (§ D5 amendment).
 
 ### 11.6 Back-compat + reconciliation with `scale_interactables` (card item 6)
 
@@ -1140,7 +1142,7 @@ for the engine card's reference; not a PR, never merged.
    no new functions (time/random stay out).
 4. **Validation:** § 11.5 caps + protected-anchor rejection + hidden-anchor
    drop + image rules + text floor; diags = D5 rows 16–22; echo through the
-   STATUS strip (never the Settings list `t_ee4574f7` removes).
+   STATUS strip (never a Settings list — `t_ee4574f7`/v323 retired it).
 5. **Paint seams:** L0 inside the shared-renderer homes (`fxgui::param_row`,
    `mix_column` faders, strip fader, master fader); L1 after panel content,
    clipped to the surface rect; L2 via
