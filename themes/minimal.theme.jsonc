@@ -72,14 +72,15 @@
     "widget_corner_radius": 4
   },
 
-  // Roomier rhythm on ONE scale (4 / 3 px rows, 10 / 8 px window + menu
-  // margins, 16 px indent). item_spacing + text.scale sit at the top of their
-  // clamp ranges — the v30 mixer-alignment envelope measured 4.5 px drift
-  // there (< 6).
+  // Roomier rhythm on ONE 4-px scale: every gap this theme sets is 4, 8 or
+  // 16 px (item_spacing 4, window + menu margin 8, indent 16). button_padding
+  // is the clamp's own 3 px (inside a button, not a gap between siblings).
+  // item_spacing + text.scale sit at the top of their clamp ranges — the v30
+  // mixer-alignment envelope measured 4.5 px drift there (< 6 px).
   "spacing": {
-    "item_spacing": [4, 3],
+    "item_spacing": [4, 4],
     "button_padding": [3, 3],
-    "window_margin": 10,
+    "window_margin": 8,
     "menu_margin": 8,
     "indent": 16
   },
@@ -99,7 +100,8 @@
     "topbar.version_row": false,
     // "applied: N in / M out" suffix: the status strip's idle summary
     "topbar.applied_label": false,
-    // dev-chain footer row: Settings, Ctrl+K "dev chain"
+    // dev-chain footer row (an internal build stamp): the primary footer
+    // row "version: v… · build …" stays and carries the release version
     "settings.dev_chain_row": false,
     // "(off: 1 sample)" / "(drag the ruler handles)": the snap toggle and
     // the loop handles themselves; the status strip echoes the state
