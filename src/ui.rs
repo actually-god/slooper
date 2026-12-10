@@ -16465,12 +16465,14 @@ impl App {
                     // ran, the "no idea if preview is on" complaint).
                     let running = self.preview_running();
                     let lbl = if running {
+                        // v317: light visuals darken both tones to the 3:1
+                        // floor (kit::legible; dark returns them as-is).
                         RichText::new("STOP")
-                            .color(Color32::from_rgb(240, 110, 90))
+                            .color(crate::kit::legible(ui.visuals(), crate::kit::PREVIEW_STOP))
                             .strong()
                     } else {
                         RichText::new("preview")
-                            .color(Color32::from_rgb(120, 220, 160))
+                            .color(crate::kit::legible(ui.visuals(), crate::kit::PREVIEW_GO))
                     };
                     if ui
                         .small_button(lbl)
@@ -26273,6 +26275,11 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 let size = egui::vec2(26.0, 18.0);
                 let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                 if rect.width() > 4.0 && rect.height() > 4.0 {
+                    // v317 (card t_ec6abdf8): the bars take their tone from
+                    // the visuals (kit::icon_tone) — dark keeps the frozen
+                    // gray200/WHITE pair, light follows the theme text (the
+                    // old fixed gray200 measured 1.57:1 on the light panel).
+                    let tone = crate::kit::icon_tone(ui.visuals(), resp.hovered(), app.show_settings);
                     let p = ui.painter();
                     for k in 0..3u32 {
                         let y = rect.min.y + 4.0 + k as f32 * 5.0;
@@ -26282,11 +26289,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 egui::vec2(20.0, 2.0),
                             ),
                             1.0,
-                            if app.show_settings {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(200, 200, 205)
-                            },
+                            tone,
                         );
                     }
                 }
@@ -26877,17 +26880,19 @@ fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
     let glbl = if any_rec { "STOP GROUP" } else { "REC GROUP" };
     let g_btn = egui::Button::new(
         RichText::new(glbl)
-            .color(if mem.is_empty() {
-                // v177: indicator ternary bound to the kit
-                // tokens (v174 token doc names REC idle
-                // button text as WARN scope; identical
-                // values — zero visual drift).
-                crate::kit::active_palette().muted
-            } else if any_rec {
-                crate::kit::active_palette().rec_on
-            } else {
-                crate::kit::active_palette().warn
-            })
+            .color(crate::kit::legible_faded(
+                ui.visuals(),
+                // v317: the EMPTY group paints inside the disabled scope —
+                // egui fades text AND fill, so the effective pair is solved.
+                if mem.is_empty() {
+                    crate::kit::active_palette().muted
+                } else if any_rec {
+                    crate::kit::active_palette().rec_on
+                } else {
+                    crate::kit::active_palette().warn
+                },
+                if mem.is_empty() { ui.visuals().disabled_alpha } else { 1.0 },
+            ))
             .strong()
             .small(),
     )
@@ -31468,12 +31473,12 @@ fn rack_file_row(
                 egui::Button::selectable(sel, RichText::new(short).small()),
             );
             if edited {
-                // v202: violet edit chip (rack_kind_color(3) — the ONE
+                // v202: violet edit chip (rack_kind_color(ui, 3) — the ONE
                 // project-assets violet; v176 home count retargeted).
                 ui.label(
                     RichText::new("edit")
                         .small()
-                        .color(rack_kind_color(3)),
+                        .color(rack_kind_color(ui, 3)),
                 )
                 .on_hover_text(
                     "sample edit active \u{b7} saved with the project \
@@ -31629,13 +31634,20 @@ fn rack_file_row(
 /// single home with the owner, per the kit.rs module rule. The AUTO red
 /// is numerically the same as kit::DESTROY but means something else:
 /// kind identity vs "this button deletes" — do not merge.
-fn rack_kind_color(kind: u8) -> Color32 {
-    match kind {
-        1 => crate::kit::active_palette().accent,
-        2 => Color32::from_rgb(255, 120, 120),
-        3 => Color32::from_rgb(190, 150, 255),
-        _ => Color32::from_rgb(210, 175, 120),
-    }
+fn rack_kind_color(ui: &egui::Ui, kind: u8) -> Color32 {
+    // v317 (card t_ec6abdf8): resolved through kit::legible — the dark
+    // tones are returned untouched (law 9), light visuals darken the hue
+    // to the 3:1 floor (tan 1.95 / violet 2.2 / red 2.41 / accent 1.65 on
+    // the light panel before).
+    crate::kit::legible(
+        ui.visuals(),
+        match kind {
+            1 => crate::kit::active_palette().accent,
+            2 => Color32::from_rgb(255, 120, 120),
+            3 => Color32::from_rgb(190, 150, 255),
+            _ => Color32::from_rgb(210, 175, 120),
+        },
+    )
 }
 
 /// Tiny right-aligned kind badge drawn inside an asset row: amber
@@ -31652,7 +31664,7 @@ fn rack_kind_badge(ui: &mut egui::Ui, row: egui::Rect, kind: u8) {
         3 => "PROJ",
         _ => "AUDIO",
     };
-    let col = rack_kind_color(kind);
+    let col = rack_kind_color(ui, kind);
     ui.painter().text(
         egui::pos2(row.max.x - 5.0, row.center().y),
         egui::Align2::RIGHT_CENTER,
@@ -31907,7 +31919,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
         ))
         .strong()
         .small()
-        .color(rack_kind_color(3)),
+        .color(rack_kind_color(ui, 3)),
     )
     .on_hover_text(
         "assets belonging to THIS project \u{2014} recordings, edited copies \
@@ -32530,7 +32542,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                     2 => "AUTOMATION",
                                     _ => "audio",
                                 };
-                                let col = rack_kind_color(kind);
+                                let col = rack_kind_color(ui, kind);
                                 ui.label(RichText::new(label).weak().small().color(col));
                                 let roots: Vec<&RackFile> =
                                     entries.iter().cloned().filter(|r| r.dir.is_empty()).collect();
@@ -32726,7 +32738,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                             RichText::new("projects")
                                 .weak()
                                 .small()
-                                .color(rack_kind_color(3)),
+                                .color(rack_kind_color(ui, 3)),
                         );
                         for (name, pth) in projs.iter().take(32) {
                             let cur = *name == app.proj_name;
@@ -32854,7 +32866,7 @@ fn rack_project_row(
                     ui.label(
                         RichText::new("edit")
                             .small()
-                            .color(rack_kind_color(3)),
+                            .color(rack_kind_color(ui, 3)),
                     )
                     .on_hover_text(
                         "sample edit active \u{b7} saved with the project \
@@ -33897,11 +33909,11 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
 
         ui.spacing_mut().item_spacing.x = 4.0;
         // v174 (TS-020): kit indicator tokens (values byte-frozen).
-        let rec_btn = egui::Button::new(RichText::new(rec_lbl).color(if any_rec {
+        let rec_btn = egui::Button::new(RichText::new(rec_lbl).color(crate::kit::legible(ui.visuals(), if any_rec {
             crate::kit::active_palette().rec_on
         } else {
             crate::kit::active_palette().warn
-        }))
+        })))
         .small()
         .min_size(egui::vec2(56.0, 0.0));
         if ui
@@ -35200,11 +35212,11 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // v174 (TS-020): indicator colors come from kit tokens (values
         // frozen byte-identical by kit::v174_kit_signal_tokens_frozen).
         let rec_btn =
-            egui::Button::new(RichText::new(rec_lbl).color(if any_rec {
+            egui::Button::new(RichText::new(rec_lbl).color(crate::kit::legible(ui.visuals(), if any_rec {
                 crate::kit::active_palette().rec_on
             } else {
                 crate::kit::active_palette().warn
-            }))
+            })))
             .small();
         if ui
             .add_sized([MIX_STRIP_REC_W, row_h], rec_btn)
@@ -67831,7 +67843,9 @@ mod tests {
         app.light_theme = true;
         frame(&mut app, &ctx, vec![]); // ui_root applies set_visuals same-frame
         let (fill, ring, needle, caps) = knob_paint(&mut app, &ctx, knob);
-        let v = egui::Visuals::light();
+        // v317 retarget: the light base is kit::light_visuals() (weak text
+        // alpha .75 for the 3:1 floor) — the caption follows ITS weak colour.
+        let v = crate::kit::light_visuals();
         assert_eq!(fill, egui::Color32::from_gray(214), "light knob face");
         assert_eq!(ring, egui::Color32::from_gray(120), "light ring");
         assert_eq!(needle, v.hyperlink_color, "light needle follows theme");
@@ -92139,6 +92153,197 @@ mod tests {
             }
         }
         theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v317 helper: one settled light/dark frame -> (every painted text's
+    /// first-section colour + abs rect, every filled Rect). Opacity is baked
+    /// into the shape colours already, so (text, fill) pairs are EFFECTIVE.
+    type V317Paint = (Vec<(String, egui::Color32, egui::Rect)>, Vec<(egui::Rect, egui::Color32)>);
+
+    fn v317_paint(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> V317Paint {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let (mut texts, mut rects) = (Vec::new(), Vec::new());
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::Shape::Text(t) => {
+                    let col = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(egui::Color32::PLACEHOLDER, |s| s.format.color);
+                    // EFFECTIVE colour = what the glyph mesh really carries:
+                    // painter opacity (ui.disable()) is baked into the vertex
+                    // colours, never into the job's section format.
+                    let col = t
+                        .galley
+                        .rows
+                        .iter()
+                        .flat_map(|r| r.row.visuals.mesh.vertices.iter())
+                        .map(|v| v.color)
+                        .find(|c| c.a() > 0)
+                        .or(if col == egui::Color32::PLACEHOLDER { None } else { Some(col) })
+                        .unwrap_or(t.fallback_color);
+                    texts.push((t.galley.text().to_string(), col, t.galley.rect.translate(t.pos.to_vec2())));
+                }
+                egui::Shape::Rect(r) if r.fill.a() > 0 => rects.push((r.rect, r.fill)),
+                _ => {}
+            }
+        }
+        let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        out.textures_delta.clear();
+        (texts, rects)
+    }
+
+    /// v317 (card t_ec6abdf8): LIGHT theme — the fixed dark-tuned literals
+    /// (REC/STOP amber+red, roll preview green, rack kind tones, hamburger,
+    /// weak captions) cleared law 8's 3:1 floor on NEITHER the button fill
+    /// (gray230) nor the panel (gray248). Real frame() in the light theme;
+    /// each listed galley/icon is measured against the fill it sits on AND
+    /// the panel; the dark theme keeps its frozen tones byte-for-byte.
+    #[test]
+    fn v317_light_theme_tones_clear_the_3to1_floor() {
+        use crate::kit::contrast_ratio;
+        fn run(light: bool) {
+            let tag = if light { "v317l" } else { "v317d" };
+            let (mut app, ctx, _o) = v200_rig(tag);
+            app.drain_events();
+            app.show_rack = true;
+            app.show_midi = false;
+            app.light_theme = light;
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            for _ in 0..4 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            // hosts: strip REC + roll preview
+            let _ = open_roll_headless(&mut app, &ctx);
+            for _ in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let vis = ctx.global_style().visuals.clone();
+            assert_eq!(vis.dark_mode, !light, "theme applied");
+            let panel = vis.panel_fill;
+            let (texts, rects) = v317_paint(&mut app, &ctx, vec![]);
+            // the fill a galley sits on = the smallest filled rect that
+            // contains its centre and is no bigger than a button/chip; else
+            // the panel.
+            let fill_of = |r: egui::Rect| -> egui::Color32 {
+                rects
+                    .iter()
+                    .filter(|(b, _)| b.contains(r.center()) && b.width() * b.height() < 6000.0)
+                    .min_by(|a, b| {
+                        (a.0.width() * a.0.height()).total_cmp(&(b.0.width() * b.0.height()))
+                    })
+                    .map_or(panel, |x| x.1)
+            };
+            let mut checked: Vec<String> = Vec::new();
+            let mut probe = |needle: &str, exact: bool, want: usize| {
+                let hits: Vec<_> = texts
+                    .iter()
+                    .filter(|(t, _, _)| if exact { t == needle } else { t.contains(needle) })
+                    .collect();
+                assert!(hits.len() >= want, "{tag}: {needle:?} painted {} (< {want})", hits.len());
+                for (t, c, r) in hits {
+                    // a translucent fill (faded disabled button) lies over the panel
+                    let f = {
+                        let f = fill_of(*r);
+                        let k = 1.0 - f.a() as f32 / 255.0;
+                        let m = |x: u8, p: u8| (x as f32 + p as f32 * k).round().min(255.0) as u8;
+                        egui::Color32::from_rgb(m(f.r(), panel.r()), m(f.g(), panel.g()), m(f.b(), panel.b()))
+                    };
+                    // premultiplied text over its backdrop = the EFFECTIVE
+                    // colour (weak/disabled text is translucent).
+                    let over = |bg: egui::Color32| {
+                        let k = 1.0 - c.a() as f32 / 255.0;
+                        egui::Color32::from_rgb(
+                            (c.r() as f32 + bg.r() as f32 * k).round().min(255.0) as u8,
+                            (c.g() as f32 + bg.g() as f32 * k).round().min(255.0) as u8,
+                            (c.b() as f32 + bg.b() as f32 * k).round().min(255.0) as u8,
+                        )
+                    };
+                    let (r_fill, r_panel) =
+                        (contrast_ratio(over(f), f), contrast_ratio(over(panel), panel));
+                    checked.push(format!("{t}: {r_fill:.2}/{r_panel:.2}"));
+                    if light {
+                        assert!(
+                            r_fill >= 3.0 && r_panel >= 3.0,
+                            "{tag}: {t:?} {c:?} on fill {f:?}={r_fill:.2} / panel={r_panel:.2} < 3:1"
+                        );
+                    }
+                }
+            };
+            probe("REC", true, 1);
+            probe("REC GROUP", true, 1);
+            probe("preview", true, 1);
+            probe("AUDIO", true, 1);
+            probe("project assets", false, 1);
+            probe("0c/", false, 1);
+            probe(&format!("v{}", env!("CARGO_PKG_VERSION")), true, 1);
+            // dark keeps the frozen literals byte-for-byte
+            if !light {
+                let col = |needle: &str| texts.iter().find(|(t, _, _)| t == needle).unwrap().1;
+                assert_eq!(col("preview"), egui::Color32::from_rgb(120, 220, 160));
+                assert_eq!(col("REC"), crate::kit::WARN);
+                assert_eq!(col("AUDIO"), egui::Color32::from_rgb(210, 175, 120));
+            }
+            // hamburger: three 20x2 bars at the top-left, idle/hover/active
+            let bars = |rects: &[(egui::Rect, egui::Color32)]| -> Vec<egui::Color32> {
+                rects
+                    .iter()
+                    .filter(|(r, _)| {
+                        (r.width() - 20.0).abs() < 0.5 && (r.height() - 2.0).abs() < 0.5 && r.min.y < 40.0
+                    })
+                    .map(|(_, c)| *c)
+                    .collect()
+            };
+            let idle = bars(&rects);
+            assert_eq!(idle.len(), 3, "{tag}: three hamburger bars");
+            let hb = rects
+                .iter()
+                .find(|(r, _)| (r.width() - 20.0).abs() < 0.5 && (r.height() - 2.0).abs() < 0.5 && r.min.y < 40.0)
+                .unwrap()
+                .0;
+            frame(&mut app, &ctx, vec![moved(hb.center())]);
+            frame(&mut app, &ctx, vec![]);
+            let (_, r_h) = v317_paint(&mut app, &ctx, vec![]);
+            let hover = bars(&r_h);
+            app.show_settings = true;
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![moved(egui::pos2(700.0, 400.0))]);
+            }
+            let (_, r_a) = v317_paint(&mut app, &ctx, vec![]);
+            let active = bars(&r_a);
+            assert_eq!(hover.len(), 3, "{tag}: hover bars");
+            assert_eq!(active.len(), 3, "{tag}: active bars");
+            if light {
+                for (what, c) in [("idle", idle[0]), ("hover", hover[0]), ("active", active[0])] {
+                    let r = contrast_ratio(c, panel);
+                    assert!(r >= 3.0, "{tag}: hamburger {what} {c:?} = {r:.2} < 3:1 on panel");
+                }
+            } else {
+                assert_eq!(idle[0], egui::Color32::from_rgb(200, 200, 205), "dark idle frozen");
+                assert_eq!(active[0], egui::Color32::WHITE, "dark active frozen");
+            }
+            eprintln!("v317 {tag}: {checked:?}");
+        }
+        run(false);
+        run(true);
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
     }
