@@ -216,7 +216,16 @@ src/            application source (Rust 2021 edition)
                   their own entries below: `mcp_settings/` (v108),
                   `mcp_plugins/` (v128), `ui/mcp_mixer.rs` (v110),
                   `ui/mcp_windows.rs` (v111), `ui/mcp_transport.rs` (v290:
-                  `transport.*` + `project.*`) — all speak this registry's
+                  `transport.*` + `project.*`), `ui/mcp_clips.rs` (v291:
+                  `clips.*` — rides the extracted grid seams
+                  `delete_clips` / `split_clips_at` / `apply_clip_edge`),
+                  `ui/mcp_export.rs` (v293: `export.*` — async job over
+                  `do_export`, state in `App::export_job`),
+                  `ui/mcp_automation.rs` (v293: `automation.*` — rides
+                  `create_auto_asset_at` / `write_auto_asset_over` /
+                  `toggle_auto_rec`), `ui/mcp_bindings.rs` (v293:
+                  `bindings.*` — rides `commit_midi_bind` /
+                  `clear_midi_bind`) — all speak this registry's
                   UI-thread, observed-then-ack contract.
   mcp_settings/   v108/MCP-02: `settings.list/get/set` over Config serde
                   reflection — the config snapshot IS the field list (a
@@ -265,9 +274,12 @@ src/            application source (Rust 2021 edition)
                   setter seams the mouse path uses (`set_trk_vol/gain/
                   pan/color`, the v110 `set_master_midi`/`set_sc_send_mask`
                   homes, chain add/remove, rack + drop-assignment seams);
-                  MIDI-range int units (vol 0=-inf/115=0 dB), observed-
-                  then-ack + status echo. `tests.rs` drives the real
-                  dispatcher.
+                  v292 adds the strip gates as mixer.set controls + row
+                  fields (solo/mute/arm ride `set_track_solo`/
+                  `set_track_on`/`toggle_record_all` — the buttons' own
+                  seams). MIDI-range int units (vol 0=-inf/115=0 dB),
+                  observed-then-ack + status echo. `tests.rs` drives the
+                  real dispatcher.
   ui/mcp_windows.rs
                   v111/MCP-03: the `windows.*` family — stable machine
                   ids (four primaries by `PrimKind`, dynamic windows by

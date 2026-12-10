@@ -11,6 +11,8 @@ use crate::config::Config;
 use crate::mcp::testkit::{call, cfg_text, is_error, structured};
 use crate::ui::{App, headless_app};
 
+use super::track_armed;
+
 /// The samples folder headless_app builds (contains kick.wav, and IS the
 /// one configured rack root).
 fn rack_root(app: &App) -> std::path::PathBuf {
@@ -778,4 +780,297 @@ fn v289_unknown_plugin_is_not_found_after_scan_lands() {
     let r = v289_pick_until_settled(&mut app, json!({"track":0,"plugin":"NoSuchPlugin289"}), 30);
     assert_eq!(r["result"]["structuredContent"]["error"], "not_found", "{r}");
     assert_eq!(app.fx_rows[0].len(), 0);
+}
+
+// ── v292 (card t_45065e92): the strip GATES — solo / mute / record-arm ───
+//
+// Pins drive the REAL dispatcher and read back through the same tools the
+// agent uses (observed-then-ack). Requirement -> pin map:
+// ~/.hermes/cache/scratch/slooper-v292/REQUIREMENTS.md. The headless engine
+// runs NULL audio: the solo/mute atomics and the MIDI recorder mirror are
+// directly observable; the Cmd queue (audio-take arming) never drains, so
+// the audio arm's engine flag is manager-side by contract (pinned via the
+// SYNCHRONOUS halves: transport + recording exemption + the seam's echo).
+
+/// A fresh project folder under the sandbox temp root (chained single-
+/// component joins — the mixed-separator rule).
+fn v292_proj_dir(app: &mut App, tag: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("sp-v292-{tag}")).join("projs");
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    app.project_dir = p.display().to_string();
+    p
+}
+
+/// R1: every row carries the three gates as booleans, fresh = all off, and
+/// the ack re-reads the SAME getter the read tools use.
+#[test]
+fn v292_mcp_gate_row_shape() {
+    let mut app = headless_app("v292shape");
+    let l = structured(&mut app, "mixer.list", json!({}));
+    let row = &l["tracks"][0];
+    for k in ["mute", "solo", "arm"] {
+        assert!(
+            row.get(k).is_some_and(|v| v.is_boolean()),
+            "row must carry {k} as a bool: {row}"
+        );
+        assert_eq!(row[k], json!(false), "fresh app: {k} defaults false");
+    }
+    let g = structured(&mut app, "mixer.get", json!({"track": 1}));
+    for k in ["mute", "solo", "arm"] {
+        assert!(g.get(k).is_some_and(|v| v.is_boolean()), "get row carries {k}: {g}");
+        assert_eq!(g[k], json!(false));
+    }
+    // Observed-then-ack: a flip through set is visible in the next list,
+    // per track (the gates never bleed across tracks).
+    structured(&mut app, "mixer.set", json!({"track": 0, "control": "solo", "value": true}));
+    let l2 = structured(&mut app, "mixer.list", json!({}));
+    assert_eq!(l2["tracks"][0]["solo"], json!(true));
+    assert_eq!(l2["tracks"][1]["solo"], json!(false));
+}
+
+/// R2: `solo` rides the v215 engine seam — additive multi-solo, the engine
+/// atomic is the source of truth, later reads agree.
+#[test]
+fn v292_mcp_solo_roundtrip() {
+    let mut app = headless_app("v292solo");
+    let s = structured(&mut app, "mixer.set", json!({"track": 0, "control": "solo", "value": true}));
+    assert_eq!(s["row"]["solo"], json!(true), "ack carries the OBSERVED row");
+    assert!(app.backend.engine.track_solo(0), "the v215 atomic really flipped");
+    assert!(app.backend.engine.solo_active(), "the solo filter is on");
+    assert!(s["status"].as_str().unwrap().contains("MCP"), "status echo: {s}");
+    // Additive multi-solo (v215): a second solo does NOT clear the first.
+    structured(&mut app, "mixer.set", json!({"track": 2, "control": "solo", "value": true}));
+    assert!(app.backend.engine.track_solo(0) && app.backend.engine.track_solo(2));
+    let l = structured(&mut app, "mixer.list", json!({}));
+    assert_eq!(l["tracks"][0]["solo"], json!(true));
+    assert_eq!(l["tracks"][2]["solo"], json!(true));
+    assert_eq!(l["tracks"][1]["solo"], json!(false));
+    // Unsolo one — the other stays soloed.
+    structured(&mut app, "mixer.set", json!({"track": 0, "control": "solo", "value": false}));
+    assert!(!app.backend.engine.track_solo(0) && app.backend.engine.track_solo(2));
+    assert_eq!(structured(&mut app, "mixer.get", json!({"track": 0}))["solo"], json!(false));
+    assert_eq!(structured(&mut app, "mixer.get", json!({"track": 2}))["solo"], json!(true));
+}
+
+/// R3: `mute` is the track_on INVERSE and rides the setter the manager's
+/// ToggleTrackOn/SetTrackOn dispatch to (direct atomic = same write,
+/// synchronous and headless-observable — the v215 solo lesson).
+#[test]
+fn v292_mcp_mute_roundtrip() {
+    let mut app = headless_app("v292mute");
+    assert!(app.backend.engine.track_on(0), "fresh track is unmuted");
+    let s = structured(&mut app, "mixer.set", json!({"track": 0, "control": "mute", "value": true}));
+    assert_eq!(s["row"]["mute"], json!(true), "mute = the track_on inverse");
+    assert!(!app.backend.engine.track_on(0), "the engine atomic really flipped");
+    assert!(s["status"].as_str().unwrap().contains("MCP"), "status echo: {s}");
+    let l = structured(&mut app, "mixer.list", json!({}));
+    assert_eq!(l["tracks"][0]["mute"], json!(true));
+    assert_eq!(l["tracks"][1]["mute"], json!(false), "per-track");
+    structured(&mut app, "mixer.set", json!({"track": 0, "control": "mute", "value": false}));
+    assert!(app.backend.engine.track_on(0));
+    assert_eq!(structured(&mut app, "mixer.get", json!({"track": 0}))["mute"], json!(false));
+}
+
+/// R4 (synchronous tier): the REC/STOP twin over the MIDI source — arming
+/// rolls the transport (v169), the ack OBSERVES the armed state, and the
+/// stop half disarms + commits + ends the pass (v203).
+#[test]
+fn v292_mcp_arm_midi_source_rolls() {
+    let mut app = headless_app("v292armmidi");
+    // Tick ONLY the MIDI source: toggle_midi_rec arms the App mirror + the
+    // engine flag + the transport in one synchronous step.
+    app.rec_src[0].audio = false;
+    app.rec_src[0].midi = true;
+    let s = structured(&mut app, "mixer.set", json!({"track": 0, "control": "arm", "value": true}));
+    assert_eq!(s["row"]["arm"], json!(true), "MIDI arming is synchronous — the ack observes it");
+    assert!(app.midi_rec[0].armed, "the recorder armed through the button seam");
+    assert!(app.backend.engine.transport_on(), "v169: recording means playback");
+    assert!(
+        s["status"].as_str().unwrap().contains("recording"),
+        "the seam's own echo gets the last word: {}",
+        s["status"]
+    );
+    assert!(s.get("note").is_none(), "MIDI-only arming has no async audio flag to wait for");
+    // STOP half: disarm + commit + the transport ends.
+    let st = structured(&mut app, "mixer.set", json!({"track": 0, "control": "arm", "value": false}));
+    assert_eq!(st["row"]["arm"], json!(false));
+    assert!(!app.midi_rec[0].armed, "the take committed/disarmed");
+    assert!(!app.backend.engine.transport_on(), "recording stop ENDS the pass (v203)");
+    assert!(st["status"].as_str().unwrap().contains("stopped"), "{}", st["status"]);
+}
+
+/// R4 (default sources): the sandbox default ticks AUDIO — arming rolls the
+/// transport and publishes the RT end-park exemption (v203) SYNCHRONOUSLY;
+/// the engine's rec flag lands on the audio manager thread (Cmd drain), so
+/// the ack carries the async note instead of a settled arm field. The NULL
+/// backend never drains the queue — the synchronous halves are the pin.
+#[test]
+fn v292_mcp_arm_default_sources_start_transport() {
+    let mut app = headless_app("v292armdef");
+    assert!(app.rec_src[0].audio, "fixture: the default source tick is audio");
+    let s = structured(&mut app, "mixer.set", json!({"track": 0, "control": "arm", "value": true}));
+    assert!(app.backend.engine.transport_on(), "v169: the arm rolls the transport");
+    assert!(app.backend.engine.recording(), "the RT end-park exemption is published first (v203)");
+    assert!(s["status"].as_str().unwrap().contains("recording"), "button echo: {}", s["status"]);
+    assert!(
+        s["note"].as_str().is_some_and(|n| n.contains("manager thread")),
+        "the audio-take flag is manager-side — the ack says so: {s}"
+    );
+}
+
+/// R4 guards: SET semantics over the TOGGLE seam + the seam's own refusal.
+#[test]
+fn v292_mcp_arm_guards() {
+    let mut app = headless_app("v292armguard");
+    app.rec_src[1].audio = false;
+    app.rec_src[1].midi = true;
+    // (a) arm=true fires once; a SECOND arm=true is a NO-OP — it must not
+    // stop what it just started (the toggle seam's trap).
+    let s1 = structured(&mut app, "mixer.set", json!({"track": 1, "control": "arm", "value": true}));
+    assert_eq!(s1["row"]["arm"], json!(true));
+    let s2 = structured(&mut app, "mixer.set", json!({"track": 1, "control": "arm", "value": true}));
+    assert_eq!(s2["row"]["arm"], json!(true), "still armed");
+    assert!(
+        s2["status"].as_str().unwrap().contains("already recording"),
+        "the no-op says so: {}",
+        s2["status"]
+    );
+    // (b) arm=false on an UNARMED track is a no-op — nothing starts, and
+    // the armed track's recording keeps rolling.
+    let s3 = structured(&mut app, "mixer.set", json!({"track": 2, "control": "arm", "value": false}));
+    assert!(
+        s3["status"].as_str().unwrap().contains("not recording"),
+        "the unarmed no-op says so: {}",
+        s3["status"]
+    );
+    assert_eq!(s3["row"]["arm"], json!(false));
+    assert!(app.midi_rec[1].armed, "the no-op left track 2's recording rolling");
+    // (c) a track with NO ticked source refuses via the seam's own echo.
+    let src3 = &mut app.rec_src[3];
+    src3.audio = false;
+    src3.preview = false;
+    src3.loop_rec = false;
+    src3.midi = false;
+    src3.auto = false;
+    let s4 = structured(&mut app, "mixer.set", json!({"track": 3, "control": "arm", "value": true}));
+    assert_eq!(s4["row"]["arm"], json!(false), "nothing armed");
+    assert!(
+        s4["status"].as_str().unwrap().contains("tick a source"),
+        "the seam's refusal is the answer: {}",
+        s4["status"]
+    );
+    // Leave no transport rolling.
+    structured(&mut app, "mixer.set", json!({"track": 1, "control": "arm", "value": false}));
+    assert!(!app.backend.engine.transport_on());
+}
+
+/// R5: refusals change NOTHING — non-boolean values and bad tracks leave
+/// every gate mirror and the status untouched (the v110 contract).
+#[test]
+fn v292_mcp_gate_bad_args() {
+    let mut app = headless_app("v292bad");
+    let snap = |app: &App| -> (Vec<bool>, Vec<bool>, Vec<bool>, String) {
+        (
+            (0..app.n_tracks).map(|t| app.backend.engine.track_on(t)).collect(),
+            (0..app.n_tracks).map(|t| app.backend.engine.track_solo(t)).collect(),
+            (0..app.n_tracks).map(|t| track_armed(app, t)).collect(),
+            app.status.clone(),
+        )
+    };
+    let before = snap(&app);
+    for (control, value) in [
+        ("solo", json!("yes")),
+        ("solo", json!(1)),
+        ("solo", json!(null)),
+        ("mute", json!("true")),
+        ("mute", json!(0)),
+        ("mute", json!([false])),
+        ("arm", json!("on")),
+        ("arm", json!(1)),
+        ("arm", json!({})),
+    ] {
+        let e = is_error(
+            &mut app,
+            "mixer.set",
+            json!({"track": 0, "control": control, "value": value}),
+        );
+        assert_eq!(e["error"], json!("invalid_params"), "{control} {value}: {e}");
+    }
+    for control in ["solo", "mute", "arm"] {
+        let e = is_error(
+            &mut app,
+            "mixer.set",
+            json!({"track": 99, "control": control, "value": true}),
+        );
+        assert_eq!(e["error"], json!("out_of_range"), "{control} bad track: {e}");
+    }
+    // A missing value is refused by the tool's own front door.
+    let e = is_error(&mut app, "mixer.set", json!({"track": 0, "control": "solo"}));
+    assert_eq!(e["error"], json!("invalid_params"));
+    let e = is_error(&mut app, "mixer.set", json!({"track": 0, "control": "gates", "value": true}));
+    assert_eq!(e["error"], json!("invalid_params"));
+    assert!(
+        e["message"].as_str().unwrap().contains("solo"),
+        "the unknown-control list names the new gates: {e}"
+    );
+    assert_eq!(snap(&app), before, "refusals move nothing and echo nothing");
+}
+
+/// R6: the read-only latch is transport-level — every new gate control is
+/// refused with -32003 (execute() never runs); reads survive.
+#[test]
+fn v292_mcp_gate_read_only_latch() {
+    let mut app = headless_app("v292gatelatch");
+    app.mcp_read_only = true;
+    for (control, value) in [
+        ("solo", json!(true)),
+        ("mute", json!(true)),
+        ("arm", json!(true)),
+    ] {
+        let r = call(
+            &mut app,
+            "mixer.set",
+            json!({"track": 0, "control": control, "value": value}),
+        );
+        assert_eq!(
+            r["error"]["code"].as_i64(),
+            Some(-32003),
+            "{control} under the latch must hit the rpc gate"
+        );
+    }
+    assert!(
+        !app.backend.engine.track_solo(0) && app.backend.engine.track_on(0) && !track_armed(&app, 0),
+        "the latch means NOTHING moves"
+    );
+    structured(&mut app, "mixer.list", json!({}));
+    structured(&mut app, "mixer.get", json!({"track": 0}));
+    app.mcp_read_only = false;
+}
+
+/// R7: the gates ride the PROJECT save — build_project reads the engine
+/// atomics, so the saved file carries them, and the load's mixer slice
+/// restores solo through the same direct seam (track_on restores via
+/// Cmd::SetTrackOn — manager-side, like the GUI's load).
+#[test]
+fn v292_mcp_gates_persist_project() {
+    let mut app = headless_app("v292persist");
+    let dir = v292_proj_dir(&mut app, "persist");
+    structured(&mut app, "mixer.set", json!({"track": 0, "control": "solo", "value": true}));
+    structured(&mut app, "mixer.set", json!({"track": 1, "control": "mute", "value": true}));
+    let s = structured(&mut app, "project.save", json!({"name": "v292gates"}));
+    let path = std::path::PathBuf::from(s["path"].as_str().unwrap());
+    let pr = crate::project::load(&path).expect("the saved project reads back");
+    assert!(pr.tracks[0].solo, "solo rides the project save (v215 contract)");
+    assert!(!pr.tracks[1].on, "mute (the track_on inverse) rides the save too");
+    assert!(pr.tracks[0].on, "untouched tracks keep their state");
+    // Diverge, then load back: the mixer slice restores solo directly.
+    structured(&mut app, "mixer.set", json!({"track": 0, "control": "solo", "value": false}));
+    structured(&mut app, "project.load", json!({"name": "v292gates"}));
+    assert_eq!(
+        structured(&mut app, "mixer.get", json!({"track": 0}))["solo"],
+        json!(true),
+        "solo restored through the load seam"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
