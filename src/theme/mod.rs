@@ -1124,12 +1124,24 @@ fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
         ("visuals.selection_stroke", TokenValue::Color(c)) => style.visuals.selection.stroke.color = c32(*c),
         ("visuals.widget_inactive_bg", TokenValue::Color(c)) => {
             style.visuals.widgets.inactive.bg_fill = c32(*c);
+            // egui paints a Button's frame from weak_bg_fill, NOT bg_fill
+            // (bg_fill reaches sliders/checkboxes): one token drives both so
+            // a themed button actually follows it (v320, card t_7088e9b2).
+            style.visuals.widgets.inactive.weak_bg_fill = c32(*c);
         }
         ("visuals.widget_hover_bg", TokenValue::Color(c)) => {
             style.visuals.widgets.hovered.bg_fill = c32(*c);
+            // egui paints a Button's frame from weak_bg_fill, NOT bg_fill
+            // (bg_fill reaches sliders/checkboxes): one token drives both so
+            // a themed button actually follows it (v320, card t_7088e9b2).
+            style.visuals.widgets.hovered.weak_bg_fill = c32(*c);
         }
         ("visuals.widget_active_bg", TokenValue::Color(c)) => {
             style.visuals.widgets.active.bg_fill = c32(*c);
+            // egui paints a Button's frame from weak_bg_fill, NOT bg_fill
+            // (bg_fill reaches sliders/checkboxes): one token drives both so
+            // a themed button actually follows it (v320, card t_7088e9b2).
+            style.visuals.widgets.active.weak_bg_fill = c32(*c);
         }
         ("visuals.widget_stroke", TokenValue::Num(w)) => {
             let w = (*w as f32).clamp(0.0, 2.5);
