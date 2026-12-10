@@ -759,6 +759,13 @@ fn apply_layout(
 fn send_ports(client: &Client, tx: &EvtTx) {
     let (ins, outs) = enumerate_visible_ports(client);
     let _ = tx.send(Evt::Ports { ins, outs });
+    // v322 (card t_f69fcfb4): tell the GUI WHICH devices the hidden filter
+    // removed, so the AUDIO PORTS panel can offer a one-click recovery
+    // instead of a silent dummy-only world. Unix-only (pactl is a
+    // PipeWire-Pulse tool); Windows' native-JACK path keeps the old shape.
+    if cfg!(unix) {
+        let _ = tx.send(Evt::IoHealth(crate::ports::disabled_cards_cached()));
+    }
 }
 
 /// Re-derive which remote MIDI source ports feed `slooper:midi_in` and
