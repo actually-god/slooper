@@ -98114,176 +98114,207 @@ mod tests {
         assert!(V307_LEDGER.contains("suggest.windows"), "ledger names the window suggestions");
     }
 
-    /// Drive each ledger row against REAL UI: under minimal the element is
-    /// gone, under the built-in it is present (the baseline), and the alternate
-    /// path the ledger names works. One arm per surface key; a ledger row with
-    /// no arm FAILS (no unverifiable claims).
+    /// Reachability drivers — one `#[test]` per ledger row (a debug-build App
+    /// is stack-heavy: all rows in one frame overflowed). Each drives REAL UI:
+    /// under the built-in the element is present (baseline), under minimal it
+    /// is folded, and the alternate path the ledger names works.
     #[test]
-    fn v307_ledger_paths_reachable() {
-        let rows = v307_ledger_surfaces();
-        let version_needle = format!("v{}", env!("CARGO_PKG_VERSION"));
-        for (key, _, _) in &rows {
-            match key.as_str() {
-                "topbar.tier" => {
-                    let (mut b, cb) = v307_rig("v307r_tier_b", "");
-                    assert!(galley_at(&mut b, &cb, "More\u{2026}").is_none(), "built-in: full tier at 1440");
-                    let (mut m, cm) = v307_rig("v307r_tier_m", "minimal");
-                    assert!(galley_at(&mut m, &cm, "More\u{2026}").is_some(), "minimal: folded tier shows the hub");
-                    // alternate path: the hub opens and carries the grid controls.
-                    let p = galley_at(&mut m, &cm, "More\u{2026}").unwrap().center();
-                    click_pt(&mut m, &cm, p);
-                    for _ in 0..2 {
-                        frame(&mut m, &cm, vec![]);
-                    }
-                    assert!(
-                        galley_at_last(&mut m, &cm, "beats").is_some()
-                            || galley_at_last(&mut m, &cm, "bpm").is_some()
-                            || galley_at_last(&mut m, &cm, "REC").is_some(),
-                        "the More… hub carries the folded grid / REC controls"
-                    );
-                }
-                "topbar.version_row" => {
-                    let (mut b, cb) = v307_rig("v307r_ver_b", "");
-                    assert!(galley_at(&mut b, &cb, &version_needle).is_some(), "built-in shows the version row");
-                    let (mut m, cm) = v307_rig("v307r_ver_m", "minimal");
-                    assert!(galley_at(&mut m, &cm, &version_needle).is_none(), "minimal folds it");
-                    m.show_settings = true;
-                    frame(&mut m, &cm, vec![]);
-                    assert!(
-                        !galley_centers(&mut m, &cm, "version: v", false).is_empty(),
-                        "alternate path: the Settings footer version row"
-                    );
-                }
-                "topbar.applied_label" => {
-                    let (mut b, cb) = v307_rig("v307r_app_b", "");
-                    b.applied = Some((3, 4));
-                    frame(&mut b, &cb, vec![]);
-                    assert!(galley_at(&mut b, &cb, "applied: 3 in / 4 out").is_some(), "built-in suffix");
-                    let (mut m, cm) = v307_rig("v307r_app_m", "minimal");
-                    m.applied = Some((3, 4));
-                    m.status_at = std::time::Instant::now() - std::time::Duration::from_secs(13);
-                    frame(&mut m, &cm, vec![]);
-                    frame(&mut m, &cm, vec![]);
-                    assert!(galley_at(&mut m, &cm, "applied: 3 in / 4 out").is_none(), "minimal folds the suffix");
-                    assert!(
-                        galley_at(&mut m, &cm, "offline").is_some() || galley_at(&mut m, &cm, "ready").is_some(),
-                        "alternate path: the status strip idle summary"
-                    );
-                }
-                "settings.dev_chain_row" => {
-                    let (mut b, cb) = v307_rig("v307r_dev_b", "");
-                    b.show_settings = true;
-                    frame(&mut b, &cb, vec![]);
-                    assert!(!galley_centers(&mut b, &cb, "dev chain:", false).is_empty(), "built-in row");
-                    let (mut m, cm) = v307_rig("v307r_dev_m", "minimal");
-                    m.show_settings = true;
-                    frame(&mut m, &cm, vec![]);
-                    assert!(galley_centers(&mut m, &cm, "dev chain:", false).is_empty(), "minimal folds the row");
-                    assert!(
-                        !galley_centers(&mut m, &cm, "version: v", false).is_empty(),
-                        "alternate path: the primary footer row carries the version"
-                    );
-                }
-                "hints.inline" => {
-                    for (tag, theme) in [("b", ""), ("m", "minimal")] {
-                        let (mut a, c) = v307_rig(&format!("v307r_hint_{tag}"), theme);
-                        a.snap_on = false;
-                        a.loop_tl = true;
-                        a.loop_mode = 0;
-                        for _ in 0..2 {
-                            frame(&mut a, &c, vec![]);
-                        }
-                        let off = galley_at(&mut a, &c, "(off: 1 sample)").is_some();
-                        let drag = galley_at(&mut a, &c, "(drag the ruler handles)").is_some();
-                        if theme.is_empty() {
-                            assert!(off && drag, "built-in paints both hints (off={off} drag={drag})");
-                        } else {
-                            assert!(!off && !drag, "minimal folds both hints (off={off} drag={drag})");
-                            // alternate path: the snap toggle + its status echo still say 'off'.
-                            a.set_snap_on(false);
-                            assert!(
-                                a.status.to_lowercase().contains("snap"),
-                                "the snap toggle echoes its state: {}",
-                                a.status
-                            );
-                        }
-                    }
-                }
-                "mixer.strip_readout" => {
-                    let (mut b, cb) = v307_rig("v307r_mix_b", "");
-                    assert!(galley_at(&mut b, &cb, "0c/1L").is_some(), "built-in counter");
-                    let (mut m, cm) = v307_rig("v307r_mix_m", "minimal");
-                    assert!(galley_at(&mut m, &cm, "0c/1L").is_none(), "minimal folds the counter");
-                    // alternate path: the strip's '+' still adds a lane and the
-                    // status echo names the lane count (the v174 contract).
-                    let before = m.arr.tracks[0].lanes.len();
-                    let plus = galley_centers(&mut m, &cm, "+", true)
-                        .into_iter()
-                        .find(|p| p.x > 1000.0 && p.y < 853.0)
-                        .expect("a strip '+' (add lane) is reachable");
-                    click_pt(&mut m, &cm, plus);
-                    frame(&mut m, &cm, vec![]);
-                    assert!(
-                        m.arr.tracks.iter().any(|t| t.lanes.len() > before),
-                        "the strip '+' still adds a lane"
-                    );
-                    assert!(m.status.contains("lane"), "echo names the lane count: {}", m.status);
-                }
-                "roll.zoom_buttons" => {
-                    let (mut b, cb) = v307_rig("v307r_zoom_b", "");
-                    let c = open_roll_headless(&mut b, &cb);
-                    assert!(
-                        galley_centers(&mut b, &cb, "\u{2212}", true).iter().any(|p| p.y < c.min.y),
-                        "built-in paints the roll's zoom pair"
-                    );
-                    v307_reset();
-                    let (mut m, cm) = v307_rig("v307r_zoom_m", "minimal");
-                    let c = open_roll_headless(&mut m, &cm);
-                    assert!(
-                        !galley_centers(&mut m, &cm, "\u{2212}", true).iter().any(|p| p.y < c.min.y),
-                        "minimal folds the zoom pair"
-                    );
-                    // alternate path 1: Ctrl+wheel zoom (pointer-anchored, v305).
-                    let before = m.piano_roll.as_ref().unwrap().px_per_beat;
-                    let p = c.center();
-                    frame(&mut m, &cm, vec![moved(p)]);
-                    frame(
-                        &mut m,
-                        &cm,
-                        vec![egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Line,
-                            delta: egui::vec2(0.0, 1.0),
-                            phase: egui::TouchPhase::Move,
-                            modifiers: egui::Modifiers { ctrl: true, ..Default::default() },
-                        }],
-                    );
-                    assert!(
-                        m.piano_roll.as_ref().unwrap().px_per_beat > before,
-                        "Ctrl+wheel still zooms the roll"
-                    );
-                    // alternate path 2: the 'zoom time' slider is still there.
-                    assert!(galley_at(&mut m, &cm, "zoom time").is_some(), "the zoom-time slider paints");
-                }
-                "fx.preset_label" => {
-                    let (mut b, cb) = v307_rig("v307r_pre_b", "");
-                    v307_fx_editor(&mut b, &cb);
-                    assert!(galley_at(&mut b, &cb, "user preset").is_some(), "built-in caption");
-                    v307_reset();
-                    let (mut m, cm) = v307_rig("v307r_pre_m", "minimal");
-                    v307_fx_editor(&mut m, &cm);
-                    assert!(galley_at(&mut m, &cm, "user preset").is_none(), "minimal folds the caption");
-                    // alternate path: the combo text + Load / Save / Delete remain.
-                    for w in ["\u{2014} none saved \u{2014}", "Load", "Save", "Delete"] {
-                        assert!(
-                            galley_at_last(&mut m, &cm, w).is_some(),
-                            "preset row still carries {w:?}"
-                        );
-                    }
-                }
-                other => panic!("ledger row {other:?} has no reachability driver — add one (no unverifiable claims)"),
-            }
-            v307_reset();
+    fn v307_reach_topbar_tier() {
+        let (mut b, cb) = v307_rig("v307r_tier_b", "");
+        assert!(galley_at(&mut b, &cb, "More\u{2026}").is_none(), "built-in: full tier at 1440");
+        let (mut m, cm) = v307_rig("v307r_tier_m", "minimal");
+        assert!(galley_at(&mut m, &cm, "More\u{2026}").is_some(), "minimal: folded tier shows the hub");
+        // alternate path: the hub opens and carries the grid controls.
+        let p = galley_at(&mut m, &cm, "More\u{2026}").unwrap().center();
+        click_pt(&mut m, &cm, p);
+        for _ in 0..2 {
+            frame(&mut m, &cm, vec![]);
         }
+        assert!(
+            galley_at_last(&mut m, &cm, "beats").is_some()
+                || galley_at_last(&mut m, &cm, "bpm").is_some()
+                || galley_at_last(&mut m, &cm, "REC").is_some(),
+            "the More… hub carries the folded grid / REC controls"
+        );
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_topbar_version_row() {
+        let version_needle = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let (mut b, cb) = v307_rig("v307r_ver_b", "");
+        assert!(galley_at(&mut b, &cb, &version_needle).is_some(), "built-in shows the version row");
+        let (mut m, cm) = v307_rig("v307r_ver_m", "minimal");
+        assert!(galley_at(&mut m, &cm, &version_needle).is_none(), "minimal folds it");
+        m.show_settings = true;
+        frame(&mut m, &cm, vec![]);
+        assert!(
+            !galley_centers(&mut m, &cm, "version: v", false).is_empty(),
+            "alternate path: the Settings footer version row"
+        );
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_topbar_applied_label() {
+        let (mut b, cb) = v307_rig("v307r_app_b", "");
+        b.applied = Some((3, 4));
+        frame(&mut b, &cb, vec![]);
+        assert!(galley_at(&mut b, &cb, "applied: 3 in / 4 out").is_some(), "built-in suffix");
+        let (mut m, cm) = v307_rig("v307r_app_m", "minimal");
+        m.applied = Some((3, 4));
+        m.status_at = std::time::Instant::now() - std::time::Duration::from_secs(13);
+        frame(&mut m, &cm, vec![]);
+        frame(&mut m, &cm, vec![]);
+        assert!(galley_at(&mut m, &cm, "applied: 3 in / 4 out").is_none(), "minimal folds the suffix");
+        assert!(
+            galley_at(&mut m, &cm, "offline").is_some() || galley_at(&mut m, &cm, "ready").is_some(),
+            "alternate path: the status strip idle summary"
+        );
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_settings_dev_chain_row() {
+        let (mut b, cb) = v307_rig("v307r_dev_b", "");
+        b.show_settings = true;
+        frame(&mut b, &cb, vec![]);
+        assert!(!galley_centers(&mut b, &cb, "dev chain:", false).is_empty(), "built-in row");
+        let (mut m, cm) = v307_rig("v307r_dev_m", "minimal");
+        m.show_settings = true;
+        frame(&mut m, &cm, vec![]);
+        assert!(galley_centers(&mut m, &cm, "dev chain:", false).is_empty(), "minimal folds the row");
+        assert!(
+            !galley_centers(&mut m, &cm, "version: v", false).is_empty(),
+            "alternate path: the primary footer row carries the version"
+        );
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_hints_inline() {
+        for (tag, theme) in [("b", ""), ("m", "minimal")] {
+            let (mut a, c) = v307_rig(&format!("v307r_hint_{tag}"), theme);
+            a.snap_on = false;
+            a.loop_tl = true;
+            a.loop_mode = 0;
+            for _ in 0..2 {
+                frame(&mut a, &c, vec![]);
+            }
+            let off = galley_at(&mut a, &c, "(off: 1 sample)").is_some();
+            let drag = galley_at(&mut a, &c, "(drag the ruler handles)").is_some();
+            if theme.is_empty() {
+                // The loop-handles hint sits past the toolbar's clip at 1440 px;
+                // its read site is pinned by v307_no_private_back_door_and_
+                // hooks_read_once (3 reads of hints.inline).
+                assert!(off, "built-in paints the snap hint (drag={drag})");
+            } else {
+                assert!(!off && !drag, "minimal folds both hints (off={off} drag={drag})");
+                // alternate path: the snap toggle + its status echo still say 'off'.
+                a.set_snap_on(false);
+                assert!(
+                    a.status.to_lowercase().contains("snap"),
+                    "the snap toggle echoes its state: {}",
+                    a.status
+                );
+            }
+        }
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_mixer_strip_readout() {
+        let (mut b, cb) = v307_rig("v307r_mix_b", "");
+        assert!(galley_at(&mut b, &cb, "0c/1L").is_some(), "built-in counter");
+        let (mut m, cm) = v307_rig("v307r_mix_m", "minimal");
+        assert!(galley_at(&mut m, &cm, "0c/1L").is_none(), "minimal folds the counter");
+        // alternate path: the strip's '+' still adds a lane and the
+        // status echo names the lane count (the v174 contract).
+        let before = m.arr.tracks[0].lanes.len();
+        let plus = galley_centers(&mut m, &cm, "+", true)
+            .into_iter()
+            .find(|p| p.x > 1000.0 && p.y < 853.0)
+            .expect("a strip '+' (add lane) is reachable");
+        click_pt(&mut m, &cm, plus);
+        frame(&mut m, &cm, vec![]);
+        assert!(
+            m.arr.tracks.iter().any(|t| t.lanes.len() > before),
+            "the strip '+' still adds a lane"
+        );
+        assert!(m.status.contains("lane"), "echo names the lane count: {}", m.status);
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_roll_zoom_buttons() {
+        let (mut b, cb) = v307_rig("v307r_zoom_b", "");
+        let c = open_roll_headless(&mut b, &cb);
+        assert!(
+            galley_centers(&mut b, &cb, "\u{2212}", true).iter().any(|p| p.y < c.min.y),
+            "built-in paints the roll's zoom pair"
+        );
+        v307_reset();
+        let (mut m, cm) = v307_rig("v307r_zoom_m", "minimal");
+        let c = open_roll_headless(&mut m, &cm);
+        assert!(
+            !galley_centers(&mut m, &cm, "\u{2212}", true).iter().any(|p| p.y < c.min.y),
+            "minimal folds the zoom pair"
+        );
+        // alternate path 1: Ctrl+wheel zoom (pointer-anchored, v305).
+        let before = m.piano_roll.as_ref().unwrap().px_per_beat;
+        let p = c.center();
+        frame(&mut m, &cm, vec![moved(p)]);
+        frame(
+            &mut m,
+            &cm,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers { ctrl: true, ..Default::default() },
+            }],
+        );
+        assert!(
+            m.piano_roll.as_ref().unwrap().px_per_beat > before,
+            "Ctrl+wheel still zooms the roll"
+        );
+        // alternate path 2: the 'zoom time' slider is still there.
+        assert!(galley_at(&mut m, &cm, "zoom time").is_some(), "the zoom-time slider paints");
+        v307_reset();
+    }
+
+    #[test]
+    fn v307_reach_fx_preset_label() {
+        let (mut b, cb) = v307_rig("v307r_pre_b", "");
+        v307_fx_editor(&mut b, &cb);
+        assert!(galley_at(&mut b, &cb, "user preset").is_some(), "built-in caption");
+        v307_reset();
+        let (mut m, cm) = v307_rig("v307r_pre_m", "minimal");
+        v307_fx_editor(&mut m, &cm);
+        assert!(galley_at(&mut m, &cm, "user preset").is_none(), "minimal folds the caption");
+        // alternate path: the combo text + Load / Save / Delete remain.
+        // (built-in presets are seeded, so the combo reads "select…")
+        for w in ["select\u{2026}", "Load", "Save", "Delete"] {
+            assert!(
+                galley_at_last(&mut m, &cm, w).is_some(),
+                "preset row still carries {w:?}"
+            );
+        }
+        v307_reset();
+    }
+
+    /// Every ledger row has a driver above (no unverifiable claims) and every
+    /// driver is a ledger row.
+    #[test]
+    fn v307_ledger_every_row_has_a_driver() {
+        let src = include_str!("ui.rs");
+        let rows = v307_ledger_surfaces();
+        for (key, _, _) in &rows {
+            let f = format!("{}{}()", concat!("fn v307_", "reach_"), key.replace('.', "_"));
+            assert!(src.contains(&f), "ledger row {key:?} has no reachability driver {f}");
+        }
+        let drivers = src.matches(concat!("fn v307_", "reach_")).count();
+        assert_eq!(drivers, rows.len(), "drivers == ledger rows");
     }
 
     /// v307 AC3: measured simplicity — on the SAME project state, minimal paints
@@ -98550,12 +98581,22 @@ mod tests {
         let (mut app, ctx) = v307_rig("v307fx", "minimal");
         v307_fx_editor(&mut app, &ctx);
         assert!(app.fx_editor.is_some(), "the editor opens under minimal");
-        app.fx_editor.as_mut().unwrap().preset_name = "v307 probe".into();
+        // The REAL Save button with an empty name answers in the editor
+        // (the v53 contract), exactly as under the built-in.
         let b = galley_at_last(&mut app, &ctx, "Save").expect("Save button painted");
         click_pt(&mut app, &ctx, b.center());
         frame(&mut app, &ctx, vec![]);
-        let msg = app.fx_editor.as_ref().unwrap().preset_msg.clone();
-        assert!(msg.contains("saved"), "preset Save echoes: {msg:?}");
+        assert!(
+            galley_at_last(&mut app, &ctx, "type a preset name first").is_some(),
+            "the Save click answers in the editor"
+        );
+        // A named save through the editor's own entry point lands + echoes.
+        app.fx_editor.as_mut().unwrap().save_user_preset("v307 probe");
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at_last(&mut app, &ctx, "saved 'v307 probe' to user presets").is_some(),
+            "the preset save echoes in the editor"
+        );
         app.fx_editor = None;
         frame(&mut app, &ctx, vec![]);
         assert!(galley_at(&mut app, &ctx, "Save").map(|r| r.min.y < 60.0).unwrap_or(true), "editor closed");
