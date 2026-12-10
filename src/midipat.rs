@@ -35,6 +35,44 @@ pub struct Note {
     pub bend: Option<u32>,
 }
 
+/// v308: what [`Pattern::resolve_same_pitch_overlaps`] changed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlapFix {
+    /// Earlier notes shortened to end where a later same-pitch note starts.
+    pub trimmed: usize,
+    /// Notes dropped because a newer one sits on the same (ch, pitch, start).
+    pub removed: usize,
+    /// Distinct pitches touched (ascending) — names the echo.
+    pub pitches: Vec<u8>,
+    /// Old index -> new index (`None` = removed); empty unless `removed > 0`.
+    pub remap: Vec<Option<usize>>,
+}
+
+impl OverlapFix {
+    pub fn any(&self) -> bool {
+        self.trimmed + self.removed > 0
+    }
+
+    /// Status-echo clause, e.g. `trimmed 1 overlapping C3 note` /
+    /// `trimmed 2 overlapping notes (C3, E3)`; empty when nothing changed.
+    pub fn echo(&self) -> String {
+        if !self.any() {
+            return String::new();
+        }
+        let names: Vec<String> = self.pitches.iter().map(|p| crate::midi::note_name(*p)).collect();
+        let (verb, k) = match (self.trimmed, self.removed) {
+            (t, 0) => ("trimmed", t),
+            (0, r) => ("replaced", r),
+            (t, r) => ("trimmed/replaced", t + r),
+        };
+        if names.len() == 1 {
+            format!("{verb} {k} overlapping {} note{}", names[0], if k == 1 { "" } else { "s" })
+        } else {
+            format!("{verb} {k} overlapping notes ({})", names.join(", "))
+        }
+    }
+}
+
 /// A timed controller change.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cc {
@@ -756,6 +794,93 @@ impl Pattern {
         self.notes.sort_by_key(|n| (n.start, n.note));
         self.ccs.sort_by_key(|c| c.at);
         self.press.sort_by_key(|p| p.at);
+    }
+
+    /// v308 (card t_a953b980): the ONE same-pitch overlap rule. A `.mid`
+    /// round trip cannot hold two overlapping notes of the same (channel,
+    /// pitch) — `load_mid` ends a held voice at the next note-on of that
+    /// pitch — so RAM must never hold them either, or the song that was
+    /// edited plays differently from the song that reloads. Rule (the
+    /// exact image of `load_mid`): the note that starts LATER wins; the
+    /// earlier one is trimmed to end where the later begins; two notes on
+    /// the SAME start collapse to the newest (highest index). Note ORDER
+    /// is preserved (selection indices stay valid); `remap` (old index ->
+    /// new index, `None` = removed) is filled only when a note was removed.
+    /// Idempotent; a pattern without overlaps is returned untouched.
+    pub fn resolve_same_pitch_overlaps(&mut self) -> OverlapFix {
+        self.resolve_same_pitch_overlaps_pref(&[])
+    }
+
+    /// Same rule; on an equal-start tie the notes listed in `newest`
+    /// (indices into `notes` — the just-pasted / just-dragged ones) beat the
+    /// resident note instead of the plain highest-index order.
+    pub fn resolve_same_pitch_overlaps_pref(&mut self, newest: &[usize]) -> OverlapFix {
+        let mut fix = OverlapFix::default();
+        let n = self.notes.len();
+        if n < 2 {
+            return fix;
+        }
+        // Group indices by (ch, pitch), ordered by (start, index).
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (self.notes[i].ch, self.notes[i].note, self.notes[i].start, newest.contains(&i), i));
+        let mut drop = vec![false; n];
+        let mut pitches: Vec<u8> = Vec::new();
+        let mut g = 0;
+        while g < n {
+            let key = (self.notes[order[g]].ch, self.notes[order[g]].note);
+            let mut e = g;
+            while e < n && (self.notes[order[e]].ch, self.notes[order[e]].note) == key {
+                e += 1;
+            }
+            // Equal-start twins: keep the newest (last in order).
+            let grp = &order[g..e];
+            let mut live: Vec<usize> = Vec::with_capacity(grp.len());
+            for (k, &i) in grp.iter().enumerate() {
+                let twin = grp.get(k + 1).is_some_and(|&j| self.notes[j].start == self.notes[i].start);
+                if twin {
+                    drop[i] = true;
+                    fix.removed += 1;
+                    if !pitches.contains(&key.1) {
+                        pitches.push(key.1);
+                    }
+                } else {
+                    live.push(i);
+                }
+            }
+            for w in live.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let (sa, ea, sb) = (self.notes[a].start, self.notes[a].start.saturating_add(self.notes[a].len.max(1)), self.notes[b].start);
+                if ea > sb {
+                    self.notes[a].len = sb - sa;
+                    fix.trimmed += 1;
+                    if !pitches.contains(&key.1) {
+                        pitches.push(key.1);
+                    }
+                }
+            }
+            g = e;
+        }
+        if fix.removed > 0 {
+            let mut remap = vec![None; n];
+            let mut next = 0usize;
+            for (i, d) in drop.iter().enumerate() {
+                if !*d {
+                    remap[i] = Some(next);
+                    next += 1;
+                }
+            }
+            let mut i = 0;
+            self.notes.retain(|_| {
+                let keep = !drop[i];
+                i += 1;
+                keep
+            });
+            fix.remap = remap;
+            self.compact_note_bends();
+        }
+        pitches.sort_unstable();
+        fix.pitches = pitches;
+        fix
     }
 
     // ------------------------------------------------------------------
