@@ -99490,6 +99490,11 @@ mod tests {
         let (mut m, cm) = v307_rig("v307r_ver_m", "minimal");
         assert!(galley_at(&mut m, &cm, &version_needle).is_none(), "minimal folds it");
         m.show_settings = true;
+        // v320: framed buttons made the minimal Settings panel taller, so on
+        // Windows' taller fonts the footer scrolled past the 2600-px probe
+        // viewport. The footer stays even when a filter hides every section
+        // (v91/v262), so pin it with the sections folded away.
+        m.sett_filter = "zzzz-no-such-section".to_string();
         frame(&mut m, &cm, vec![]);
         assert!(
             !galley_centers(&mut m, &cm, "version: v", false).is_empty(),
@@ -99525,6 +99530,9 @@ mod tests {
         assert!(!galley_centers(&mut b, &cb, "dev chain:", false).is_empty(), "built-in row");
         let (mut m, cm) = v307_rig("v307r_dev_m", "minimal");
         m.show_settings = true;
+        // v320: see v307_reach_topbar_version_row — fold the sections so the
+        // footer stays inside the probe viewport on every OS font.
+        m.sett_filter = "zzzz-no-such-section".to_string();
         frame(&mut m, &cm, vec![]);
         assert!(galley_centers(&mut m, &cm, "dev chain:", false).is_empty(), "minimal folds the row");
         assert!(
