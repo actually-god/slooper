@@ -78,7 +78,7 @@ impl Base {
     pub fn visuals(self) -> egui::Visuals {
         match self {
             Base::Dark => egui::Visuals::dark(),
-            Base::Light => egui::Visuals::light(),
+            Base::Light => crate::kit::light_visuals(),
         }
     }
 }
@@ -1324,7 +1324,7 @@ impl ThemeState {
                 }
                 crate::kit::set_active_palette(None);
             }
-            ctx.set_visuals(if light { egui::Visuals::light() } else { egui::Visuals::dark() });
+            ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
             return None;
         }
         let entry = crate::theme::registry().into_iter().find(|e| e.id == id);
@@ -1361,7 +1361,7 @@ impl ThemeState {
                     }
                     crate::kit::set_active_palette(None);
                 }
-                ctx.set_visuals(if light { egui::Visuals::light() } else { egui::Visuals::dark() });
+                ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
                 Some(format!(
                     "theme \"{}\" unavailable — using built-in{}",
                     e.id,
@@ -1376,7 +1376,7 @@ impl ThemeState {
                     }
                     crate::kit::set_active_palette(None);
                 }
-                ctx.set_visuals(if light { egui::Visuals::light() } else { egui::Visuals::dark() });
+                ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
                 Some(format!("theme \"{id}\" unavailable — using built-in"))
             }
         }
