@@ -105,7 +105,7 @@ fn v315_fresh_project_bind_then_describe() {
     // …and by plugin.describe — end to end (the card's AC).
     let d = structured(&mut app, "plugin.describe", json!({"track": 1}));
     assert_eq!(d["stem"], "sampler");
-    assert!(d["params"].as_array().unwrap().len() > 0, "params: {d}");
+    assert!(!d["params"].as_array().unwrap().is_empty(), "params: {d}");
     // Persistence: the GUI's own seam wrote the project config.
     let cfg: Config = serde_json::from_str(&cfg_text()).unwrap();
     assert_eq!(cfg.track_synth[1].as_deref(), Some("sampler"));
@@ -252,7 +252,7 @@ fn v315_read_only_latch() {
     }
     // Reads survive the latch (the list still answers).
     let l = structured(&mut app, "instrument.list", json!({}));
-    assert!(l["scripts"].as_array().unwrap().len() > 0);
+    assert!(!l["scripts"].as_array().unwrap().is_empty());
 }
 
 // ── R8: the GUI seam is unchanged (source pin) ────────────────────────────
