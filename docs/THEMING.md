@@ -238,8 +238,12 @@ the whole file validates. Two severities:
   built-in value; the theme still loads.
 
 Every message has ONE format — `theme "<id>": <file>:<line>:<col>: <message>`
-— shown in Settings ▸ GUI (`theme issues (N)`, collapsible; hover a row for
-the full text, click to echo it) and in the status line after `reload themes`.
+— reported through the **status line** (there is no list in Settings): after
+**reload** / `reload themes` (the first rejection, or the first warning when
+nothing is rejected), when you pick the theme (`theme "<id>" unavailable —
+using built-in — <first error>` for a rejected one, `ui theme: <id> — N
+warning(s) — <first warning>` for one that loads with warnings) and after a
+hot reload of the active file.
 
 The catalogue, with the real messages (paths shortened) and the fix:
 
@@ -277,7 +281,8 @@ message above.
 
 - **`reload`** (Settings ▸ GUI, beside the ui theme combo) and `Ctrl+K` →
   `reload themes` rescan the folder and echo one status line:
-  `themes: 3 found`, or `themes: 2 valid, 1 rejected — <first error>`.
+  `themes: 3 found`, `themes: 3 found, 1 warning(s) — <first warning>`, or
+  `themes: 2 valid, 1 rejected — <first error>`.
 - **The active theme's own file** is stat-checked at most once a second from
   the paint tick: save it in your editor, alt-tab back, and the change is in.
   New files, edited inactive files, and the schema are picked up only by an
@@ -369,7 +374,7 @@ floor is checked against the LIGHT surfaces then.
 | --- | --- |
 | `reload themes` says `themes: 0 found` | wrong folder — check the table above; `SLOOPER_THEMES_DIR` / `SLOOPER_DATA_DIR` overrides win over `$XDG_DATA_HOME` |
 | my id is not in the combo | the file must be `<id>.theme.jsonc` with a valid id, and you must press **reload** (new files never appear on their own) |
-| combo shows my id but nothing changes | the file is rejected: look at **theme issues (N)** under the row, or the status line's `unavailable — using built-in — …` |
+| combo shows my id but nothing changes | the file is rejected: read the status line — `unavailable — using built-in — <file>:<line>:<col>: …` — or press **reload** to echo the first error again |
 | a color changed but my text tone didn't | the floor rejected it (`ratio X.XX < 3.00 vs …`); the built-in tone stays. `ensure_contrast()` or a lighter surface |
 | `topbar.version_row: false` does nothing | the surface key lives in `surfaces`, not at the top level: `"surfaces": { "topbar.version_row": false }` |
 | windows didn't move | by design — press **apply theme windows** in Settings ▸ GUI |

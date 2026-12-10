@@ -178,13 +178,23 @@ pub fn choices() -> Vec<String> {
     v
 }
 
-/// One-line echo for `reload themes` (v72/v76 contract).
+/// One-line echo for `reload themes` (v72/v76 contract). v323: this is the
+/// ONLY place theme diagnostics are summarised now that the Settings list is
+/// gone — the first REJECTION wins; with none, the first WARNING of a valid
+/// theme is named, so a warning theme is never silent. Both render as
+/// `theme "<id>": <file>:<line>:<col>: <msg>`.
 pub fn echo(entries: &[Entry]) -> String {
     let ok = entries.iter().filter(|e| e.valid).count();
     let bad = entries.len() - ok;
     match entries.iter().find(|e| !e.valid).and_then(|e| e.first_error()) {
         Some(err) if bad > 0 => format!("themes: {ok} valid, {bad} rejected — {err}"),
-        _ => format!("themes: {ok} found"),
+        _ => {
+            let warns: usize = entries.iter().map(|e| e.diags.len()).sum();
+            match entries.iter().find(|e| !e.diags.is_empty()).and_then(|e| e.first_error()) {
+                Some(w) if warns > 0 => format!("themes: {ok} found, {warns} warning(s) — {w}"),
+                _ => format!("themes: {ok} found"),
+            }
+        }
     }
 }
 
