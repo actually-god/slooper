@@ -245,6 +245,14 @@ src/            application source (Rust 2021 edition)
                   (every schema carries min/max/unit/step/labels).
                   Hosted VST/CLAP answer `wrong_kind` — their editors
                   own their parameters.
+  ui/mcp_instrument.rs
+                  v315 (card t_3b5e2c10): `instrument.list/bind/unbind`
+                  — the ♪ synth picker as MCP: bind a script synth stem
+                  or scanned plugin instrument to a track through the
+                  picker's own seam (`set_track_synth_stem_opt`, whose
+                  auto-GUI flag the GUI click sets true and the tool
+                  false). Hosted loads stay async (loading -> ready);
+                  re-binding the active instrument is a no-op.
   audio/rt_recovery.rs
                   W12a pure recovery table: the WASAPI RT thread classifies
                   its own death (none/stream/device-invalidated), the idle

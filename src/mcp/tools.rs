@@ -106,6 +106,7 @@ fn build() -> Vec<ToolDef> {
     crate::ui::mcp_export::register(&mut v); // v293 (export.*)
     crate::ui::mcp_automation::register(&mut v); // v293 (automation.*)
     crate::ui::mcp_bindings::register(&mut v); // v293 (bindings.*)
+    crate::ui::mcp_instrument::register(&mut v); // v315 (instrument.*)
     v
 }
 
