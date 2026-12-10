@@ -71,6 +71,10 @@ pub const TOKENS: &[Token] = &[
     Token { key: "visuals.button_frame", kind: Kind::Bool, maps: "Visuals.button_frame" },
     Token { key: "visuals.striped", kind: Kind::Bool, maps: "Visuals.striped" },
     Token { key: "visuals.window_stroke", kind: Kind::Color, maps: "Visuals.window_stroke.color" },
+    // v307 (THEME-4, ABI-minor additive): the egui separator / noninteractive
+    // outline colour — every `ui.separator()` in the app. Decorative hairline,
+    // exempt from the contrast floor exactly like chrome.sep (design § 3.1).
+    Token { key: "visuals.separator", kind: Kind::Color, maps: "widgets.noninteractive.bg_stroke.color (ui.separator)" },
     Token {
         key: "visuals.window_corner_radius",
         kind: Kind::Num("px", 0.0, 12.0),
@@ -152,6 +156,14 @@ pub const SURFACES: &[Surface] = &[
     Surface { key: "topbar.version_row", kind: Kind::Bool, protect: false },
     Surface { key: "topbar.applied_label", kind: Kind::Bool, protect: false },
     Surface { key: "settings.dev_chain_row", kind: Kind::Bool, protect: false },
+    // v307 (THEME-4, ABI-minor additive): four more FOLDABLE surfaces so a
+    // theme can declutter the arrangement toolbar, the mixer strip, the piano
+    // roll and the plugin editor. Each hides purely informational chrome whose
+    // function stays reachable elsewhere (the pins name where).
+    Surface { key: "hints.inline", kind: Kind::Bool, protect: false },
+    Surface { key: "mixer.strip_readout", kind: Kind::Bool, protect: false },
+    Surface { key: "roll.zoom_buttons", kind: Kind::Bool, protect: false },
+    Surface { key: "fx.preset_label", kind: Kind::Bool, protect: false },
     Surface { key: "topbar.xruns", kind: Kind::Bool, protect: true },
     Surface { key: "topbar.status", kind: Kind::Bool, protect: true },
     Surface { key: "topbar.transport", kind: Kind::Bool, protect: true },
