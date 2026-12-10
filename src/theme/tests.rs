@@ -563,6 +563,11 @@ fn v302_theme_echo_contract() {
     // D5: the reload echo is one line — counts + the first error.
     set_registry(vec![]);
     assert_eq!(echo(&[]), "themes: 0 found");
+    // v323: with no rejection the first WARNING of a valid theme is named.
+    let mut w = entry_valid("w");
+    w.diags = vec![Diag::warn("w.theme.jsonc", jsonc::Pos { line: 4, col: 2 }, "unknown key \"x\"")];
+    let e = echo(&[entry_valid("a"), w]);
+    assert!(e.contains("2 found") && e.contains("1 warning") && e.contains("w.theme.jsonc:4:2"), "{e}");
     let entries = vec![entry_valid("a"), entry_invalid("b", "boom at 1:1")];
     let e = echo(&entries);
     assert!(e.contains("1 valid") && e.contains("1 rejected") && e.contains("boom at 1:1"), "{e}");

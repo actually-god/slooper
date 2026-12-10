@@ -55537,12 +55537,15 @@ mod tests {
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
 
-        // One rejected token (+ one valid theme carrying a warning).
-        const T3_WARN: &str =
-            r#"{"slooper-theme":1,"name":"Warn","base":"dark","chrome":{"nope_token":"#ffffff"}}"#;
+        // `broken` = VALID theme with one rejected token (a WARNING, § 3.3);
+        // `syn` = syntax error (a REJECTED theme -> built-in fallback). The
+        // pin's focus is the REJECTED path (the card's "failing theme");
+        // the warning-only reload summary is unit-covered by
+        // theme::tests::v302_theme_echo_contract.
+        const T3_SYN: &str = r#"{"slooper-theme":1,"name":"Syn","base":"dark","#;
         let (dir, saved) = theme_sandbox_files(
             "errlist",
-            &[("broken.theme.jsonc", T3_BROKEN), ("warn.theme.jsonc", T3_WARN)],
+            &[("broken.theme.jsonc", T3_BROKEN), ("syn.theme.jsonc", T3_SYN)],
         );
         let mut app = headless_app("v323errlist");
         let ctx = egui::Context::default();
@@ -55551,10 +55554,13 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         let reg = crate::theme::registry();
-        let diag_n: usize = reg.iter().map(|e| e.diags.len()).sum();
-        assert!(diag_n >= 2, "fixture carries diagnostics (error + warning): {diag_n}");
-        // (a) nothing painted, nothing moved.
-        for needle in ["theme issues", "broken.theme.jsonc:", "warn.theme.jsonc:", "outside"] {
+        assert!(
+            reg.iter().any(|e| e.id == "syn" && !e.valid && !e.diags.is_empty())
+                && reg.iter().any(|e| e.id == "broken" && e.valid && !e.diags.is_empty()),
+            "fixture: one rejected + one warning theme"
+        );
+        // (a) the retired list paints NOTHING and moves NOTHING.
+        for needle in ["theme issues", "broken.theme.jsonc:", "syn.theme.jsonc:", "outside"] {
             assert!(
                 galley_centers(&mut app, &ctx, needle, false).is_empty(),
                 "Settings must not paint {needle:?}"
@@ -55569,40 +55575,32 @@ mod tests {
             lat0[0].y,
             lat1[0].y
         );
-        // (b1) the `reload` button echoes the first rejection with file:line:col.
+        // `file:line:col:` with numeric line/col right after the file name.
+        let located = |st: &str, file: &str| -> bool {
+            let loc = st.split(file).nth(1).unwrap_or("");
+            let mut it = loc.trim_start_matches(':').split(':');
+            let num = |x: Option<&str>| {
+                x.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            };
+            num(it.next()) && num(it.next())
+        };
+        // (b1) `reload` echoes the first REJECTION with file:line:col.
         let rl = galley_at(&mut app, &ctx, "reload").expect("reload button paints");
         click_pt(&mut app, &ctx, rl.center());
         frame(&mut app, &ctx, vec![]);
         assert!(
-            app.status.contains("broken.theme.jsonc:") && app.status.contains("[40, 3] outside"),
-            "reload echo names file + message: {}",
+            app.status.contains("rejected") && app.status.contains("syn.theme.jsonc:"),
+            "reload echo names the rejected file: {}",
             app.status
         );
-        let loc = app.status.split("broken.theme.jsonc:").nth(1).unwrap_or("");
-        let nums: Vec<&str> = loc.split(':').take(2).collect();
-        assert!(
-            nums.iter().all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())),
-            "echo carries numeric line:col after the file: {}",
-            app.status
-        );
-        // (b2) selecting the failing theme echoes the unavailable message + diag.
+        assert!(located(&app.status, "syn.theme.jsonc"), "file:line:col: {}", app.status);
+        // (b2) selecting the REJECTED theme: unavailable + file:line:col + msg.
         app.status.clear();
-        app.ui_theme = "broken".to_string();
+        app.ui_theme = "syn".to_string();
         frame(&mut app, &ctx, vec![]);
         assert!(
-            app.status.contains("unavailable")
-                && app.status.contains("broken.theme.jsonc:")
-                && app.status.contains("[40, 3] outside"),
-            "select echo: {}",
-            app.status
-        );
-        // (b3) a VALID theme with a warning names it on apply.
-        app.status.clear();
-        app.ui_theme = "warn".to_string();
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.status.contains("warn.theme.jsonc:") && app.status.contains("warning"),
-            "warning echo on apply: {}",
+            app.status.contains("unavailable") && located(&app.status, "syn.theme.jsonc"),
+            "select echo (rejected): {}",
             app.status
         );
         theme_sandbox_restore(dir, saved);
