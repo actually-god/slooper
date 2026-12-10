@@ -35,7 +35,7 @@ use crate::automation::TARGET_TRACK_MUTE;
 use crate::mcp::tools::{ToolDef, ToolError, ToolResult};
 
 use super::{
-    App, ChainRow, CLIP_PALETTE_NAMES, MAX_LOOPS, SmapDrop, chain_row_label,
+    App, ChainRow, CLIP_PALETTE_NAMES, FX_MASTER, MAX_LOOPS, SmapDrop, chain_row_label,
 };
 
 #[cfg(test)]
@@ -128,11 +128,12 @@ pub fn register(v: &mut Vec<ToolDef>) {
         name: "chain.list",
         description: "One track's live effect chain: every slot with kind, name, id, \
                       status (loading | ready | failed | dead), bypass and editor_open. \
-                      Read-only.",
+                      track:\"master\" addresses the MASTER OUT chain (script effects \
+                      only). Read-only.",
         schema: json!({
             "type": "object",
             "properties": {
-                "track": {"type": "integer", "description": "0-based track index"},
+                "track": {"type": ["integer", "string"], "description": "0-based track index, or \"master\" for the MASTER OUT chain"},
             },
             "required": ["track"],
         }),
@@ -152,12 +153,14 @@ pub fn register(v: &mut Vec<ToolDef>) {
                       Instruments are refused \u{2014} they bind via instrument.bind (the \u{266a} picker's seam). A plugin \
                       needle starts the plugin scan itself when none has run; while it is \
                       still in flight the answer is the retryable `busy` (never \
-                      `not_found`) \u{2014} retry in a few seconds."
+                      `not_found`) \u{2014} retry in a few seconds. track:\"master\" \
+                      addresses the MASTER OUT chain, which hosts script effects only \
+                      (a plugin needle is refused with wrong_kind)."
         ,
         schema: json!({
             "type": "object",
             "properties": {
-                "track": {"type": "integer", "description": "0-based track index"},
+                "track": {"type": ["integer", "string"], "description": "0-based track index, or \"master\" for the MASTER OUT chain"},
                 "plugin": {"type": "string", "description": "script stem or plugin path/name from chain.catalog"},
                 "slot": {"type": "integer", "description": "optional final slot index (default: append)"},
             },
@@ -172,11 +175,12 @@ pub fn register(v: &mut Vec<ToolDef>) {
         name: "chain.remove",
         description: "Remove one chain slot (the row's \u{2715} button seam: rebuild + \
                       persist + echo; a hosted plugin instance is held and reaped on the \
-                      UI thread exactly as the GUI path does).",
+                      UI thread exactly as the GUI path does). track:\"master\" \
+                      removes from the MASTER OUT chain.",
         schema: json!({
             "type": "object",
             "properties": {
-                "track": {"type": "integer", "description": "0-based track index"},
+                "track": {"type": ["integer", "string"], "description": "0-based track index, or \"master\" for the MASTER OUT chain"},
                 "slot": {"type": "integer", "description": "slot index from chain.list"},
             },
             "required": ["track", "slot"],
@@ -658,8 +662,55 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
 
 // ── chain.* ───────────────────────────────────────────────────────────────
 
+/// v313: the row table a chain address (track index OR `FX_MASTER`) owns.
+fn chain_table(app: &App, t: usize) -> &Vec<ChainRow> {
+    if t == FX_MASTER {
+        &app.master_fx_rows
+    } else {
+        &app.fx_rows[t]
+    }
+}
+
+/// v313: how a chain address is echoed — the track index, or \"master\".
+fn chain_addr_json(t: usize) -> Value {
+    if t == FX_MASTER {
+        json!("master")
+    } else {
+        json!(t)
+    }
+}
+
+/// v313 (card t_5dfd74f9): the chain.* address. An integer is a 0-based
+/// track (unchanged); the string \"master\" is the MASTER OUT bus chain
+/// (the FX_MASTER sentinel every GUI seam already speaks). Any other
+/// value is refused with the supported spellings named.
+fn want_chain_target(app: &App, args: &Value) -> Result<usize, ToolError> {
+    match args.get("track") {
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("master") => Ok(FX_MASTER),
+        Some(Value::String(s)) => Err(ToolError::invalid(format!(
+            "track \"{s}\" is not a chain address — use a 0-based track integer, \
+             or \"master\" for the MASTER OUT chain"
+        ))),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(t) if t < app.n_tracks as u64 => Ok(t as usize),
+            Some(t) => Err(ToolError::out_of_range(format!(
+                "track {t} does not exist \u{2014} this project has {} track(s): 0..{} \
+                 (the MASTER OUT chain is addressed as track:\"master\")",
+                app.n_tracks,
+                app.n_tracks - 1
+            ))),
+            None => Err(ToolError::invalid(
+                "needs a 0-based integer \"track\" (or \"master\" for the MASTER OUT chain)",
+            )),
+        },
+        _ => Err(ToolError::invalid(
+            "needs an integer \"track\" (0-based) or \"master\" for the MASTER OUT chain",
+        )),
+    }
+}
+
 fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
-    let row = match app.fx_rows[t].get(k) {
+    let row = match chain_table(app, t).get(k) {
         Some(r) => r,
         None => return Value::Null,
     };
@@ -723,7 +774,7 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
 }
 
 fn chain_rows(app: &App, t: usize) -> Vec<Value> {
-    (0..app.fx_rows[t].len())
+    (0..chain_table(app, t).len())
         .map(|k| chain_row_json(app, t, k))
         .collect()
 }
@@ -825,16 +876,16 @@ fn chain_catalog(app: &mut App, _args: &Value) -> ToolResult {
 }
 
 fn chain_list(app: &mut App, args: &Value) -> ToolResult {
-    let t = want_track(app, args)?;
+    let t = want_chain_target(app, args)?;
     Ok(json!({
-        "track": t,
+        "track": chain_addr_json(t),
         "rows": chain_rows(app, t),
-        "count": app.fx_rows[t].len(),
+        "count": chain_table(app, t).len(),
     }))
 }
 
 fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
-    let t = want_track(app, args)?;
+    let t = want_chain_target(app, args)?;
     let needle = want_str(args, "plugin")?;
     let slot = match args.get("slot") {
         Some(s) => Some(s.as_u64().ok_or_else(|| {
@@ -844,6 +895,15 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
     };
     // v289: a plugin needle needs the scan; a script stem never does.
     let wants_plugin = !app.fx_registry.stems().iter().any(|s| s == needle);
+    // v313: the MASTER bus is script-only (v272 law) — refuse a plugin
+    // needle BEFORE any scan work, naming the way forward.
+    if t == FX_MASTER && wants_plugin {
+        return Err(ToolError::wrong_kind(format!(
+            "\"{needle}\" is not an effect script \u{2014} the MASTER OUT chain hosts script \
+             effects only (chain.catalog `scripts`); plugins go on a track chain \
+             (track: 0-based integer)"
+        )));
+    }
     if wants_plugin {
         ensure_plugin_scan(app);
         let known = |app: &App| {
@@ -929,7 +989,7 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         }
     }
     // The final slot position must exist AFTER the append.
-    let len_after = app.fx_rows[t].len() + 1;
+    let len_after = chain_table(app, t).len() + 1;
     if let Some(s) = slot {
         if s >= len_after as u64 {
             return Err(ToolError::out_of_range(format!(
@@ -945,7 +1005,7 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         app.add_fx_plugin(t, entry.as_ref().expect("resolved entry"));
         // An instrument can sneak past only via the entry check above;
         // add_fx_plugin guards too (belt-and-braces echo, no row added).
-        if app.fx_rows[t].len() < len_after {
+        if chain_table(app, t).len() < len_after {
             return Err(ToolError::wrong_kind(
                 app.vst_note.clone(),
             ));
@@ -957,7 +1017,15 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
     let from = len_after - 1;
     if let Some(s) = slot {
         let to = s as usize;
-        if to != from {
+        if to != from && t == FX_MASTER {
+            // v313: the master table has no per-track bindings/curves to
+            // remap (value binds + automation are track-owned) — a plain
+            // move, then the master rebuild + persist seams.
+            let row = app.master_fx_rows.remove(from);
+            app.master_fx_rows.insert(to, row);
+            app.rebuild_master_fx();
+            app.save_config();
+        } else if to != from {
             let rows = &mut app.fx_rows[t];
             let row = rows.remove(from);
             rows.insert(to, row);
@@ -979,7 +1047,7 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         }
     }
     let mut out = json!({
-        "track": t,
+        "track": chain_addr_json(t),
         "status": ack_status,
         "note": if ack_status == "loading" {
             "async load on the plugin thread \u{2014} poll chain.list until the row's status is \"ready\""
@@ -1000,22 +1068,26 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
 }
 
 fn chain_remove(app: &mut App, args: &Value) -> ToolResult {
-    let t = want_track(app, args)?;
+    let t = want_chain_target(app, args)?;
     let k = args
         .get("slot")
         .and_then(|s| s.as_u64())
         .ok_or_else(|| ToolError::invalid("chain.remove needs an integer \"slot\""))? as usize;
-    let n = app.fx_rows[t].len();
+    let n = chain_table(app, t).len();
     if k >= n {
+        let who = if t == FX_MASTER {
+            "MASTER OUT".to_string()
+        } else {
+            format!("track {}", t + 1)
+        };
         return Err(ToolError::out_of_range(format!(
-            "slot {k} \u{2014} the track {} chain has {n} slot(s)",
-            t + 1
+            "slot {k} \u{2014} the {who} chain has {n} slot(s)"
         )));
     }
-    let label = chain_row_label(&app.fx_rows[t][k]);
+    let label = chain_row_label(&chain_table(app, t)[k]);
     app.remove_fx_row(t, k);
     Ok(json!({
-        "track": t,
+        "track": chain_addr_json(t),
         "removed": label,
         "rows": chain_rows(app, t),
         "status": app.status,
