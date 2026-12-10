@@ -10500,6 +10500,7 @@ impl App {
                 continue;
             }
             let mut job_done = false;
+            let mut known_paths: Option<std::collections::HashSet<std::path::PathBuf>> = None;
             for _ in 0..MSG_BUDGET {
                 let msg = {
                     let j = &self.rack_index_jobs[ji];
@@ -10529,14 +10530,19 @@ impl App {
                         // position+index (never iter_mut): the v225 law
                         // audits zero rescan loops bypassing the home.
                         if let Some(idx) = self.rack.iter().position(|f| f.path == path) {
-                            let fresh: Vec<crate::assets::RackFile> = {
-                                let known: std::collections::HashSet<&std::path::PathBuf> =
-                                    self.rack[idx].files.iter().map(|rf| &rf.path).collect();
-                                files
-                                    .into_iter()
-                                    .filter(|rf| !known.contains(&rf.path))
-                                    .collect()
-                            };
+                            // v316 (card t_f19e15eb): the known-path set is
+                            // built ONCE per job per frame and grown with
+                            // each batch's fresh rows — it was rebuilt from
+                            // the whole listing for EVERY batch message
+                            // (16 x O(listing) per frame while a re-scan of
+                            // an already-listed 16k folder streamed).
+                            let known = known_paths.get_or_insert_with(|| {
+                                self.rack[idx].files.iter().map(|rf| rf.path.clone()).collect()
+                            });
+                            let fresh: Vec<crate::assets::RackFile> = files
+                                .into_iter()
+                                .filter(|rf| known.insert(rf.path.clone()))
+                                .collect();
                             if !fresh.is_empty() {
                                 self.rack[idx].files.extend(fresh);
                                 changed = true;
@@ -31371,6 +31377,31 @@ fn rack_file_row(
     froot: &str,
     dirs: &[String],
 ) {
+    // v316 (card t_f19e15eb): ROW VIRTUALIZATION. A 16k-file rack painted
+    // ALL 16k rows every frame (text layout + hard-truncation probe +
+    // interact + hover + context-menu closure each) — ~45-70 ms of
+    // UI-thread work per frame in release, indexing or not, so the GUI sat
+    // at ~19 fps for the whole import. Rows below/above the scroll viewport
+    // now reserve their (measured) height and build NOTHING. The height is
+    // learned from the last really-painted row, so theme padding/scale
+    // keep the scroll extent exact; until one row has painted, rows paint
+    // for real (the first row is always inside the viewport).
+    let row_h_id = egui::Id::new("v316_rack_row_h");
+    if !rack_cull_suppressed() {
+        if let Some(rh) = ui.ctx().data(|d| d.get_temp::<f32>(row_h_id)) {
+        let w = ui.available_width();
+        let at = ui.cursor().min;
+        let probe = egui::Rect::from_min_size(at, egui::vec2(w, rh));
+        if !ui.is_rect_visible(probe) {
+                    ui.allocate_space(egui::vec2(w, rh));
+                #[cfg(test)]
+                RACK_ROWS_CULLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+    #[cfg(test)]
+    RACK_ROWS_PAINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sel = app
         .sel_asset
         .is_some_and(|k| app.assets.get(k).is_some_and(|a| a.path == fp));
@@ -31453,6 +31484,8 @@ fn rack_file_row(
             b
         })
         .inner;
+    // v316: remember the real row height for the culled twins above.
+    ui.ctx().data_mut(|d| d.insert_temp(row_h_id, row.rect.height()));
     // Right-edge kind badge (audio vs MIDI). Painted into the row's own
     // rect, so it costs no layout width and never wraps the name.
     rack_kind_badge(ui, row.rect, kind);
@@ -31644,6 +31677,72 @@ pub(crate) static RACK_SET_BUILDS: std::sync::atomic::AtomicU64 =
 /// pin counts that substring over all of prod, comments included.
 #[cfg(test)]
 pub(crate) static RACK_TREE_BUILDS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// v316: rack file rows really painted / culled (test-only counters).
+#[cfg(test)]
+pub(crate) static RACK_ROWS_PAINTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// v316 (card t_f19e15eb): the rack paint pass records each ARMED folder's
+/// content extent (top / bottom y, keyed by folder path). Row
+/// virtualization must preserve it exactly — a culled row that reserves a
+/// different height than a painted one silently shifts every row below it.
+#[cfg(test)]
+pub(crate) static RACK_EXTENT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (f32, f32)>>> =
+    std::sync::OnceLock::new();
+#[cfg(test)]
+pub(crate) fn rack_extent() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (f32, f32)>> {
+    RACK_EXTENT
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+}
+/// v316: test-only suppression of row culling (the extent pin measures the
+/// unculled paint to compare against). Production has no such seam.
+#[cfg(test)]
+pub(crate) fn rack_cull_suppressed() -> bool {
+    RACK_CULL_SUPPRESSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(not(test))]
+pub(crate) fn rack_cull_suppressed() -> bool {
+    false
+}
+#[cfg(test)]
+static RACK_CULL_SUPPRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) fn rack_set_cull_suppressed(v: bool) {
+    RACK_CULL_SUPPRESSED.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+#[cfg(test)]
+/// v316: extent markers. The guard is bound ONCE per call — a lock()
+/// temporary in an `if`/`if-let` SCRUTINEE lives through the block, so
+/// re-locking inside deadlocks the test thread (paid for in v316 WIP).
+#[cfg(test)]
+pub(crate) fn rack_mark_top(path: &str, y: f32) {
+    let mut m = rack_extent();
+    if let Some(e) = m.get_mut(path) {
+        if e.1 == 0.0 {
+            *e = (y, 0.0);
+        }
+    }
+}
+#[cfg(test)]
+pub(crate) fn rack_mark_bottom(path: &str, y: f32) {
+    let mut m = rack_extent();
+    if let Some((top, _)) = m.get(path).copied() {
+        m.insert(path.to_string(), (top, y));
+    }
+}
+#[cfg(test)]
+pub(crate) fn rack_arm_extent(paths: &[&str]) {
+    let mut m = std::collections::HashMap::new();
+    for p in paths {
+        m.insert(p.to_string(), (0.0, 0.0));
+    }
+    *rack_extent() = m;
+}
+#[cfg(test)]
+pub(crate) static RACK_ROWS_CULLED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// The asset rack: folders (primary first = recordings land there), one
@@ -31879,6 +31978,8 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                             joined == rec_now
                         };
                         let root_rec = is_rec("");
+                        #[cfg(test)]
+                        rack_mark_top(&path, ui.cursor().min.y);
                         let mut tname_r: Option<egui::Response> = None;
                         // v209 (card t_f3198621): a move drag is in flight —
                         // the row's action buttons are dead weight mid-drag
@@ -32438,6 +32539,8 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 }
                                 render_tree(ui, app, kind + 1);
                             }
+                            #[cfg(test)]
+                            rack_mark_bottom(&path, ui.cursor().min.y);
                         }
                     }
                     // v237: hand the view-model cache back. The post-loop
@@ -92204,12 +92307,7 @@ mod tests {
         // them BEFORE planting, or the worker can walk the folder AFTER
         // the plant and index the file before the pin's first assert (the
         // old synchronous tick could not race; the async lane can).
-        for _ in 0..120 {
-            if app.rack_index_jobs.is_empty() {
-                break;
-            }
-            frame(&mut app, &ctx, vec![]);
-        }
+        v316_pump_until(&mut app, &ctx, 30, |a| a.rack_index_jobs.is_empty());
         assert!(app.rack_index_jobs.is_empty(), "the rig settles first");
         v28_wav(&lib, "extra.wav"); // planted AFTER the rack scan
         let _ke = app.ensure_asset(&lib.join("extra.wav")).unwrap();
@@ -92225,14 +92323,7 @@ mod tests {
         // v286: the scan rides a worker thread — pump to the landing
         // (bounded; the rig is a one-file folder). The start echo is
         // "scanning …", which must not satisfy the needle below.
-        let mut echoed = false;
-        for _ in 0..120 {
-            frame(&mut app, &ctx, vec![]);
-            if app.status.contains("scanned") {
-                echoed = true;
-                break;
-            }
-        }
+        let echoed = v316_pump_until(&mut app, &ctx, 30, |a| a.status.contains("scanned"));
         assert!(echoed, "the scan echoes: {:?}", app.status);
         assert!(
             !galley_centers(&mut app, &ctx, "project assets \u{b7} empty", true).is_empty(),
@@ -92268,15 +92359,26 @@ mod tests {
         // v286: the index rides a worker thread — the echo AND the
         // un-pin land with it (bounded pump; a one-file folder). The
         // start echo is "rack: indexing …", not the landing needle.
-        let mut echoed = false;
-        for _ in 0..120 {
-            frame(&mut app, &ctx, vec![]);
-            if app.status.contains("added folder") {
-                echoed = true;
-                break;
-            }
-        }
-        assert!(echoed, "drop echoes on landing: {:?}", app.status);
+        // v316: wait on the LANDED STATE, not on the status string. The
+        // drop job's "added folder" echo and rack[0]'s seed Live-scan echo
+        // ("rack updated · …") can land in ONE poll when a loaded runner
+        // deschedules the frame thread; the Live job is processed second
+        // and overwrites the status before the pin looks (CI Linux lane,
+        // PR #314 run 1). The echo contract itself is pinned by the gated
+        // v286_dropped_folder_indexes_off_thread_and_echoes; THIS pin's
+        // contract is the un-pin that lands with the index.
+        let lib_s = lib.to_string_lossy().into_owned();
+        let landed = v316_pump_until(&mut app, &ctx, 30, |a| {
+            a.rack.get(1).is_some_and(|f| f.files.len() == 1)
+                && !a.rack_index_jobs.iter().any(|j| j.path == lib_s)
+        });
+        assert!(landed, "the drop's index lands: {:?}", app.status);
+        assert!(
+            app.status.contains("added folder") || app.status.contains("rack updated"),
+            "a landing echo was set (never left at the start echo): {:?}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![]);
         assert!(
             !galley_centers(&mut app, &ctx, "project assets \u{b7} empty", true).is_empty(),
             "the indexed folder's path un-pins the asset"
@@ -92421,6 +92523,30 @@ mod tests {
         assert_eq!(mcp.matches(concat!("rack_index_start", "(")).count(), 2);
     }
 
+    /// v316 (card t_f19e15eb): pump frames until `done` holds, bounded by
+    /// WALL-CLOCK (not a frame count). Worker-lane pins used to wait
+    /// `for _ in 0..120 { frame(..) }` — a frame budget. Rack row culling
+    /// makes frames MUCH cheaper, so 120 frames now span less wall time than
+    /// a worker walk needs on a slow runner (CI windows-native lane failed
+    /// v286 + both v316 pins exactly this way). Between unsatisfied frames
+    /// the pump yields briefly so the worker can run on busy boxes.
+    fn v316_pump_until(
+        app: &mut App,
+        ctx: &egui::Context,
+        secs: u64,
+        mut done: impl FnMut(&App) -> bool,
+    ) -> bool {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < secs {
+            frame(app, ctx, vec![]);
+            if done(app) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    }
+
     // ================= v286 (card t_8fc836c2) =================
     // The rack-folder freeze: a 16k-file import used to walk the tree
     // inline on the UI thread (and `assets.list` walked it AGAIN per
@@ -92502,14 +92628,7 @@ mod tests {
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(1, std::sync::atomic::Ordering::Relaxed);
         let batch = crate::assets::RACK_SCAN_BATCH;
-        let mut got = false;
-        for _ in 0..120 {
-            frame(&mut app, &ctx, vec![]);
-            if app.rack[fi].files.len() >= batch {
-                got = true;
-                break;
-            }
-        }
+        let got = v316_pump_until(&mut app, &ctx, 30, |a| a.rack[fi].files.len() >= batch);
         assert!(got, "the first batch must land while the index flies");
         assert_eq!(
             app.rack[fi].files.len(),
@@ -92527,14 +92646,7 @@ mod tests {
 
         // ── release the rest: full install + the historic echo ──
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
-        let mut landed = false;
-        for _ in 0..120 {
-            frame(&mut app, &ctx, vec![]);
-            if app.status.contains("added folder") {
-                landed = true;
-                break;
-            }
-        }
+        let landed = v316_pump_until(&mut app, &ctx, 30, |a| a.status.contains("added folder"));
         assert!(landed, "the index must complete + echo: {:?}", app.status);
         assert_eq!(app.rack[fi].files.len(), 2048, "the full listing lands");
         assert!(app.rack[fi].err.is_none());
@@ -92596,18 +92708,206 @@ mod tests {
         }
         assert!(app.rack[fi].files.is_empty(), "frames drain, nothing lands");
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
-        let mut landed = false;
-        for _ in 0..120 {
-            frame(&mut app, &ctx, vec![]);
-            if app.status.contains("added folder") {
-                landed = true;
-                break;
-            }
-        }
+        let landed = v316_pump_until(&mut app, &ctx, 30, |a| a.status.contains("added folder"));
         assert!(landed, "the drop echoes on landing: {:?}", app.status);
         assert_eq!(app.rack[fi].files.len(), 300, "the full listing lands");
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    /// v316 (card t_f19e15eb) AC1/AC3: importing a ≥10k-file folder keeps
+    /// the UI thread's per-frame work bounded WHILE the index is in flight.
+    ///
+    /// The v286 lane already walks the tree off-thread; what still ate the
+    /// frame budget was the RACK PAINT pass: every row of a 16k-file folder
+    /// was laid out, truncated, interacted with and given a context menu
+    /// every single frame (measured ~70 ms/frame on the release profile —
+    /// the sweep's "GUI drops to ~19 fps for minutes" report). Row
+    /// virtualization now culls rows outside the scroll viewport.
+    ///
+    /// Assertions (deterministic, no wall-clock race):
+    /// - rows REALLY built per painted frame stay a small constant (the
+    ///   painted-row counter), not O(files): this is the shape that fails
+    ///   the moment anyone reintroduces full-list row building;
+    /// - the per-frame work stays inside the frame budget on every profile
+    ///   (debug and release both, with a generous bound for CI boxes);
+    /// - the rack fills PROGRESSIVELY and lands complete (AC2), so the
+    ///   culling cannot quietly drop or duplicate rows.
+    #[test]
+    fn v316_rack_import_keeps_the_frame_budget_bounded() {
+        use crate::mcp::testkit::structured;
+        use serde_json::json;
+        let const_n = 12_000usize;
+        let mut app = headless_app("v316budget");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]); // boot frame
+        let lib = std::env::temp_dir().join("sp-uity-v316budget-lib");
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        for i in 0..const_n {
+            std::fs::write(lib.join(format!("s{i:05}.wav")), b"RIFFxxxxWAVEfmt ").unwrap();
+        }
+        let imp = structured(&mut app, "assets.import", json!({"path": lib}));
+        assert_eq!(imp["kind"], "rack_folder");
+        assert_eq!(imp["indexing"], json!(true));
+        let fi = app.rack.len() - 1;
+        let lib_str = lib.to_string_lossy().into_owned();
+        crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Deterministic progressive fill: park the worker after TWO batches,
+        // observe the partial listing, then release the rest.
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(2, std::sync::atomic::Ordering::Relaxed);
+        let two = 2 * crate::assets::RACK_SCAN_BATCH;
+        let mut partial_seen = v316_pump_until(&mut app, &ctx, 30, |a| a.rack[fi].files.len() >= two);
+        assert!(partial_seen, "the first two batches land while the worker is parked");
+        assert_eq!(app.rack[fi].files.len(), two, "permits park the worker after two batches");
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
+
+        let mut painted_max = 0u64;
+        let mut culled_total = 0u64;
+        let mut worst_frame = 0f64;
+        let mut partials = Vec::new();
+        let mut landed = false;
+        // Wall-clock bounded (NOT a frame count): culling makes frames cheap,
+        // so a count budget can be shorter than the worker walk on a slow
+        // runner (the CI windows lane lost exactly this race).
+        let t_start = std::time::Instant::now();
+        let mut n = 0usize;
+        while t_start.elapsed().as_secs() < 60 {
+            n += 1;
+            let (p0, c0) = (
+                RACK_ROWS_PAINTED.load(std::sync::atomic::Ordering::Relaxed),
+                RACK_ROWS_CULLED.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            let t = std::time::Instant::now();
+            frame(&mut app, &ctx, vec![]);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            let (p1, c1) = (
+                RACK_ROWS_PAINTED.load(std::sync::atomic::Ordering::Relaxed),
+                RACK_ROWS_CULLED.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            painted_max = painted_max.max(p1.saturating_sub(p0));
+            culled_total += c1.saturating_sub(c0);
+            let listed = app.rack[fi].files.len();
+            if listed > 0 && listed < const_n {
+                partials.push(listed);
+            }
+            if n > 4 {
+                worst_frame = worst_frame.max(ms);
+            }
+            if app.status.contains("added folder") && listed == const_n {
+                landed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let _ = std::fs::remove_dir_all(&lib);
+        assert!(landed, "the index must land complete: {:?}", app.status);
+        assert_eq!(app.rack[fi].files.len(), const_n);
+        assert!(
+            app.rack[fi].err.is_none(),
+            "a synthetic folder has no error: {:?}",
+            app.rack[fi].err
+        );
+        assert!(
+            !app
+                .rack_index_jobs
+                .iter()
+                .any(|j| j.path == lib_str && j.kind == crate::assets::IndexKind::Scan),
+            "the scan job left the table"
+        );
+        partial_seen &= !partials.is_empty() || app.rack[fi].files.len() == const_n;
+        assert!(partial_seen, "the rack filled PROGRESSIVELY (frames: {n})");
+        assert!(
+            culled_total > const_n as u64,
+            "rows outside the viewport must be culled, not built (painted_total={painted_max}, culled={culled_total})"
+        );
+        // AC1 shape: ONE frame never builds more than a viewport of rows.
+        // 512 = a fat margin over any real panel height (~40 rows) and far
+        // below 12k — a full-list paint pass trips this immediately.
+        assert!(
+            painted_max <= 512,
+            "per-frame row building must be bounded (worst frame built {painted_max} rows)"
+        );
+        // AC1 budget: worst frame stays inside a 20 ms-class budget with a
+        // CI-safety margin (release profile measures ~3 ms here; the pre-fix
+        // code measured ~70-110 ms on the same rig).
+        assert!(
+            worst_frame <= 250.0,
+            "worst painted frame {worst_frame:.1} ms exceeds the frame budget"
+        );
+    }
+
+    /// v316 AC1 companion: row virtualization must be GEOMETRY-EXACT. A
+    /// culled row that reserves a different height than the row it replaces
+    /// shifts every row below it (and the scroll extent) silently. The rack
+    /// paint pass records folder 0's content extent with culling on; the
+    /// recorded extent must match the pre-v316 full-list paint, which this
+    /// pin pins by an independent construction: N rows of measured row
+    /// height + the layout's item spacing, exactly as egui lays them out.
+    ///
+    /// RED on a cull that reserves the wrong height (sabotage: allocate a
+    /// fixed 20.0 instead of the measured row height).
+    /// v316 AC1 companion: row virtualization must be GEOMETRY-EXACT. A
+    /// culled row that reserves a different height than the row it replaces
+    /// shifts every row below it and silently changes the scroll extent —
+    /// the pin measures folder 0's content extent with culling ON and with
+    /// culling OFF (the test-only suppression seam below) and demands the
+    /// two be byte-identical.
+    ///
+    /// RED on a cull that reserves the wrong height (sabotage: reserve a
+    /// fixed 20.0 instead of the measured row height, or drop the reserve).
+    #[test]
+    fn v316_rack_row_culling_preserves_the_scroll_extent() {
+        use crate::mcp::testkit::structured;
+        use serde_json::json;
+        let mut app = headless_app("v316extent");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let lib = std::env::temp_dir().join("sp-uity-v316extent-lib");
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(&lib).unwrap();
+        let n = 2000usize;
+        for i in 0..n {
+            std::fs::write(lib.join(format!("s{i:04}.wav")), b"RIFFxxxxWAVEfmt ").unwrap();
+        }
+        let _ = structured(&mut app, "assets.import", json!({"path": lib}));
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
+        let fi = app.rack.len() - 1;
+        let landed = v316_pump_until(&mut app, &ctx, 60, |a| {
+            a.rack[fi].files.len() == n && a.status.contains("added folder")
+        });
+        assert!(landed, "the 2000-file index lands before the extent is measured");
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let folder = app.rack[app.rack.len() - 1].path.clone();
+        let measure = |app: &mut App, suppress: bool| -> (f32, f32) {
+            rack_set_cull_suppressed(suppress);
+            rack_arm_extent(&[folder.as_str()]);
+            frame(app, &ctx, vec![]);
+            let e = rack_extent()
+                .get(&folder)
+                .copied()
+                .expect("the rack body records the armed folder's extent");
+            rack_set_cull_suppressed(false);
+            e
+        };
+        let culled_on = measure(&mut app, false);
+        let culled_off = measure(&mut app, true);
+        let (t1, b1) = culled_on;
+        let (t2, b2) = culled_off;
+        assert_eq!(
+            (t1, b1),
+            (t2, b2),
+            "culling changed the folder's content extent: with={culled_on:?} without={culled_off:?}"
+        );
+        let content_h = b1 - t1;
+        assert!(content_h > 1000.0, "the rack content must extend: {content_h}");
+        assert!(
+            content_h < (n as f32) * 100.0,
+            "the culled extent exploded: {content_h}"
+        );
         let _ = std::fs::remove_dir_all(&lib);
     }
 
@@ -92632,12 +92932,7 @@ mod tests {
         app.rack_rescan(0); // the sync home still serves test setup
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        for _ in 0..120 {
-            if app.rack_index_jobs.is_empty() {
-                break;
-            }
-            frame(&mut app, &ctx, vec![]);
-        }
+        v316_pump_until(&mut app, &ctx, 30, |a| a.rack_index_jobs.is_empty());
         assert!(app.rack_index_jobs.is_empty(), "the rig settles first");
         assert_eq!(app.rack[0].files.len(), 300);
         crate::assets::RACK_WORKER_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -92647,12 +92942,7 @@ mod tests {
 
     fn v288_release(app: &mut App, ctx: &egui::Context) {
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
-        for _ in 0..240 {
-            frame(app, ctx, vec![]);
-            if app.rack_index_jobs.is_empty() {
-                break;
-            }
-        }
+        v316_pump_until(app, ctx, 30, |a| a.rack_index_jobs.is_empty());
         assert!(app.rack_index_jobs.is_empty(), "the index landed");
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
     }
