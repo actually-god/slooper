@@ -603,6 +603,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- Piano roll / MCP: same-pitch notes can no longer overlap in memory — a paste, a move/resize drag, an octave nudge or `midi.note.set` over a same-pitch note now trims the earlier note (the later one wins) and says so in the status line, so a save + reload no longer silently shortens the earlier note.
+
+
 - **MCP `windows.resize` / `windows.move` now actually move and resize
   floating windows.** The calls acknowledged the new rectangle, but the
   piano roll, drum machine, master out, chain and the other floating windows

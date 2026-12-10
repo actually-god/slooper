@@ -1193,6 +1193,11 @@ fn midi_note_set(app: &mut App, args: &Value) -> ToolResult {
         len: len as u32,
         bend: None,
     });
+    // v308 (card t_a953b980): the same-pitch overlap rule — the later note
+    // wins, the earlier is trimmed to end where it starts (what a .mid
+    // reload would do) — applied HERE so memory == post-reload, and echoed.
+    let fix = pat.resolve_same_pitch_overlaps_pref(&[pat.notes.len() - 1]);
+    let adj = fix.echo();
     app.mcp05_pattern_commit(id, pat);
     let after = app.mcp05_pattern(id).ok_or_else(|| {
         let st = app.status.clone();
@@ -1203,11 +1208,15 @@ fn midi_note_set(app: &mut App, args: &Value) -> ToolResult {
         let st = app.status.clone();
         return Err(ToolError::invalid(format!("pattern commit did not land ({st})")));
     };
-    let echo = format!("MCP: midi note {note}@{start} set in pattern asset {id} ({} notes)", after.notes.len());
+    let mut echo = format!("MCP: midi note {note}@{start} set in pattern asset {id} ({} notes)", after.notes.len());
+    if !adj.is_empty() {
+        echo.push_str(&format!(" \u{b7} {adj}"));
+    }
     app.status = echo.clone();
     Ok(json!({
         "asset": id, "note": note, "start": start, "len": n.len, "vel": n.vel,
-        "note_count": after.notes.len(), "status": echo,
+        "note_count": after.notes.len(), "trimmed": fix.trimmed, "replaced": fix.removed,
+        "status": echo,
     }))
 }
 
@@ -1478,7 +1487,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
         "midi.note.set",
         "Add/overwrite ONE note (pitch+start is the key) in a pattern asset and commit \
          through the piano roll's in-place seam (.mid save + engine pattern table) — every \
-         clip already pointing at the asset plays the update.",
+         clip already pointing at the asset plays the update. Same-pitch notes never overlap \
+         (a .mid cannot hold that): the note that starts later wins, an earlier same-pitch note \
+         running past its start is TRIMMED to end there, and the ack reports trimmed/replaced.",
         schema(json!({
             "asset": {"type": "integer", "minimum": 0},
             "note": {"type": "integer", "minimum": 0, "maximum": 127},
