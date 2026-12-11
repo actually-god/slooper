@@ -81526,9 +81526,9 @@ mod tests {
     /// AC4 (cadence bound, SOAK): with every tool engaged at once the
     /// display cadence stays inside the sibling card's bound (v324
     /// PR #322: zero ring drops, max update gap <= 50 ms, zero frames
-    /// > 100 ms, median in the quantum/tier band). Same producer/consumer
-    /// protocol as v324_spectrum_cadence_steady (real 1024-frame RT
-    /// cadence @ 48 kHz, ACTIVE-tier pacer, production pump + paint).
+    /// over 100 ms, median in the quantum/tier band). Same producer/
+    /// consumer protocol as v324_spectrum_cadence_steady (real 1024-frame
+    /// RT cadence @ 48 kHz, ACTIVE-tier pacer, production pump + paint).
     #[test]
     #[ignore = "slow-tier: real-time cadence soak with every tool engaged"]
     fn v328_tools_engaged_cadence_within_sibling_bound() {
