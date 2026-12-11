@@ -184,6 +184,15 @@ either **docked** into a screen edge or a **free-floating** window:
   squeezed apart. Float/reset/dock-all dissolve groups cleanly.
 - Resize a docked strip by dragging its inner divider (along the edge) or
   its outer edge (thickness); collapse with `–`, close with `x`.
+- **Every spot remembers the size it last had there.** Give a docked
+  window the size you want in a place, move it somewhere else, and come
+  back later — even days later — and that size comes back: every window
+  keeps a deep per-area history (a bounded most-recently-used cache with
+  no time expiry), so re-docking to the same edge and position restores
+  the geometry you last used THERE, and the blue ghost slot already
+  shows the size you will get. A spot you have never used simply opens
+  with the default size. Floating windows remember their last float
+  rect the same way.
 - **Windows shrink as small as you drag them.** A window never holds a
   minimum size dictated by its contents — panels fold instead (the MIDI
   monitor drops the hex tail then the log, master out folds its meter
