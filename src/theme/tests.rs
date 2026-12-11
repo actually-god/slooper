@@ -286,6 +286,51 @@ fn v302_theme_tokens_table_in_schema_file() {
     }
 }
 
+/// v327 (card t_ef7c20a4): the `layout.scale_interactables` opt-in token —
+/// a bool lands in the resolved token map (the read side + the UI pins ride
+/// it); a NON-bool is the validate-fall-back contract: one warning diag
+/// naming the key, the token never lands, the reader default (false — the
+/// fixed-interactables law) stands.
+#[test]
+fn v327_scale_interactables_token_resolves_and_warns() {
+    let good = ok(r#"{"slooper-theme":1,"layout":{"scale_interactables":true}}"#);
+    assert!(good.warnings.is_empty(), "warnings: {:?}", warns(&good));
+    assert_eq!(
+        good.tokens.get("layout.scale_interactables"),
+        Some(&TokenValue::Bool(true)),
+        "the opt-in lands in the resolved tokens"
+    );
+    // The bundled minimal theme does NOT set it — the law is its default.
+    let minimal = crate::theme::bundled_entries()
+        .into_iter()
+        .find(|e| e.id == "minimal")
+        .expect("minimal bundled");
+    let m = minimal.theme.expect("minimal resolves");
+    assert!(
+        !m.tokens.contains_key("layout.scale_interactables"),
+        "minimal must not opt in — the fixed law is its default"
+    );
+    assert!(!crate::theme::scale_interactables(), "no active theme = the law");
+    // A non-bool value: warning + fallback, never a silent accept.
+    let bad = ok(r#"{"slooper-theme":1,"layout":{"scale_interactables":"yes"}}"#);
+    assert!(
+        !bad.tokens.contains_key("layout.scale_interactables"),
+        "an invalid value never lands in the tokens"
+    );
+    assert!(
+        bad.warnings
+            .iter()
+            .any(|d| d.msg.contains("layout.scale_interactables")
+                && d.msg.contains("expects a boolean")),
+        "the warning names the key + kind: {:?}",
+        warns(&bad)
+    );
+    // The schema contract file itself still resolves warning-free with the
+    // new layout block (v302 AC4 owns that file; this re-checks after v327).
+    let schema = resolve("theme_schema.jsonc", "schema", SCHEMA_SRC).expect("schema resolves");
+    assert!(schema.warnings.is_empty(), "schema warnings: {:?}", warns(&schema));
+}
+
 // ── AC3: the failure model, one pin per class ─────────────────────────────
 
 #[test]

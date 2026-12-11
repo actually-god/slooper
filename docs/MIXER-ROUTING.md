@@ -336,6 +336,16 @@ that stood here is revoked. The clauses below are the current law.)*
   (1-based, matching the popup labels) rather than `bus N`, since
   "bus" could read as bus-index — the raw-ids intent (no internal
   indices leaked) is preserved.
+  *v327 amendment (card t_ef7c20a4, FIXED-INTERACTABLES):* v218's
+  "fills the strip with NO dead band" half of the row law is
+  OVERRULED. The strip rows are now CONSTANT (the 15 pt floor token —
+  every control already paints at it on the 96pt floor) and
+  TOP-anchored, so resizing a track (or the mixer dock) grows only the
+  blank BELOW the control stack; no control ever moves or resizes.
+  v218's floor guarantee stays INTACT: below the natural stack height
+  the gaps compress exactly as the v218 law did, so the 96pt band is
+  byte-identical. A theme can opt back into the proportional law with
+  `layout.scale_interactables` (docs/THEMING.md ▸ `layout.*`).
 * **Fan-out state visible at a glance (MIX-RT-2 AC):** the strip shows a
   compact `R<n>` badge beside the full Route control (ASCII, e.g. `R2`)
   whenever the destination set is non-default, hover-text listing the
