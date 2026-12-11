@@ -130,6 +130,17 @@ pub const TOKENS: &[Token] = &[
         maps: "Style.text_styles[Monospace] size × k",
     },
     Token { key: "animation_time", kind: Kind::Num("s", 0.0, 0.5), maps: "Style.animation_time" },
+    // v327 (card t_ef7c20a4, ABI-minor additive): the ONE themable layout
+    // flag — the FIXED-INTERACTABLES opt-in. false (default: built-in AND
+    // bundled minimal) keeps every mixer control a constant size at a
+    // constant position while a track/dock/page resizes (only the blank
+    // flexes); true restores the pre-v327 proportional law (rows, faders
+    // and slider widths scale with their container).
+    Token {
+        key: "layout.scale_interactables",
+        kind: Kind::Bool,
+        maps: "v327 fixed-interactables law (ui.rs mixer_strip / mix_column / level_row / fx_buttons)",
+    },
 ];
 
 pub fn token(key: &str) -> Option<&'static Token> {
@@ -189,10 +200,13 @@ pub const TOP_KEYS: &[&str] = &[
     "surfaces",
     "suggest",
     "animation_time",
+    // v327 (card t_ef7c20a4, ABI-minor additive): the layout-behavior block
+    // (one Bool token today: layout.scale_interactables).
+    "layout",
 ];
 
 /// The value blocks whose members are looked up in [`TOKENS`].
-pub const TOKEN_BLOCKS: &[&str] = &["chrome", "visuals", "spacing", "text"];
+pub const TOKEN_BLOCKS: &[&str] = &["chrome", "visuals", "spacing", "text", "layout"];
 
 /// `suggest.windows` keys that may be set (the MCP LIVE window toggles).
 pub const WINDOW_KEYS: &[&str] = &[
