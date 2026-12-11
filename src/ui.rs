@@ -13175,7 +13175,20 @@ impl App {
                     // measured BEFORE the row. Subtract only the row's
                     // consumed height so the panel still GROWS with the
                     // dock 1:1 (v49 pin) without overflowing the floor.
-                    let h = (body_h - row_h).max(meter_h).max(60.0);
+                    // v328 (card t_9e97f5cb): the config row now WRAPS
+                    // (flow layout law 3) — row_h can exceed the old 26 px
+                    // assumption, so the meter_h floor (body_h - 26) no
+                    // longer FITS after the row and pushed the spectrum
+                    // rect past the panel clip (v49 pin: "spectrum
+                    // present: 0"). The spectrum takes the room that is
+                    // actually left, 60 px floor; meter_h still floors it
+                    // whenever that floor fits.
+                    let room = body_h - row_h;
+                    let h = if meter_h <= room {
+                        room.max(meter_h).max(60.0)
+                    } else {
+                        room.max(60.0)
+                    };
                     let (r2, sresp) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width().max(150.0), h),
                         Sense::click(),
