@@ -8,6 +8,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Custom UI elements and widget skins from themes.** A theme can now draw
+  its own bounded overlay elements — rectangles, lines, circles, arcs,
+  béziers, polylines, text and images — anchored to named surfaces (mixer
+  column/head/fader/gain/pan/strip, parameter rows), following them when
+  they move or resize, and re-skin the paint of mixer faders and FX
+  parameter knobs without touching hit-testing, ranges or hover text.
+  Overlays are declarative data — the same `<id>.theme.jsonc` file grows
+  `overlay` and `skins` blocks — with bounded primitive counts, non-
+  interactive by design (they never swallow a click), validated with the
+  same `file:line:col` diagnostics, and hostile input degrades to a flat
+  fill instead of a crash. See `docs/THEMING.md`.
 - **Custom themes** — the built-in UI stays compiled in and byte-identical
   unless you pick a theme; a theme is one `<id>.theme.jsonc` data file in the
   `themes/` folder (Linux `~/.local/share/slooper/themes`, Windows

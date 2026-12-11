@@ -1,0 +1,2467 @@
+//! T4 (THEME-7, card t_943c0c14): the custom-element layer — OVERLAYS +
+//! SKINS, the engine behind docs/THEMING-DESIGN.md § 11 (§ 11.10 is the
+//! delta list this module implements).
+//!
+//! A theme gains two ADDITIVE top-level blocks:
+//! - `overlay` — a bounded list of elements; each is a set of drawing
+//!   primitives (rect / line / circle / arc / bezier / polyline / text /
+//!   image) anchored to named base-GUI surfaces, with parameters allowed to
+//!   be `"=expr"` bindings over the READ-ONLY once-per-frame [`OverlayVm`]
+//!   (§ 11.3) evaluated by the EXISTING pure expression language. Elements
+//!   may iterate the VM's edge list (`"for": "edges"`) so dynamic patch
+//!   cables are data (§ 11.7 row 1).
+//! - `skins` — paint recipes for the existing control family (fader / knob /
+//!   toggle / led) consulted at the law-6 shared renderers' paint seams
+//!   (§ 11.4). Paint-only: the base widget keeps hit-test, ranges, hover
+//!   text, keyboard and value computation.
+//!
+//! SAFETY (D6 / § 11.5): a theme is data — no code executes, no fs/net/env/
+//! audio/project access beyond the theme's OWN asset folder (capped PNGs,
+//! flat-fill fallback). Every failure is a [`Diag`] through the EXISTING
+//! resolver path (D5 rows 16–22) echoed by `theme::echo` — never a panic,
+//! never a Settings list (v323 retired it). The whole paint pass runs under
+//! `catch_unwind` (row 22) and NEVER calls `request_repaint` (v251/v269
+//! paint-tier laws untouched — the `v331_overlay_no_repaint_wake` source
+//! pin owns that).
+//!
+//! Back-compat (§ 11.6): `"slooper-theme": 1` files without these keys load
+//! byte-identically — absent blocks resolve to `None` and the zero-cost
+//! path (no view-model snapshot, no pass) is what the built-in look and
+//! every existing theme keeps.
+
+use std::collections::HashMap;
+use std::sync::RwLock;
+
+use egui::{Color32, Context, CornerRadius, Id, LayerId, Order, Pos2, Rect, Shape, Stroke, Vec2};
+
+use super::{expr, jsonc, schema, Diag};
+
+// ---------------------------------------------------------------------------
+// Budgets — WORK limits, deterministic (design § 11.5). Each const gets ONE
+// GEOM_BASE roster row in src/ui/design_audit.rs with its justification
+// (law 9 / D3 pattern).
+// ---------------------------------------------------------------------------
+
+/// Overlay elements per theme (§ 11.5).
+pub const MAX_ELEMENTS: usize = 256;
+/// Drawing primitives per element (§ 11.5).
+pub const MAX_PRIMS_PER_ELEMENT: usize = 64;
+/// Expression nodes per element binding (§ 11.5; the evaluator's own depth
+/// cap ≤ 16 still applies inside each binding).
+pub const MAX_BIND_NODES: usize = 256;
+/// Total primitives in the overlay block (§ 11.5).
+pub const MAX_PRIMS_TOTAL: usize = 1024;
+/// View-model edge cap — truncation is a warning, never silent (§ 11.3).
+pub const MAX_EDGES: usize = 512;
+/// View-model param-row cap (§ 11.3).
+pub const MAX_PARAMS: usize = 512;
+/// One image asset's size cap (§ 11.5).
+pub const MAX_IMAGE_BYTES: u64 = 512 * 1024;
+/// One image's pixel-dimension cap (§ 11.5).
+pub const MAX_IMAGE_PX: u32 = 2048;
+/// All image assets of one theme, combined cap (§ 11.5).
+pub const MAX_THEME_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+/// Per-frame cost budget at 64 tracks (§ 11.5; the frame-budget pin
+/// tripwires it — the spike measured ~75× headroom, § 11.9).
+pub const FRAME_BUDGET_MS: f32 = 2.0;
+/// Bezier/arc tessellation steps per curve (the polyline paint form; the
+/// spike's 24-step cable measured +0.027 ms/frame at 64 tracks — 8 keeps
+/// the sampled curve sub-pixel at fader-scale and cable-sag geometry).
+pub const CURVE_SUBDIV: usize = 8;
+/// The VM's edge dst sentinel for master-bound routes (§ 11.3 kind Master).
+pub const EDGE_MASTER: u16 = u16::MAX;
+
+// ---------------------------------------------------------------------------
+// Anchor surfaces — the registry's name space (§ 11.2). The registry EXTENDS
+// the `MixGeom` record-at-paint precedent (single home, law 7); anchors
+// resolve AT PAINT TIME from the frame's recorded rects, so decoration
+// follows the base layout in every `layout.scale_interactables` mode.
+// ---------------------------------------------------------------------------
+
+/// The v1 anchor surfaces. `param.row` resolves to the FIRST recorded param
+/// row of the track (v1: host rows carry no track index — see [`VmParam`]).
+pub const ANCHOR_SURFACES: &[&str] = &[
+    "mixer.column",
+    "mixer.head",
+    "mixer.fader",
+    "mixer.gain",
+    "mixer.pan",
+    "mixer.strip",
+    "master.meter",
+    "master.fader",
+    "param.row",
+];
+
+/// Anchor point inside the resolved surface rect (§ 11.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Point {
+    Center,
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Point {
+    fn at(self, r: Rect) -> Pos2 {
+        match self {
+            Point::Center => r.center(),
+            Point::Top => Pos2::new(r.center().x, r.min.y),
+            Point::Bottom => Pos2::new(r.center().x, r.max.y),
+            Point::Left => Pos2::new(r.min.x, r.center().y),
+            Point::Right => Pos2::new(r.max.x, r.center().y),
+        }
+    }
+}
+
+/// An anchor's track index: a literal, or a binding (the `for: "edges"`
+/// iteration answers `$src`/`$dst` — a cable's two ends ride the CURRENT
+/// edge, § 11.7 row 1).
+#[derive(Clone, Debug)]
+pub enum AnchorTrack {
+    Lit(u16),
+    Ex(expr::Ex),
+}
+
+/// One anchor: `{ surface, track?, point?, offset? }` (§ 11.2).
+#[derive(Clone, Debug)]
+pub struct Anchor {
+    pub surface: &'static str,
+    pub track: Option<AnchorTrack>,
+    pub point: Point,
+    /// Fixed xy offset added to the resolved point (§ 11.2).
+    pub offset: (f32, f32),
+}
+
+// ---------------------------------------------------------------------------
+// Primitives — the CLOSED set (§ 11.10 item 1). Every geometric parameter
+// is an `expr::Ex` (a literal parses to Ex::Num/Color at resolve time, so
+// paint is uniform); text content is the ONE plain string (the expression
+// language NEVER sees text — § 11.3 label rule).
+// ---------------------------------------------------------------------------
+
+/// Image fit modes (§ 11.10 item 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// Scale to the rect, keep the image aspect (letterbox inside).
+    Fit,
+    /// Tile the image across the rect (bounded draw count).
+    Tile,
+    /// Stretch to the rect exactly.
+    Stretch,
+}
+
+/// A resolved drawing primitive.
+#[derive(Clone, Debug)]
+pub enum Prim {
+    Rect {
+        x: expr::Ex,
+        y: expr::Ex,
+        w: expr::Ex,
+        h: expr::Ex,
+        radius: f32,
+        fill: expr::Ex,
+        stroke_w: f32,
+        stroke: Option<expr::Ex>,
+    },
+    Line {
+        x0: expr::Ex,
+        y0: expr::Ex,
+        x1: expr::Ex,
+        y1: expr::Ex,
+        width: f32,
+        color: expr::Ex,
+    },
+    Circle {
+        cx: expr::Ex,
+        cy: expr::Ex,
+        r: expr::Ex,
+        fill: Option<expr::Ex>,
+        stroke_w: f32,
+        stroke: Option<expr::Ex>,
+    },
+    Arc {
+        cx: expr::Ex,
+        cy: expr::Ex,
+        r: expr::Ex,
+        /// Start/end angle, DEGREES, clockwise from +x.
+        a0: f32,
+        a1: f32,
+        width: f32,
+        color: expr::Ex,
+    },
+    /// Cubic bezier — control points are expressions over the anchor
+    /// geometry + optional static offsets (§ 11.10 item 1). Painted as the
+    /// tessellated polyline form ([`CURVE_SUBDIV`] steps per curve).
+    Bezier {
+        x0: expr::Ex,
+        y0: expr::Ex,
+        cx0: expr::Ex,
+        cy0: expr::Ex,
+        cx1: expr::Ex,
+        cy1: expr::Ex,
+        x1: expr::Ex,
+        y1: expr::Ex,
+        width: f32,
+        color: expr::Ex,
+    },
+    /// Polyline — the tessellated paint form as first-class data.
+    Polyline {
+        pts: Vec<(expr::Ex, expr::Ex)>,
+        width: f32,
+        color: expr::Ex,
+        closed: bool,
+    },
+    /// Text — literal content, or `source: "anchor"`: the engine copies the
+    /// base widget's OWN painted label at paint time (a paint-time copy;
+    /// names NEVER enter the view-model, § 11.3 label rule).
+    Text {
+        x: expr::Ex,
+        y: expr::Ex,
+        source: TextSource,
+        text: String,
+        size: f32,
+        color: expr::Ex,
+    },
+    /// Image — a theme-folder PNG (§ 11.5 asset rules).
+    Image {
+        x: expr::Ex,
+        y: expr::Ex,
+        w: expr::Ex,
+        h: expr::Ex,
+        src: String,
+        fit: Fit,
+    },
+}
+
+/// Where a text primitive's content comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextSource {
+    /// The literal `text` string.
+    Literal,
+    /// Copy the anchor surface's own painted label (track surfaces only in
+    /// v1; other surfaces drop the element this frame — row-18 shape).
+    Anchor,
+}
+
+/// Z-layer (§ 11.2). L0 (skins) is the `skins` block, not an element layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    /// Painted after the surface's content, clipped to the anchor surface
+    /// rect (rides the surface's own layer — see the § 11.2 amendment).
+    Surface,
+    /// The Foreground-layer canvas (patch cables): clip = union of anchor
+    /// rects; an element whose union overlaps a protected rect is dropped
+    /// (the conservative v1 form of "minus every protected rect").
+    Canvas,
+}
+
+/// Element iteration (§ 11.10 item 2; the engine-card refinement recorded
+/// as a § 11.10 amendment — dynamic edge counts need a loop the schema
+/// sketch did not spell out).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Per {
+    /// Draw the element once (default).
+    Once,
+    /// Draw the element once per VM edge; the iteration answers `$src`,
+    /// `$dst`, `$kind` to every binding of the element.
+    Edges,
+}
+
+/// One resolved overlay element.
+#[derive(Clone, Debug)]
+pub struct Element {
+    pub id: String,
+    pub layer: Layer,
+    pub per: Per,
+    /// Optional visibility expression (bool); falsy → the element (this
+    /// iteration) is skipped silently.
+    pub when: Option<expr::Ex>,
+    pub anchors: Vec<Anchor>,
+    pub prims: Vec<Prim>,
+}
+
+/// The resolved `overlay` block. `None` on `Resolved` = the block was
+/// absent OR rejected whole (row 16: "overlay BLOCK rejected; tokens+skins
+/// survive") — either way the zero-cost path.
+#[derive(Clone, Debug)]
+pub struct OverlayDoc {
+    pub elements: Vec<Element>,
+    /// True when ANY binding references `$vm.*` — the once-per-frame
+    /// snapshot is built only then (zero cost otherwise, card AC2).
+    pub needs_vm: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Skins (§ 11.4) — kind-level paint recipes for the law-6 shared renderers.
+// ---------------------------------------------------------------------------
+
+/// The v1 skin families (§ 11.4): one seam per control kind.
+pub const SKIN_KINDS: &[&str] = &["fader", "knob", "toggle", "led"];
+
+/// What rides the value: a fader CAP at the value position, or a knob
+/// POINTER at `angle(value)` — both computed by the engine from the SAME
+/// normalized value the base widget uses, clamped 0..1 (§ 11.4). The color
+/// is the theme's resolved accent (kit single source, law 7); a custom
+/// indicator color is an additive future key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Indicator {
+    Cap,
+    Pointer,
+}
+
+/// The chrome zone replacement: a vector recipe or a theme-folder image.
+#[derive(Clone, Debug)]
+pub enum Chrome {
+    Vector {
+        fill: expr::Ex,
+        stroke: Option<expr::Ex>,
+        width: f32,
+        radius: f32,
+    },
+    Image {
+        src: String,
+        fit: Fit,
+    },
+}
+
+/// One kind's skin.
+#[derive(Clone, Debug)]
+pub struct Skin {
+    pub chrome: Option<Chrome>,
+    pub indicator: Option<Indicator>,
+    /// Suppresses the base fill/handle ONLY when an indicator is present
+    /// (§ 11.4) — achieved with the opaque chrome over the widget rect;
+    /// the base widget's SEPARATE readouts live outside every skin clip
+    /// and are never suppressible. A skin that hides without chrome is
+    /// rejected at resolve (nothing could do the hiding).
+    pub hide_base_indicator: bool,
+}
+
+/// The resolved `skins` block.
+#[derive(Clone, Debug, Default)]
+pub struct SkinsDoc {
+    pub fader: Option<Skin>,
+    pub knob: Option<Skin>,
+    pub toggle: Option<Skin>,
+    pub led: Option<Skin>,
+    /// True when ANY skin binding references `$vm.*`.
+    pub needs_vm: bool,
+}
+
+impl SkinsDoc {
+    pub fn get(&self, kind: &str) -> Option<&Skin> {
+        match kind {
+            "fader" => self.fader.as_ref(),
+            "knob" => self.knob.as_ref(),
+            "toggle" => self.toggle.as_ref(),
+            "led" => self.led.as_ref(),
+            _ => None,
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.fader.is_none() && self.knob.is_none() && self.toggle.is_none() && self.led.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resolve-time validation (called from `theme::resolve_inner`, AFTER the
+// contrast-floor loop so the row-21 check sees the FINAL surface fills).
+// ---------------------------------------------------------------------------
+
+/// Outcome of validating the `overlay` / `skins` blocks: the resolved docs
+/// + diagnostics (D5 rows 16–22 texts are EXACT — the doc is the contract).
+pub struct ResolvedOverlay {
+    pub overlay: Option<OverlayDoc>,
+    pub skins: Option<SkinsDoc>,
+    pub diags: Vec<Diag>,
+}
+
+/// Validate + resolve one theme file's `overlay` / `skins` blocks. PURE:
+/// reads the jsonc tree only; every failure is a [`Diag`]; budgets are
+/// checked before any element work is stored.
+///
+/// `floor_surfaces` = the theme's FINAL resolved panel/window fills (the
+/// surfaces row-21 text primitives are checked against, law 8).
+pub fn resolve_blocks(file: &str, root: &[jsonc::Member], floor_surfaces: &[Color32]) -> ResolvedOverlay {
+    let mut diags: Vec<Diag> = Vec::new();
+    let overlay = root
+        .iter()
+        .find(|m| m.key == "overlay")
+        .and_then(|m| resolve_overlay_block(file, m, floor_surfaces, &mut diags));
+    let skins = root
+        .iter()
+        .find(|m| m.key == "skins")
+        .and_then(|m| resolve_skins_block(file, m, &mut diags));
+    ResolvedOverlay { overlay, skins, diags }
+}
+
+/// Row 16: a budget violation rejects the WHOLE overlay block (the theme
+/// survives — tokens+skins do). `None` = absent/ignored/rejected; the diag
+/// (when any) is pushed by the failing path.
+fn resolve_overlay_block(
+    file: &str,
+    m: &jsonc::Member,
+    floors: &[Color32],
+    diags: &mut Vec<Diag>,
+) -> Option<OverlayDoc> {
+    let jsonc::Val::Obj(members) = &m.node.val else {
+        diags.push(Diag::warn(
+            file,
+            m.node.pos,
+            format!("overlay must be an object, got {} — ignored", m.node.kind()),
+        ));
+        return None;
+    };
+    let Some(elements_node) = members.iter().find(|e| e.key == "elements") else {
+        diags.push(Diag::warn(file, m.node.pos, "overlay needs an \"elements\" array — ignored"));
+        return None;
+    };
+    let jsonc::Val::Arr(elements) = &elements_node.node.val else {
+        diags.push(Diag::warn(
+            file,
+            elements_node.node.pos,
+            format!(
+                "overlay.elements must be an array, got {} — ignored",
+                elements_node.node.kind()
+            ),
+        ));
+        return None;
+    };
+    if elements.len() > MAX_ELEMENTS {
+        diags.push(Diag::warn(
+            file,
+            elements_node.node.pos,
+            format!(
+                "overlay budget exceeded: {} > {MAX_ELEMENTS} elements",
+                elements.len()
+            ),
+        ));
+        return None;
+    }
+    // Total-primitive budget — counted BEFORE any element work (a hostile
+    // file must not buy 256×64 primitives of parse work).
+    let mut total_prims = 0usize;
+    for el in elements {
+        if let Some(p) = el.get("primitives") {
+            if let jsonc::Val::Arr(a) = &p.val {
+                total_prims += a.len();
+            }
+        }
+    }
+    if total_prims > MAX_PRIMS_TOTAL {
+        diags.push(Diag::warn(
+            file,
+            elements_node.node.pos,
+            format!(
+                "overlay budget exceeded: {total_prims} > {MAX_PRIMS_TOTAL} primitives"
+            ),
+        ));
+        return None;
+    }
+
+    let mut els: Vec<Element> = Vec::with_capacity(elements.len());
+    let mut needs_vm = false;
+    for el in elements {
+        match resolve_element(file, el, floors, diags) {
+            Ok(Some(e)) => {
+                needs_vm |= element_needs_vm(&e);
+                els.push(e);
+            }
+            Ok(None) => {}
+            // Row 16 (per-element / per-binding budget): the BLOCK dies.
+            Err(()) => return None,
+        }
+    }
+    Some(OverlayDoc {
+        elements: els,
+        needs_vm,
+    })
+}
+
+/// Does any binding of this element reference `$vm.*`? (The snapshot is
+/// built only when something reads it.)
+fn element_needs_vm(e: &Element) -> bool {
+    if let Some(w) = &e.when {
+        if ex_needs_vm(w) {
+            return true;
+        }
+    }
+    for a in &e.anchors {
+        if let Some(AnchorTrack::Ex(ex)) = &a.track {
+            if ex_needs_vm(ex) {
+                return true;
+            }
+        }
+    }
+    e.prims.iter().any(prim_needs_vm)
+}
+
+fn ex_needs_vm(ex: &expr::Ex) -> bool {
+    match ex {
+        expr::Ex::Var(n) => n.starts_with("vm."),
+        expr::Ex::Call(_, args) => args.iter().any(ex_needs_vm),
+        expr::Ex::Bin(_, a, b) => ex_needs_vm(a) || ex_needs_vm(b),
+        expr::Ex::Neg(a) => ex_needs_vm(a),
+        expr::Ex::Num(_) | expr::Ex::Color(_) => false,
+    }
+}
+
+fn prim_needs_vm(p: &Prim) -> bool {
+    match p {
+        Prim::Rect { x, y, w, h, fill, stroke, .. } => {
+            [x, y, w, h, fill].iter().any(|e| ex_needs_vm(e))
+                || stroke.as_ref().is_some_and(ex_needs_vm)
+        }
+        Prim::Line { x0, y0, x1, y1, color, .. } => {
+            [x0, y0, x1, y1, color].iter().any(|e| ex_needs_vm(e))
+        }
+        Prim::Circle { cx, cy, r, fill, stroke, .. } => {
+            [cx, cy, r].iter().any(|e| ex_needs_vm(e))
+                || fill.as_ref().is_some_and(ex_needs_vm)
+                || stroke.as_ref().is_some_and(ex_needs_vm)
+        }
+        Prim::Arc { cx, cy, r, color, .. } => [cx, cy, r, color].iter().any(|e| ex_needs_vm(e)),
+        Prim::Bezier { x0, y0, cx0, cy0, cx1, cy1, x1, y1, color, .. } => {
+            [x0, y0, cx0, cy0, cx1, cy1, x1, y1, color].iter().any(|e| ex_needs_vm(e))
+        }
+        Prim::Polyline { pts, color, .. } => {
+            pts.iter().any(|(a, b)| ex_needs_vm(a) || ex_needs_vm(b)) || ex_needs_vm(color)
+        }
+        Prim::Text { x, y, color, .. } => [x, y, color].iter().any(|e| ex_needs_vm(e)),
+        Prim::Image { x, y, w, h, .. } => [x, y, w, h].iter().any(|e| ex_needs_vm(e)),
+    }
+}
+
+fn resolve_element(
+    file: &str,
+    el: &jsonc::Node,
+    floors: &[Color32],
+    diags: &mut Vec<Diag>,
+) -> Result<Option<Element>, ()> {
+    let jsonc::Val::Obj(members) = &el.val else {
+        elem_diag(file, el.pos, diags, "#", &format!("element must be an object, got {} — dropped", el.kind()));
+        return Ok(None);
+    };
+    let get = |k: &str| members.iter().find(|m| m.key == k).map(|m| &m.node);
+    let id = get("id")
+        .and_then(|n| match &n.val {
+            jsonc::Val::Str(s) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| format!("#{}", el.pos.line));
+    // layer
+    let layer = match get("layer") {
+        Some(n) => match &n.val {
+            jsonc::Val::Str(s) if s == "surface" => Layer::Surface,
+            jsonc::Val::Str(s) if s == "canvas" => Layer::Canvas,
+            _ => {
+                elem_diag(file, n.pos, diags, &id, "layer must be \"surface\" or \"canvas\"");
+                return Ok(None);
+            }
+        },
+        None => {
+            elem_diag(file, el.pos, diags, &id, "element needs a \"layer\"");
+            return Ok(None);
+        }
+    };
+    // for: "edges" (absent = once)
+    let per = match get("for") {
+        None => Per::Once,
+        Some(n) => match &n.val {
+            jsonc::Val::Str(s) if s == "edges" => Per::Edges,
+            _ => {
+                elem_diag(file, n.pos, diags, &id, "\"for\" must be \"edges\"");
+                return Ok(None);
+            }
+        },
+    };
+    // when (optional visibility expression)
+    let when = match get("when") {
+        None => None,
+        Some(n) => match parse_binding(file, n, &id, "when", diags)? {
+            Some(ex) => Some(ex),
+            None => return Ok(None),
+        },
+    };
+    // anchors (1..=2 in v1)
+    let Some(anchors_node) = get("anchors") else {
+        elem_diag(file, el.pos, diags, &id, "element needs an \"anchors\" array");
+        return Ok(None);
+    };
+    let jsonc::Val::Arr(anchor_list) = &anchors_node.val else {
+        elem_diag(file, anchors_node.pos, diags, &id, "anchors must be an array");
+        return Ok(None);
+    };
+    if anchor_list.is_empty() || anchor_list.len() > 2 {
+        elem_diag(file, anchors_node.pos, diags, &id, "anchors must hold 1 or 2 entries in v1");
+        return Ok(None);
+    }
+    let mut anchors: Vec<Anchor> = Vec::new();
+    for a in anchor_list {
+        match resolve_anchor(file, a, &id, diags) {
+            Ok(Some(a)) => anchors.push(a),
+            Ok(None) => return Ok(None),
+            Err(()) => return Err(()),
+        }
+    }
+    // primitives
+    let Some(prims_node) = get("primitives") else {
+        elem_diag(file, el.pos, diags, &id, "element needs a \"primitives\" array");
+        return Ok(None);
+    };
+    let jsonc::Val::Arr(prims) = &prims_node.val else {
+        elem_diag(file, prims_node.pos, diags, &id, "primitives must be an array");
+        return Ok(None);
+    };
+    if prims.len() > MAX_PRIMS_PER_ELEMENT {
+        // Row 16: a per-element budget violation rejects the BLOCK.
+        diags.push(Diag::warn(
+            file,
+            prims_node.pos,
+            format!(
+                "overlay budget exceeded: {} > {MAX_PRIMS_PER_ELEMENT} primitives in element \"{id}\"",
+                prims.len()
+            ),
+        ));
+        return Err(());
+    }
+    let mut ps: Vec<Prim> = Vec::with_capacity(prims.len());
+    for p in prims {
+        match resolve_prim(file, p, &id, floors, diags) {
+            Ok(Some(p)) => ps.push(p),
+            Ok(None) => return Ok(None),
+            Err(()) => return Err(()),
+        }
+    }
+    Ok(Some(Element { id, layer, per, when, anchors, prims: ps }))
+}
+
+fn resolve_anchor(file: &str, a: &jsonc::Node, id: &str, diags: &mut Vec<Diag>) -> Result<Option<Anchor>, ()> {
+    let jsonc::Val::Obj(members) = &a.val else {
+        anchor_diag(file, a.pos, id, diags, "anchor must be an object");
+        return Ok(None);
+    };
+    let get = |k: &str| members.iter().find(|m| m.key == k).map(|m| &m.node);
+    let Some(surface) = get("surface") else {
+        anchor_diag(file, a.pos, id, diags, "anchor needs a \"surface\"");
+        return Ok(None);
+    };
+    let jsonc::Val::Str(name) = &surface.val else {
+        anchor_diag(file, surface.pos, id, diags, "anchor surface must be a string");
+        return Ok(None);
+    };
+    // Row 19 FIRST: a protected surface is refused by NAME even when the
+    // registry does not know it (the design's example is exactly this).
+    // The row's diag text carries NO element wrapper (the table is exact).
+    if let Some(sur) = schema::surface(name) {
+        if sur.protect {
+            diags.push(Diag::warn(
+                file,
+                surface.pos,
+                format!("overlay anchored to protected surface \"{name}\""),
+            ));
+            return Ok(None);
+        }
+    }
+    // Row 17: unknown anchor surface → element dropped.
+    let surface: &'static str = match ANCHOR_SURFACES.iter().find(|s| **s == name.as_str()) {
+        Some(s) => s,
+        None => {
+            anchor_diag(file, surface.pos, id, diags, &format!("unknown anchor \"{name}\""));
+            return Ok(None);
+        }
+    };
+    // track (optional; literal or binding)
+    let track = match get("track") {
+        None => None,
+        Some(n) => match &n.val {
+            jsonc::Val::Num(v) if v.is_finite() && (0.0..=u16::MAX as f64).contains(v) => {
+                Some(AnchorTrack::Lit(*v as u16))
+            }
+            jsonc::Val::Str(s) if s.starts_with('=') || expr::parse_hex(s).is_some() => {
+                match parse_binding(file, n, id, "track", diags)? {
+                    Some(ex) => Some(AnchorTrack::Ex(ex)),
+                    None => return Ok(None),
+                }
+            }
+            _ => {
+                anchor_diag(file, n.pos, id, diags, "anchor track must be a number, hex or \"=expr\"");
+                return Ok(None);
+            }
+        },
+    };
+    // point (default center)
+    let point = match get("point") {
+        None => Point::Center,
+        Some(n) => match &n.val {
+            jsonc::Val::Str(s) if s == "center" => Point::Center,
+            jsonc::Val::Str(s) if s == "top" => Point::Top,
+            jsonc::Val::Str(s) if s == "bottom" => Point::Bottom,
+            jsonc::Val::Str(s) if s == "left" => Point::Left,
+            jsonc::Val::Str(s) if s == "right" => Point::Right,
+            _ => {
+                anchor_diag(file, n.pos, id, diags, "anchor point must be center|top|bottom|left|right");
+                return Ok(None);
+            }
+        },
+    };
+    // offset (optional [x, y])
+    let mut offset = (0.0f32, 0.0f32);
+    if let Some(o) = get("offset") {
+        let jsonc::Val::Arr(pair) = &o.val else {
+            anchor_diag(file, o.pos, id, diags, "anchor offset must be [x, y]");
+            return Ok(None);
+        };
+        if pair.len() != 2 {
+            anchor_diag(file, o.pos, id, diags, "anchor offset must be [x, y]");
+            return Ok(None);
+        }
+        offset = match (&pair[0].val, &pair[1].val) {
+            (jsonc::Val::Num(x), jsonc::Val::Num(y)) if x.is_finite() && y.is_finite() => {
+                (*x as f32, *y as f32)
+            }
+            _ => {
+                anchor_diag(file, o.pos, id, diags, "anchor offset must be numbers");
+                return Ok(None);
+            }
+        };
+    }
+    Ok(Some(Anchor { surface, track, point, offset }))
+}
+
+/// Resolve one binding node into an `expr::Ex`. `Ok(None)` = rejected with
+/// a diag pushed (element drops); `Err(())` = row-16 budget (block dies).
+/// Literals parse to Ex::Num / Ex::Color.
+fn parse_binding(
+    file: &str,
+    n: &jsonc::Node,
+    id: &str,
+    what: &str,
+    diags: &mut Vec<Diag>,
+) -> Result<Option<expr::Ex>, ()> {
+    match &n.val {
+        jsonc::Val::Num(v) if v.is_finite() => Ok(Some(expr::Ex::Num(*v))),
+        jsonc::Val::Num(_) => {
+            bind_diag(file, n.pos, id, what, diags, "number is not finite");
+            Ok(None)
+        }
+        jsonc::Val::Str(s) => {
+            if let Some(hex) = expr::parse_hex(s) {
+                return Ok(Some(expr::Ex::Color(hex)));
+            }
+            let Some(rest) = s.strip_prefix('=') else {
+                bind_diag(
+                    file,
+                    n.pos,
+                    id,
+                    what,
+                    diags,
+                    &format!("\"{s}\" is not a number, color or \"=expr\" binding"),
+                );
+                return Ok(None);
+            };
+            let mut budget = MAX_BIND_NODES;
+            match expr::parse(rest, &mut budget) {
+                Ok(ex) => Ok(Some(ex)),
+                Err(e) => {
+                    let msg = match e {
+                        expr::ExprErr::Msg(m) => m,
+                        expr::ExprErr::Budget => {
+                            format!(
+                                "overlay budget exceeded: binding over {MAX_BIND_NODES} expression nodes"
+                            )
+                        }
+                    };
+                    // A BUDGET violation is row 16 (block-level); a plain
+                    // parse error drops the element (row-17 shape).
+                    if msg.contains("budget exceeded") {
+                        diags.push(Diag::warn(file, n.pos, msg));
+                        return Err(());
+                    }
+                    bind_diag(file, n.pos, id, what, diags, &msg);
+                    Ok(None)
+                }
+            }
+        }
+        _ => {
+            bind_diag(file, n.pos, id, what, diags, "expects a number, color or \"=expr\" binding");
+            Ok(None)
+        }
+    }
+}
+
+fn resolve_prim(
+    file: &str,
+    p: &jsonc::Node,
+    id: &str,
+    floors: &[Color32],
+    diags: &mut Vec<Diag>,
+) -> Result<Option<Prim>, ()> {
+    let jsonc::Val::Obj(members) = &p.val else {
+        prim_diag(file, p.pos, id, diags, "primitive must be an object");
+        return Ok(None);
+    };
+    let get = |k: &str| members.iter().find(|m| m.key == k).map(|m| &m.node);
+    let Some(kind) = get("kind") else {
+        prim_diag(file, p.pos, id, diags, "primitive needs a \"kind\"");
+        return Ok(None);
+    };
+    let jsonc::Val::Str(kind) = &kind.val else {
+        prim_diag(file, kind.pos, id, diags, "primitive kind must be a string");
+        return Ok(None);
+    };
+    // Required param: absent → default; malformed → element drops. These
+    // are MACROS (not closures) so the diag list is touched at the call
+    // site only — closures capturing `&mut diags` collide with the direct
+    // prim_diag calls in the match arms below.
+    macro_rules! req {
+        ($k:expr, $def:expr) => {
+            match get($k) {
+                None => Ok($def),
+                Some(n) => match parse_binding(file, n, id, $k, diags)? {
+                    Some(ex) => Ok(ex),
+                    // A malformed binding drops the ELEMENT (the diag is
+                    // already emitted); only a BUDGET violation propagates
+                    // Err and kills the block (row 16).
+                    None => return Ok(None),
+                },
+            }
+        };
+    }
+    macro_rules! req_num {
+        ($k:expr, $def:expr) => { req!($k, expr::Ex::Num($def)) };
+    }
+    macro_rules! req_col {
+        ($k:expr, $def:expr) => { req!($k, expr::Ex::Color($def)) };
+    }
+    macro_rules! opt_col {
+        ($k:expr) => {
+            match get($k) {
+                None => Ok(None),
+                Some(n) => match parse_binding(file, n, id, $k, diags)? {
+                    Some(ex) => Ok(Some(ex)),
+                    None => return Ok(None),
+                },
+            }
+        };
+    }
+    macro_rules! opt_num {
+        ($k:expr, $def:expr) => {
+            match get($k) {
+                None => Ok($def),
+                Some(n) => match parse_binding(file, n, id, $k, diags)? {
+                    Some(expr::Ex::Num(v)) if v.is_finite() => Ok(v as f32),
+                    Some(_) => {
+                        prim_diag(file, n.pos, id, diags, &format!("\"{}\" needs a number", $k));
+                        return Ok(None);
+                    }
+                    None => return Ok(None),
+                },
+            }
+        };
+    }
+    match kind.as_str() {
+        "rect" => Ok(Some(Prim::Rect {
+            x: req_num!("x", 0.0)?,
+            y: req_num!("y", 0.0)?,
+            w: req_num!("w", 0.0)?,
+            h: req_num!("h", 0.0)?,
+            radius: opt_num!("radius", 0.0)?,
+            fill: req_col!("fill", [200, 200, 200, 255])?,
+            stroke_w: opt_num!("stroke_width", 0.0)?,
+            stroke: opt_col!("stroke")?,
+        })),
+        "line" => Ok(Some(Prim::Line {
+            x0: req_num!("x0", 0.0)?,
+            y0: req_num!("y0", 0.0)?,
+            x1: req_num!("x1", 0.0)?,
+            y1: req_num!("y1", 0.0)?,
+            width: opt_num!("width", 1.0)?,
+            color: req_col!("color", [255, 255, 255, 255])?,
+        })),
+        "circle" => Ok(Some(Prim::Circle {
+            cx: req_num!("cx", 0.0)?,
+            cy: req_num!("cy", 0.0)?,
+            r: req_num!("r", 0.0)?,
+            fill: opt_col!("fill")?,
+            stroke_w: opt_num!("stroke_width", 0.0)?,
+            stroke: opt_col!("stroke")?,
+        })),
+        "arc" => Ok(Some(Prim::Arc {
+            cx: req_num!("cx", 0.0)?,
+            cy: req_num!("cy", 0.0)?,
+            r: req_num!("r", 0.0)?,
+            a0: opt_num!("a0", 0.0)?,
+            a1: opt_num!("a1", 360.0)?,
+            width: opt_num!("width", 1.0)?,
+            color: req_col!("color", [255, 255, 255, 255])?,
+        })),
+        "bezier" => Ok(Some(Prim::Bezier {
+            x0: req_num!("x0", 0.0)?,
+            y0: req_num!("y0", 0.0)?,
+            cx0: req_num!("cx0", 0.0)?,
+            cy0: req_num!("cy0", 0.0)?,
+            cx1: req_num!("cx1", 0.0)?,
+            cy1: req_num!("cy1", 0.0)?,
+            x1: req_num!("x1", 0.0)?,
+            y1: req_num!("y1", 0.0)?,
+            width: opt_num!("width", 2.0)?,
+            color: req_col!("color", [255, 255, 255, 255])?,
+        })),
+        "polyline" => {
+            let Some(pts_node) = get("points") else {
+                prim_diag(file, p.pos, id, diags, "polyline needs \"points\"");
+                return Ok(None);
+            };
+            let jsonc::Val::Arr(list) = &pts_node.val else {
+                prim_diag(file, pts_node.pos, id, diags, "polyline points must be an array");
+                return Ok(None);
+            };
+            if list.len() < 2 || list.len() > MAX_PRIMS_PER_ELEMENT {
+                prim_diag(
+                    file,
+                    pts_node.pos,
+                    id,
+                    diags,
+                    &format!("polyline needs 2..={MAX_PRIMS_PER_ELEMENT} [x, y] points"),
+                );
+                return Ok(None);
+            }
+            let mut pts = Vec::with_capacity(list.len());
+            for pt in list {
+                let jsonc::Val::Arr(pair) = &pt.val else {
+                    prim_diag(file, pt.pos, id, diags, "polyline point must be [x, y]");
+                    return Ok(None);
+                };
+                if pair.len() != 2 {
+                    prim_diag(file, pt.pos, id, diags, "polyline point must be [x, y]");
+                    return Ok(None);
+                }
+                let x = parse_binding(file, &pair[0], id, "polyline point x", diags)?;
+                let y = parse_binding(file, &pair[1], id, "polyline point y", diags)?;
+                match (x, y) {
+                    (Some(x), Some(y)) => pts.push((x, y)),
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some(Prim::Polyline {
+                pts,
+                width: opt_num!("width", 1.5)?,
+                color: req_col!("color", [255, 255, 255, 255])?,
+                closed: matches!(get("closed"), Some(n) if matches!(n.val, jsonc::Val::Bool(true))),
+            }))
+        }
+        "text" => {
+            let source = match get("source") {
+                None => TextSource::Literal,
+                Some(n) => match &n.val {
+                    jsonc::Val::Str(s) if s == "anchor" => TextSource::Anchor,
+                    _ => {
+                        prim_diag(file, n.pos, id, diags, "text source must be \"anchor\"");
+                        return Ok(None);
+                    }
+                },
+            };
+            let mut text = String::new();
+            if source == TextSource::Literal {
+                match get("text") {
+                    Some(n) => match &n.val {
+                        jsonc::Val::Str(s) if !s.trim().is_empty() => text = s.clone(),
+                        _ => {
+                            prim_diag(file, p.pos, id, diags, "literal text must be a non-empty string");
+                            return Ok(None);
+                        }
+                    },
+                    None => {
+                        prim_diag(file, p.pos, id, diags, "text needs \"text\" or source \"anchor\"");
+                        return Ok(None);
+                    }
+                }
+            }
+            let color = req_col!("color", [230, 230, 230, 255])?;
+            // Row 21: the law-8 floor for LITERAL text colors against the
+            // theme's FINAL resolved surfaces (the same machinery the token
+            // floor uses). Bound colors cannot be floored at resolve time —
+            // authors use `ensure_contrast` inside the binding (the token
+            // machinery's own answer); the "never the sole carrier of
+            // meaning" rule (§ 11.5) keeps the exempt decoration honest.
+            if let expr::Ex::Color(c) = &color {
+                if let Some(ratio) = floors
+                    .iter()
+                    .map(|bg| {
+                        crate::kit::contrast_ratio(
+                            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
+                            *bg,
+                        )
+                    })
+                    .reduce(f32::min)
+                {
+                    if ratio < super::FLOOR_RATIO {
+                        // The row's diag text carries NO element wrapper.
+                        diags.push(Diag::warn(
+                            file,
+                            p.pos,
+                            format!(
+                                "overlay text ratio {:.2} < {:.2} vs panel_fill",
+                                ratio,
+                                super::FLOOR_RATIO
+                            ),
+                        ));
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(Some(Prim::Text {
+                x: req_num!("x", 0.0)?,
+                y: req_num!("y", 0.0)?,
+                source,
+                text,
+                size: opt_num!("size", 12.0)?,
+                color,
+            }))
+        }
+        "image" => {
+            let src = match get("src") {
+                Some(n) => match &n.val {
+                    jsonc::Val::Str(s) => {
+                        if !valid_image_name(s) {
+                            prim_diag(
+                                file,
+                                n.pos,
+                                id,
+                                diags,
+                                &format!(
+                                    "image \"{s}\" is not a valid asset name ([a-z0-9_.-], no \"..\", .png)"
+                                ),
+                            );
+                            return Ok(None);
+                        }
+                        s.clone()
+                    }
+                    _ => {
+                        prim_diag(file, n.pos, id, diags, "image src must be a string");
+                        return Ok(None);
+                    }
+                },
+                None => {
+                    prim_diag(file, p.pos, id, diags, "image needs \"src\"");
+                    return Ok(None);
+                }
+            };
+            let fit = match get("fit") {
+                None => Fit::Stretch,
+                Some(n) => match &n.val {
+                    jsonc::Val::Str(s) if s == "fit" => Fit::Fit,
+                    jsonc::Val::Str(s) if s == "tile" => Fit::Tile,
+                    jsonc::Val::Str(s) if s == "stretch" => Fit::Stretch,
+                    _ => {
+                        prim_diag(file, n.pos, id, diags, "image fit must be fit|tile|stretch");
+                        return Ok(None);
+                    }
+                },
+            };
+            Ok(Some(Prim::Image {
+                x: req_num!("x", 0.0)?,
+                y: req_num!("y", 0.0)?,
+                w: req_num!("w", 0.0)?,
+                h: req_num!("h", 0.0)?,
+                src,
+                fit,
+            }))
+        }
+        other => {
+            prim_diag(file, p.pos, id, diags, &format!("unknown primitive \"{other}\""));
+            Ok(None)
+        }
+    }
+}
+
+/// Asset-name rule (§ 11.5): `[a-z0-9_.-]{1,64}`, no `..`, PNG only.
+fn valid_image_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.contains("..")
+        && s.ends_with(".png")
+        && s.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.' || c == '-'
+        })
+}
+
+// --- diag plumbing (element/anchor/prim failures DROP the element; the
+// block survives — rows 17/19/21 shape) --------------------------------------
+
+fn elem_diag(file: &str, pos: jsonc::Pos, diags: &mut Vec<Diag>, id: &str, msg: &str) {
+    diags.push(Diag::warn(file, pos, format!("overlay element \"{id}\": {msg}")));
+}
+
+fn anchor_diag(file: &str, pos: jsonc::Pos, id: &str, diags: &mut Vec<Diag>, msg: &str) {
+    elem_diag(file, pos, diags, id, msg);
+}
+
+fn bind_diag(file: &str, pos: jsonc::Pos, id: &str, what: &str, diags: &mut Vec<Diag>, msg: &str) {
+    diags.push(Diag::warn(file, pos, format!("overlay element \"{id}\": {what}: {msg}")));
+}
+
+fn prim_diag(file: &str, pos: jsonc::Pos, id: &str, diags: &mut Vec<Diag>, msg: &str) {
+    elem_diag(file, pos, diags, id, msg);
+}
+
+/// The skins block: kind-level validation (unknown kinds warn+ignore — the
+/// unchanged policy; a bad value drops that skin, the rest survive).
+fn resolve_skins_block(file: &str, m: &jsonc::Member, diags: &mut Vec<Diag>) -> Option<SkinsDoc> {
+    let jsonc::Val::Obj(members) = &m.node.val else {
+        diags.push(Diag::warn(
+            file,
+            m.node.pos,
+            format!("skins must be an object, got {} — ignored", m.node.kind()),
+        ));
+        return None;
+    };
+    let mut doc = SkinsDoc::default();
+    for km in members {
+        if !SKIN_KINDS.contains(&km.key.as_str()) {
+            diags.push(Diag::warn(
+                file,
+                km.key_pos,
+                format!("unknown skin \"{}\" — ignored", km.key),
+            ));
+            continue;
+        }
+        match resolve_skin(file, km, &km.key, diags) {
+            Ok(Some(s)) => {
+                doc.needs_vm |= skin_needs_vm(&s);
+                match km.key.as_str() {
+                    "fader" => doc.fader = Some(s),
+                    "knob" => doc.knob = Some(s),
+                    "toggle" => doc.toggle = Some(s),
+                    "led" => doc.led = Some(s),
+                    _ => unreachable!(),
+                }
+            }
+            Ok(None) => {}
+            Err(()) => {
+                // Row 16 shape for skins: the skin dies, the block lives.
+            }
+        }
+    }
+    if doc.is_empty() {
+        None
+    } else {
+        Some(doc)
+    }
+}
+
+fn skin_needs_vm(s: &Skin) -> bool {
+    match &s.chrome {
+        Some(Chrome::Vector { fill, stroke, .. }) => {
+            ex_needs_vm(fill) || stroke.as_ref().is_some_and(ex_needs_vm)
+        }
+        _ => false,
+    }
+}
+
+fn resolve_skin(file: &str, km: &jsonc::Member, kind: &str, diags: &mut Vec<Diag>) -> Result<Option<Skin>, ()> {
+    let jsonc::Val::Obj(members) = &km.node.val else {
+        diags.push(Diag::warn(
+            file,
+            km.node.pos,
+            format!("skin \"{kind}\" must be an object, got {} — ignored", km.node.kind()),
+        ));
+        return Ok(None);
+    };
+    let get = |k: &str| members.iter().find(|m| m.key == k).map(|m| &m.node);
+    let warn = |diags: &mut Vec<Diag>, pos: jsonc::Pos, msg: String| {
+        diags.push(Diag::warn(file, pos, format!("skin \"{kind}\": {msg}")));
+    };
+    let mut chrome = None;
+    if let Some(c) = get("chrome") {
+        let jsonc::Val::Obj(cm) = &c.val else {
+            warn(diags, c.pos, format!("chrome must be an object, got {} — ignored", c.kind()));
+            return Ok(None);
+        };
+        let cget = |k: &str| cm.iter().find(|m| m.key == k).map(|m| &m.node);
+        if let Some(src) = cget("src") {
+            let jsonc::Val::Str(s) = &src.val else {
+                warn(diags, src.pos, "chrome src must be a string".into());
+                return Ok(None);
+            };
+            if !valid_image_name(s) {
+                warn(diags, src.pos, format!("image \"{s}\" is not a valid asset name"));
+                return Ok(None);
+            }
+            let fit = match cget("fit") {
+                None => Fit::Stretch,
+                Some(n) => match &n.val {
+                    jsonc::Val::Str(s) if s == "fit" => Fit::Fit,
+                    jsonc::Val::Str(s) if s == "tile" => Fit::Tile,
+                    jsonc::Val::Str(s) if s == "stretch" => Fit::Stretch,
+                    _ => {
+                        warn(diags, n.pos, "fit must be fit|tile|stretch".into());
+                        return Ok(None);
+                    }
+                },
+            };
+            chrome = Some(Chrome::Image { src: s.clone(), fit });
+        } else {
+            let fill = match cget("fill") {
+                Some(n) => match parse_binding(file, n, kind, "chrome.fill", diags)? {
+                    Some(ex) => ex,
+                    None => return Ok(None),
+                },
+                None => expr::Ex::Color([60, 60, 66, 255]),
+            };
+            let stroke = match cget("stroke") {
+                Some(n) => match parse_binding(file, n, kind, "chrome.stroke", diags)? {
+                    Some(ex) => Some(ex),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
+            let width = match cget("stroke_width") {
+                Some(n) => match &n.val {
+                    jsonc::Val::Num(v) if v.is_finite() => *v as f32,
+                    _ => 1.0,
+                },
+                None => 1.0,
+            };
+            let radius = match cget("radius") {
+                Some(n) => match &n.val {
+                    jsonc::Val::Num(v) if v.is_finite() => *v as f32,
+                    _ => 2.0,
+                },
+                None => 2.0,
+            };
+            chrome = Some(Chrome::Vector { fill, stroke, width, radius });
+        }
+    }
+    let indicator = match get("indicator") {
+        None => None,
+        Some(n) => match &n.val {
+            jsonc::Val::Str(s) if s == "cap" => Some(Indicator::Cap),
+            jsonc::Val::Str(s) if s == "pointer" => Some(Indicator::Pointer),
+            jsonc::Val::Null => None,
+            _ => {
+                warn(diags, n.pos, "indicator must be \"cap\", \"pointer\" or null".into());
+                return Ok(None);
+            }
+        },
+    };
+    let hide = match get("hide_base_indicator") {
+        None => false,
+        Some(n) => match &n.val {
+            jsonc::Val::Bool(b) => *b,
+            _ => {
+                warn(diags, n.pos, "hide_base_indicator expects a boolean".into());
+                return Ok(None);
+            }
+        },
+    };
+    // § 11.4: hide_base_indicator only means something WITH an indicator —
+    // and with a chrome that can actually do the hiding (an opaque recipe
+    // over the widget rect). Anything else is a rejection, never a
+    // silent hole.
+    if hide && indicator.is_none() {
+        warn(diags, km.node.pos, "hide_base_indicator needs an indicator — ignored".into());
+        return Ok(None);
+    }
+    if hide && chrome.is_none() {
+        warn(
+            diags,
+            km.node.pos,
+            "hide_base_indicator needs a chrome (nothing could hide the base) — ignored".into(),
+        );
+        return Ok(None);
+    }
+    Ok(Some(Skin {
+        chrome,
+        indicator,
+        hide_base_indicator: hide,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// The read-only view-model (§ 11.3) — POD, capped, no names/paths/handles.
+// ---------------------------------------------------------------------------
+
+/// Seam context for a skin paint: the widget's own normalized value and
+/// (toggle/led seams) the track state the lamp may bind.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SeamVars {
+    pub norm: f32,
+    pub mute: bool,
+    pub solo: bool,
+    pub rec: bool,
+    pub selected: bool,
+    /// The track color as already painted (unmultiplied RGBA).
+    pub color: [u8; 4],
+}
+
+/// The binding context one element iteration (or skin seam) evaluates
+/// against: the VM, the iteration vars, the resolved anchor points and the
+/// seam vars. READ-ONLY by construction — no `&mut`, no command channel.
+pub struct BindCtx<'a> {
+    pub vm: &'a OverlayVm,
+    /// `for: "edges"` iteration: (src, dst, kind).
+    pub iter: Option<(u16, u16, u8)>,
+    /// Resolved anchor points of this iteration (`$a[0].x` …).
+    pub anchors: [Option<Pos2>; 2],
+    /// The FIRST anchor's resolved track (the `source: "anchor"` text
+    /// label copy rides it; None = no track surface this iteration).
+    pub anchor_track: Option<u16>,
+    /// Skin-seam context (None for overlay elements).
+    pub seam: Option<SeamVars>,
+}
+
+/// One track's snapshot row (§ 11.3 — SAFE fields only). Rects default to
+/// `Rect::NOTHING` = "absent this frame" (the anchor resolver filters it).
+#[derive(Clone, Copy, Debug)]
+pub struct VmTrack {
+    pub idx: u16,
+    /// The track color the base UI ALREADY paints (a read, never a write).
+    pub color: [u8; 4],
+    /// Bitset: bit0 selected, bit1 mute, bit2 solo, bit3 rec_arm.
+    pub flags: u8,
+    /// Fader / gain / pan normalized 0..1, derived through the SAME
+    /// helpers the dB readouts use.
+    pub fader: f32,
+    pub gain: f32,
+    pub pan: f32,
+    /// Painted rects (column/head/fader/gain/pan/strip).
+    pub column: Rect,
+    pub head: Rect,
+    pub fader_r: Rect,
+    pub gain_r: Rect,
+    pub pan_r: Rect,
+    pub strip_r: Rect,
+}
+
+impl Default for VmTrack {
+    fn default() -> Self {
+        Self {
+            idx: 0,
+            color: [0, 0, 0, 0],
+            flags: 0,
+            fader: 0.0,
+            gain: 0.0,
+            pan: 0.0,
+            column: Rect::NOTHING,
+            head: Rect::NOTHING,
+            fader_r: Rect::NOTHING,
+            gain_r: Rect::NOTHING,
+            pan_r: Rect::NOTHING,
+            strip_r: Rect::NOTHING,
+        }
+    }
+}
+
+impl VmTrack {
+    pub const F_SELECTED: u8 = 1;
+    pub const F_MUTE: u8 = 2;
+    pub const F_SOLO: u8 = 4;
+    pub const F_REC: u8 = 8;
+
+    pub fn selected(self) -> bool {
+        self.flags & Self::F_SELECTED != 0
+    }
+    pub fn mute(self) -> bool {
+        self.flags & Self::F_MUTE != 0
+    }
+    pub fn solo(self) -> bool {
+        self.flags & Self::F_SOLO != 0
+    }
+    pub fn rec_arm(self) -> bool {
+        self.flags & Self::F_REC != 0
+    }
+}
+
+/// Edge kinds (§ 11.3): master-bound route, track-level sidechain, (slot
+/// edges are deferred — the per-track slot-count getter does not exist in
+/// v1; recorded as a § 11.3 amendment).
+pub const EDGE_KIND_MASTER: u8 = 0;
+pub const EDGE_KIND_SC: u8 = 1;
+pub const EDGE_KIND_SLOT: u8 = 2;
+
+/// One topology edge — INDICES ONLY, never names (§ 11.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmEdge {
+    pub src: u16,
+    pub dst: u16,
+    pub kind: u8,
+}
+
+/// One recorded painted param row (§ 11.3). v1: host rows carry no track
+/// index (`track == u16::MAX`) — param_row's callers are FX editors, which
+/// are not track-scoped (master chains exist); kind: 0 = slider, 1 = picker
+/// (param_row draws those two; knob/toggle/meter row kinds do not exist in
+/// v1 param painting — recorded as a § 11.3 amendment).
+#[derive(Clone, Copy, Debug)]
+pub struct VmParam {
+    pub track: u16,
+    pub kind: u8,
+    pub norm: f32,
+    pub rect: Rect,
+}
+
+/// The master section's published state (§ 11.3): level/peak normalized
+/// 0..1 off the SAME published meter state the meter bars paint, fader
+/// 0..1.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VmMaster {
+    pub level: f32,
+    pub peak: f32,
+    pub fader: f32,
+}
+
+/// The once-per-frame snapshot. Every field POD; caps enforced at build.
+#[derive(Clone, Debug, Default)]
+pub struct OverlayVm {
+    pub tracks: Vec<VmTrack>,
+    pub edges: Vec<VmEdge>,
+    pub params: Vec<VmParam>,
+    pub master: VmMaster,
+    /// Bumped once per build — the "built once per frame" pin asserts it.
+    pub gen: u64,
+}
+
+/// One track's six recorded rects (the builder input, § 11.2).
+#[derive(Clone, Copy, Debug)]
+pub struct TrackRects {
+    pub column: Rect,
+    pub head: Rect,
+    pub fader: Rect,
+    pub gain: Rect,
+    pub pan: Rect,
+    pub strip: Rect,
+}
+
+impl Default for TrackRects {
+    fn default() -> Self {
+        Self {
+            column: Rect::NOTHING,
+            head: Rect::NOTHING,
+            fader: Rect::NOTHING,
+            gain: Rect::NOTHING,
+            pan: Rect::NOTHING,
+            strip: Rect::NOTHING,
+        }
+    }
+}
+
+/// The VM builder input — plain data, no App/Engine references (theme/
+/// stays decoupled; ui.rs collects the inputs).
+pub struct VmInput<'a> {
+    pub n_tracks: usize,
+    /// Per-track color as already painted (unmultiplied RGBA).
+    pub colors: &'a [[u8; 4]],
+    /// Per-track flags (VmTrack::F_* bits).
+    pub flags: &'a [u8],
+    /// Per-track (fader, gain, pan) normalized 0..1.
+    pub norms: &'a [(f32, f32, f32)],
+    /// Per-track recorded rects.
+    pub rects: &'a [TrackRects],
+    /// Per-track sidechain send masks (Engine::sc_send).
+    pub sc: &'a [u128],
+    /// Per-track route destination masks + master flags (Engine::
+    /// track_route / track_route_master — the v186 getters).
+    pub routes: &'a [u128],
+    pub route_master: &'a [bool],
+    pub master: VmMaster,
+}
+
+/// Build the edge list from the REAL routing topology (§ 11.3): SC sends
+/// (src → dst, kind Sc) + master-bound routes (src → EDGE_MASTER, kind
+/// Master). Capped at [`MAX_EDGES`]; `truncated` reports the cap hit (the
+/// caller echoes a warning — never silent).
+pub fn build_edges(input: &VmInput, n: usize) -> (Vec<VmEdge>, bool) {
+    let mut out: Vec<VmEdge> = Vec::new();
+    let mut truncated = false;
+    let n = n.min(crate::audio::MAX_LOOPS);
+    for t in 0..n {
+        // SC sends: every source bit keys track t.
+        let mut m = input.sc.get(t).copied().unwrap_or(0);
+        while m != 0 {
+            let b = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if b < n {
+                if out.len() >= MAX_EDGES {
+                    truncated = true;
+                    break;
+                }
+                out.push(VmEdge { src: b as u16, dst: t as u16, kind: EDGE_KIND_SC });
+            }
+        }
+        if truncated {
+            break;
+        }
+        // Master-bound routes.
+        if input.route_master.get(t).copied().unwrap_or(false) {
+            if out.len() >= MAX_EDGES {
+                truncated = true;
+                break;
+            }
+            out.push(VmEdge { src: t as u16, dst: EDGE_MASTER, kind: EDGE_KIND_MASTER });
+        }
+        // Track→track route edges ride the SC kind family in v1 (the
+        // design's kind set has no Track kind; recorded as an amendment).
+        let mut r = input.routes.get(t).copied().unwrap_or(0);
+        while r != 0 {
+            let b = r.trailing_zeros() as usize;
+            r &= r - 1;
+            if b < n {
+                if out.len() >= MAX_EDGES {
+                    truncated = true;
+                    break;
+                }
+                out.push(VmEdge { src: t as u16, dst: b as u16, kind: EDGE_KIND_MASTER });
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    (out, truncated)
+}
+
+// --- the frame's param-row recorder (fxgui::param_row feeds params[]) ------
+
+thread_local! {
+    static PARAM_ROWS: std::cell::RefCell<Vec<VmParam>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record one painted param row (called by `fxgui::param_row` ONLY while
+/// an overlay/skin theme is active — zero cost otherwise).
+pub fn record_param_row(p: VmParam) {
+    PARAM_ROWS.with(|r| {
+        let mut rows = r.borrow_mut();
+        if rows.len() < MAX_PARAMS {
+            rows.push(p);
+        }
+    });
+}
+
+/// Drain the recorder (the VM build takes the frame's rows).
+pub fn take_param_rows() -> Vec<VmParam> {
+    PARAM_ROWS.with(|r| std::mem::take(&mut *r.borrow_mut()))
+}
+
+// ---------------------------------------------------------------------------
+// Binding evaluation — the EXISTING expression language + the `$vm.*` path
+// resolver (the parser's additive dotted/bracketed paths, v331).
+// ---------------------------------------------------------------------------
+
+/// Resolve one `$path` binding against the context. Paths:
+/// `vm.track[i].<field>`, `vm.edges[k].{src,dst,kind}`,
+/// `vm.master.{level,peak,fader}`, `vm.params[j].{norm,track}`,
+/// `a[i].{x,y}` (resolved anchor points), `src`/`dst`/`kind` (iteration),
+/// `norm`/`mute`/`solo`/`rec`/`selected`/`color` (seam). Anything else is
+/// an error (the element/seam degrades with a diag — never a panic).
+pub fn vm_lookup(name: &str, ctx: &BindCtx) -> Result<expr::Value, String> {
+    let vm = ctx.vm;
+    if let Some(rest) = name.strip_prefix("vm.") {
+        if let Some((idx, tail)) = bracket(rest, "track") {
+            let t = vm
+                .tracks
+                .get(idx)
+                .ok_or_else(|| format!("no track {idx} in the view-model"))?;
+            return track_field(t, tail);
+        }
+        if let Some((idx, tail)) = bracket(rest, "edges") {
+            let e = vm
+                .edges
+                .get(idx)
+                .ok_or_else(|| format!("no edge {idx} in the view-model"))?;
+            return Ok(match tail {
+                "src" => expr::Value::Num(e.src as f64),
+                "dst" => expr::Value::Num(e.dst as f64),
+                "kind" => expr::Value::Num(e.kind as f64),
+                _ => return Err(format!("unknown edge field \"{tail}\"")),
+            });
+        }
+        return match rest {
+            "master.level" => Ok(expr::Value::Num(vm.master.level as f64)),
+            "master.peak" => Ok(expr::Value::Num(vm.master.peak as f64)),
+            "master.fader" => Ok(expr::Value::Num(vm.master.fader as f64)),
+            _ => {
+                if let Some((idx, tail)) = bracket(rest, "params") {
+                    let p = vm
+                        .params
+                        .get(idx)
+                        .ok_or_else(|| format!("no param {idx} in the view-model"))?;
+                    return Ok(match tail {
+                        "norm" => expr::Value::Num(p.norm as f64),
+                        "track" => expr::Value::Num(p.track as f64),
+                        _ => return Err(format!("unknown param field \"{tail}\"")),
+                    });
+                }
+                Err(format!("unknown binding \"${name}\""))
+            }
+        };
+    }
+    if let Some((idx, tail)) = bracket(name, "a") {
+        let p = ctx
+            .anchors
+            .get(idx)
+            .and_then(|o| *o)
+            .ok_or_else(|| format!("anchor {idx} is not resolved this frame"))?;
+            // ^^^ the anchors array holds at most 2 entries.
+        return Ok(match tail {
+            "x" => expr::Value::Num(p.x as f64),
+            "y" => expr::Value::Num(p.y as f64),
+            _ => return Err(format!("unknown anchor field \"{}\"", tail)),
+        });
+    }
+    // Iteration context (for: "edges").
+    if let Some((src, dst, kind)) = ctx.iter {
+        match name {
+            "src" => return Ok(expr::Value::Num(src as f64)),
+            "dst" => return Ok(expr::Value::Num(dst as f64)),
+            "kind" => return Ok(expr::Value::Num(kind as f64)),
+            _ => {}
+        }
+    }
+    // Seam context (skin paints).
+    if let Some(s) = ctx.seam {
+        return match name {
+            "norm" => Ok(expr::Value::Num(s.norm as f64)),
+            "mute" => Ok(expr::Value::Bool(s.mute)),
+            "solo" => Ok(expr::Value::Bool(s.solo)),
+            "rec" => Ok(expr::Value::Bool(s.rec)),
+            "selected" => Ok(expr::Value::Bool(s.selected)),
+            "color" => Ok(expr::Value::Color(s.color)),
+            _ => Err(format!("unknown binding \"${name}\"")),
+        };
+    }
+    Err(format!("unknown binding \"${name}\""))
+}
+
+/// Split `name[i].tail` — the index must be digits; the tail is the rest.
+fn bracket<'a>(name: &'a str, pre: &str) -> Option<(usize, &'a str)> {
+    let rest = name.strip_prefix(pre)?;
+    let rest = rest.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let digits = &rest[..end];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: usize = digits.parse().ok()?;
+    let tail = rest[end + 1..].strip_prefix('.')?;
+    Some((idx, tail))
+}
+
+fn track_field(t: &VmTrack, tail: &str) -> Result<expr::Value, String> {
+    let (field, sub) = match tail.split_once('.') {
+        Some((f, s)) => (f, Some(s)),
+        None => (tail, None),
+    };
+    match field {
+        "idx" => Ok(expr::Value::Num(t.idx as f64)),
+        "color" => Ok(expr::Value::Color(t.color)),
+        "selected" => Ok(expr::Value::Bool(t.selected())),
+        "mute" => Ok(expr::Value::Bool(t.mute())),
+        "solo" => Ok(expr::Value::Bool(t.solo())),
+        "rec_arm" => Ok(expr::Value::Bool(t.rec_arm())),
+        "fader" => Ok(expr::Value::Num(t.fader as f64)),
+        "gain" => Ok(expr::Value::Num(t.gain as f64)),
+        "pan" => Ok(expr::Value::Num(t.pan as f64)),
+        "rect" => {
+            let sub = sub.ok_or_else(|| "rect needs a surface name".to_string())?;
+            let (surface, field) = sub
+                .split_once('.')
+                .ok_or_else(|| format!("rect needs \"<surface>.<field>\", got \"{sub}\""))?;
+            let r = match surface {
+                "column" => t.column,
+                "head" => t.head,
+                "fader" => t.fader_r,
+                "gain" => t.gain_r,
+                "pan" => t.pan_r,
+                "strip" => t.strip_r,
+                _ => return Err(format!("unknown rect \"{surface}\"")),
+            };
+            Ok(match field {
+                "x" => expr::Value::Num(r.min.x as f64),
+                "y" => expr::Value::Num(r.min.y as f64),
+                "w" => expr::Value::Num(r.width() as f64),
+                "h" => expr::Value::Num(r.height() as f64),
+                "cx" => expr::Value::Num(r.center().x as f64),
+                "cy" => expr::Value::Num(r.center().y as f64),
+                _ => return Err(format!("unknown rect field \"{field}\"")),
+            })
+        }
+        _ => Err(format!("unknown track field \"{field}\"")),
+    }
+}
+
+/// Evaluate one expression against the context (the EXISTING evaluator —
+/// same closed function set, same finite guards).
+pub fn eval_ex(ex: &expr::Ex, ctx: &BindCtx) -> Result<expr::Value, String> {
+    expr::eval(ex, &mut |name| vm_lookup(name, ctx))
+}
+
+fn eval_num(ex: &expr::Ex, ctx: &BindCtx) -> Result<f64, String> {
+    match eval_ex(ex, ctx)? {
+        expr::Value::Num(n) => Ok(n),
+        o => Err(format!("needs a number, got {}", o.type_name())),
+    }
+}
+
+fn eval_col(ex: &expr::Ex, ctx: &BindCtx) -> Result<[u8; 4], String> {
+    match eval_ex(ex, ctx)? {
+        expr::Value::Color(c) => Ok(c),
+        o => Err(format!("needs a color, got {}", o.type_name())),
+    }
+}
+
+fn eval_bool(ex: &expr::Ex, ctx: &BindCtx) -> Result<bool, String> {
+    match eval_ex(ex, ctx)? {
+        expr::Value::Bool(b) => Ok(b),
+        o => Err(format!("needs a boolean, got {}", o.type_name())),
+    }
+}
+
+fn col32(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+// ---------------------------------------------------------------------------
+// The paint pass (§ 11.2 layers; § 11.5 clip contract).
+// ---------------------------------------------------------------------------
+
+/// The frame's recorded anchor rects (§ 11.2 registry — ui.rs fills this
+/// from the extended `MixGeom` family + the param-row recorder).
+pub struct AnchorGeom<'a> {
+    pub column: &'a [Rect],
+    pub head: &'a [Rect],
+    pub fader: &'a [Rect],
+    pub gain: &'a [Rect],
+    pub pan: &'a [Rect],
+    pub strip: &'a [Rect],
+    pub master_meter: Rect,
+    pub master_fader: Rect,
+    pub params: &'a [VmParam],
+}
+
+/// One frame's overlay pass input.
+pub struct OverlayFrame<'a> {
+    pub ctx: &'a Context,
+    pub doc: &'a OverlayDoc,
+    pub vm: &'a OverlayVm,
+    pub geom: AnchorGeom<'a>,
+    /// Paint-time label copies for `source: "anchor"` text (track surfaces
+    /// only); None = those prims drop (row-18 shape).
+    pub labels: Option<&'a [String]>,
+    /// Protected rects — an element whose L2 anchor union overlaps one is
+    /// dropped (the conservative v1 form of the clip contract).
+    pub protected: &'a [Rect],
+}
+
+/// What the pass did (the pins assert these counts).
+#[derive(Clone, Debug, Default)]
+pub struct PaintStats {
+    pub drawn: usize,
+    pub dropped: usize,
+    /// The first runtime failure message of the pass (once-per-activation
+    /// status echo material; None = clean).
+    pub first_diag: Option<String>,
+}
+
+/// Row 22: the whole pass under `catch_unwind` — a panic skips the pass
+/// for this frame, the app continues, the error is stated.
+pub fn paint_guarded(frame: &OverlayFrame) -> PaintStats {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paint(frame)));
+    match caught {
+        Ok(s) => s,
+        Err(_) => {
+            eprintln!("slooper: internal error painting overlays");
+            PaintStats {
+                drawn: 0,
+                dropped: 0,
+                first_diag: Some("internal error painting overlays".into()),
+            }
+        }
+    }
+}
+
+/// Row 22 / paint-time degradation bookkeeping: count the drop, keep the
+/// FIRST message (the once-per-activation status echo material).
+fn note_drop(stats: &mut PaintStats, msg: String) {
+    stats.dropped += 1;
+    if stats.first_diag.is_none() {
+        stats.first_diag = Some(msg);
+    }
+}
+
+/// The pass: L1 surface elements, then L2 canvas elements. NEVER calls
+/// request_repaint (v251/v269 laws — the source pin owns that).
+pub fn paint(frame: &OverlayFrame) -> PaintStats {
+    let mut stats = PaintStats::default();
+    // --- L1: surface elements (clipped to the anchor surface rect) -------
+    for el in &frame.doc.elements {
+        if el.layer != Layer::Surface {
+            continue;
+        }
+        paint_element(frame, el, &mut stats);
+    }
+    // --- L2: canvas elements (Foreground layer; clip = anchor union) -----
+    for el in &frame.doc.elements {
+        if el.layer != Layer::Canvas {
+            continue;
+        }
+        paint_element(frame, el, &mut stats);
+    }
+    stats
+}
+
+fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
+    let iterations: Vec<Option<(u16, u16, u8)>> = match el.per {
+        Per::Once => vec![None],
+        Per::Edges => frame
+            .vm
+            .edges
+            .iter()
+            .map(|e| Some((e.src, e.dst, e.kind)))
+            .collect(),
+    };
+    for iter in iterations {
+        let mut ctx = BindCtx {
+            vm: frame.vm,
+            iter,
+            anchors: [None, None],
+            anchor_track: None,
+            seam: None,
+        };
+        // when (visibility)
+        if let Some(w) = &el.when {
+            match eval_bool(w, &ctx) {
+                Ok(true) => {}
+                Ok(false) => continue, // hidden by the theme's own condition
+                Err(e) => {
+                    note_drop(stats, format!("overlay element \"{}\": {e}", el.id));
+                    continue;
+                }
+            }
+        }
+        // anchors → points + the clip rect
+        let mut rects: Vec<Rect> = Vec::new();
+        let mut failed = false;
+        for (i, a) in el.anchors.iter().enumerate() {
+            let track = match &a.track {
+                None => None,
+                Some(AnchorTrack::Lit(t)) => Some(*t),
+                Some(AnchorTrack::Ex(ex)) => match eval_num(ex, &ctx) {
+                    Ok(v) if (0.0..=u16::MAX as f64).contains(&v) => Some(v as u16),
+                    Ok(_) => {
+                        note_drop(
+                            stats,
+                            format!("overlay element \"{}\": anchor track out of range", el.id),
+                        );
+                        failed = true;
+                        break;
+                    }
+                    Err(e) => {
+                        note_drop(stats, format!("overlay element \"{}\": {e}", el.id));
+                        failed = true;
+                        break;
+                    }
+                },
+            };
+            let Some(r) = anchor_rect(&frame.geom, a, track) else {
+                // Row 18: hidden (T2 flag) / scrolled out / absent this
+                // frame — the element drops, the warning rides the stats.
+                note_drop(
+                    stats,
+                    format!("overlay element \"{}\": anchor \"{}\" is hidden", el.id, a.surface),
+                );
+                failed = true;
+                break;
+            };
+            if let Some(p) = ctx.anchors.get_mut(i) {
+                *p = Some(a.point.at(r) + egui::vec2(a.offset.0, a.offset.1));
+            }
+            if i == 0 {
+                ctx.anchor_track = track;
+            }
+            rects.push(r);
+        }
+        if failed {
+            continue;
+        }
+        // Clip: L1 = the first anchor's surface rect; L2 = the union, and
+        // an element whose union overlaps a protected rect is DROPPED
+        // (conservative v1 form of "minus every protected rect").
+        let clip = if el.layer == Layer::Surface {
+            rects[0]
+        } else {
+            let mut u = rects[0];
+            for r in &rects[1..] {
+                u = u.union(*r);
+            }
+            if frame.protected.iter().any(|p| p.intersects(u)) {
+                note_drop(
+                    stats,
+                    format!(
+                        "overlay element \"{}\": anchor union overlaps a protected surface",
+                        el.id
+                    ),
+                );
+                continue;
+            }
+            u
+        };
+        // The layer painter: L1 rides the surface's own layer (panel
+        // surfaces on Background, window surfaces on Middle — the § 11.2
+        // amendment), L2 on Foreground (the dock-ghost precedent).
+        let lid = match el.layer {
+            Layer::Surface => {
+                let window_side = matches!(
+                    el.anchors[0].surface,
+                    "mixer.strip" | "master.meter" | "master.fader" | "param.row"
+                );
+                if window_side {
+                    LayerId::new(Order::Middle, Id::new("slooper-theme-l1"))
+                } else {
+                    LayerId::new(Order::Background, Id::new("slooper-theme-l1"))
+                }
+            }
+            Layer::Canvas => LayerId::new(Order::Foreground, Id::new("slooper-theme-l2")),
+        };
+        let mut p = frame.ctx.layer_painter(lid);
+        p.set_clip_rect(clip);
+        let mut drew_any = false;
+        for prim in &el.prims {
+            if paint_prim(frame, prim, &ctx, &mut p, stats) {
+                drew_any = true;
+            }
+        }
+        if drew_any {
+            stats.drawn += 1;
+        }
+    }
+}
+
+/// The recorded rect of one anchor (None = hidden/absent → row 18).
+fn anchor_rect(g: &AnchorGeom, a: &Anchor, track: Option<u16>) -> Option<Rect> {
+    let ok = |r: &Rect| r.is_finite() && r.width() > 1.0 && r.height() > 1.0;
+    match a.surface {
+        "mixer.column" => g.column.get(track? as usize).filter(|r| ok(r)).copied(),
+        "mixer.head" => g.head.get(track? as usize).filter(|r| ok(r)).copied(),
+        "mixer.fader" => g.fader.get(track? as usize).filter(|r| ok(r)).copied(),
+        "mixer.gain" => g.gain.get(track? as usize).filter(|r| ok(r)).copied(),
+        "mixer.pan" => g.pan.get(track? as usize).filter(|r| ok(r)).copied(),
+        "mixer.strip" => g.strip.get(track? as usize).filter(|r| ok(r)).copied(),
+        "master.meter" => ok(&g.master_meter).then_some(g.master_meter),
+        "master.fader" => ok(&g.master_fader).then_some(g.master_fader),
+        "param.row" => {
+            let t = track? as usize;
+            g.params
+                .iter()
+                .find(|p| p.track as usize == t && ok(&p.rect))
+                .map(|p| p.rect)
+        }
+        _ => None,
+    }
+}
+
+/// Paint one primitive; true when a shape landed. Eval failures degrade
+/// the PRIM (skip + count the drop once per element via the caller).
+fn paint_prim(
+    frame: &OverlayFrame,
+    prim: &Prim,
+    ctx: &BindCtx,
+    p: &mut egui::Painter,
+    stats: &mut PaintStats,
+) -> bool {
+    let n = |ex: &expr::Ex| eval_num(ex, ctx);
+    let c = |ex: &expr::Ex| eval_col(ex, ctx).map(col32);
+    match prim {
+        Prim::Rect { x, y, w, h, radius, fill, stroke_w, stroke } => {
+            let (Ok(x), Ok(y), Ok(w), Ok(h)) = (n(x), n(y), n(w), n(h)) else { return false };
+            if !(w > 0.0 && h > 0.0) || !x.is_finite() || !y.is_finite() {
+                return false;
+            }
+            let Ok(fill) = c(fill) else { return false };
+            let r = Rect::from_min_size(Pos2::new(x as f32, y as f32), Vec2::new(w as f32, h as f32));
+            p.add(Shape::rect_filled(r, CornerRadius::same(radius.clamp(0.0, 127.0) as u8), fill));
+            if let Some(s) = stroke {
+                if *stroke_w > 0.0 {
+                    if let Ok(sc) = c(s) {
+                        p.add(Shape::rect_stroke(
+                            r,
+                            CornerRadius::same(radius.clamp(0.0, 127.0) as u8),
+                            Stroke::new(*stroke_w, sc),
+                            egui::StrokeKind::Inside,
+                        ));
+                    }
+                }
+            }
+            true
+        }
+        Prim::Line { x0, y0, x1, y1, width, color } => {
+            let (Ok(a), Ok(b), Ok(cc), Ok(d), Ok(col)) =
+                (n(x0), n(y0), n(x1), n(y1), c(color))
+            else {
+                return false;
+            };
+            if ![a, b, cc, d].iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            p.add(Shape::line_segment(
+                [Pos2::new(a as f32, b as f32), Pos2::new(cc as f32, d as f32)],
+                Stroke::new(*width, col),
+            ));
+            true
+        }
+        Prim::Circle { cx, cy, r, fill, stroke_w, stroke } => {
+            let (Ok(x), Ok(y), Ok(rr)) = (n(cx), n(cy), n(r)) else { return false };
+            if rr <= 0.0 || !rr.is_finite() || !x.is_finite() || !y.is_finite() {
+                return false;
+            }
+            let center = Pos2::new(x as f32, y as f32);
+            let mut drew = false;
+            if let Some(f) = fill {
+                if let Ok(fc) = c(f) {
+                    p.add(Shape::circle_filled(center, rr as f32, fc));
+                    drew = true;
+                }
+            }
+            if let Some(s) = stroke {
+                if *stroke_w > 0.0 {
+                    if let Ok(sc) = c(s) {
+                        p.add(Shape::circle_stroke(center, rr as f32, Stroke::new(*stroke_w, sc)));
+                        drew = true;
+                    }
+                }
+            }
+            drew
+        }
+        Prim::Arc { cx, cy, r, a0, a1, width, color } => {
+            let (Ok(x), Ok(y), Ok(rr), Ok(col)) = (n(cx), n(cy), n(r), c(color)) else { return false };
+            if rr <= 0.0 || !rr.is_finite() || !x.is_finite() || !y.is_finite() {
+                return false;
+            }
+            let pts = arc_points(Pos2::new(x as f32, y as f32), rr as f32, *a0, *a1);
+            if pts.len() < 2 {
+                return false;
+            }
+            p.add(Shape::line(pts, Stroke::new(*width, col)));
+            true
+        }
+        Prim::Bezier { x0, y0, cx0, cy0, cx1, cy1, x1, y1, width, color } => {
+            let vals = (n(x0), n(y0), n(cx0), n(cy0), n(cx1), n(cy1), n(x1), n(y1), c(color));
+            let (Ok(a), Ok(b), Ok(cx0v), Ok(cy0v), Ok(cx1v), Ok(cy1v), Ok(d), Ok(e), Ok(col)) = vals
+            else {
+                return false;
+            };
+            let pts = cubic_points(
+                Pos2::new(a as f32, b as f32),
+                Pos2::new(cx0v as f32, cy0v as f32),
+                Pos2::new(cx1v as f32, cy1v as f32),
+                Pos2::new(d as f32, e as f32),
+            );
+            p.add(Shape::line(pts, Stroke::new(*width, col)));
+            true
+        }
+        Prim::Polyline { pts, width, color, closed } => {
+            let Ok(col) = c(color) else { return false };
+            let mut out: Vec<Pos2> = Vec::with_capacity(pts.len() + 1);
+            for (px, py) in pts {
+                let (Ok(x), Ok(y)) = (n(px), n(py)) else { return false };
+                if !x.is_finite() || !y.is_finite() {
+                    return false;
+                }
+                out.push(Pos2::new(x as f32, y as f32));
+            }
+            if *closed && out.len() >= 2 {
+                out.push(out[0]);
+            }
+            if out.len() < 2 {
+                return false;
+            }
+            p.add(Shape::line(out, Stroke::new(*width, col)));
+            true
+        }
+        Prim::Text { x, y, source, text, size, color } => {
+            let (Ok(px), Ok(py), Ok(col)) = (n(x), n(y), c(color)) else { return false };
+            let content: &str = match source {
+                TextSource::Literal => text.as_str(),
+                TextSource::Anchor => {
+                    // Paint-time label copy (§ 11.3 label rule): the track
+                    // surfaces only in v1; names NEVER enter the VM.
+                    let Some(track) = ctx.anchor_track else { return false };
+                    let Some(labels) = frame.labels else { return false };
+                    match labels.get(track as usize) {
+                        Some(s) if !s.trim().is_empty() => s.as_str(),
+                        _ => return false,
+                    }
+                }
+            };
+            let fid = egui::FontId::proportional(*size);
+            let galley = p.layout_no_wrap(content.to_owned(), fid, col);
+            p.galley(Pos2::new(px as f32, py as f32), galley, col);
+            true
+        }
+        Prim::Image { x, y, w, h, src, fit } => {
+            let (Ok(px), Ok(py), Ok(pw), Ok(ph)) = (n(x), n(y), n(w), n(h)) else { return false };
+            if !(pw > 1.0 && ph > 1.0) || !px.is_finite() || !py.is_finite() {
+                return false;
+            }
+            let r = Rect::from_min_size(Pos2::new(px as f32, py as f32), Vec2::new(pw as f32, ph as f32));
+            match load_asset(frame.ctx, src) {
+                Some(tex) => {
+                    let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                    match fit {
+                        Fit::Stretch => {
+                            p.image(tex, r, full_uv, Color32::WHITE);
+                        }
+                        Fit::Fit => {
+                            // Letterbox inside r (the image's own aspect is
+                            // unknown here — the cache stores it).
+                            if let Some((iw, ih)) = asset_size(src) {
+                                let s = (r.width() / iw as f32).min(r.height() / ih as f32);
+                                let sz = Vec2::new(iw as f32 * s, ih as f32 * s);
+                                let rr = Rect::from_center_size(r.center(), sz);
+                                p.image(tex, rr, full_uv, Color32::WHITE);
+                            }
+                        }
+                        Fit::Tile => {
+                            // Bounded tiling (≤ 64 draws) — a hostile tiny
+                            // image must not buy an unbounded draw loop.
+                            if let Some((iw, ih)) = asset_size(src) {
+                                let mut drawn = 0;
+                                let mut yy = r.min.y;
+                                while yy < r.max.y && drawn < 64 {
+                                    let mut xx = r.min.x;
+                                    while xx < r.max.x && drawn < 64 {
+                                        let cell = Rect::from_min_size(
+                                            Pos2::new(xx, yy),
+                                            Vec2::new(iw as f32, ih as f32),
+                                        )
+                                        .intersect(r);
+                                        if cell.width() > 1.0 && cell.height() > 1.0 {
+                                            let uv = Rect::from_min_max(
+                                                Pos2::ZERO,
+                                                Pos2::new(
+                                                    (cell.width() / iw as f32).min(1.0),
+                                                    (cell.height() / ih as f32).min(1.0),
+                                                ),
+                                            );
+                                            p.image(tex, cell, uv, Color32::WHITE);
+                                            drawn += 1;
+                                        }
+                                        xx += iw as f32;
+                                    }
+                                    yy += ih as f32;
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+                None => {
+                    // Row 20: decode failure / missing / oversize → flat
+                    // fill + diagnostic (never a silent hole).
+                    p.add(Shape::rect_filled(r, CornerRadius::ZERO, Color32::DARK_GRAY));
+                    note_drop(stats, format!("overlay image \"{src}\": decode failed — flat fill"));
+                    false
+                }
+            }
+        }
+    }
+}
+
+fn arc_points(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
+    let steps = ((a1 - a0).abs() / 360.0 * CURVE_SUBDIV as f32 * 4.0).ceil() as usize;
+    let steps = steps.clamp(2, 128);
+    (0..=steps)
+        .map(|i| {
+            let a = (a0 + (a1 - a0) * i as f32 / steps as f32).to_radians();
+            Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r)
+        })
+        .collect()
+}
+
+/// The cubic's tessellated polyline ([`CURVE_SUBDIV`] steps — the spike's
+/// cable path, § 11.9).
+fn cubic_points(a: Pos2, c0: Pos2, c1: Pos2, b: Pos2) -> Vec<Pos2> {
+    (0..=CURVE_SUBDIV)
+        .map(|i| {
+            let t = i as f32 / CURVE_SUBDIV as f32;
+            let u = 1.0 - t;
+            Pos2::new(
+                u * u * u * a.x + 3.0 * u * u * t * c0.x + 3.0 * u * t * t * c1.x + t * t * t * b.x,
+                u * u * u * a.y + 3.0 * u * u * t * c0.y + 3.0 * u * t * t * c1.y + t * t * t * b.y,
+            )
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Assets (§ 11.5): PNG-only, theme-scoped folder, capped reads, decode
+// failure → flat fill (row 20). The cache is per (theme id, name).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct AssetEntry {
+    tex: Option<egui::TextureId>,
+    size: (u32, u32),
+    bytes: u64,
+}
+
+thread_local! {
+    static ASSETS: RwLock<HashMap<(String, String), AssetEntry>> =
+        RwLock::new(HashMap::new());
+    /// Per-theme decoded-byte budget (§ 11.5: ≤ 4 MiB TOTAL PER THEME).
+    static ASSET_BUDGETS: RwLock<HashMap<String, u64>> = RwLock::new(HashMap::new());
+}
+
+/// The active theme's asset, decoded + uploaded once (None = missing /
+/// oversize / decode failure — the caller flat-fills, row 20).
+fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
+    let theme = crate::theme::active_id()?;
+    // Defense in depth: the resolver validated the name; re-check before
+    // ANY path touches the fs (chained single-component joins — W14 law).
+    if !valid_image_name(name) {
+        return None;
+    }
+    if let Some(e) = ASSETS
+        .with(|a| a.read().ok()?.get(&(theme.clone(), name.to_string())).cloned())
+    {
+        return e.tex;
+    }
+    let dir = crate::theme::default_dir().join(&theme).join(name);
+    let entry = match std::fs::metadata(&dir) {
+        Ok(md) if md.is_file() && md.len() <= MAX_IMAGE_BYTES => {
+            match std::fs::File::open(&dir) {
+                Ok(mut f) => {
+                    use std::io::Read;
+                    let mut buf: Vec<u8> = Vec::new();
+                    if f.by_ref().take(MAX_IMAGE_BYTES + 1).read_to_end(&mut buf).is_ok()
+                        && buf.len() as u64 <= MAX_IMAGE_BYTES
+                    {
+                        decode_asset(ctx, &theme, name, &buf)
+                    } else {
+                        AssetEntry { tex: None, size: (0, 0), bytes: 0 }
+                    }
+                }
+                Err(_) => AssetEntry { tex: None, size: (0, 0), bytes: 0 },
+            }
+        }
+        _ => AssetEntry { tex: None, size: (0, 0), bytes: 0 },
+    };
+    if entry.tex.is_some() {
+        ASSET_BUDGETS.with(|b| {
+            let mut b = b.write().unwrap_or_else(|p| p.into_inner());
+            *b.entry(theme.clone()).or_insert(0) += entry.bytes;
+        });
+    }
+    ASSETS.with(|a| {
+        let mut a = a.write().unwrap_or_else(|p| p.into_inner());
+        a.insert((theme, name.to_string()), entry.clone());
+    });
+    entry.tex
+}
+
+fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntry {
+    let reader = image::ImageReader::new(std::io::Cursor::new(buf)).with_guessed_format();
+    let Ok(reader) = reader else {
+        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+    };
+    // PNG only (§ 11.5); dimensions capped BEFORE the decode work.
+    if !matches!(reader.format(), Some(image::ImageFormat::Png)) {
+        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+    }
+    let Ok((w, h)) = reader.into_dimensions() else {
+        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+    };
+    if w == 0 || h == 0 || w > MAX_IMAGE_PX || h > MAX_IMAGE_PX {
+        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+    }
+    // The combined per-theme budget (row 20 shape on overflow).
+    let used = ASSET_BUDGETS
+        .with(|b| b.read().ok()?.get(theme).copied())
+        .unwrap_or(0);
+    if used + buf.len() as u64 > MAX_THEME_IMAGE_BYTES {
+        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+    }
+    let Ok(img) = image::load_from_memory_with_format(buf, image::ImageFormat::Png) else {
+        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+    };
+    let rgba = img.to_rgba8();
+    let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+    // The texture name is THEME-scoped: two themes may carry different
+    // images under the same asset name.
+    let handle = ctx.load_texture(
+        format!("slooper-theme-{theme}-{name}"),
+        color,
+        egui::TextureOptions::LINEAR,
+    );
+    AssetEntry {
+        tex: Some(handle.id()),
+        size: (w, h),
+        bytes: buf.len() as u64,
+    }
+}
+
+fn asset_size(name: &str) -> Option<(u32, u32)> {
+    let theme = crate::theme::active_id()?;
+    ASSETS
+        .with(|a| a.read().ok()?.get(&(theme, name.to_string())).map(|e| e.size))
+        .filter(|s| s.0 > 0 && s.1 > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Skin seams (L0, § 11.4) — the law-6 renderers consult these at their own
+// paint seam. Paint-only: the seam allocates NO response; the base widget
+// keeps hit-test, ranges, hover text, keyboard and value computation.
+// ---------------------------------------------------------------------------
+
+/// True when the active theme has a skin for `kind` (the renderer uses it
+/// to decide whether its own in-rect text needs the re-paint path).
+pub fn skin_active(kind: &str) -> bool {
+    crate::theme::active_skins().map(|d| d.get(kind).is_some()).unwrap_or(false)
+}
+
+/// Paint the active skin for `kind` over `rect` (clipped to it). `vars`
+/// carries the seam context ($norm / $mute / …); `vertical` orients the
+/// cap; `order` is the HOST surface's layer (a central-panel widget paints
+/// its skin on Background, a window widget on Middle). Returns true when
+/// a skin painted.
+pub fn skin_paint(
+    ctx: &Context,
+    kind: &str,
+    rect: Rect,
+    vertical: bool,
+    vars: &SeamVars,
+    order: Order,
+) -> bool {
+    let Some(doc) = crate::theme::active_skins() else { return false };
+    let Some(skin) = doc.get(kind) else { return false };
+    let empty = OverlayVm::default();
+    let ctxb = BindCtx {
+        vm: &empty,
+        iter: None,
+        anchors: [None, None],
+        anchor_track: None,
+        seam: Some(*vars),
+    };
+    let lid = LayerId::new(order, Id::new("slooper-theme-skin"));
+    let mut p = ctx.layer_painter(lid);
+    p.set_clip_rect(rect);
+    // chrome
+    if let Some(chrome) = &skin.chrome {
+        match chrome {
+            Chrome::Vector { fill, stroke, width, radius } => {
+                if let Ok(fc) = eval_col(fill, &ctxb) {
+                    p.add(Shape::rect_filled(
+                        rect,
+                        CornerRadius::same((*radius).clamp(0.0, 32.0) as u8),
+                        col32(fc),
+                    ));
+                }
+                if let (Some(s), true) = (stroke, *width > 0.0) {
+                    if let Ok(sc) = eval_col(s, &ctxb) {
+                        p.add(Shape::rect_stroke(
+                            rect,
+                            CornerRadius::same((*radius).clamp(0.0, 32.0) as u8),
+                            Stroke::new(*width, col32(sc)),
+                            egui::StrokeKind::Inside,
+                        ));
+                    }
+                }
+            }
+            Chrome::Image { src, fit } => {
+                if let Some(tex) = load_asset(ctx, src) {
+                    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                    match fit {
+                        Fit::Stretch => {
+                            p.image(tex, rect, uv, Color32::WHITE);
+                        }
+                        Fit::Fit => {
+                            if let Some((iw, ih)) = asset_size(src) {
+                                let s = (rect.width() / iw as f32).min(rect.height() / ih as f32);
+                                let rr = Rect::from_center_size(rect.center(), Vec2::new(iw as f32 * s, ih as f32 * s));
+                                p.image(tex, rr, uv, Color32::WHITE);
+                            }
+                        }
+                        Fit::Tile => {
+                            if let Some((iw, ih)) = asset_size(src) {
+                                let mut drawn = 0;
+                                let mut yy = rect.min.y;
+                                while yy < rect.max.y && drawn < 64 {
+                                    let mut xx = rect.min.x;
+                                    while xx < rect.max.x && drawn < 64 {
+                                        let cell = Rect::from_min_size(
+                                            Pos2::new(xx, yy),
+                                            Vec2::new(iw as f32, ih as f32),
+                                        )
+                                        .intersect(rect);
+                                        if cell.width() > 1.0 && cell.height() > 1.0 {
+                                            p.image(tex, cell, uv, Color32::WHITE);
+                                            drawn += 1;
+                                        }
+                                        xx += iw as f32;
+                                    }
+                                    yy += ih as f32;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Row 20: flat fill, never a silent hole.
+                    p.add(Shape::rect_filled(rect, CornerRadius::ZERO, Color32::DARK_GRAY));
+                }
+            }
+        }
+    }
+    // indicator — from the SAME normalized value the base widget uses.
+    if let Some(ind) = skin.indicator {
+        let norm = vars.norm.clamp(0.0, 1.0);
+        let accent = crate::kit::active_palette().accent;
+        match ind {
+            Indicator::Cap => {
+                let cap = if vertical {
+                    let h = (rect.height() - 8.0).max(2.0);
+                    let y = rect.max.y - 4.0 - norm * h;
+                    Rect::from_center_size(
+                        Pos2::new(rect.center().x, y),
+                        Vec2::new((rect.width() * 0.8).max(6.0), 7.0),
+                    )
+                } else {
+                    let w = (rect.width() - 8.0).max(2.0);
+                    let x = rect.min.x + 4.0 + norm * w;
+                    Rect::from_center_size(
+                        Pos2::new(x, rect.center().y),
+                        Vec2::new(7.0, (rect.height() * 0.8).max(6.0)),
+                    )
+                };
+                p.add(Shape::rect_filled(cap, CornerRadius::same(2), accent));
+            }
+            Indicator::Pointer => {
+                // Knob pointer: a 270° sweep from 7:30 to 4:30 (the
+                // console idiom); the angle is the engine's, from the
+                // base widget's own normalized value.
+                let a = (-135.0 + norm * 270.0).to_radians();
+                let c = rect.center();
+                let r = rect.width().min(rect.height()) * 0.38;
+                let tip = Pos2::new(c.x + a.sin() * r, c.y - a.cos() * r);
+                p.add(Shape::line_segment([c, tip], Stroke::new(2.0, accent)));
+            }
+        }
+    }
+    true
+}
+
+/// Re-paint a widget's in-rect label over a painted skin, centered (the
+/// § 11.2 L0 intent — text is never covered by the skin's chrome).
+pub fn skin_text(ctx: &Context, order: Order, rect: Rect, text: &str, size: f32, color: Color32) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let lid = LayerId::new(order, Id::new("slooper-theme-skin-text"));
+    let p = ctx.layer_painter(lid);
+    let fid = egui::FontId::proportional(size);
+    let galley = p.layout_no_wrap(text.to_owned(), fid, color);
+    let pos = Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0);
+    p.galley(pos, galley, color);
+}

@@ -188,9 +188,51 @@ impl Parser<'_> {
         }
         if c == b'$' {
             self.i += 1;
-            let n = self.ident();
+            let mut n = self.ident();
             if n.is_empty() {
                 return Err("`$` needs a variable name".to_string().into());
+            }
+            // v331 (T4, additive): a variable REFERENCE may carry dotted /
+            // bracketed path segments — `$vm.track[3].fader`, `$vm.edges[k]`
+            // view-model bindings (design § 11.10 item 3). A plain `$name`
+            // (no dot/bracket) parses EXACTLY as before, so every theme file
+            // that resolved pre-T4 resolves identically; the segments are
+            // resolved by the caller's variable callback at eval time (the
+            // theme module answers `$vm.*` paths, vars keep plain names).
+            loop {
+                match self.s.get(self.i) {
+                    Some(&b'.') => {
+                        self.i += 1;
+                        let seg = self.ident();
+                        if seg.is_empty() {
+                            return Err(format!("bad variable path `${n}` — expected a name after `.`").into());
+                        }
+                        n.push('.');
+                        n.push_str(&seg);
+                    }
+                    Some(&b'[') => {
+                        self.i += 1;
+                        let st = self.i;
+                        while self.s.get(self.i).is_some_and(|b| b.is_ascii_digit()) {
+                            self.i += 1;
+                        }
+                        let digits = &self.s[st..self.i];
+                        if digits.is_empty() {
+                            return Err(format!("bad variable path `${n}` — `[` needs an index").into());
+                        }
+                        if digits.len() > 5 {
+                            return Err(format!("bad variable path `${n}` — index over 5 digits").into());
+                        }
+                        if self.s.get(self.i) != Some(&b']') {
+                            return Err(format!("bad variable path `${n}` — missing `]`").into());
+                        }
+                        self.i += 1;
+                        n.push('[');
+                        n.push_str(std::str::from_utf8(digits).unwrap_or("0"));
+                        n.push(']');
+                    }
+                    _ => break,
+                }
             }
             return Ok(Ex::Var(n));
         }
@@ -436,6 +478,67 @@ mod tests {
         match parse(&deep, &mut b) {
             Err(ExprErr::Msg(m)) => assert!(m.contains("deeper"), "{m}"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// v331 (T4, additive): dotted/bracketed variable paths parse into ONE
+    /// Var carrying the full path (the caller's resolver answers them); a
+    /// plain `$name` is unchanged, and malformed paths are messages.
+    #[test]
+    fn v331_expr_var_paths_parse() {
+        fn paths_of(src: &str) -> Vec<String> {
+            let mut seen: Vec<String> = Vec::new();
+            let mut budget = 4096usize;
+            if let Ok(ex) = parse(src, &mut budget) {
+                let _ = eval(&ex, &mut |n| {
+                    seen.push(n.to_string());
+                    Err(format!("unknown variable ${n}"))
+                });
+            }
+            seen
+        }
+        assert_eq!(paths_of("$vm.track[3].fader"), vec!["vm.track[3].fader".to_string()]);
+        assert_eq!(paths_of("$vm.edges[0].src"), vec!["vm.edges[0].src".to_string()]);
+        // Plain names keep the exact old behavior.
+        assert_eq!(paths_of("$x"), vec!["x".to_string()]);
+        // Two vars in one expression: eval short-circuits on the first
+        // unknown, so collect them STRUCTURALLY from the parsed tree.
+        fn vars_of(src: &str) -> Vec<String> {
+            fn walk(ex: &Ex, out: &mut Vec<String>) {
+                match ex {
+                    Ex::Var(n) => out.push(n.clone()),
+                    Ex::Call(_, args) => args.iter().for_each(|a| walk(a, out)),
+                    Ex::Bin(_, a, b) => {
+                        walk(a, out);
+                        walk(b, out);
+                    }
+                    Ex::Neg(a) => walk(a, out),
+                    _ => {}
+                }
+            }
+            let mut budget = 4096usize;
+            let ex = parse(src, &mut budget).expect("parses");
+            let mut out = Vec::new();
+            walk(&ex, &mut out);
+            out
+        }
+        assert_eq!(
+            vars_of("$a + $b[2]"),
+            vec!["a".to_string(), "b[2]".to_string()]
+        );
+        // Malformed paths are error messages, never panics.
+        for (src, needle) in [
+            ("$a.", "after `.`"),
+            ("$a[", "needs an index"),
+            ("$a[1", "missing `]`"),
+            ("$a[123456]", "over 5 digits"),
+            ("$a..b", "after `.`"),
+        ] {
+            let mut budget = 4096usize;
+            match parse(src, &mut budget) {
+                Err(ExprErr::Msg(m)) => assert!(m.contains(needle), "{src}: {m}"),
+                other => panic!("{src} should not parse: {other:?}"),
+            }
         }
     }
 }

@@ -184,6 +184,11 @@ src/            application source (Rust 2021 edition)
                   contract: themes/theme_schema.jsonc. `kit::Palette` +
                   `Palette::BUILTIN` (built FROM the consts) is the overlay
                   base — painters read `kit::active_palette()` (THEME-3).
+                  THEME-7 (v331) adds the T4 custom-element layer: declarative
+                  `overlay` primitives + `skins` recipes (src/theme/overlay.rs —
+                  resolver, view-model snapshot, paint pass under catch_unwind,
+                  theme-scoped PNG assets); anchors bind live recorded rects
+                  (MixGeom), the pass is paint-tier (never request_repaint).
                   THEME-4 bundles the `minimal` theme; THEME-5 is the author
                   guide docs/THEMING.md (pin: v315_theming_guide_*).
   presetbar.rs    v77 ONE preset/persistence bar shared by the five preset
