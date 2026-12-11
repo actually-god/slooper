@@ -1251,6 +1251,10 @@ pub struct ActiveTheme {
     /// v327 (card t_ef7c20a4): the `layout.scale_interactables` opt-in —
     /// true restores the pre-v327 proportional mixer geometry.
     pub scale_interactables: bool,
+    /// v330 (card t_61687f01): the `tint.track_alpha` explicit whole-track
+    /// wash — None (built-in + pre-v330 themes) lets the built-in per-(base,
+    /// surface) constants in ui.rs rule.
+    pub track_tint_alpha: Option<f64>,
 }
 
 thread_local! {
@@ -1313,6 +1317,23 @@ pub fn scale_interactables() -> bool {
             .as_ref()
             .map(|t| t.scale_interactables)
             .unwrap_or(false)
+    })
+}
+
+/// v330 (card t_61687f01): the active theme's `tint.track_alpha` explicit
+/// whole-track wash. `None` — the built-in base pair AND every pre-v330
+/// theme — lets the built-in per-(base, surface) constants in ui.rs rule;
+/// a theme that supplies it (the bundled minimal theme does, quieter) owns
+/// the wash for every tinted surface. Absent/invalid → `None` (the
+/// validate-fall-back contract: a non-number is a resolve-time WARNING, the
+/// token never lands in [`Resolved::tokens`]). The ONE reader the painter
+/// consumes — no theme-id branch anywhere in ui.rs (the v307 law).
+pub fn track_tint_alpha() -> Option<f32> {
+    ACTIVE_THEME.with(|a| {
+        a.borrow()
+            .as_ref()
+            .and_then(|t| t.track_tint_alpha)
+            .map(|v| v as f32)
     })
 }
 
@@ -1397,6 +1418,12 @@ impl ThemeState {
                         theme.tokens.get("layout.scale_interactables"),
                         Some(TokenValue::Bool(true))
                     ),
+                    // v330: the track-tint wash rides the same map; a
+                    // non-number never lands (resolve-time warning).
+                    track_tint_alpha: match theme.tokens.get("tint.track_alpha") {
+                        Some(TokenValue::Num(v)) => Some(*v),
+                        _ => None,
+                    },
                 }));
                 self.applied = Some(id.to_string());
                 None
