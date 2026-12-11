@@ -23,6 +23,7 @@
 //     "visuals": { … },          // VISUALS TOKENS below
 //     "spacing": { … },          // SPACING TOKENS below
 //     "text":    { … },          // TEXT TOKENS below
+//     "layout":  { … },          // LAYOUT TOKENS below
 //     "animation_time": s,       // top-level (0–0.5 s)
 //     "surfaces": { … },         // SURFACE FLAGS below
 //     "suggest": { "windows": { … } }  // window suggestions (explicit apply)
@@ -158,6 +159,23 @@
     // text.mono_scale  0.9–1.05 ×  — the monospace style only   the v30 alignment law)
     "scale": 1.0,
     "mono_scale": 1.0
+  },
+
+  // ---------------------------------------------------------------------
+  // LAYOUT TOKENS (v327) — behavior flags, not paint. One token today:
+  // layout.scale_interactables (bool). The v327 FIXED-INTERACTABLES law
+  // keeps every mixer control a CONSTANT size at a CONSTANT position:
+  // resizing a track (or the mixer dock / mix page) grows only the blank
+  // space below/after the controls. `true` (theme opt-in) restores the
+  // pre-v327 proportional law — strip rows, mix-page faders and slider
+  // widths scale with their container again.
+  // ---------------------------------------------------------------------
+  "layout": {
+    // layout.scale_interactables (bool)   default false
+    //   false — controls fixed, blank flexes (built-in + minimal law)
+    //   true  — proportional scaling (the pre-v327 behavior)
+    // example: "scale_interactables": true
+    "scale_interactables": false
   },
 
   // animation_time (top level, 0–0.5 s): egui fade-in time. 0 disables it.
