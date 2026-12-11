@@ -26509,7 +26509,7 @@ impl App {
                 // identity for the registry (the kit maps both to the
                 // same shift+wheel hint).
                 if matches!(
-                    effective_view(mixer_edge_class(&app), &app.mixer_view),
+                    effective_view(mixer_edge_class(app), &app.mixer_view),
                     MixerView::Columns
                 ) {
                     crate::kit::ModSurface::MixPage
@@ -72903,8 +72903,8 @@ mod tests {
         // never fails a link on a side dock.
         for follow in [true, false] {
             assert_eq!(effective_link(MixerEdgeClass::Side, follow), follow);
-            assert_eq!(effective_link(MixerEdgeClass::TopBottom, follow), false);
-            assert_eq!(effective_link(MixerEdgeClass::Float, follow), false);
+            assert!(!effective_link(MixerEdgeClass::TopBottom, follow));
+            assert!(!effective_link(MixerEdgeClass::Float, follow));
         }
     }
 
@@ -73049,9 +73049,7 @@ mod tests {
         assert!(app.mixer_follow_tracks, "stored default ON");
         assert!(!mixer_independent(&app), "side dock + stored ON = linked");
         assert!(
-            galley_centers(&mut app, &ctx, "link: main GUI", true)
-                .first()
-                .is_some(),
+            !galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
             "the chip shows the linked label on a side dock"
         );
         // Move to BOTTOM: effective link OFF (the grid law does not apply).
@@ -73076,9 +73074,7 @@ mod tests {
         v335_hover_mixer(&mut app, &ctx, 4);
         assert!(!mixer_independent(&app), "side dock again = linked (remembered)");
         assert!(
-            galley_centers(&mut app, &ctx, "link: main GUI", true)
-                .first()
-                .is_some(),
+            !galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
             "the linked label returns on a side dock"
         );
         // Stored OFF stays off on BOTH placements.
