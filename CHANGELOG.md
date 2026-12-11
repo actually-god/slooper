@@ -366,6 +366,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Master spectrum: the keep-peaks toggle is now visible and labelled.**
+  The **keep peaks** checkbox and a one-click **clear** button ride the
+  spectrum's top config row (next to the points / line switch, flow
+  layout). The old bare "pk" glyph in the MASTER OUT volume column
+  painted as unframed text while off and read as a label — the source of
+  the "no toggle for displaying permanent peak" report. **clear** wipes
+  the held peak readings WITHOUT disarming keep-peaks (the old contract
+  only cleared by toggling the mode off); the hover copy states the
+  permanent (infinite) max-hold semantics.
 - **The master spectrum now resolves the low end for real.** The
   analyser's CAPTURE changed from one linear FFT to a bank of
   octave-band FFTs whose resolution follows the display grid: the low
