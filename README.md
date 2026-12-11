@@ -77,8 +77,8 @@ and a Linux tarball.
   sends a track to MASTER, other tracks, several at once or nowhere, and a
   listen-only **SC** popup that keys effects and hosted plugins from other
   tracks. The master channel has its own effect chain, peak/RMS/LUFS meters
-  and an inspectable spectrum (hold-click readout, peak hold); full-page MIX
-  console on `F9`.
+  and an inspectable spectrum (hold-click readout, peak hold); the mixer
+  window flips between strip and column layouts on `F9`.
 - **Dock everything** — panels dock to any edge, float, or tab-group; named
   layout templates and a `Ctrl+K` command palette.
 - **Projects** — the whole session (tracks, clips, FX chains, synths,
