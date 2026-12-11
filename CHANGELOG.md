@@ -649,6 +649,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The default piano no longer jumps octaves above D6.** Every key above
+  D6 sounded about four and a half octaves sharper than played — a
+  recording-extraction defect, not your MIDI: the built-in piano's top
+  recorded zone (the samples covering everything above D6) carried a
+  wrong "natural pitch" stamp, because the soundfont build tool's pitch
+  scan topped out at 2400 Hz — below that zone's real 3262 Hz fundamental
+  — and measured background noise instead. The scan now covers the full
+  keyboard, the top zone's stamp is corrected, and the build tool now
+  refuses to ship any sample whose measured pitch disagrees with the
+  soundfont's own root key by more than two octaves. Keys at or below D6
+  are untouched.
 - **LINE-mode spectrum trace: batched renderer.** With every MASTER OUT
   analysis tool engaged (peak hold + hold-click readout + LINE draw
   mode) the display cadence degraded — the LINE trace redrew its curve

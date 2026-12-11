@@ -46,7 +46,13 @@ PRESET_INSTRUMENT = 41
 # samples' stored natural pitch by N cents. Values were measured by
 # rendering every key through slooper's own player and comparing against
 # equal temperament (all other samples land within ±4 cents).
-CALIBRATION_CENTS = {4: -12.0, 8: -60.5}
+# v332: the old {8: -60.5} entry is GONE — it calibrated the bogus
+# -2043.8-cent measurement of the top-zone sample (the 2400 Hz candidate
+# cap made measure_cents lock onto a ~138 Hz noise component; the true
+# fundamental is 3262 Hz = +3467.9 cents). With the fixed range the
+# spectral estimate needs no s8 calibration (re-verified end-to-end by
+# the v332 piano pitch pins).
+CALIBRATION_CENTS = {4: -12.0}
 
 
 def chunks(buf, p, end):
@@ -103,7 +109,16 @@ def measure_cents(pcm, sr):
 
     ks = np.arange(1, 11)
     w = 1.0 / ks
-    cand = np.arange(24.0, 2400.0, 0.5)
+    # v332 (card t_a4500f4a): the candidate ceiling must cover the FULL
+    # keyboard. The old 2400 Hz cap sat BELOW the top-zone sample's true
+    # 3262 Hz fundamental (TimGM6mb root key 104), so the harmonic comb
+    # locked onto a -36 dB noise component near 138 Hz and stored
+    # -2043.8 cents; the player then transposed every note >= 87 about
+    # 4.6 octaves sharp (the user-visible "jumps octaves above D6").
+    # Bound 0.45*sr capped at 8 kHz: beyond that every candidate's
+    # harmonics clip against Nyquist, and no piano sample lives above C9.
+    fmax = min(0.45 * sr, 8000.0)
+    cand = np.arange(24.0, fmax, 0.5)
     idx = np.clip((np.outer(cand, ks) / binhz).round().astype(int), 0, len(logX) - 1)
     sc = (logX[idx] * w).sum(axis=1)
     f0 = float(cand[int(np.argmax(sc))])
@@ -225,6 +240,27 @@ def main():
         midi = 69 + c / 100
         cents.append(int(round(c)))
         print(f"sample {len(cents)-1}: sr {sr} natural midi {midi:6.1f} ({int(round(c)):+6d} cents rel A4)")
+
+    # v332 sanity gate (card t_a4500f4a): every sample's MEASURED natural
+    # pitch must sit within two octaves of the nominal root key(s) the
+    # soundfont itself assigns to the zones using it. This is what the s8
+    # failure looked like from the inside: measured -2043.8 cents vs root
+    # key 104 (+3500 cents nominal) — a comb locked onto noise, not a real
+    # multisample offset. The gate refuses to ship such a blob; the shipped
+    # artifact is additionally pinned by v332_piano_blob_top_zone_pitch_is_root_honest.
+    roots_by_sample: dict = {}
+    for z in zones:
+        roots_by_sample.setdefault(z["sample"], set()).add(z["root"])
+    for i, c in enumerate(cents):
+        for root in sorted(roots_by_sample.get(i, ())):
+            nominal = (root - 69) * 100.0
+            if abs(c - nominal) > 2400.0:
+                sys.exit(
+                    f"sample {i}: measured natural pitch {c:+d} cents "
+                    f"(midi {69 + c / 100:.1f}) is more than two octaves "
+                    f"from root key {root} (nominal {nominal:+.0f} cents) "
+                    f"— measurement failure, refusing to build"
+                )
 
     blob = bytearray()
     blob += b"SLPZ"
