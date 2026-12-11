@@ -670,7 +670,13 @@ impl BendMirror {
         if msg[2] & 0x80 != 0 {
             // v167 curve arm (see the law on the struct).
             let st = crate::audio::curve_wire_st(msg);
-            let need = st.abs().ceil().clamp(1.0, 24.0) as u8;
+            // v333 (card t_497ae33c): QUANTUM-AWARE ceil — curve_wire_st
+            // decodes the 0.004 st wire quantum in f32, which lands 1 ULP
+            // above integer semitones (a +7 st curve reads 7.0000005); a
+            // bare ceil() then announced 8 st for a 7 st curve. Half the
+            // wire quantum (0.002) absorbs the ULP without letting a
+            // genuinely deeper value (n + 0.004) under-announce.
+            let need = (st.abs() - 0.002).max(0.0).ceil().clamp(1.0, 24.0) as u8;
             let cur = self.range.load(Ordering::Relaxed);
             let r = cur.max(need);
             let mut widened = false;
@@ -693,7 +699,19 @@ impl BendMirror {
             {
                 return;
             }
-            if widened || self.seen == u8::MAX || self.announced & bit == 0 {
+            // v333 (card t_497ae33c): the announce fires ONCE per channel
+            // per range epoch — the `announced` mask IS that tracker (cold
+            // at a fresh entry, re-armed by every widen and by adopt's
+            // range-change reset). The old `seen == u8::MAX` term re-burst
+            // on EVERY event of the first block after each plugin load: a
+            // dense drawn curve (~1 event per moving sample, v167 law)
+            // multiplied 7× and overflowed the per-block event pool (CLAP
+            // EV_POOL_CAP) and the pending queue — the drops ate the curve
+            // bends themselves ("pitch bend MIDI commands aren't being
+            // sent to plugins"). The first bend of each channel in the
+            // epoch still carries its burst (mask cold), so the plugin
+            // always learns the range BEFORE its first bent note.
+            if widened || self.announced & bit == 0 {
                 self.announced &= !bit; // stale currency — re-arm
                 for b in rpn0_burst(msg[0] & 0x0F, r) {
                     if !push(b) {
@@ -711,7 +729,10 @@ impl BendMirror {
         // bug) — but it still records `last_wheel` so the curve arm's dedup
         // sees the value the plugin actually holds on this channel.
         let r = self.range.load(Ordering::Relaxed);
-        if self.seen == u8::MAX || self.announced & bit == 0 {
+        // v333 (card t_497ae33c): same once-per-epoch law as the curve arm
+        // — the old `seen == u8::MAX` term re-burst on every live-wheel
+        // message of the first block after a load (same flood class).
+        if self.announced & bit == 0 {
             for b in rpn0_burst(msg[0] & 0x0F, r) {
                 if !push(b) {
                     break;
@@ -9311,8 +9332,10 @@ mod tests {
     fn v242_bend_mirror_roll_announce_once() {
         let mut bm = BendMirror::new(Arc::new(AtomicU8::new(2)));
         let mut got: Vec<[u8; 3]> = Vec::new();
-        // Pre-first-block (seen == u8::MAX): EVERY bend re-announces — the
-        // old condition gated on `seen == MAX ||` as well as the mask.
+        // Pre-first-block (seen == u8::MAX): the channel's FIRST bend
+        // carries the announce (the mask is cold). v333 (card t_497ae33c):
+        // later same-epoch bends do NOT re-burst — the old `seen == MAX ||`
+        // term re-announced EVERY event and flooded the per-block pool.
         bm.apply([0xE0, 0x40, 0x41], |q| {
             got.push(q);
             true
@@ -9600,6 +9623,129 @@ mod tests {
         push(&mut bm, roll, &mut got);
         push(&mut bm, roll, &mut got);
         assert_eq!(got.len(), before + 9, "live wheel keeps every message");
+    }
+
+    /// v333 (card t_497ae33c): the fresh-epoch announce law — while the
+    /// range is unadopted (`seen == u8::MAX`), a channel's FIRST bend
+    /// carries the RPN0 burst and later same-epoch bends on that channel
+    /// do NOT re-burst. The retired `seen == u8::MAX` term re-announced
+    /// EVERY event of the first block after each plugin load: a dense
+    /// drawn curve (~1 event per moving sample, v167 law) multiplied 7×
+    /// and overflowed the per-block event pool (CLAP EV_POOL_CAP 2048) —
+    /// the drops ate the curve bends themselves ("pitch bend MIDI
+    /// commands aren't being sent to plugins"). Post-adopt, widen and
+    /// range-change re-arm semantics are unchanged (the v242 pins own
+    /// those). RED pre-fix on every count below (7× the pushes).
+    #[test]
+    fn v333_fresh_epoch_bursts_once_per_channel() {
+        let mut bm = BendMirror::new(Arc::new(AtomicU8::new(2)));
+        let mut got: Vec<[u8; 3]> = Vec::new();
+        // Curve arm: 10 events on ch0, all before any adopt. +1 st is
+        // under the range 2 — no widen may fire (the pin owns the announce
+        // law, not the widen law).
+        let wire = crate::audio::curve_wire(0, 1.0);
+        for _ in 0..10 {
+            bm.apply(wire, |q| {
+                got.push(q);
+                true
+            });
+        }
+        assert_eq!(got.len(), 6 + 10, "one RPN0 burst for the epoch, then bend-only");
+        assert_eq!(&got[..6], &rpn0_burst(0, 2)[..]);
+        assert!(
+            got[6..].iter().all(|m| m[0] & 0xF0 == 0xE0),
+            "everything after the burst is the bend itself"
+        );
+        // A SECOND channel in the same epoch carries its OWN burst.
+        got.clear();
+        let wire1 = crate::audio::curve_wire(1, 1.0);
+        for _ in 0..3 {
+            bm.apply(wire1, |q| {
+                got.push(q);
+                true
+            });
+        }
+        assert_eq!(got.len(), 6 + 3, "ch1 announces once, then bend-only");
+        assert_eq!(&got[..6], &rpn0_burst(1, 2)[..]);
+        // Roll arm, fresh channel ch3: first bend bursts, repeats do not
+        // — and every message still passes (the roll arm never dedups).
+        got.clear();
+        let roll3 = [0xE3u8, 0x40, 0x41];
+        bm.apply(roll3, |q| {
+            got.push(q);
+            true
+        });
+        bm.apply(roll3, |q| {
+            got.push(q);
+            true
+        });
+        assert_eq!(got.len(), 6 + 2, "roll arm: one burst per epoch per channel");
+        assert_eq!(&got[..6], &rpn0_burst(3, 2)[..]);
+    }
+
+    /// v333 (card t_497ae33c): the widen law is quantum-aware —
+    /// `curve_wire_st` decodes the 0.004 st wire quantum in f32, landing
+    /// 1 ULP above integer semitones (a +7 st curve reads 7.0000005); a
+    /// bare `ceil()` then announced 8 st for a 7 st curve (the repro's
+    /// RPN0-msb=8 observation). Half the quantum (0.002) absorbs the ULP;
+    /// a genuinely deeper value (n + 0.004) still widens to n+1.
+    /// RED pre-fix on the first assert (8 != 7).
+    #[test]
+    fn v333_curve_widen_no_ulp_overshoot() {
+        let range = Arc::new(AtomicU8::new(2));
+        let mut bm = BendMirror::new(range.clone());
+        bm.adopt(|_| true);
+        // Exactly +7 st on the wire: raw 9942 = 8192 + 1750 quanta
+        // (d1 = 9942 & 0x7F = 86, d2 = (9942 >> 7) | 0x80 = 205).
+        bm.apply([0xE0, 86, 205], |_| true);
+        assert_eq!(
+            range.load(Ordering::Relaxed),
+            7,
+            "+7.000 st announces EXACTLY 7 (the f32 ULP is absorbed)"
+        );
+        // One quantum deeper (raw 9943): genuinely beyond 7 st -> 8.
+        bm.apply([0xE0, 87, 205], |_| true);
+        assert_eq!(
+            range.load(Ordering::Relaxed),
+            8,
+            "n + 0.004 st still widens to n+1"
+        );
+    }
+
+    /// v333 (card t_497ae33c): host-level flood law on a real VST2 entry —
+    /// 64 curve events in ONE block on a fresh instance announce ONCE per
+    /// channel (the w6 fixture counts CC6 arrivals — one per RPN0 burst:
+    /// probe 9000). Pre-fix the `seen == MAX` term re-burst per event:
+    /// 64 feed bursts + the eager ch0 adopt burst = 65 CC6s; post-fix:
+    /// the feed announce + the adopt announce = 2. The bends themselves
+    /// all arrive (probe 9003), the range never spurious-widens (probe
+    /// 9001), nothing drops.
+    #[test]
+    fn v333_fresh_instance_curve_block_announces_once() {
+        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
+        let dir = w6_temp_dir("v333burst");
+        let fixture = dir.join(file);
+        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let load = open(&fixture, VstKind::V2, 48_000, None)
+            .unwrap_or_else(|e| panic!("{file} opens: {e}"));
+        let e = &load.entry;
+        e.set_bend_range(2);
+        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        assert_eq!(rt.v2_probe(9000), 0, "fresh instance has seen no CC6 yet");
+        let inp = vec![0.0f32; VST_BLOCK];
+        let mut outp = vec![0.0f32; VST_BLOCK];
+        // 64 curve events on ch0, +1 st each (under the track range).
+        let wire = crate::audio::curve_wire(0, 1.0);
+        let evs: Vec<(usize, [u8; 3])> = (0..64).map(|i| (8 + i as usize, wire)).collect();
+        e.process_with_midi(&inp, &mut outp, &evs);
+        assert_eq!(
+            rt.v2_probe(9000),
+            2,
+            "feed announce + eager ch0 adopt announce — ONCE per channel per epoch (pre-fix: 65)"
+        );
+        assert_eq!(rt.v2_probe(9001), 2, "range stays the track value — nothing spurious");
+        assert_ne!(rt.v2_probe(9003), 0, "the curve bends reached the plugin");
+        assert_eq!(e.midi_drops(), 0, "the block never overflows");
     }
 
     // ---- plugin-own bend-range cell detection ----
