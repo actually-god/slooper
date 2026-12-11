@@ -57,7 +57,7 @@ pub const BUNDLED: &[(&str, &str)] = &[
 /// `v12_seed_stale_stamp_updates_despite_version_skew`), so it lives only
 /// for the tests that assert the shipped scripts stay stamped.
 #[cfg(test)]
-const BUNDLED_VERSION: &str = "9";
+const BUNDLED_VERSION: &str = "10";
 
 /// Default synths folder (overridable with `SLOOPER_SYNTHS_DIR` for tests).
 pub fn default_dir() -> PathBuf {
@@ -1711,6 +1711,267 @@ mod tests {
             "damper must stop the note, tail peak {quiet}"
         );
         inst.all_off();
+    }
+
+    // ---- v332 (card t_a4500f4a): the default piano must sound EVERY key
+    // at its PLAYED pitch. User report: "Above D6, the default piano synth
+    // suddenly jumps multiple octaves up incorrectly." The shipped blob's
+    // top-zone sample (notes 87..127) carried a bogus natural pitch
+    // (-2104 cents vs the true +3468) because tools/build_piano.py's
+    // candidate scan capped at 2400 Hz — below that sample's 3262 Hz
+    // fundamental — so its harmonic comb locked onto a -36 dB noise
+    // component near 138 Hz. The player's rate law then transposed every
+    // affected note ~4.6 octaves sharp. These pins render through the
+    // REAL player and demand output pitch == played pitch across the
+    // boundary, plus a blob-integrity gate on the shipped artifact.
+
+    /// Rectangular-window Goertzel |X(f)|² over `x[a..b]` via the
+    /// two-pole recurrence (O(1) state per sample — the pins scan hundreds
+    /// of candidates; the transcendental `tone_power` above is too slow).
+    fn v332_tone_power(x: &[f32], sr: f64, a: usize, b: usize, f: f64) -> f64 {
+        let w = std::f64::consts::TAU * f / sr;
+        let cw = w.cos();
+        let coeff = 2.0 * cw;
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for s in x.iter().take(b).skip(a) {
+            let s0 = *s as f64 + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        let re = s1 - s2 * cw;
+        let im = s2 * w.sin();
+        re * re + im * im
+    }
+
+    /// Incoherent band power: SUM of |X(f')|² over the ±0.6 % stretch band
+    /// around `f` (stiff-string partial tolerance, same band as the v08
+    /// pin's `line_power`). Powers, NOT a max: rectangular-window Goertzel
+    /// phases cancel destructively between the close partials of a
+    /// resampled piano, which made a max-based estimator read phantom
+    /// peaks ~10 cents off the real line (found while tuning this pin —
+    /// the player was never at fault).
+    fn v332_band_power(x: &[f32], sr: f64, a: usize, b: usize, f: f64) -> f64 {
+        let mut s = 0.0;
+        for k in -3..=3 {
+            s += v332_tone_power(x, sr, a, b, f * (1.0 + 0.002 * k as f64));
+        }
+        s
+    }
+
+    /// Dominant line within ±1 % of `f_target`: the strongest incoherent
+    /// band power on a 200-step grid. Returns (cents rel A4, band power).
+    fn v332_dominant_cents(x: &[f32], sr: f64, a: usize, b: usize, f_target: f64) -> (f64, f64) {
+        let lo = f_target * 0.99;
+        let hi = f_target * 1.01;
+        let step = (hi - lo) / 200.0;
+        let mut best_f = lo;
+        let mut best_s = 0.0f64;
+        let mut f = lo;
+        for _ in 0..=200 {
+            let s = v332_band_power(x, sr, a, b, f);
+            if s > best_s {
+                best_s = s;
+                best_f = f;
+            }
+            f += step;
+        }
+        (1200.0 * (best_f / 440.0).log2(), best_s)
+    }
+
+    /// Strongest center-frequency line ANYWHERE in [45 Hz, 0.48·sr] outside
+    /// the target band — the presence denominator. A correct render has its
+    /// fundamental dominating the spectrum (post-fix target/floor ratios
+    /// measured 6.7..18209 on the player twin); the v332 bug's aliased
+    /// output put ~0.2 at the target band and inverted the dominance
+    /// (ratios 0.0-0.2), which is what makes this pin RED pre-fix even
+    /// though the noise-floor argmax happens to land near the target.
+    fn v332_floor_power(x: &[f32], sr: f64, a: usize, b: usize, f_target: f64) -> f64 {
+        let mut floor = 0.0f64;
+        let hi = 0.48 * sr;
+        let mut f = 45.0f64;
+        while f <= hi {
+            if !(f_target * 0.98..=f_target * 1.02).contains(&f) {
+                let s = v332_tone_power(x, sr, a, b, f);
+                if s > floor {
+                    floor = s;
+                }
+            }
+            f *= 1.01;
+        }
+        floor
+    }
+
+    #[test]
+    fn v332_piano_plays_every_key_at_the_played_pitch() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        // Default shipping tuning (12-EDO, root C4): guards against
+        // cross-test atomic drift (the suite is single-threaded).
+        crate::tune::set(12, 60);
+        let reg = test_registry("v332piano");
+        let inst = reg
+            .create_instance("piano", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("piano instance — errors: {:?}", reg.errors()));
+        let desc = reg.desc("piano").unwrap().clone();
+        let mut p = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            p[k] = pd.default;
+        }
+        let sr = 48_000.0f64;
+        // 57/61: at/below-D6 controls (their samples were always honest);
+        // 86 = the boundary note itself (D6, last key of the pre-fix-
+        // correct zone); 87 = the first broken key; 91/103 mid-top; 108
+        // the recorded top; 127 the top-zone "extends past its hi" case.
+        for note in [57u8, 61, 86, 87, 91, 103, 108, 127] {
+            inst.all_off();
+            inst.note_on(0, note, 110);
+            let n = (0.30 * sr) as usize;
+            let mut out = vec![0.0f32; n];
+            let mut at = 0usize;
+            while at < n {
+                let end = (at + 1024).min(n);
+                let mut blk = vec![0.0f32; end - at];
+                unsafe { inst.process_into(&mut blk, &p) };
+                out[at..end].copy_from_slice(&blk);
+                at = end;
+            }
+            inst.note_off(0, note);
+            let a = (0.04 * sr) as usize;
+            let b = (0.22 * sr) as usize;
+            let rms = (a..b)
+                .map(|i| out[i] as f64 * out[i] as f64)
+                .sum::<f64>()
+                / (b - a) as f64;
+            assert!(rms > 1e-6, "note {note}: piano must make sound (rms {rms})");
+            let target = (note as f64 - 69.0) * 100.0;
+            let f_target = 440.0f64 * 2f64.powf(target / 1200.0);
+            let (est, score) = v332_dominant_cents(&out, sr, a, b, f_target);
+            let floor = v332_floor_power(&out, sr, a, b, f_target);
+            eprintln!(
+                "v332 note {note}: target {target:.0}c dom {est:.1}c err {:.1}c ratio {:.1}",
+                est - target,
+                score / floor.max(1e-30)
+            );
+            assert!(
+                (est - target).abs() <= 10.0,
+                "note {note}: output pitch {est:.1} cents is off the played pitch \
+                 {target:.0} cents by {:.1} cents",
+                est - target
+            );
+            assert!(
+                score >= 3.0 * floor,
+                "note {note}: no dominant line at the played pitch (band {score:.3e} \
+                 vs floor {floor:.3e}) — the v332 bug aliased every note >= 87 \
+                 multiple octaves off"
+            );
+        }
+        inst.all_off();
+    }
+
+    /// Minimal base64 decoder (test-side twin of the script's own; the
+    /// crate carries no base64 dep).
+    fn v332_b64_decode(s: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(s.len() * 3 / 4 + 3);
+        let mut buf: u32 = 0;
+        let mut bits = 0u32;
+        for c in s.bytes() {
+            let v = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
+            };
+            buf = (buf << 6) | v as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn v332_piano_blob_top_zone_pitch_is_root_honest() {
+        // Mirror of tools/build_piano.py's v332 sanity gate on the SHIPPED
+        // artifact (BUNDLED embeds synths/piano.rs): every sample's stored
+        // natural pitch must sit within two octaves of the root key(s) the
+        // soundfont assigns to its zones. Pre-fix this is RED for the
+        // top-zone sample: stored -2104 cents vs root 104 (+3500 nominal)
+        // — and the player sounded every note >= 87 ~4.6 octaves sharp.
+        // Also pins the zone-table contract the player relies on:
+        // contiguous coverage from key 0 to the recorded top.
+        let src = BUNDLED
+            .iter()
+            .find(|(n, _)| *n == "piano.rs")
+            .expect("piano bundled")
+            .1;
+        let b64 = src
+            .split_once("BLOB_B64: &str = \"")
+            .and_then(|(_, r)| r.split_once('"'))
+            .expect("BLOB_B64 literal")
+            .0;
+        let blob = v332_b64_decode(b64);
+        assert_eq!(&blob[0..4], b"SLPZ", "SLPZ magic");
+        let rd32 = |i: usize| u32::from_le_bytes(blob[i..i + 4].try_into().unwrap());
+        let rd16 = |i: usize| u16::from_le_bytes(blob[i..i + 2].try_into().unwrap());
+        let (ver, nz, ns) = (rd32(4), rd32(8) as usize, rd32(12) as usize);
+        assert_eq!(ver, 2, "SLPZ version");
+        assert!(blob.len() >= 16 + nz * 24 + ns * 16, "blob size");
+        // zones at 16, 24 B each: lo=b[0] hi=b[1] sample=u16@2 root=b[4];
+        // sample table after: off=u32 len=u32 cents=i32@8 (+ sr side table).
+        let zbase = 16usize;
+        let sbase = zbase + nz * 24;
+        let mut prev_hi: Option<u8> = None;
+        let mut top_hi = 0u8;
+        for i in 0..nz {
+            let p = zbase + i * 24;
+            let lo = blob[p];
+            let hi = blob[p + 1];
+            let samp = rd16(p + 2) as usize;
+            let root = blob[p + 4];
+            assert!(samp < ns, "zone {i} sample {samp} < ns {ns}");
+            match prev_hi {
+                Some(ph) => assert_eq!(lo, ph.wrapping_add(1), "zone {i} contiguous (lo {lo} after hi {ph})"),
+                None => assert_eq!(lo, 0, "first zone starts at 0"),
+            }
+            prev_hi = Some(hi);
+            top_hi = hi;
+            let cents = i32::from_le_bytes(
+                blob[sbase + samp * 12 + 8..sbase + samp * 12 + 12]
+                    .try_into()
+                    .unwrap(),
+            );
+            let nominal = (root as i32 - 69) * 100;
+            assert!(
+                (cents - nominal).abs() <= 2400,
+                "zone {i} (notes {lo}..{hi}, root {root}): sample {samp} cents {cents} is \
+                 more than two octaves from nominal {nominal} — the v332 measurement bug"
+            );
+        }
+        assert!(top_hi >= 108, "recorded coverage reaches the top (hi {top_hi})");
+        // The regression story in one needle: the sample covering note 87
+        // (the first key above D6) must carry a natural pitch in the top
+        // register — the v332 bug stored -2104 cents (B2) for it.
+        let z87 = (0..nz)
+            .find(|&i| {
+                let p = zbase + i * 24;
+                blob[p] <= 87 && 87 <= blob[p + 1]
+            })
+            .expect("a zone covers note 87");
+        let samp87 = rd16(zbase + z87 * 24 + 2) as usize;
+        let cents87 = i32::from_le_bytes(
+            blob[sbase + samp87 * 12 + 8..sbase + samp87 * 12 + 12]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(
+            cents87 > 0,
+            "the above-D6 sample's natural pitch must sit above A4 (got {cents87} cents)"
+        );
     }
 
     #[test]
