@@ -180,7 +180,15 @@ fn v331_overlay_backcompat_identical() {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
     let golden = [
-        ("minimal", "ca90d73e60b0978f68fec92f20330d5e8baebca809fa9d2503b2a605f7394364"),
+        // minimal RE-CAPTURED post-v330-merge (law 10 retarget): the ONLY
+        // delta vs the pre-T4 capture is v330's `tint.track_alpha` token
+        // (card t_61687f01 — the bundled minimal theme supplies 0.05, its
+        // own pin v330_minimal_theme_supplies_the_wash owns that contract).
+        // Differential proof of T4 neutrality: this pin was GREEN on the
+        // pre-merge v331 tree (quick2 2212/0) and the merge's only resolution
+        // change is v330's token map entry; `hello` (no tint block) still
+        // matches its pre-T4 golden byte-for-byte below.
+        ("minimal", "677b4eea701777a63e8fa74dc9f0e2335b29d7e929e9b0430ce16dbd797016aa"),
         ("hello", "550b4747c1731021fdfd376c05ce18952c1bd8c4141320c32769bb86e2d7629d"),
     ];
     for (id, src) in [
