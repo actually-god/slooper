@@ -55986,6 +55986,105 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// AC4: a skin changes NOTHING observable about the base widget —
+    /// the recorded hit rect is identical, the same drag lands the fader
+    /// on the same value with and without the skin, and the seam's paint
+    /// is purely additive (the census in the fader region grows, never
+    /// loses, pixels).
+    #[test]
+    fn v331_skin_values_identical() {
+        const OVERLAY_NO_SKIN: &str = r##"{
+  "slooper-theme": 1,
+  "name": "V331 NoSkin",
+  "overlay": { "elements": [
+    { "id": "cap", "layer": "surface",
+      "anchors": [ { "surface": "mixer.fader", "track": 0 } ],
+      "primitives": [ { "kind": "rect", "x": "=$a[0].x", "y": "=$a[0].y",
+                        "w": 18, "h": 4, "fill": "#ff0000" } ] } ] }
+}"##;
+        const OVERLAY_WITH_SKIN: &str = r##"{
+  "slooper-theme": 1,
+  "name": "V331 Skin",
+  "overlay": { "elements": [
+    { "id": "cap", "layer": "surface",
+      "anchors": [ { "surface": "mixer.fader", "track": 0 } ],
+      "primitives": [ { "kind": "rect", "x": "=$a[0].x", "y": "=$a[0].y",
+                        "w": 18, "h": 4, "fill": "#ff0000" } ] } ] },
+  "skins": { "fader": { "chrome": { "fill": "#2a2c33" },
+                        "indicator": "cap", "hide_base_indicator": true } }
+}"##;
+
+        /// One sandboxed measurement: (recorded fader rect, value after
+        /// the same drag, census of the fader region).
+        fn measure(tag: &str, theme: &str) -> (egui::Rect, u8, Vec<u32>) {
+            let dir = std::env::temp_dir().join(format!("sp-v331skin-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("skin.theme.jsonc"), theme).unwrap();
+            let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+            std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+
+            let mut app = headless_app(&format!("v331skin{tag}"));
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            clear_canvas(&mut app);
+            app.ui_theme = "skin".to_string();
+            app.mix_tab = true;
+            app.show_mixer = true;
+            app.mixer_scroll_linked = true;
+            let _ = v331_overlay_frame(&mut app, &ctx);
+            let rect = app.mix_geom.fader.first().copied().unwrap_or(egui::Rect::NOTHING);
+            assert!(rect.width() > 0.0, "the fader must be recorded");
+            // The SAME drag in both runs.
+            let mid = rect.center();
+            let up = egui::pos2(mid.x, mid.y - 40.0);
+            frame(
+                &mut app,
+                &ctx,
+                vec![btn(mid, egui::PointerButton::Primary, true)],
+            );
+            frame(
+                &mut app,
+                &ctx,
+                vec![moved(up), btn(up, egui::PointerButton::Primary, false)],
+            );
+            let vol = app.trk_vol[0];
+            let census = frame_color_census(&mut app, &ctx, rect.expand(6.0));
+
+            match saved {
+                Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+                None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+            }
+            crate::kit::set_active_palette(None);
+            crate::theme::set_active_theme(None);
+            let _ = std::fs::remove_dir_all(&dir);
+            (rect, vol, census)
+        }
+
+        let (rect_a, vol_a, cen_a) = measure("a", OVERLAY_NO_SKIN);
+        let (rect_b, vol_b, cen_b) = measure("b", OVERLAY_WITH_SKIN);
+
+        assert_eq!(rect_a, rect_b, "the skin must not move the hit rect");
+        assert_eq!(vol_a, vol_b, "the skin must not change the value");
+        assert!(
+            vol_a != 0 || vol_b != 0,
+            "the drag must actually move the fader (a no-op pin proves nothing)"
+        );
+        // The seam is ACTIVE: the with-skin census carries pixels the
+        // no-skin one does not (additive paint, never a loss).
+        let lost: Vec<u32> = cen_a.iter().filter(|c| !cen_b.contains(c)).copied().collect();
+        assert!(
+            lost.is_empty(),
+            "the skin must never REMOVE base pixels: lost {lost:?}"
+        );
+        assert!(
+            cen_b.len() > cen_a.len(),
+            "the skin must add pixels (the seam painted): {} vs {}",
+            cen_a.len(),
+            cen_b.len()
+        );
+    }
+
     /// v251/v269 paint-tier law: the overlay pass NEVER requests a repaint
     /// (a source pin owns it — active lines only, concat-split needles so
     /// this pin cannot pass vacuously off its own literals).
