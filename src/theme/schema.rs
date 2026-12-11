@@ -203,6 +203,14 @@ pub const TOP_KEYS: &[&str] = &[
     // v327 (card t_ef7c20a4, ABI-minor additive): the layout-behavior block
     // (one Bool token today: layout.scale_interactables).
     "layout",
+    // v331 T4 (card t_943c0c14, ABI-minor additive): the custom-element
+    // layer — `overlay` (bounded drawing primitives anchored to named
+    // surfaces) + `skins` (paint recipes for the control family). Absent =
+    // today's behavior bit for bit; an older build warns
+    // `unknown key "overlay"` / `unknown key "skins"` and loads (design
+    // § 11.6 — additive keys, NO ABI bump).
+    "overlay",
+    "skins",
 ];
 
 /// The value blocks whose members are looked up in [`TOKENS`].
