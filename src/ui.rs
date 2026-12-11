@@ -33729,16 +33729,48 @@ fn paint_trace_line(
     bezier_curve(p, rect, colpk, 1.0, |_a, _b| crate::kit::SPEC_TRACE, y_of);
 }
 
+/// v329 (card t_b8e71eeb): Bézier samples per curve segment — the
+/// interior subdivisions of each cubic in the batched renderer. FIXED
+/// (not adaptive like epaint's per-shape flattening) so the batched
+/// mesh layout is a compile-time constant the law pins extract
+/// against; 8 keeps the sampled polyline sub-pixel even at the
+/// sharpest spectrum spike.
+const BEZIER_SUBDIV: usize = 8;
+
 /// v163: stroke one Catmull-Rom-smooth curve through `vals` (uniformly
 /// spaced cells across `rect`, value = dBFS via `y_of`). For the segment
 /// Pi..Pi+1 the Bézier control points are Pi + (Pi+1−Pi−1)/6 and
 /// Pi+1 − (Pi+2−Pi)/6 (endpoint tangents clamp by duplicating the end
-/// point) — C1-continuous by construction, so consecutive cubic shapes
-/// chain into ONE curve. Colour per segment from `color_at` (the average
-/// dB of the segment's endpoints — the trace gradient stays the shared
-/// [`spec_color`] rule). Allocation-free: pure per-segment f32 math, each
-/// shape pushed straight into the painter (pinned by
-/// `v163_paint_path_never_allocates`).
+/// point) — C1-continuous by construction. Colour per segment from
+/// `color_at` (the average dB of the segment's endpoints — the trace
+/// gradient stays the shared [`spec_color`] rule).
+///
+/// v329 (card t_b8e71eeb): BATCHED — the v328 audit measured this loop
+/// pushing ONE `Shape::CubicBezier` per cell pair (1023/curve, 2046/
+/// frame in LINE mode, a third when hold rides), each flattened and
+/// stroke-tessellated separately under the llvmpipe CPU path: +5-6
+/// ms/frame over POINTS. The curve is now ONE `Shape::Mesh`: the SAME
+/// control points, the SAME cubic sampled at [`BEZIER_SUBDIV`] steps,
+/// every sample expanded into a stroke cross-section (±width/2
+/// perpendicular to the local tangent) carrying the segment's colour,
+/// cross-sections stitched into one index buffer. The mapping law is
+/// untouched: knots ride the uniform cell grid and the curve passes
+/// THROUGH every cell center. The chain stays unbroken: segment i's
+/// final sample IS segment i+1's first (the C1 construction makes the
+/// end tangents identical, so the cross-sections meet edge-to-edge
+/// with no wedge). The two curve ENDS are butt caps instead of the old
+/// stroke's round caps — sub-pixel at these widths and inside the
+/// panel clip at both extremes.
+///
+/// Mesh layout (the law pins extract against it — `v329_*`): per
+/// segment, samples s=0..=`BEZIER_SUBDIV` emit TWO consecutive vertices
+/// (left, right of the centreline), so cross-section k is vertices
+/// [2k]/[2k+1], its centreline point is their midpoint, its
+/// perpendicular span IS the stroke width, and segment i's s=0 midpoint
+/// is exactly the cell center (xc(i), y_of(vals[i].max(-120))).
+/// Bounded allocation: ONE mesh per curve, capacity reserved upfront —
+/// the old path pushed `n-1` Shape objects into the painter's list
+/// instead (`v163_paint_path_never_allocates` owns the scan).
 fn bezier_curve(
     p: &egui::Painter,
     rect: egui::Rect,
@@ -33752,24 +33784,72 @@ fn bezier_curve(
         return;
     }
     let sw = rect.width() / n as f32;
+    let half = width * 0.5;
+    let segs = n - 1;
+    let mut mesh = egui::epaint::Mesh::default();
+    // One curve = one batch: reserve the exact capacity once.
+    mesh.vertices.reserve(segs * (BEZIER_SUBDIV + 1) * 2);
+    mesh.indices.reserve(segs * BEZIER_SUBDIV * 6);
     // Cell centers: the curve passes THROUGH (x_i, y_of(vals[i])).
-    for i in 0..n - 1 {
+    let px = |k: usize| rect.min.x + (k as f32 + 0.5) * sw;
+    let py = |k: usize| y_of(vals[k].max(-120.0));
+    for i in 0..segs {
         let (i0, i3) = (i.saturating_sub(1), (i + 2).min(n - 1));
-        let px = |k: usize| rect.min.x + (k as f32 + 0.5) * sw;
-        let py = |k: usize| y_of(vals[k].max(-120.0));
         let (p0, p1) = (egui::pos2(px(i0), py(i0)), egui::pos2(px(i), py(i)));
         let (p2, p3) = (egui::pos2(px(i + 1), py(i + 1)), egui::pos2(px(i3), py(i3)));
         let c1 = p1 + (p2 - p0) * (1.0 / 6.0);
         let c2 = p2 - (p3 - p1) * (1.0 / 6.0);
-        p.add(egui::Shape::CubicBezier(
-            egui::epaint::CubicBezierShape::from_points_stroke(
-                [p1, c1, c2, p2],
-                false,
-                Color32::TRANSPARENT,
-                egui::Stroke::new(width, color_at(vals[i], vals[i + 1])),
-            ),
-        ));
+        let color = color_at(vals[i], vals[i + 1]);
+        // Degenerate-tangent fallback: the segment chord's normal.
+        let chord = p2 - p1;
+        let mut prev: Option<u32> = None;
+        for s in 0..=BEZIER_SUBDIV {
+            let t = s as f32 / BEZIER_SUBDIV as f32;
+            let mt = 1.0 - t;
+            // Cubic position + derivative — the SAME control points the
+            // per-shape path handed epaint. Position in Vec2 space
+            // relative to p1 (weights 3mt²t / 3mt·t² / t³ sum with mt³
+            // to 1 — pure Vec2 algebra, no Pos2 scalar products).
+            let d1 = c1 - p1;
+            let d2 = c2 - p1;
+            let d3 = p2 - p1;
+            let b =
+                p1 + d1 * (3.0 * mt * mt * t) + d2 * (3.0 * mt * t * t) + d3 * (t * t * t);
+            let d = d1 * (3.0 * mt * mt) + (c2 - c1) * (6.0 * mt * t) + (p2 - c2) * (3.0 * t * t);
+            let mut nrm = egui::vec2(-d.y, d.x);
+            let len = nrm.length();
+            if len > 1e-6 {
+                nrm /= len;
+            } else {
+                let cl = chord.length();
+                nrm = if cl > 1e-6 {
+                    egui::vec2(-chord.y / cl, chord.x / cl)
+                } else {
+                    egui::vec2(0.0, 1.0)
+                };
+            }
+            let off = nrm * half;
+            let vl = mesh.vertices.len() as u32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: b + off,
+                color,
+                uv: egui::Pos2::ZERO,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: b - off,
+                color,
+                uv: egui::Pos2::ZERO,
+            });
+            if let Some(pl) = prev {
+                // One quad per sample step (egui renders without face
+                // culling — the winding is cosmetic, kept consistent).
+                mesh.indices.extend_from_slice(&[pl, pl + 1, vl]);
+                mesh.indices.extend_from_slice(&[pl + 1, vl + 1, vl]);
+            }
+            prev = Some(vl);
+        }
     }
+    p.add(egui::Shape::mesh(mesh));
 }
 
 // v44 R4: the mixer's embedded master strip was REMOVED from here — it
@@ -80944,27 +81024,38 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, true));
-        let cbs: Vec<f32> = out
-            .shapes
-            .iter()
-            .filter_map(|cs| match &cs.shape {
-                egui::epaint::Shape::CubicBezier(cb) => Some(cb.points[0].x),
-                _ => None,
-            })
-            .collect();
         out.textures_delta.clear();
+        // v329 (card t_b8e71eeb) retarget: the per-segment CubicBezier
+        // collection retires WITH the per-segment renderer — each curve
+        // is now ONE batched mesh (the v328 audit measured 2046 separate
+        // shapes/frame = the LINE-mode frame cost). The GEOMETRY law is
+        // unchanged and now asserted from the batch: both curves cover
+        // every cell pair, and every knot of both curves rides the
+        // uniform cell grid (the extraction helper panics on a layout
+        // drift, so a silent renderer change fails HERE loudly).
+        let curves = v329_curve_meshes(&out);
         assert_eq!(
-            cbs.len(),
-            2 * (DISPLAY_POINTS - 1),
-            "line mode must paint trace + peak-hold splines over every cell"
+            curves.len(),
+            2,
+            "line mode must paint trace + peak-hold curves, ONE batch each"
         );
         let sw = width / DISPLAY_POINTS as f32;
-        for (i, x) in cbs[..DISPLAY_POINTS - 1].iter().enumerate() {
-            let want = (i as f32 + 0.5) * sw;
-            assert!(
-                (*x - want).abs() < 1e-3,
-                "spline cell {i} drifted off the uniform grid: {x} vs {want}"
+        let segs = DISPLAY_POINTS - 1;
+        for m in &curves {
+            let (pts, _, _) = v329_batched_curve(m);
+            assert_eq!(
+                pts.len(),
+                segs * (BEZIER_SUBDIV + 1),
+                "the batch covers every cell pair"
             );
+            for i in 0..segs {
+                let x = pts[i * (BEZIER_SUBDIV + 1)][0];
+                let want = (i as f32 + 0.5) * sw;
+                assert!(
+                    (x - want).abs() < 1e-3,
+                    "spline cell {i} drifted off the uniform grid: {x} vs {want}"
+                );
+            }
         }
     }
 
@@ -81093,9 +81184,10 @@ mod tests {
                 egui::epaint::Shape::Mesh(m) => {
                     amber |= m.vertices.iter().any(|v| v.color == crate::kit::SPEC_PK_HOLD);
                 }
-                // v328: the LINE-mode hold trace is a bezier STROKE shape,
-                // not a mesh — the amber law must see its stroke colour too
-                // (the v276 pins ran in POINTS mode and never noticed).
+                // v328: the LINE-mode hold trace WAS a bezier STROKE
+                // shape; v329 (card t_b8e71eeb) batched it into a mesh —
+                // the arm ABOVE sees its amber vertices now. The bezier
+                // arm stays as a safety net for any stroke-shaped amber.
                 egui::epaint::Shape::CubicBezier(cb) => {
                     if let egui::epaint::ColorMode::Solid(c) = cb.stroke.color {
                         amber |= c == crate::kit::SPEC_PK_HOLD;
@@ -81788,6 +81880,20 @@ mod tests {
             pct(0.99),
             sorted[sorted.len() - 1],
         );
+        // v329: the per-frame cost the bisect knobs attribute — printed,
+        // not asserted (wall-clock is host-state dependent), so an A/B
+        // on this protocol reads the frame-time delta directly (card
+        // t_b8e71eeb: the LINE-batching before/after).
+        let mut fl: Vec<f64> = frames_late.iter().map(|(_, u, _)| *u).collect();
+        fl.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if !fl.is_empty() {
+            println!(
+                "v328 frame cost: p50={:.1} p90={:.1} max={:.1} ms (logic+paint per frame, warm window)",
+                fl[fl.len() / 2],
+                fl[((fl.len() - 1) as f64 * 0.9) as usize],
+                fl[fl.len() - 1],
+            );
+        }
         // The sibling card's cadence bound AS SHIPPED by its pin
         // (v324_spectrum_cadence_steady): zero ring drops (the freeze
         // class), zero frames > 100 ms attributable to spectrum work, and
@@ -81814,10 +81920,16 @@ mod tests {
             pct(0.5)
         );
         let ms = app.meter_state.as_ref().unwrap();
-        assert!(
-            ms.pk_hold_db.iter().any(|&v| v > -118.0),
-            "the hold must have tracked the live feed while armed"
-        );
+        // v329: the hold-tracking assertion belongs to the hold tool —
+        // the V328_HOLD=0 bisect runs disengage it on purpose (the v328
+        // WIP2 knobs predate this guard; without it a HOLD=0 soak reds
+        // on an assertion for a tool it never engaged).
+        if hold_on {
+            assert!(
+                ms.pk_hold_db.iter().any(|&v| v > -118.0),
+                "the hold must have tracked the live feed while armed"
+            );
+        }
         app.backend.engine.set_transport(false);
     }
 
@@ -81913,26 +82025,40 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, true));
-        let mut trace: Vec<[[f32; 2]; 4]> = Vec::new();
-        let mut npk = 0usize;
-        for cs in &out.shapes {
-            if let egui::epaint::Shape::CubicBezier(cb) = &cs.shape {
-                let pts: [[f32; 2]; 4] =
-                    cb.points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>().try_into().unwrap();
-                if (cb.stroke.width - 1.6).abs() < 1e-6 {
-                    trace.push(pts);
-                } else if (cb.stroke.width - 1.0).abs() < 1e-6 {
-                    npk += 1;
-                }
-            }
-        }
         out.textures_delta.clear();
-        assert_eq!(trace.len(), npts - 1, "one cubic segment per adjacent cell pair");
-        assert_eq!(npk, npts - 1, "peak hold is ONE continuous pale line too");
-        for (i, w) in trace.windows(2).enumerate() {
+        // v329 (card t_b8e71eeb) retarget: the stroke-width
+        // DISCRIMINATION read the CubicBezier shapes' stroke.width
+        // field; the batched renderer bakes the width into the
+        // cross-section geometry — the same law (ONE trace 1.6 + ONE
+        // pale hold 1.0, unbroken chain, through the cell centers,
+        // cubic-smooth interiors) asserted from the batched meshes via
+        // the documented layout (v329_batched_curve panics on drift).
+        let curves = v329_curve_meshes(&out);
+        assert_eq!(curves.len(), 2, "one batched trace + one batched hold");
+        let hold = curves
+            .iter()
+            .find(|m| m.vertices.iter().all(|v| v.color == crate::kit::SPEC_TRACE))
+            .expect("the pale hold curve mesh");
+        let trace = curves
+            .iter()
+            .find(|m| !m.vertices.iter().all(|v| v.color == crate::kit::SPEC_TRACE))
+            .expect("the gradient trace mesh");
+        let (tp, tspan, _) = v329_batched_curve(trace);
+        let (_, hspan, _) = v329_batched_curve(hold);
+        assert!(
+            tspan.iter().all(|w| (w - 1.6).abs() < 1e-3),
+            "trace stroke width must be 1.6"
+        );
+        assert!(
+            hspan.iter().all(|w| (w - 1.0).abs() < 1e-3),
+            "peak hold is ONE continuous pale 1.0 line too"
+        );
+        let segs = npts - 1;
+        for i in 0..segs - 1 {
+            let end = i * (BEZIER_SUBDIV + 1) + BEZIER_SUBDIV;
             assert!(
-                (w[0][3][0] - w[1][0][0]).abs() < 1e-4
-                    && (w[0][3][1] - w[1][0][1]).abs() < 1e-4,
+                (tp[end][0] - tp[end + 1][0]).abs() < 1e-4
+                    && (tp[end][1] - tp[end + 1][1]).abs() < 1e-4,
                 "curve break after segment {i}"
             );
         }
@@ -81946,23 +82072,29 @@ mod tests {
             }
         }
         for &i in [0usize, 511, loud, npts - 2].iter() {
-            let s = trace[i];
-            assert!((s[0][0] - xc(i)).abs() < 1e-3, "seg {i} starts at its cell center x");
+            let s = tp[i * (BEZIER_SUBDIV + 1)];
             assert!(
-                (s[0][1] - yc(mm.line_db[i])).abs() < 0.01,
+                (s[0] - xc(i)).abs() < 1e-3,
+                "seg {i} starts at its cell center x"
+            );
+            assert!(
+                (s[1] - yc(mm.line_db[i])).abs() < 0.01,
                 "seg {i} passes through the point (y of the smoothed LINE data)"
             );
         }
-        let last = trace[npts - 2][3];
+        let last = tp[segs * (BEZIER_SUBDIV + 1) - 1];
         assert!(
             (last[0] - xc(npts - 1)).abs() < 1e-3
                 && (last[1] - yc(mm.line_db[npts - 1])).abs() < 0.01,
             "curve ends on the last data point"
         );
         let mut max_dev = 0.0f32;
-        for s in &trace {
-            let mid = (s[0][1] + 3.0 * (s[1][1] + s[2][1]) + s[3][1]) / 8.0;
-            let chord = (s[0][1] + s[3][1]) * 0.5;
+        for i in 0..segs {
+            let k0 = i * (BEZIER_SUBDIV + 1);
+            // the s=BEZIER_SUBDIV/2 sample IS the cubic's t=0.5 point —
+            // the old pin's control-point midpoint (P0+3C1+3C2+P3)/8.
+            let mid = tp[k0 + BEZIER_SUBDIV / 2][1];
+            let chord = (tp[k0][1] + tp[k0 + BEZIER_SUBDIV][1]) * 0.5;
             max_dev = max_dev.max((mid - chord).abs());
         }
         assert!(
@@ -82113,26 +82245,28 @@ mod tests {
         assert!(high >= 1, "the 8 kHz tone must light a high bar");
         // ---- LINE pass: UNCHANGED — knots ride line_db on the
         // uniform cell grid (the equal-width law holds in both modes:
-        // bars aggregate the grid, the line connects it).
+        // bars aggregate the grid, the line connects it). v329 (card
+        // t_b8e71eeb) retarget: the knot is extracted from the batched
+        // trace mesh (segment c's first cross-section midpoint IS cell
+        // c's knot); the provenance law is identical — loud cells are
+        // judged by the RAW disp_db, the knot y must ride the SMOOTHED
+        // line_db.
         let mut out_l = ctx.run_ui(mk_raw(), |ui| paint_spectrum(ui, Some(&mm), rect, true));
-        let mut trace: Vec<[[f32; 2]; 4]> = Vec::new();
-        for cs in &out_l.shapes {
-            if let egui::epaint::Shape::CubicBezier(cb) = &cs.shape {
-                if (cb.stroke.width - 1.6).abs() < 1e-6 {
-                    trace.push(
-                        cb.points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>().try_into().unwrap(),
-                    );
-                }
-            }
-        }
         out_l.textures_delta.clear();
+        let curves_l = v329_curve_meshes(&out_l);
+        assert_eq!(curves_l.len(), 2, "trace + hold batched meshes");
+        let trace_l = curves_l
+            .iter()
+            .find(|m| !m.vertices.iter().all(|v| v.color == crate::kit::SPEC_TRACE))
+            .expect("the gradient trace mesh");
+        let (tp_l, _, _) = v329_batched_curve(trace_l);
         let mut line_probed = 0usize;
         for (c, &db) in mm.disp_db.iter().enumerate() {
             if db < -100.0 {
                 continue;
             }
             if c < npts - 1 {
-                let knot = trace[c][0];
+                let knot = tp_l[c * (BEZIER_SUBDIV + 1)];
                 assert!(
                     (knot[1] - yc(mm.line_db[c])).abs() < 0.01,
                     "line knot at cell {c} must ride the smoothed vector: {} vs {}",
@@ -82144,8 +82278,18 @@ mod tests {
         }
         assert!(line_probed >= 3, "two-tone fixture painted enough loud cells: {line_probed}");
     }    /// R4 (source scan): the whole paint path — grid, both trace
-    /// painters, and the shared Catmull-Rom core — stays allocation-free
-    /// per frame (scratch lives in MasterMeter, labels are const strs).
+    /// painters, and the shared Catmull-Rom core — stays free of
+    /// per-frame string/collect churn (scratch lives in MasterMeter,
+    /// labels are const strs). v329 (card t_b8e71eeb) retarget: the
+    /// curve core no longer pushes per-segment Shape objects; it builds
+    /// ONE bounded mesh per curve with capacity reserved upfront — the
+    /// same allocation class as the POINTS bar mesh this scan already
+    /// admits via `Mesh::default()`. The contract is therefore "bounded
+    /// buffers, never per-segment churn": the needle scan still forbids
+    /// vec!/collect/format in every body, and the curve body must carry
+    /// the single batch push + the upfront reserve + no per-segment
+    /// bezier shapes (a regression to the old loop would re-add exactly
+    /// what v329 removed — the v328 audit's frame-cost class).
     /// Plus the seams audit: set_spectrum_line has EXACTLY the inline
     /// pair + the settings row as callers, and only seam/reload write
     /// the flag.
@@ -82170,6 +82314,22 @@ mod tests {
                 assert!(!body.contains(needle), "paint body #{idx} allocates: found {needle}");
             }
         }
+        // v329: the batch law lives in the curve body — ONE mesh push,
+        // capacity reserved upfront, no per-segment bezier churn.
+        let bc = &bodies[3];
+        assert_eq!(
+            bc.matches("Shape::mesh(").count(),
+            1,
+            "the curve emits ONE batched mesh per call"
+        );
+        assert!(
+            bc.contains(".reserve("),
+            "the batch reserves its capacity upfront (bounded allocation)"
+        );
+        assert!(
+            !bc.contains("Shape::CubicBezier"),
+            "per-segment bezier shapes must not come back (v329 batch law)"
+        );
         let ps = &bodies[0];
         assert!(
             ps.contains("&m.disp_db")
@@ -82232,22 +82392,19 @@ mod tests {
             time: Some(test_time()),
             ..Default::default()
         };
-        let line_segs = |mm: &crate::meter::MasterMeter| -> Vec<[[f32; 2]; 4]> {
+        // v329 (card t_b8e71eeb) retarget: the mutation-invisibility
+        // proof compares the WHOLE trace centreline extracted from the
+        // batched mesh (was: per-segment cubic control points).
+        let line_segs = |mm: &crate::meter::MasterMeter| -> Vec<[f32; 2]> {
             let mut out = ctx.run_ui(mk_raw(), |ui| paint_spectrum(ui, Some(mm), rect, true));
-            let v: Vec<[[f32; 2]; 4]> = out
-                .shapes
-                .iter()
-                .filter_map(|cs| match &cs.shape {
-                    egui::epaint::Shape::CubicBezier(cb)
-                        if (cb.stroke.width - 1.6).abs() < 1e-6 =>
-                    {
-                        cb.points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>().try_into().ok()
-                    }
-                    _ => None,
-                })
-                .collect();
             out.textures_delta.clear();
-            v
+            let curves = v329_curve_meshes(&out);
+            assert_eq!(curves.len(), 2, "trace + hold batched meshes");
+            let trace = curves
+                .iter()
+                .find(|m| !m.vertices.iter().all(|v| v.color == crate::kit::SPEC_TRACE))
+                .expect("the gradient trace mesh");
+            v329_batched_curve(trace).0
         };
         let bar_vertices = |mm: &crate::meter::MasterMeter| -> usize {
             let mut out = ctx.run_ui(mk_raw(), |ui| paint_spectrum(ui, Some(mm), rect, false));
@@ -82271,13 +82428,293 @@ mod tests {
         };
         let segs_pre = line_segs(&mm);
         let bars_pre = bar_vertices(&mm);
-        assert_eq!(segs_pre.len(), npts - 1, "LINE curve intact pre-mutation");
+        assert_eq!(
+            segs_pre.len(),
+            (npts - 1) * (BEZIER_SUBDIV + 1),
+            "LINE curve intact pre-mutation"
+        );
         assert!(bars_pre >= 20, "POINTS bars painted pre-mutation: {bars_pre}");
         mm.disp_db.fill(-240.0);
         let segs_post = line_segs(&mm);
         let bars_post = bar_vertices(&mm);
         assert_eq!(segs_post, segs_pre, "LINE never reads disp_db — mutation invisible");
         assert_eq!(bars_post, 0, "POINTS bars all rode disp_db — floored = gone");
+    }
+
+    // ---- v329 (card t_b8e71eeb): LINE-mode curve batching -------------
+    //
+    // The v328 audit measured the LINE renderer's per-frame cost: ONE
+    // Shape::CubicBezier per cell pair (1023/curve; trace+hold = 2046
+    // per frame, a third when the peak-hold layer rides) — each shape
+    // flattened and stroke-tessellated SEPARATELY (llvmpipe CPU path):
+    // +5-6 ms/frame over POINTS mode, the display-cadence stack behind
+    // the "analysis tools cause freezing" report. v329 batches each
+    // curve into ONE Shape::Mesh. These pins hold the batch law and
+    // re-derive the v163/v274 mapping law against the batched geometry
+    // (the law pins they retarget carry the v329 justification).
+
+    /// v329: the batched curve meshes of a painted frame — a spectrum
+    /// frame's ONLY meshes with >= 1000 vertices (bg rect / grid strokes
+    /// = a handful, label galleys = tens; one curve =
+    /// (n-1)*(BEZIER_SUBDIV+1)*2 = 18414 at DISPLAY_POINTS).
+    fn v329_curve_meshes(out: &egui::FullOutput) -> Vec<&egui::epaint::Mesh> {
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Mesh(m) if m.vertices.len() >= 1000 => Some(&**m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// v329: walk ONE batched curve mesh back to its centreline through
+    /// the DOCUMENTED layout (bezier_curve doc: per segment,
+    /// BEZIER_SUBDIV+1 cross-sections of TWO consecutive vertices; the
+    /// pair midpoint IS the centreline sample; the pair distance IS the
+    /// stroke width). Panics on a layout drift — a changed renderer
+    /// fails HERE loudly instead of silently mis-extracting.
+    fn v329_batched_curve(
+        m: &egui::epaint::Mesh,
+    ) -> (Vec<[f32; 2]>, Vec<f32>, Vec<egui::Color32>) {
+        let per_seg = (BEZIER_SUBDIV + 1) * 2;
+        assert_eq!(
+            m.vertices.len() % per_seg,
+            0,
+            "curve mesh layout: {} vertices is not a whole number of cross-sections",
+            m.vertices.len()
+        );
+        let segs = m.vertices.len() / per_seg;
+        let cap = segs * (BEZIER_SUBDIV + 1);
+        let mut pts: Vec<[f32; 2]> = Vec::with_capacity(cap);
+        let mut spans: Vec<f32> = Vec::with_capacity(cap);
+        let mut cols: Vec<egui::Color32> = Vec::with_capacity(cap);
+        for pair in m.vertices.chunks(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            assert_eq!(a.color, b.color, "a cross-section carries ONE segment colour");
+            pts.push([(a.pos.x + b.pos.x) * 0.5, (a.pos.y + b.pos.y) * 0.5]);
+            spans.push((a.pos - b.pos).length());
+            cols.push(a.color);
+        }
+        (pts, spans, cols)
+    }
+
+    /// v329 R1 (RED-proven pre-fix): the batch law — LINE mode emits
+    /// ZERO per-segment CubicBezier shapes and exactly TWO batched curve
+    /// meshes (trace + hold), each covering every cell pair. Pre-fix
+    /// this frame carried 2*(DISPLAY_POINTS-1) = 2046 bezier shapes.
+    #[test]
+    fn v329_line_mode_curve_batched_single_mesh() {
+        let npts = crate::meter::DISPLAY_POINTS;
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(400.0, 140.0));
+        let mm = v163_two_tone_meter();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, true));
+        out.textures_delta.clear();
+        let cbs = out
+            .shapes
+            .iter()
+            .filter(|cs| matches!(cs.shape, egui::epaint::Shape::CubicBezier(_)))
+            .count();
+        let curves = v329_curve_meshes(&out);
+        assert_eq!(
+            cbs,
+            0,
+            "the curve renderer must not emit per-segment bezier shapes (v329 batch law)"
+        );
+        assert_eq!(curves.len(), 2, "LINE mode = trace + hold, ONE batched mesh each");
+        let per_curve = (npts - 1) * (BEZIER_SUBDIV + 1) * 2;
+        for m in &curves {
+            assert_eq!(
+                m.vertices.len(),
+                per_curve,
+                "one batch covers every cell pair"
+            );
+        }
+    }
+
+    /// v329 R2 (RED-proven pre-fix): the batched curve PRESERVES the
+    /// v163/v274 mapping law — every knot rides the uniform cell grid
+    /// and the centreline passes THROUGH the cell centers at the
+    /// smoothed LINE data's y (FULL 1024-cell sweep, both curves), the
+    /// perpendicular cross-section span IS the stroke width (1.6 trace /
+    /// 1.0 hold), colours ride the ONE spec_color rule (trace: the
+    /// segment-endpoint average) resp. the kit constant (hold), cubic
+    /// interiors still deviate from the chords (smooth, not a polyline),
+    /// the chain stays unbroken (C1), and the curve ends exactly on the
+    /// last data point.
+    #[test]
+    fn v329_line_mode_batched_geometry_preserves_law() {
+        let npts = crate::meter::DISPLAY_POINTS;
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(400.0, 140.0));
+        let mm = v163_two_tone_meter();
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, true));
+        out.textures_delta.clear();
+        let curves = v329_curve_meshes(&out);
+        assert_eq!(curves.len(), 2, "trace + hold batched meshes");
+        // Identification: the hold curve is the ONE mesh whose every
+        // vertex carries the kit constant; the trace is the other (the
+        // spec_color gradient never reaches SPEC_TRACE's grey).
+        let hold = curves
+            .iter()
+            .find(|m| m.vertices.iter().all(|v| v.color == crate::kit::SPEC_TRACE))
+            .expect("the pale hold curve mesh");
+        let trace = curves
+            .iter()
+            .find(|m| !m.vertices.iter().all(|v| v.color == crate::kit::SPEC_TRACE))
+            .expect("the gradient trace mesh");
+        let (tp, tspan, tcol) = v329_batched_curve(trace);
+        let (hp, hspan, hcol) = v329_batched_curve(hold);
+        let sw = rect.width() / npts as f32;
+        let xc = |i: usize| rect.min.x + (i as f32 + 0.5) * sw;
+        let yc = |db: f32| rect.max.y - (db.max(-120.0) - -120.0) / 120.0 * rect.height();
+        let segs = npts - 1;
+        // Knot law — FULL sweep, both curves: segment i's first sample
+        // (centreline index i*(BEZIER_SUBDIV+1)) IS knot i; the curve
+        // ends on knot npts-1.
+        for i in 0..segs {
+            let k = i * (BEZIER_SUBDIV + 1);
+            assert!(
+                (tp[k][0] - xc(i)).abs() < 1e-3 && (hp[k][0] - xc(i)).abs() < 1e-3,
+                "knot {i} drifted off the uniform grid"
+            );
+            assert!(
+                (tp[k][1] - yc(mm.line_db[i])).abs() < 0.01,
+                "trace knot {i} must pass through the cell center (smoothed y): {} vs {}",
+                tp[k][1],
+                yc(mm.line_db[i])
+            );
+            assert!(
+                (hp[k][1] - yc(mm.line_pk[i])).abs() < 0.01,
+                "hold knot {i} must ride the same grid at the hold vector's y"
+            );
+        }
+        let last = segs * (BEZIER_SUBDIV + 1) - 1;
+        assert!(
+            (tp[last][0] - xc(npts - 1)).abs() < 1e-3
+                && (tp[last][1] - yc(mm.line_db[npts - 1])).abs() < 0.01,
+            "the curve ends exactly on the last data point"
+        );
+        // C1 chain: segment i's final sample IS segment i+1's first
+        // sample (the batch keeps the curve unbroken by construction —
+        // asserted, not assumed).
+        for i in 0..segs - 1 {
+            let end = i * (BEZIER_SUBDIV + 1) + BEZIER_SUBDIV;
+            assert!(
+                (tp[end][0] - tp[end + 1][0]).abs() < 1e-4
+                    && (tp[end][1] - tp[end + 1][1]).abs() < 1e-4,
+                "curve break after segment {i}"
+            );
+        }
+        // Stroke-width law: the perpendicular span IS the width.
+        for s in &tspan {
+            assert!((s - 1.6).abs() < 1e-3, "trace stroke width {s} != 1.6");
+        }
+        for s in &hspan {
+            assert!((s - 1.0).abs() < 1e-3, "hold stroke width {s} != 1.0");
+        }
+        // Colour law: trace = the ONE spec_color rule at the segment's
+        // endpoint average; hold = the kit constant.
+        for i in 0..segs {
+            let want = spec_color((mm.line_db[i] + mm.line_db[i + 1]) * 0.5);
+            let k = i * (BEZIER_SUBDIV + 1);
+            assert_eq!(
+                tcol[k], want,
+                "trace segment {i} colour must ride the ONE spec_color rule"
+            );
+            assert_eq!(hcol[k], crate::kit::SPEC_TRACE, "hold segment {i} colour");
+        }
+        // Smoothness: cubic interiors still deviate from the chords
+        // (the middle sample vs the knot-to-knot chord at its x).
+        let mut max_dev = 0.0f32;
+        for i in 0..segs {
+            let k0 = i * (BEZIER_SUBDIV + 1);
+            let km = k0 + BEZIER_SUBDIV / 2;
+            let ke = k0 + BEZIER_SUBDIV;
+            let (x0, y0) = (tp[k0][0], tp[k0][1]);
+            let (x1, y1) = (tp[ke][0], tp[ke][1]);
+            let t = (tp[km][0] - x0) / (x1 - x0);
+            let chord = y0 + (y1 - y0) * t;
+            max_dev = max_dev.max((tp[km][1] - chord).abs());
+        }
+        assert!(
+            max_dev > 0.2,
+            "line mode must stay SMOOTH (cubic interiors deviate from chords): {max_dev}"
+        );
+    }
+
+    /// v329 R3 (cost bound, v162 bench precedent): the LINE-mode
+    /// spectrum paint — shape build + epaint tessellation, the CPU path
+    /// llvmpipe runs in production — stays inside a bounded per-frame
+    /// cost. The v328 audit's frame-cost class (2046 per-segment bezier
+    /// shapes tessellated separately) must never come back; the
+    /// structural pins (v329_line_mode_*) own the exact batch law, this
+    /// pin owns the wall-clock ceiling: measured post-fix cost × margin
+    /// (host-dependent, generous on purpose — a regression that
+    /// multiplies the paint cost reds it).
+    #[test]
+    fn v329_line_paint_cost_bounded() {
+        use std::time::Instant;
+        /// Regression bound at bench scope (shape build + epaint
+        /// tessellation): measured 415-530 us/frame post-fix on HunterPC
+        /// (600.6 pre-fix at the same scope — the bench underestimates
+        /// the old code's FULL-pipeline cost, which the audit's soak saw
+        /// at +5-6 ms/frame in context; card t_b8e71eeb). The structural
+        /// pins (v329_line_mode_*) own the exact batch law — this bound
+        /// catches a >=6x blow-up of the paint path with margin for host
+        /// variance (CI runners are slower; v162's 6000 us precedent is
+        /// the same philosophy: generous ceiling, regression alarm).
+        const CEILING_US: f64 = 3000.0;
+        let npts = crate::meter::DISPLAY_POINTS;
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(1200.0, 240.0));
+        let mm = v163_two_tone_meter();
+        let ctx = egui::Context::default();
+        let mk_raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        const REPS: usize = 40;
+        let mut us = 0f64;
+        for r in 0..REPS {
+            let t0 = Instant::now();
+            let mut out = ctx.run_ui(mk_raw(), |ui| paint_spectrum(ui, Some(&mm), rect, true));
+            // The production pipeline continues into tessellation — the
+            // llvmpipe CPU path the audit measured (v276_paint's seam).
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            std::hint::black_box(&prims);
+            out.textures_delta.clear();
+            if r >= 5 {
+                us += t0.elapsed().as_secs_f64() * 1e6;
+            }
+        }
+        let mean = us / (REPS - 5) as f64;
+        println!(
+            "v329 LINE paint cost: {mean:.1} us/frame (1200px, {npts} cells, build+tessellate)"
+        );
+        assert!(
+            mean <= CEILING_US,
+            "LINE paint {mean:.0} us/frame exceeds the {CEILING_US:.0} us ceiling — the per-segment shape class must not come back"
+        );
     }
 
     /// R5 + R6: the MASTER OUT panel carries the inline "points | line"
