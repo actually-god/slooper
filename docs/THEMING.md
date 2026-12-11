@@ -392,8 +392,11 @@ theme stays data by design).
 
 - `id` (unique string), `layer`: `"surface"` (L1 — clipped to the anchor's
   rect) or `"canvas"` (L2 — above the panels, clip = the anchor union),
-  an optional `when` bool-expression gate and optional `for: "edges"`
-  (one iteration per routing edge — the patch-cable pattern).
+  an optional `when` bool-expression gate (RESERVED in v1: the expression
+  language cannot yet produce a bool in an overlay context — a follow-up
+  adds comparison functions; a non-bool gate skips the element with a
+  diagnostic) and optional `for: "edges"` (one iteration per routing
+  edge — the patch-cable pattern).
 - `anchors[]`: `{ "surface": <name>, "track": <int or "=expr"> }` — a
   surface is one of `mixer.column|head|fader|gain|pan|strip`,
   `master.meter|fader`, `param.row` or `topbar.status` (protected —

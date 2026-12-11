@@ -207,6 +207,70 @@
   // }
 
   // ---------------------------------------------------------------------
+  // OVERLAY (T4, v331) — custom elements drawn ON TOP of the base GUI.
+  // Pure data: no code execution, no fs/net/env access beyond the theme's
+  // own asset folder. An unknown key here warns + ignores (unchanged
+  // policy); budget violations reject the WHOLE overlay block (tokens and
+  // skins survive), element-level problems drop only that element.
+  // ---------------------------------------------------------------------
+  // overlay: {
+  //   "elements": [                      // ≤ 256 elements
+  //     {
+  //       "id": "cap",                   // unique string
+  //       "layer": "surface"|"canvas",   // L1 clipped to the anchor rect /
+  //                                      // L2 foreground canvas (cables)
+  //       "when": "=expr",               // optional bool gate — RESERVED:
+  //                                      //   the expression language cannot
+  //                                      //   yet produce a bool in an overlay
+  //                                      //   context (follow-up: comparison
+  //                                      //   functions); a non-bool gate
+  //                                      //   skips the element + diagnoses
+  //       "for": "edges",                // optional: iterate per routing
+  //                                      // edge ($src/$dst/$kind bind)
+  //       "anchors": [                   // 1-2 anchors; $a[0]/$a[1] bind
+  //         { "surface": "mixer.fader",  // mixer.column|head|fader|gain|
+  //                                      //   pan|strip, master.meter|fader,
+  //                                      //   param.row, topbar.status
+  //                                      //   (protected — refused)
+  //           "track": 0,                // int or "=expr" (0..=63)
+  //           "point": "center"          // center|top|bottom|left|right
+  //         } ],
+  //       "primitives": [                // ≤ 64/element, ≤ 1024 total
+  //         { "kind": "rect",            // rect|circle|line|bezier|text|image
+  //           "x": "=0", "y": "=0",      // every number/color parameter
+  //           "w": 18, "h": 4,           //   takes a literal or "=expr"
+  //           "radius": 2, "stroke_width": 0,
+  //           "fill": "#ff0000", "stroke": "=ensure_contrast(#fff, #000, 3.0)" },
+  //         { "kind": "text", "x": 0, "y": 0, "text": "Track 1",
+  //           "size": 11, "color": "#e8e8e8" }  // literal text colors are
+  //                                      //   floor-checked (≥ 3:1, row 21)
+  //         // image src names a file in the theme's OWN asset folder:
+  //         // { "kind": "image", "x": 0, "y": 0, "w": 32, "h": 32,
+  //         //   "src": "wood_2.png", "fit": "stretch"|"fit"|"tile" }
+  //       ]
+  //     } ]
+  // }
+  // Bindings may read the read-only view-model $vm.* (a once-per-frame
+  // snapshot built ONLY when a binding asks — themes without $vm pay
+  // nothing): $vm.track[i].{color,flags,fader,gain,pan,column,head,fader,
+  // gain,pan,strip} (+ .x/.y/.w/.h/.cx/.cy on rects), $vm.edges[k].
+  // {src,dst,kind}, $vm.master.{level,peak,fader}. No handles/paths/names.
+
+  // ---------------------------------------------------------------------
+  // SKINS (T4, v331) — paint-only recipes for the four core widgets. A
+  // skin re-paints ONLY: the base widget keeps hit-testing, ranges, hover
+  // text, keyboard/MIDI-learn behavior and cursor.
+  // ---------------------------------------------------------------------
+  // skins: {
+  //   "fader": {                          // fader|knob|toggle|led
+  //     "chrome": { "fill": "#2a2c33",    // or "src": "<asset>.png" + "fit"
+  //                 "stroke": "#000", "stroke_width": 1, "radius": 3 },
+  //     "indicator": "cap"|"pointer",     // or null
+  //     "hide_base_indicator": true       // needs indicator AND chrome,
+  //   },                                  //   else rejected (never a hole)
+  // }
+
+  // ---------------------------------------------------------------------
   // SUGGEST WINDOWS — a starting point only; the Settings ▸ Windows button
   // applies them through the normal toggles and saves config. Never
   // automatic. Keys: show_rack, show_mixer, show_midi, show_binds,
