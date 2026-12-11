@@ -44,7 +44,7 @@ use crate::audio::{
     Backend, Cmd, Evt, FxSlot, OutSel, PortInfo, SynthHandle, TrackFx, GAIN_UNITY_MIDI, MAX_LOOPS,
     TR_REC,
 };
-use crate::config::{ChainSave, Config, MidiAxisCal, MidiBinding, ScRecvGain, TrackFxSave};
+use crate::config::{ChainSave, Config, MidiAxisCal, MidiBinding, MixerView, MixerViewMemory, ScRecvGain, TrackFxSave};
 use crate::fx;
 use crate::midi::{hex, note_name, scale_axis, MidiAction, MidiBind, MidiMsg};
 use crate::midipat::{Pattern, PPQ};
@@ -2820,12 +2820,14 @@ pub struct App {
     /// Grid snap enable (main header checkbox). OFF = placement/resize
     /// snaps to ONE SAMPLE — the program's minimum resolution.
     snap_on: bool,
-    /// v68 (S4): FL-style full-page MIXER tab. ON = the center area
-    /// draws the mix page (one channel column per track) instead of the
-    /// grid; the mixer dock stays live but drops to independent layout.
-    /// Session state only (no Config field — the toggle and F9 are
-    /// always on screen, nothing is persisted-stale).
-    mix_tab: bool,
+    /// v335 (card t_a4c0609e): the mixer subwindow's remembered view per
+    /// dock-edge class — the F9/toolbar/action flip writes the CURRENT
+    /// class's slot, the paint pass keeps `float` at the last-used view.
+    /// Persisted (the dock-edge law survives restarts); see config.rs
+    /// `MixerViewMemory`. Replaces the v68 `mix_tab` center-area
+    /// takeover (RETIRED: the grid is never replaced — both layouts live
+    /// inside the mixer subwindow, `mixer_window_body`).
+    mixer_view: MixerViewMemory,
     /// v68: mix-page rects painted THIS frame (the v63 SeGeom pattern);
     /// empty while the page is closed.
     mix_geom: MixGeom,
@@ -3651,6 +3653,7 @@ impl App {
             spec_peak_hold: cfg.spec_peak_hold,
             spec_probe: None,
             mixer_scroll_linked: cfg.mixer_scroll_linked,
+            mixer_view: cfg.mixer_view,
             auto_preset_name: String::new(),
             show_binds: cfg.show_binds,
             side_wins: cfg.side_wins,
@@ -3715,8 +3718,7 @@ impl App {
             sc_recv_gain,
             sel_sent: usize::MAX,
             levels_dirty: false,
-            // v68: mix-page session state (see the `mix_tab` field).
-            mix_tab: false,
+            // v68: mix-page session state (see the `mixer_view` field).
             mix_geom: MixGeom::default(),
             mix_hscroll: 0.0,
             selected: 0,
@@ -4683,16 +4685,16 @@ impl App {
             return; // swallow the key
         }
 
-        // v68 (S4): F9 — FL's Mixing key — flips grid ↔ mix page.
-        // v68 kept it OUT of the slot table for the width-140 migration
-        // reason; v210 (card t_7f56fc97) appended the edit family with a
-        // correct width-140 identity arm and added a rebindable
-        // ToggleMixPage row — F9 STAYS as the fixed alias here (muscle
-        // memory), the slot adds a second trigger. A user who binds
-        // another action to F9 still loses the race — this handler
-        // returns first.
+        // v68 (S4): F9 — FL's Mixing key. v335 (card t_a4c0609e): F9
+        // flips the MIXER SUBWINDOW's layout (strip ⇄ columns), never
+        // the main GUI. F9 stays OUT of the slot table (the v68
+        // width-140 migration reason); v210 (card t_7f56fc97) added the
+        // rebindable ToggleMixPage row — F9 STAYS as the fixed alias
+        // here (muscle memory), the slot adds a second trigger. A user
+        // who binds another action to F9 still loses the race — this
+        // handler returns first.
         if pressed_keys.contains(&egui::Key::F9) {
-            self.toggle_mix_page();
+            self.toggle_mixer_view();
             return; // swallow the key
         }
 
@@ -4722,12 +4724,30 @@ impl App {
         }
     }
 
-    /// v68 (S4): flip the mix page and echo it (the F9 route; the
-    /// toolbar toggle flips through its own binding, then calls the
-    /// SAME echo — one status voice for both entry points, goal 1).
-    fn toggle_mix_page(&mut self) {
-        self.mix_tab = !self.mix_tab;
-        self.echo_mix_page();
+    /// v335 (card t_a4c0609e): THE flip seam — F9, the rebindable
+    /// ToggleMixPage action and the toolbar MIX toggle all ride it (law
+    /// 6, one status voice). Mixer window closed → open it at its
+    /// remembered slot, THEN flip the effective view for the CURRENT
+    /// dock-edge class and remember the flip as that class's choice (the
+    /// edge law: side docks default to strips, top/bottom to columns,
+    /// floating to the last-used view). The main GUI is NEVER touched —
+    /// the v68 center-area takeover is retired.
+    fn toggle_mixer_view(&mut self) {
+        if !self.show_mixer {
+            set_visible(self, 3, true);
+        }
+        let class = mixer_edge_class(self);
+        let next = match effective_view(class, &self.mixer_view) {
+            MixerView::Strip => MixerView::Columns,
+            MixerView::Columns => MixerView::Strip,
+        };
+        match class {
+            MixerEdgeClass::Side => self.mixer_view.side = next,
+            MixerEdgeClass::TopBottom => self.mixer_view.top_bottom = next,
+            MixerEdgeClass::Float => self.mixer_view.float = next,
+        }
+        self.save_config();
+        self.echo_mixer_view();
     }
 
     /// v210 (card t_7f56fc97): the ONE palette toggle — the Ctrl+K branch
@@ -4779,13 +4799,16 @@ impl App {
         self.set_snap_on(on);
     }
 
-    /// v68: ONE status echo for both mix-page entry points.
-    fn echo_mix_page(&mut self) {
-        self.status = if self.mix_tab {
-            "mix page: on \u{b7} F9 or the toolbar toggle back to the grid".into()
-        } else {
-            "mix page: off \u{b7} back to the grid".into()
+    /// v335: ONE status echo for all three flip entry points (the v68
+    /// one-voice law, new contract): the flip names the view the mixer
+    /// subwindow now shows.
+    fn echo_mixer_view(&mut self) {
+        let view = effective_view(mixer_edge_class(self), &self.mixer_view);
+        let (name, hint) = match view {
+            MixerView::Strip => ("strips", "F9 or the toolbar toggle flips to columns"),
+            MixerView::Columns => ("columns", "F9 or the toolbar toggle flips back to strips"),
         };
+        self.status = format!("mixer: {name} \u{b7} {hint}");
     }
 
     /// Set loop `i`'s playback volume from a MIDI-range value (0..=127).
@@ -8831,6 +8854,7 @@ impl App {
             spectrum_line: self.spectrum_line,
             spec_peak_hold: self.spec_peak_hold,
             mixer_scroll_linked: self.mixer_scroll_linked,
+            mixer_view: self.mixer_view,
             lane_rm_never_warn: self.lane_rm_never_warn,
             save_overwrite_never_warn: self.save_overwrite_never_warn,
             show_midi: self.show_midi,
@@ -9264,6 +9288,7 @@ impl App {
             // v184 (MIX-SCR-1): pure UI scoping — the wheel law reads the
             // field every frame, live is correct (MCP LIVE roster).
             "mixer_scroll_linked" => self.mixer_scroll_linked = cfg.mixer_scroll_linked,
+            "mixer_view" => self.mixer_view = cfg.mixer_view,
             "lane_rm_never_warn" => self.lane_rm_never_warn = cfg.lane_rm_never_warn,
             // v181 (TS-025 R3): read at the next save — live is correct.
             "save_overwrite_never_warn" => {
@@ -12997,8 +13022,14 @@ impl App {
         }
         self.mixer_follow_tracks = follow;
         self.save_config();
+        // v335: the echo names the EFFECTIVE state when the edge forces
+        // it — the stored bit flips here, the display may not move.
         self.status = if follow {
-            "mixer link: linked \u{b7} strips mirror the main GUI's track heights + scroll".into()
+            if mixer_edge_class(self) == MixerEdgeClass::Side {
+                "mixer link: linked \u{b7} strips mirror the main GUI's track heights + scroll".into()
+            } else {
+                "mixer link: linked — stored; applies while docked left/right (forced off here)".into()
+            }
         } else {
             "mixer link: own layout \u{b7} uniform strips, their own scroll".into()
         };
@@ -24704,7 +24735,7 @@ impl App {
             MidiAction::CutClips => self.clipboard_cut(),
             MidiAction::PasteClips => self.clipboard_paste(),
             MidiAction::CommandPalette => self.toggle_palette(),
-            MidiAction::ToggleMixPage => self.toggle_mix_page(),
+            MidiAction::ToggleMixPage => self.toggle_mixer_view(),
             MidiAction::ToggleLoop => self.toggle_loop_tl(),
             MidiAction::ToggleSnap => self.toggle_snap(),
             MidiAction::Reserved => {}
@@ -25995,11 +26026,14 @@ impl App {
         // v334: the curve-canvas rect follows the same per-frame reset
         // (auto_inner re-registers it while the manager paints).
         self.auto_canvas_rect = None;
-        let over_mix = self.mix_tab
-            || ui
-                .ctx()
-                .pointer_hover_pos()
-                .is_some_and(|p| prev_mix_rect.contains(p));
+        // v335: the mix page no longer takes over the center area —
+        // BOTH mixer layouts publish `mix_panel_rect` (the window-body
+        // wrapper), so the pointer test alone yields shift+wheel over
+        // the mixer wherever it is docked or floating.
+        let over_mix = ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| prev_mix_rect.contains(p));
         // Ctrl/Cmd+wheel zooms the timeline (same state as the zoom slider);
         // Shift+wheel pans it horizontally. egui turns MouseWheel into
         // smooth_scroll_delta (and its own interface zoom) while processing
@@ -26470,9 +26504,18 @@ impl App {
             {
                 crate::kit::ModSurface::Automation
             } else if app.mix_panel_rect.contains(hover) {
-                crate::kit::ModSurface::Mixer
-            } else if app.mix_tab {
-                crate::kit::ModSurface::MixPage
+                // v335: the panel rect covers BOTH mixer layouts — the
+                // column view (inside the window) keeps its own surface
+                // identity for the registry (the kit maps both to the
+                // same shift+wheel hint).
+                if matches!(
+                    effective_view(mixer_edge_class(app), &app.mixer_view),
+                    MixerView::Columns
+                ) {
+                    crate::kit::ModSurface::MixPage
+                } else {
+                    crate::kit::ModSurface::Mixer
+                }
             } else if app.grid_vis.contains(hover) {
                 crate::kit::ModSurface::Arrangement
             } else {
@@ -28911,16 +28954,62 @@ fn merge_host_hit(app: &App, pt: egui::Pos2, carried: usize) -> Option<usize> {
         }
     })
 }
+/// v335 (card t_a4c0609e): the mixer's dock-edge class — Side = the
+/// left/right docks (the only placements where the link law applies and
+/// where track rows exist to align strips against), TopBottom = the
+/// top/bottom docks, Float = a free window. Edge encoding: 0 left /
+/// 1 right / 2 bottom / 3 top (the SideWins table).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MixerEdgeClass {
+    Side,
+    TopBottom,
+    Float,
+}
+
+/// v335: the mixer's edge class from its dock state (pure over the dock
+/// table — pins drive it without a GUI).
+fn mixer_edge_class(app: &App) -> MixerEdgeClass {
+    if !is_docked(app, 3) {
+        return MixerEdgeClass::Float;
+    }
+    match dock_edge(app, 3) {
+        0 | 1 => MixerEdgeClass::Side,
+        _ => MixerEdgeClass::TopBottom,
+    }
+}
+
+/// v335: THE layout law (pure): the edge class reads ITS remembered
+/// view — side docks default to strips, top/bottom docks to columns (the
+/// "other layout" the 2026-12-10 report asked for), floating shows the
+/// last-used view (the paint pass keeps `float` fresh every frame the
+/// mixer displays).
+fn effective_view(class: MixerEdgeClass, mem: &MixerViewMemory) -> MixerView {
+    match class {
+        MixerEdgeClass::Side => mem.side,
+        MixerEdgeClass::TopBottom => mem.top_bottom,
+        MixerEdgeClass::Float => mem.float,
+    }
+}
+
+/// v335: THE link law (pure): mirroring the main GUI's track geometry
+/// applies ONLY to side docks; everywhere else the effective link is
+/// OFF while the stored choice stays remembered (the chip shows the
+/// effective state and says so on hover while forced).
+fn effective_link(class: MixerEdgeClass, follow: bool) -> bool {
+    follow && class == MixerEdgeClass::Side
+}
+
 /// v34 R6: the mixer's vertical-rhythm rule, as one honest function
 /// (pinned): strips track the arrangement grid ONLY while docked to the
 /// left or right edge, where row geometry exists to align against.
-/// Bottom-docked or floating, the mixer owns its own layout and scroll —
-/// tying those placements to the grid is what made it feel welded to the
-/// main GUI.
+/// v335 (card t_a4c0609e): expressed through the ONE edge-class link
+/// law — top docks joined bottom/floating (the 2026-12-10 report:
+/// unlink whenever NOT left/right; the old body exempted only bottom).
+/// v52 R5 survives: the user can FORCE independence — then the mixer
+/// never mirrors the main GUI's track geometry, whatever the placement
+/// (and the forced effective state never overwrites the stored choice).
 fn mixer_independent(app: &App) -> bool {
-    // v52 R5: the user can FORCE independence — then the mixer never
-    // mirrors the main GUI's track geometry, whatever the dock placement.
-    !app.mixer_follow_tracks || !is_docked(app, 3) || dock_edge(app, 3) == 2
+    !effective_link(mixer_edge_class(app), app.mixer_follow_tracks)
 }
 /// v52 R4: is ANY record source live on track `j` (audio take / MIDI take /
 /// write automation)? Shared by the record-group master's label + pass.
@@ -30002,12 +30091,32 @@ fn body_clipped<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R
     out
 }
 
+/// v335 (card t_a4c0609e): the mixer subwindow's body — ONE dispatch for
+/// BOTH layouts and BOTH placements (the v35 R5 law): the dock-edge
+/// class reads its remembered view, the float class keeps "last used"
+/// fresh (every frame the window displays, the float memory adopts the
+/// view on screen — idempotent under the double docked-content pass),
+/// and the panel rect is published for the wheel router + the v334
+/// cursor arbiter (the strip body used to own that publish; the column
+/// view never had a host for it). The column view REUSES the mix-page
+/// painter inside the window (law 5/6 — no twin).
+fn mixer_window_body(ui: &mut egui::Ui, app: &mut App) {
+    let class = mixer_edge_class(app);
+    let view = effective_view(class, &app.mixer_view);
+    app.mixer_view.float = view;
+    app.mix_panel_rect = ui.max_rect();
+    match view {
+        MixerView::Strip => mixer_body(ui, app),
+        MixerView::Columns => mix_page(ui, app),
+    }
+}
+
 fn window_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     body_clipped(ui, |ui| match idx {
         0 => rack_body(ui, app),
         1 => value_binds_body(ui, app),
         2 => monitor_body(ui, app),
-        3 => mixer_body(ui, app),
+        3 => mixer_window_body(ui, app),
         // v35 R5: dynamic windows paint the SAME body whether floating or
         // docked — one dispatch, no duplicated widgets.
         _ => dyn_body(ui, app, idx),
@@ -31460,8 +31569,9 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             if idx == 3 {
                 let cr = win_link_chip_rect(&r);
                 let chip_hot = hover.map(|h| cr.expand(2.0).contains(h)).unwrap_or(false);
-                let follow = app.mixer_follow_tracks;
-                let selected = !follow;
+                // v335: EFFECTIVE state + forced-off hover (the ONE
+                // state helper shared with the docked widget).
+                let (eff, selected, link_hover) = mixer_link_chip(app);
                 let (fill, stroke) = if selected || chip_hot {
                     (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::active_palette().accent))
                 } else {
@@ -31472,7 +31582,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                 p.text(
                     cr.center() + egui::vec2(0.0, 1.0),
                     egui::Align2::CENTER_CENTER,
-                    mixer_link_label(follow),
+                    mixer_link_label(eff),
                     fid.clone(),
                     crate::kit::active_palette().text,
                 );
@@ -31483,7 +31593,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     let max_w = 280.0;
                     let mut lines: Vec<String> = Vec::new();
                     let mut cur = String::new();
-                    for w in MIX_LINK_HOVER.split_whitespace() {
+                    for w in link_hover.split_whitespace() {
                         let cand = if cur.is_empty() {
                             w.to_string()
                         } else {
@@ -34468,19 +34578,47 @@ const MIX_LINK_HOVER: &str = "Link this mixer to the main GUI (default: linked).
      while docked left/right the strips mirror the main GUI's \
      track heights and vertical scroll. OWN LAYOUT \u{b7} uniform \
      strip height and its own scroll \u{2014} the mixer becomes its \
-     own view. Floating and bottom-docked mixers are always \
+     own view. Floating and top/bottom-docked mixers are always \
      independent. Same setting as Settings \u{203a} visible panels \u{203a} \
      mixer follows tracks.";
+
+/// v335 (card t_a4c0609e): the FORCED-off hover — the edge law in
+/// words, shown while the stored choice says LINKED but the dock edge
+/// forces the mixer independent (only side docks link). ONE home: both
+/// placements read it through `mixer_link_chip`.
+const MIX_LINK_FORCED_HOVER: &str = "Forced off here: linking to the main \
+     GUI applies only while the mixer is docked LEFT/RIGHT. Your choice is \
+     REMEMBERED and returns when you dock to a side — Settings \u{203a} mixer \
+     follows tracks shows the stored bit.";
 
 /// v277 (card t_e780ec9c): the toggle's two labels — ONE home for both
 /// placements (the docked widget + the floating chip). Selected
 /// highlight = OWN LAYOUT (the non-default mode), the v184 house idiom.
+/// v335: keyed on the EFFECTIVE link (see `mixer_link_chip`).
 fn mixer_link_label(follow: bool) -> &'static str {
     if follow {
         "link: main GUI"
     } else {
         "link: own layout"
     }
+}
+
+/// v335 (card t_a4c0609e): the chip's EFFECTIVE state — ONE home for
+/// both placements (the docked widget + the floating title-bar chip):
+/// the label/selected highlight read the effective link (the edge law),
+/// and while the edge FORCES the link off the hover says so and names
+/// the remembered choice (the coverage-audit hover contract). Returns
+/// (effective, selected-highlight, hover copy).
+fn mixer_link_chip(app: &App) -> (bool, bool, &'static str) {
+    let eff = effective_link(mixer_edge_class(app), app.mixer_follow_tracks);
+    let hover = if eff || !app.mixer_follow_tracks {
+        MIX_LINK_HOVER
+    } else {
+        MIX_LINK_FORCED_HOVER
+    };
+    // selected highlight = OWN LAYOUT (the non-default mode), the v184
+    // house idiom — now keyed on the EFFECTIVE state.
+    (eff, !eff, hover)
 }
 
 /// v277 (card t_e780ec9c): the ONE flip — the docked widget's click and
@@ -34503,13 +34641,15 @@ fn mixer_link_flip(app: &mut App) {
 /// slot (MIX_LINK_CHIP_W, the wider of the two labels) so a flip never
 /// reflows anything (the v32 law).
 fn mixer_link_toggle(ui: &mut egui::Ui, app: &mut App) {
-    let follow = app.mixer_follow_tracks;
+    // v335: EFFECTIVE state + forced-off hover (the ONE state helper —
+    // the click still flips the STORED bit through the v253 seam).
+    let (eff, selected, link_hover) = mixer_link_chip(app);
     let r = ui
         .add_sized(
             [MIX_LINK_CHIP_W, 18.0],
-            egui::Button::selectable(!follow, RichText::new(mixer_link_label(follow)).small()),
+            egui::Button::selectable(selected, RichText::new(mixer_link_label(eff)).small()),
         )
-        .on_hover_text(MIX_LINK_HOVER);
+        .on_hover_text(link_hover);
     if r.clicked() {
         mixer_link_flip(app);
     }
@@ -34550,6 +34690,11 @@ fn mix_strip_hit(app: &App, py: f32) -> Option<usize> {
         .map(|(t, _)| *t)
 }
 
+/// v335 (card t_a4c0609e): the COLUMN layout's painter — hosted INSIDE
+/// the mixer subwindow (`mixer_window_body` dispatch) since the v68
+/// center-area takeover was retired. The panel-rect publish + the float
+/// "last used" write live in the wrapper; the painter itself is
+/// untouched (the strips/columns keep the SAME controls + setters).
 fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     let base = ui.max_rect();
     // v331: the registry reset lives at the TOP of ui_root now — one
@@ -34557,12 +34702,13 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     // v184 (MIX-SCR-1): the header row carries the scroll-mode toggle.
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(
-                "mix page \u{b7} one channel per track \u{b7} shift+wheel or the \
-                 scroller moves sideways \u{b7} F9 back to the grid",
-            )
-            .weak()
-            .small(),
+            // v335: the column view lives inside the mixer WINDOW now —
+            // the label must fit the narrowest dock (the v30 horizontal
+            // trap clips the trailing toggle silently), so it names the
+            // view only; the scroll law lives in the toggle's hover.
+            RichText::new("mixer columns \u{b7} one channel per track")
+                .weak()
+                .small(),
         );
         mix_scroll_mode_toggle(ui, app);
     });
@@ -35053,10 +35199,9 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // flow-derived rect drifts between the passes — strips then
     // land ~1700 px below the panel.
     let base = ui.max_rect();
-    // v184 (MIX-SCR-1): publish this frame's panel rect for the wheel
-    // router's shift+wheel yield test (consumed NEXT frame — the router
-    // runs before layout).
-    app.mix_panel_rect = base;
+    // v335: the panel-rect publish moved to `mixer_window_body` — the
+    // wheel router's shift+wheel yield test reads it for BOTH layouts
+    // (consumed NEXT frame — the router runs before layout).
     // v34 R6: the mixer shares the grid's vertical rhythm ONLY
     // while docked LEFT or RIGHT, where every strip must sit level
     // with its track row. Bottom-docked or floating it is an
@@ -35066,9 +35211,10 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // even when that anchor lived in a completely different part
     // of the window, so the bottom/floating mixer seemed welded to
     // the main GUI's scroll and layout).
-    // v68: while the mix page is open there is NO grid to be level
-    // with — the (stale) grid anchor must never drive strip y.
-    let tied = !mixer_independent(app) && !app.mix_tab;
+    // v335: the coupling is decided by the edge-class link law ALONE —
+    // the grid is always live now (the v68 center takeover is retired),
+    // so there is no stale-anchor state to sever any more.
+    let tied = !mixer_independent(app);
     let mut free_scroll = 0.0;
     if !tied {
         let over = ui.rect_contains_pointer(base);
@@ -36839,24 +36985,32 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                 });
             app.open_auto_editor(edit);
         }
-        // v68 (S4): the FL-style view switch, EARLY in the row on
-        // purpose — the toolbar is unwrapped and clips its tail in wide
-        // dock states (v30 trap), so a view-level control must not live
-        // at the end. A TOGGLE so the ON state reads in the toolbar
-        // itself (accent fill); F9 is the key equivalent.
-        let mut mt = app.mix_tab;
+        // v68 (S4): the view switch, EARLY in the row on purpose — the
+        // toolbar is unwrapped and clips its tail in wide dock states
+        // (v30 trap), so a view-level control must not live at the end.
+        // v335 (card t_a4c0609e): the toggle FLIPS THE MIXER
+        // SUBWINDOW's layout (strip ⇄ columns) through the ONE flip
+        // seam — F9 is the key equivalent, the grid is never touched. A
+        // TOGGLE so the ON state reads in the toolbar itself (accent
+        // fill): checked = the column view is the effective view.
+        let cols = matches!(
+            effective_view(mixer_edge_class(app), &app.mixer_view),
+            MixerView::Columns
+        );
+        let mut mt = cols;
         if ui
             .toggle_value(&mut mt, RichText::new("MIX").strong())
             .on_hover_text(
-                "Switch the main view to the full-page mixer (key: F9): \
-                 one channel column per track \u{b7} faders, pan, mute, \
-                 record, FX. The Mixer dock stays live and the grid is \
-                 untouched \u{b7} everything is where you left it.",
+                "Flip the mixer subwindow between its strip layout and \
+                 the channel-column layout (key: F9): one tall column \
+                 per track \u{b7} faders, pan, mute, record, FX. The \
+                 grid is never touched \u{b7} the mixer's dock edge picks \
+                 the default view and every flip is remembered per edge \
+                 class.",
             )
             .clicked()
         {
-            app.mix_tab = mt;
-            app.echo_mix_page();
+            app.toggle_mixer_view();
         }
         if ui
             .button(RichText::new("\u{266b} Piano roll").strong())
@@ -37083,21 +37237,15 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             grid_toolbar(ui, app);
         });
-        if !app.mix_tab {
-            let start2 = ui.cursor().min;
-            let rect2 = egui::Rect::from_min_max(start2, fence.max);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {
-                clip_props_strip(ui, app);
-            });
-        }
+        let start2 = ui.cursor().min;
+        let rect2 = egui::Rect::from_min_max(start2, fence.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {
+            clip_props_strip(ui, app);
+        });
         ui.separator();
-        // v68 (S4): the mix page takes the whole center area (FL's
-        // Mixing tab). Toolbar + top transport stay visible — the
-        // toggle and every keyboard shortcut keep working.
-        if app.mix_tab {
-            mix_page(ui, app);
-            return;
-        }
+        // v335 (card t_a4c0609e): the v68 center-area mix-page takeover
+        // is RETIRED — the grid is never replaced; both mixer layouts
+        // live inside the mixer subwindow (`mixer_window_body`).
         let sr = app.sample_rate.max(1) as f64;
         let total = app.total_len().max(1);
         let px = app.px_per_sec as f64;
@@ -56077,7 +56225,9 @@ mod tests {
         clear_canvas(&mut app);
         app.light_theme = light;
         app.ui_theme = "cap".to_string();
-        app.mix_tab = true; // the mix page records the column/fader rects
+        // v335: the column view lives inside the mixer window — float it
+        // (the deterministic rig); the window records the column/fader rects.
+        v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
         app.show_mixer = true;
         app.mixer_scroll_linked = true;
 
@@ -56158,7 +56308,9 @@ mod tests {
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         clear_canvas(&mut app);
         crate::theme::set_active_theme(None);
-        app.mix_tab = true;
+        // v335: the column view lives inside the mixer window — float it
+        // (the deterministic rig) and force the column view.
+        v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
         app.show_mixer = true;
         for _ in 0..2 {
             let _ = v331_overlay_frame(&mut app, &ctx);
@@ -56181,7 +56333,9 @@ mod tests {
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         clear_canvas(&mut app);
         app.ui_theme = "cap".to_string();
-        app.mix_tab = true;
+        // v335: the column view lives inside the mixer window — float it
+        // (the deterministic rig) and force the column view.
+        v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
         app.show_mixer = true;
         let out = v331_overlay_frame(&mut app, &ctx);
         assert!(
@@ -56221,7 +56375,9 @@ mod tests {
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         clear_canvas(&mut app);
         app.ui_theme = "cap".to_string();
-        app.mix_tab = true;
+        // v335: the column view lives inside the mixer window — float it
+        // (the deterministic rig) and force the column view.
+        v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
         app.show_mixer = true;
         app.mixer_scroll_linked = true;
         // Frame 1: the theme applies + the cap paints ON the fader.
@@ -56305,7 +56461,8 @@ mod tests {
             ctx.global_style_mut(|s| s.animation_time = 0.0);
             clear_canvas(&mut app);
             app.ui_theme = "skin".to_string();
-            app.mix_tab = true;
+            // v335: the column view lives inside the mixer window (float rig).
+            v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
             app.show_mixer = true;
             app.mixer_scroll_linked = true;
             let _ = v331_overlay_frame(&mut app, &ctx);
@@ -62392,6 +62549,9 @@ mod tests {
             (1, 0, false), // docked left  > tied
             (1, 1, false), // docked right > tied
             (1, 2, true),  // docked bottom > independent
+            // v335 (card t_a4c0609e): the link law covers BOTH top and
+            // bottom — a top dock no longer shares the grid rhythm.
+            (1, 3, true),  // docked top    > independent
             (0, 1, true),  // floating > independent
         ] {
             app.side_wins.dock[3] = [d, edge, 0];
@@ -62401,6 +62561,10 @@ mod tests {
                 "dock=[{d},{edge}] misclassified"
             );
         }
+        // v335: a bottom dock now DEFAULTS to the column view — this
+        // pin owns the STRIP layout's independence, so flip the class
+        // memory first (the per-class flip is the v335 law in action).
+        app.mixer_view.top_bottom = MixerView::Strip;
         // Bottom-dock the mixer, hover its panel and settle (a docked
         // panel that is NOT hovered is memo-skipped, so every geometric
         // probe must hold the pointer inside first).
@@ -72475,9 +72639,11 @@ mod tests {
 
     // ---- v68 (S4): FL-style full-page mix page ---------------------------
 
-    /// Toggle button: flips the view (grid galleys replaced by channel
-    /// columns and back), echoes the status, and the page carries one
-    /// column per track in its geometry table.
+    /// v335 RETARGET (card t_a4c0609e): the toolbar MIX toggle flips
+    /// the mixer WINDOW's view (strip ⇄ columns) — the grid is NEVER
+    /// replaced (the v68 center takeover is retired); the column layout
+    /// paints inside the window and one column per track lands in the
+    /// geometry table.
     #[test]
     fn v68_mix_tab_toggle_button_swaps_views() {
         let mut app = headless_app("v68toggle");
@@ -72485,23 +72651,24 @@ mod tests {
         clear_canvas(&mut app);
         app.show_master = false;
         frame(&mut app, &ctx, vec![]);
-        assert!(!app.mix_tab, "starts on the grid");
         assert!(
             galley_at(&mut app, &ctx, "T1 track").is_some(),
             "grid lane tag painted before the toggle"
         );
         click_exact(&mut app, &ctx, "MIX");
         frame(&mut app, &ctx, vec![]);
-        assert!(app.mix_tab, "toggle flipped");
         assert!(
-            app.status.contains("mix page: on"),
+            app.status.contains("mixer: columns"),
             "status echoed: {:?}",
             app.status
         );
+        // The grid SURVIVES the flip (the takeover is retired).
         assert!(
-            galley_at(&mut app, &ctx, "T1 track").is_none(),
-            "grid replaced while the page is open"
+            galley_at(&mut app, &ctx, "T1 track").is_some(),
+            "grid untouched while the column view is open"
         );
+        // The columns paint inside the mixer window (hover: memo-skip).
+        v335_hover_mixer(&mut app, &ctx, 4);
         assert!(
             galley_at(&mut app, &ctx, "Ch 1").is_some(),
             "first column painted"
@@ -72509,60 +72676,17 @@ mod tests {
         assert_eq!(app.mix_geom.fader.len(), app.n_tracks, "one column per track");
         click_exact(&mut app, &ctx, "MIX");
         frame(&mut app, &ctx, vec![]);
-        assert!(!app.mix_tab, "toggle back");
-        assert!(app.status.contains("mix page: off"));
+        assert!(app.status.contains("mixer: strips"));
         assert!(
             galley_at(&mut app, &ctx, "T1 track").is_some(),
-            "grid returned"
+            "grid still there"
         );
     }
 
-    /// F9 opens the page and closes it again, with a status echo either
-    /// way (the toolbar toggle is the pointer route; both echo alike).
-    #[test]
-    fn v68_mix_tab_f9_hotkey() {
-        let mut app = headless_app("v68f9");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.show_master = false;
-        frame(&mut app, &ctx, vec![]);
-        frame_keys(
-            &mut app,
-            &ctx,
-            vec![
-                key_ev(egui::Key::F9, egui::Modifiers::NONE),
-                // release: without it egui considers F9 still held and
-                // reclassifies the NEXT press as auto-repeat.
-                egui::Event::Key {
-                    key: egui::Key::F9,
-                    physical_key: None,
-                    pressed: false,
-                    repeat: false,
-                    modifiers: Default::default(),
-                },
-            ],
-        );
-        assert!(app.mix_tab, "F9 opens the mix page");
-        assert!(app.status.contains("mix page: on"), "{:?}", app.status);
-        frame_keys(
-            &mut app,
-            &ctx,
-            vec![
-                key_ev(egui::Key::F9, egui::Modifiers::NONE),
-                // release: without it egui considers F9 still held and
-                // reclassifies the NEXT press as auto-repeat.
-                egui::Event::Key {
-                    key: egui::Key::F9,
-                    physical_key: None,
-                    pressed: false,
-                    repeat: false,
-                    modifiers: Default::default(),
-                },
-            ],
-        );
-        assert!(!app.mix_tab, "F9 closes it again");
-        assert!(app.status.contains("mix page: off"));
-    }
+    // v335 (card t_a4c0609e): v68_mix_tab_f9_hotkey is REPLACED by
+    // v335_f9_flips_mixer_not_grid — the F9 contract changed: the flip
+    // now targets the mixer SUBWINDOW's view (the grid is never touched,
+    // the view persists per edge class, and a closed mixer opens).
 
     /// Alignment (goal 4): every PAINTED column shares the header line,
     /// the fader top/height, and the pan row line. Off-screen columns
@@ -72574,23 +72698,11 @@ mod tests {
         clear_canvas(&mut app);
         app.show_master = false;
         frame(&mut app, &ctx, vec![]);
-        frame_keys(
-            &mut app,
-            &ctx,
-            vec![
-                key_ev(egui::Key::F9, egui::Modifiers::NONE),
-                // release: without it egui considers F9 still held and
-                // reclassifies the NEXT press as auto-repeat.
-                egui::Event::Key {
-                    key: egui::Key::F9,
-                    physical_key: None,
-                    pressed: false,
-                    repeat: false,
-                    modifiers: Default::default(),
-                },
-            ],
-        );
+        press_f9(&mut app, &ctx);
         frame(&mut app, &ctx, vec![]);
+        // v335: the column view lives inside the mixer window — hover it
+        // so the columns paint (the v253 memo-skip law).
+        v335_hover_mixer(&mut app, &ctx, 3);
         assert_eq!(app.mix_geom.fader.len(), app.n_tracks);
         assert_eq!(app.mix_geom.gain.len(), app.n_tracks);
         let drawn: Vec<(egui::Rect, egui::Rect, egui::Rect, egui::Rect)> = app
@@ -72626,23 +72738,11 @@ mod tests {
         clear_canvas(&mut app);
         app.show_master = false;
         frame(&mut app, &ctx, vec![]);
-        frame_keys(
-            &mut app,
-            &ctx,
-            vec![
-                key_ev(egui::Key::F9, egui::Modifiers::NONE),
-                // release: without it egui considers F9 still held and
-                // reclassifies the NEXT press as auto-repeat.
-                egui::Event::Key {
-                    key: egui::Key::F9,
-                    physical_key: None,
-                    pressed: false,
-                    repeat: false,
-                    modifiers: Default::default(),
-                },
-            ],
-        );
+        press_f9(&mut app, &ctx);
         frame(&mut app, &ctx, vec![]);
+        // v335: the column view lives inside the mixer window — hover it
+        // so the columns paint (the v253 memo-skip law).
+        v335_hover_mixer(&mut app, &ctx, 3);
         let r = app.mix_geom.fader[1];
         assert!(r.height() > 0.0, "column 2 visible");
         app.trk_vol[1] = 100; // out of the way of the drag target
@@ -72681,23 +72781,11 @@ mod tests {
         clear_canvas(&mut app);
         app.show_master = false;
         frame(&mut app, &ctx, vec![]);
-        frame_keys(
-            &mut app,
-            &ctx,
-            vec![
-                key_ev(egui::Key::F9, egui::Modifiers::NONE),
-                // release: without it egui considers F9 still held and
-                // reclassifies the NEXT press as auto-repeat.
-                egui::Event::Key {
-                    key: egui::Key::F9,
-                    physical_key: None,
-                    pressed: false,
-                    repeat: false,
-                    modifiers: Default::default(),
-                },
-            ],
-        );
+        press_f9(&mut app, &ctx);
         frame(&mut app, &ctx, vec![]);
+        // v335: the column view lives inside the mixer window — hover it
+        // so the columns paint (the v253 memo-skip law).
+        v335_hover_mixer(&mut app, &ctx, 3);
         let h = app.mix_geom.head[2];
         assert!(h.height() > 0.0, "column 3 visible");
         rmb(&mut app, &ctx, h.center());
@@ -72712,9 +72800,11 @@ mod tests {
         assert_eq!(app.status, "track 3 color: teal", "status echoes");
     }
 
-    /// With the page open, the docked mixer must NOT follow the (now
-    /// meaningless) grid scroll: strips hold their place when vscroll
-    /// changes. (The tied mode is exactly the lane this severs.)
+    /// v335 RETARGET (card t_a4c0609e): the view flip never rewires the
+    /// strip↔grid coupling — the old "page open severs the tie" state is
+    /// gone (the grid is always live now). Docked RIGHT + linked: after
+    /// a full column-view round trip the strips STILL track the grid
+    /// scroll (the v34 R6 tied law).
     #[test]
     fn v68_mix_tab_dock_strips_ignore_grid_scroll() {
         let mut app = headless_app("v68dock");
@@ -72722,43 +72812,402 @@ mod tests {
         clear_canvas(&mut app);
         app.show_master = false;
         frame(&mut app, &ctx, vec![]);
-        frame_keys(
-            &mut app,
-            &ctx,
-            vec![
-                key_ev(egui::Key::F9, egui::Modifiers::NONE),
-                // release: without it egui considers F9 still held and
-                // reclassifies the NEXT press as auto-repeat.
-                egui::Event::Key {
-                    key: egui::Key::F9,
-                    physical_key: None,
-                    pressed: false,
-                    repeat: false,
-                    modifiers: Default::default(),
-                },
-            ],
-        );
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![]);
-        }
+        v335_hover_mixer(&mut app, &ctx, 3);
+        // v335: track 2, not track 1 — the +60px grid scroll carries
+        // track 1's strip ABOVE the dock band (clipped out of the
+        // paint list); track 2 stays well inside it.
         let strip_y = |app: &mut App, ctx: &egui::Context| -> f32 {
-            galley_centers(app, ctx, "Track 1", false)
+            galley_centers(app, ctx, "Track 2", false)
                 .into_iter()
                 .filter(|c| c.x > 1000.0 && c.y < 853.0) // mixer dock band
                 .min_by(|a, b| a.y.total_cmp(&b.y))
                 .expect("docked mixer strip painted")
                 .y
         };
+        // A full flip round trip through the column view.
+        press_f9(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        press_f9(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        v335_hover_mixer(&mut app, &ctx, 3);
         let y1 = strip_y(&mut app, &ctx);
-        app.vscroll = 500.0;
+        // v335: `vscroll` is a per-frame MIRROR of the grid ScrollArea
+        // state — drive the real seam (the v240/v279 idiom) so the tied
+        // strips actually move.
+        let id = app.grid_scroll_id.expect("grid scroll id published");
+        ctx.data_mut(|d| {
+            let st = d.get_temp_mut_or_default::<egui::scroll_area::State>(id);
+            st.offset.y += 60.0;
+        });
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         let y2 = strip_y(&mut app, &ctx);
         assert!(
-            (y1 - y2).abs() < 0.5,
-            "docked strips drifted with the grid scroll while the mix \
-             page was open: {y1} -> {y2}"
+            (y1 - y2).abs() > 20.0,
+            "tied strips still track the grid scroll after a view round \
+             trip: {y1} -> {y2}"
         );
+    }
+
+    // ================= v335 (card t_a4c0609e): F9 flips the MIXER
+    // ================= SUBWINDOW's layout — the center-area takeover is
+    // retired; the dock edge picks the view; non-side docks force the
+    // link off while the stored choice stays remembered. Requirements:
+    // scratch slooper-v335/REQUIREMENTS.md. =============================
+
+    /// v335 AC: THE pure matrix — edge ∈ {left,right,top,bottom,float} ×
+    /// remembered ∈ {strip,columns} → effective view; the edge-class
+    /// mapping comes straight off the dock table; the link law links
+    /// ONLY side docks. No GUI needed (the laws are pure functions).
+    #[test]
+    fn v335_effective_view_matrix() {
+        let mut app = headless_app("v335mat");
+        // The edge-class mapping (docked edge encoding: 0 left / 1 right
+        // / 2 bottom / 3 top).
+        for (d, edge, want) in [
+            (1, 0, MixerEdgeClass::Side),
+            (1, 1, MixerEdgeClass::Side),
+            (1, 2, MixerEdgeClass::TopBottom),
+            (1, 3, MixerEdgeClass::TopBottom),
+            (0, 1, MixerEdgeClass::Float),
+        ] {
+            app.side_wins.dock[3] = [d, edge, 0];
+            assert_eq!(
+                mixer_edge_class(&app),
+                want,
+                "dock=[{d},{edge}] misclassified"
+            );
+        }
+        // The view matrix: every class reads ITS memory.
+        for mem in [
+            crate::config::MixerViewMemory {
+                side: MixerView::Strip,
+                top_bottom: MixerView::Strip,
+                float: MixerView::Strip,
+            },
+            crate::config::MixerViewMemory {
+                side: MixerView::Columns,
+                top_bottom: MixerView::Columns,
+                float: MixerView::Columns,
+            },
+        ] {
+            for (class, want) in [
+                (MixerEdgeClass::Side, mem.side),
+                (MixerEdgeClass::TopBottom, mem.top_bottom),
+                (MixerEdgeClass::Float, mem.float),
+            ] {
+                assert_eq!(effective_view(class, &mem), want, "{class:?} @ {mem:?}");
+            }
+        }
+        // The link law: only side docks link; the stored choice alone
+        // never fails a link on a side dock.
+        for follow in [true, false] {
+            assert_eq!(effective_link(MixerEdgeClass::Side, follow), follow);
+            assert!(!effective_link(MixerEdgeClass::TopBottom, follow));
+            assert!(!effective_link(MixerEdgeClass::Float, follow));
+        }
+    }
+
+    /// v335 AC: F9 flips the mixer window's view and NEVER touches the
+    /// main area — grid galleys, scroll, anchor and selection are
+    /// untouched; the flip persists per edge class through a restart
+    /// (Config round-trip).
+    #[test]
+    fn v335_f9_flips_mixer_not_grid() {
+        let mut app = headless_app("v335f9");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "T1 track").is_some(),
+            "grid painted before the flip"
+        );
+        let (vscroll0, anchor0, sel0, clips0) =
+            (app.vscroll, app.grid_anchor, app.selected, app.sel_clips.clone());
+        // Default layout: docked RIGHT = Side class, strips default.
+        assert_eq!(
+            effective_view(mixer_edge_class(&app), &app.mixer_view),
+            MixerView::Strip,
+            "side docks default to strips"
+        );
+        press_f9(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.mixer_view.side,
+            MixerView::Columns,
+            "flip persisted per class"
+        );
+        assert!(app.status.contains("mixer: columns"), "{:?}", app.status);
+        // The main area is UNTOUCHED (the takeover is retired).
+        assert_eq!(app.vscroll, vscroll0, "grid scroll untouched");
+        assert_eq!(app.grid_anchor, anchor0, "grid anchor untouched");
+        assert_eq!(app.selected, sel0, "selection untouched");
+        assert_eq!(app.sel_clips, clips0, "clip selection untouched");
+        assert!(
+            galley_at(&mut app, &ctx, "T1 track").is_some(),
+            "the grid SURVIVES the flip"
+        );
+        // The columns paint inside the window (hover: memo-skip law).
+        v335_hover_mixer(&mut app, &ctx, 4);
+        assert!(
+            app.mix_geom.fader.iter().any(|r| r.height() > 0.0),
+            "columns painted in the window"
+        );
+        // Restart round-trip: the per-class memory survives through Config.
+        let b = App::new(Backend::start());
+        assert_eq!(b.mixer_view.side, MixerView::Columns, "memory round-trips");
+        // Flip back: strips again, echo names them.
+        press_f9(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.mixer_view.side, MixerView::Strip, "flip back");
+        assert!(app.status.contains("mixer: strips"), "{:?}", app.status);
+    }
+
+    /// v335 AC: F9 with the mixer CLOSED opens it (remembered slot) in
+    /// the flipped layout.
+    #[test]
+    fn v335_f9_opens_closed_mixer() {
+        let mut app = headless_app("v335open");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.show_mixer = false;
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.show_mixer, "closed to start");
+        press_f9(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.show_mixer, "F9 opened the mixer window");
+        assert_eq!(app.mixer_view.side, MixerView::Columns, "opened FLIPPED");
+        assert!(app.status.contains("mixer: columns"), "{:?}", app.status);
+        // The remembered slot: still docked right (the default layout).
+        assert!(is_docked(&app, 3), "the remembered slot survives");
+        v335_hover_mixer(&mut app, &ctx, 4);
+        assert!(
+            app.mix_geom.fader.iter().any(|r| r.height() > 0.0),
+            "the flipped layout paints"
+        );
+    }
+
+    /// v335 AC: per-class memory — a flip at RIGHT is remembered for
+    /// the side class; moving BOTTOM (columns default) and back RIGHT
+    /// RESTORES the remembered side view (it was not inherited from the
+    /// bottom class). The bottom flip is remembered too, and FLOATING
+    /// shows the last-used view.
+    #[test]
+    fn v335_flip_remembered_per_class() {
+        let mut app = headless_app("v335cls");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        frame(&mut app, &ctx, vec![]);
+        // Docked right (default): flip the side class to columns.
+        press_f9(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.mixer_view.side, MixerView::Columns);
+        // Move to BOTTOM: the top/bottom class default (columns) shows.
+        app.side_wins.dock[3] = [1, 2, 0];
+        v335_hover_mixer(&mut app, &ctx, 4);
+        assert_eq!(
+            effective_view(mixer_edge_class(&app), &app.mixer_view),
+            MixerView::Columns
+        );
+        // Flip at bottom: the top/bottom memory flips to strips.
+        press_f9(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.mixer_view.top_bottom, MixerView::Strip);
+        // Back to RIGHT: the remembered SIDE view (columns) returns.
+        app.side_wins.dock[3] = [1, 1, 0];
+        v335_hover_mixer(&mut app, &ctx, 4);
+        assert_eq!(
+            effective_view(mixer_edge_class(&app), &app.mixer_view),
+            MixerView::Columns,
+            "bottom→right restores the remembered side view"
+        );
+        // FLOATING: the last-used view (the paint pass keeps it fresh).
+        app.side_wins.dock[3] = [0, 1, 0];
+        v335_hover_mixer(&mut app, &ctx, 4);
+        assert_eq!(
+            effective_view(mixer_edge_class(&app), &app.mixer_view),
+            MixerView::Columns,
+            "float = last used"
+        );
+    }
+
+    /// v335 AC (card t_a4c0609e): the link law — dock a SIDE linked →
+    /// move BOTTOM: effective link OFF + the chip shows the EFFECTIVE
+    /// own-layout + the stored flag still ON → back to the side: linked
+    /// again. With the stored flag OFF it stays off on both. Config
+    /// round-trip included.
+    #[test]
+    fn v335_link_edge_forcing() {
+        let mut app = headless_app("v335link");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        v253_mixer_docked(&mut app, &ctx); // dock LEFT + hover (Side class)
+        assert!(app.mixer_follow_tracks, "stored default ON");
+        assert!(!mixer_independent(&app), "side dock + stored ON = linked");
+        assert!(
+            !galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
+            "the chip shows the linked label on a side dock"
+        );
+        // Move to BOTTOM: effective link OFF (the grid law does not apply).
+        app.side_wins.dock[3] = [1, 2, 0];
+        v335_hover_mixer(&mut app, &ctx, 4);
+        assert!(mixer_independent(&app), "bottom dock = forced independent");
+        assert!(
+            app.mixer_follow_tracks,
+            "the stored choice is REMEMBERED (still ON)"
+        );
+        let g2 = galley_centers(&mut app, &ctx, "link: own layout", true)
+            .first()
+            .copied()
+            .expect("the chip shows the EFFECTIVE (forced) own-layout");
+        let pr = app.dock_rects[3];
+        assert!(
+            g2.y >= pr[1] && g2.y <= pr[1] + WIN_HEAD_H + 2.0,
+            "the chip rides the header band: {g2:?} dock_rect {pr:?}"
+        );
+        // Back to a SIDE dock: linked again (the remembered choice).
+        app.side_wins.dock[3] = [1, 1, 0];
+        v335_hover_mixer(&mut app, &ctx, 4);
+        assert!(!mixer_independent(&app), "side dock again = linked (remembered)");
+        assert!(
+            !galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
+            "the linked label returns on a side dock"
+        );
+        // Stored OFF stays off on BOTH placements.
+        app.set_mixer_follow_tracks(false);
+        app.side_wins.dock[3] = [1, 0, 0];
+        v335_hover_mixer(&mut app, &ctx, 4);
+        assert!(
+            mixer_independent(&app),
+            "stored OFF: independent while docked left"
+        );
+        app.side_wins.dock[3] = [1, 2, 0];
+        v335_hover_mixer(&mut app, &ctx, 4);
+        assert!(
+            mixer_independent(&app),
+            "stored OFF: independent at bottom too"
+        );
+        // Config round-trip: the stored bit survives the forced state.
+        let b = App::new(Backend::start());
+        assert!(!b.mixer_follow_tracks, "stored OFF round-trips");
+        assert_eq!(
+            b.mixer_view.side,
+            MixerView::Strip,
+            "side memory untouched by the link law"
+        );
+    }
+
+    /// v335 AC: the toolbar MIX toggle rides the SAME seam as F9 (all
+    /// three entry points) and flips the effective view — the grid is
+    /// untouched.
+    #[test]
+    fn v335_toolbar_toggle_flips_view() {
+        let mut app = headless_app("v335tb");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        frame(&mut app, &ctx, vec![]);
+        click_exact(&mut app, &ctx, "MIX");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.mixer_view.side,
+            MixerView::Columns,
+            "toolbar flip persisted"
+        );
+        assert!(app.status.contains("mixer: columns"), "{:?}", app.status);
+        assert!(
+            galley_at(&mut app, &ctx, "T1 track").is_some(),
+            "grid untouched"
+        );
+        v335_hover_mixer(&mut app, &ctx, 4);
+        assert!(
+            app.mix_geom.fader.iter().any(|r| r.height() > 0.0),
+            "columns painted in the window"
+        );
+        click_exact(&mut app, &ctx, "MIX");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.mixer_view.side, MixerView::Strip, "toggle back");
+        assert!(app.status.contains("mixer: strips"));
+    }
+
+    /// v335 AC (law 6): ONE flip seam — F9, the rebindable action and
+    /// the toolbar toggle ALL ride `toggle_mixer_view`; no entry point
+    /// grew a second home. Concat-split needles (v243 law) + the
+    /// active-call filter (the v12e vacuity lesson: a commented-out
+    /// call must NOT count).
+    #[test]
+    fn v335_flip_seam_single_home() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let active = |needle: &str| {
+            prod.lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("//") && !t.starts_with("///") && l.contains(needle)
+                })
+                .count()
+        };
+        let call = concat!("toggle_mixer", "_view()");
+        assert_eq!(
+            active(call),
+            3,
+            "exactly three call sites: F9 handler + MidiAction dispatch + toolbar toggle"
+        );
+        // The seam itself exists once.
+        assert_eq!(
+            active(concat!("fn toggle_mixer", "_view(&mut self)")),
+            1
+        );
+        // The echo rides the seam only (one status voice).
+        assert_eq!(active(concat!("self.echo_mixer", "_view()")), 1);
+    }
+
+    /// v335 AC: the center-area takeover is GONE — no active `mix_tab`
+    /// reference survives in production source, and `mix_page` is hosted
+    /// ONLY by the window-body wrapper (the v68 center call is retired).
+    #[test]
+    fn v335_no_center_takeover() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        for l in prod.lines() {
+            let t = l.trim_start();
+            assert!(
+                (t.starts_with("//") || t.starts_with("///")) || !l.contains(concat!("mix_", "tab")),
+                "the retired mix_tab token survives on an active line: {l:?}"
+            );
+        }
+        let hosts: Vec<&str> = prod
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("///") && l.contains(concat!("mix_", "page(ui, app)"))
+            })
+            .collect();
+        assert_eq!(hosts.len(), 1, "mix_page is hosted exactly once: {hosts:?}");
+        assert!(
+            hosts[0].contains(concat!("MixerView::Columns", " => mix_page(ui, app),")),
+            "the host is the window-body view dispatch: {:?}",
+            hosts[0]
+        );
+    }
+
+    /// v335 AC: an OLD config without the new field loads the defaults
+    /// (side=strips, top/bottom=columns) — and a config carrying the
+    /// field round-trips through serde.
+    #[test]
+    fn v335_old_config_loads_default_memory() {
+        let old: crate::config::Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.mixer_view, crate::config::MixerViewMemory::default());
+        let carried: crate::config::Config = serde_json::from_str(
+            r#"{"mixer_view":{"side":"Columns","top_bottom":"Strip","float":"Strip"}}"#,
+        )
+        .unwrap();
+        assert_eq!(carried.mixer_view.side, MixerView::Columns);
+        assert_eq!(carried.mixer_view.top_bottom, MixerView::Strip);
     }
 
     // ================= v69: drum kit user presets + per-pad import ======
@@ -78859,11 +79308,22 @@ mod tests {
         assert_eq!(app.track_sel, vec![2, 3], "anchor survives a shift run");
         assert_eq!(app.status, "tracks 3\u{2013}4 selected (2)");
         v94_assert_sel_inv(&app);
-        // Same language on the mix page (shared seam — no drift): opening
-        // the page and plain-clicking REPLACES the strip-built set.
+        // Same language in the mixer's column view (shared seam — no
+        // drift): flipping the window and plain-clicking REPLACES the
+        // strip-built set. v335: the default band hides "Ch 4" (the
+        // window is the column host now) and the docked panel's size is
+        // sticky mid-session — float the mixer at a wide rect (the first
+        // float open honours the requested rect) so the columns fit.
+        app.side_wins.dock[3] = [0, 1, 0];
+        app.side_wins.mixer = [820.0, 78.0, 620.0, 700.0];
         click_exact(&mut app, &ctx, "MIX");
         frame(&mut app, &ctx, vec![]);
-        assert!(app.mix_tab, "page open");
+        v335_hover_mixer(&mut app, &ctx, 3);
+        assert_eq!(
+            effective_view(mixer_edge_class(&app), &app.mixer_view),
+            MixerView::Columns,
+            "column view open"
+        );
         let ch = |app: &mut App, ctx: &egui::Context, n: usize| -> egui::Pos2 {
             let c: Vec<egui::Pos2> = galley_centers(app, ctx, &format!("Ch {n}"), true)
                 .into_iter()
@@ -79467,21 +79927,17 @@ mod tests {
     /// Open the full-page mixer through F9 (release included: without it
     /// egui counts the NEXT F9 as auto-repeat — the v68 trap).
     fn v99_open_mix(app: &mut App, ctx: &egui::Context) {
-        frame_keys(
-            app,
-            ctx,
-            vec![
-                key_ev(egui::Key::F9, egui::Modifiers::NONE),
-                egui::Event::Key {
-                    key: egui::Key::F9,
-                    physical_key: None,
-                    pressed: false,
-                    repeat: false,
-                    modifiers: Default::default(),
-                },
-            ],
-        );
         frame(app, ctx, vec![]);
+        press_f9(app, ctx);
+        frame(app, ctx, vec![]);
+        // v335: the flip opens the column view inside the mixer window —
+        // hover it so the columns paint (the v253 memo-skip law).
+        v335_hover_mixer(app, ctx, 3);
+        assert_eq!(
+            effective_view(mixer_edge_class(app), &app.mixer_view),
+            MixerView::Columns,
+            "F9 opened the column view"
+        );
     }
 
     /// v99 (sc-5) -> v260 (SC-LISTEN) RETARGET (card t_4f016777): the MIX
@@ -79499,9 +79955,11 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         app.show_master = false;
+        // v335: the column view lives in the mixer window — widen the
+        // dock so the six-plus columns this pin counts are visible.
+        app.side_wins.mixer[2] = 940.0;
         frame(&mut app, &ctx, vec![]);
-        v99_open_mix(&mut app, &ctx);
-        assert!(app.mix_tab, "F9 opened the mix page");
+        v99_open_mix(&mut app, &ctx); // the helper asserts the flip
         let painted = app.mix_geom.fader.iter().filter(|r| r.height() > 0.0).count();
         assert!(painted >= 6, "the mix page still lays out columns: {painted}");
         // Anti-vacuity: the consumer-side SC control (v204) still paints a
@@ -86363,14 +86821,19 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert_eq!(app.status, "track 1: muted", "dock strip mute echoes");
-        // Mix-page column entry: the leftmost "on" is track 1's column.
-        app.mix_tab = true;
+        // v335: the column view lives INSIDE the mixer window — flip
+        // through the toolbar and hover it (the window stays on the
+        // right dock: the SEQUENCE separates the two entry points).
         app.status = String::new();
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
+        click_exact(&mut app, &ctx, "MIX");
+        frame(&mut app, &ctx, vec![]);
+        v335_hover_mixer(&mut app, &ctx, 3);
+        // v335: the window starts LEFT of x=1000 — keep only the cells
+        // inside the published dock rect (the strip view is off now, so
+        // every "on" galley in the band is a column cell).
+        let dr = app.dock_rects[3];
         let mut cols = galley_centers(&mut app, &ctx, "on", true);
-        cols.retain(|p| p.x < 1000.0); // mix page lives LEFT of the dock
+        cols.retain(|p| p.x >= dr[0] && p.x <= dr[0] + dr[2]);
         assert!(!cols.is_empty(), "mix columns paint mute cells");
         cols.sort_by(|p, q| p.x.total_cmp(&q.x));
         click_pt(&mut app, &ctx, cols[0]);
@@ -89171,23 +89634,17 @@ mod tests {
     /// v184 helper: open the mix page (the F9 seam) and settle.
     fn v184_mix_open(app: &mut App, ctx: &egui::Context) {
         frame(app, ctx, vec![]);
-        frame_keys(
-            app,
-            ctx,
-            vec![
-                key_ev(egui::Key::F9, egui::Modifiers::NONE),
-                egui::Event::Key {
-                    key: egui::Key::F9,
-                    physical_key: None,
-                    pressed: false,
-                    repeat: false,
-                    modifiers: Default::default(),
-                },
-            ],
+        press_f9(app, ctx);
+        frame(app, ctx, vec![]);
+        frame(app, ctx, vec![]);
+        // v335: the column view lives inside the mixer window — hover it
+        // so the columns paint (the v253 memo-skip law).
+        v335_hover_mixer(app, ctx, 3);
+        assert_eq!(
+            effective_view(mixer_edge_class(app), &app.mixer_view),
+            MixerView::Columns,
+            "F9 opened the column view"
         );
-        frame(app, ctx, vec![]);
-        frame(app, ctx, vec![]);
-        assert!(app.mix_tab, "F9 opened the mix page");
     }
 
     /// v184 helper: painted column x-positions from the pin geometry table
@@ -89285,7 +89742,13 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         let x1 = v184_head_xs(&app);
-        assert_eq!(x0.len(), x1.len());
+        // v335: the window may reveal one MORE column as it scrolls —
+        // the LINKED law is the SAME delta for every column, not a
+        // fixed visible count.
+        assert!(
+            x0.len() >= 3 && x1.len() >= x0.len(),
+            "columns painted: {x0:?} vs {x1:?}"
+        );
         let mut shifts = Vec::new();
         for ((t, a), (_, b)) in x0.iter().zip(&x1) {
             shifts.push((t, a - b));
@@ -89428,56 +89891,80 @@ mod tests {
     /// offsets to 0 — asserted too.
     #[test]
     fn v184_mix_col_vscroll_short_page() {
-        let mut app = headless_app("v184vy");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.show_master = false;
-        app.mix_tab = true;
-        // Short viewport: the content minimum is MIX_COL_MIN_H (v327: the
-        // honest 82+100+180 — the drawn fader fits its reserve).
-        for _ in 0..3 {
-            v184_vp(&mut app, &ctx, 1440.0, 300.0, vec![]);
+        // v335 RETARGET (3rd): the column view lives inside the mixer
+        // window, and BOTH the window size and the egui context are
+        // sticky within a session (the v327 strip-axis rig uses one app
+        // AND one fresh context per width for the same reason) — so
+        // each section gets a FRESH app + context floated at its window
+        // height. A shared ctx leaks the previous section's smooth-
+        // scroll tail AND its remembered window rect into the next.
+        // SHORT window, LINKED: the content minimum (MIX_COL_MIN_H = 82
+        // + 100 + 180, v327: the honest strip reserves) is the binding
+        // constraint and the plain wheel scrolls every column together.
+        {
+            let mut app = headless_app("v184vy");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            v335_float_columns(&mut app, [300.0, 60.0, 800.0, 300.0]);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let t0 = v184_head_tops(&app);
+            assert!(t0.len() >= 2, "columns painted at h=300");
+            v184_vp(&mut app, &ctx, 1440.0, 853.0, v184_wheel(700.0, 210.0, 0.0, -80.0, false));
+            v184_vp(&mut app, &ctx, 1440.0, 853.0, vec![]);
+            v184_vp(&mut app, &ctx, 1440.0, 853.0, vec![]);
+            let t1 = v184_head_tops(&app);
+            let d0 = t0[0].1 - t1[0].1;
+            assert!(d0 > 5.0, "the short page scrolled up: {d0:.1}");
+            for ((t, a), (_, b)) in t0.iter().zip(&t1) {
+                let d = a - b;
+                assert!((d - d0).abs() < 0.6, "LINKED scrolled all columns together: {d:.1} vs {d0:.1} (col {t})");
+            }
         }
-        let t0 = v184_head_tops(&app);
-        assert!(t0.len() >= 2, "columns painted at h=300");
-        v184_vp(&mut app, &ctx, 1440.0, 300.0, v184_wheel(120.0, 200.0, 0.0, -80.0, false));
-        v184_vp(&mut app, &ctx, 1440.0, 300.0, vec![]);
-        v184_vp(&mut app, &ctx, 1440.0, 300.0, vec![]);
-        let t1 = v184_head_tops(&app);
-        let d0 = t0[0].1 - t1[0].1;
-        assert!(d0 > 5.0, "the short page scrolled up: {d0:.1}");
-        for ((t, a), (_, b)) in t0.iter().zip(&t1) {
-            let d = a - b;
-            assert!((d - d0).abs() < 0.6, "LINKED scrolled all columns together: {d:.1} vs {d0:.1} (col {t})");
-        }
-        // Tall viewport: overflow clamps to 0 — the offsets reset and the
+        // TALL window: overflow clamps to 0 — the offsets reset and the
         // plain wheel is a NO-OP (negative control).
-        app.n_tracks = 12;
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
+        {
+            let mut app = headless_app("v184vy-tall");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            app.n_tracks = 12; // more content so the tall window still fits
+            v335_float_columns(&mut app, [300.0, 60.0, 800.0, 700.0]);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            assert_eq!(app.mix_page_y, 0.0, "a tall page pins the vertical axis at 0");
+            let t2 = v184_head_tops(&app);
+            v184_vp(&mut app, &ctx, 1440.0, 853.0, v184_wheel(700.0, 210.0, 0.0, -80.0, false));
+            for _ in 0..2 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let t3 = v184_head_tops(&app);
+            for ((t, a), (_, b)) in t2.iter().zip(&t3) {
+                assert!((a - b).abs() < 0.6, "wheel on a tall page moved col {t}: {a} -> {b}");
+            }
         }
-        assert_eq!(app.mix_page_y, 0.0, "a tall page pins the vertical axis at 0");
-        let t2 = v184_head_tops(&app);
-        frame(&mut app, &ctx, v184_wheel(120.0, 200.0, 0.0, -80.0, false));
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![]);
+        // PER-STRIP on the short window: only the cursor column slides.
+        {
+            let mut app = headless_app("v184vy-ps");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            v335_float_columns(&mut app, [300.0, 60.0, 800.0, 300.0]);
+            app.set_mixer_scroll_linked(false);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let u0 = v184_head_tops(&app);
+            let cx = app.mix_geom.head[0].center().x;
+            v184_vp(&mut app, &ctx, 1440.0, 853.0, v184_wheel(cx, 210.0, 0.0, -80.0, false));
+            v184_vp(&mut app, &ctx, 1440.0, 853.0, vec![]);
+            let u1 = v184_head_tops(&app);
+            assert!(u0[0].1 - u1[0].1 > 5.0, "the cursor column slid up");
+            assert!((u0[1].1 - u1[1].1).abs() < 0.6, "the other column froze");
         }
-        let t3 = v184_head_tops(&app);
-        for ((t, a), (_, b)) in t2.iter().zip(&t3) {
-            assert!((a - b).abs() < 0.6, "wheel on a tall page moved col {t}: {a} -> {b}");
-        }
-        // PER-STRIP on the short page: only the cursor column slides.
-        app.set_mixer_scroll_linked(false);
-        for _ in 0..3 {
-            v184_vp(&mut app, &ctx, 1440.0, 300.0, vec![]);
-        }
-        let u0 = v184_head_tops(&app);
-        let cx = app.mix_geom.head[0].center().x;
-        v184_vp(&mut app, &ctx, 1440.0, 300.0, v184_wheel(cx, 200.0, 0.0, -80.0, false));
-        v184_vp(&mut app, &ctx, 1440.0, 300.0, vec![]);
-        let u1 = v184_head_tops(&app);
-        assert!(u0[0].1 - u1[0].1 > 5.0, "the cursor column slid up");
-        assert!((u0[1].1 - u1[1].1).abs() < 0.6, "the other column froze");
     }
 
     /// R1/router: shift+wheel is the mixer's sideways scroller over the
@@ -90157,16 +90644,16 @@ mod tests {
     // one write home, R7). Engine-side routing laws are v186's pins.
     // =================================================================
 
-    /// R1/R2 preamble: a MIX PAGE with 4 tracks, nothing covering the
-    /// columns (dock mixer AND MASTER OUT off) so the `Route` buttons
-    /// exist exactly once per column, left to right.
+    /// R1/R2 preamble (v335 RETARGET): the mixer window's COLUMN VIEW
+    /// with 4 tracks — the window floats wide enough for all four
+    /// columns (130+8 pitch) with MASTER OUT off, so the `Route`
+    /// buttons exist exactly once per column, left to right.
     fn v197_mix(tag: &str) -> (App, egui::Context) {
         let mut app = headless_app(tag);
         app.drain_events();
         clear_canvas(&mut app);
-        app.show_mixer = false;
+        v335_float_columns(&mut app, [560.0, 60.0, 620.0, 700.0]);
         app.show_master = false;
-        app.mix_tab = true;
         app.n_tracks = 4;
         let ctx = egui::Context::default();
         for _ in 0..4 {
@@ -91643,14 +92130,14 @@ mod tests {
     // badge, CloseOnClickOutside, one echo line per change). Removal list:
     // card t_fa57df56 comment 1162.
 
-    /// Rig: mix page, 4 live tracks, settled (v197_mix pattern).
+    /// Rig (v335 RETARGET): the mixer window's COLUMN VIEW, 4 live
+    /// tracks, settled (v197_mix pattern — the float rig).
     fn v204_mix(tag: &str) -> (App, egui::Context) {
         let mut app = headless_app(tag);
         app.drain_events();
         clear_canvas(&mut app);
-        app.show_mixer = false;
+        v335_float_columns(&mut app, [560.0, 60.0, 620.0, 700.0]);
         app.show_master = false;
-        app.mix_tab = true;
         app.n_tracks = 4;
         let ctx = egui::Context::default();
         // 0.36 Area open-animation must not shift popup rects mid-pin
@@ -92769,7 +93256,7 @@ mod tests {
             "cut selection",
             "paste at playhead",
             "command palette",
-            "mix page on / off",
+            "mixer layout flip",
             "loop on / off",
             "snap on / off",
         ];
@@ -93075,10 +93562,15 @@ mod tests {
         app.sel_clips = vec![];
         app.fire_midi_action(SplitSelection);
         assert!(app.status.contains("split: select a clip first"), "split echoes its precondition");
-        // Toggles.
-        let mix0 = app.mix_tab;
+        // Toggles. v335: the action flips the mixer window's view (the
+        // grid is never touched).
+        let view0 = effective_view(mixer_edge_class(&app), &app.mixer_view);
         app.fire_midi_action(ToggleMixPage);
-        assert_ne!(app.mix_tab, mix0, "mix page flips");
+        assert_ne!(
+            effective_view(mixer_edge_class(&app), &app.mixer_view),
+            view0,
+            "mixer view flips"
+        );
         let loop0 = app.loop_tl;
         app.fire_midi_action(ToggleLoop);
         assert_eq!(app.loop_tl, !loop0, "loop flips");
@@ -94428,12 +94920,11 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         app.show_mixer = true;
-        app.mix_tab = true;
         app.status = String::new();
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        // Dock strips (right side).
+        // Dock strips (right side) — the strip view.
         let mut sols = galley_centers(&mut app, &ctx, "solo", true);
         sols.retain(|p| p.x >= 1000.0);
         assert!(sols.len() >= 3, "dock strips paint solo cells: {sols:?}");
@@ -94444,13 +94935,18 @@ mod tests {
         }
         assert_eq!(app.status, "track 1: soloed", "dock strip solo echoes");
         assert!(app.backend.engine.track_solo(0), "the flag flips too");
-        // Mix-page column entry (left side).
+        // v335: the column view lives INSIDE the mixer window — flip
+        // through the toolbar and hover it (the window stays on the
+        // right dock: the SEQUENCE, not the x side, separates the parts).
         app.status = String::new();
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![]);
-        }
+        click_exact(&mut app, &ctx, "MIX");
+        frame(&mut app, &ctx, vec![]);
+        v335_hover_mixer(&mut app, &ctx, 3);
+        // v335: the window starts LEFT of x=1000 — keep only the cells
+        // inside the published dock rect.
+        let dr = app.dock_rects[3];
         let mut cols = galley_centers(&mut app, &ctx, "solo", true);
-        cols.retain(|p| p.x < 1000.0);
+        cols.retain(|p| p.x >= dr[0] && p.x <= dr[0] + dr[2]);
         assert!(!cols.is_empty(), "mix columns paint solo cells");
         cols.sort_by(|p, q| p.x.total_cmp(&q.x));
         click_pt(&mut app, &ctx, cols[0]);
@@ -95076,51 +95572,55 @@ mod tests {
                 }
             }
         }
-        // Mix-page axis: two viewport widths — the recorded column geometry
-        // (head/fader/gain/pan) is identical for every visible column.
-        let mut app = headless_app("v327wp");
-        app.drain_events();
-        clear_canvas(&mut app);
-        app.show_master = false;
-        app.mix_tab = true;
-        let ctx = egui::Context::default();
-        v184_vp(&mut app, &ctx, 1440.0, 700.0, vec![]);
-        let wide: Vec<(egui::Rect, egui::Rect, egui::Rect, egui::Rect)> = app
-            .mix_geom
-            .head
-            .iter()
-            .zip(&app.mix_geom.fader)
-            .zip(&app.mix_geom.gain)
-            .zip(&app.mix_geom.pan)
-            .map(|(((h, f), g), p)| (*h, *f, *g, *p))
-            .collect();
-        v184_vp(&mut app, &ctx, 1100.0, 700.0, vec![]);
-        let narrow: Vec<(egui::Rect, egui::Rect, egui::Rect, egui::Rect)> = app
-            .mix_geom
-            .head
-            .iter()
-            .zip(&app.mix_geom.fader)
-            .zip(&app.mix_geom.gain)
-            .zip(&app.mix_geom.pan)
-            .map(|(((h, f), g), p)| (*h, *f, *g, *p))
-            .collect();
+        // Mix-page axis (v335 float rig): two WINDOW widths — the
+        // recorded column geometry (head/fader/gain/pan) is identical
+        // for every visible column (fixed MIX_COL_W at a fixed offset
+        // from the window; the strip axis above proved the same law).
+        let mut first_cols: Option<Vec<(egui::Rect, egui::Rect, egui::Rect, egui::Rect)>> = None;
         let mut compared = 0;
-        for (i, (hw, fw, gw, pw)) in wide.iter().enumerate() {
-            let (hn, fn_, gn, pn) = &narrow[i];
-            if fw.height() <= 0.0 || fn_.height() <= 0.0 {
-                continue; // scrolled out at one width
+        for (wi, w) in [620.0f32, 900.0].into_iter().enumerate() {
+            let mut app = headless_app(&format!("v327wp{wi}"));
+            app.drain_events();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            v335_float_columns(&mut app, [400.0, 60.0, w, 700.0]);
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
             }
-            for (a, b) in [(hw, hn), (fw, fn_), (gw, gn), (pw, pn)] {
-                assert!(
-                    (a.min.x - b.min.x).abs() < 0.25 && (a.max.x - b.max.x).abs() < 0.25,
-                    "col {i}: x moves with the page width: {a:?} vs {b:?}"
-                );
-                assert!(
-                    (a.min.y - b.min.y).abs() < 0.25 && (a.max.y - b.max.y).abs() < 0.25,
-                    "col {i}: y/size moves with the page width: {a:?} vs {b:?}"
-                );
+            let cols: Vec<(egui::Rect, egui::Rect, egui::Rect, egui::Rect)> = app
+                .mix_geom
+                .head
+                .iter()
+                .zip(&app.mix_geom.fader)
+                .zip(&app.mix_geom.gain)
+                .zip(&app.mix_geom.pan)
+                .map(|(((h, f), g), p)| (*h, *f, *g, *p))
+                .collect();
+            match &first_cols {
+                None => first_cols = Some(cols),
+                Some(base) => {
+                    for (i, (hw, fw, gw, pw)) in cols.iter().enumerate() {
+                        let (bh, bf, bg, bp) = &base[i];
+                        if bf.height() <= 0.0 || fw.height() <= 0.0 {
+                            continue; // scrolled out at one width
+                        }
+                        for (a, b) in [(hw, bh), (fw, bf), (gw, bg), (pw, bp)] {
+                            assert!(
+                                (a.min.x - b.min.x).abs() < 0.25
+                                    && (a.max.x - b.max.x).abs() < 0.25,
+                                "col {i}: x moves with the window width: {a:?} vs {b:?}"
+                            );
+                            assert!(
+                                (a.min.y - b.min.y).abs() < 0.25
+                                    && (a.max.y - b.max.y).abs() < 0.25,
+                                "col {i}: y/size moves with the window width: {a:?} vs {b:?}"
+                            );
+                        }
+                        compared += 1;
+                    }
+                }
             }
-            compared += 1;
         }
         assert!(compared >= 4, "several columns compared: {compared}");
     }
@@ -95171,18 +95671,21 @@ mod tests {
             "the opt-in must restore the proportional row law: \
              header offset {offs:?} identical across 140/320"
         );
-        // Mix-page axis: the rows below the fader ride the page height
-        // under the opt-in (the fader reserve is viewport-proportional).
+        // Mix-page axis (v335 float rig): the rows below the fader ride
+        // the WINDOW height under the opt-in (the fader reserve is
+        // viewport-proportional).
         let mut pans = Vec::new();
         for (vi, h) in [400.0f32, 800.0].into_iter().enumerate() {
             let mut app = headless_app(&format!("v327m{vi}"));
             app.drain_events();
             clear_canvas(&mut app);
             app.show_master = false;
-            app.mix_tab = true;
             app.ui_theme = "scaled".to_string();
+            v335_float_columns(&mut app, [300.0, 30.0, 900.0, h]);
             let ctx = egui::Context::default();
-            v184_vp(&mut app, &ctx, 1440.0, h, vec![]);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
             assert!(crate::theme::scale_interactables());
             pans.push(app.mix_geom.pan[0].min.y);
             crate::theme::set_active_theme(None);
@@ -95215,9 +95718,11 @@ mod tests {
             app.drain_events();
             clear_canvas(&mut app);
             app.show_master = false;
-            app.mix_tab = true;
+            v335_float_columns(&mut app, [300.0, 30.0, 900.0, h]);
             let ctx = egui::Context::default();
-            v184_vp(&mut app, &ctx, 1440.0, h, vec![]);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
             pans2.push(app.mix_geom.pan[0].min.y);
         }
         assert!(
@@ -98142,6 +98647,65 @@ mod tests {
         }
     }
 
+    // ---- v335 (card t_a4c0609e): the mixer-window view-flip test rig ---
+
+    /// v335 helper: force the COLUMN view for the CURRENT dock class
+    /// (all class memories — the effective view follows the edge law).
+    fn v335_force_columns(app: &mut App) {
+        app.mixer_view.side = MixerView::Columns;
+        app.mixer_view.top_bottom = MixerView::Columns;
+        app.mixer_view.float = MixerView::Columns;
+    }
+
+    /// v335 helper: float the mixer window at a FIXED rect in the
+    /// column view — the deterministic rig for the retargeted pins (a
+    /// floating window paints every frame: no memo-skip, no dock-band
+    /// dependency; the v327 strip-axis idiom).
+    fn v335_float_columns(app: &mut App, rect: [f32; 4]) {
+        app.show_mixer = true;
+        app.side_wins.dock[3] = [0, 1, 0]; // float (v47 idiom)
+        app.side_wins.mixer = rect;
+        v335_force_columns(app);
+    }
+
+    /// v335 helper: hover-settle frames inside the mixer panel
+    /// (dock_rects[3] when laid out, else the last published panel
+    /// rect, else the default right-dock band). A docked panel that is
+    /// NOT hovered is memo-skipped (the v253 hover law).
+    fn v335_hover_mixer(app: &mut App, ctx: &egui::Context, frames: usize) {
+        for _ in 0..frames {
+            let r = app.dock_rects[3];
+            let p = if r[2] > 0.0 && r[3] > 0.0 {
+                egui::pos2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            } else if !app.mix_panel_rect.is_negative() {
+                app.mix_panel_rect.center()
+            } else {
+                egui::pos2(1160.0, 260.0)
+            };
+            frame(app, ctx, vec![moved(p)]);
+        }
+    }
+
+    /// v335 helper: one F9 press+release through the key handler (the
+    /// pins used to inline this pair; egui reclassifies the NEXT press
+    /// as auto-repeat without the release — the v68 comment).
+    fn press_f9(app: &mut App, ctx: &egui::Context) {
+        frame_keys(
+            app,
+            ctx,
+            vec![
+                key_ev(egui::Key::F9, egui::Modifiers::NONE),
+                egui::Event::Key {
+                    key: egui::Key::F9,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+
     /// R1 (RE-TARGETED v277, card t_e780ec9c): the toggle rides the
     /// WINDOW header next to the float button — docked: the `docked_head`
     /// widget, floating: the title-bar chip twin — and has LEFT the body
@@ -98171,17 +98735,22 @@ mod tests {
             g.x > panel.min.x && g.x < panel.max.x,
             "the toggle stays inside the panel's x range: {g:?} vs {panel:?}"
         );
-        // Floating placement: the title-bar chip twin paints the SAME
-        // label (floating is always independent — the hover copy says so;
-        // v277: the chip sits beside the v44 dock button).
+        // Floating placement (v335 RETARGET): the edge law forces the
+        // link OFF while floating — the chip twin paints the EFFECTIVE
+        // label ("link: own layout") and the stored choice stays
+        // remembered (v277: the chip sits beside the v44 dock button).
         app.side_wins.dock[3] = [0, 0, 0];
         assert!(!is_docked(&app, 3), "mixer floated");
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(
-            !galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
-            "the floating mixer's title bar paints the link toggle too"
+            app.mixer_follow_tracks,
+            "the forced state never overwrites the stored bit"
+        );
+        assert!(
+            !galley_centers(&mut app, &ctx, "link: own layout", true).is_empty(),
+            "the floating mixer's title bar paints the EFFECTIVE (forced) link label"
         );
     }
 
@@ -98438,10 +99007,13 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         let wr = win_rect(&app, 3);
-        let g = galley_centers(&mut app, &ctx, "link: main GUI", true)
+        // v335 RETARGET: floating forces the link off — the chip paints
+        // the EFFECTIVE label while the stored bit stays remembered.
+        assert!(app.mixer_follow_tracks, "the stored choice is linked by default");
+        let g = galley_centers(&mut app, &ctx, "link: own layout", true)
             .into_iter()
             .next()
-            .expect("the floating chip paints the link label");
+            .expect("the floating chip paints the EFFECTIVE (forced) link label");
         assert!(
             g.y >= wr[1] && g.y <= wr[1] + WIN_HEAD_H + 2.0,
             "the chip rides the title-bar band: {g:?} win_rect {wr:?}"
@@ -98456,22 +99028,35 @@ mod tests {
             cr.max.x <= dock.min.x,
             "the chip sits LEFT of the dock button: chip {cr:?} dock {dock:?}"
         );
-        assert!(app.mixer_follow_tracks, "default: linked");
+        // The click still flips the STORED bit through the ONE seam —
+        // while floating the effective label cannot change (forced).
         click_pt(&mut app, &ctx, g);
         frame(&mut app, &ctx, vec![]);
-        assert!(!app.mixer_follow_tracks, "the chip click unlinked");
+        assert!(!app.mixer_follow_tracks, "the chip click unlinked (stored)");
         assert!(
             app.status.contains("own layout"),
             "the seam echoes into the status line: {:?}",
             app.status
         );
         assert!(
-            galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
-            "the linked label is gone after the flip"
-        );
-        assert!(
             !galley_centers(&mut app, &ctx, "link: own layout", true).is_empty(),
-            "the chip label swaps to own layout (selected state)"
+            "the forced label stays (float never shows the stored state)"
+        );
+        // A SIDE dock restores the stored choice (the v335 memory law):
+        // stored OFF -> "own layout"; flip the stored bit back ON -> the
+        // linked label returns.
+        app.side_wins.dock[3] = [1, 0, 0];
+        v253_mixer_docked(&mut app, &ctx);
+        let g2 = galley_centers(&mut app, &ctx, "link: own layout", true)
+            .first()
+            .copied()
+            .expect("side dock + stored OFF: own layout");
+        click_pt(&mut app, &ctx, g2);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.mixer_follow_tracks, "the chip flipped the stored bit back ON");
+        assert!(
+            !galley_centers(&mut app, &ctx, "link: main GUI", true).is_empty(),
+            "side dock + stored ON: the linked label returns"
         );
     }
 
@@ -99304,8 +99889,10 @@ mod tests {
         let mut app = headless_app("v279wheel");
         let ctx = egui::Context::default();
         v254_rig(&mut app, &ctx);
+        // v335: the tied state is the edge-class link law alone (the
+        // mix_tab center takeover is retired).
         assert!(
-            app.mixer_follow_tracks && !app.mix_tab && app.grid_scroll_id.is_some(),
+            app.mixer_follow_tracks && app.grid_scroll_id.is_some(),
             "default rig is LINKED side-dock with the grid seam published"
         );
         let id = app.grid_scroll_id.expect("grid id");
@@ -103525,9 +104112,10 @@ mod tests {
         let mut app = headless_app("v307rt");
         app.drain_events();
         clear_canvas(&mut app);
-        app.show_mixer = false;
+        // v335: the column view lives inside the mixer window — float
+        // it (the deterministic rig) and force the column view.
         app.show_master = false;
-        app.mix_tab = true;
+        v335_float_columns(&mut app, [560.0, 60.0, 620.0, 700.0]);
         app.n_tracks = 4;
         app.ui_theme = "minimal".to_string();
         let ctx = egui::Context::default();
@@ -103546,9 +104134,9 @@ mod tests {
         let mut app2 = headless_app("v307sc");
         app2.drain_events();
         clear_canvas(&mut app2);
-        app2.show_mixer = false;
+        // v335: the column view lives inside the mixer window (float rig).
         app2.show_master = false;
-        app2.mix_tab = true;
+        v335_float_columns(&mut app2, [560.0, 60.0, 620.0, 700.0]);
         app2.n_tracks = 4;
         app2.ui_theme = "minimal".to_string();
         let ctx2 = egui::Context::default();
@@ -104346,6 +104934,16 @@ mod tests {
             let (mut app, ctx) = v330_scheme_rig(&format!("v330p-{scheme}"), light, theme);
             // A child lane so "all child lanes of the track" is real.
             app.arr.add_lane(1);
+            // v335: float the mixer window — both views paint inside it
+            // deterministically (the column view lives in the window now).
+            app.show_mixer = true;
+            app.side_wins.dock[3] = [0, 1, 0];
+            app.side_wins.mixer = [760.0, 60.0, 640.0, 700.0];
+            // Settle the dock→float switch (the v253 float rig settles
+            // 3 frames before the window body paints).
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
             for i in 0..10u8 {
                 app.trk_color[1] = Some(i);
                 let strip_tint = track_tint(
@@ -104359,7 +104957,7 @@ mod tests {
                 let lane_tint =
                     track_tint(&app, 1, TintSurface::Lane, crate::kit::SPEC_BG).expect("lane");
                 // --- grid pass: lanes + dock strip + plate ---
-                app.mix_tab = false;
+                app.mixer_view.float = MixerView::Strip;
                 let shapes = v330_shapes(&mut app, &ctx);
                 for k in 0..2 {
                     let r = v330_lane_rect(&app, 1, k);
@@ -104391,7 +104989,7 @@ mod tests {
                     plate_rect.width()
                 );
                 // --- mix pass: the column + plate ---
-                app.mix_tab = true;
+                app.mixer_view.float = MixerView::Columns;
                 let shapes2 = v330_shapes(&mut app, &ctx);
                 let head = app.mix_geom.head[1];
                 assert!(
@@ -104756,9 +105354,10 @@ mod tests {
     }
 
     /// v334: the mixer surfaces wear the sideways hint under shift — the
-    /// docked strip (fresh mix_panel_rect) and the full-window mix page
-    /// (mix_tab) both scroll horizontally with shift+wheel (the v184
-    /// MIX-SCR-1 law). Release restores Default.
+    /// docked strip (fresh mix_panel_rect) and the mixer window's column
+    /// view (v335: the panel rect + the view key the arbiter) both
+    /// scroll horizontally with shift+wheel (the v184 MIX-SCR-1 law).
+    /// Release restores Default.
     #[test]
     fn v334_mix_cursors() {
         let mut app = headless_app("v334mix");
@@ -104784,13 +105383,16 @@ mod tests {
             egui::CursorIcon::AllScroll,
             "shift over the mixer strip: horizontal-scroll hint"
         );
-        // The full-window mix page: mix_tab owns shift+wheel anywhere
-        // central (the router's over_mix gate).
-        app.mix_tab = true;
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let p2 = egui::pos2(700.0, 500.0);
+        // v335: the column view lives INSIDE the mixer window — hover
+        // it and probe a column head band (the custom-painted plate:
+        // no widget claim, the strip part's rationale).
+        v335_force_columns(&mut app);
+        v335_hover_mixer(&mut app, &ctx, 3);
+        let mr2 = app.mix_panel_rect;
+        assert!(!mr2.is_negative(), "the column view published the panel rect");
+        let h0 = app.mix_geom.head[0];
+        assert!(h0.height() > 0.0, "the column head recorded");
+        let p2 = h0.center();
         assert_eq!(
             cursor_after_hover_mods(&mut app, &ctx, p2, egui::Modifiers::NONE),
             egui::CursorIcon::Default,
