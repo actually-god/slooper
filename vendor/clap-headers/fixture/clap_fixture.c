@@ -90,6 +90,11 @@ typedef struct fixture_plugin {
    // roll-space pitch bends to the track range and announces RPN0; pins
    // read the results back through the hidden probe params (ids 4/5).
    double                    bend_val;  // last pitch bend, 14-bit unsigned
+   // v333 (card t_497ae33c): signed extreme of (bend - 8192) seen so far —
+   // the DIRECTION + MAGNITUDE observer for the roll-curve reach pins (the
+   // last-value probe cannot see them: a curve stream ends at its note-end
+   // recenter, 8192). Hidden probe param id 10.
+   double                    bend_extreme;
    int                       rpn_sel;   // last CC101 (RPN MSB select)
    int                       rpn_act;   // slot 0/0 currently selected
    double                    rpn_msb;   // last CC6 while slot 0/0 active
@@ -248,9 +253,12 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
          fixture_plugin_t *f2 = selfp(p);
          f2->midi_msgs++;
          int status = d[0] & 0xF0;
-         if (status == 0xE0)
+         if (status == 0xE0) {
             f2->bend_val = (double)(((d[2] << 7) | d[1]));
-         else if (status == 0xB0) {
+            // v333: signed extreme observer (never reset — cumulative).
+            double dev = f2->bend_val - 8192.0;
+            if (fabs(dev) > fabs(f2->bend_extreme)) f2->bend_extreme = dev;
+         } else if (status == 0xB0) {
             int cc = d[1], v = d[2];
             if (cc == 101)
                f2->rpn_sel = v;
@@ -321,7 +329,7 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
 
 //////////////////////////  params  ///////////////////////////////////////
 
-#define PARAM_COUNT 9 /* +5 hidden probe params (v103 x2, v104 x3) + v259 fixclose */
+#define PARAM_COUNT 10 /* +6 hidden probe params (v103 x2, v104 x3, v333 x1) + v259 fixclose */
 
 static uint32_t pm_count(const clap_plugin_t *p) { (void)p; return PARAM_COUNT; }
 
@@ -373,12 +381,19 @@ static bool pm_get_info(const clap_plugin_t *p, uint32_t idx, clap_param_info_t 
      snprintf(info->name, CLAP_NAME_SIZE, "%s", "probe-poly-p");
      info->min_value = 0.0; info->max_value = 127.0; info->default_value = 0.0;
      info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
-   } else {
+   } else if (idx == 8) {
      // v259 (card t_de9809a4): "close the gui" trigger for the closed()
      // pump pin (gui descriptor only).
      info->id = 9;
      snprintf(info->name, CLAP_NAME_SIZE, "%s", "fixclose");
      info->min_value = 0.0; info->max_value = 1.0; info->default_value = 0.0;
+   } else {
+     // v333 (card t_497ae33c): signed extreme bend deviation (see the
+     // struct comment) — the direction + magnitude observer.
+     info->id = 10;
+     snprintf(info->name, CLAP_NAME_SIZE, "%s", "probe-bend-extreme");
+     info->min_value = -16383.0; info->max_value = 16383.0; info->default_value = 0.0;
+     info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
    }
    return true;
 }
@@ -394,6 +409,7 @@ static bool pm_get_value(const clap_plugin_t *p, clap_id id, double *out) {
    if (id == 7) { *out = (double)((f->poly_ch << 8) | f->poly_note); return true; }
    if (id == 8) { *out = (double)f->poly_press; return true; }
    if (id == 9) { *out = f->close_reported ? 1.0 : 0.0; return true; }
+   if (id == 10) { *out = f->bend_extreme; return true; }
    return false;
 }
 

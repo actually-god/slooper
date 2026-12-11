@@ -3915,7 +3915,9 @@ pub(crate) mod tests {
         // t_de9809a4) - 9. Hidden params stay in descs (v66 doctrine: the
         // mirror must keep them); they are NOT writable, so no new knobs
         // appear in any window.
-        assert_eq!(e.descs().len(), 9);
+        // v333: +1 HIDDEN probe param (probe-bend-extreme — the signed
+        // peak bend deviation, card t_497ae33c) - 10.
+        assert_eq!(e.descs().len(), 10);
         assert_eq!(e.descs()[0].name, "fixgain");
         // plain default 1.0 on [0,1] normalizes to 1.0
         assert!((e.descs()[0].default - 1.0).abs() < 1e-6);
