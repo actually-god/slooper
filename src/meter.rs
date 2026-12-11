@@ -373,32 +373,68 @@ impl LufsMeter {
 /// v278 (card t_bf67b2af): the CAPTURE buffer depth — the deepest analysis
 /// band's window length (also the circular mono-buffer length; the v131
 /// rate pins read it). Was 16384 (v162) under the single-linear-FFT law;
-/// v278 replaces that law with a VARIABLE-RESOLUTION band bank (see
-/// [`SpecBand`] / [`Spectrum::refresh`]): the deep bands now run 65536
-/// windows (0.73 Hz bins @48 kHz, 4x finer than the retired 2.93 Hz law)
-/// while each higher band uses the smallest window that still resolves the
-/// display grid inside it. 65536 samples ≈ 1.37 s @ 48 kHz for the deepest
-/// band only — the top bands stay at 10–40 ms windows (temporal response
-/// tracks content, the log-domain property the single-FFT designs cannot
-/// give). Measured capture cost recorded on [`Spectrum::new`].
+/// v278 replaced that law with a VARIABLE-RESOLUTION band bank (see
+/// [`SpecBand`] / [`Spectrum::refresh`]), and v326 (card t_3538b47b)
+/// capped the deep band at 32768: the deep band runs 32768 windows
+/// (1.465 Hz bins @48 kHz, 2x the retired 2.93 Hz law's fineness) while
+/// each higher band uses the smallest window that still resolves the
+/// display grid inside it. 32768 samples ≈ 0.68 s @ 48 kHz for the
+/// deepest band — the top bands stay at 10–40 ms windows (temporal
+/// response tracks content, the log-domain property the single-FFT
+/// designs cannot give). Measured capture cost recorded on
+/// [`Spectrum::new`].
 pub const FFT_WINDOW: usize = SPEC_WINDOW_CAP;
 /// v278: the DEEP-band window cap. A band whose cell-matched window
 /// (`sr / (f_lo · cell-width)`) exceeds this is capped — the residual
 /// nearest-bin duplication lives below `cap_bin_spacing / cell_factor`
-/// (≈115 Hz @48 kHz), down from ≈451 Hz under the retired single-16384
-/// law. Rationale + the measured alternatives (single deeper FFT, unmerged
-/// per-octave bank, 131072 taper) are recorded in the v278 PR.
-pub const SPEC_WINDOW_CAP: usize = 65536;
+/// (≈230 Hz @48 kHz).
+///
+/// v326 (card t_3538b47b) LOWERED this 65536 -> 32768: the user's "lower
+/// frequencies are polled slower than higher frequencies" report measured
+/// the deep band's -3 dB burst rise at 0.83 s (50 frames @60 fps) against
+/// 0.18-0.22 s for the highs — the 1.365 s window was the cause (v294
+/// fixed the jitter half and documented this slowness as a physical
+/// limit). Halving the cap halves the deep-band integration: rise
+/// 0.83 -> 0.48 s, cold-start warm-up 1.35 -> 0.67 s, settled response
+/// uniform (low:high ratio 2.6x at -3 dB, 1.2x at settle), and refresh
+/// gets CHEAPER (one 32768 FFT replaces the merged 65536+32768 pair).
+/// Rejected alternatives, all measured in the card's probe logs: cap
+/// 16384 — uniform rise (1.5x) but the plateau floor climbs 115 -> 461 Hz
+/// (41% of the display width becomes nearest-bin staircase: the retired
+/// 16384 law's duplication region, where the user's old "grouped bars"
+/// complaint lived), the 60/68 Hz two-tone dip margin erodes 73 -> 10 dB,
+/// equal-cell pairs 95 -> 283, and v294's tau law breaks; a dual-window
+/// deep band (fast-attack channel beside the long resolution window) —
+/// the only design that wins BOTH axes, recorded as the follow-up
+/// candidate if the user still perceives sluggishness. v278's rationale +
+/// measured alternatives (single deeper FFT, unmerged per-octave bank,
+/// 131072 taper) are recorded in the v278 PR.
+pub const SPEC_WINDOW_CAP: usize = 32768;
+/// v326 (card t_3538b47b): the jitter-cancellation EMA for bands whose
+/// Hann-equivalent window (n/2 samples) already exceeds
+/// [`SPEC_INTEGRATION_S`]. v294 gave such bands NOTHING (raw single-window
+/// periodogram) — acceptable while the only over-target band was the
+/// 65536 deep band (frame-to-frame jitter 0.26-0.35 dB). At the v326 cap
+/// the raw deep-band jitter scales with the per-frame slide fraction
+/// (hop/window): 0.52-0.97 dB/frame, spread 6.6x — breaking v294's
+/// uniformity contract (mx < 1.0 dB/frame, spread < 5x; the lows would
+/// visibly shimmer). The small power-domain EMA restores uniformity;
+/// K = 0.08 s chosen from measured {0.08, 0.12, 0.16} (jitter mx
+/// 0.41/0.32/0.25 dB, spread 2.8/2.2/1.7x, deep-band -3 dB rise 29/31/33
+/// frames): the smallest K keeps the rise gain maximal and leaves the
+/// strongest peak-hold silence residual for the v276 pin.
+pub const SPEC_JITTER_TAU_S: f32 = 0.08;
 /// v294 (card t_6975b887): the COMMON temporal-integration target, in
 /// seconds. Every capture band is brought to (about) this equivalent
 /// integration time: a band whose window is shorter than it gets a
 /// power-domain exponential average on the AUDIO clock
 /// ([`SpecBand::tau`]) that tops it up; a band whose window is already
-/// longer gets none (that is the physical resolution limit the card
-/// allows). Before v294 each band published its raw single-window
-/// periodogram, so the 10 ms top bands drew an independent chi-squared
-/// sample every 60 fps frame ("almost jittery") while the 1.4 s deep
-/// band moved ~1 % per frame ("very sluggish").
+/// longer gets the [`SPEC_JITTER_TAU_S`] jitter-cancellation EMA (v326 —
+/// v294 gave it none, while the over-target band's raw jitter was still
+/// inside the uniformity contract). Before v294 each band published its
+/// raw single-window periodogram, so the 10 ms top bands drew an
+/// independent chi-squared sample every 60 fps frame ("almost jittery")
+/// while the 1.4 s deep band moved ~1 % per frame ("very sluggish").
 pub const SPEC_INTEGRATION_S: f32 = 0.25;
 /// v162: number of points in the equal-per-octave DISPLAY resample
 /// (see [`Spectrum::resample_log`]). Chosen larger than any realistic
@@ -534,9 +570,11 @@ pub struct SpecBand {
     /// v294: time-integrated bin POWER (linear, |X|^2 normalised) — the
     /// state the dB table is derived from.
     pwr: Vec<f32>,
-    /// v294: integration time constant in seconds (0 = publish the raw
-    /// window, i.e. the band's own window already exceeds
-    /// [`SPEC_INTEGRATION_S`]).
+    /// v294: integration time constant in seconds. A band whose window
+    /// is shorter than [`SPEC_INTEGRATION_S`] is topped up to the common
+    /// target; a band whose window already exceeds it gets the
+    /// [`SPEC_JITTER_TAU_S`] jitter-cancellation EMA (v326 — pre-v326
+    /// such bands carried 0 = the raw window).
     pub tau: f32,
     /// v294: `pwr` holds a first measurement (cold start adopts the
     /// first window outright instead of averaging from silence).
@@ -572,6 +610,18 @@ impl SpecBand {
         let bin_lo = ((f_lo * n as f32 / sr).ceil() as usize).clamp(1, n / 2 - 1);
         let bin_hi = ((f_hi * n as f32 / sr).floor() as usize + 1).clamp(bin_lo + 1, n / 2);
         let slice = bin_hi - bin_lo;
+        // v326 integration law: under-target bands top up to the common
+        // target (v294); over-target bands get the small jitter-
+        // cancellation EMA — a raw single-window periodogram's frame-to-
+        // frame jitter scales with the per-frame slide fraction
+        // (hop/window), which at the 32768 cap would shimmer the lows
+        // (see [`SPEC_JITTER_TAU_S`]).
+        let window_eq = 0.5 * n as f32 / sr;
+        let tau = if window_eq <= SPEC_INTEGRATION_S {
+            SPEC_INTEGRATION_S - window_eq
+        } else {
+            SPEC_JITTER_TAU_S
+        };
         Self {
             n,
             f_lo,
@@ -582,9 +632,9 @@ impl SpecBand {
             db: vec![-240.0; slice],
             peak_db: vec![-240.0; slice],
             pwr: vec![0.0; slice],
-            // Equivalent duration of a Hann window ~ n/2 samples; top the
-            // band up to the common target with an EMA for the remainder.
-            tau: (SPEC_INTEGRATION_S - 0.5 * n as f32 / sr).max(0.0),
+            // v326: computed above — top-up to the common target, or the
+            // jitter-cancellation EMA for over-target windows.
+            tau,
             primed: false,
             hann,
             win_gain,
@@ -636,12 +686,12 @@ impl SpecBand {
 /// each band's window = the smallest power of two whose bin spacing
 /// resolves the display cells inside it (spacing == cell width at the
 /// band's low edge), capped at [`SPEC_WINDOW_CAP`]; adjacent same-size
-/// bands merge (identical FFT — lossless). At 48 kHz this yields 8 bands:
-/// [30,240)@65536 · [240,480)@32768 · [480,960)@16384 · [960,1920)@8192 ·
-/// [1920,3840)@4096 · [3840,7680)@2048 · [7680,15360)@1024 ·
-/// [15360,Nyq)@512. The size sequence is non-increasing (cell-matched
-/// requirement halves per octave), so same sizes are always adjacent and
-/// the merge is exact.
+/// bands merge (identical FFT — lossless). At 48 kHz the v326 cap yields
+/// 7 bands: [30,480)@32768 (the first four octaves merge at the cap) ·
+/// [480,960)@16384 · [960,1920)@8192 · [1920,3840)@4096 ·
+/// [3840,7680)@2048 · [7680,15360)@1024 · [15360,Nyq)@512. The size
+/// sequence is non-increasing (cell-matched requirement halves per
+/// octave), so same sizes are always adjacent and the merge is exact.
 fn build_bands(sr: f32) -> Vec<SpecBand> {
     // Display-grid cell-width factor — the SAME grid the painter and the
     // resample ride (one home: `Spectrum::cell_lo`).
@@ -718,20 +768,23 @@ impl Spectrum {
     pub fn new(sr: u32) -> Self {
         // v162 R1 history: 8192 → 16384 samples (single linear-FFT law);
         // v278 (card t_bf67b2af) RETIRES that law for the variable-
-        // resolution band bank above: the buffer grows to the deepest
-        // band's window (65536 ≈ 1.37 s @ 48 kHz) and the analysis splits
-        // into the merged band bank ([30,240)@65536 · [240,480)@32768 ·
-        // … · [15360,Nyq)@512). Measured on this host (spike 2026-12-06 +
-        // `v162_spectrum_bench_refresh_cost`): the merged bank runs
-        // refresh+resample at ≈1.9 ms/frame vs ≈0.23 ms for the retired
-        // single-16384 law — 8× the retired cost but 2.1× UNDER the bench
-        // pin's unchanged 4 ms ceiling (~11 % of the 16.6 ms frame
-        // budget, and it only runs while the spectrum surface is visible —
-        // v249 gating). BOTH threads' contracts are untouched: the RT
-        // thread only does `MeterRing::write`; push/refresh/resample stay
-        // allocation-free after construction (pinned by
-        // v162_rt_facing_code_never_allocates, extended to the band-
-        // refresh + cell-provenance regions in v278).
+        // resolution band bank above; v326 (card t_3538b47b) caps the
+        // deep band at 32768 (the deep-band temporal-response fix): the
+        // buffer grows to the deepest band's window (32768 ≈ 0.68 s @
+        // 48 kHz) and the analysis splits into the merged band bank
+        // ([30,480)@32768 · [480,960)@16384 · … · [15360,Nyq)@512).
+        // Measured on this host (`v162_spectrum_bench_refresh_cost`,
+        // citest, v326 interleave fix — push-less refresh loops measure
+        // the v294 zero-dt skip path, not the bank): the merged bank
+        // runs the production per-frame cost at ≈1082 us vs the ≈2354 us
+        // of the 65536-cap bank — HALF the retired cost ceiling-wise and
+        // 4.7x under the bench pin's unchanged 6000 us ceiling (6.5 % of
+        // the 16.6 ms frame budget, and it only runs while the spectrum
+        // surface is visible — v249 gating). BOTH threads' contracts are
+        // untouched: the RT thread only does `MeterRing::write`;
+        // push/refresh/resample stay allocation-free after construction
+        // (pinned by v162_rt_facing_code_never_allocates, extended to
+        // the band-refresh + cell-provenance regions in v278).
         let n = FFT_WINDOW;
         Self {
             n,
@@ -765,7 +818,7 @@ impl Spectrum {
     /// the v249 pump gating means this only runs while the spectrum
     /// surface is visible). Each band gates on its OWN window being
     /// full — shallow bands light up within milliseconds while the deep
-    /// band's 1.37 s buffer fills (progressive warm-up, no global gate).
+    /// band's 0.68 s buffer fills (progressive warm-up, no global gate).
     /// Allocation-free on the warm path (all scratch is constructor-
     /// sized; v162_rt_facing_code_never_allocates scans this region).
     pub fn refresh(&mut self, decay_db: f32) {
@@ -858,11 +911,12 @@ impl Spectrum {
     /// plus the bin range [b0, b1) the cell draws from. Cell-matched
     /// bands contain ≥1 bin center per cell (b0 < b1 → max-hold); a cell
     /// narrower than its band's spacing (the capped deep-band floor,
-    /// ≈115 Hz @48 kHz) or clipped at a band edge falls back to the
+    /// ≈230 Hz @48 kHz) or clipped at a band edge falls back to the
     /// NEAREST bin center, clamped inside the band's slice (bin_lo ≥ 1:
     /// DC is never displayed). `resample_log` and the v278 provenance
     /// pin both derive through this one home — the v276 "no second
-    /// transform" law applied to the capture side.
+    /// transform" law applied to the capture side. (v326: the capped
+    /// deep-band floor is ≈230 Hz @48 kHz at the 32768 cap.)
     pub fn cell_bins(
         &self,
         cell: usize,
@@ -897,8 +951,9 @@ impl Spectrum {
     /// band bank, through the one provenance mapping [`Spectrum::cell_bins`]
     /// — per cell, MAX-HOLD of every bin whose center falls inside the
     /// cell (narrow peaks survive at any frequency), with the nearest-bin
-    /// fallback confined to the capped deep-band floor (≈115 Hz @48 kHz,
-    /// down from ≈451 Hz under the retired single-16384 law) and band-
+    /// fallback confined to the capped deep-band floor (≈230 Hz @48 kHz
+    /// at the v326 32768 cap; ≈115 Hz at the retired 65536 cap, ≈451 Hz
+    /// under the single-16384 law) and band-
     /// edge slivers. That is the functional capture change: cell-matched
     /// bands draw ≥1 independent bin per cell, so adjacent cells no
     /// longer copy the same bin.
@@ -1369,7 +1424,7 @@ mod tests {
             s.push(&buf);
             s.refresh(0.0);
             if fr < 60 * 2 {
-                continue; // deep band fills (1.37 s) + EMA settles
+                continue; // deep band fills (0.68 s at the v326 cap) + EMA settles
             }
             s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
             for (ci, &f) in centers.iter().enumerate() {
@@ -1474,22 +1529,232 @@ mod tests {
         assert!((a - b).abs() < 1.0, "same audio time, different level: {a:.1} vs {b:.1} dB");
     }
 
-    /// v294 PIN 4 — the band bank's integration law: the deepest band
-    /// (window already past the target) publishes raw (tau 0); tau only
-    /// grows toward the top; no band's window+EMA exceeds the target by
-    /// more than rounding.
+    /// v294 PIN 4 — the band bank's integration law, v326-retargeted
+    /// (card t_3538b47b): EVERY band integrates to at least the common
+    /// target — a band whose window is shorter tops up to it (v294); a
+    /// band whose window already exceeds it gets the SPEC_JITTER_TAU_S
+    /// jitter-cancellation EMA (pre-v326 such bands published raw, tau
+    /// 0 — the deepest band was exactly 0, which is why the old monotone
+    /// tau clause held; retired in v326 because the deep band's jitter
+    /// EMA is deliberately LARGER than the 480-960 top-up. Uniform
+    /// jitter is the real contract and is pinned directly by v294 PIN 1).
     #[test]
     fn v294_band_tau_tops_short_windows_up_to_the_common_target() {
         let s = Spectrum::new(48_000);
         let b = s.bands();
-        assert_eq!(b[0].tau, 0.0, "deepest band is physically limited, no EMA");
-        for w in b.windows(2) {
-            assert!(w[1].tau >= w[0].tau, "tau must not shrink toward the top");
+        for band in b {
+            let window_eq = 0.5 * band.n as f32 / 48_000.0;
+            if window_eq > SPEC_INTEGRATION_S {
+                assert!(
+                    (band.tau - SPEC_JITTER_TAU_S).abs() < 1e-6,
+                    "band [{}, {}) window {:.3}s > target: tau {} != jitter EMA {}",
+                    band.f_lo,
+                    band.f_hi,
+                    window_eq,
+                    band.tau,
+                    SPEC_JITTER_TAU_S
+                );
+            } else {
+                assert!(
+                    (window_eq + band.tau - SPEC_INTEGRATION_S).abs() < 1e-4,
+                    "band [{}, {}) does not integrate to the target",
+                    band.f_lo,
+                    band.f_hi
+                );
+            }
         }
         let top = b.last().unwrap();
         assert!(
             (top.tau + 0.5 * top.n as f32 / 48_000.0 - SPEC_INTEGRATION_S).abs() < 1e-4,
             "top band integrates to the common target"
+        );
+    }
+
+    /// v326 (card t_3538b47b): the display cell containing `f` — FLOOR
+    /// (the containing cell; round() can land one cell past a boundary,
+    /// and a boundary cell's bins may miss the tone entirely — the probe
+    /// lore in the card comment, 2026-12-10).
+    fn v326_cell_of(f: f32) -> usize {
+        let x = (f / SPEC_F_MIN).ln() / (SPEC_F_MAX / SPEC_F_MIN).ln() * DISPLAY_POINTS as f32;
+        (x.floor() as usize).min(DISPLAY_POINTS - 1)
+    }
+
+    /// v326 PIN 1 — deep-band burst rise within 3x of the highs, and
+    /// absolute -3 dB rise <= 34 frames (0.57 s @60 fps). Pre-v326 the
+    /// 1.365 s deep window made -3 dB take ~50 frames (0.83 s) against
+    /// ~11-13 for the highs — 4.5x, the user's "lows polled slower"
+    /// report. The 32768 cap + jitter EMA measures 29 frames (2.6x).
+    /// Readout = the SINGLE cell containing the tone (the POINTS-mode
+    /// view a bar max-holds); PHASE = exact per-sample f64 — an f32
+    /// phase accumulator drifts over seconds and collapses the tone's
+    /// bins (probe lore; the production write_sine uses the same exact
+    /// law). Gate at frame 60 (1 s prime > the 0.683 s deep fill);
+    /// plateau = last 30 frames (2.5 s of tone = 3.7 windows).
+    #[test]
+    fn v326_deep_band_rise_within_factor_of_highs() {
+        let sr = 48_000u32;
+        let hop = 800usize;
+        let (g0, total) = (60usize, 240usize);
+        let rise_of = |f: f32| -> usize {
+            let mut s = Spectrum::new(sr);
+            let mut g = PinkGen::new(7);
+            let (mut db, mut pk) = (Vec::new(), Vec::new());
+            let (mut traj, mut sample) = (Vec::new(), 0u64);
+            for fr in 0..total {
+                let on = fr >= g0;
+                let mut buf = Vec::with_capacity(hop * 2);
+                for _ in 0..hop {
+                    let v = if on {
+                        let t = sample as f64 / sr as f64;
+                        ((2.0 * std::f64::consts::PI * f as f64 * t).sin() * 0.3) as f32
+                    } else {
+                        g.next() * 0.03
+                    };
+                    sample += 1;
+                    buf.push(v);
+                    buf.push(v);
+                }
+                s.push(&buf);
+                s.refresh(0.0);
+                s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
+                traj.push(db[v326_cell_of(f)]);
+            }
+            let pl: f32 = traj[total - 30..total].iter().sum::<f32>() / 30.0;
+            traj[g0..]
+                .iter()
+                .position(|&m| m >= pl - 3.0)
+                .expect("tone never rose")
+                + 1
+        };
+        let (lo60, lo120, lo240, hi) =
+            (rise_of(60.0), rise_of(120.0), rise_of(240.0), rise_of(8000.0));
+        assert!(hi >= 3, "8 kHz snaps in {hi} frame(s) — flicker (v294 contract)");
+        for (lo, f) in [(lo60, 60u32), (lo120, 120), (lo240, 240)] {
+            assert!(
+                lo <= 34,
+                "{f} Hz rises in {lo} frames — deep band still sluggish (v326 bound 34)"
+            );
+            assert!(
+                lo as f32 / hi as f32 <= 3.0,
+                "lows lag highs {lo}/{hi} frames — over the v326 3x bound"
+            );
+        }
+    }
+
+    /// v326 PIN 2 — cold-start warm-up: a FRESH Spectrum fed the tone
+    /// from sample 0 reaches within 3 dB of plateau in <= 50 frames
+    /// (0.83 s) for the deep band — pre-v326 measured 81 frames (1.35 s
+    /// of darkness: the "lows come in late" half of the user report) —
+    /// and <= 6 frames for the highs (v249 cold-start contract; the top
+    /// band's window fills inside one frame).
+    #[test]
+    fn v326_deep_band_warmup_bounded() {
+        let sr = 48_000u32;
+        let hop = 800usize;
+        let warm_of = |f: f32| -> usize {
+            let mut s = Spectrum::new(sr);
+            let (mut db, mut pk) = (Vec::new(), Vec::new());
+            let (mut traj, mut sample) = (Vec::new(), 0u64);
+            for _ in 0..240 {
+                let mut buf = Vec::with_capacity(hop * 2);
+                for _ in 0..hop {
+                    let t = sample as f64 / sr as f64;
+                    let v = ((2.0 * std::f64::consts::PI * f as f64 * t).sin() * 0.3) as f32;
+                    sample += 1;
+                    buf.push(v);
+                    buf.push(v);
+                }
+                s.push(&buf);
+                s.refresh(0.0);
+                s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
+                traj.push(db[v326_cell_of(f)]);
+            }
+            let pl: f32 = traj[210..240].iter().sum::<f32>() / 30.0;
+            traj.iter().position(|&m| m >= pl - 3.0).expect("never rose") + 1
+        };
+        let (lo, hi) = (warm_of(120.0), warm_of(8000.0));
+        assert!(
+            lo <= 50,
+            "deep band dark {lo} frames ({:.2} s) — warm-up regression (v326 bound 50; pre-fix 81)",
+            lo as f32 / 60.0
+        );
+        assert!(hi <= 6, "8 kHz warm-up {hi} frames — v249 cold-start contract");
+    }
+
+    /// v326 PIN 3 — the resolution floor the cap trade-off keeps (card
+    /// acceptance: "low-frequency resolution loss quantified and within
+    /// an acceptable bound"): (a) ZERO adjacent equal display cells at
+    /// or above the ≈230 Hz floor (cell 322) — the v278 "grouped bars"
+    /// signature — and (b) the 60/68 Hz two-tone dip margin >= 10 dB
+    /// (measured 38 dB at the 32768 cap vs 73 at 65536; the v278 pin's
+    /// 3 dB criterion keeps 12x margin). The deep band's bin width
+    /// doubles (0.732 -> 1.465 Hz): below the floor cells copy the
+    /// nearest bin in ~4-8-cell steps — 30-120 Hz content stays coarse
+    /// but every two-tone guarantee holds (all tested spacings 8-35 Hz
+    /// resolve at >= 38 dB margin).
+    #[test]
+    fn v326_resolution_floor_quantified() {
+        let sr = 48_000u32;
+        // (a) equal-pair census above the floor (LCG feed = the v278
+        // provenance pin's protocol).
+        let mut s = Spectrum::new(sr);
+        let mut state: u32 = 0x1234_5678;
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        for _ in 0..FFT_WINDOW {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = (state as f32 / u32::MAX as f32) * 0.6 - 0.3;
+            buf.push(v);
+            buf.push(v);
+        }
+        s.push(&buf);
+        s.refresh(0.0);
+        let (mut db, mut pk) = (Vec::new(), Vec::new());
+        s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
+        const FLOOR_CELL: usize = 322; // 230 Hz @48 kHz, v326 cap
+        let mut dup = 0usize;
+        let mut first_dup = usize::MAX;
+        for (j, w) in db[FLOOR_CELL..DISPLAY_POINTS - 1].windows(2).enumerate() {
+            if w[0] == w[1] {
+                dup += 1;
+                if first_dup == usize::MAX {
+                    first_dup = FLOOR_CELL + j;
+                }
+            }
+        }
+        assert_eq!(
+            dup, 0,
+            "{dup} adjacent-equal pairs above the v326 floor (first at cell {first_dup})"
+        );
+        // (b) 60/68 two-tone margin (the v278 pin's feed; measured here
+        // as the dB margin — the resolution-guarantee quantity).
+        let mut s2 = Spectrum::new(sr);
+        let mut buf2: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        for i in 0..FFT_WINDOW {
+            let t = i as f32 / sr as f32;
+            let v = 0.1 * (2.0 * std::f32::consts::PI * 60.0 * t).sin()
+                + 0.1 * (2.0 * std::f32::consts::PI * 68.0 * t).sin();
+            buf2.push(v);
+            buf2.push(v);
+        }
+        s2.push(&buf2);
+        s2.refresh(0.0);
+        let (mut db2, mut pk2) = (Vec::new(), Vec::new());
+        s2.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db2, &mut pk2);
+        let (c_lo, c_hi) = (v326_cell_of(60.0), v326_cell_of(68.0));
+        let win = 4usize;
+        let peak = |r: std::ops::Range<usize>| {
+            db2[r.start..r.end.min(DISPLAY_POINTS)]
+                .iter()
+                .cloned()
+                .fold(f32::MIN, f32::max)
+        };
+        let p_lo = peak(c_lo.saturating_sub(win)..c_lo + win);
+        let p_hi = peak(c_hi.saturating_sub(win)..c_hi + win);
+        let dip = db2[(c_lo + 1)..c_hi].iter().cloned().fold(f32::MAX, f32::min);
+        let margin = (p_lo - dip).min(p_hi - dip);
+        assert!(
+            margin >= 10.0,
+            "60/68 Hz two-tone margin {margin:.1} dB < 10 — resolution floor eroded"
         );
     }
 
@@ -1628,9 +1893,19 @@ mod tests {
             s.push(&block);
         }
         let push_us = t.elapsed().as_secs_f64() * 1e6 / N as f64;
+        // v326 (card t_3538b47b): the refresh loop INTERLEAVES a push —
+        // since v294 a refresh that follows no new audio skips every
+        // primed band (dt <= 0 gate), so a push-less loop measured the
+        // ~0.4 us skip path and the 2354 us figure in this comment was
+        // frozen at the v278-era full-work cost (the tripwire went
+        // vacuous under v294 — found while re-measuring for the cap
+        // change). Interleaved, each refresh sees one RT block of new
+        // audio: this is the production per-frame cost (push + the real
+        // band bank + EMA), which is what the ceiling must guard.
         const R: usize = 3_000;
         let t = Instant::now();
         for _ in 0..R {
+            s.push(&block);
             s.refresh(2.5);
         }
         let refresh_us = t.elapsed().as_secs_f64() * 1e6 / R as f64;
@@ -1641,16 +1916,17 @@ mod tests {
         assert!(push_us < 20.0, "push {push_us:.2} us/block — budget risk");
         // v278 (card t_bf67b2af) ceiling recalibration: the retired
         // single-16384 law measured 291 us/frame here; the variable-
-        // resolution band bank (8 bands, 65536 deep — the spike-chosen
-        // design) measures 2354 us/frame on this host (citest profile;
-        // spike independently: 2259 us). That is 14 % of the 16.6 ms
-        // frame budget and runs ONLY while the spectrum surface is
-        // visible (v249 gating). The 4000 us tripwire was calibrated
-        // for the retired law's 13x margin; at 6000 us it still reds
-        // on any >=2.5x regression and stays under half the frame
-        // budget. (Debug-profile runs measure ~46 ms — this pin is
-        // slow-tier and only ever runs under the citest profile via
-        // scripts/test-full.sh.)
+        // resolution band bank measured 2354 us/frame on this host at
+        // the 65536 cap (v278-era, full work every call). v326 lowers
+        // the cap to 32768: the merged deep bank is ONE 32768 FFT
+        // instead of 65536+32768, so the real per-frame cost DROPS
+        // (measured in the println above; the ceiling stays UNCHANGED
+        // at 6000 us — now guarding the true cost again after the v326
+        // interleave fix, with headroom for any runner). At 6000 us the
+        // tripwire reds on any >=5.5x regression against the v326 cost
+        // and stays under half the frame budget. (Debug-profile runs
+        // measure ~10x this — this pin is slow-tier and only ever runs
+        // under the citest profile via scripts/test-full.sh.)
         assert!(
             refresh_us < 6000.0,
             "refresh {refresh_us:.1} us/frame — budget risk"
@@ -1694,22 +1970,25 @@ mod tests {
 
     /// v278 (card t_bf67b2af): THE capture law — the variable-resolution
     /// band bank (retarget of `v162_spectrum_resolution_is_16384_deep`,
-    /// which pinned the retired single-16384 linear-FFT law). At 48 kHz
-    /// the merged bank is exactly [30,240)@65536 · [240,480)@32768 ·
+    /// which pinned the retired single-16384 linear-FFT law). v326 (card
+    /// t_3538b47b) lowers the deep-band cap 65536 -> 32768 (deep-band
+    /// temporal response): at 48 kHz the merged bank is exactly
+    /// [30,480)@32768 (the first four octaves merge at the cap) ·
     /// [480,960)@16384 · [960,1920)@8192 · [1920,3840)@4096 ·
     /// [3840,7680)@2048 · [7680,15360)@1024 · [15360,24k)@512. The deep
-    /// band's spacing is 4× finer than the retired law (0.732 vs 2.93 Hz)
-    /// and every band except the capped deep band is CELL-MATCHED: bin
+    /// band's spacing is 2x the retired law's (1.465 vs 2.93 Hz) and
+    /// every band except the capped deep band is CELL-MATCHED: bin
     /// spacing ≤ the display cell width at its low edge → ≥1 independent
     /// bin per display cell (no nearest-bin duplication above the deep
-    /// band's ≈115 Hz floor).
+    /// band's ≈230 Hz floor; the v326 trade-off — measured in the card's
+    /// probe logs: 60/68 Hz two-tone margin 38 dB, equal-cell pairs all
+    /// below the floor).
     #[test]
     fn v278_capture_is_variable_resolution_bank() {
         let s = Spectrum::new(48_000);
         let bands = s.bands();
-        let want: [(f32, f32, usize); 8] = [
-            (30.0, 240.0, 65536),
-            (240.0, 480.0, 32768),
+        let want: [(f32, f32, usize); 7] = [
+            (30.0, 480.0, 32768),
             (480.0, 960.0, 16384),
             (960.0, 1920.0, 8192),
             (1920.0, 3840.0, 4096),
@@ -1754,12 +2033,12 @@ mod tests {
             );
         }
         // The capped deep band's duplication floor: cells narrower than
-        // its spacing live below spacing/cell_factor ≈ 115 Hz (was ≈451 Hz
-        // under the retired single-16384 law — the functional resolution
-        // gain of this card).
+        // its spacing live below spacing/cell_factor ≈ 230 Hz at the v326
+        // 32768 cap (≈115 Hz at the retired 65536 cap, ≈451 Hz under the
+        // single-16384 law — the measured trade-off is in the v326 card).
         let floor_hz = bands[0].bin_hz / cell_factor;
         assert!(
-            (floor_hz - 114.98).abs() < 0.5,
+            (floor_hz - 229.96).abs() < 0.5,
             "deep-band floor {floor_hz} Hz"
         );
     }
@@ -1973,15 +2252,21 @@ mod tests {
         assert!(loudest > -60.0, "noise never registered: loudest {loudest}");
     }
 
-    /// v278 (card t_bf67b2af) ACCEPTANCE pin 1: two closely-spaced
-    /// LOW-band sines resolve as two distinct display peaks — each ≥3 dB
-    /// above the dip between them — fed through the REAL capture chain
-    /// (push → refresh → resample_log). 60 + 68 Hz sits in the resolve
-    /// window of the v278 deep band (Hann main lobe ≈2.9 Hz at 0.73 Hz
-    /// bins) but INSIDE the merge width of the retired single-16384 law
-    /// (main lobe ≈11.7 Hz): under the old law the pair merged into one
-    /// smeared blob (dip within 3 dB of the peaks → RED), the user's
-    /// "grouped bars" complaint in its purest form.
+    /// v278 (card t_bf67b2af) ACCEPTANCE pin 1, v326-retargeted (card
+    /// t_3538b47b): two closely-spaced LOW-band sines resolve as two
+    /// distinct display peaks — each ≥3 dB above the dip between them —
+    /// fed through the REAL capture chain (push → refresh → resample_log).
+    /// 60 + 68 Hz sits in the resolve window of the deep band at the v326
+    /// 32768 cap (Hann main lobe ≈5.9 Hz at 1.465 Hz bins < the 8 Hz
+    /// spacing; measured dip margin 38 dB) but would sit INSIDE the merge
+    /// width of the retired single-16384 law (main lobe ≈11.7 Hz): under
+    /// that law the pair merged into one smeared blob (dip within 3 dB of
+    /// the peaks → RED), the user's "grouped bars" complaint in its purest
+    /// form. v326 position tolerance ±2 → ±4 cells: the cap doubles the
+    /// bin width, so a tone near a cell boundary splits across two cells'
+    /// bins and the first-max peak can sit ~1 bin (≈3 cells at 68 Hz)
+    /// from the tone's nominal cell — measured 3. The dip/level/bar
+    /// assertions (the actual grouped-bars guards) are unchanged.
     #[test]
     fn v278_two_close_low_sines_resolve_distinct() {
         let sr = 48_000u32;
@@ -2024,11 +2309,11 @@ mod tests {
         let (p_lo, i_lo) = peak_in(c_lo.saturating_sub(win), c_lo + win);
         let (p_hi, i_hi) = peak_in(c_hi.saturating_sub(win), c_hi + win);
         assert!(
-            i_lo.abs_diff(c_lo) <= 2,
+            i_lo.abs_diff(c_lo) <= 4,
             "{f_lo_tone} Hz peak at cell {i_lo}, want ≈{c_lo}"
         );
         assert!(
-            i_hi.abs_diff(c_hi) <= 2,
+            i_hi.abs_diff(c_hi) <= 4,
             "{f_hi_tone} Hz peak at cell {i_hi}, want ≈{c_hi}"
         );
         // Levels: −20 dBFS tones; the worst Hann scalloping (−1.42 dB at
@@ -2059,16 +2344,20 @@ mod tests {
         assert_ne!(b_lo, b_hi, "tones share bar {b_lo} — grouped");
     }
 
-    /// v278 (card t_bf67b2af) ACCEPTANCE pin 2 — the provenance census:
-    /// above the capped deep band's ≈115 Hz floor (cell 212 @48 kHz)
-    /// every display cell draws its own bins through the band bank, so
-    /// (a) ≥90 % of cells are max-hold cells (b0 < b1 — genuine
-    /// multi-bin data, not the nearest-bin fallback) and (b) NO two
-    /// adjacent cells read exactly equal values. Under the retired
-    /// single-16384 law the nearest-bin duplication region reached ≈451
-    /// Hz (cell ≈427), so cells 212..426 were long runs of copied bins
-    /// → exact-equal adjacent pairs → RED. Broadband LCG noise makes
-    /// coincidental equality between different bin sets impossible.
+    /// v278 (card t_bf67b2af) ACCEPTANCE pin 2 — the provenance census,
+    /// v326-retargeted (card t_3538b47b): above the capped deep band's
+    /// ≈230 Hz floor (cell 322 @48 kHz at the 32768 cap; cell 212/≈115 Hz
+    /// at the retired 65536 cap) every display cell draws its own bins
+    /// through the band bank, so (a) ≥90 % of cells are max-hold cells
+    /// (b0 < b1 — genuine multi-bin data, not the nearest-bin fallback)
+    /// and (b) NO two adjacent cells read exactly equal values. The v326
+    /// cap moves the floor up (1.465 Hz spacing): cells 212..321 are now
+    /// nearest-bin BY DESIGN — the census starts above them. Measured:
+    /// zero equal pairs above cell 322; the 184 pairs the full-display
+    /// census finds all live below the floor. Under the retired
+    /// single-16384 law the duplication region reached ≈451 Hz (cell
+    /// ≈427). Broadband LCG noise makes coincidental equality between
+    /// different bin sets impossible.
     #[test]
     fn v278_cell_provenance_no_duplication() {
         let sr = 48_000u32;
@@ -2089,7 +2378,7 @@ mod tests {
         let mut pk = Vec::new();
         s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
         // (a) max-hold fraction above the deep-band floor.
-        let floor_cell = 212usize; // 115 Hz on the 1024-cell grid @48 kHz
+        let floor_cell = 322usize; // 230 Hz on the 1024-cell grid @48 kHz (v326 cap)
         let mut maxhold = 0usize;
         let mut scanned = 0usize;
         for i in floor_cell..DISPLAY_POINTS {
@@ -2272,9 +2561,14 @@ mod tests {
     fn v276_pk_hold_table_law() {
         let sr = 48_000;
         let mut mm = MasterMeter::new(sr);
-        // One full window of a -6 dBFS bin-exact sine (342 · sr/FFT_WINDOW
-        // — computed, not a long decimal literal: the clippy precision law).
-        let f_tone = 342.0 * sr as f32 / FFT_WINDOW as f32;
+        // One full window of a -6 dBFS bin-exact sine (171 · sr/FFT_WINDOW
+        // — computed, not a long decimal literal: the clippy precision
+        // law). v326: the multiplier tracks the deep band's BIN INDEX
+        // (342/65536 == 171/32768 — the same ratio), so the tone stays
+        // bin-exact inside the merged deep band at either cap (250.3 Hz
+        // at the 32768 cap). That band is the one whose silence residual
+        // the fresh-hold check below measures.
+        let f_tone = 171.0 * sr as f32 / FFT_WINDOW as f32;
         let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
         for i in 0..FFT_WINDOW {
             let v = 0.5 * (2.0 * std::f32::consts::PI * f_tone * i as f32 / sr as f32).sin();
@@ -2305,14 +2599,19 @@ mod tests {
             "off cleared the table"
         );
         // Back on: a fresh hold of the current (silent) frame. v294:
-        // the EMA integration leaves a real residual (~80 dB down) after
-        // ONE silent window where the retired raw periodogram read the
-        // exact -240 floor, so the "fresh" check compares against the
-        // loud frame instead of the floor — a hold that kept the old
-        // peak would sit at `loud`, not 60 dB under it.
+        // the EMA integration leaves a real residual after ONE silent
+        // window, so the "fresh" check compares against the loud frame
+        // instead of the floor — a hold that kept the old peak would sit
+        // at `loud`, not far under it. v326 retarget: EVERY band now
+        // integrates (the deep band's raw publish is retired with the
+        // jitter EMA), so the loud band's residual after one silent
+        // window is ~37 dB down (SPEC_JITTER_TAU_S 0.08 s vs the 0.683 s
+        // window: 1-exp(-0.683/0.08) = 0.9998) instead of v294's ~80 dB
+        // — the bound moves loud-60 -> loud-30 and still discriminates
+        // fresh (loud-37) from held (loud) by 30 dB.
         mm.update_pk_hold(true);
         assert!(
-            mm.pk_hold_db.iter().all(|&d| d < loud - 60.0),
+            mm.pk_hold_db.iter().all(|&d| d < loud - 30.0),
             "re-on starts fresh from the current frame ({loud} loud)"
         );
     }

@@ -80980,7 +80980,7 @@ mod tests {
         // The tone + the pump's display seam (hand-driven: frame() does
         // not run eframe logic()).  v278 (card t_bf67b2af): fed BEFORE
         // the probe paint on purpose — FFT_WINDOW now covers a full deep
-        // band window (65536 > the 400 ms LUFS window), so ONE feed
+        // band window (32768 ≈ 0.68 s > the 400 ms LUFS window), so ONE feed
         // completes the momentary integral and flips that row from
         // "   —" (4 chars) to a 6-wide value, reflowing the
         // content-sized window's spectrum column by the same 2 chars.
