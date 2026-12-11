@@ -116,7 +116,6 @@ fn v331_golden_capture() {
 /// bytes, field for field.
 #[test]
 fn v331_overlay_backcompat_identical() {
-    use std::sync::atomic::{AtomicU64, Ordering};
     // sha256 of the PRE-CHANGE resolved Debug output.
     fn sha256(s: &str) -> [u8; 32] {
         // A tiny, dependency-free SHA-256 keeps the pin hermetic.
@@ -199,7 +198,6 @@ fn v331_overlay_backcompat_identical() {
         ("minimal", "ca90d73e60b0978f68fec92f20330d5e8baebca809fa9d2503b2a605f7394364"),
         ("hello", "550b4747c1731021fdfd376c05ce18952c1bd8c4141320c32769bb86e2d7629d"),
     ];
-    let _ = AtomicU64::default();
     for (id, src) in [
         ("minimal", crate::theme::BUNDLED[0].1),
         ("hello", crate::theme::EXAMPLES[0].1),
@@ -211,11 +209,13 @@ fn v331_overlay_backcompat_identical() {
         // The byte identity: strip exactly the two new None fields, then
         // compare the digest against the pre-change capture.
         let dbg = format!("{r:?}");
-        let stripped = dbg
-            .strip_suffix(", overlay: None, skins: None}")
+        let mut stripped = dbg
+            .strip_suffix(", overlay: None, skins: None }")
             .unwrap_or_else(|| panic!("{id}: unexpected Debug tail: {}", &dbg[dbg.len().saturating_sub(80)..]))
             .to_string();
-        let stripped = format!("{stripped}}}");
+        // The pre-change Debug tail was " }" (space before the brace).
+        stripped.push(' ');
+        stripped.push('}');
         let got = hex(sha256(&stripped));
         let want = golden.iter().find(|(g, _)| *g == id).unwrap().1;
         assert_eq!(got, want, "{id}: resolved output drifted from the pre-T4 golden");
@@ -272,11 +272,12 @@ fn v331_overlay_keys_resolve() {
 /// budget violations reject the overlay BLOCK (tokens+skins survive).
 #[test]
 fn v331_overlay_budget_caps() {
+    use crate::theme::overlay::{MAX_BIND_NODES, MAX_ELEMENTS, MAX_PRIMS_PER_ELEMENT, MAX_PRIMS_TOTAL};
     let el = |i: usize| {
         format!(
-            r#"{{ "id": "e{i}", "layer": "surface",
+            r##"{{ "id": "e{i}", "layer": "surface",
                  "anchors": [ {{ "surface": "mixer.head", "track": 0 }} ],
-                 "primitives": [ {{ "kind": "circle", "cx": 1, "cy": 2, "r": 3, "fill": "#fff" }} ] }}"#
+                 "primitives": [ {{ "kind": "circle", "cx": 1, "cy": 2, "r": 3, "fill": "#fff" }} ] }}"##
         )
     };
     // 256 elements: OK.
@@ -291,7 +292,7 @@ fn v331_overlay_budget_caps() {
     // 257 elements: BLOCK rejected, exact text, tokens+skins survive.
     let over: Vec<String> = (0..=MAX_ELEMENTS).map(el).collect();
     let src = format!(
-        r#"{{"slooper-theme":1,"chrome":{{"accent":"#8fb8ff"}},"skins":{{"led":{{"indicator":"cap"}}}},"overlay":{{"elements":[{}]}}}}"#,
+        r##"{{"slooper-theme":1,"chrome":{{"accent":"#8fb8ff"}},"skins":{{"led":{{"indicator":"cap"}}}},"overlay":{{"elements":[{}]}}}}"##,
         over.join(",")
     );
     let r = ok(&src);
@@ -307,7 +308,7 @@ fn v331_overlay_budget_caps() {
     );
     // 65 primitives in ONE element: block rejected.
     let prims: Vec<String> = (0..=MAX_PRIMS_PER_ELEMENT)
-        .map(|i| format!(r#"{{ "kind": "circle", "cx": {i}, "cy": 2, "r": 3, "fill": "#fff" }}"#))
+        .map(|i| format!(r##"{{ "kind": "circle", "cx": {i}, "cy": 2, "r": 3, "fill": "#fff" }}"##))
         .collect();
     let src = format!(
         r#"{{"slooper-theme":1,"overlay":{{"elements":[{{"id":"big","layer":"surface","anchors":[{{"surface":"mixer.head","track":0}}],"primitives":[{}]}}]}}}}"#,
@@ -328,7 +329,7 @@ fn v331_overlay_budget_caps() {
     while total <= MAX_PRIMS_TOTAL {
         let take = (MAX_PRIMS_PER_ELEMENT).min(MAX_PRIMS_TOTAL + 1 - total);
         let prims: Vec<String> = (0..take)
-            .map(|i| format!(r#"{{ "kind": "circle", "cx": {i}, "cy": 2, "r": 3, "fill": "#fff" }}"#))
+            .map(|i| format!(r##"{{ "kind": "circle", "cx": {i}, "cy": 2, "r": 3, "fill": "#fff" }}"##))
             .collect();
         els.push(format!(
             r#"{{"id":"t{}","layer":"surface","anchors":[{{"surface":"mixer.head","track":0}}],"primitives":[{}]}}"#,
@@ -354,7 +355,7 @@ fn v331_overlay_budget_caps() {
     // the block.
     let big = "1+".repeat(MAX_BIND_NODES + 2);
     let src = format!(
-        r#"{{"slooper-theme":1,"overlay":{{"elements":[{{"id":"b","layer":"surface","anchors":[{{"surface":"mixer.head","track":0}}],"primitives":[{{"kind":"circle","cx":"={big}1","cy":2,"r":3,"fill":"#fff"}}]}}]}}}}"#
+        r##"{{"slooper-theme":1,"overlay":{{"elements":[{{"id":"b","layer":"surface","anchors":[{{"surface":"mixer.head","track":0}}],"primitives":[{{"kind":"circle","cx":"={big}1","cy":2,"r":3,"fill":"#fff"}}]}}]}}}}"##
     );
     let r = ok(&src);
     assert!(r.overlay.is_none(), "binding budget kills the block");
@@ -381,14 +382,15 @@ fn v331_overlay_unknown_anchor_dropped() {
       ] }
     }"##;
     let r = ok(src);
+    let w = warns(&r);
     let doc = r.overlay.expect("block survives");
     assert_eq!(doc.elements.len(), 1, "only the good element stays");
     assert_eq!(doc.elements[0].id, "ok");
     assert!(
-        warns(&r).iter().any(|m| m
+        w.iter().any(|m| m
             == r#"overlay element "c1": unknown anchor "mixer.colun""#),
         "exact row-17 text: {:?}",
-        warns(&r)
+        w
     );
 }
 
@@ -406,16 +408,17 @@ fn v331_overlay_protected_anchor_rejected() {
       ] }
     }"##;
     let r = ok(src);
+    let w = warns(&r);
     let doc = r.overlay.expect("block survives");
     assert!(doc.elements.is_empty(), "the protected anchor drops the element");
     assert!(
-        warns(&r).iter().any(|m| m
+        w.iter().any(|m| m
             == r#"overlay anchored to protected surface "topbar.status""#),
         "exact row-19 text: {:?}",
-        warns(&r)
+        w
     );
     // mixer.master is protected too.
-    let r2 = ok(src.replace("topbar.status", "mixer.master"));
+    let r2 = ok(&src.replace("topbar.status", "mixer.master"));
     assert!(
         warns(&r2).iter().any(|m| m.contains("protected surface \"mixer.master\"")),
         "{:?}",
@@ -428,15 +431,16 @@ fn v331_overlay_protected_anchor_rejected() {
 /// are the defense (card AC3).
 #[test]
 fn v331_overlay_hostile_never_panics() {
-    // Non-finite geometry via expressions: 1e308 * 10 overflows to inf —
-    // the evaluator's finite guard rejects it, the element drops, no
-    // shape ever sees a non-finite coordinate.
+    // Non-finite geometry via expressions: 0/0 is NaN and 1/0 is inf —
+    // both PARSE (a malformed binding would only drop the element) and
+    // the finite guard rejects them at PAINT time, so no shape ever sees
+    // a non-finite coordinate.
     let src = r##"{
       "slooper-theme": 1,
       "overlay": { "elements": [
         { "id": "inf", "layer": "surface",
           "anchors": [ { "surface": "mixer.head", "track": 0 } ],
-          "primitives": [ { "kind": "circle", "cx": "=1e308 * 10", "cy": 2, "r": 3, "fill": "#fff" } ] },
+          "primitives": [ { "kind": "circle", "cx": "=0/0", "cy": 2, "r": 3, "fill": "#fff" } ] },
         { "id": "div0", "layer": "surface",
           "anchors": [ { "surface": "mixer.head", "track": 0 } ],
           "primitives": [ { "kind": "line", "x0": "=1/0", "y0": 0, "x1": 5, "y1": 5, "color": "#fff" } ] }
@@ -452,7 +456,7 @@ fn v331_overlay_hostile_never_panics() {
         if i > 0 {
             huge.push(',');
         }
-        huge.push_str(&format!(r#"{{"kind":"circle","cx":{i},"cy":1,"r":1,"fill":"#fff"}}"#));
+        huge.push_str(&format!(r##"{{"kind":"circle","cx":{i},"cy":1,"r":1,"fill":"#fff"}}"##));
     }
     huge.push_str("]}]}}");
     let r2 = ok(&huge);
@@ -490,12 +494,13 @@ fn v331_overlay_image_rules() {
             r#"{{"slooper-theme":1,"overlay":{{"elements":[{{"id":"img","layer":"surface","anchors":[{{"surface":"mixer.column","track":0}}],"primitives":[{{"kind":"image","x":0,"y":0,"w":10,"h":10,"src":"{bad}"}}]}}]}}}}"#
         );
         let r = ok(&src);
+        let w = warns(&r);
         let doc = r.overlay.expect("block survives");
         assert!(doc.elements.is_empty(), "\"{bad}\" must be rejected");
         assert!(
-            warns(&r).iter().any(|m| m.contains("not a valid asset name")),
+            w.iter().any(|m| m.contains("not a valid asset name")),
             "\"{bad}\": {:?}",
-            warns(&r)
+            w
         );
     }
     let src = r##"{
@@ -506,7 +511,7 @@ fn v331_overlay_image_rules() {
                           "src": "wood_2.png", "fit": "tile" } ] } ] }
     }"##;
     let r = ok(src);
-    assert!(r.overlay.unwrap().elements.len() == 1, "a legal name resolves");
+    assert!(r.overlay.as_ref().unwrap().elements.len() == 1, "a legal name resolves");
     assert!(r.warnings.is_empty(), "{:?}", warns(&r));
 }
 
@@ -523,12 +528,13 @@ fn v331_overlay_text_floor() {
                           "color": "#3a3a3a" } ] } ] }
     }"##;
     let r = ok(src);
+    let w = warns(&r);
     let doc = r.overlay.expect("block survives");
     assert!(doc.elements.is_empty(), "the sub-floor text drops the element");
     assert!(
-        warns(&r).iter().any(|m| m.starts_with("overlay text ratio") && m.contains("< 3.00")),
+        w.iter().any(|m| m.starts_with("overlay text ratio") && m.contains("< 3.00")),
         "exact row-21 text: {:?}",
-        warns(&r)
+        w
     );
     // Readable text passes; a BOUND color is the author's job (they use
     // ensure_contrast inside the binding — the resolve floor only binds
@@ -554,24 +560,25 @@ fn v331_skin_schema_validation() {
       }
     }"##;
     let r = ok(src);
+    let w = warns(&r);
     let doc = r.skins.expect("skins resolved");
     assert!(doc.fader.is_some() && doc.knob.is_some());
     assert!(doc.fader.as_ref().unwrap().hide_base_indicator);
     assert!(
-        warns(&r).iter().any(|m| m.contains("unknown skin \"nope\"")),
+        w.iter().any(|m| m.contains("unknown skin \"nope\"")),
         "{:?}",
-        warns(&r)
+        w
     );
     // hide without an indicator → rejected (nothing to ride).
-    let r2 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"hide_base_indicator":true}}}"##);
+    let r2 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"hide_base_indicator":true},"knob":{"indicator":"pointer"}}}"##);
     assert!(r2.skins.as_ref().unwrap().fader.is_none(), "hide without indicator drops the skin");
     assert!(warns(&r2).iter().any(|m| m.contains("hide_base_indicator needs an indicator")), "{:?}", warns(&r2));
     // hide without a chrome → rejected (nothing could hide the base).
-    let r3 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"indicator":"cap","hide_base_indicator":true}}}"##);
+    let r3 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"indicator":"cap","hide_base_indicator":true},"knob":{"indicator":"pointer"}}}"##);
     assert!(r3.skins.as_ref().unwrap().fader.is_none());
     assert!(warns(&r3).iter().any(|m| m.contains("needs a chrome")), "{:?}", warns(&r3));
     // A non-bool hide value warns (the validate-fall-back contract).
-    let r4 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":"yes"}}}"##);
+    let r4 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":"yes"},"knob":{"indicator":"pointer"}}}"##);
     assert!(r4.skins.as_ref().unwrap().fader.is_none());
     assert!(warns(&r4).iter().any(|m| m.contains("expects a boolean")), "{:?}", warns(&r4));
 }
@@ -587,7 +594,7 @@ fn v331_vm_edges_follow_engine() {
     let route_master = [true, false, true, false];
     let colors = [[0u8; 4]; 4];
     let flags = [0u8; 4];
-    let norms = [(0f32; 3); 4];
+    let norms = [(0f32, 0f32, 0f32); 4];
     let rects = [TrackRects::default(); 4];
     let input = VmInput {
         n_tracks: n,
@@ -620,12 +627,13 @@ fn v331_vm_edges_follow_engine() {
             }
         }
         m
-    });
+    })
+    .collect();
     let routes_big = vec![0u128; big_n];
     let rm_big = vec![false; big_n];
     let colors_big = vec![[0u8; 4]; big_n];
     let flags_big = vec![0u8; big_n];
-    let norms_big = vec![(0f32; 3); big_n];
+    let norms_big = vec![(0f32, 0f32, 0f32); big_n];
     let rects_big = vec![TrackRects::default(); big_n];
     let input = VmInput {
         n_tracks: big_n,

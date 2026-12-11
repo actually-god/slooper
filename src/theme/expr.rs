@@ -501,8 +501,29 @@ mod tests {
         assert_eq!(paths_of("$vm.edges[0].src"), vec!["vm.edges[0].src".to_string()]);
         // Plain names keep the exact old behavior.
         assert_eq!(paths_of("$x"), vec!["x".to_string()]);
+        // Two vars in one expression: eval short-circuits on the first
+        // unknown, so collect them STRUCTURALLY from the parsed tree.
+        fn vars_of(src: &str) -> Vec<String> {
+            fn walk(ex: &Ex, out: &mut Vec<String>) {
+                match ex {
+                    Ex::Var(n) => out.push(n.clone()),
+                    Ex::Call(_, args) => args.iter().for_each(|a| walk(a, out)),
+                    Ex::Bin(_, a, b) => {
+                        walk(a, out);
+                        walk(b, out);
+                    }
+                    Ex::Neg(a) => walk(a, out),
+                    _ => {}
+                }
+            }
+            let mut budget = 4096usize;
+            let ex = parse(src, &mut budget).expect("parses");
+            let mut out = Vec::new();
+            walk(&ex, &mut out);
+            out
+        }
         assert_eq!(
-            paths_of("$a + $b[2]"),
+            vars_of("$a + $b[2]"),
             vec!["a".to_string(), "b[2]".to_string()]
         );
         // Malformed paths are error messages, never panics.
