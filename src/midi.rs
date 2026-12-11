@@ -575,7 +575,7 @@ impl MidiAction {
             MidiAction::CutClips => "cut selection".into(),
             MidiAction::PasteClips => "paste at playhead".into(),
             MidiAction::CommandPalette => "command palette".into(),
-            MidiAction::ToggleMixPage => "mix page on / off".into(),
+            MidiAction::ToggleMixPage => "mixer layout flip".into(),
             MidiAction::ToggleLoop => "loop on / off".into(),
             MidiAction::ToggleSnap => "snap on / off".into(),
             MidiAction::Reserved => String::new(),

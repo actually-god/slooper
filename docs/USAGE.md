@@ -68,9 +68,9 @@ run live and in export.
 | --- | --- |
 | **Top bar** | ☰ settings · status/echo strip · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · bar.beat position · **METRO/STOP** button + bpm + beats/measure · **Windows** menu · **Load / Save as / Save / Export** — in a narrow window the grid and view controls fold into a **More…** popup (nothing is ever clipped) |
 | **Left panel** | the [asset rack](#the-asset-rack); ☰ docks the **settings panel to its left**, ☰ again closes it |
-| **Grid toolbar** | **loop** toggle + mode dropdown (see [Transport & playhead](#transport--playhead)), auto-quantize checkbox, **quantize** subdivision, **snap** on/off checkbox + subdivision, **✎ Automation** ([automation manager](#automation-and-value-automation)), **MIX** full-page mixer toggle ([mix page](#the-mix-page-f9)), **♫ Piano roll** (opens the [note editor](#piano-roll)), zoom slider |
+| **Grid toolbar** | **loop** toggle + mode dropdown (see [Transport & playhead](#transport--playhead)), auto-quantize checkbox, **quantize** subdivision, **snap** on/off checkbox + subdivision, **✎ Automation** ([automation manager](#automation-and-value-automation)), **MIX** mixer-layout flip ([mixer layouts](#the-mixer-layouts-f9)), **♫ Piano roll** (opens the [note editor](#piano-roll)), zoom slider |
 | **Timeline** | **ruler pinned above the tracks** (bar numbers; click/drag scrubs) + one **seamless block per track** — one tall lane strip per lane, a **high-contrast divider at every child-lane boundary**, hairline separators between tracks (no gaps between lanes), one continuous red playhead line drawn across every track, and the **loop region** tinted between its draggable handles; MIDI clips draw their **notes** right on the grid |
-| **Mixer** (right dock) | one strip per track, aligned to the exact pixel its timeline block occupies (shared heights + scroll): **name · REC/STOP · on/mute · MREC · +/− child** header row, then **vol / gain / pan** sliders (−∞…+6 dB / raw MIDI readout / **0** reset button), an **FX** chip + enabled chain-slot buttons, and a **synth picker** + **sliders** — strips scroll in lockstep with the timeline. (The master volume/meters are NOT here — they live in the **master out** window, one place, one set of controls. **F9** opens the [full-page mix page](#the-mix-page-f9).) |
+| **Mixer** (right dock) | one strip per track, aligned to the exact pixel its timeline block occupies (shared heights + scroll): **name · REC/STOP · on/mute · MREC · +/− child** header row, then **vol / gain / pan** sliders (−∞…+6 dB / raw MIDI readout / **0** reset button), an **FX** chip + enabled chain-slot buttons, and a **synth picker** + **sliders** — strips scroll in lockstep with the timeline. (The master volume/meters are NOT here — they live in the **master out** window, one place, one set of controls. **F9** flips the mixer window between its strip and column layouts — see [the mixer layouts](#the-mixer-layouts-f9).) |
 | **Bottom** | MIDI monitor (every event on `slooper:midi_in`) |
 
 Each **mixer strip** holds the track's whole control surface: the name row
@@ -104,38 +104,53 @@ scaling with `layout.scale_interactables`). **Right-click a track's lane area** 
 track's clips (assets stay in the rack; same as `C`), whether you press on
 empty grid or on a clip.
 
-### The mix page (F9)
+### The mixer layouts (F9)
 
-The **MIX** toggle on the grid toolbar — or **`F9`** from anywhere —
-flips the center area between the timeline grid and a **full-page
-mixer**: one channel column per track, carrying the same controls and
-the same setters as the dock strips — color chip + select + track menu,
-REC and mute, **vertical vol / gain faders** with dB readouts, a pan
-slider, **solo**, the **FX** and **♪ synth** chips, and the **Route** and
+The mixer **window** has two layouts — the docked **strip** view (one
+strip per track, the row described above) and the **column** view (one
+tall channel column per track). The **MIX** toggle on the grid toolbar —
+or **`F9`** from anywhere — flips the mixer window between them; the
+timeline grid is **never** touched (the old full-page takeover is
+retired). If the mixer window is closed, `F9` reopens it at its
+remembered slot in the flipped layout.
+
+The **dock edge picks the default view**: docked left/right → strips
+(the aligned view above); docked top/bottom → columns; floating → the
+last view the mixer showed. A manual flip is **remembered per edge
+class** (side vs top/bottom), so moving the window back restores what
+you last chose there — and the choice survives restarts.
+
+The column view carries the same controls and the same setters as the
+dock strips — color chip + select + track menu, REC and mute,
+**vertical vol / gain faders** with dB readouts, a pan slider, **solo**,
+the **FX** and **♪ synth** chips, and the **Route** and
 **SC** popups ([routing](#routing) and [sidechain](#sidechain-sends)).
 Columns are a fixed width and every control keeps its size and position
-as the page grows (the fixed-interactables law, v327 — a taller page
-adds blank below the column). **Shift + wheel**
-(or the trackpad sideways) scrolls the page across columns when they
-don't all fit — and on a short page the plain wheel also scrolls column
-content vertically. A **scroll:** header button toggles the scroll
-**mode**: **linked** (the default — every column or strip moves
-together) or **per-strip** (only the column/strip under the cursor
-moves; the others hold their place). The mode also governs the mixer
-dock: a dock too narrow for a strip's full row scrolls its clipped tail
-into view — all strips together, or just the one under the cursor. The
-choice is remembered across restarts (Settings carries the mirrored
-checkbox). The mixer's window header also carries a **link: main GUI / link:
-own layout** switch — linked (the default), docked strips mirror the main
-GUI's track heights and scroll; own layout gives the mixer uniform strips and
-its own scroll — and a thin scrollbar appears on its right edge when the
-strips overflow. The mixer dock stays live beside the page and the grid
-is untouched underneath — everything is where you left it — and there
-is deliberately **no master column**: master volume and meters live
-only in [Master out](#master-out--loudness). The view is session state
-— `F9` and the MIX toggle are always on screen, so nothing about it is
-saved. `F9` itself is a fixed alias; the same toggle is also a rebindable
-**mix page** action (see [MIDI control](#midi-control)).
+as the window grows (the fixed-interactables law, v327 — a taller
+window adds blank below the column). **Shift + wheel** (or the trackpad
+sideways) scrolls across columns when they don't all fit — and on a
+short window the plain wheel also scrolls column content vertically. A
+**scroll:** header button toggles the scroll **mode**: **linked** (the
+default — every column or strip moves together) or **per-strip** (only
+the column/strip under the cursor moves; the others hold their place).
+The mode also governs the strip view: a dock too narrow for a strip's
+full row scrolls its clipped tail into view — all strips together, or
+just the one under the cursor. The choice is remembered across restarts
+(Settings carries the mirrored checkbox).
+
+The mixer's window header also carries a **link: main GUI / link: own
+layout** switch — linked (the default), docked strips mirror the main
+GUI's track heights and scroll; own layout gives the mixer uniform
+strips and its own scroll — and a thin scrollbar appears on its right
+edge when the strips overflow. Linking applies **only to left/right
+docks**: docked top/bottom or floating, the mixer runs on its own
+layout automatically — the chip shows the effective state and says so
+on hover, while your stored choice is **remembered** and re-applies
+when you dock to a side. There is deliberately **no master column**:
+master volume and meters live only in
+[Master out](#master-out--loudness). `F9` itself is a fixed alias; the
+same flip is also a rebindable **mixer layout** action (see
+[MIDI control](#midi-control)).
 
 ### Windows and layouts
 
@@ -715,7 +730,7 @@ plugin/effect parameters, grid tempo, …):
 - **Zoom & scroll**: **Ctrl + mouse wheel** zooms the timeline (~12 % per
   notch, same state as the grid-toolbar zoom slider), **Shift + mouse
   wheel** pans horizontally, plain wheel scrolls the track stack
-  vertically (over the mix page or the docked mixer, **Shift + wheel**
+  vertically (over the mixer in either layout, **Shift + wheel**
   belongs to the mixer's own scroller instead).
   (These gestures are intercepted at the top of the frame — egui's own
   Ctrl+wheel interface zoom is pinned back to the GUI-scale setting every
@@ -903,7 +918,7 @@ in **any** text box, and auto-repeat never re-fires):
 | `Ctrl+M` | merge the selected clips (one kind) into one new asset |
 | `Ctrl+K` | command palette — one box for every window, layout, settings category and command |
 | `S` | split the selected clip(s) at the playhead (a rebindable slot row now — this is its default) |
-| `F9` | flip the main view between the grid and the full-page [mix page](#the-mix-page-f9) (fixed alias; the mix page also has a rebindable binding row) |
+| `F9` | flip the mixer window between its strip and column layouts ([mixer layouts](#the-mixer-layouts-f9)) — the grid is never touched (fixed alias; the flip also has a rebindable binding row) |
 
 While the **piano roll has focus**, `Ctrl + A/C/V` and `Delete` edit notes
 instead, and transport keys stay quiet until focus leaves the roll.
@@ -928,7 +943,7 @@ lives (lock min, lock max; backwards travel is inverted automatically).
 next/prev (clamped), **play all**, **stop all**, **export**, **metronome**, **go to
 start**, **go to end** (the skip buttons' keys), and the editing family —
 **split**, **duplicate**, **merge**, **select all**, **delete**, **copy**,
-**cut**, **paste**, **command palette**, **mix page**, **loop**, **snap**
+**cut**, **paste**, **command palette**, **mixer layout**, **loop**, **snap**
 (v210: everything that used to ship only with a fixed Ctrl/F9 key now has
 a slot row; the convention keys stay exactly as advertised below, the
 rows add a second trigger). The per-track volume / gain / pan KNOBS bind

@@ -391,6 +391,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **F9 / the MIX toggle now flip the MIXER WINDOW's layout** (strip ⇄
+  channel columns) instead of taking over the main GUI — the timeline
+  grid is never replaced. The dock edge picks the default view
+  (left/right → strips, top/bottom → columns, floating → the last view
+  the mixer showed), every manual flip is remembered per edge class and
+  survives restarts, and the main-GUI link now auto-off applies to ALL
+  non-side docks (top docks included) while your stored link choice is
+  remembered and re-applies when you dock to a side — the mixer header's
+  chip shows the effective state and says so on hover while forced.
 - **Master spectrum: the keep-peaks toggle is now visible and labelled.**
   The **keep peaks** checkbox and a one-click **clear** button ride the
   spectrum's top config row (next to the points / line switch, flow
