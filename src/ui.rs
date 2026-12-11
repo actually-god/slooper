@@ -55888,12 +55888,6 @@ mod tests {
         out
     }
 
-    /// v304 helper: one frame's painted-color census — every Rect/Circle
-    /// fill+stroke and galley section color intersecting `clip`, packed and
-    /// sorted (order-free multiset). The in-process identity protocol of
-    /// THEMING-DESIGN § D3: compare never-themed vs themed-then-deselected,
-    /// never a recorded golden (Windows text layout would make a golden a
-    /// flake). `animation_time` is zeroed by the caller (v89 pin law).
     // ── v331 (THEME-7, card t_943c0c14): the custom-element layer, painted
     // through REAL frames (the resolver pins live in theme/tests.rs). ──────
 
@@ -56280,6 +56274,12 @@ mod tests {
         assert_eq!(active, 1, "exactly one active overlay-pass call site");
     }
 
+    /// v304 helper: one frame's painted-color census — every Rect/Circle
+    /// fill+stroke and galley section color intersecting `clip`, packed and
+    /// sorted (order-free multiset). The in-process identity protocol of
+    /// THEMING-DESIGN § D3: compare never-themed vs themed-then-deselected,
+    /// never a recorded golden (Windows text layout would make a golden a
+    /// flake). `animation_time` is zeroed by the caller (v89 pin law).
     fn frame_color_census(app: &mut App, ctx: &egui::Context, clip: egui::Rect) -> Vec<u32> {
         let mut out = ctx.run_ui(
             egui::RawInput {
