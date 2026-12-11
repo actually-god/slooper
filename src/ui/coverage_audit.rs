@@ -920,6 +920,12 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "fn", site: "ui.rs\ttoggle_palette\ttoggle_palette", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*; v210 palette seam extraction from the Ctrl+K branch)" },
     Ex { kind: "blk", site: "ui.rs\tauto_inner\tself.auto_pick_open = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tdocked_head\tapp.side_dirty = true;", n: 1, why: "skip:internal-flag — repaint/pending-save plumbing, not user-visible state" },
+    // v337 (card t_5c1e5f9c): the dock-geometry-history WRITE is
+    // pending-save plumbing (the disk write rides the side_dirty
+    // debounce); the calling layout command echoes its verdict and the
+    // restored geometry paints itself in the slot (v98 intent source —
+    // a painted compromise is never recorded).
+    Ex { kind: "fn", site: "ui.rs\tdock_hist_commit\tdock_hist_commit", n: 1, why: "skip:internal-flag — v337 dock-geometry-history write is pending-save plumbing (side_dirty debounce); the calling layout command echoes and the restored geometry paints itself in the slot" },
     Ex { kind: "blk", site: "ui.rs\tdrum_win_body\tself.drum_commit_note = None;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\texport_window\tapp.export_path = p.to_string_lossy().into_owned();", n: 1, why: "skip:file-dialog — the picked path shows in the field/panel it follows" },
     // v212: n 2->3 — the fourth scope radio adds one more arm that clears
