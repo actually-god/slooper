@@ -81880,6 +81880,20 @@ mod tests {
             pct(0.99),
             sorted[sorted.len() - 1],
         );
+        // v329: the per-frame cost the bisect knobs attribute — printed,
+        // not asserted (wall-clock is host-state dependent), so an A/B
+        // on this protocol reads the frame-time delta directly (card
+        // t_b8e71eeb: the LINE-batching before/after).
+        let mut fl: Vec<f64> = frames_late.iter().map(|(_, u, _)| *u).collect();
+        fl.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if !fl.is_empty() {
+            println!(
+                "v328 frame cost: p50={:.1} p90={:.1} max={:.1} ms (logic+paint per frame, warm window)",
+                fl[fl.len() / 2],
+                fl[((fl.len() - 1) as f64 * 0.9) as usize],
+                fl[fl.len() - 1],
+            );
+        }
         // The sibling card's cadence bound AS SHIPPED by its pin
         // (v324_spectrum_cadence_steady): zero ring drops (the freeze
         // class), zero frames > 100 ms attributable to spectrum work, and
@@ -82657,10 +82671,16 @@ mod tests {
     #[test]
     fn v329_line_paint_cost_bounded() {
         use std::time::Instant;
-        /// Ceiling (us/frame) = post-fix measured × margin; see the
-        /// card's BEFORE/AFTER numbers (t_b8e71eeb). Red on a regression
-        /// back toward the per-segment shape class.
-        const CEILING_US: f64 = 5000.0; // provisional — set from measurement
+        /// Regression bound at bench scope (shape build + epaint
+        /// tessellation): measured 415-530 us/frame post-fix on HunterPC
+        /// (600.6 pre-fix at the same scope — the bench underestimates
+        /// the old code's FULL-pipeline cost, which the audit's soak saw
+        /// at +5-6 ms/frame in context; card t_b8e71eeb). The structural
+        /// pins (v329_line_mode_*) own the exact batch law — this bound
+        /// catches a >=6x blow-up of the paint path with margin for host
+        /// variance (CI runners are slower; v162's 6000 us precedent is
+        /// the same philosophy: generous ceiling, regression alarm).
+        const CEILING_US: f64 = 3000.0;
         let npts = crate::meter::DISPLAY_POINTS;
         let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(1200.0, 240.0));
         let mm = v163_two_tone_meter();
