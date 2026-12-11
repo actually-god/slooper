@@ -1276,6 +1276,10 @@ pub struct ActiveTheme {
     /// `Arc` so the per-frame read side clones a pointer, never the doc.
     pub overlay: Option<Arc<overlay::OverlayDoc>>,
     pub skins: Option<Arc<overlay::SkinsDoc>>,
+    /// v330 (card t_61687f01): the `tint.track_alpha` explicit whole-track
+    /// wash — None (built-in + pre-v330 themes) lets the built-in per-(base,
+    /// surface) constants in ui.rs rule.
+    pub track_tint_alpha: Option<f64>,
 }
 
 thread_local! {
@@ -1366,6 +1370,23 @@ pub fn overlay_active() -> bool {
     })
 }
 
+/// v330 (card t_61687f01): the active theme's `tint.track_alpha` explicit
+/// whole-track wash. `None` — the built-in base pair AND every pre-v330
+/// theme — lets the built-in per-(base, surface) constants in ui.rs rule;
+/// a theme that supplies it (the bundled minimal theme does, quieter) owns
+/// the wash for every tinted surface. Absent/invalid → `None` (the
+/// validate-fall-back contract: a non-number is a resolve-time WARNING, the
+/// token never lands in [`Resolved::tokens`]). The ONE reader the painter
+/// consumes — no theme-id branch anywhere in ui.rs (the v307 law).
+pub fn track_tint_alpha() -> Option<f32> {
+    ACTIVE_THEME.with(|a| {
+        a.borrow()
+            .as_ref()
+            .and_then(|t| t.track_tint_alpha)
+            .map(|v| v as f32)
+    })
+}
+
 /// The active theme's `suggest.windows` flags — the Settings apply button is
 /// the ONE consumer (explicit apply, design § 3.2).
 pub fn active_windows() -> BTreeMap<&'static str, bool> {
@@ -1451,6 +1472,12 @@ impl ThemeState {
                     // resolved theme (absent blocks = None = zero cost).
                     overlay: theme.overlay.clone().map(Arc::new),
                     skins: theme.skins.clone().map(Arc::new),
+                    // v330: the track-tint wash rides the same map; a
+                    // non-number never lands (resolve-time warning).
+                    track_tint_alpha: match theme.tokens.get("tint.track_alpha") {
+                        Some(TokenValue::Num(v)) => Some(*v),
+                        _ => None,
+                    },
                 }));
                 self.applied = Some(id.to_string());
                 None
