@@ -55731,6 +55731,198 @@ mod tests {
     /// THEMING-DESIGN § D3: compare never-themed vs themed-then-deselected,
     /// never a recorded golden (Windows text layout would make a golden a
     /// flake). `animation_time` is zeroed by the caller (v89 pin law).
+    // ── v331 (THEME-7, card t_943c0c14): the custom-element layer, painted
+    // through REAL frames (the resolver pins live in theme/tests.rs). ──────
+
+    /// v331 fixture: one overlay element — a red cap anchored to track 0's
+    /// mixer fader rect (geometry binds `$a[0]`, the resolved anchor) —
+    /// plus a knob skin. No `$vm` binding: the snapshot must stay unbuilt.
+    fn v331_overlay_theme() -> &'static str {
+        r##"{
+  "slooper-theme": 1,
+  "name": "V331 Overlay",
+  "overlay": { "elements": [
+    { "id": "cap", "layer": "surface",
+      "anchors": [ { "surface": "mixer.fader", "track": 0 } ],
+      "primitives": [ { "kind": "rect", "x": "=$a[0].x", "y": "=$a[0].y",
+                        "w": 18, "h": 4, "fill": "#ff0000" } ] } ] },
+  "skins": { "knob": { "indicator": "pointer" } }
+}"##
+    }
+
+    /// One zero-input frame with the FULL output kept (the pins scan for
+    /// the overlay's exact red — `out.shapes` is the pre-tessellation
+    /// clip list, the census pattern).
+    fn v331_overlay_frame(app: &mut App, ctx: &egui::Context) -> egui::FullOutput {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        // The textures law: an unapplied delta panics on Drop — consume
+        // it before the shapes are scanned (the census pattern).
+        out.textures_delta.clear();
+        out
+    }
+
+    /// Every rect painted in the overlay's exact red.
+    fn v331_red_rects(out: &egui::FullOutput) -> Vec<egui::Rect> {
+        let red = egui::Color32::from_rgb(255, 0, 0);
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Rect(r) = &cs.shape {
+                if r.fill == red {
+                    v.push(r.rect);
+                }
+            }
+        }
+        v
+    }
+
+    /// AC1: the overlay cap paints ON the anchored fader rect and FOLLOWS
+    /// the surface when the mixer scrolls (both built-in bases: the pin
+    /// rides the default Dark base; the resolver pins cover the rest).
+    #[test]
+    fn v331_overlay_paint_and_follow() {
+        let dir = std::env::temp_dir().join(format!("sp-v331cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cap.theme.jsonc"), v331_overlay_theme()).unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+
+        let mut app = headless_app("v331cap");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "cap".to_string();
+        app.mix_tab = true; // the mix page records the column/fader rects
+        app.show_mixer = true;
+        app.mixer_scroll_linked = true;
+
+        let out = v331_overlay_frame(&mut app, &ctx);
+        let caps = v331_red_rects(&out);
+        if caps.is_empty() {
+            eprintln!(
+                "DIAG v331: overlay={} skins={} faders={} strips={} cols={} fader0={:?} ui_theme={}",
+                crate::theme::active_overlay().is_some(),
+                crate::theme::active_skins().is_some(),
+                app.mix_geom.fader.len(),
+                app.mix_geom.strip.len(),
+                app.mix_geom.column.len(),
+                app.mix_geom.fader.first(),
+                app.ui_theme,
+            );
+        }
+        assert!(!caps.is_empty(), "the overlay cap must paint");
+        let cap0 = caps[0];
+        let fader = app
+            .mix_geom
+            .fader
+            .first()
+            .copied()
+            .unwrap_or(egui::Rect::NOTHING);
+        // The anchor resolves to a POINT on the fader surface; the cap
+        // must intersect the anchored rect (min or center anchor, either
+        // way it rides the surface).
+        assert!(
+            fader.width() > 0.0 && cap0.intersects(fader),
+            "cap {cap0:?} must ride the fader {fader:?}"
+        );
+
+        // SCROLL: the fader rect moves; the cap must follow, never stale.
+        let shift = 80.0;
+        app.mix_hscroll += shift;
+        let out2 = v331_overlay_frame(&mut app, &ctx);
+        let caps2 = v331_red_rects(&out2);
+        assert!(!caps2.is_empty(), "the cap survives the scroll");
+        let cap1 = caps2[0];
+        let fader1 = app
+            .mix_geom
+            .fader
+            .first()
+            .copied()
+            .unwrap_or(egui::Rect::NOTHING);
+        assert!(
+            (cap1.min.x - cap0.min.x + shift).abs() < 2.0,
+            "cap must follow the scroll: old {} new {} shift {shift}",
+            cap0.min.x,
+            cap1.min.x
+        );
+        assert!(
+            cap1.intersects(fader1),
+            "cap {cap1:?} rides the moved fader {fader1:?}"
+        );
+
+        // Cleanup (the theme-global restore law).
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC2: a theme WITHOUT overlay/skins keys builds NO snapshot — the
+    /// built-in look pays nothing (the counter is the gate).
+    #[test]
+    fn v331_overlay_no_snapshot_without_keys() {
+        let mut app = headless_app("v331nosnap");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        crate::theme::set_active_theme(None); // built-in: no overlay keys
+        app.mix_tab = true;
+        app.show_mixer = true;
+        for _ in 0..2 {
+            let _ = v331_overlay_frame(&mut app, &ctx);
+        }
+        assert_eq!(
+            app.theme_vm_builds, 0,
+            "no $vm binding → the snapshot must never be built"
+        );
+        crate::kit::set_active_palette(None);
+    }
+
+    /// v251/v269 paint-tier law: the overlay pass NEVER requests a repaint
+    /// (a source pin owns it — active lines only, concat-split needles so
+    /// this pin cannot pass vacuously off its own literals).
+    #[test]
+    fn v331_overlay_no_repaint_wake() {
+        // (a) the paint engine itself never requests a repaint.
+        let src = include_str!("theme/overlay.rs");
+        let hits: Vec<&str> = src
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && t.contains("request_repaint")
+            })
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "the overlay pass must never wake the repaint loop: {hits:?}"
+        );
+        // (b) the pass call site exists and is ACTIVE (the needle is
+        // concat-split: this file's own literal never spells it whole).
+        let ui_src = include_str!("ui.rs");
+        let needle = concat!("crate::theme::overlay::", "paint(&");
+        let active = ui_src
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("///") && t.contains(needle)
+            })
+            .count();
+        assert_eq!(active, 1, "exactly one active overlay-pass call site");
+    }
+
     fn frame_color_census(app: &mut App, ctx: &egui::Context, clip: egui::Rect) -> Vec<u32> {
         let mut out = ctx.run_ui(
             egui::RawInput {
