@@ -55925,6 +55925,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// AC3: an overlay covering a control never swallows its gesture —
+    /// the pass is paint-only (OverlayFrame carries `&Context`, never a
+    /// `Ui`: it CANNOT allocate widgets or register interaction), and the
+    /// resolve-time protected-anchor rejection (row 19) keeps named
+    /// protected surfaces out of anchor reach. Behavioral proof: with the
+    /// cap painted ON the fader center, a drag still moves the fader.
+    #[test]
+    fn v331_overlay_click_through() {
+        let dir = std::env::temp_dir().join(format!("sp-v331click-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cap.theme.jsonc"), v331_overlay_theme()).unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+
+        let mut app = headless_app("v331click");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "cap".to_string();
+        app.mix_tab = true;
+        app.show_mixer = true;
+        app.mixer_scroll_linked = true;
+        // Frame 1: the theme applies + the cap paints ON the fader.
+        let _ = v331_overlay_frame(&mut app, &ctx);
+        let fader = app.mix_geom.fader.first().copied().unwrap_or(egui::Rect::NOTHING);
+        assert!(fader.width() > 0.0, "the mixer fader must be recorded");
+        let cap = v331_red_rects(&v331_overlay_frame(&mut app, &ctx));
+        assert!(!cap.is_empty(), "the cap must paint over the fader");
+        assert!(cap[0].intersects(fader), "the cap covers the fader");
+
+        // A vertical-slider drag through the cap must still move the
+        // fader (press frame, move+release frame — the headless law).
+        let before = app.trk_vol[0];
+        let mid = fader.center();
+        let up = egui::pos2(mid.x, mid.y - 40.0);
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(mid, egui::PointerButton::Primary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(up), btn(up, egui::PointerButton::Primary, false)],
+        );
+        let after = app.trk_vol[0];
+        assert_ne!(
+            before, after,
+            "the drag must reach the fader THROUGH the painted overlay"
+        );
+
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// v251/v269 paint-tier law: the overlay pass NEVER requests a repaint
     /// (a source pin owns it — active lines only, concat-split needles so
     /// this pin cannot pass vacuously off its own literals).
