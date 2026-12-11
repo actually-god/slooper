@@ -33783,11 +33783,24 @@ const MIX_STRIP_SYNTH_W: f32 = 56.0;
 /// a per-column vertical shift must not resize faders mid-gesture.
 const MIX_COL_FH_TOP: f32 = 82.0; // v215: +22 for the SOLO row (v204 row-bump precedent)
 const MIX_COL_FH_RESERVE: f32 = 180.0; // v204: +22 for the SC row (v197 route-row precedent)
+// v327 (card t_ef7c20a4) FIXED-INTERACTABLES: the mix-column fader's
+// FIXED flow reserve — 100.0 is the length egui paints a vertical slider
+// at (Spacing::slider_width; the app and themes never override it — the
+// add_sized box never controlled the drawn fader). The reserve must COVER
+// the drawn fader: the pre-v327 56.0 floor left the 100pt fader overflowing
+// its reserve, overlapping the rows below on any page shorter than ~362px.
+// Freezing it keeps the rows below the fader at a constant position (a
+// taller page grows the blank below the column) and makes MIX_COL_MIN_H
+// the honest content minimum again. The proportional reserve path survives
+// ONLY behind layout.scale_interactables (theme opt-in).
+const MIX_COL_FADER_H: f32 = 100.0;
 /// v184: the shortest page that still shows one column's full content
-/// (top rows + the 56 pt minimum fader + reserve). A shorter page makes
+/// (top rows + the fader reserve + reserve). A shorter page makes
 /// `row_h` the viewport and the vertical scroll axis lives (R2/R3); a
-/// taller page pins that axis at offset 0 (negative control).
-const MIX_COL_MIN_H: f32 = MIX_COL_FH_TOP + 56.0 + MIX_COL_FH_RESERVE;
+/// longer page pins it at 0. v327 (card t_ef7c20a4): the fader term is
+/// MIX_COL_FADER_H (the drawn fader length), not the old 56.0 reserve
+/// floor — the content minimum is honest again (82 + 100 + 180 = 362).
+const MIX_COL_MIN_H: f32 = MIX_COL_FH_TOP + MIX_COL_FADER_H + MIX_COL_FH_RESERVE;
 
 // v260 (SC-LISTEN): sc_pan_text (v99 send-pan "L40"/"C"/"R40" readout)
 // was REMOVED together with the sender-side send/pan rows.
@@ -34214,7 +34227,19 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // resize faders mid-gesture. The flow above the faders is FIXED at
     // MIX_COL_FH_TOP (probe-verified 60.0 pt at every viewport), so
     // unscrolled this is identical to the old `avail - reserve` formula.
-    let fh = (view_h - MIX_COL_FH_TOP - MIX_COL_FH_RESERVE).clamp(56.0, 360.0);
+    // v327 (card t_ef7c20a4) FIXED-INTERACTABLES: the fader's flow reserve
+    // is a CONSTANT — MIX_COL_FADER_H, the length egui actually paints a
+    // vertical slider at (Spacing::slider_width). The rows below the fader
+    // keep their position at every page height; a taller page grows the
+    // blank below the column. The v184 viewport-budget reserve survives
+    // ONLY behind layout.scale_interactables (theme opt-in); the v184
+    // scroll contract (vover from MIX_COL_MIN_H) now budgets the DRAWN
+    // fader, so the old sub-362px overlap band is gone.
+    let fh = if crate::theme::scale_interactables() {
+        (view_h - MIX_COL_FH_TOP - MIX_COL_FH_RESERVE).clamp(MIX_COL_FADER_H, 360.0)
+    } else {
+        MIX_COL_FADER_H
+    };
     let vv0 = vshow;
     let gg0 = gshow;
     let (vv_now, gg_now, rv, rg) = ui
@@ -35312,13 +35337,41 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // slots are loaded (see the const home). The old room/92/70 ladder
     // and the "… more" fold are RETIRED — every control paints on
     // EVERY strip, at the 96pt floor too (AC: none tooltip-only).
+    // v327 (card t_ef7c20a4) FIXED-INTERACTABLES overrules the "no dead
+    // band" half ONLY: the row geometry is now CONSTANT (the floor
+    // tokens — every control already paints at them on the 96pt floor),
+    // TOP-ANCHORED (pad = 0), so resizing the track (or the dock) grows
+    // just the blank BELOW the stack and never moves or resizes a
+    // control. The v218 floor guarantee stays INTACT: below the natural
+    // stack the gap compresses exactly as the v218 law did (row_h clamps
+    // at the floor there too), so the 96pt band is byte-identical. A
+    // theme can opt back into the proportional law with
+    // layout.scale_interactables.
     let sh_h = strip_rect.height();
     let rows = 6.0;
-    let row_h = ((sh_h - (rows - 1.0) * MIX_STRIP_GAP_MIN) / rows)
-        .clamp(MIX_STRIP_ROW_MIN_H, MIX_STRIP_ROW_MAX_H);
-    let gap = ((sh_h - rows * row_h) / (rows - 1.0)).clamp(0.0, MIX_STRIP_GAP_MAX);
+    let scale = crate::theme::scale_interactables();
+    let row_h = if scale {
+        ((sh_h - (rows - 1.0) * MIX_STRIP_GAP_MIN) / rows)
+            .clamp(MIX_STRIP_ROW_MIN_H, MIX_STRIP_ROW_MAX_H)
+    } else {
+        MIX_STRIP_ROW_MIN_H
+    };
+    let gap = if scale {
+        ((sh_h - rows * row_h) / (rows - 1.0)).clamp(0.0, MIX_STRIP_GAP_MAX)
+    } else {
+        ((sh_h - rows * MIX_STRIP_ROW_MIN_H) / (rows - 1.0)).clamp(0.0, MIX_STRIP_GAP_MIN)
+    };
     let used = rows * row_h + (rows - 1.0) * gap;
-    let pad = ((sh_h - used) * 0.5).max(0.0);
+    // v327: the blank sits BELOW the stack — the rows are top-anchored
+    // (pad = 0; `pad` is allocated BEFORE the rows, so anything positive
+    // would push the stack DOWN toward the clip edge — the v50
+    // popup-never-opens-at-the-clip-edge class). The pre-v327 law centered
+    // the stack (half the blank above); a theme opt-in keeps that path.
+    let pad = if scale {
+        ((sh_h - used) * 0.5).max(0.0)
+    } else {
+        0.0
+    };
     if pad > 0.5 {
         ui.allocate_space(egui::vec2(0.0, pad));
     }
@@ -39311,7 +39364,20 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
             .selectable(false),
         );
         let mut v = shown;
-        let sw = (ui.available_width() - 86.0).max(30.0);
+        // v327 (card t_ef7c20a4) FIXED-INTERACTABLES: the slider width
+        // rides the FIXED 296pt content budget — a wider dock adds blank
+        // right of the value column, it never stretches a control. The
+        // live width is shifted by the strip's excess over the floor, so
+        // the layout is byte-identical AT the floor (any platform) and
+        // frozen above it. layout.scale_interactables (theme opt-in)
+        // restores the pre-v327 proportional stretch.
+        let excess = (ui.max_rect().width() - MIX_STRIP_CONTENT_W).max(0.0);
+        let aw = if crate::theme::scale_interactables() {
+            ui.available_width()
+        } else {
+            ui.available_width() - excess
+        };
+        let sw = (aw - 86.0).max(30.0);
         // v29: NO `.interact(Sense::click())` union — it surfaces clicks
         // but covers the slider's own rect, freezing drag→value mapping
         // (the "mixer sliders fixed in place" report). The RMB and
@@ -39474,6 +39540,12 @@ fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize, h: f32) {
     let mut hidden: Vec<String> = Vec::new();
     let small_font = ui.style().text_styles[&egui::TextStyle::Small].clone();
     let chip_pad = ui.spacing().button_padding.x * 2.0 + 4.0;
+    // v327 (card t_ef7c20a4) FIXED-INTERACTABLES: the +N fold decision
+    // rides the FIXED content budget (same excess-shift derivation as
+    // level_row) — the cap becomes width-INDEPENDENT: a wider dock adds
+    // blank right of the chain, it never unfolds a chip. Byte-identical
+    // at the 296pt floor; layout.scale_interactables opts back in.
+    let excess = (ui.max_rect().width() - MIX_STRIP_CONTENT_W).max(0.0);
     for (k, row) in app.fx_rows[i].clone().iter().enumerate() {
         let (label, ok) = match row {
             ChainRow::Script { stem, .. } => {
@@ -39514,7 +39586,12 @@ fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize, h: f32) {
             .rect
             .width()
             + chip_pad;
-        if !hidden.is_empty() || ui.available_width() < chip_w + 26.0 {
+        let avail = if crate::theme::scale_interactables() {
+            ui.available_width()
+        } else {
+            ui.available_width() - excess
+        };
+        if !hidden.is_empty() || avail < chip_w + 26.0 {
             hidden.push(label.clone());
             continue;
         }
@@ -60315,9 +60392,12 @@ mod tests {
         let track = {
             let mut out = ctx.run_ui(
                 egui::RawInput {
+                    // v327: probe at the CLICK viewport (frame()'s
+                    // 1440x853) — the frozen-width slider can no longer
+                    // absorb a probe-vs-frame width mismatch.
                     screen_rect: Some(egui::Rect::from_min_max(
                         egui::Pos2::ZERO,
-                        egui::pos2(1600.0, 1200.0),
+                        egui::pos2(1440.0, 853.0),
                     )),
                     time: Some(test_time()),
                     ..Default::default()
@@ -60385,9 +60465,12 @@ mod tests {
         let track = {
             let mut out = ctx.run_ui(
                 egui::RawInput {
+                    // v327: probe at the CLICK viewport (frame()'s
+                    // 1440x853) — the frozen-width slider can no longer
+                    // absorb a probe-vs-frame width mismatch.
                     screen_rect: Some(egui::Rect::from_min_max(
                         egui::Pos2::ZERO,
-                        egui::pos2(1600.0, 1200.0),
+                        egui::pos2(1440.0, 853.0),
                     )),
                     time: Some(test_time()),
                     ..Default::default()
@@ -60493,9 +60576,12 @@ mod tests {
         let sp = {
             let mut out = ctx.run_ui(
                 egui::RawInput {
+                    // v327: probe at the CLICK viewport (frame()'s
+                    // 1440x853) — the frozen-width slider can no longer
+                    // absorb a probe-vs-frame width mismatch.
                     screen_rect: Some(egui::Rect::from_min_max(
                         egui::Pos2::ZERO,
-                        egui::pos2(1600.0, 1200.0),
+                        egui::pos2(1440.0, 853.0),
                     )),
                     time: Some(test_time()),
                     ..Default::default()
@@ -87422,7 +87508,8 @@ mod tests {
         clear_canvas(&mut app);
         app.show_master = false;
         app.mix_tab = true;
-        // Short viewport: content min height is MIX_COL_MIN_H (256).
+        // Short viewport: the content minimum is MIX_COL_MIN_H (v327: the
+        // honest 82+100+180 — the drawn fader fits its reserve).
         for _ in 0..3 {
             v184_vp(&mut app, &ctx, 1440.0, 300.0, vec![]);
         }
@@ -92842,6 +92929,377 @@ mod tests {
             !texts.iter().any(|t| t.contains("\u{2026} more")),
             "the fold control is retired"
         );
+    }
+
+    // ---- v327 (card t_ef7c20a4): the FIXED-INTERACTABLES law -----------
+    //
+    // An interactable's SIZE is constant and its POSITION is anchored from
+    // the strip/column's top-left; resizing a track (or the dock/page)
+    // changes only the blank below/after the controls and the scroll
+    // extents. The proportional law survives ONLY behind
+    // `layout.scale_interactables` (a theme opt-in).
+
+    /// v327 helper: painted text galleys (text, screen rect) wholly inside
+    /// `band` — the rect-equality observables the v327 pins compare. One
+    /// extra render per call (the v218 probe method).
+    fn v327_band_texts(app: &mut App, ctx: &egui::Context, band: egui::Rect) -> Vec<(String, egui::Rect)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let shapes = std::mem::take(&mut out.shapes);
+        out.textures_delta.clear();
+        let mut hits = Vec::new();
+        for cs in &shapes {
+            if let egui::Shape::Text(t) = &cs.shape {
+                let r = cs.shape.visual_bounding_rect();
+                if band.contains_rect(r) {
+                    hits.push((t.galley.text().to_string(), r));
+                }
+            }
+        }
+        hits
+    }
+
+    /// v327 rig: the docked mixer with track 0 at height `h` under theme
+    /// `theme` ("" = built-in); returns (app, ctx, strip-0 band).
+    fn v327_strip_rig(tag: &str, theme: &str, h: f32) -> (App, egui::Context, egui::Rect) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.ui_theme = theme.to_string();
+        app.trk_height[0] = h;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let band = app.mix_strip_rects[0].1;
+        (app, ctx, band)
+    }
+
+    /// AC (height axis): at track heights H1 < H2 < H3 (all >= the control
+    /// stack's natural 110pt), every control's painted rect SIZE is
+    /// identical and its top-left offset from the strip top is identical —
+    /// only the trailing blank grows (the stack bottom stays put while the
+    /// strip grows). Built-in AND minimal.
+    #[test]
+    fn v327_strip_controls_keep_fixed_rects_across_track_heights() {
+        for theme in ["", "minimal"] {
+            let mut first: Option<(f32, std::collections::BTreeMap<String, egui::Rect>, f32)> = None;
+            for (hi, h) in [140.0f32, 220.0, 320.0].into_iter().enumerate() {
+                let (mut app, ctx, band) = v327_strip_rig(
+                    &format!("v327h{theme}{hi}"),
+                    theme,
+                    h,
+                );
+                if !theme.is_empty() {
+                    assert_eq!(crate::theme::active_id().as_deref(), Some(theme));
+                }
+                let texts = v327_band_texts(&mut app, &ctx, band);
+                assert!(
+                    texts.iter().any(|(t, _)| t == "Track 1"),
+                    "theme {theme:?} h={h}: the strip header paints"
+                );
+                let map: std::collections::BTreeMap<String, egui::Rect> =
+                    texts.into_iter().collect();
+                let bottom = map
+                    .values()
+                    .map(|r| r.max.y - band.min.y)
+                    .fold(0.0f32, f32::max);
+                match &first {
+                    None => first = Some((h, map, bottom)),
+                    Some((h0, base, bottom0)) => {
+                        assert!(
+                            map.len() >= base.len(),
+                            "theme {theme:?}: h={h} lost controls vs h={h0}"
+                        );
+                        for (k, base_r) in base.iter() {
+                            let r = map.get(k).unwrap_or_else(|| {
+                                panic!("theme {theme:?}: control {k:?} vanishes at h={h} (h0={h0})")
+                            });
+                            assert!(
+                                (r.width() - base_r.width()).abs() < 0.25
+                                    && (r.height() - base_r.height()).abs() < 0.25,
+                                "theme {theme:?}: {k:?} RESIZES with the track: \
+                                 h0={h0} {base_r:?} vs h={h} {r:?}"
+                            );
+                            assert!(
+                                ((r.min.y - band.min.y) - (base_r.min.y - band.min.y)).abs() < 0.25,
+                                "theme {theme:?}: {k:?} MOVES with the track: \
+                                 h0={h0} vs h={h}"
+                            );
+                        }
+                        assert!(
+                            (bottom - *bottom0).abs() < 0.25,
+                            "theme {theme:?}: the stack bottom rides with the track: \
+                             h0={h0} {bottom0:.1} vs h={h} {bottom:.1}"
+                        );
+                        assert!(
+                            h > *h0,
+                            "heights must grow (only the blank may)"
+                        );
+                    }
+                }
+                crate::theme::set_active_theme(None);
+                crate::kit::set_active_palette(None);
+            }
+        }
+    }
+
+    /// AC (floor contract): at/below the stack's natural height every
+    /// control STILL PAINTS at the 96pt floor (the v218 guarantee — none
+    /// tooltip-only) and no control shrinks below the token (the sizes
+    /// equal the natural-height sizes; the compression band below 110pt
+    /// tightens gaps only — byte-identical to the v218 law).
+    #[test]
+    fn v327_floor_contract_holds_at_and_below_natural() {
+        let (mut app, ctx, band) = v327_strip_rig("v327fl", "", 96.0);
+        let floor = v327_band_texts(&mut app, &ctx, band);
+        let map: std::collections::BTreeMap<String, egui::Rect> = floor.into_iter().collect();
+        for needle in [
+            "Track 1", "REC", "a", "p", "l", "m", "x", "on", "solo", "vol ",
+            "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
+        ] {
+            assert!(
+                map.keys().any(|k| k.contains(needle)),
+                "the 96pt floor must paint {needle:?} (v218 guarantee): {:?}",
+                map.keys().collect::<Vec<_>>()
+            );
+        }
+        // Nothing shrinks below the token: sizes equal the natural stack's.
+        let (mut app2, ctx2, band2) = v327_strip_rig("v327fl2", "", 140.0);
+        let nat: std::collections::BTreeMap<String, egui::Rect> =
+            v327_band_texts(&mut app2, &ctx2, band2).into_iter().collect();
+        for (k, r) in &map {
+            if let Some(n) = nat.get(k) {
+                assert!(
+                    (r.width() - n.width()).abs() < 0.25 && (r.height() - n.height()).abs() < 0.25,
+                    "{k:?} shrinks below the token at the floor: floor {r:?} vs natural {n:?}"
+                );
+            }
+        }
+    }
+
+    /// AC (width axis): changing the mixer width moves and resizes NO
+    /// control — the level sliders keep the frozen 296pt-floor budget (the
+    /// value labels prove it) and the chain's +N cap is width-INDEPENDENT
+    /// (12 planted slots: the same chips fold at both widths). The mix page
+    /// columns are width-invariant too (fixed MIX_COL_W, fixed x).
+    #[test]
+    fn v327_width_axis_moves_no_control() {
+        // Strip axis: float the mixer at two widths, 12 chain slots planted.
+        let mut first: Option<(std::collections::BTreeMap<String, egui::Rect>, f32, f32)> = None;
+        for (wi, w) in [340.0f32, 620.0].into_iter().enumerate() {
+            let mut app = headless_app(&format!("v327w{wi}"));
+            app.drain_events();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            app.side_wins.dock[3] = [0, 1, 0]; // mixer floats (v47 idiom)
+            app.side_wins.mixer = [600.0, 120.0, w, 600.0];
+            for k in 0..12 {
+                app.fx_rows[0].push(ChainRow::Script {
+                    stem: format!("slot{k}"),
+                    params: Vec::new(),
+                    bypass: false,
+                    sc_srcs: 0,
+                });
+            }
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let band = app.mix_strip_rects[0].1;
+            let texts = v327_band_texts(&mut app, &ctx, band);
+            let map: std::collections::BTreeMap<String, egui::Rect> =
+                texts.into_iter().collect();
+            assert!(
+                map.keys().any(|k| k.starts_with('+')),
+                "w={w}: the chain caps with a +N chip"
+            );
+            match &first {
+                None => first = Some((map, band.min.x, band.min.y)),
+                Some((base, base_x, base_y)) => {
+                    assert_eq!(
+                        map.keys().collect::<Vec<_>>(),
+                        base.keys().collect::<Vec<_>>(),
+                        "w={w} vs the first width: the control SET changed \
+                         (the +N cap must be width-independent)"
+                    );
+                    for (k, base_r) in base.iter() {
+                        let r = map.get(k).unwrap();
+                        assert!(
+                            (r.width() - base_r.width()).abs() < 0.25
+                                && (r.height() - base_r.height()).abs() < 0.25,
+                            "w={w}: {k:?} RESIZES with the dock width"
+                        );
+                        assert!(
+                            ((r.min.x - band.min.x) - (base_r.min.x - *base_x)).abs() < 0.25,
+                            "w={w}: {k:?} MOVES with the dock width (x)"
+                        );
+                        assert!(
+                            ((r.min.y - band.min.y) - (base_r.min.y - *base_y)).abs() < 0.25,
+                            "w={w}: {k:?} MOVES with the dock width (y)"
+                        );
+                    }
+                }
+            }
+        }
+        // Mix-page axis: two viewport widths — the recorded column geometry
+        // (head/fader/gain/pan) is identical for every visible column.
+        let mut app = headless_app("v327wp");
+        app.drain_events();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.mix_tab = true;
+        let ctx = egui::Context::default();
+        v184_vp(&mut app, &ctx, 1440.0, 700.0, vec![]);
+        let wide: Vec<(egui::Rect, egui::Rect, egui::Rect, egui::Rect)> = app
+            .mix_geom
+            .head
+            .iter()
+            .zip(&app.mix_geom.fader)
+            .zip(&app.mix_geom.gain)
+            .zip(&app.mix_geom.pan)
+            .map(|(((h, f), g), p)| (*h, *f, *g, *p))
+            .collect();
+        v184_vp(&mut app, &ctx, 1100.0, 700.0, vec![]);
+        let narrow: Vec<(egui::Rect, egui::Rect, egui::Rect, egui::Rect)> = app
+            .mix_geom
+            .head
+            .iter()
+            .zip(&app.mix_geom.fader)
+            .zip(&app.mix_geom.gain)
+            .zip(&app.mix_geom.pan)
+            .map(|(((h, f), g), p)| (*h, *f, *g, *p))
+            .collect();
+        let mut compared = 0;
+        for (i, (hw, fw, gw, pw)) in wide.iter().enumerate() {
+            let (hn, fn_, gn, pn) = &narrow[i];
+            if fw.height() <= 0.0 || fn_.height() <= 0.0 {
+                continue; // scrolled out at one width
+            }
+            for (a, b) in [(hw, hn), (fw, fn_), (gw, gn), (pw, pn)] {
+                assert!(
+                    (a.min.x - b.min.x).abs() < 0.25 && (a.max.x - b.max.x).abs() < 0.25,
+                    "col {i}: x moves with the page width: {a:?} vs {b:?}"
+                );
+                assert!(
+                    (a.min.y - b.min.y).abs() < 0.25 && (a.max.y - b.max.y).abs() < 0.25,
+                    "col {i}: y/size moves with the page width: {a:?} vs {b:?}"
+                );
+            }
+            compared += 1;
+        }
+        assert!(compared >= 4, "several columns compared: {compared}");
+    }
+
+    /// AC (theme opt-in): `layout.scale_interactables: true` reproduces the
+    /// pre-v327 proportional behavior — the strip stack rides the track
+    /// height (centered pad + grown rows) and the mix-page rows below the
+    /// fader ride the page height. The built-in negative control: identical
+    /// rects at the same two heights (the law).
+    #[test]
+    fn v327_theme_opt_in_restores_proportional_scaling() {
+        const SCALED: &str =
+            r#"{"slooper-theme":1,"name":"Scaled","base":"dark","layout":{"scale_interactables":true}}"#;
+        let (dir, saved) = theme_sandbox_files("v327opt", &[("scaled.theme.jsonc", SCALED)]);
+        // Strip axis: the header's offset from the strip top DIFFERS across
+        // heights under the opt-in (centered pad + grown rows).
+        let mut offs = Vec::new();
+        for (hi, h) in [140.0f32, 320.0].into_iter().enumerate() {
+            let mut app = headless_app(&format!("v327o{hi}"));
+            app.drain_events();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            app.ui_theme = "scaled".to_string();
+            app.trk_height[0] = h;
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            assert_eq!(crate::theme::active_id().as_deref(), Some("scaled"));
+            assert!(
+                crate::theme::scale_interactables(),
+                "the opt-in reaches the read side end to end"
+            );
+            let band = app.mix_strip_rects[0].1;
+            let texts = v327_band_texts(&mut app, &ctx, band);
+            let head = texts
+                .iter()
+                .find(|(t, _)| t == "Track 1")
+                .expect("the strip header paints")
+                .1;
+            offs.push(head.min.y - band.min.y);
+            crate::theme::set_active_theme(None);
+            crate::kit::set_active_palette(None);
+        }
+        assert!(
+            (offs[1] - offs[0]).abs() > 5.0,
+            "the opt-in must restore the proportional row law: \
+             header offset {offs:?} identical across 140/320"
+        );
+        // Mix-page axis: the rows below the fader ride the page height
+        // under the opt-in (the fader reserve is viewport-proportional).
+        let mut pans = Vec::new();
+        for (vi, h) in [400.0f32, 800.0].into_iter().enumerate() {
+            let mut app = headless_app(&format!("v327m{vi}"));
+            app.drain_events();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            app.mix_tab = true;
+            app.ui_theme = "scaled".to_string();
+            let ctx = egui::Context::default();
+            v184_vp(&mut app, &ctx, 1440.0, h, vec![]);
+            assert!(crate::theme::scale_interactables());
+            pans.push(app.mix_geom.pan[0].min.y);
+            crate::theme::set_active_theme(None);
+            crate::kit::set_active_palette(None);
+        }
+        assert!(
+            (pans[1] - pans[0]).abs() > 50.0,
+            "the opt-in must restore the proportional fader reserve: \
+             pan row y {pans:?} frozen across page heights"
+        );
+        // Negative control (the law): the built-in freezes both.
+        let mut offs2 = Vec::new();
+        for (hi, h) in [140.0f32, 320.0].into_iter().enumerate() {
+            let (mut app, ctx, band) = v327_strip_rig(&format!("v327n{hi}"), "", h);
+            let texts = v327_band_texts(&mut app, &ctx, band);
+            let head = texts
+                .iter()
+                .find(|(t, _)| t == "Track 1")
+                .expect("the strip header paints")
+                .1;
+            offs2.push(head.min.y - band.min.y);
+        }
+        assert!(
+            (offs2[1] - offs2[0]).abs() < 0.25,
+            "the built-in must keep the stack top-anchored: {offs2:?}"
+        );
+        let mut pans2 = Vec::new();
+        for (vi, h) in [400.0f32, 800.0].into_iter().enumerate() {
+            let mut app = headless_app(&format!("v327nm{vi}"));
+            app.drain_events();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            app.mix_tab = true;
+            let ctx = egui::Context::default();
+            v184_vp(&mut app, &ctx, 1440.0, h, vec![]);
+            pans2.push(app.mix_geom.pan[0].min.y);
+        }
+        assert!(
+            (pans2[1] - pans2[0]).abs() < 0.5,
+            "the built-in must freeze the fader reserve: {pans2:?}"
+        );
+        theme_sandbox_restore(dir, saved);
     }
 
     /// v312 (card t_171f4c92): the REAL docked strip at the 96pt floor under
