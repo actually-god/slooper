@@ -84680,6 +84680,12 @@ mod tests {
         // intermediates paint the relative label, dimmed with the kit
         // token — one builder, two visual classes (R2/R3/R7/R9).
         let (mut app, ctx) = v166_open_roll("v166roll24");
+        // v336 (law 10 mirror): the boot seed publishes the bundled
+        // 24-EDO default into the global registry — this pin tests the
+        // v166 LABEL law through the roll, so it runs against the
+        // unbound registry (the glyph paint is the v172/v336 pins'
+        // contract, not this pin's).
+        v172_registry_reset();
         let back = crate::tune::get();
         crate::tune::set(24, 60);
         frame(&mut app, &ctx, vec![]);
@@ -84704,6 +84710,7 @@ mod tests {
         assert!(!has2("C4+50c", crate::kit::MUTED), "row_h 4 hides intermediates");
         assert!(has2("C4", bright), "anchors survive tiny rows");
         crate::tune::set(back.0, back.1);
+        v172_registry_reset();
     }
 
     #[test]
@@ -84736,6 +84743,9 @@ mod tests {
         // Surface half of R4: moving the root to A4 moves the anchor grid
         // with it — key 69 reads its standard name, 70 reads relative.
         let (mut app, ctx) = v166_open_roll("v166rollA");
+        // v336 (law 10 mirror): run against the unbound registry (the
+        // bundled default would paint the glyph — v336 pins own that).
+        v172_registry_reset();
         let back = crate::tune::get();
         crate::tune::set(24, 69);
         frame(&mut app, &ctx, vec![]);
@@ -84751,6 +84761,7 @@ mod tests {
             "step above root renders relative"
         );
         crate::tune::set(back.0, back.1);
+        v172_registry_reset();
     }
 
     #[test]
