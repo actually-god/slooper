@@ -1609,7 +1609,7 @@ pub fn vm_lookup(name: &str, ctx: &BindCtx) -> Result<expr::Value, String> {
         return Ok(match tail {
             "x" => expr::Value::Num(p.x as f64),
             "y" => expr::Value::Num(p.y as f64),
-            _ => return Err(format!("unknown anchor field \"{tail}\"")),
+            _ => return Err(format!("unknown anchor field \"{}\"", tail)),
         });
     }
     // Iteration context (for: "edges").
