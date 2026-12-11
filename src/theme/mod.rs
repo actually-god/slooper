@@ -1359,7 +1359,7 @@ pub fn active_skins() -> Option<Arc<overlay::SkinsDoc>> {
 /// theme without the new blocks (card AC2: zero cost).
 pub fn overlay_active() -> bool {
     ACTIVE_THEME.with(|a| {
-        a.borrow().as_ref().map_or(false, |t| {
+        a.borrow().as_ref().is_some_and(|t| {
             t.overlay.as_ref().is_some_and(|d| !d.elements.is_empty())
                 || t.skins.as_ref().is_some_and(|d| !d.is_empty())
         })
