@@ -3180,7 +3180,10 @@ pub struct App {
     edo_n: u32,
     edo_root: u8,
     /// v172 (card t_7ca820d3, edo-3): notation font packs. `edo_packs` =
-    /// persisted EDO -> pack-name bindings (Config mirror);
+    /// persisted EDO -> pack-name bindings (Config mirror); v336
+    /// (card t_76bb6854): an ABSENT 24 falls back to the bundled
+    /// `24edo-standard` pack at boot, and "" (`tune::PACK_UNBOUND`) is the
+    /// explicit unbind marker (the Settings "(default)" pick);
     /// `edo_pack_infos` mirrors the tune registry (Settings list);
     /// `edo_pack_note` carries the last scan's skip lines; the font-gen
     /// pair (re)installs the egui families from the ui_root top hook.
@@ -3479,12 +3482,18 @@ impl App {
         // v322 (card t_f69fcfb4): Enable-action result channel (off-thread
         // pactl, same idiom as the export worker).
         let (__io_tx, __io_rx) = std::sync::mpsc::channel();
-        let cfg = Config::load();
+        let mut cfg = Config::load();
         // v164 (card t_0c73850c): publish the saved EDO tuning into the
         // live atomic before anything can read it — the engine feeds, the
         // script host callback and the Settings widgets all read this ONE
         // runtime truth (clamped by tune::set).
         crate::tune::set(cfg.edo_n, cfg.edo_root);
+        // v336 (card t_76bb6854): seed the bundled 24-EDO notation pack
+        // BEFORE the boot scan (seed law: absent -> seed, stamped ->
+        // refresh on difference, the user's own pack -> never touch), then
+        // EDO 24's DEFAULT binding: the bundled pack, only while the user
+        // has made no explicit choice (an explicit "" unbind survives).
+        crate::tune::seed_bundled_pack();
         // v172 (edo-3): boot-scan the notation font packs and publish the
         // registry now — the egui families are installed by the ui_root top
         // hook on the FIRST frame (App::new has no ctx), which runs before
@@ -3492,6 +3501,9 @@ impl App {
         // publish, per frame).
         let edo_scan = crate::tune::scan_packs();
         crate::tune::set_packs(edo_scan.packs.clone());
+        // v336: the default binding rides the published registry (the pack
+        // must be loadable for the default to mean anything).
+        crate::tune::ensure_bundled_default(&mut cfg.edo_packs);
         // THEME-2 (card t_f90cff4d): seed + scan the themes folder and
         // publish the registry BEFORE the first frame (the Settings combo
         // and the MCP choices read the published snapshot, never the disk).
@@ -9239,9 +9251,12 @@ impl App {
             }
             // v172 (card t_7ca820d3): font-pack bindings — re-publish the
             // tune registry lookup (all valid packs are font-installed
-            // already, so no atlas work here).
+            // already, so no atlas work here). v336: a cleared or absent 24
+            // falls back to the bundled default; an explicit "" unbind is a
+            // choice and survives.
             "edo_packs" => {
                 self.edo_packs = cfg.edo_packs.clone();
+                crate::tune::ensure_bundled_default(&mut self.edo_packs);
                 crate::tune::set_pack_bindings(self.edo_packs.clone());
             }
             "n_tracks" => {
@@ -42946,7 +42961,15 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 // or loose fonts under <data-dir>/edo-fonts; the pack paints
                 // its glyphs for intermediate steps, anchors and unbound
                 // EDOs keep the default names (label home: crate::tune).
-                let bound_now = app.edo_packs.get(&app.edo_n).cloned();
+                // v336: "" is the EXPLICIT unbind marker (the "(default)"
+                // pick): distinct from an absent key, which the bundled
+                // 24-EDO default may fill (tune::ensure_bundled_default).
+                // Both states render the default labels.
+                let bound_now = app
+                    .edo_packs
+                    .get(&app.edo_n)
+                    .filter(|s| !s.is_empty())
+                    .cloned();
                 let pack_infos = app.edo_pack_infos.clone();
                 let mut pack_pick: Option<Option<String>> = None;
                 ui.horizontal(|ui| {
@@ -42969,7 +42992,15 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                                 } else {
                                     format!("{} {gw}", p.glyphs.len())
                                 };
-                                let txt = format!("{} \u{00b7} {}", p.name, meta);
+                                // v336: the bundled pack is marked where the
+                                // user picks it (its default binding is a boot
+                                // decision, not a secret).
+                                let bundled = if p.name == crate::tune::BUNDLED_PACK_NAME {
+                                    " (bundled)"
+                                } else {
+                                    ""
+                                };
+                                let txt = format!("{}{bundled} \u{00b7} {}", p.name, meta);
                                 if ui
                                     .selectable_label(bound_now.as_deref() == Some(p.name.as_str()), txt)
                                     .clicked()
@@ -42996,12 +43027,15 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                             app.edo_packs.insert(app.edo_n, name);
                         }
                         None => {
-                            app.edo_packs.remove(&app.edo_n);
+                            // v336: the explicit unbind marker — absent vs
+                            // "user said default" must stay distinguishable
+                            // (the bundled 24-EDO default fills ABSENT keys).
+                            app.edo_packs.insert(app.edo_n, crate::tune::PACK_UNBOUND.to_owned());
                         }
                     }
                     crate::tune::set_pack_bindings(app.edo_packs.clone());
                     app.save_config();
-                    app.status = match app.edo_packs.get(&app.edo_n) {
+                    app.status = match app.edo_packs.get(&app.edo_n).filter(|s| !s.is_empty()) {
                         Some(name) => {
                             let g = app
                                 .edo_pack_infos
@@ -43021,7 +43055,9 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     };
                 }
                 ui.horizontal(|ui| {
-                    if let Some(b) = app.edo_packs.get(&app.edo_n) {
+                    // v336: the "" unbind marker is a choice, not a missing
+                    // pack — only a real name can warn "not found on disk".
+                    if let Some(b) = app.edo_packs.get(&app.edo_n).filter(|s| !s.is_empty()) {
                         if !app.edo_pack_infos.iter().any(|p| &p.name == b) {
                             ui.label(
                                 RichText::new(
@@ -85802,11 +85838,16 @@ mod tests {
         let at = galley_at(&mut app, &ctx, "rescan packs").expect("rescan button");
         v172_click(&mut app, &ctx, at.center());
         frame(&mut app, &ctx, vec![]);
-        assert!(app.status.contains("edo packs: 1 loaded"), "{}", app.status);
+        // v336: the bundled pack seeds at boot, so the rescan now finds
+        // TWO packs (bundled + this fixture) — the count is the contract.
+        assert!(app.status.contains("edo packs: 2 loaded"), "{}", app.status);
         assert!(app.edo_pack_note.is_empty(), "clean scan note: {:?}", app.edo_pack_note);
         // Open the selector (first and only popup open this session),
         // pick the pack: its item spells name + glyph count + EDO hint.
-        let at = galley_at(&mut app, &ctx, "(default)").expect("combo anchor");
+        // v336: the anchor is the combo's selected text — at 24-EDO the
+        // default binding already selects the bundled pack, so the
+        // selector shows ITS name (pre-v336 this was "(default)").
+        let at = galley_at(&mut app, &ctx, "24edo-standard").expect("combo anchor");
         v172_click(&mut app, &ctx, at.center());
         frame(&mut app, &ctx, vec![]);
         let at = galley_at_last(&mut app, &ctx, "half \u{00b7} 1 glyph \u{00b7} for 24-EDO")
@@ -85999,6 +86040,249 @@ mod tests {
         assert!(tune_src.contains(skrifa_gate), "the scanner validates with egui's own parser");
         // v108 parity: the new Config field is classified LIVE.
         assert!(include_str!("mcp_settings/mod.rs").contains("\"edo_packs\""));
+    }
+
+    // ---- v336 (card t_76bb6854): the bundled 24-EDO font pack ----
+
+    #[test]
+    fn v336_boot_seeds_bundled_pack() {
+        // AC: fresh temp data dir -> the boot seed + scan find the bundled
+        // pack (valid, hint 24), the files ride the data-dir seam, and
+        // EDO 24's default binding is published (app mirror + registry).
+        let app = headless_app("v336boot");
+        let dir = crate::tune::packs_dir().join(crate::tune::BUNDLED_PACK_NAME);
+        assert!(dir.join(crate::tune::BUNDLED_FONT_NAME).is_file(), "font seeded");
+        assert!(dir.join(crate::tune::PACK_MANIFEST).is_file(), "manifest seeded");
+        assert!(
+            dir.join(crate::tune::BUNDLED_LICENSE_NAME).is_file(),
+            "license seeded"
+        );
+        // The data-dir seam carries the sandbox (the Windows-parity root:
+        // SLOOPER_DATA_DIR overrides XDG/APPDATA alike — v172 precedent).
+        assert!(dir.starts_with(std::env::temp_dir().join("sp-uity-v336boot")));
+        let info = app
+            .edo_pack_infos
+            .iter()
+            .find(|p| p.name == crate::tune::BUNDLED_PACK_NAME)
+            .expect("bundled pack in the boot scan");
+        assert_eq!(info.edo_hint, Some(24));
+        assert_eq!(info.glyphs.len(), 2);
+        assert_eq!(info.family, "slooper-edo-24edo-standard");
+        assert!(crate::tune::has_pack(crate::tune::BUNDLED_PACK_NAME));
+        assert_eq!(
+            app.edo_packs.get(&24).map(String::as_str),
+            Some(crate::tune::BUNDLED_PACK_NAME),
+            "default binding mirrored"
+        );
+        assert_eq!(
+            crate::tune::pack_bindings().get(&24).map(String::as_str),
+            Some(crate::tune::BUNDLED_PACK_NAME),
+            "default binding published"
+        );
+        v172_registry_reset();
+    }
+
+    #[test]
+    fn v336_roll_paints_bundled_glyphs_by_default() {
+        // THE acceptance widget pin (AC R1): fresh sandbox, boot seed +
+        // default binding — the 24-EDO roll rows paint U+E282 in the
+        // bundled family at the MUTED token (law 7: the existing color,
+        // no fork), the composed base name beside it, and the "C4+50c"
+        // default text is GONE on intermediates. Anchors keep v166.
+        let (mut app, ctx) = v166_open_roll("v336roll");
+        // The boot published the default binding (no explicit pick here).
+        assert_eq!(
+            app.edo_packs.get(&24).map(String::as_str),
+            Some(crate::tune::BUNDLED_PACK_NAME),
+            "24-EDO bound by default"
+        );
+        let back = crate::tune::get();
+        crate::tune::set(24, 60);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let items = v166_text_colors(&mut app, &ctx);
+        let fams = v172_text_families(&mut app, &ctx);
+        let has = |s: &str, c: egui::Color32| items.iter().any(|(t, x)| t == s && *x == c);
+        assert!(
+            fams
+                .iter()
+                .any(|(t, f)| t == "\u{e282}" && f == "slooper-edo-24edo-standard"),
+            "glyph painted in the BUNDLED family: {fams:?}"
+        );
+        assert!(has("\u{e282}", crate::kit::MUTED), "law 7: the existing muted token");
+        assert!(has("C4", crate::kit::MUTED), "composed base name (row k61)");
+        assert!(
+            !items.iter().any(|(t, _)| t == "C4+50c"),
+            "default text replaced while bound"
+        );
+        assert!(
+            has("C4", egui::Color32::from_gray(225)),
+            "the real C4 anchor row still paints"
+        );
+        crate::tune::set(back.0, back.1);
+        v172_registry_reset();
+    }
+
+    #[test]
+    fn v336_unbind_via_combo_sticks_across_reboot() {
+        // AC: unbinding restores the C4+50c-style defaults, and the
+        // user's explicit unbind STICKS — the Settings "(default)" pick
+        // stores the explicit marker, the roll shows v166 text again, and
+        // the next boot's resolver never overwrites a choice.
+        let (mut app, ctx) = v166_open_roll("v336unbind");
+        crate::tune::set(24, 60);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let items = v166_text_colors(&mut app, &ctx);
+        assert!(
+            items.iter().any(|(t, _)| t == "\u{e282}"),
+            "bound by default: the glyph paints"
+        );
+        // Unbind through the real widget: Settings ▸ Tuning ▸ combo ▸ "(default)".
+        app.show_settings = true;
+        app.sett_filter = "tuning".into();
+        app.edo_n = 24;
+        frame(&mut app, &ctx, vec![]);
+        let at = galley_at(&mut app, &ctx, "24edo-standard").expect("combo anchor (default-bound)");
+        v172_click(&mut app, &ctx, at.center());
+        frame(&mut app, &ctx, vec![]);
+        let at = galley_at_last(&mut app, &ctx, "(default) \u{2014} text labels")
+            .expect("(default) item");
+        v172_click(&mut app, &ctx, at.center());
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.edo_packs.get(&24).map(String::as_str),
+            Some(""),
+            "the explicit unbind marker is stored"
+        );
+        assert!(
+            app.status.contains("default labels restored"),
+            "{}",
+            app.status
+        );
+        // The roll is back to v166 text.
+        app.show_settings = false;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let items = v166_text_colors(&mut app, &ctx);
+        assert!(
+            items
+                .iter()
+                .any(|(t, c)| t == "C4+50c" && *c == crate::kit::MUTED),
+            "default restored: {:?}",
+            v166_labelish(&items)
+        );
+        assert!(!items.iter().any(|(t, _)| t == "\u{e282}"), "glyph gone");
+        // Reboot law: the pick SAVED (save_config ran) — a fresh Config
+        // load + the default resolver must NOT re-default the explicit
+        // unbind. (headless_app wipes its sandbox, so the round-trip is
+        // proven at the law level: the saved bytes + ensure's contract.)
+        let src = std::fs::read_to_string(crate::config::Config::path()).unwrap();
+        assert!(src.contains("\"edo_packs\""), "the pick saved: {src}");
+        let mut cfg = crate::config::Config::load();
+        assert_eq!(cfg.edo_packs.get(&24).map(String::as_str), Some(""));
+        crate::tune::ensure_bundled_default(&mut cfg.edo_packs);
+        assert_eq!(
+            cfg.edo_packs.get(&24).map(String::as_str),
+            Some(""),
+            "reboot keeps the unbind"
+        );
+        v172_registry_reset();
+    }
+
+    #[test]
+    fn v336_combo_marks_the_bundled_pack() {
+        // AC: the bundled pack is listed with a "bundled" marker where the
+        // user picks it.
+        let mut app = headless_app("v336mark");
+        app.edo_n = 24;
+        app.show_settings = true;
+        app.sett_filter = "tuning".into();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        // The default binding selects the bundled pack — its name is the
+        // combo's selected text; the dropdown item carries the marker.
+        let at = galley_at(&mut app, &ctx, "24edo-standard").expect("combo anchor (default-bound)");
+        v172_click(&mut app, &ctx, at.center());
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at_last(
+                &mut app,
+                &ctx,
+                "24edo-standard (bundled) \u{00b7} 2 glyphs \u{00b7} for 24-EDO"
+            )
+            .is_some(),
+            "the bundled marker rides the pack item"
+        );
+        v172_registry_reset();
+    }
+
+    #[test]
+    fn v336_mcp_clear_falls_back_to_bundled() {
+        // The MCP seam shares the default law: a cleared binding set puts
+        // 24 back on the bundled pack (the registry holds it from boot);
+        // an explicit "" applied through MCP is a choice and sticks.
+        let mut app = headless_app("v336mcp");
+        assert!(crate::tune::has_pack(crate::tune::BUNDLED_PACK_NAME));
+        let mut cfg = app.config_snapshot();
+        cfg.edo_packs.clear();
+        app.mcp_apply_setting("edo_packs", &cfg).expect("edo_packs is live-listed");
+        assert_eq!(
+            crate::tune::pack_bindings().get(&24).map(String::as_str),
+            Some(crate::tune::BUNDLED_PACK_NAME),
+            "cleared -> bundled default"
+        );
+        cfg.edo_packs.insert(24, String::new());
+        app.mcp_apply_setting("edo_packs", &cfg).unwrap();
+        assert_eq!(
+            crate::tune::pack_bindings().get(&24).map(String::as_str),
+            Some(""),
+            "explicit unbind sticks through MCP"
+        );
+        v172_registry_reset();
+    }
+
+    #[test]
+    fn v336_other_edos_paint_as_before() {
+        // AC: every other EDO is byte-identical to today. 12-EDO: all
+        // anchors, NO pack-family text anywhere. 19-EDO: the default
+        // binding is 24-ONLY — 19 keeps the v166 text even with the
+        // bundled pack on disk.
+        let (mut app, ctx) = v166_open_roll("v336edo");
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let items = v166_text_colors(&mut app, &ctx);
+        let fams = v172_text_families(&mut app, &ctx);
+        assert!(
+            !fams.iter().any(|(_, f)| f.starts_with("slooper-edo-")),
+            "12-EDO: no pack family paints: {fams:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|(t, c)| t == "C4" && *c == egui::Color32::from_gray(225)),
+            "12-EDO anchor rows as before"
+        );
+        crate::tune::set(19, 60);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let items = v166_text_colors(&mut app, &ctx);
+        let fams = v172_text_families(&mut app, &ctx);
+        assert!(
+            !fams.iter().any(|(_, f)| f.starts_with("slooper-edo-")),
+            "19-EDO: no pack family paints: {fams:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|(t, c)| t == "C#4-37c" && *c == crate::kit::MUTED),
+            "19-EDO keeps the v166 text: {:?}",
+            v166_labelish(&items)
+        );
+        crate::tune::set(back.0, back.1);
+        v172_registry_reset();
     }
 
     #[test]
