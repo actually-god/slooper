@@ -9871,23 +9871,25 @@ mod tests {
         assert!(ons.iter().all(|e| e.4 == 127), "gain clamps: {ons:?}");
     }
 
-    /// v333 REPRO (card t_497ae33c — user: "pitch bend MIDI commands
+    /// v333 (card t_497ae33c — user: "pitch bend MIDI commands
     /// specifically aren't being sent to plugins"): a bend DRAWN IN THE
     /// PIANO ROLL must reach a hosted plugin through the FULL live chain —
     /// pattern -> stage_track_events (the JACK-callback stager, kind-7
     /// materialization + curve-region lane skip) -> stage_edo -> queue
-    /// (BendMirror curve arm) -> partition -> plugin event list. The
-    /// v103/v297 pins prove the wire law from raw 0xE0 bytes onward;
-    /// nothing drove the chain from the PATTERN side — exactly where the
-    /// user's regression lives (the v297 dedup/bend-range hypothesis
-    /// gets tested here against CURRENT staging).
+    /// (BendMirror curve arm) -> partition -> plugin event list — with
+    /// ZERO drops. The v103/v297 pins prove the wire law from raw 0xE0
+    /// bytes onward; nothing drove the chain from the PATTERN side, which
+    /// is exactly where the regression lived: the fresh-epoch per-event
+    /// RPN0 re-burst multiplied the dense curve stream 7× and overflowed
+    /// the per-block event pool (pre-fix: 1545 drops in the first block,
+    /// the curve's tail eaten) — and the f32-ULP widen announced 8 st for
+    /// a +7 st curve (pre-fix RPN0-msb=8).
     ///
-    /// Track range 2 st; the drawn curve demands +7 st. Expected (a
-    /// working chain): the queue auto-widens to 7 st and announces it
-    /// over RPN0 (nothing else in this session can announce 7), and the
-    /// curve stream DELIVERS bend events — a fresh fixture instance reads
-    /// 0.0, and the note-end recenter after a +7 st ramp lands 8192 as
-    /// the last delivered bend.
+    /// Track range 2 st; the drawn curve demands +7 st. The queue must
+    /// auto-widen to EXACTLY 7 st and announce it over RPN0 (nothing else
+    /// in this session can announce 7), and the curve stream must DELIVER
+    /// every bend: a fresh fixture instance reads 0.0, and the note-end
+    /// recenter after a +7 st ramp lands 8192 as the last delivered bend.
     #[test]
     fn v333_repro_roll_curve_bend_reaches_clap_plugin() {
         use crate::midipat::{Note, NoteBend, Pattern, PPQ};
@@ -9918,47 +9920,48 @@ mod tests {
         let regions: Vec<Vec<(u32, u32)>> =
             vec![midi_cache[0].as_ref().unwrap().curve_regions()];
 
-        // THE live block stager — the JACK callback's own call, one block
-        // covering the whole clip window.
+        // THE live block stager — the JACK callback's own call, simulated
+        // FAITHFULLY: engine-block-sized feed/drain cycles (the real
+        // callback never feeds more than one block's events per call).
+        const BLOCK: usize = 512;
         let mut ev: Vec<(usize, u8, u8, u8, u8)> = Vec::new();
-        let mut ring = 0u64;
-        stage_track_events(
-            0,
-            &arr,
-            &midi_cache,
-            &regions,
-            &[],
-            false,
-            true,
-            0,
-            48_000,
-            48_000,
-            48_000,
-            &mut ev,
-            &mut ring,
-            None,
-        );
-        let n7 = ev.iter().filter(|x| x.1 == 7).count();
-        eprintln!(
-            "v333 repro: staged {} events ({n7} kind-7 curve)",
-            ev.len()
-        );
-
-        // The exact live mapper + the queue choke point.
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
         let mut res = [0.0f32; 16];
-        for &(off, kind, ch, d1, d2) in ev.iter() {
-            stage_edo(&mut evq, off.min(48_000), kind, ch, d1, d2, &mut res);
+        let sil = vec![0.0f32; BLOCK];
+        let mut out = vec![0.0f32; BLOCK];
+        let mut ring = 0u64;
+        let mut total = 0usize;
+        let mut n7 = 0usize;
+        for p0 in (0..48_000).step_by(BLOCK) {
+            let span_end = (p0 + BLOCK) as u64;
+            ev.clear();
+            stage_track_events(
+                0,
+                &arr,
+                &midi_cache,
+                &regions,
+                &[],
+                false,
+                true,
+                p0 as u64,
+                span_end as u64,
+                BLOCK,
+                48_000,
+                &mut ev,
+                &mut ring,
+                None,
+            );
+            n7 += ev.iter().filter(|x| x.1 == 7).count();
+            total += ev.len();
+            // The exact live mapper + the queue choke point.
+            evq.clear();
+            for &(off, kind, ch, d1, d2) in ev.iter() {
+                stage_edo(&mut evq, off.min(BLOCK), kind, ch, d1, d2, &mut res);
+            }
+            e.process_with_midi(&sil, &mut out, &evq);
         }
-        let n_bend = evq.iter().filter(|(_, m)| m[0] & 0xF0 == 0xE0).count();
-        eprintln!("v333 repro: {n_bend} bend bytes on the wire of {} mapped", evq.len());
-
-        let sil = vec![0.0f32; 48_000];
-        let mut out = vec![0.0f32; 48_000];
-        e.process_with_midi(&sil, &mut out, &evq);
-
         eprintln!(
-            "v333 repro: RPN0-msb={:?} last-bend={:?} drops={}",
+            "v333 repro: {total} events staged over 94 blocks ({n7} kind-7 curve); RPN0-msb={:?} last-bend={:?} drops={}",
             e.plug_value(5),
             e.plug_value(4),
             e.midi_drops()
@@ -9973,6 +9976,15 @@ mod tests {
             e.plug_value(4),
             Some(8192.0),
             "curve bend events were DELIVERED (last = the note-end recenter)"
+        );
+        // Direction + magnitude at the plugin side (AC 2b): the +7 st ramp
+        // at the announced range 7 peaks at FULL UP deflection — the
+        // signed extreme observer (fixture probe id 10) reads +8191. The
+        // pre-epsilon-fix range 8 would peak at +7167 (7*8191/8).
+        assert_eq!(
+            e.plug_value(10),
+            Some(8191.0),
+            "plugin-side bend extreme: +7 st = full UP deflection at range 7"
         );
         assert_eq!(e.midi_drops(), 0, "the curve stream never overflows the queue");
     }

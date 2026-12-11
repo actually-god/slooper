@@ -660,6 +660,19 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Pitch bends drawn in the piano roll now reach hosted plugins.**
+  Per-note pitch curves (and glide-lane glides) were partially or wholly
+  lost on the way to VST/VST3/CLAP instruments: right after a plugin was
+  loaded or reloaded, the host re-announced the wheel-range notification
+  for EVERY sample of the curve, flooding the plugin's per-block event
+  buffer — the overflow silently dropped the bend messages themselves
+  (and anything behind them in that block), so a short bent gesture could
+  arrive as nothing at all. Announcements now fire once per channel per
+  range change, and the first bend of each channel still carries its
+  announcement ahead of it, so the plugin learns the wheel scale before
+  its first bent note. A second fix makes the auto-widened range
+  announcement exact: a curve demanding a whole-semitone depth (say +7)
+  used to announce one semitone too deep from floating-point rounding.
 - **The default piano no longer jumps octaves above D6.** Every key above
   D6 sounded about four and a half octaves sharper than played — a
   recording-extraction defect, not your MIDI: the built-in piano's top
