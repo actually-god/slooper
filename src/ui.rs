@@ -1405,6 +1405,126 @@ fn clip_paint_color(app: &App, c: &crate::arrange::Clip, t: usize, is_auto: bool
         })
 }
 
+// v330 (card t_61687f01): the TRACK TINT — the whole-track color wash that
+// makes a track's CLIP_PALETTE color read on EVERY surface of the track, not
+// just its clips (the user's "hard to tell at times" report: an empty track
+// and the mixer/header surfaces carried no color at all). ONE home: the alpha
+// constants below + [`track_tint`]; the call sites are lane_row, mixer_strip
+// and mix_column (paint-only, law 1 — geometry, hit rects and scrolling are
+// byte-unchanged; the v327/v218/v30 family pins prove it). `None` (no color
+// set) = the caller paints NOTHING = today's neutral look byte-for-byte.
+//
+// Scheme resolution (decision table on the card): the built-in pair follows
+// the active BASE (a theme fixes it; no theme = the user's light_theme
+// switch). The quieter `minimal` wash is NOT a painter branch — the v307 law
+// forbids theme-id special-casing in painter code, so it rides the ONE
+// themable scalar token `tint.track_alpha`: a theme that supplies it owns the
+// wash for every tinted surface (the bundled minimal theme does — the theme
+// FILE carries its look); absent (built-in + every pre-v330 theme) the
+// built-in per-(base, surface) constants below rule. Built-in light's LANE
+// equals built-in dark's: the lane canvas is the dark kit::SPEC_BG in BOTH
+// variants (the light switch only changes the panel surfaces), so the blend
+// and its text cap are identical — a stated identity, pinned.
+//
+// Law-8 contract (measured by v330_track_tint_matrix_contrast_and_delta):
+// every text tone that was already >= 3:1 on the UNTINTED surface keeps
+// >= 3:1 on the tinted surface across all 10 swatches; the pre-existing
+// sub-3 classes (built-in dark weak text ~2.5:1, the known law-9 exception)
+// degrade no further than the stated bound. The alphas below sit at those
+// caps — "obvious yet not intrusive" IS the cap: the wash is as strong as
+// the app's own dimmest-on-background text tone allows.
+
+/// The tint BASE pair. Deliberately NOT a theme-id enum: the v307 law
+/// forbids painter branches on theme ids — a theme's quieter wash rides the
+/// `tint.track_alpha` token (theme::track_tint_alpha), not this enum.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TintBase {
+    Dark,
+    Light,
+}
+
+/// The tinted surfaces: the arrangement lane-row bg, the mixer strip body /
+/// mix-page column, and the header (name) cell — the head plate rides its
+/// own alpha STACKED on the strip tint (the decision table states both).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TintSurface {
+    Lane,
+    Strip,
+    Header,
+}
+
+/// Resolve the tint base: the active base when a theme fixes it, else the
+/// user's light_theme switch. (Base resolution — legal painter input, the
+/// same one `Kit::of` and `legible` read; NOT a theme-id branch.)
+fn track_tint_base(app_light: bool) -> TintBase {
+    let light = match crate::theme::active_base() {
+        Some(crate::theme::Base::Light) => true,
+        Some(crate::theme::Base::Dark) => false,
+        None => app_light,
+    };
+    if light {
+        TintBase::Light
+    } else {
+        TintBase::Dark
+    }
+}
+
+// Per-base, per-surface alpha home (the built-in constants — a theme that
+// supplies `tint.track_alpha` replaces ALL of them with its explicit value).
+// MEASURED by the matrix pin: the worst healthy-tone ratio per row is stated
+// on its row. The lane rows are capped by the muted "T1 track" tag on the
+// brightest swatch; the strip rows by the level caption's fixed gray(140)
+// tone; the head rows by the head label only (the brightest text class —
+// hence the strongest step, the identity anchor). Built-in light's lane ==
+// dark's (stated identity above).
+/// built-in dark lane: worst 3.12:1 (the muted tag on the brightest
+/// swatch); vivid min channel delta 8 (measured, v330 matrix pin).
+const TRACK_TINT_LANE_DARK: f32 = 0.055;
+/// built-in light lane: IDENTICAL to dark — same dark SPEC_BG canvas, same
+/// muted tag (pinned by the matrix pin).
+const TRACK_TINT_LANE_LIGHT: f32 = 0.055;
+/// built-in dark strip: worst 4.23:1 (measured); the pre-existing weak-text
+/// class (2.50:1, the known law-9 exception) degrades within the 0.5 bound
+/// the matrix pin enforces.
+const TRACK_TINT_STRIP_DARK: f32 = 0.09;
+/// built-in light strip: capped by the FIXED gray(140) level caption, which
+/// sits at 3.17:1 on the untinted light panel — the tint may not push it
+/// under 3:1 on any swatch (worst swatch: rose — measured 2.99:1 at 0.05,
+/// 3.03:1 at 0.04, the row's worst).
+const TRACK_TINT_STRIP_LIGHT: f32 = 0.04;
+/// head plate (dark): stacked on the strip tint; worst 5.95:1 (the head
+/// label — the plate is visible only while the head is UNSELECTED).
+const TRACK_TINT_HEAD_DARK: f32 = 0.06;
+/// head plate (light): the light strip is caption-capped, so the plate
+/// carries the identity read instead (worst 9.06:1, measured — head label
+/// only; vivid min delta 17 across surfaces).
+const TRACK_TINT_HEAD_LIGHT: f32 = 0.09;
+
+/// v330: the ONE track-tint blend. Returns None when the track has no color
+/// (the caller paints nothing = zero visual drift), else the track's palette
+/// color blended into `base` at the alpha in effect: the theme's explicit
+/// `tint.track_alpha` wash when it supplies one (the ONE reader — no
+/// theme-id branch, v307 law), else the built-in per-(base, surface)
+/// constant. `lerp_to_gamma` is the same per-channel gamma-space blend egui's
+/// own alpha compositing would produce, so the precomputed result matches
+/// the painted pixel a translucent rect would give.
+fn track_tint(app: &App, t: usize, surface: TintSurface, base: Color32) -> Option<Color32> {
+    let sw = CLIP_PALETTE
+        .get(app.trk_color.get(t).copied().flatten()? as usize)
+        .copied()?;
+    let a = crate::theme::track_tint_alpha().unwrap_or_else(|| {
+        match (track_tint_base(app.light_theme), surface) {
+            (TintBase::Dark, TintSurface::Lane) => TRACK_TINT_LANE_DARK,
+            (TintBase::Dark, TintSurface::Strip) => TRACK_TINT_STRIP_DARK,
+            (TintBase::Dark, TintSurface::Header) => TRACK_TINT_HEAD_DARK,
+            (TintBase::Light, TintSurface::Lane) => TRACK_TINT_LANE_LIGHT,
+            (TintBase::Light, TintSurface::Strip) => TRACK_TINT_STRIP_LIGHT,
+            (TintBase::Light, TintSurface::Header) => TRACK_TINT_HEAD_LIGHT,
+        }
+    });
+    Some(base.lerp_to_gamma(sw, a))
+}
+
 /// v59: the shared "Track color" submenu — BOTH the grid's empty-track
 /// menu (v58) and the mixer strip's right-click (v59) call this, so the
 /// two entry points can never drift (same swatches, same Reset, same
@@ -34459,6 +34579,18 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
 fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     let rect = ui.max_rect();
     ui.shrink_clip_rect(rect);
+    // v330 (card t_61687f01): the mix-page column wears the SAME tint as
+    // the dock strip (shared home: track_tint; the column head is the
+    // deterministic first row — the plate matches it exactly).
+    let col_base = ui.visuals().window_fill;
+    if let Some(tint) = track_tint(app, t, TintSurface::Strip, col_base) {
+        ui.painter().rect_filled(rect, 0.0, tint);
+        if let Some(plate) = track_tint(app, t, TintSurface::Header, tint) {
+            let head_rect =
+                egui::Rect::from_min_size(rect.min, egui::vec2(MIX_COL_W - 4.0, 18.0));
+            ui.painter().rect_filled(head_rect, 0.0, plate);
+        }
+    }
     let sel = app.is_track_sel(t);
     let rec = app.backend.engine.rec_state_of(t) == TR_REC;
     let on = app.backend.engine.track_on(t);
@@ -35814,6 +35946,28 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             if let Some(f) = ui.style_mut().text_styles.get_mut(&st) {
                 f.size *= (row_h / bh).min(0.99);
             }
+        }
+    }
+
+    // v330 (card t_61687f01): the whole-strip tint + the head plate —
+    // painted BEFORE the rows so every control paints over it (paint-only,
+    // law 1). The unselected head cell has NO resting frame (Button::
+    // selectable => frame_when_inactive(false)), so the strip tint reads
+    // through it; the SELECTED head keeps its selection fill on top — the
+    // color coexists with the selection, never replaces it. The plate is
+    // the head's own stronger step (the identity anchor), stacked on the
+    // strip tint; its rect is the deterministic first-row slot (pad rides
+    // the v327 top-anchor math — 0 by default, the opt-in centers the
+    // stack and the plate follows it).
+    let strip_base = ui.visuals().window_fill;
+    if let Some(tint) = track_tint(app, t, TintSurface::Strip, strip_base) {
+        ui.painter().rect_filled(strip_rect, 0.0, tint);
+        if let Some(plate) = track_tint(app, t, TintSurface::Header, tint) {
+            let head_rect = egui::Rect::from_min_size(
+                strip_rect.min + egui::vec2(0.0, pad),
+                egui::vec2(MIX_STRIP_NAME_W, row_h),
+            );
+            ui.painter().rect_filled(head_rect, 0.0, plate);
         }
     }
 
@@ -37221,6 +37375,7 @@ fn s_at(x0: f32, x: f32, sr: f64, px: f64) -> u64 {
 /// coordinates — left of `rect` whenever the view is panned — so every strip
 /// (pinned ruler and lane alike) maps samples through the identical window
 /// and the playhead renders as one straight line across the whole grid.
+#[allow(clippy::too_many_arguments)] // (grid geometry) + (view state) tuples read worse — the lane_row idiom
 fn paint_grid(
     ui: &mut egui::Ui,
     app: &App,
@@ -37229,6 +37384,11 @@ fn paint_grid(
     sr: f64,
     ruler: bool,
     x0: f32,
+    // v330 (card t_61687f01): the track tint for the lane canvas — None
+    // (no color set, or the ruler) paints kit::SPEC_BG byte-for-byte as
+    // before; Some(palette blend) replaces the fill (paint-only: the grid
+    // lines, playhead and every allocation are untouched).
+    tint: Option<Color32>,
 ) {
     let p = ui.painter();
     p.rect_filled(
@@ -37237,7 +37397,7 @@ fn paint_grid(
         if ruler {
             COL_RULER_BG
         } else {
-            crate::kit::SPEC_BG
+            tint.unwrap_or(crate::kit::SPEC_BG)
         },
     );
     let beat_px = quantize::beat_samples(sr as u32, app.bpm()) * (px / sr);
@@ -37365,7 +37525,7 @@ fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail, 20.0), Sense::click_and_drag());
     app.ruler_rect = Some(rect); // v35 R2 test hook
     let x0 = rect.min.x - app.hscroll;
-    paint_grid(ui, app, rect, px, sr, true, x0);
+    paint_grid(ui, app, rect, px, sr, true, x0, None);
     // Loop region on the ruler ("grid header"): a shaded span, plus two
     // draggable handles in area mode. Handles follow the snap setting.
     let (ls, le) = app.loop_region_eff();
@@ -37698,7 +37858,10 @@ fn lane_row(
     // ---- paint (clipped to this strip) ----
     let old_clip = ui.clip_rect();
     ui.shrink_clip_rect(rect);
-    paint_grid(ui, app, rect, px, sr, false, x0);
+    // v330 (card t_61687f01): the lane canvas wears the track's tint when a
+    // color is set (ONE home: track_tint; None = SPEC_BG byte-for-byte).
+    let lane_tint = track_tint(app, t, TintSurface::Lane, crate::kit::SPEC_BG);
+    paint_grid(ui, app, rect, px, sr, false, x0, lane_tint);
     // Lane tag rides inside the strip's left edge: it must NOT take layout
     // room, or the lane grids would sit right of the ruler's.
     // v58: a track-color chip leads the tag when the track has a default
@@ -103820,5 +103983,485 @@ mod tests {
         assert!(few > 0 && few % 2 == 0, "a normal selection keeps two caps per note (got {few})");
         app.piano_roll.as_mut().unwrap().sel_notes = (0..10_000usize).collect();
         assert_eq!(caps(&mut app, &ctx), 0, "dense select-all drops the per-note caps");
+    }
+
+    // ==== v330 (card t_61687f01): TRACK COLOR PROMINENCE — the whole-track
+    // tint. Scheme x surface x swatch matrix (law-8 caps + the delta floor),
+    // the painted-tint frame pins (lane / strip / head plate, both mixer
+    // surfaces), the None zero-drift pin, selection coexistence, the minimal
+    // theme-id guard and the single-home source law. ====
+
+    /// v307_rig variant with the light-theme flag (v307_rig has none): the
+    /// theme seam applies light_visuals()/dark from app.light_theme on the
+    /// first frame (theme::sync keys on (light, id, gen)).
+    fn v330_scheme_rig(tag: &str, light: bool, theme: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.light_theme = light;
+        app.ui_theme = theme.to_string();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        (app, ctx)
+    }
+
+    /// One render pass of the app; returns the painted shapes (the
+    /// v94_active_accent_painted collection pattern — textures consumed).
+    fn v330_shapes(app: &mut App, ctx: &egui::Context) -> Vec<egui::epaint::ClippedShape> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let shapes = std::mem::take(&mut out.shapes);
+        out.textures_delta.clear();
+        shapes
+    }
+
+    /// The screen point of a strip header galley (`label` — the dock's
+    /// "Track N"; the v94_strip_head anchor read from ONE painted shape
+    /// list, no extra probe render). The rightmost exact match wins — the
+    /// dock is the rightmost surface painting "Track N" (the mix page
+    /// says "Ch N").
+    fn v330_head_pt(shapes: &[egui::epaint::ClippedShape], label: &str) -> egui::Pos2 {
+        shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t)
+                    if t.galley.text() == label && t.pos.y < 853.0 =>
+                {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .unwrap_or_else(|| panic!("strip header {label:?} painted"))
+    }
+
+    /// The lane rect of (track t, lane k) from the published hit table.
+    fn v330_lane_rect(app: &App, t: usize, k: usize) -> egui::Rect {
+        *app
+            .lane_rects
+            .iter()
+            .find(|((tt, kk), _)| *tt == t && *kk == k)
+            .map(|(_, r)| r)
+            .unwrap_or_else(|| panic!("lane ({t}, {k}) not published"))
+    }
+
+    /// True when a painted opaque Rect with `fill` covers `pt`.
+    fn v330_rect_covers(shapes: &[egui::epaint::ClippedShape], fill: egui::Color32, pt: egui::Pos2) -> bool {
+        shapes.iter().any(|cs| match &cs.shape {
+            egui::epaint::Shape::Rect(rs) => rs.fill == fill && rs.rect.contains(pt),
+            _ => false,
+        })
+    }
+
+    /// The three schemes under test: (label, light_theme, theme id).
+    fn v330_schemes() -> [(&'static str, bool, &'static str); 3] {
+        [
+            ("builtin-dark", false, ""),
+            ("builtin-light", true, ""),
+            ("minimal", false, "minimal"),
+        ]
+    }
+
+    /// R5/R8 — the law-8 matrix, measured against the RESOLVED scheme
+    /// state: for EVERY scheme x surface x swatch, every text tone that
+    /// paints directly on the tinted surface and was already >= 3:1 on the
+    /// UNTINTED base keeps >= 3:1 on the tinted surface (the KEEP contract —
+    /// the const comments state the worst measured ratio per row); the
+    /// pre-existing sub-3 classes (built-in dark weak text, the known law-9
+    /// exception) degrade no further than the stated bound. Tone lists are
+    /// the REAL painted classes (verified against the painters): lane = the
+    /// muted tag; strip = weak readout + the FIXED gray(140) level caption +
+    /// the auto caption + the label/button-text fallbacks (the value label
+    /// rides the inactive fg; the head label too); head = the inactive fg
+    /// ONLY — the plate is visible exactly while the head is UNSELECTED
+    /// (selectable => frame_when_inactive(false)); the selected head shows
+    /// the opaque selection fill on top (the v94 language, pinned there).
+    /// "Obvious yet not intrusive" floors (per surface, vivid = the nine
+    /// non-slate swatches; slate is the near-neutral swatch — a subtle
+    /// cool shift is the design): lane >= 5.5, strip >= 3.5 (the light
+    /// strip is law-8 caption-capped — the PLATE carries its identity
+    /// read), head >= 7.0, slate >= 3.5 everywhere.
+    #[test]
+    fn v330_track_tint_matrix_contrast_and_delta() {
+        use crate::kit::contrast_ratio;
+        const DEG_BOUND: f32 = 0.5;
+        let mut worst_healthy = f32::INFINITY;
+        // Per-surface vivid minimums (lane, strip, head) + the slate floor.
+        let mut vivid_min = [f32::INFINITY; 3];
+        let mut slate_min = f32::INFINITY;
+        // The decision table's contrast column: worst healthy tone ratio per
+        // scheme x surface (printed; copied into the card comment + consts).
+        let mut table: Vec<(String, f32)> = Vec::new();
+        for (scheme, light, theme) in v330_schemes() {
+            // The rig is the scheme's resolved state (theme seam applied);
+            // the matrix itself reads only visuals + palette.
+            let (_app, ctx) = v330_scheme_rig(&format!("v330m-{scheme}"), light, theme);
+            let style = ctx.global_style();
+            let v = style.visuals.clone();
+            let pal = crate::kit::active_palette();
+            // The level caption's fixed gray(140) is scheme-invariant —
+            // level_row hardcodes Visuals::dark().
+            let caption_fixed = egui::Visuals::dark().widgets.noninteractive.fg_stroke.color;
+            let head_tones = [v.widgets.inactive.fg_stroke.color];
+            let strip_tones = [
+                v.weak_text_color(),
+                caption_fixed,
+                pal.auto,
+                v.widgets.noninteractive.fg_stroke.color,
+                v.widgets.inactive.fg_stroke.color,
+            ];
+            let lane_tones = [pal.muted];
+            // The alpha in effect: the theme's explicit wash when it supplies
+            // one (the bundled minimal theme — every surface wears it), else
+            // the built-in per-(base, surface) constants.
+            let (lane_a, strip_a, head_a) = match crate::theme::track_tint_alpha() {
+                Some(a) => (a, a, a),
+                None => match scheme {
+                    "builtin-dark" => (TRACK_TINT_LANE_DARK, TRACK_TINT_STRIP_DARK, TRACK_TINT_HEAD_DARK),
+                    _ => (TRACK_TINT_LANE_LIGHT, TRACK_TINT_STRIP_LIGHT, TRACK_TINT_HEAD_LIGHT),
+                },
+            };
+            let surfaces: [(&str, egui::Color32, f32, &[egui::Color32]); 3] = [
+                ("lane", crate::kit::SPEC_BG, lane_a, &lane_tones),
+                ("strip", v.window_fill, strip_a, &strip_tones),
+                ("head", v.window_fill, head_a, &head_tones),
+            ];
+            for (si, (sname, base, alpha, tones)) in surfaces.iter().enumerate() {
+                let mut row_worst = f32::INFINITY;
+                for (i, sw) in CLIP_PALETTE.iter().enumerate() {
+                    // The head plate STACKS on the strip tint (call sites
+                    // pass the strip tint as its base) — measure the stack.
+                    let strip_tint = v.window_fill.lerp_to_gamma(*sw, strip_a);
+                    let base_eff = if *sname == "head" { strip_tint } else { *base };
+                    let tinted = base_eff.lerp_to_gamma(*sw, *alpha);
+                    for tone in *tones {
+                        let r0 = contrast_ratio(*tone, base_eff);
+                        let r1 = contrast_ratio(*tone, tinted);
+                        if r0 >= 3.0 {
+                            assert!(
+                                r1 >= 3.0,
+                                "{scheme}/{sname}/{sw:?}: tone {tone:?} {r0:.2}:1 -> {r1:.2}:1 breaks the floor"
+                            );
+                            worst_healthy = worst_healthy.min(r1);
+                            row_worst = row_worst.min(r1);
+                        } else {
+                            assert!(
+                                r1 >= r0 - DEG_BOUND,
+                                "{scheme}/{sname}/{sw:?}: pre-existing {r0:.2}:1 degraded to {r1:.2}:1 (> {DEG_BOUND})"
+                            );
+                        }
+                    }
+                    let d = [tinted.r(), tinted.g(), tinted.b()]
+                        .iter()
+                        .zip([base.r(), base.g(), base.b()].iter())
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0) as f32;
+                    if i == 9 {
+                        slate_min = slate_min.min(d);
+                    } else {
+                        vivid_min[si] = vivid_min[si].min(d);
+                    }
+                }
+                table.push((format!("{scheme}/{sname}"), row_worst));
+            }
+            v307_reset();
+        }
+        for (row, w) in &table {
+            eprintln!("v330 ROW {row}: worst healthy tone on the tinted surface {w:.2}:1");
+        }
+        eprintln!(
+            "v330 MATRIX: worst healthy tone on a tinted surface {worst_healthy:.2}:1 · \
+             vivid min delta lane/strip/head {:.1}/{:.1}/{:.1} · slate min delta {:.1}",
+            vivid_min[0], vivid_min[1], vivid_min[2], slate_min
+        );
+        assert!(vivid_min[0] >= 5.5, "lane wash must read");
+        assert!(vivid_min[1] >= 3.5, "strip wash must read (light strip is caption-capped)");
+        assert!(vivid_min[2] >= 7.0, "the head plate carries the identity read");
+        assert!(slate_min >= 3.5, "even slate shifts visibly");
+        // R8 ordering: the built-in light lane is the dark lane (stated
+        // identity — same dark canvas); the bundled minimal wash is quieter
+        // than built-in DARK on every surface (its base family — the light
+        // strip's 0.04 is a law-8 cap on a different surface physics).
+        assert_eq!(TRACK_TINT_LANE_LIGHT, TRACK_TINT_LANE_DARK);
+        let min_alpha = crate::theme::bundled_entries()
+            .into_iter()
+            .find(|e| e.id == "minimal")
+            .and_then(|e| e.theme)
+            .and_then(|th| match th.tokens.get("tint.track_alpha") {
+                Some(crate::theme::TokenValue::Num(v)) => Some(*v as f32),
+                _ => None,
+            })
+            .expect("the bundled minimal theme supplies tint.track_alpha");
+        for (name, c) in [
+            ("lane", TRACK_TINT_LANE_DARK),
+            ("strip", TRACK_TINT_STRIP_DARK),
+            ("head", TRACK_TINT_HEAD_DARK),
+        ] {
+            assert!(
+                min_alpha < c,
+                "minimal is quieter than built-in dark {name}: {min_alpha} !< {c}"
+            );
+        }
+    }
+
+    /// R2/R3/R4 — the painted matrix: for every scheme x swatch, the lane
+    /// canvas (BOTH child lanes), the dock strip body + head plate AND the
+    /// mix-page column + plate paint exactly the helper's blend. The tinted
+    /// track is track 1 — track 0 is SELECTED by default in the rig (its
+    /// head label rides the accent and the opaque selection fill covers
+    /// the plate; selection coexistence is pinned separately below).
+    #[test]
+    fn v330_lane_strip_header_paint_tint() {
+        for (scheme, light, theme) in v330_schemes() {
+            let (mut app, ctx) = v330_scheme_rig(&format!("v330p-{scheme}"), light, theme);
+            // A child lane so "all child lanes of the track" is real.
+            app.arr.add_lane(1);
+            for i in 0..10u8 {
+                app.trk_color[1] = Some(i);
+                let strip_tint = track_tint(
+                    &app,
+                    1,
+                    TintSurface::Strip,
+                    ctx.global_style().visuals.window_fill,
+                )
+                .expect("colored track tints");
+                let plate = track_tint(&app, 1, TintSurface::Header, strip_tint).expect("plate");
+                let lane_tint =
+                    track_tint(&app, 1, TintSurface::Lane, crate::kit::SPEC_BG).expect("lane");
+                // --- grid pass: lanes + dock strip + plate ---
+                app.mix_tab = false;
+                let shapes = v330_shapes(&mut app, &ctx);
+                for k in 0..2 {
+                    let r = v330_lane_rect(&app, 1, k);
+                    assert!(
+                        v330_rect_covers(&shapes, lane_tint, r.center()),
+                        "{scheme}/{i}: lane (1,{k}) does not wear the tint at {:?}",
+                        r.center()
+                    );
+                }
+                let hp = v330_head_pt(&shapes, "Track 2");
+                assert!(
+                    v330_rect_covers(&shapes, strip_tint, hp),
+                    "{scheme}/{i}: dock strip body does not wear the tint"
+                );
+                assert!(
+                    v330_rect_covers(&shapes, plate, hp),
+                    "{scheme}/{i}: dock head plate missing under the header"
+                );
+                let plate_rect = shapes
+                    .iter()
+                    .find_map(|cs| match &cs.shape {
+                        egui::epaint::Shape::Rect(rs) if rs.fill == plate => Some(rs.rect),
+                        _ => None,
+                    })
+                    .expect("plate rect");
+                assert!(
+                    (plate_rect.width() - MIX_STRIP_NAME_W).abs() < 0.5,
+                    "{scheme}/{i}: plate width {} != strip name slot",
+                    plate_rect.width()
+                );
+                // --- mix pass: the column + plate ---
+                app.mix_tab = true;
+                let shapes2 = v330_shapes(&mut app, &ctx);
+                let head = app.mix_geom.head[1];
+                assert!(
+                    head != egui::Rect::NOTHING && v330_rect_covers(&shapes2, strip_tint, head.center()),
+                    "{scheme}/{i}: mix column body does not wear the tint"
+                );
+                assert!(
+                    v330_rect_covers(&shapes2, plate, head.center()),
+                    "{scheme}/{i}: mix column head plate missing"
+                );
+            }
+            v307_reset();
+        }
+    }
+
+    /// R6 — `None` color = today's neutral look byte-for-byte: the helper
+    /// returns None on every surface, the lane canvas paints kit::SPEC_BG
+    /// exactly, and no tint fill paints in the lane or header regions.
+    #[test]
+    fn v330_none_color_paints_neutral() {
+        let (mut app, ctx) = v330_scheme_rig("v330none", false, "");
+        app.trk_color[0] = None;
+        for s in [TintSurface::Lane, TintSurface::Strip, TintSurface::Header] {
+            assert!(
+                track_tint(&app, 0, s, crate::kit::SPEC_BG).is_none(),
+                "no color set => no tint on {s:?}"
+            );
+        }
+        let shapes = v330_shapes(&mut app, &ctx);
+        let r = v330_lane_rect(&app, 0, 0);
+        assert!(
+            v330_rect_covers(&shapes, crate::kit::SPEC_BG, r.center()),
+            "the lane canvas must stay byte-exact SPEC_BG"
+        );
+        let hp = v330_head_pt(&shapes, "Track 1");
+        // Every tint the helper COULD have painted (all 10 swatches x the
+        // dark alphas) + the swatches themselves (the chip) stay absent.
+        let forbidden: Vec<egui::Color32> = (0..10)
+            .flat_map(|i| {
+                let sw = CLIP_PALETTE[i];
+                [
+                    sw,
+                    crate::kit::SPEC_BG.lerp_to_gamma(sw, TRACK_TINT_LANE_DARK),
+                    ctx.global_style().visuals.window_fill.lerp_to_gamma(sw, TRACK_TINT_STRIP_DARK),
+                ]
+            })
+            .collect();
+        assert!(
+            !shapes.iter().any(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(rs) =>
+                    (rs.rect.contains(r.center()) || rs.rect.contains(hp)) && forbidden.contains(&rs.fill),
+                _ => false,
+            }),
+            "zero visual drift: no tint/chip shape where no color is set"
+        );
+        v307_reset();
+    }
+
+    /// R7 — selection coexists with the tint: the SELECTED head keeps its
+    /// existing selection layer (the v94 language paints its own fill on
+    /// top), the plate still paints underneath (the color is never replaced
+    /// by the selection), and selected+colored != unselected+colored.
+    #[test]
+    fn v330_selection_coexists_with_tint() {
+        let (mut app, ctx) = v330_scheme_rig("v330sel", false, "");
+        app.trk_color[0] = Some(4); // teal
+        // Track 0 is SELECTED by default in the rig — move the selection to
+        // track 1 so the FIRST render is track 0's unselected state.
+        app.selected = 1;
+        app.track_sel = vec![1];
+        let strip_tint = track_tint(&app, 0, TintSurface::Strip, ctx.global_style().visuals.window_fill).unwrap();
+        let plate = track_tint(&app, 0, TintSurface::Header, strip_tint).unwrap();
+        let fills_at = |shapes: &[egui::epaint::ClippedShape], pt: egui::Pos2| -> Vec<egui::Color32> {
+            shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(rs) if rs.rect.contains(pt) => Some(rs.fill),
+                    _ => None,
+                })
+                .collect()
+        };
+        let shapes = v330_shapes(&mut app, &ctx);
+        let hp = v330_head_pt(&shapes, "Track 1");
+        assert!(v330_rect_covers(&shapes, plate, hp), "unselected head wears the plate");
+        let un = fills_at(&shapes, hp);
+        // Select track 0 (the v94 state: selected inside track_sel).
+        app.selected = 0;
+        app.track_sel = vec![0];
+        let shapes2 = v330_shapes(&mut app, &ctx);
+        let hp2 = v330_head_pt(&shapes2, "Track 1");
+        assert!(
+            v330_rect_covers(&shapes2, plate, hp2),
+            "the plate still paints under selection — color coexists, never replaced"
+        );
+        assert!(
+            v330_rect_covers(&shapes2, strip_tint, hp2),
+            "the strip tint survives selection"
+        );
+        let sel = fills_at(&shapes2, hp2);
+        assert_ne!(un, sel, "selected+colored != unselected+colored");
+        assert!(
+            sel.iter().any(|f| !un.contains(f)),
+            "the selection layer paints on top (the v94 language, untouched)"
+        );
+        v307_reset();
+    }
+
+    /// R11 — the v307 law, end to end: the theme FILE carries minimal's look.
+    /// The bundled minimal theme resolves and supplies `tint.track_alpha`
+    /// inside the sane band (quieter than built-in dark on every surface —
+    /// the card's "minimal = quieter"), the ONE reader lands it, and the
+    /// painter wears it. No theme-id branch exists in painter code (the
+    /// v307 completeness pin scans for that separately).
+    #[test]
+    fn v330_minimal_theme_supplies_the_wash() {
+        let e = crate::theme::bundled_entries()
+            .into_iter()
+            .find(|e| e.id == "minimal")
+            .expect("bundled minimal theme present");
+        assert!(e.valid, "minimal resolves");
+        let th = e.theme.expect("minimal theme payload present");
+        let a = match th.tokens.get("tint.track_alpha") {
+            Some(crate::theme::TokenValue::Num(v)) => *v as f32,
+            o => panic!("minimal supplies tint.track_alpha: {o:?}"),
+        };
+        assert!(a > 0.0 && a <= 0.30, "the wash stays inside the token band: {a}");
+        for (name, c) in [
+            ("lane", TRACK_TINT_LANE_DARK),
+            ("strip", TRACK_TINT_STRIP_DARK),
+            ("head", TRACK_TINT_HEAD_DARK),
+        ] {
+            assert!(a < c, "minimal is quieter than built-in dark {name}: {a} !< {c}");
+        }
+        // The chain: reader lands the theme's value; the painter wears it.
+        let (mut app, _ctx) = v330_scheme_rig("v330wash", false, "minimal");
+        assert_eq!(crate::theme::track_tint_alpha(), Some(a), "the reader lands the token");
+        app.trk_color[1] = Some(4);
+        let tint = track_tint(&app, 1, TintSurface::Lane, crate::kit::SPEC_BG).unwrap();
+        assert_eq!(
+            tint,
+            crate::kit::SPEC_BG.lerp_to_gamma(CLIP_PALETTE[4], a),
+            "the painter wears the token alpha"
+        );
+        v307_reset();
+    }
+
+    /// R1 — the single-home source law: ONE `track_tint` definition, exactly
+    /// the five documented call sites (lane_row, mixer_strip x2, mix_column
+    /// x2), the nine alphas declared once each and referenced by the
+    /// resolver match, and paint_grid keeping its SPEC_BG fallback (the
+    /// v175 pin (c) family).
+    #[test]
+    fn v330_track_tint_single_home() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        assert_eq!(prod.matches("fn track_tint(app").count(), 1, "one definition");
+        assert_eq!(
+            prod.matches("track_tint(app, ").count(),
+            5,
+            "lane_row + mixer_strip (strip+plate) + mix_column (strip+plate)"
+        );
+        const ALPHAS: [&str; 6] = [
+            "TRACK_TINT_LANE_DARK",
+            "TRACK_TINT_LANE_LIGHT",
+            "TRACK_TINT_STRIP_DARK",
+            "TRACK_TINT_STRIP_LIGHT",
+            "TRACK_TINT_HEAD_DARK",
+            "TRACK_TINT_HEAD_LIGHT",
+        ];
+        for c in ALPHAS {
+            assert_eq!(
+                prod.matches(&format!("const {c}: f32 =")).count(),
+                1,
+                "{c} declared exactly once (the alpha home)"
+            );
+        }
+        let region = v86_fn_region(prod, "fn track_tint(app");
+        for c in ALPHAS {
+            assert!(region.contains(c), "the resolver must reference {c}");
+        }
+        // The ONE theme reader — the v307 law: a theme's quieter wash rides
+        // `tint.track_alpha`, never a theme-id branch in painter code.
+        assert!(
+            region.contains("crate::theme::track_tint_alpha()"),
+            "the single theme reader is the override path"
+        );
+        assert!(
+            v86_fn_region(prod, "fn paint_grid(").contains("crate::kit::SPEC_BG"),
+            "the lane canvas fallback stays kit::SPEC_BG (v175 family)"
+        );
     }
 }

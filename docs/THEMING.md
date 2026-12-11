@@ -208,6 +208,33 @@ lands in the resolved set).
 }
 ```
 
+### `tint.*` — the whole-track wash (v330)
+
+| token | type | default | what it is |
+| --- | --- | --- | --- |
+| `tint.track_alpha` | number (0–0.30) | built-in constants | the explicit whole-track color wash (v330, card t_61687f01) |
+
+A track with a color set wears this alpha on EVERY surface of the track —
+the arrangement lane rows, the mixer strip body / mix-page column, and the
+header plate (which stacks the wash on the strip's wash). ABSENT (the
+built-in pair and every pre-v330 theme), the built-in per-(base, surface)
+constants rule (built-in dark: lane 0.055 / strip 0.09 / head 0.06;
+built-in light: 0.055 / 0.04 / 0.09 — the law-8 caps, measured by the v330
+matrix pin). The bundled `minimal` theme supplies a quieter explicit value
+(0.05) — the theme FILE carries its look (the v307 law: no theme-id branch
+in painter code). Out of range → a resolve-time WARNING and the built-in
+constants stand (the [validate-fall-back contract](#validation-and-fallback)
+— the token never lands in the resolved set).
+
+```jsonc
+{
+  "slooper-theme": 1,
+  "name": "Tinted",
+  "base": "dark",
+  "tint": { "track_alpha": 0.05 }
+}
+```
+
 ### The contrast floor (law 8)
 
 Every text/indicator color token is checked ≥ 3:1 against BOTH surfaces it sits

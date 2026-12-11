@@ -574,6 +574,20 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TRACK_MIN_H: f32 = 96.0;", 1), // lane geometry home (filed to ts-021 follow-up)
     ("ui.rs", "const TRACK_SEP: f32 = 3.0;", 1), // lane geometry home (filed to ts-021 follow-up; v280 card t_804a3ae8 restored 5->3 px — the v275 thickening targeted the wrong element; the child dividers ride this family thickness in the COL_LANE_DIVIDER tone)
     ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // lane geometry home (filed to ts-021 follow-up)
+    // v330 (card t_61687f01): the track-tint alpha home — the built-in
+    // per-(base, surface) constants, the single source for the whole-track
+    // color wash (track_tint); a theme's explicit `tint.track_alpha` token
+    // replaces them wholesale when supplied (the bundled minimal theme does —
+    // the v307 law: no theme-id branch in painter code). Values are the
+    // MEASURED law-8 caps (the matrix pin v330_track_tint_matrix_contrast_and_delta
+    // prints the full table and the worst ratio per row lives in the const's
+    // own comment); changing one is a design decision, never a drive-by.
+    ("ui.rs", "const TRACK_TINT_HEAD_DARK: f32 = 0.06;", 1), // v330 tint alpha home (built-in dark head plate)
+    ("ui.rs", "const TRACK_TINT_HEAD_LIGHT: f32 = 0.09;", 1), // v330 tint alpha home (built-in light head plate)
+    ("ui.rs", "const TRACK_TINT_LANE_DARK: f32 = 0.055;", 1), // v330 tint alpha home (built-in dark lane; capped by the muted tag)
+    ("ui.rs", "const TRACK_TINT_LANE_LIGHT: f32 = 0.055;", 1), // v330 tint alpha home (IDENTICAL to dark by design — the lane canvas is dark SPEC_BG in both variants)
+    ("ui.rs", "const TRACK_TINT_STRIP_DARK: f32 = 0.09;", 1), // v330 tint alpha home (built-in dark strip)
+    ("ui.rs", "const TRACK_TINT_STRIP_LIGHT: f32 = 0.04;", 1), // v330 tint alpha home (built-in light strip — capped by the fixed gray(140) level caption at 3.17:1)
     ("ui.rs", "const VEL_LANE_H: f32 = 30.0;", 1), // lane geometry home (filed to ts-022 follow-up)
     // v271 (t_e1e33b3c): the lane-resize clamp bounds — set_vel_lane_h and
     // the frame read share these homes; mcp_settings/meta mirrors the domain.

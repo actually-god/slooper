@@ -79,6 +79,16 @@
     "widget_corner_radius": 4
   },
 
+  // v330 (card t_61687f01): the quieter whole-track color wash — the
+  // hairline-flat look. ONE explicit alpha for every tinted surface (the
+  // arrangement lane rows, the mixer strip / mix-page column, and the
+  // header plate, which stacks it on the wash). Measured (the v330 matrix
+  // pin): the worst healthy tone on a tinted surface stays >= 4:1 across
+  // all 10 swatches, and every swatch still shifts a channel visibly.
+  "tint": {
+    "track_alpha": 0.05
+  },
+
   // Roomier rhythm on ONE 4-px scale: every gap this theme sets is 4, 8 or
   // 16 px (item_spacing 4, window + menu margin 8, indent 16). button_padding
   // is the clamp's own 3 px (inside a button, not a gap between siblings).
