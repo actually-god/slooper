@@ -2387,6 +2387,12 @@ pub struct App {
     /// bindings of hidden tracks survive: raising the count back restores
     /// them, so lowering tracks can never destroy a binding.
     n_tracks: usize,
+    /// v331 (THEME-7): T4 overlay snapshot bookkeeping — `theme_vm_builds`
+    /// counts snapshot BUILDS (the "built once per frame only when a
+    /// binding asks for it" pin asserts it stays 0 for overlay-free
+    /// themes); `theme_vm_gen` is bumped once per build.
+    theme_vm_builds: u64,
+    theme_vm_gen: u64,
     /// Timeline loop: wrap the playhead at the loop region's end (mode
     /// below) vs. park at the project end.
     loop_tl: bool,
@@ -3592,6 +3598,8 @@ impl App {
             track_sel: vec![0],
             track_sel_anchor: 0,
             n_tracks: cfg.n_tracks.clamp(1, MAX_LOOPS),
+            theme_vm_builds: 0,
+            theme_vm_gen: 0,
             loop_tl: cfg.loop_tl,
             loop_mode: cfg.loop_mode.min(2),
             loop_area: (cfg.loop_area_start, cfg.loop_area_end),
@@ -6219,6 +6227,15 @@ impl App {
                     };
                     let out =
                         crate::fxgui::param_row(ui, ui.id().with(("v74param", k)), &spec, &mut v);
+                    // v331 (THEME-7): the param row joins the anchor
+                    // registry + the paint-only knob seam.
+                    self.mix_geom.param_rows.push(out.r.rect);
+                    if crate::theme::active_skins().is_some() {
+                        let norm = ((v - spec.v_min)
+                            / (spec.v_max - spec.v_min).max(1e-9))
+                            .clamp(0.0, 1.0);
+                        self.skin_seam(ui, "knob", out.r.rect, false, self.seam_vars(0, norm));
+                    }
                     if p_changed(&out.r, before, &mut v) {
                         entry.set_param(k, v);
                     }
@@ -25474,7 +25491,177 @@ impl App {
     /// The whole window's content. Split out from [`eframe::App::ui`] so
     /// headless tests can drive the real widget tree (panels, DnD, mixer)
     /// through `egui::Context::run` without an eframe frame.
+    /// v331 (THEME-7): build the T4 view-model snapshot — read-only,
+    /// bounded, no handles/paths/names (§ 11.3). Called ONLY when the
+    /// active theme declares overlays/skins that bind `$vm.*` (the
+    /// needs_vm flags gate it: zero cost for the built-in look and for
+    /// themes without overlays — the AC2 pin owns that).
+    fn overlay_vm(&self) -> crate::theme::overlay::OverlayVm {
+        use crate::theme::overlay::*;
+        let n = self.n_tracks.min(crate::audio::MAX_LOOPS);
+        let mut colors = Vec::with_capacity(n);
+        let mut flags = Vec::with_capacity(n);
+        let mut norms = Vec::with_capacity(n);
+        let mut rects = Vec::with_capacity(n);
+        let mut sc = Vec::with_capacity(n);
+        let mut routes = Vec::with_capacity(n);
+        let mut route_master = Vec::with_capacity(n);
+        let eng = &self.backend.engine;
+        let gain_max = gain_amp(127);
+        for t in 0..n {
+            let c = self
+                .trk_color
+                .get(t)
+                .copied()
+                .flatten()
+                .and_then(|i| CLIP_PALETTE.get(i as usize).copied())
+                .unwrap_or(COL_CLIP);
+            colors.push([c.r(), c.g(), c.b(), c.a()]);
+            // Flag bits per the VmTrack doc: 0 selected, 1 mute, 2 solo,
+            // 3 rec-arm. The mute table has no published getter yet —
+            // the bit stays 0 in v1 (documented seam gap).
+            let mut f = 0u8;
+            if self.is_track_sel(t) {
+                f |= 1;
+            }
+            if eng.track_solo(t) {
+                f |= 4;
+            }
+            if self.midi_rec.get(t).is_some_and(|s| s.armed) {
+                f |= 8;
+            }
+            flags.push(f);
+            let vol = vol_amp(self.trk_vol[t]);
+            let gn = (gain_amp(self.trk_gain[t]) / gain_max).clamp(0.0, 1.0);
+            let pn = pan01(self.trk_pan[t]);
+            norms.push((vol, gn, pn));
+            let rr = |v: &Vec<egui::Rect>| v.get(t).copied().unwrap_or(egui::Rect::NOTHING);
+            rects.push(TrackRects {
+                column: rr(&self.mix_geom.column),
+                head: rr(&self.mix_geom.head),
+                fader: rr(&self.mix_geom.fader),
+                gain: rr(&self.mix_geom.gain),
+                pan: rr(&self.mix_geom.pan),
+                strip: rr(&self.mix_geom.strip),
+            });
+            sc.push(eng.sc_send(t));
+            routes.push(eng.track_route(t));
+            route_master.push(eng.track_route_master(t));
+        }
+        let fader = (self.master_midi as f32 / 127.0).clamp(0.0, 1.0);
+        let master = match self.meter_state.as_ref() {
+            Some(m) => VmMaster {
+                level: m.l_peak.max(m.r_peak).clamp(0.0, 1.0),
+                peak: m.l_hold.max(m.r_hold).clamp(0.0, 1.0),
+                fader,
+            },
+            None => VmMaster {
+                fader,
+                ..Default::default()
+            },
+        };
+        let params = self
+            .mix_geom
+            .param_rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| VmParam {
+                track: 0,
+                kind: i as u8,
+                norm: 0.0,
+                rect: *r,
+            })
+            .collect();
+        let (edges, _truncated) = build_edges(
+            &VmInput {
+                n_tracks: n,
+                colors: &colors,
+                flags: &flags,
+                norms: &norms,
+                rects: &rects,
+                sc: &sc,
+                routes: &routes,
+                route_master: &route_master,
+                master,
+            },
+            n,
+        );
+        let tracks = (0..n)
+            .map(|t| VmTrack {
+                idx: t as u16,
+                color: colors[t],
+                flags: flags[t],
+                fader: norms[t].0,
+                gain: norms[t].1,
+                pan: norms[t].2,
+                column: rects[t].column,
+                head: rects[t].head,
+                fader_r: rects[t].fader,
+                gain_r: rects[t].gain,
+                pan_r: rects[t].pan,
+                strip_r: rects[t].strip,
+            })
+            .collect();
+        OverlayVm {
+            tracks,
+            edges,
+            params,
+            master,
+            gen: self.theme_vm_gen,
+        }
+    }
+
+    /// v331: the skin-seam variable pack for track `t` (SeamVars).
+    fn seam_vars(&self, t: usize, norm: f32) -> crate::theme::overlay::SeamVars {
+        let c = self
+            .trk_color
+            .get(t)
+                .copied()
+                .flatten()
+                .and_then(|i| CLIP_PALETTE.get(i as usize).copied())
+                .unwrap_or(COL_CLIP);
+        crate::theme::overlay::SeamVars {
+            norm,
+            // v1: the mute table has no published getter — the bit stays
+            // false (documented seam gap).
+            mute: false,
+            solo: self.backend.engine.track_solo(t),
+            rec: self.midi_rec.get(t).is_some_and(|s| s.armed),
+            selected: self.is_track_sel(t),
+            color: [c.r(), c.g(), c.b(), c.a()],
+        }
+    }
+
+    /// v331 (THEME-7): paint-only skin seam — the base widget keeps
+    /// hit-testing, ranges, hover text, keyboard/MIDI-learn behavior;
+    /// the seam never registers interaction (the AC4 pin owns it).
+    fn skin_seam(
+        &self,
+        ui: &egui::Ui,
+        kind: &str,
+        rect: egui::Rect,
+        vertical: bool,
+        vars: crate::theme::overlay::SeamVars,
+    ) {
+        if crate::theme::active_skins().is_none() {
+            return;
+        }
+        crate::theme::overlay::skin_paint(
+            ui.ctx(),
+            kind,
+            rect,
+            vertical,
+            &vars,
+            egui::Order::Middle,
+        );
+    }
+
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
+        // v331 (THEME-7): the T4 anchor registry resets ONCE per frame,
+        // before any surface records — every surface pushes exactly once
+        // per frame, so a surface that is not painted leaves NOTHING
+        // behind and its anchors drop (the hidden-surface rule, § 11.6).
+        self.mix_geom = MixGeom::default();
         // v249 (card t_0ebc1af5): paint-pass reset of the meter-pump
         // visibility flag — surfaces that need the expensive pump
         // re-arm it as they paint (master_out_body).
@@ -26421,6 +26608,46 @@ impl App {
             } else if cancel || !open {
                 self.value_dialog = None;
             }
+        }
+        // v331 (THEME-7): the T4 custom-element pass — the LAST thing
+        // every frame, paint-tier only (v251/v269 law: this pass NEVER
+        // calls request_repaint; the source pin owns it).
+        if let Some(doc) = crate::theme::active_overlay() {
+            let skins_need = crate::theme::active_skins().is_some_and(|s| s.needs_vm);
+            let built = if doc.needs_vm || skins_need {
+                self.theme_vm_builds += 1;
+                self.theme_vm_gen += 1;
+                Some(self.overlay_vm())
+            } else {
+                None
+            };
+            let empty = crate::theme::overlay::OverlayVm::default();
+            let vm = built.as_ref().unwrap_or(&empty);
+            let labels: Vec<String> = (0..self.n_tracks.min(crate::audio::MAX_LOOPS))
+                .map(|t| format!("Track {}", t + 1))
+                .collect();
+            let stats = crate::theme::overlay::paint(&crate::theme::overlay::OverlayFrame {
+                ctx: ui.ctx(),
+                doc: &doc,
+                vm,
+                geom: crate::theme::overlay::AnchorGeom {
+                    column: &self.mix_geom.column,
+                    head: &self.mix_geom.head,
+                    fader: &self.mix_geom.fader,
+                    gain: &self.mix_geom.gain,
+                    pan: &self.mix_geom.pan,
+                    strip: &self.mix_geom.strip,
+                    master_meter: self.mix_geom.master_meter,
+                    master_fader: self.mix_geom.master_fader,
+                    params: &vm.params,
+                },
+                labels: Some(&labels),
+                // v1: the resolve-time protected-anchor rejection (row
+                // 19) IS the contract; the paint-time overlap drop stays
+                // empty until the protected-rect registry lands.
+                protected: &[],
+            });
+            let _ = stats;
         }
     }
 }
@@ -33948,13 +34175,41 @@ const MIX_COL_MIN_H: f32 = MIX_COL_FH_TOP + MIX_COL_FADER_H + MIX_COL_FH_RESERVE
 /// pattern): pins hit-test exact column rects instead of guessing.
 /// Length ALWAYS equals `n_tracks` — columns scrolled off carry
 /// `Rect::NOTHING` so callers index by track.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct MixGeom {
     head: Vec<egui::Rect>,
     fader: Vec<egui::Rect>,
     gain: Vec<egui::Rect>,
     pan: Vec<egui::Rect>,
     // v260 (SC-LISTEN): send_gain/send_pan rects retired with the v99 rows.
+    // v331 (THEME-7): the T4 anchor registry — per-track recorded rects.
+    // Length ALWAYS equals `n_tracks` for the mix-page vecs; off-screen
+    // entries carry `Rect::NOTHING` so callers index by track.
+    column: Vec<egui::Rect>,
+    strip: Vec<egui::Rect>,
+    /// v331: fx-chain param-row rects, recorded by params_body.
+    param_rows: Vec<egui::Rect>,
+    /// v331: master-section rects. Schema surfaces for now — recording
+    /// is a follow-up; until then their anchors drop (the hidden-surface
+    /// rule, § 11.6).
+    master_meter: egui::Rect,
+    master_fader: egui::Rect,
+}
+
+impl Default for MixGeom {
+    fn default() -> Self {
+        Self {
+            head: Vec::new(),
+            fader: Vec::new(),
+            gain: Vec::new(),
+            pan: Vec::new(),
+            column: Vec::new(),
+            strip: Vec::new(),
+            param_rows: Vec::new(),
+            master_meter: egui::Rect::NOTHING,
+            master_fader: egui::Rect::NOTHING,
+        }
+    }
 }
 
 /// v68 (S4): the full-page mixer. One channel column per track: header
@@ -34093,7 +34348,8 @@ fn mix_strip_hit(app: &App, py: f32) -> Option<usize> {
 
 fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     let base = ui.max_rect();
-    app.mix_geom = MixGeom::default();
+    // v331: the registry reset lives at the TOP of ui_root now — one
+    // reset per frame covers every surface in any paint order.
     // v184 (MIX-SCR-1): the header row carries the scroll-mode toggle.
     ui.horizontal(|ui| {
         ui.label(
@@ -34179,8 +34435,11 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
             app.mix_geom.fader.push(egui::Rect::NOTHING);
             app.mix_geom.gain.push(egui::Rect::NOTHING);
             app.mix_geom.pan.push(egui::Rect::NOTHING);
+            app.mix_geom.column.push(egui::Rect::NOTHING);
             continue;
         }
+        // v331: the column rect joins the T4 anchor registry.
+        app.mix_geom.column.push(col);
         ui.scope_builder(
             egui::UiBuilder::new()
                 .id_salt(("mixcol", t))
@@ -34535,6 +34794,15 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     app.mix_geom.gain.push(rg.rect);
     app.mix_geom.pan.push(rp.rect);
     // v260 (SC-LISTEN): send_gain/send_pan geometry retired with the rows.
+    // v331 (THEME-7): paint-only skin seams over the vol + gain faders —
+    // the base widgets keep hit-testing, ranges and hover text (AC4).
+    if crate::theme::active_skins().is_some() {
+        let gain_max = gain_amp(127);
+        let vol_n = vol_amp(app.trk_vol[t]);
+        let gn = (gain_amp(app.trk_gain[t]) / gain_max).clamp(0.0, 1.0);
+        app.skin_seam(ui, "fader", rv.rect, true, app.seam_vars(t, vol_n));
+        app.skin_seam(ui, "fader", rg.rect, true, app.seam_vars(t, gn));
+    }
 }
 
 // v277 (card t_e780ec9c): v253's 26 px header-band constant is RETIRED —
@@ -34769,6 +35037,8 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
                     egui::pos2(base.max.x, y + th),
                 ),
             ));
+            // v331: the strip rect joins the T4 anchor registry.
+            app.mix_geom.strip.push(r);
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .id_salt(("mixstrip", t))
@@ -34786,6 +35056,10 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
                 y + th + TRACK_SEP_HIT * 0.5,
                 egui::Stroke::new(1.0, crate::kit::active_palette().sep_soft),
             );
+        } else {
+            // v331: an off-screen strip leaves NOTHING behind — its
+            // anchors drop (the hidden-surface rule).
+            app.mix_geom.strip.push(egui::Rect::NOTHING);
         }
         y += th + TRACK_SEP_HIT;
     }
