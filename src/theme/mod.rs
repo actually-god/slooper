@@ -1248,6 +1248,9 @@ pub struct ActiveTheme {
     pub base: Base,
     pub surfaces: BTreeMap<&'static str, SurfaceValue>,
     pub windows: BTreeMap<&'static str, bool>,
+    /// v327 (card t_ef7c20a4): the `layout.scale_interactables` opt-in —
+    /// true restores the pre-v327 proportional mixer geometry.
+    pub scale_interactables: bool,
 }
 
 thread_local! {
@@ -1292,6 +1295,24 @@ pub fn surface_str(key: &str) -> Option<String> {
             _ => None,
         },
         None => None,
+    })
+}
+
+/// v327 (card t_ef7c20a4) FIXED-INTERACTABLES opt-in: the active theme's
+/// `layout.scale_interactables` flag. `false` — the built-in AND the bundled
+/// minimal theme — is the law: every mixer control keeps a constant size at
+/// a constant position while a track/dock/page resizes (only the blank
+/// flexes). `true` restores the pre-v327 proportional law (strip rows,
+/// mix-page faders and slider widths scale with their container) for a theme
+/// that asks for it. Absent/invalid → `false` (the validate-fall-back
+/// contract: a non-bool value is a resolve-time WARNING, the token never
+/// lands in [`Resolved::tokens`]).
+pub fn scale_interactables() -> bool {
+    ACTIVE_THEME.with(|a| {
+        a.borrow()
+            .as_ref()
+            .map(|t| t.scale_interactables)
+            .unwrap_or(false)
     })
 }
 
@@ -1369,6 +1390,13 @@ impl ThemeState {
                     base: theme.base,
                     surfaces: theme.surfaces.clone(),
                     windows: theme.windows.clone(),
+                    // v327: the layout opt-in rides the SAME resolved-token
+                    // map as every T1 token (an invalid value never lands
+                    // here — resolve rejected it with a warning).
+                    scale_interactables: matches!(
+                        theme.tokens.get("layout.scale_interactables"),
+                        Some(TokenValue::Bool(true))
+                    ),
                 }));
                 self.applied = Some(id.to_string());
                 None

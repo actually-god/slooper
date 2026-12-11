@@ -96,7 +96,11 @@ window.
 Tracks sit flush against each other in the timeline — just a hairline
 separator between blocks (drag it to resize that track) and a
 high-contrast divider at every child-lane boundary, one unbroken
-playhead line, and tall lanes meant for stacking lots of clips. **Right-click a track's lane area** removes that
+playhead line, and tall lanes meant for stacking lots of clips.
+Resizing a track changes only the **blank space** in its mixer strip —
+every control keeps its size and position, top-anchored (the
+fixed-interactables law, v327; a theme can opt back into proportional
+scaling with `layout.scale_interactables`). **Right-click a track's lane area** removes that
 track's clips (assets stay in the rack; same as `C`), whether you press on
 empty grid or on a clip.
 
@@ -109,7 +113,9 @@ the same setters as the dock strips — color chip + select + track menu,
 REC and mute, **vertical vol / gain faders** with dB readouts, a pan
 slider, **solo**, the **FX** and **♪ synth** chips, and the **Route** and
 **SC** popups ([routing](#routing) and [sidechain](#sidechain-sends)).
-**Shift + wheel**
+Columns are a fixed width and every control keeps its size and position
+as the page grows (the fixed-interactables law, v327 — a taller page
+adds blank below the column). **Shift + wheel**
 (or the trackpad sideways) scrolls the page across columns when they
 don't all fit — and on a short page the plain wheel also scrolls column
 content vertically. A **scroll:** header button toggles the scroll

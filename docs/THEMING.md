@@ -54,6 +54,7 @@ That is the whole loop. Everything below is reference.
   "visuals": { "panel_fill": "#14161a" }, // egui surfaces, rounding, strokes
   "spacing": { "item_spacing": [4, 3] },  // px
   "text":    { "scale": 1.0 },           // text-size multiplier
+  "layout":  { "scale_interactables": false }, // behavior flags (v327)
   "animation_time": 0.15,                // 0–0.5 s (top level)
   "surfaces": { "hints.inline": false }, // fold named chrome (never delete)
   "suggest":  { "windows": { "show_binds": false } } // explicit-apply hints
@@ -181,6 +182,31 @@ mixer-alignment law bounds what a theme may do to the layout envelope:
 `spacing.item_spacing` x = 8 (settable 2–4) and `spacing.button_padding`
 y = 1 (floor 2). Setting those tokens changes them inside the range; omitting
 them keeps the built-in.
+
+### `layout.*` — behavior flags (v327)
+
+| token | type | default | what it is |
+| --- | --- | --- | --- |
+| `layout.scale_interactables` | bool | `false` | the FIXED-INTERACTABLES opt-in (v327, card t_ef7c20a4) |
+
+The v327 law: every mixer control keeps a CONSTANT size at a CONSTANT
+position — resizing a track (or the mixer dock / mix page) grows only the
+blank space below/after the controls, never a button, slider or chip.
+`false` — the built-in AND the bundled `minimal` theme — is that law.
+`true` restores the pre-v327 proportional law: strip rows, mix-page faders
+and slider widths scale with their container again. A non-bool value is a
+resolve-time WARNING naming the key and the built-in default stands (the
+[validate-fall-back contract](#validation-and-fallback) — the token never
+lands in the resolved set).
+
+```jsonc
+{
+  "slooper-theme": 1,
+  "name": "Scaled",
+  "base": "dark",
+  "layout": { "scale_interactables": true }
+}
+```
 
 ### The contrast floor (law 8)
 
@@ -363,7 +389,9 @@ floor is checked against the LIGHT surfaces then.
 - **Fonts** — only `text.scale` / `text.mono_scale` (0.9–1.05 ×).
 - **Layout** — panel arrangement, dock order and window templates are user
   data a theme must never own; `suggest.windows` covers "start with fewer
-  panels" through the normal toggles.
+  panels" through the normal toggles. The ONE themable layout behavior is
+  `layout.scale_interactables` (v327): whether mixer controls scale with
+  their container or stay fixed while the blank space flexes.
 - **Code / custom widgets** — none. Themes are data by design; a scripted-hook
   tier would be a new ABI major with its own design.
 
