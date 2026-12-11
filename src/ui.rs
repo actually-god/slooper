@@ -33649,6 +33649,11 @@ fn rack_project_row(
             .get(&akey)
             .is_some_and(|e| !e.is_identity());
         let chip_w = if edited { 34.0 } else { 0.0 };
+        #[cfg(test)]
+        if name.chars().count() > 40 {
+            let head: String = name.chars().take(40).collect();
+            eprintln!("V336DIAG rack_project_row w={w} chip={chip_w} name={head}");
+        }
         let row = ui
             .horizontal(|ui| {
                 let b = ui.add_sized(
@@ -98879,6 +98884,20 @@ mod tests {
         // The v178 echo is the counter-entry: the same text at full natural
         // width (> 300 px).
         let galleys = v252_galleys(&mut app, &ctx, "TS252KICKBOOM");
+        let all = v252_galleys(&mut app, &ctx, "");
+        for (t, r) in &all {
+            if r.min.y < 470.0 {
+                let tt: String = t.chars().take(44).collect();
+                eprintln!("V252DIAG all: {:?} {:?}", tt, r);
+            }
+        }
+        eprintln!("V252DIAG status: {:?}", app.status);
+        eprintln!(
+            "V252DIAG data_dir: {:?} rack_folders: {:?} packs: {:?}",
+            crate::paths::data_dir(),
+            app.rack.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+            app.edo_pack_infos.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
+        );
         let combo = galleys
             .iter()
             .find(|(_, r)| r.width() <= 84.0 + 0.5 && (14.0..=16.0).contains(&r.height()))
