@@ -55870,15 +55870,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// AC2: a theme WITHOUT overlay/skins keys builds NO snapshot — the
-    /// built-in look pays nothing (the counter is the gate).
+    /// AC2: the snapshot is built ONLY when a binding asks for it — an
+    /// overlay theme WITHOUT `$vm` bindings builds zero snapshots (the
+    /// built-in look pays nothing either: no overlay → the pass never
+    /// runs). The counter is the gate.
     #[test]
     fn v331_overlay_no_snapshot_without_keys() {
+        // (a) built-in theme: no overlay → the pass never runs.
         let mut app = headless_app("v331nosnap");
         let ctx = egui::Context::default();
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         clear_canvas(&mut app);
-        crate::theme::set_active_theme(None); // built-in: no overlay keys
+        crate::theme::set_active_theme(None);
         app.mix_tab = true;
         app.show_mixer = true;
         for _ in 0..2 {
@@ -55886,9 +55889,40 @@ mod tests {
         }
         assert_eq!(
             app.theme_vm_builds, 0,
-            "no $vm binding → the snapshot must never be built"
+            "no overlay → the snapshot must never be built"
         );
+
+        // (b) an overlay theme whose bindings are all anchor-relative:
+        // the overlay PAINTS but the snapshot stays unbuilt.
+        let dir = std::env::temp_dir().join(format!("sp-v331nosnap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cap.theme.jsonc"), v331_overlay_theme()).unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+        let mut app = headless_app("v331nosnap2");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "cap".to_string();
+        app.mix_tab = true;
+        app.show_mixer = true;
+        let out = v331_overlay_frame(&mut app, &ctx);
+        assert!(
+            !v331_red_rects(&out).is_empty(),
+            "the overlay paints (the pass ran)"
+        );
+        assert_eq!(
+            app.theme_vm_builds, 0,
+            "anchor-relative bindings only → no snapshot"
+        );
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
         crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// v251/v269 paint-tier law: the overlay pass NEVER requests a repaint
