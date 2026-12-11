@@ -9944,7 +9944,7 @@ mod tests {
                 false,
                 true,
                 p0 as u64,
-                span_end as u64,
+                span_end,
                 BLOCK,
                 48_000,
                 &mut ev,
