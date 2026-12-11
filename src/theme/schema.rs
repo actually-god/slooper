@@ -141,6 +141,19 @@ pub const TOKENS: &[Token] = &[
         kind: Kind::Bool,
         maps: "v327 fixed-interactables law (ui.rs mixer_strip / mix_column / level_row / fx_buttons)",
     },
+    // v330 (card t_61687f01, ABI-minor additive): the ONE themable track-tint
+    // scalar — an EXPLICIT base-wash alpha for a colored track's whole-track
+    // tint (lane / strip / head plate all wear it; the head plate stacks it
+    // on the wash). ABSENT (built-in + every pre-v330 theme): the built-in
+    // per-(base, surface) constants in ui.rs rule. The bundled minimal theme
+    // supplies a quieter value — the theme FILE carries its look (the v307
+    // law: no theme-id branch in painter code). Out of range = resolve-time
+    // warning + fallback to the built-in constants (§ 3.1 reject-never-clamp).
+    Token {
+        key: "tint.track_alpha",
+        kind: Kind::Num("x", 0.0, 0.30),
+        maps: "v330 track tint (ui.rs track_tint)",
+    },
 ];
 
 pub fn token(key: &str) -> Option<&'static Token> {
@@ -203,10 +216,13 @@ pub const TOP_KEYS: &[&str] = &[
     // v327 (card t_ef7c20a4, ABI-minor additive): the layout-behavior block
     // (one Bool token today: layout.scale_interactables).
     "layout",
+    // v330 (card t_61687f01, ABI-minor additive): the track-tint block (one
+    // scalar token today: tint.track_alpha — the explicit whole-track wash).
+    "tint",
 ];
 
 /// The value blocks whose members are looked up in [`TOKENS`].
-pub const TOKEN_BLOCKS: &[&str] = &["chrome", "visuals", "spacing", "text", "layout"];
+pub const TOKEN_BLOCKS: &[&str] = &["chrome", "visuals", "spacing", "text", "layout", "tint"];
 
 /// `suggest.windows` keys that may be set (the MCP LIVE window toggles).
 pub const WINDOW_KEYS: &[&str] = &[
