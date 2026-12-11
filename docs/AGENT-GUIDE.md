@@ -516,10 +516,20 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
      released off-band; dock/float are the header buttons
      (`dock_last`/`float_out`); float-window dock buttons are painted
      on a Foreground layer and hit-tested in `free_drag_pass` (egui
-     0.36 Windows take no title-bar widgets). (d) `docked_head` latches
+     0.36 Windows take no title-bar widgets).
+     (d) `docked_head` latches
      BOTH panel dims: cross only on real divider moves (the runaway
      rule) but the ALONG share records freely — fair-share defaults
      read it after every id-salt reflow.
+     (e) dock-geometry history (v337): EVERY transition entry snapshots
+     the context it leaves (`dock_hist_leave` at dock_at/dock_tab_into/
+     dock_last/undock_to/dock_all_windows) and every landing restores
+     that context's record through the SAME lookup the ghost uses
+     (`dock_hist_lookup` — ghost == landed, single source); the store is
+     `Config.dock_hist` (lenient loader that can never quarantine a
+     config, bounded count-only LRU, NO time expiry). Layout templates
+     stay authoritative — a template apply never reads or writes the
+     history.
 10. **EXPORT IDENTITY (v48)**: offline renders reproduce the live bus — a
    track's clip sum (per-clip gain × fade, post vol × gain trim) feeds ONE
    continuous fresh-chain pass over the whole render span, then the pan
