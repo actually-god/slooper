@@ -88,21 +88,6 @@ fn warns(r: &Resolved) -> Vec<String> {
     r.warnings.iter().map(|d| d.msg.clone()).collect()
 }
 
-// TEMPORARY (v331 golden capture — deleted before commit): prints the
-// pre-change resolved output of the bundled minimal + hello themes so the
-// back-compat identity pin can embed a digest.
-#[test]
-fn v331_golden_capture() {
-    let cases: [(&str, &str); 2] = [
-        ("minimal", crate::theme::BUNDLED[0].1),
-        ("hello", crate::theme::EXAMPLES[0].1),
-    ];
-    for (id, src) in cases {
-        let r = resolve(&format!("{id}.theme.jsonc"), id, src).expect("resolves");
-        println!("GOLDEN[{id}]={r:?}");
-    }
-}
-
 // ── v331 (THEME-7, card t_943c0c14): the custom-element layer — resolver
 // pins. The paint/frame pins live in ui.rs (they drive real frames). ──────
 
