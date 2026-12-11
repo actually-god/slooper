@@ -50,6 +50,26 @@ Contrast (law 8): every tone clears 3:1 against the panel *and* window
 surfaces; the measured ratios are in the theme file's header and re-computed
 by `v307_minimal_tones_clear_the_floor`.
 
+## Fixed interactables (v327 law)
+
+`minimal` follows the v327 FIXED-INTERACTABLES law by DEFAULT: it does not
+set `layout.scale_interactables`, and `false` is the built-in behavior —
+every mixer control keeps a constant size at a constant position (top-
+anchored in its strip/column) while a track, the mixer dock or the mix
+page resizes; only the blank space below/after the controls flexes. A
+theme that wants the pre-v327 proportional scaling (controls grow and
+shift with their container) opts back in with one token
+([reference](../THEMING.md#layout-behavior-flags-v327)):
+
+```jsonc
+{
+  "slooper-theme": 1,
+  "name": "My scaled theme",
+  "base": "dark",
+  "layout": { "scale_interactables": true }
+}
+```
+
 ## Census
 
 Measured by a headless widget census on one project state at 1440×853
