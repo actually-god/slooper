@@ -55943,8 +55943,9 @@ mod tests {
     }
 
     /// AC1: the overlay cap paints ON the anchored fader rect and FOLLOWS
-    /// the surface when the mixer scrolls (both built-in bases: the pin
-    /// rides the default Dark base; the resolver pins cover the rest).
+    /// the surface when the mixer scrolls — on BOTH built-in bases (the
+    /// loop runs the whole sequence on Dark AND Light, the v330 rig's
+    /// `light_theme` seam; resolver pins cover the scheme matrix).
     #[test]
     fn v331_overlay_paint_and_follow() {
         let dir = std::env::temp_dir().join(format!("sp-v331cap-{}", std::process::id()));
@@ -55954,10 +55955,14 @@ mod tests {
         let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
         std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
 
+        // BOTH built-in bases (card AC1): the whole paint+follow sequence
+        // runs on Dark and Light.
+        for light in [false, true] {
         let mut app = headless_app("v331cap");
         let ctx = egui::Context::default();
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         clear_canvas(&mut app);
+        app.light_theme = light;
         app.ui_theme = "cap".to_string();
         app.mix_tab = true; // the mix page records the column/fader rects
         app.show_mixer = true;
@@ -55977,7 +55982,7 @@ mod tests {
                 app.ui_theme,
             );
         }
-        assert!(!caps.is_empty(), "the overlay cap must paint");
+        assert!(!caps.is_empty(), "the overlay cap must paint (light={light})");
         let cap0 = caps[0];
         let fader = app
             .mix_geom
@@ -56014,8 +56019,9 @@ mod tests {
         );
         assert!(
             cap1.intersects(fader1),
-            "cap {cap1:?} rides the moved fader {fader1:?}"
+            "cap {cap1:?} rides the moved fader {fader1:?} (light={light})"
         );
+        } // for light
 
         // Cleanup (the theme-global restore law).
         match saved {
