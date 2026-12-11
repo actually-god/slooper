@@ -1594,8 +1594,12 @@ mod tests {
         let mut bytes = BUNDLED_FONT.to_vec();
         bytes[100] ^= 0xFF;
         std::fs::write(dir.join(BUNDLED_FONT_NAME), &bytes).unwrap();
-        // A user edit of a STAMPED manifest is refreshed too (stamped = ours).
-        std::fs::write(dir.join(PACK_MANIFEST), b"tampered\n").unwrap();
+        // A user edit of a STAMPED manifest is refreshed too (stamped =
+        // ours) — the edit KEEPS the stamp line (that is the seeder's
+        // rule; a stamp-less manifest is the user's and never touched,
+        // pinned by v336_bundled_seed_never_overwrites_user_pack).
+        let stamped = std::fs::read_to_string(dir.join(PACK_MANIFEST)).unwrap();
+        std::fs::write(dir.join(PACK_MANIFEST), format!("tampered\n{stamped}")).unwrap();
         seed_bundled_pack_at(&root);
         assert_eq!(
             std::fs::read(dir.join(BUNDLED_FONT_NAME)).unwrap(),

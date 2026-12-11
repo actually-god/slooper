@@ -84588,12 +84588,12 @@ mod tests {
 
     // ---- v166 (card t_cdca60c1): EDO note labels on every surface ----
 
-    /// Floating-roll opener for the label pins: vscroll lands the viewport
-    /// on the C4 neighborhood (lo = 58) for any sane body height.
-    fn v166_open_roll(tag: &str) -> (App, egui::Context) {
-        let mut app = headless_app(tag);
-        let ctx = egui::Context::default();
-        app.piano_roll = Some(Box::new(PianoRoll {
+    /// The v166 roll rig — v166_open_roll's body extracted so a pin can
+    /// (re)open the roll WITHOUT booting a fresh app (v336's unbind pin
+    /// closes it for the Settings phase — a floating window over panel
+    /// rows eats the clicks — and reopens it for the paint assertion).
+    fn v166_roll_rig() -> PianoRoll {
+        PianoRoll {
             pat: Pattern::new(120),
             px_per_beat: 90.0,
             row_h: 11.0,
@@ -84616,7 +84616,15 @@ mod tests {
             nb_pts: Vec::new(),
             menu_anchor: None,
             start_tick: 0,
-        }));
+        }
+    }
+
+    /// Floating-roll opener for the label pins: vscroll lands the viewport
+    /// on the C4 neighborhood (lo = 58) for any sane body height.
+    fn v166_open_roll(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        app.piano_roll = Some(Box::new(v166_roll_rig()));
         frame(&mut app, &ctx, vec![]);
         (app, ctx)
     }
@@ -85937,7 +85945,14 @@ mod tests {
         assert!(app.status.contains("1 skipped") && app.status.contains("broken"),
             "status echo names the skip: {}", app.status);
         assert!(app.edo_pack_note.contains("rejected"), "scan note: {}", app.edo_pack_note);
-        assert!(crate::tune::packs().is_empty(), "rejected font never reaches the registry");
+        // v336: the boot seed puts the BUNDLED pack on disk, so the
+        // rescan legitimately loads it beside the rejected fixture — the
+        // contract is that the REJECTED font never reaches the registry
+        // (the bundled one does).
+        assert!(
+            crate::tune::packs().iter().all(|p| p.name != "broken"),
+            "rejected font never reaches the registry"
+        );
         // A binding that names the broken pack degrades to defaults.
         crate::tune::set_pack_bindings([(24u32, "broken".to_string())].into_iter().collect());
         assert!(crate::tune::label(24, 60, 61).pack.is_none());
@@ -86138,6 +86153,14 @@ mod tests {
             items.iter().any(|(t, _)| t == "\u{e282}"),
             "bound by default: the glyph paints"
         );
+        // The roll window COVERS the settings panel (the v50 trap: a
+        // floating window over panel rows eats the clicks — the first
+        // draft's anchor click landed on the roll and PLACED a note
+        // there, and a park drag cannot clear a near-full-screen
+        // window: egui clamps it back). Close it for the Settings
+        // phase; the post-unbind assertion reopens the rig.
+        app.piano_roll = None;
+        frame(&mut app, &ctx, vec![]);
         // Unbind through the real widget: Settings ▸ Tuning ▸ combo ▸ "(default)".
         app.show_settings = true;
         app.sett_filter = "tuning".into();
@@ -86160,8 +86183,8 @@ mod tests {
             "{}",
             app.status
         );
-        // The roll is back to v166 text.
-        app.show_settings = false;
+        // The roll is back to v166 text (reopened rig, real widget paint).
+        app.piano_roll = Some(Box::new(v166_roll_rig()));
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         let items = v166_text_colors(&mut app, &ctx);
