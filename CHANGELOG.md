@@ -649,6 +649,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **LINE-mode spectrum trace: batched renderer.** With every MASTER OUT
+  analysis tool engaged (peak hold + hold-click readout + LINE draw
+  mode) the display cadence degraded — the LINE trace redrew its curve
+  as one shape per display cell (2046 per frame, a third when peak hold
+  rides), each tessellated separately on the software-GL path. Each
+  curve is now ONE batched mesh with identical geometry (knots still
+  ride the uniform cell grid, the curve passes through the cell
+  centres, same colours and stroke widths) at a fraction of the
+  per-frame cost; the all-tools median display gap is back inside the
+  no-tools band.
 - **Settings version footer now shows the truth.** The footer previously
   rendered three version-ish numbers at once — the public version
   (`v0.24.0`), a build stamp based at the wrong release (`v0.8.0-…`), and a
