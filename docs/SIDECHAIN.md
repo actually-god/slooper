@@ -242,8 +242,8 @@ plugins without a SC input behave exactly as before (no bus, no key).
 
 ## Mixer integration
 
-* v204 (MIX-SC-2) moved sidechain INTO the mixer: the mixer strip / MIX
-  page column (F9) carries an **`SC`** row under `Route` opening a popup
+* v204 (MIX-SC-2) moved sidechain INTO the mixer: the mixer strip /
+  column-layout channel (F9) carries an **`SC`** row under `Route` opening a popup
   in the shared click-toggle language (plain click toggles a source
   track, Shift+click extends a run, `none` clears; self excluded). The
   badge reads `SC<n>` (n track-level keys) or `SC+` (only per-effect
@@ -261,7 +261,7 @@ plugins without a SC input behave exactly as before (no bus, no key).
   THIS effect listens to (empty = the track's `SC` row; a pick flips the
   slot to its exclusive list; `track row` resets). Echo:
   `sc "<effect>" listens to track n on/off`.
-* The MIX page (F9) sender-side **send rows** (v99: `send` level +
+* The mixer column layout's sender-side **send rows** (v99: `send` level +
   `s-pan`) are REMOVED by v260 — they were the last sender-side surface,
   and the listen-only model (above) retires them together with the
   engine's per-sender trim. Columns now carry only the consumer-side
