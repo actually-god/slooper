@@ -190,7 +190,7 @@ them keeps the built-in.
 | `layout.scale_interactables` | bool | `false` | the FIXED-INTERACTABLES opt-in (v327, card t_ef7c20a4) |
 
 The v327 law: every mixer control keeps a CONSTANT size at a CONSTANT
-position — resizing a track (or the mixer dock / mix page) grows only the
+position — resizing a track (or the mixer dock / column view) grows only the
 blank space below/after the controls, never a button, slider or chip.
 `false` — the built-in AND the bundled `minimal` theme — is that law.
 `true` restores the pre-v327 proportional law: strip rows, mix-page faders
