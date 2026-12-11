@@ -494,7 +494,7 @@ fn element_needs_vm(e: &Element) -> bool {
             }
         }
     }
-    e.prims.iter().any(|p| prim_needs_vm(p))
+    e.prims.iter().any(prim_needs_vm)
 }
 
 fn ex_needs_vm(ex: &expr::Ex) -> bool {
@@ -511,15 +511,15 @@ fn prim_needs_vm(p: &Prim) -> bool {
     match p {
         Prim::Rect { x, y, w, h, fill, stroke, .. } => {
             [x, y, w, h, fill].iter().any(|e| ex_needs_vm(e))
-                || stroke.as_ref().is_some_and(|s| ex_needs_vm(s))
+                || stroke.as_ref().is_some_and(ex_needs_vm)
         }
         Prim::Line { x0, y0, x1, y1, color, .. } => {
             [x0, y0, x1, y1, color].iter().any(|e| ex_needs_vm(e))
         }
         Prim::Circle { cx, cy, r, fill, stroke, .. } => {
             [cx, cy, r].iter().any(|e| ex_needs_vm(e))
-                || fill.as_ref().is_some_and(|s| ex_needs_vm(s))
-                || stroke.as_ref().is_some_and(|s| ex_needs_vm(s))
+                || fill.as_ref().is_some_and(ex_needs_vm)
+                || stroke.as_ref().is_some_and(ex_needs_vm)
         }
         Prim::Arc { cx, cy, r, color, .. } => [cx, cy, r, color].iter().any(|e| ex_needs_vm(e)),
         Prim::Bezier { x0, y0, cx0, cy0, cx1, cy1, x1, y1, color, .. } => {
@@ -1155,7 +1155,7 @@ fn resolve_skins_block(file: &str, m: &jsonc::Member, diags: &mut Vec<Diag>) -> 
 fn skin_needs_vm(s: &Skin) -> bool {
     match &s.chrome {
         Some(Chrome::Vector { fill, stroke, .. }) => {
-            ex_needs_vm(fill) || stroke.as_ref().is_some_and(|st| ex_needs_vm(st))
+            ex_needs_vm(fill) || stroke.as_ref().is_some_and(ex_needs_vm)
         }
         _ => false,
     }
@@ -2014,7 +2014,7 @@ fn paint_prim(
         }
         Prim::Circle { cx, cy, r, fill, stroke_w, stroke } => {
             let (Ok(x), Ok(y), Ok(rr)) = (n(cx), n(cy), n(r)) else { return false };
-            if !(rr > 0.0) || !x.is_finite() || !y.is_finite() {
+            if rr <= 0.0 || !rr.is_finite() || !x.is_finite() || !y.is_finite() {
                 return false;
             }
             let center = Pos2::new(x as f32, y as f32);
@@ -2037,7 +2037,7 @@ fn paint_prim(
         }
         Prim::Arc { cx, cy, r, a0, a1, width, color } => {
             let (Ok(x), Ok(y), Ok(rr), Ok(col)) = (n(cx), n(cy), n(r), c(color)) else { return false };
-            if !(rr > 0.0) || !x.is_finite() || !y.is_finite() {
+            if rr <= 0.0 || !rr.is_finite() || !x.is_finite() || !y.is_finite() {
                 return false;
             }
             let pts = arc_points(Pos2::new(x as f32, y as f32), rr as f32, *a0, *a1);
