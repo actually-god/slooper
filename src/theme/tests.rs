@@ -88,6 +88,715 @@ fn warns(r: &Resolved) -> Vec<String> {
     r.warnings.iter().map(|d| d.msg.clone()).collect()
 }
 
+// ── v331 (THEME-7, card t_943c0c14): the custom-element layer — resolver
+// pins. The paint/frame pins live in ui.rs (they drive real frames). ──────
+
+/// The back-compat identity (card AC / design § 11.6): an ABI-1 file
+/// WITHOUT the new keys resolves byte-identically to the pre-T4 output.
+/// The golden digests were captured from the pre-change tree (the only
+/// resolver change since — the expr parser's additive dotted paths —
+/// cannot touch these files: they contain no dotted `$` references).
+/// The post-change Debug carries the two new `None` fields; the surgery
+/// below strips exactly those, so the comparison is against the OLD
+/// bytes, field for field.
+#[test]
+fn v331_overlay_backcompat_identical() {
+    // sha256 of the PRE-CHANGE resolved Debug output.
+    fn sha256(s: &str) -> [u8; 32] {
+        // A tiny, dependency-free SHA-256 keeps the pin hermetic.
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let mut msg = s.as_bytes().to_vec();
+        let bit_len = (msg.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ (!e & g);
+                let t1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+            h[5] = h[5].wrapping_add(f);
+            h[6] = h[6].wrapping_add(g);
+            h[7] = h[7].wrapping_add(hh);
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+    fn hex(b: [u8; 32]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+    let golden = [
+        // minimal RE-CAPTURED post-v330-merge (law 10 retarget): the ONLY
+        // delta vs the pre-T4 capture is v330's `tint.track_alpha` token
+        // (card t_61687f01 — the bundled minimal theme supplies 0.05, its
+        // own pin v330_minimal_theme_supplies_the_wash owns that contract).
+        // Differential proof of T4 neutrality: this pin was GREEN on the
+        // pre-merge v331 tree (quick2 2212/0) and the merge's only resolution
+        // change is v330's token map entry; `hello` (no tint block) still
+        // matches its pre-T4 golden byte-for-byte below.
+        ("minimal", "677b4eea701777a63e8fa74dc9f0e2335b29d7e929e9b0430ce16dbd797016aa"),
+        ("hello", "550b4747c1731021fdfd376c05ce18952c1bd8c4141320c32769bb86e2d7629d"),
+    ];
+    for (id, src) in [
+        ("minimal", crate::theme::BUNDLED[0].1),
+        ("hello", crate::theme::EXAMPLES[0].1),
+    ] {
+        let r = resolve(&format!("{id}.theme.jsonc"), id, src).expect("resolves");
+        // The zero-cost path: no new blocks → nothing resolved there.
+        assert!(r.overlay.is_none(), "{id}: overlay must be absent");
+        assert!(r.skins.is_none(), "{id}: skins must be absent");
+        // The byte identity: strip exactly the two new None fields, then
+        // compare the digest against the pre-change capture.
+        let dbg = format!("{r:?}");
+        let mut stripped = dbg
+            .strip_suffix(", overlay: None, skins: None }")
+            .unwrap_or_else(|| panic!("{id}: unexpected Debug tail: {}", &dbg[dbg.len().saturating_sub(80)..]))
+            .to_string();
+        // The pre-change Debug tail was " }" (space before the brace).
+        stripped.push(' ');
+        stripped.push('}');
+        let got = hex(sha256(&stripped));
+        let want = golden.iter().find(|(g, _)| *g == id).unwrap().1;
+        assert_eq!(got, want, "{id}: resolved output drifted from the pre-T4 golden");
+    }
+}
+
+/// A minimal valid overlay+skins theme resolves warning-free; the schema
+/// contract file and the bundled themes still resolve warning-free with
+/// the new TOP_KEYS in place (v302 AC4 re-check).
+#[test]
+fn v331_overlay_keys_resolve() {
+    let src = r##"{
+      "slooper-theme": 1,
+      "overlay": {
+        "elements": [
+          { "id": "cheek", "layer": "surface",
+            "anchors": [ { "surface": "mixer.column", "track": 0, "point": "left" } ],
+            "primitives": [
+              { "kind": "rect", "x": "=$a[0].x - 3", "y": "=$a[0].y",
+                "w": 3, "h": "=$a[0].y", "fill": "#8a6a4a" }
+            ] }
+        ]
+      },
+      "skins": {
+        "fader": { "chrome": { "fill": "#171310", "radius": 2 },
+                   "indicator": "cap" }
+      }
+    }"##;
+    let r = ok(src);
+    assert!(r.warnings.is_empty(), "warnings: {:?}", warns(&r));
+    let doc = r.overlay.expect("overlay resolved");
+    assert_eq!(doc.elements.len(), 1);
+    assert_eq!(doc.elements[0].id, "cheek");
+    assert!(!doc.needs_vm, "no $vm binding → no snapshot needed");
+    let skins = r.skins.expect("skins resolved");
+    assert!(skins.fader.is_some());
+    assert!(!skins.needs_vm);
+    // The contract file + bundled themes still resolve warning-free.
+    let schema = resolve("theme_schema.jsonc", "schema", SCHEMA_SRC).expect("schema resolves");
+    assert!(schema.warnings.is_empty(), "schema warnings: {:?}", warns(&schema));
+    for e in bundled_entries() {
+        if let Some(t) = e.theme {
+            assert!(
+                t.warnings.is_empty(),
+                "bundled {} warnings: {:?}",
+                e.id,
+                warns(&t)
+            );
+        }
+    }
+}
+
+/// Row 16 (exact texts): element / per-element primitive / total primitive
+/// budget violations reject the overlay BLOCK (tokens+skins survive).
+#[test]
+fn v331_overlay_budget_caps() {
+    use crate::theme::overlay::{MAX_BIND_NODES, MAX_ELEMENTS, MAX_PRIMS_PER_ELEMENT, MAX_PRIMS_TOTAL};
+    let el = |i: usize| {
+        format!(
+            r##"{{ "id": "e{i}", "layer": "surface",
+                 "anchors": [ {{ "surface": "mixer.head", "track": 0 }} ],
+                 "primitives": [ {{ "kind": "circle", "cx": 1, "cy": 2, "r": 3, "fill": "#fff" }} ] }}"##
+        )
+    };
+    // 256 elements: OK.
+    let at_cap: Vec<String> = (0..MAX_ELEMENTS).map(el).collect();
+    let src = format!(
+        r#"{{"slooper-theme":1,"overlay":{{"elements":[{}]}}}}"#,
+        at_cap.join(",")
+    );
+    let r = ok(&src);
+    assert!(r.warnings.is_empty(), "at cap: {:?}", warns(&r));
+    assert_eq!(r.overlay.as_ref().unwrap().elements.len(), MAX_ELEMENTS);
+    // 257 elements: BLOCK rejected, exact text, tokens+skins survive.
+    let over: Vec<String> = (0..=MAX_ELEMENTS).map(el).collect();
+    let src = format!(
+        r##"{{"slooper-theme":1,"chrome":{{"accent":"#8fb8ff"}},"skins":{{"led":{{"indicator":"cap"}}}},"overlay":{{"elements":[{}]}}}}"##,
+        over.join(",")
+    );
+    let r = ok(&src);
+    assert!(r.overlay.is_none(), "the block must die");
+    assert!(r.chrome.contains_key("chrome.accent"), "tokens survive");
+    assert!(r.skins.as_ref().unwrap().led.is_some(), "skins survive");
+    assert!(
+        warns(&r)
+            .iter()
+            .any(|m| m == &format!("overlay budget exceeded: 257 > {MAX_ELEMENTS} elements")),
+        "exact row-16 text: {:?}",
+        warns(&r)
+    );
+    // 65 primitives in ONE element: block rejected.
+    let prims: Vec<String> = (0..=MAX_PRIMS_PER_ELEMENT)
+        .map(|i| format!(r##"{{ "kind": "circle", "cx": {i}, "cy": 2, "r": 3, "fill": "#fff" }}"##))
+        .collect();
+    let src = format!(
+        r#"{{"slooper-theme":1,"overlay":{{"elements":[{{"id":"big","layer":"surface","anchors":[{{"surface":"mixer.head","track":0}}],"primitives":[{}]}}]}}}}"#,
+        prims.join(",")
+    );
+    let r = ok(&src);
+    assert!(r.overlay.is_none(), "per-element cap kills the block");
+    assert!(
+        warns(&r).iter().any(|m| m.contains(&format!(
+            "overlay budget exceeded: 65 > {MAX_PRIMS_PER_ELEMENT} primitives"
+        ))),
+        "{:?}",
+        warns(&r)
+    );
+    // Total-primitive budget (1025 across elements): block rejected.
+    let mut els = Vec::new();
+    let mut total = 0;
+    while total <= MAX_PRIMS_TOTAL {
+        let take = (MAX_PRIMS_PER_ELEMENT).min(MAX_PRIMS_TOTAL + 1 - total);
+        let prims: Vec<String> = (0..take)
+            .map(|i| format!(r##"{{ "kind": "circle", "cx": {i}, "cy": 2, "r": 3, "fill": "#fff" }}"##))
+            .collect();
+        els.push(format!(
+            r#"{{"id":"t{}","layer":"surface","anchors":[{{"surface":"mixer.head","track":0}}],"primitives":[{}]}}"#,
+            els.len(),
+            prims.join(",")
+        ));
+        total += take;
+    }
+    let src = format!(
+        r#"{{"slooper-theme":1,"overlay":{{"elements":[{}]}}}}"#,
+        els.join(",")
+    );
+    let r = ok(&src);
+    assert!(r.overlay.is_none(), "total cap kills the block");
+    assert!(
+        warns(&r)
+            .iter()
+            .any(|m| m.contains(&format!("overlay budget exceeded: {total} > {MAX_PRIMS_TOTAL} primitives"))),
+        "total={total}: {:?}",
+        warns(&r)
+    );
+    // Binding node budget (row 16 shape): a binding over 256 nodes kills
+    // the block.
+    let big = "1+".repeat(MAX_BIND_NODES + 2);
+    let src = format!(
+        r##"{{"slooper-theme":1,"overlay":{{"elements":[{{"id":"b","layer":"surface","anchors":[{{"surface":"mixer.head","track":0}}],"primitives":[{{"kind":"circle","cx":"={big}1","cy":2,"r":3,"fill":"#fff"}}]}}]}}}}"##
+    );
+    let r = ok(&src);
+    assert!(r.overlay.is_none(), "binding budget kills the block");
+    assert!(
+        warns(&r).iter().any(|m| m.contains("overlay budget exceeded")),
+        "{:?}",
+        warns(&r)
+    );
+}
+
+/// Row 17 (exact text): an unknown anchor surface drops the element; the
+/// block and the other elements survive.
+#[test]
+fn v331_overlay_unknown_anchor_dropped() {
+    let src = r##"{
+      "slooper-theme": 1,
+      "overlay": { "elements": [
+        { "id": "c1", "layer": "canvas",
+          "anchors": [ { "surface": "mixer.colun", "track": 0 } ],
+          "primitives": [ { "kind": "circle", "cx": 1, "cy": 2, "r": 3, "fill": "#fff" } ] },
+        { "id": "ok", "layer": "canvas",
+          "anchors": [ { "surface": "mixer.head", "track": 0 } ],
+          "primitives": [ { "kind": "circle", "cx": 1, "cy": 2, "r": 3, "fill": "#fff" } ] }
+      ] }
+    }"##;
+    let r = ok(src);
+    let w = warns(&r);
+    let doc = r.overlay.expect("block survives");
+    assert_eq!(doc.elements.len(), 1, "only the good element stays");
+    assert_eq!(doc.elements[0].id, "ok");
+    assert!(
+        w.iter().any(|m| m
+            == r#"overlay element "c1": unknown anchor "mixer.colun""#),
+        "exact row-17 text: {:?}",
+        w
+    );
+}
+
+/// Row 19 (exact text): an anchor on a PROTECTED surface is rejected —
+/// including by NAME (topbar.status is protected but not in the anchor
+/// registry; the protection check runs first).
+#[test]
+fn v331_overlay_protected_anchor_rejected() {
+    let src = r##"{
+      "slooper-theme": 1,
+      "overlay": { "elements": [
+        { "id": "p", "layer": "canvas",
+          "anchors": [ { "surface": "topbar.status", "track": 0 } ],
+          "primitives": [ { "kind": "circle", "cx": 1, "cy": 2, "r": 3, "fill": "#fff" } ] }
+      ] }
+    }"##;
+    let r = ok(src);
+    let w = warns(&r);
+    let doc = r.overlay.expect("block survives");
+    assert!(doc.elements.is_empty(), "the protected anchor drops the element");
+    assert!(
+        w.iter().any(|m| m
+            == r#"overlay anchored to protected surface "topbar.status""#),
+        "exact row-19 text: {:?}",
+        w
+    );
+    // mixer.master is protected too.
+    let r2 = ok(&src.replace("topbar.status", "mixer.master"));
+    assert!(
+        warns(&r2).iter().any(|m| m.contains("protected surface \"mixer.master\"")),
+        "{:?}",
+        warns(&r2)
+    );
+}
+
+/// Hostile inputs never panic and never smuggle non-finite geometry:
+/// the expression language's finite guards + the resolver's rejections
+/// are the defense (card AC3).
+#[test]
+fn v331_overlay_hostile_never_panics() {
+    // Non-finite geometry via expressions: 0/0 is NaN and 1/0 is inf —
+    // both PARSE (a malformed binding would only drop the element) and
+    // the finite guard rejects them at PAINT time, so no shape ever sees
+    // a non-finite coordinate.
+    let src = r##"{
+      "slooper-theme": 1,
+      "overlay": { "elements": [
+        { "id": "inf", "layer": "surface",
+          "anchors": [ { "surface": "mixer.head", "track": 0 } ],
+          "primitives": [ { "kind": "circle", "cx": "=0/0", "cy": 2, "r": 3, "fill": "#fff" } ] },
+        { "id": "div0", "layer": "surface",
+          "anchors": [ { "surface": "mixer.head", "track": 0 } ],
+          "primitives": [ { "kind": "line", "x0": "=1/0", "y0": 0, "x1": 5, "y1": 5, "color": "#fff" } ] }
+      ] }
+    }"##;
+    let r = ok(src);
+    let doc = r.overlay.expect("the block itself is fine");
+    assert_eq!(doc.elements.len(), 2, "resolve keeps them; the finite guard fires at PAINT time");
+    // A 10⁶-primitive block: the file-size cap is the first defense; a
+    // compact 1025-primitive block trips the total budget (row 16).
+    let mut huge = String::from(r#"{"slooper-theme":1,"overlay":{"elements":[{"id":"h","layer":"surface","anchors":[{"surface":"mixer.head","track":0}],"primitives":["#);
+    for i in 0..1025 {
+        if i > 0 {
+            huge.push(',');
+        }
+        huge.push_str(&format!(r##"{{"kind":"circle","cx":{i},"cy":1,"r":1,"fill":"#fff"}}"##));
+    }
+    huge.push_str("]}]}}");
+    let r2 = ok(&huge);
+    assert!(r2.overlay.is_none(), "the total cap catches the compact hostile block");
+    assert!(
+        warns(&r2).iter().any(|m| m.contains("overlay budget exceeded")),
+        "{:?}",
+        warns(&r2)
+    );
+    // Garbage truncations of an overlay-bearing theme never panic.
+    let base = r##"{
+      "slooper-theme": 1,
+      "overlay": { "elements": [ { "id": "g", "layer": "canvas",
+        "anchors": [ { "surface": "mixer.head", "track": 0 } ],
+        "primitives": [ { "kind": "bezier", "x0": 0, "y0": 0, "cx0": "=1", "cy0": 2,
+                          "cx1": 3, "cy1": "=4", "x1": 5, "y1": 6, "color": "#fff" } ] } ] },
+      "skins": { "fader": { "chrome": { "fill": "=ensure_contrast(#111, #222, 3.0)" }, "indicator": "cap" } }
+    }"##;
+    for (i, _) in base.char_indices().step_by(23) {
+        let _ = resolve("g.theme.jsonc", "g", &base[..i]);
+    }
+    let _ = resolve("g.theme.jsonc", "g", r##"{ "slooper-theme": 1, "overlay": 42 }"##);
+    let _ = resolve("g.theme.jsonc", "g", r##"{ "slooper-theme": 1, "overlay": { "elements": {} } }"##);
+    let _ = resolve("g.theme.jsonc", "g", r##"{ "slooper-theme": 1, "skins": [] }"##);
+    let _ = resolve("g.theme.jsonc", "g", r##"{ "slooper-theme": 1, "skins": { "fader": 7 } }"##);
+}
+
+/// Row 20 name rules at resolve time: traversal, uppercase, extensionless
+/// and over-long names are rejected; a legal name resolves (existence /
+/// size / decode are paint-time concerns).
+#[test]
+fn v331_overlay_image_rules() {
+    for bad in ["../evil.png", "A.PNG", "no_ext", &"x".repeat(61), "weird name.png", "..png"] {
+        let src = format!(
+            r#"{{"slooper-theme":1,"overlay":{{"elements":[{{"id":"img","layer":"surface","anchors":[{{"surface":"mixer.column","track":0}}],"primitives":[{{"kind":"image","x":0,"y":0,"w":10,"h":10,"src":"{bad}"}}]}}]}}}}"#
+        );
+        let r = ok(&src);
+        let w = warns(&r);
+        let doc = r.overlay.expect("block survives");
+        assert!(doc.elements.is_empty(), "\"{bad}\" must be rejected");
+        assert!(
+            w.iter().any(|m| m.contains("not a valid asset name")),
+            "\"{bad}\": {:?}",
+            w
+        );
+    }
+    let src = r##"{
+      "slooper-theme": 1,
+      "overlay": { "elements": [ { "id": "img", "layer": "surface",
+        "anchors": [ { "surface": "mixer.column", "track": 0 } ],
+        "primitives": [ { "kind": "image", "x": 0, "y": 0, "w": 10, "h": 10,
+                          "src": "wood_2.png", "fit": "tile" } ] } ] }
+    }"##;
+    let r = ok(src);
+    assert!(r.overlay.as_ref().unwrap().elements.len() == 1, "a legal name resolves");
+    assert!(r.warnings.is_empty(), "{:?}", warns(&r));
+}
+
+/// Row 21 (exact text): a literal text color below the 3:1 floor is
+/// rejected against the theme's FINAL resolved surfaces.
+#[test]
+fn v331_overlay_text_floor() {
+    // Dark-gray text on the built-in dark panel: below the floor.
+    let src = r##"{
+      "slooper-theme": 1,
+      "overlay": { "elements": [ { "id": "t", "layer": "surface",
+        "anchors": [ { "surface": "mixer.head", "track": 0 } ],
+        "primitives": [ { "kind": "text", "x": 0, "y": 0, "text": "hi",
+                          "color": "#3a3a3a" } ] } ] }
+    }"##;
+    let r = ok(src);
+    let w = warns(&r);
+    let doc = r.overlay.expect("block survives");
+    assert!(doc.elements.is_empty(), "the sub-floor text drops the element");
+    assert!(
+        w.iter().any(|m| m.starts_with("overlay text ratio") && m.contains("< 3.00")),
+        "exact row-21 text: {:?}",
+        w
+    );
+    // Readable text passes; a BOUND color is the author's job (they use
+    // ensure_contrast inside the binding — the resolve floor only binds
+    // literals, documented in § 11.5).
+    let src2 = src.replace("\"#3a3a3a\"", "\"#e8e8e8\"");
+    let r2 = ok(&src2);
+    assert_eq!(r2.overlay.unwrap().elements.len(), 1);
+    let src3 = src.replace("\"color\": \"#3a3a3a\"", "\"color\": \"=ensure_contrast(#3a3a3a, #1c1d21, 3.0)\"");
+    let r3 = ok(&src3);
+    assert_eq!(r3.overlay.unwrap().elements.len(), 1, "a bound color passes the resolve floor");
+}
+
+/// The skins block validation: unknown kinds warn+ignore (the unchanged
+/// policy); hide_base_indicator needs an indicator AND a chrome.
+#[test]
+fn v331_skin_schema_validation() {
+    let src = r##"{
+      "slooper-theme": 1,
+      "skins": {
+        "fader": { "chrome": { "fill": "#171310" }, "indicator": "cap", "hide_base_indicator": true },
+        "knob":  { "indicator": "pointer" },
+        "nope":  { "indicator": "cap" }
+      }
+    }"##;
+    let r = ok(src);
+    let w = warns(&r);
+    let doc = r.skins.expect("skins resolved");
+    assert!(doc.fader.is_some() && doc.knob.is_some());
+    assert!(doc.fader.as_ref().unwrap().hide_base_indicator);
+    assert!(
+        w.iter().any(|m| m.contains("unknown skin \"nope\"")),
+        "{:?}",
+        w
+    );
+    // hide without an indicator → rejected (nothing to ride).
+    let r2 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"hide_base_indicator":true},"knob":{"indicator":"pointer"}}}"##);
+    assert!(r2.skins.as_ref().unwrap().fader.is_none(), "hide without indicator drops the skin");
+    assert!(warns(&r2).iter().any(|m| m.contains("hide_base_indicator needs an indicator")), "{:?}", warns(&r2));
+    // hide without a chrome → rejected (nothing could hide the base).
+    let r3 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"indicator":"cap","hide_base_indicator":true},"knob":{"indicator":"pointer"}}}"##);
+    assert!(r3.skins.as_ref().unwrap().fader.is_none());
+    assert!(warns(&r3).iter().any(|m| m.contains("needs a chrome")), "{:?}", warns(&r3));
+    // A non-bool hide value warns (the validate-fall-back contract).
+    let r4 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":"yes"},"knob":{"indicator":"pointer"}}}"##);
+    assert!(r4.skins.as_ref().unwrap().fader.is_none());
+    assert!(warns(&r4).iter().any(|m| m.contains("expects a boolean")), "{:?}", warns(&r4));
+}
+
+/// The VM edge builder (pure): SC masks → Sc edges, master routing →
+/// Master edges, the 512 cap truncates with a flag (never silent).
+#[test]
+fn v331_vm_edges_follow_engine() {
+    use crate::theme::overlay::*;
+    let n = 4;
+    let sc = [1u128 << 2, 0, 1u128 << 0 | 1u128 << 1, 0]; // t0←2, t2←{0,1}
+    let routes = [0u128; 4];
+    let route_master = [true, false, true, false];
+    let colors = [[0u8; 4]; 4];
+    let flags = [0u8; 4];
+    let norms = [(0f32, 0f32, 0f32); 4];
+    let rects = [TrackRects::default(); 4];
+    let input = VmInput {
+        n_tracks: n,
+        colors: &colors,
+        flags: &flags,
+        norms: &norms,
+        rects: &rects,
+        sc: &sc,
+        routes: &routes,
+        route_master: &route_master,
+        master: VmMaster::default(),
+    };
+    let (edges, truncated) = build_edges(&input, n);
+    assert!(!truncated);
+    let sc_edges: Vec<_> = edges.iter().filter(|e| e.kind == EDGE_KIND_SC).collect();
+    assert_eq!(sc_edges.len(), 3, "three SC bits across the masks: {edges:?}");
+    assert!(sc_edges.iter().any(|e| e.src == 2 && e.dst == 0));
+    assert!(sc_edges.iter().any(|e| e.src == 0 && e.dst == 2));
+    assert!(sc_edges.iter().any(|e| e.src == 1 && e.dst == 2));
+    let master_edges: Vec<_> = edges.iter().filter(|e| e.kind == EDGE_KIND_MASTER).collect();
+    assert_eq!(master_edges.len(), 2, "two master-routed tracks: {edges:?}");
+    assert!(master_edges.iter().all(|e| e.dst == EDGE_MASTER));
+    // The cap: 512 edges max, truncation flagged.
+    let big_n = crate::audio::MAX_LOOPS;
+    let sc_big: Vec<u128> = (0..big_n).map(|t| {
+        let mut m = 0u128;
+        for b in 0..64 {
+            if (t + b) % 3 == 0 {
+                m |= 1u128 << b;
+            }
+        }
+        m
+    })
+    .collect();
+    let routes_big = vec![0u128; big_n];
+    let rm_big = vec![false; big_n];
+    let colors_big = vec![[0u8; 4]; big_n];
+    let flags_big = vec![0u8; big_n];
+    let norms_big = vec![(0f32, 0f32, 0f32); big_n];
+    let rects_big = vec![TrackRects::default(); big_n];
+    let input = VmInput {
+        n_tracks: big_n,
+        colors: &colors_big,
+        flags: &flags_big,
+        norms: &norms_big,
+        rects: &rects_big,
+        sc: &sc_big,
+        routes: &routes_big,
+        route_master: &rm_big,
+        master: VmMaster::default(),
+    };
+    let (edges, truncated) = build_edges(&input, big_n);
+    assert_eq!(edges.len(), MAX_EDGES, "the edge list is capped");
+    assert!(truncated, "truncation is flagged, never silent");
+}
+
+/// The needs_vm flags gate the once-per-frame snapshot (card AC2): only
+/// `$vm.*` bindings ask for it.
+#[test]
+fn v331_overlay_needs_vm_flags() {
+    let static_el = r##"{
+      "slooper-theme": 1,
+      "overlay": { "elements": [ { "id": "s", "layer": "surface",
+        "anchors": [ { "surface": "mixer.head", "track": 0 } ],
+        "primitives": [ { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y", "r": 3, "fill": "#fff" } ] } ] }
+    }"##;
+    let r = ok(static_el);
+    assert!(!r.overlay.unwrap().needs_vm, "anchor-relative geometry needs no snapshot");
+    let vm_el = r##"{
+      "slooper-theme": 1,
+      "overlay": { "elements": [ { "id": "v", "layer": "canvas", "for": "edges",
+        "anchors": [ { "surface": "mixer.head", "track": "=$src" },
+                     { "surface": "mixer.head", "track": "=$dst" } ],
+        "primitives": [ { "kind": "bezier", "x0": "=$a[0].x", "y0": "=$a[0].y",
+                          "cx0": "=($a[0].x + $a[1].x) / 2", "cy0": "=($a[0].y + $a[1].y) / 2 + 40",
+                          "cx1": "=($a[0].x + $a[1].x) / 2", "cy1": "=($a[0].y + $a[1].y) / 2 + 40",
+                          "x1": "=$a[1].x", "y1": "=$a[1].y",
+                          "color": "=mix(#d8b06a, #8a6a4a, $vm.master.level)" } ] } ] }
+    }"##;
+    let r = ok(vm_el);
+    let doc = r.overlay.expect("resolves");
+    assert!(doc.needs_vm, "a $vm binding asks for the snapshot");
+    assert_eq!(doc.elements[0].per, crate::theme::overlay::Per::Edges);
+    // The skins block: a $vm-bound chrome color asks for it too.
+    let r2 = ok(r##"{"slooper-theme":1,"skins":{"led":{"chrome":{"fill":"=mix(#333, #e57a7a, $vm.track[0].rec_arm ? 1 : 0)"}}}}"##);
+    // (no ternary in the language — the mix-with-bool form is invalid;
+    // a plain $vm reference is the tested shape:)
+    let r3 = ok(r##"{"slooper-theme":1,"skins":{"led":{"chrome":{"fill":"=$vm.track[0].color"}}}}"##);
+    assert!(r3.skins.unwrap().needs_vm, "a $vm-bound skin color asks for the snapshot");
+    let _ = r2;
+}
+
+/// AC5 tripwire: the overlay pass stays under the STATED per-frame budget
+/// (FRAME_BUDGET_MS) at the max load — 64 tracks, the full element budget
+/// (256 elements × 4 prims = 1024 prims, the total cap), every element
+/// anchored to a real recorded rect. The synthetic doc bypasses the
+/// resolver on purpose: this measures PAINT cost, not validation.
+#[test]
+fn v331_overlay_frame_budget() {
+    use crate::theme::overlay::*;
+    let n = crate::audio::MAX_LOOPS;
+    let mut els = Vec::new();
+    for e in 0..MAX_ELEMENTS {
+        let t = (e % n) as u16;
+        els.push(Element {
+            id: format!("e{e}"),
+            layer: Layer::Canvas,
+            per: Per::Once,
+            when: None,
+            anchors: vec![Anchor {
+                surface: "mixer.head",
+                track: Some(AnchorTrack::Lit(t)),
+                point: Point::Center,
+                offset: (0.0, 0.0),
+            }],
+            prims: (0..4)
+                .map(|k| Prim::Circle {
+                    cx: expr::Ex::Num(1.0 + k as f64),
+                    cy: expr::Ex::Num(2.0),
+                    r: expr::Ex::Num(3.0),
+                    fill: Some(expr::Ex::Color([255, 0, 0, 255])),
+                    stroke_w: 0.0,
+                    stroke: None,
+                })
+                .collect(),
+        });
+    }
+    let doc = OverlayDoc {
+        elements: els,
+        needs_vm: false,
+    };
+    // 64 tracks of recorded rects (the head vecs carry real geometry).
+    let rects: Vec<TrackRects> = (0..n)
+        .map(|t| TrackRects {
+            head: egui::Rect::from_min_size(
+                egui::pos2(8.0 + t as f32 * 40.0, 100.0),
+                egui::vec2(36.0, 80.0),
+            ),
+            ..Default::default()
+        })
+        .collect();
+    let heads: Vec<egui::Rect> = rects.iter().map(|r| r.head).collect();
+    let empty: Vec<egui::Rect> = vec![egui::Rect::NOTHING; n];
+    let vm = OverlayVm {
+        tracks: vec![VmTrack::default(); n],
+        edges: Vec::new(),
+        params: Vec::new(),
+        master: VmMaster::default(),
+        gen: 0,
+    };
+    let ctx = egui::Context::default();
+    let geom = AnchorGeom {
+        column: &empty,
+        head: &heads,
+        fader: &empty,
+        gain: &empty,
+        pan: &empty,
+        strip: &empty,
+        master_meter: egui::Rect::NOTHING,
+        master_fader: egui::Rect::NOTHING,
+        params: &[],
+    };
+    let frame = OverlayFrame {
+        ctx: &ctx,
+        doc: &doc,
+        vm: &vm,
+        geom,
+        labels: Some(&[]),
+        protected: &[],
+    };
+    let _ = paint(&frame); // warm
+    let t0 = std::time::Instant::now();
+    for _ in 0..20 {
+        let _ = paint(&frame);
+    }
+    let ms = t0.elapsed().as_secs_f32() * 1000.0 / 20.0;
+    assert!(
+        ms < FRAME_BUDGET_MS,
+        "overlay pass {ms:.3} ms/frame exceeds the {FRAME_BUDGET_MS} ms budget at max load (64 tracks, 1024 prims)"
+    );
+}
+
+/// The diagnostics ride the registry → echo path (the STATUS strip is the
+/// only surface — v323 retired the Settings list).
+#[test]
+fn v331_overlay_diag_echo() {
+    let _dir = ThemesDir::new("echo331");
+    let d = default_dir();
+    std::fs::write(
+        d.join("warn.theme.jsonc"),
+        r##"{
+          "slooper-theme": 1,
+          "overlay": { "elements": [ { "id": "c1", "layer": "canvas",
+            "anchors": [ { "surface": "mixer.colun", "track": 0 } ],
+            "primitives": [ { "kind": "circle", "cx": 1, "cy": 2, "r": 3, "fill": "#fff" } ] } ] }
+        }"##,
+    )
+    .unwrap();
+    let entries = rescan(&d);
+    let e = entries.iter().find(|e| e.id == "warn").expect("discovered");
+    assert!(e.valid, "a dropped element never rejects the theme: {:?}", e.first_error());
+    assert!(!e.diags.is_empty(), "the warning rides the entry");
+    let echo = echo(&entries);
+    assert!(
+        echo.contains("unknown anchor") && echo.contains("warn.theme.jsonc"),
+        "the echo names it: {echo}"
+    );
+}
+
 fn entry_valid(id: &str) -> Entry {
     Entry {
         id: id.into(),
@@ -133,6 +842,8 @@ fn empty_resolved() -> Resolved {
         surfaces: BTreeMap::new(),
         windows: BTreeMap::new(),
         warnings: vec![],
+        overlay: None,
+        skins: None,
     }
 }
 
