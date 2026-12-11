@@ -8,6 +8,20 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Bundled 24-EDO notation pack.** A half-sharp / half-flat font pack
+  ships in the app: `24edo-standard`, a two-glyph subset of the Bravura
+  SMuFL music font (SIL OFL 1.1, renamed per its Reserved Font Name
+  clause) carrying the standardized quarter-tone accidentals — a slashed
+  sharp for the step 50 cents above an anchor, a reversed flat for the
+  step 50 cents below one. At 24-EDO the pack is bound by default: the
+  piano-roll rows and sampler key map paint the glyph beside the anchor
+  name for intermediate steps, every other EDO is untouched, and picking
+  "(default)" in Settings ▸ Tuning unbinds it — an explicit choice that
+  sticks. The pack is re-seeded into the data folder when missing but a
+  pack you placed there yourself under the same name is never touched;
+  bring your own packs as before (font + optional `pack.toml` under
+  `edo-fonts/<name>/`). The font's full OFL license text ships inside the
+  pack folder and in every release artifact.
 - **Custom UI elements and widget skins from themes.** A theme can now draw
   its own bounded overlay elements — rectangles, lines, circles, arcs,
   béziers, polylines, text and images — anchored to named surfaces (mixer
