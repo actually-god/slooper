@@ -134,6 +134,9 @@ pub const LIVE: &[&str] = &[
     // v184 (card t_ef31d00d): mixer scroll mode — pure UI scoping, the
     // widgets and the wheel law read it every frame, live is correct.
     "mixer_scroll_linked",
+    // v335 (card t_a4c0609e): the mixer window's per-edge view memory —
+    // pure UI scoping; the edge law reads it every frame, live is correct.
+    "mixer_view",
     "show_midi",
     "show_binds",
     "theme",
