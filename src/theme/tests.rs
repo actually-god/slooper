@@ -672,6 +672,96 @@ fn v331_overlay_needs_vm_flags() {
     let _ = r2;
 }
 
+/// AC5 tripwire: the overlay pass stays under the STATED per-frame budget
+/// (FRAME_BUDGET_MS) at the max load — 64 tracks, the full element budget
+/// (256 elements × 4 prims = 1024 prims, the total cap), every element
+/// anchored to a real recorded rect. The synthetic doc bypasses the
+/// resolver on purpose: this measures PAINT cost, not validation.
+#[test]
+fn v331_overlay_frame_budget() {
+    use crate::theme::overlay::*;
+    let n = crate::audio::MAX_LOOPS;
+    let mut els = Vec::new();
+    for e in 0..MAX_ELEMENTS {
+        let t = (e % n) as u16;
+        els.push(Element {
+            id: format!("e{e}"),
+            layer: Layer::Canvas,
+            per: Per::Once,
+            when: None,
+            anchors: vec![Anchor {
+                surface: "mixer.head",
+                track: Some(AnchorTrack::Lit(t)),
+                point: Point::Center,
+                offset: (0.0, 0.0),
+            }],
+            prims: (0..4)
+                .map(|k| Prim::Circle {
+                    cx: expr::Ex::Num(1.0 + k as f64),
+                    cy: expr::Ex::Num(2.0),
+                    r: expr::Ex::Num(3.0),
+                    fill: Some(expr::Ex::Color([255, 0, 0, 255])),
+                    stroke_w: 0.0,
+                    stroke: None,
+                })
+                .collect(),
+        });
+    }
+    let doc = OverlayDoc {
+        elements: els,
+        needs_vm: false,
+    };
+    // 64 tracks of recorded rects (the head vecs carry real geometry).
+    let rects: Vec<TrackRects> = (0..n)
+        .map(|t| TrackRects {
+            head: egui::Rect::from_min_size(
+                egui::pos2(8.0 + t as f32 * 40.0, 100.0),
+                egui::vec2(36.0, 80.0),
+            ),
+            ..Default::default()
+        })
+        .collect();
+    let heads: Vec<egui::Rect> = rects.iter().map(|r| r.head).collect();
+    let empty: Vec<egui::Rect> = vec![egui::Rect::NOTHING; n];
+    let vm = OverlayVm {
+        tracks: vec![VmTrack::default(); n],
+        edges: Vec::new(),
+        params: Vec::new(),
+        master: VmMaster::default(),
+        gen: 0,
+    };
+    let ctx = egui::Context::default();
+    let geom = AnchorGeom {
+        column: &empty,
+        head: &heads,
+        fader: &empty,
+        gain: &empty,
+        pan: &empty,
+        strip: &empty,
+        master_meter: egui::Rect::NOTHING,
+        master_fader: egui::Rect::NOTHING,
+        params: &[],
+    };
+    let frame = OverlayFrame {
+        ctx: &ctx,
+        doc: &doc,
+        vm: &vm,
+        geom,
+        labels: Some(&[]),
+        protected: &[],
+    };
+    let _ = paint(&frame); // warm
+    let t0 = std::time::Instant::now();
+    for _ in 0..20 {
+        let _ = paint(&frame);
+    }
+    let ms = t0.elapsed().as_secs_f32() * 1000.0 / 20.0;
+    assert!(
+        ms < FRAME_BUDGET_MS,
+        "overlay pass {ms:.3} ms/frame exceeds the {FRAME_BUDGET_MS} ms budget at max load (64 tracks, 1024 prims)"
+    );
+}
+
 /// The diagnostics ride the registry → echo path (the STATUS strip is the
 /// only surface — v323 retired the Settings list).
 #[test]
