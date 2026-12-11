@@ -788,9 +788,12 @@ dock deliberately carries no master controls of its own:
 - **spectrum inspect tools** — hold **left click** anywhere on the
   spectrum to read the **frequency** at the cursor and the **current
   level** (dBFS) at that reading, with the **dominant frequency** of the
-  current frame in the panel corner; the **pk** button (beside **reset
-  I**) arms **peak hold** — an amber trace that keeps the loudest
-  reading at every frequency until you toggle it off (which clears it).
+  current frame in the panel corner; the **keep peaks** checkbox on the
+  row above the spectrum (next to the points / line switch) arms
+  **peak hold** — an amber trace that permanently keeps the loudest
+  reading at every frequency (no decay; bar caps in points mode, one
+  curve in line mode) until you untick it, and the **clear** button
+  beside it wipes the held readings **without** turning the mode off;
 
 The window docks (right edge by default), floats, and tabs like every
 other window, and it folds its meter column gracefully when shrunk.
