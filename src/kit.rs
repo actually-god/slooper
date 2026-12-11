@@ -954,6 +954,104 @@ pub(crate) fn dnd_destination_os(painter: &Painter, rect: Rect) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v334 (card t_d06cda58): modifier-key cursor registry — the ONE mapping home.
+//
+// The user ask: "modifier keys which actually do something in the window the
+// user is currently selected change the cursor icon to some alternate, so the
+// user is aware that the functionality is different." This module owns the
+// surface x modifier -> icon mapping (laws 6/7: ONE registry, kit-level);
+// `ui.rs::modifier_cursor_pass` is the ONE arbiter that decides WHEN it may
+// paint (claim check + focus + drag suppression). The full inventory of every
+// modifier-conditioned handler site, the icon justifications, and the
+// exclusions live in the card comment (t_d06cda58); the user-facing table is
+// docs/USAGE.md "Modifier cursors".
+//
+// Icons (egui 0.36 CursorIcon set — no custom glyphs):
+//   ZoomIn     ctrl/cmd+wheel time zoom (arrangement + roll); alt+wheel row
+//              zoom shares it — egui has no axis-specific zoom glyph (the
+//              ZoomIn/ZoomOut pair encodes wheel DIRECTION, unknowable at
+//              hover time). Documented gap, not faked with a resize glyph
+//              (that vocabulary belongs to the law-5 separator family).
+//   AllScroll  shift+wheel horizontal pan/scroll (arrangement, mixer, mix
+//              page) — one "sideways mode" meaning on all three surfaces.
+//   Crosshair  automation-canvas alt (snap bypass = fine placement) — extends
+//              the v38 roll vocabulary (Crosshair = precision placement).
+// ---------------------------------------------------------------------------
+
+/// v334: the surface family a held-modifier hint keys on — the surface under
+/// the pointer (card req 1). Priority (most specific first) is the arbiter's:
+/// PianoRoll -> Automation -> Mixer -> MixPage -> Arrangement.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ModSurface {
+    /// The timeline lane area (grid_vis): ctrl/cmd+wheel = time zoom,
+    /// shift+wheel = horizontal pan. Alt has NO entry here — the snap
+    /// bypass lives on the curve canvas (Automation). The ruler band above
+    /// keeps its own v35 owner cursor (PointingHand / ResizeHorizontal).
+    Arrangement,
+    /// The roll canvas (canvas_rect): ctrl/cmd+wheel = time zoom, alt+wheel
+    /// = row zoom. The v38 hover modes own the grid cursor and keep winning.
+    PianoRoll,
+    /// The docked/floating mixer strip (mix_panel_rect): shift+wheel =
+    /// horizontal scroll (the v184 MIX-SCR-1 law).
+    Mixer,
+    /// The full-window mix page (mix_tab): shift+wheel = horizontal scroll.
+    MixPage,
+    /// The automation curve canvas (auto_canvas_rect): alt = snap bypass
+    /// (freehand placement) — the precision vocabulary.
+    Automation,
+}
+
+/// v334: THE registry — the only home of the surface x modifier -> cursor
+/// mapping. `None` = the modifier does nothing on this surface (the arbiter
+/// then leaves the cursor alone: the negative controls fall out of this).
+/// Mirrors the real handlers' modifier tests: the wheel routers use
+/// `(modifiers.command || modifiers.ctrl)` (ui.rs 26136/16056), the mix laws
+/// use `modifiers.shift` (34504/35052), the curve editor uses `!modifiers.alt`
+/// (14232).
+pub fn modifier_cursor(
+    surface: ModSurface,
+    modifiers: egui::Modifiers,
+) -> Option<egui::CursorIcon> {
+    use egui::CursorIcon as C;
+    match surface {
+        ModSurface::Arrangement => {
+            if modifiers.command || modifiers.ctrl {
+                Some(C::ZoomIn) // wheel = timeline time zoom (26136)
+            } else if modifiers.shift {
+                Some(C::AllScroll) // wheel = horizontal pan (26143/37034)
+            } else {
+                None
+            }
+        }
+        ModSurface::PianoRoll => {
+            if modifiers.command || modifiers.ctrl {
+                Some(C::ZoomIn) // wheel = time zoom (16056, v305-anchored)
+            } else if modifiers.alt {
+                // wheel = row zoom (16053) — one glyph for both zoom axes;
+                // egui's gap, documented above (not faked).
+                Some(C::ZoomIn)
+            } else {
+                None
+            }
+        }
+        ModSurface::Mixer | ModSurface::MixPage => {
+            if modifiers.shift {
+                Some(C::AllScroll) // wheel = horizontal scroll (34504/35052)
+            } else {
+                None
+            }
+        }
+        ModSurface::Automation => {
+            if modifiers.alt {
+                Some(C::Crosshair) // snap bypass = fine placement (14232)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
