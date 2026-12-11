@@ -821,7 +821,10 @@ fn resolve_prim(
                 None => Ok($def),
                 Some(n) => match parse_binding(file, n, id, $k, diags)? {
                     Some(ex) => Ok(ex),
-                    None => Err(()),
+                    // A malformed binding drops the ELEMENT (the diag is
+                    // already emitted); only a BUDGET violation propagates
+                    // Err and kills the block (row 16).
+                    None => return Ok(None),
                 },
             }
         };
@@ -836,7 +839,10 @@ fn resolve_prim(
         ($k:expr) => {
             match get($k) {
                 None => Ok(None),
-                Some(n) => parse_binding(file, n, id, $k, diags),
+                Some(n) => match parse_binding(file, n, id, $k, diags)? {
+                    Some(ex) => Ok(Some(ex)),
+                    None => return Ok(None),
+                },
             }
         };
     }
@@ -848,9 +854,9 @@ fn resolve_prim(
                     Some(expr::Ex::Num(v)) if v.is_finite() => Ok(v as f32),
                     Some(_) => {
                         prim_diag(file, n.pos, id, diags, &format!("\"{}\" needs a number", $k));
-                        Err(())
+                        return Ok(None);
                     }
-                    None => Err(()),
+                    None => return Ok(None),
                 },
             }
         };
