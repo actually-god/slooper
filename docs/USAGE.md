@@ -212,6 +212,34 @@ folder; a theme that fails validation is rejected with a stated reason and the
 built-in look stays active. Writing one:
 [docs/THEMING.md](THEMING.md).
 
+## Modifier cursors
+
+Holding a modifier that changes what the surface under your pointer does
+swaps the cursor icon, so the different behavior is visible before you
+commit to the gesture. The icon returns the moment you release the
+modifier — and never sticks after an alt-tab (losing window focus clears
+it). A drag or right-click in progress always keeps the cursor of the
+gesture itself, and surfaces with their own cursor vocabulary (the piano
+roll's hover cursors, resize bars, track separators) keep those icons even
+under modifiers.
+
+| Surface | Modifier | Gesture | Cursor |
+|---------|----------|---------|--------|
+| Arrangement timeline | Ctrl/Cmd | wheel | time zoom |
+| Arrangement timeline | Shift | wheel | horizontal pan |
+| Piano roll canvas | Ctrl/Cmd | wheel | time zoom |
+| Piano roll canvas | Alt | wheel | row zoom |
+| Mixer strip | Shift | wheel | horizontal scroll |
+| Mix page | Shift | wheel | horizontal scroll |
+| Automation curve canvas | Alt | place a node | snap bypass (fine placement) |
+
+Notes: the piano roll's grid keeps its own cursors even under modifiers
+(crosshair = place, hand = move, side-arrows = trim). egui ships no
+axis-specific zoom glyph, so time and row zoom share one zoom cursor. Clip
+multi-select (Ctrl/Shift+click) and the routing popups' Shift+click
+"turn a run on" carry their affordance in the hover text, not the cursor.
+Hosted plugin GUIs (VST3/CLAP editors) are outside this.
+
 ## The asset rack
 
 A fresh install ships a **bundled TR-808 pack** — 24 one-shots sampled

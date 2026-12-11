@@ -3041,6 +3041,11 @@ pub struct App {
     /// budget in one step. Reset on meter replacement (v131 rate law).
     meter_refresh_since: usize,
     auto_edit: Option<Box<AutoEdit>>,
+    /// v334 (card t_d06cda58): the automation curve canvas rect, registered
+    /// every frame `auto_inner` paints and reset at the top of every frame
+    /// (the `mix_panel_rect` idiom) — the modifier-cursor arbiter keys the
+    /// Automation surface on it.
+    auto_canvas_rect: Option<egui::Rect>,
     /// v0.15: bindings picked as automation-manager record sources
     /// (action slot + bind). While the manager is open these are MUTED in
     /// the main window; with REC armed their raw values draw the curve.
@@ -3927,6 +3932,7 @@ impl App {
             meter_refresh_since: 0,
             meter_live: false,
             auto_edit: None,
+            auto_canvas_rect: None,
             auto_mgr_rec: Vec::new(),
             auto_pick_open: false,
             value_menu: None,
@@ -14209,6 +14215,9 @@ impl App {
         // ---- the curve canvas ------------------------------------
         let (rect, resp) =
             ui.allocate_at_least(egui::vec2(AUTO_CANVAS_W, AUTO_CANVAS_H), egui::Sense::click_and_drag());
+        // v334 (card t_d06cda58): register the canvas rect for the
+        // modifier-cursor arbiter (the mix_panel_rect idiom).
+        self.auto_canvas_rect = Some(rect);
         // v26: in bars mode times label as bar.beat. v34 R1: node
         // placement follows the manager's own snap selector
         // (Alt = freehand), not just the beat grid.
@@ -25983,6 +25992,9 @@ impl App {
         // dead gesture (the mix-page hint has always promised it sideways).
         let prev_mix_rect =
             std::mem::replace(&mut self.mix_panel_rect, egui::Rect::NOTHING);
+        // v334: the curve-canvas rect follows the same per-frame reset
+        // (auto_inner re-registers it while the manager paints).
+        self.auto_canvas_rect = None;
         let over_mix = self.mix_tab
             || ui
                 .ctx()
@@ -26399,10 +26411,82 @@ impl App {
         // v47 R3: the command palette rides above the slot menu (only one
         // is ever open, but the z-order must match the intent).
         palette_pass(ui, self);
+        // v334 (card t_d06cda58): the modifier-cursor hint — ONE arbiter,
+        // after every window has painted; existing owners keep their claim.
+        Self::modifier_cursor_pass(self, ui.ctx());
         // v64: the roll keep-focus flag lives exactly one frame — whatever
         // pass order a click took this frame, no stale suppression may
         // reach the user's NEXT click.
         self.roll_keep_focus = false;
+    }
+
+    /// v334 (card t_d06cda58): THE modifier-cursor arbiter — called at the
+    /// END of `ui_root`, after every window has painted, so every more-
+    /// specific existing owner has already had its chance to claim this
+    /// frame's cursor: the v38 roll hover modes, the resize bars, the
+    /// separator family, the clip-strip reactions, fxgui's writers, and
+    /// egui's own button/slider/panel/scrollbar cursors. egui's
+    /// PlatformOutput resets to Default every frame (mem::take), so a
+    /// non-Default reading means an owner is active and the hint yields
+    /// (card req 3 arbitration — "resize bar + shift stays ResizeHorizontal"
+    /// falls out of this). The surface x modifier -> icon mapping itself
+    /// lives in the kit registry (laws 6/7 — never forked here).
+    ///
+    /// Suppressions: any pointer button down (a drag/menu owns the cursor —
+    /// the card's owner list), and focus loss (`WindowFocused(false)` lands
+    /// in `viewport.focused`, the v257 rack focus-edge read precedent) — no
+    /// stuck override on alt-tab. The pass is stateless per frame, so
+    /// releasing the modifier restores the prior cursor the SAME frame.
+    ///
+    /// Surface priority = the wheel routers' own precedence, most specific
+    /// first: roll canvas -> curve canvas -> mixer strip -> mix page ->
+    /// arrangement timeline. The hint is keyed on the surface UNDER THE
+    /// POINTER: the global router catch-alls ctrl/shift gestures anywhere,
+    /// but a zoom/pan hint over a non-surface window would misattribute the
+    /// timeline's behavior to it (the negative controls — inventory on the
+    /// card). The ruler band is deliberately absent: its v35 owner cursor
+    /// (PointingHand / ResizeHorizontal) already claims it.
+    fn modifier_cursor_pass(app: &App, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+            return;
+        }
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let hover = match ctx.input(|i| i.pointer.hover_pos()) {
+            Some(p) => p,
+            None => return,
+        };
+        let surface = {
+            if app
+                .piano_roll
+                .as_ref()
+                .and_then(|r| r.canvas_rect)
+                .is_some_and(|r| r.contains(hover))
+            {
+                crate::kit::ModSurface::PianoRoll
+            } else if app.auto_edit.is_some()
+                && app.auto_canvas_rect.is_some_and(|r| r.contains(hover))
+            {
+                crate::kit::ModSurface::Automation
+            } else if app.mix_panel_rect.contains(hover) {
+                crate::kit::ModSurface::Mixer
+            } else if app.mix_tab {
+                crate::kit::ModSurface::MixPage
+            } else if app.grid_vis.contains(hover) {
+                crate::kit::ModSurface::Arrangement
+            } else {
+                return;
+            }
+        };
+        let mods = ctx.input(|i| i.modifiers);
+        let Some(icon) = crate::kit::modifier_cursor(surface, mods) else {
+            return;
+        };
+        let claimed = ctx.output(|o| o.cursor_icon) != egui::CursorIcon::Default;
+        if !claimed {
+            ctx.set_cursor_icon(icon);
+        }
     }
 
     /// v35 R5: get-or-create the dock registry slot for a dynamic window.
@@ -46377,6 +46461,35 @@ mod tests {
             )),
             time: Some(test_time()),
             events: vec![egui::Event::PointerMoved(p)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let ic = out.platform_output.cursor_icon;
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        ic
+    }
+
+    /// v334 (card t_d06cda58): the cursor a hover produces WITH a held
+    /// modifier set — the arbiter reads `i.modifiers`, so the pin injects it
+    /// as an event (the `click_mod` idiom), never a RawInput field.
+    fn cursor_after_hover_mods(
+        app: &mut App,
+        ctx: &egui::Context,
+        p: egui::Pos2,
+        m: egui::Modifiers,
+    ) -> egui::CursorIcon {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            events: vec![
+                egui::Event::ModifiersChanged(m),
+                egui::Event::PointerMoved(p),
+            ],
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
@@ -104468,6 +104581,394 @@ mod tests {
         assert!(
             v86_fn_region(prod, "fn paint_grid(").contains("crate::kit::SPEC_BG"),
             "the lane canvas fallback stays kit::SPEC_BG (v175 family)"
+        );
+    }
+
+    // =========================================================================
+    // v334 (card t_d06cda58): modifier-key cursor awareness — the hint only
+    // paints where a held modifier changes the surface under the pointer's
+    // behavior, and only while no more-specific owner claims the cursor.
+    // Inventory + icon justifications: the card comment; user table:
+    // docs/USAGE.md "Modifier cursors".
+    // =========================================================================
+
+    /// v334: the arrangement timeline wears the modifier cursors — ctrl/cmd
+    /// = time zoom (ZoomIn), shift = horizontal pan (AllScroll). Alt has NO
+    /// timeline entry (the snap bypass lives on the curve canvas —
+    /// inventory row 2), and the icon returns to Default on release (the
+    /// arbiter is stateless; egui's output resets per frame).
+    #[test]
+    fn v334_arrangement_mod_cursors() {
+        let mut app = headless_app("v334arr");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let gv = app.grid_vis;
+        assert!(gv.height() > 20.0, "grid_vis registered: {gv:?}");
+        // A point in the VISIBLE timeline band: grid_vis is the PRE-INSET
+        // measurement (it spans under the side docks — v240 culling law),
+        // so the safe pick is the midpoint between the grid's left edge and
+        // the mixer dock's left edge (the arbiter's Mixer check owns
+        // anything over the dock). First lane body, right of the header
+        // column: no clip (empty project) and no separator band — the
+        // clip-strip PointingHand / ResizeHorizontal owners only claim OVER
+        // a clip or edge.
+        let px = if !app.mix_panel_rect.is_negative() {
+            (gv.min.x + app.mix_panel_rect.min.x) / 2.0
+        } else {
+            gv.min.x + 100.0
+        };
+        let p = egui::pos2(px, gv.min.y + 10.0);
+        assert!(
+            gv.contains(p) && !app.mix_panel_rect.contains(p),
+            "the control point sits in the visible timeline band: {p}"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p, egui::Modifiers::NONE),
+            egui::CursorIcon::Default,
+            "no modifier: the timeline cursor stays Default"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(
+                &mut app,
+                &ctx,
+                p,
+                egui::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                }
+            ),
+            egui::CursorIcon::ZoomIn,
+            "ctrl held over the timeline: time-zoom hint"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p, egui::Modifiers::SHIFT),
+            egui::CursorIcon::AllScroll,
+            "shift held over the timeline: horizontal-pan hint"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(
+                &mut app,
+                &ctx,
+                p,
+                egui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                }
+            ),
+            egui::CursorIcon::Default,
+            "alt does nothing on the timeline: icon unchanged"
+        );
+    }
+
+    /// v334: the roll's ONE unclaimed canvas region — the bottom band under
+    /// the piano strip (hover_icon returns None there, and hbar/vbar stop
+    /// short of it) — wears the zoom hints. ctrl = time zoom, alt = row
+    /// zoom; egui ships ONE zoom glyph (the ZoomIn/ZoomOut pair encodes
+    /// wheel DIRECTION, unknowable at hover time — the documented gap), so
+    /// both wheel-zoom modifiers read ZoomIn. Shift has no roll entry (the
+    /// pan is the timeline's). Release restores Default.
+    #[test]
+    fn v334_roll_unclaimed_band_cursors() {
+        let mut app = headless_app("v334roll");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let canvas = open_roll_headless(&mut app, &ctx);
+        let grid_x0 = canvas.min.x + 58.0; // v38's piano-strip width law
+        // Bottom band UNDER the strip: y in (max.y - 10, max.y], x left of
+        // hbar (which starts at grid_x0) — unclaimed by hover_icon AND by
+        // the scrollbar hovers (verified against the 18953 geometry).
+        let p = egui::pos2(canvas.min.x + 20.0, canvas.max.y - 5.0);
+        assert!(p.x < grid_x0 && p.y > canvas.max.y - 10.0);
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p, egui::Modifiers::NONE),
+            egui::CursorIcon::Default,
+            "no modifier: the band cursor stays Default"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(
+                &mut app,
+                &ctx,
+                p,
+                egui::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                }
+            ),
+            egui::CursorIcon::ZoomIn,
+            "ctrl over the roll canvas: time-zoom hint"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(
+                &mut app,
+                &ctx,
+                p,
+                egui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                }
+            ),
+            egui::CursorIcon::ZoomIn,
+            "alt over the roll canvas: row-zoom hint (same glyph — gap)"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p, egui::Modifiers::SHIFT),
+            egui::CursorIcon::Default,
+            "shift has no roll-surface entry (the pan is the timeline's)"
+        );
+    }
+
+    /// v334 arbitration (card req 3): existing owners keep their cursor
+    /// under modifiers — ctrl over the roll grid stays the v38 Crosshair
+    /// (empty-grid place), and shift over the roll's h-scrollbar band stays
+    /// ResizeHorizontal. The claim check reads the frame's in-progress
+    /// PlatformOutput; a non-Default value means an owner is active.
+    #[test]
+    fn v334_owner_wins_under_modifiers() {
+        let mut app = headless_app("v334own");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let canvas = open_roll_headless(&mut app, &ctx);
+        let grid_x0 = canvas.min.x + 58.0;
+        // v38 vocabulary: the empty grid (no notes) reads Crosshair — the
+        // hover owner must KEEP it under ctrl, not swap in the zoom hint.
+        let gp = egui::pos2(grid_x0 + 200.0, canvas.center().y);
+        assert_eq!(
+            cursor_after_hover_mods(
+                &mut app,
+                &ctx,
+                gp,
+                egui::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                }
+            ),
+            egui::CursorIcon::Crosshair,
+            "the v38 hover owner keeps the grid cursor under ctrl"
+        );
+        // The h-scrollbar band: hresp.hovered() claims ResizeHorizontal;
+        // shift must NOT swap it for the pan hint (the AC's arbitration pin).
+        let hb = egui::pos2(grid_x0 + 100.0, canvas.max.y - 5.0);
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, hb, egui::Modifiers::SHIFT),
+            egui::CursorIcon::ResizeHorizontal,
+            "the scrollbar owner keeps its cursor under shift"
+        );
+    }
+
+    /// v334: the mixer surfaces wear the sideways hint under shift — the
+    /// docked strip (fresh mix_panel_rect) and the full-window mix page
+    /// (mix_tab) both scroll horizontally with shift+wheel (the v184
+    /// MIX-SCR-1 law). Release restores Default.
+    #[test]
+    fn v334_mix_cursors() {
+        let mut app = headless_app("v334mix");
+        let ctx = egui::Context::default();
+        // The docked mixer strip (the v184 dock pattern, wide enough for
+        // the strip to paint its panel rect).
+        app.side_wins.mixer[2] = 320.0;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let mr = app.mix_panel_rect;
+        assert!(!mr.is_negative(), "the docked mixer painted: {mr:?}");
+        // The strip head band (top of the panel): custom-painted plate,
+        // no egui widget claim — the hint's clean canvas.
+        let p = egui::pos2(mr.center().x, mr.min.y + 12.0);
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p, egui::Modifiers::NONE),
+            egui::CursorIcon::Default,
+            "no modifier over the strip head: Default"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p, egui::Modifiers::SHIFT),
+            egui::CursorIcon::AllScroll,
+            "shift over the mixer strip: horizontal-scroll hint"
+        );
+        // The full-window mix page: mix_tab owns shift+wheel anywhere
+        // central (the router's over_mix gate).
+        app.mix_tab = true;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let p2 = egui::pos2(700.0, 500.0);
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p2, egui::Modifiers::NONE),
+            egui::CursorIcon::Default,
+            "no modifier over the mix page: Default"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p2, egui::Modifiers::SHIFT),
+            egui::CursorIcon::AllScroll,
+            "shift over the mix page: horizontal-scroll hint"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p2, egui::Modifiers::NONE),
+            egui::CursorIcon::Default,
+            "release: Default"
+        );
+    }
+
+    /// v334 negative control (card AC): the asset rack has NO modifier
+    /// behavior — holding ctrl+shift over it leaves the icon UNCHANGED.
+    /// The hint is keyed on the surface under the pointer: a timeline
+    /// zoom/pan hint over the rack would misattribute those gestures to
+    /// it. The rack docks LEFT at its natural width in the classic layout
+    /// (show_rack defaults true; SideWins::default docks it left).
+    #[test]
+    fn v334_rack_negative_control() {
+        let mut app = headless_app("v334rack");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let p = egui::pos2(50.0, 400.0); // left band = the rack dock
+        assert!(
+            !app.grid_vis.contains(p),
+            "the control point must sit outside the timeline: {p} in {:?}",
+            app.grid_vis
+        );
+        let both = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let base = cursor_after_hover_mods(&mut app, &ctx, p, egui::Modifiers::NONE);
+        let held = cursor_after_hover_mods(&mut app, &ctx, p, both);
+        assert_eq!(
+            held, base,
+            "the rack wears no modifier cursor: {held:?} vs {base:?}"
+        );
+    }
+
+    /// v334 (card req 3): focus loss with a held modifier clears the
+    /// override — WindowFocused(false) (alt-tab) suppresses the hint and
+    /// nothing sticks (the per-frame output reset). The control frame (same
+    /// hover, focus intact) still wears the hint.
+    #[test]
+    fn v334_focus_loss_clears_override() {
+        let mut app = headless_app("v334focus");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let gv = app.grid_vis;
+        // Same visible-band point as the arrangement pin (grid_vis spans
+        // under the side docks — see that pin's comment).
+        let px = if !app.mix_panel_rect.is_negative() {
+            (gv.min.x + app.mix_panel_rect.min.x) / 2.0
+        } else {
+            gv.min.x + 100.0
+        };
+        let p = egui::pos2(px, gv.min.y + 10.0);
+        let shift = egui::Modifiers::SHIFT;
+        // Control: focused + shift over the timeline -> the hint paints.
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p, shift),
+            egui::CursorIcon::AllScroll,
+            "control: the hint paints while focused"
+        );
+        // Focus loss: the same hover + shift, plus WindowFocused(false).
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            events: vec![
+                egui::Event::ModifiersChanged(shift),
+                egui::Event::PointerMoved(p),
+                egui::Event::WindowFocused(false),
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let ic = out.platform_output.cursor_icon;
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        assert_eq!(
+            ic,
+            egui::CursorIcon::Default,
+            "focus loss with a held modifier clears the override"
+        );
+    }
+
+    /// v334: the automation curve canvas wears Crosshair under alt — the
+    /// snap bypass is the same precision-placement meaning the v38 roll
+    /// vocabulary gives the crosshair. Release restores Default.
+    #[test]
+    fn v334_curve_alt_cursor() {
+        let mut app = headless_app("v334curve");
+        let ctx = egui::Context::default();
+        app.auto_edit = Some(Box::new(AutoEdit {
+            snap_on: true,
+            snap_sub: 0,
+            asset: None,
+            host: None,
+            name: "automation".into(),
+            target: "volume".into(),
+            len_samples: 48_000,
+            nodes: vec![
+                crate::automation::Node {
+                    t: 0,
+                    v: 0.0,
+                    c: 0.0,
+                },
+                crate::automation::Node {
+                    t: 48_000,
+                    v: 1.0,
+                    c: 0.0,
+                },
+            ],
+            sel: 0,
+            drag: None,
+            changed: false,
+            rec: false,
+            rec_start: 0,
+            len_bars: false,
+        }));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let r = app
+            .auto_canvas_rect
+            .expect("the curve canvas registered its rect");
+        let p = r.center();
+        assert_eq!(
+            cursor_after_hover_mods(
+                &mut app,
+                &ctx,
+                p,
+                egui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                }
+            ),
+            egui::CursorIcon::Crosshair,
+            "alt over the curve canvas: precision (snap-bypass) hint"
+        );
+        assert_eq!(
+            cursor_after_hover_mods(&mut app, &ctx, p, egui::Modifiers::NONE),
+            egui::CursorIcon::Default,
+            "release: Default"
+        );
+    }
+
+    /// v334 law 6: the registry has ONE home — kit.rs defines it exactly
+    /// once, and ui.rs calls it from exactly ONE place (the arbiter).
+    /// Source pin with a concat-split needle for the self-included file
+    /// (the W12e vacuity law: a needle spelled out in the pin's own source
+    /// passes even when the real call site is gone).
+    #[test]
+    fn v334_registry_single_home() {
+        let kit = include_str!("kit.rs");
+        assert_eq!(
+            kit.matches("pub fn modifier_cursor(").count(),
+            1,
+            "kit.rs defines the registry exactly once"
+        );
+        let ui_src = include_str!("ui.rs");
+        let call = ["crate::kit::modifier_", "cursor("].concat();
+        assert_eq!(
+            ui_src.matches(&call).count(),
+            1,
+            "ui.rs calls the registry from exactly one place (the arbiter)"
         );
     }
 }
