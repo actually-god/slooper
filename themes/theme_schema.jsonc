@@ -24,6 +24,7 @@
 //     "spacing": { … },          // SPACING TOKENS below
 //     "text":    { … },          // TEXT TOKENS below
 //     "layout":  { … },          // LAYOUT TOKENS below
+//     "tint":    { … },          // TINT TOKENS below
 //     "animation_time": s,       // top-level (0–0.5 s)
 //     "surfaces": { … },         // SURFACE FLAGS below
 //     "suggest": { "windows": { … } }  // window suggestions (explicit apply)
@@ -176,6 +177,25 @@
     //   true  — proportional scaling (the pre-v327 behavior)
     // example: "scale_interactables": true
     "scale_interactables": false
+  },
+
+  // ---------------------------------------------------------------------
+  // TINT TOKENS (v330) — the whole-track color wash. One token today:
+  // tint.track_alpha (number, 0–0.30). A track with a color set wears it
+  // on EVERY surface of the track — the arrangement lane rows, the mixer
+  // strip body / mix-page column, and the header plate (which stacks it
+  // on the wash). ABSENT (built-in + every pre-v330 theme): the built-in
+  // per-(base, surface) constants rule (built-in dark 0.055/0.09/0.06,
+  // built-in light 0.055/0.04/0.09 — lane/strip/head). The bundled minimal
+  // theme supplies a quieter explicit value — the theme FILE carries its
+  // look (no theme-id branch in painter code). Out of range = a
+  // resolve-time warning + fallback to the built-in constants.
+  // ---------------------------------------------------------------------
+  "tint": {
+    // tint.track_alpha (number 0–0.30)   default: built-in constants
+    //   the explicit base-wash alpha every tinted surface wears
+    // example: "track_alpha": 0.05
+    "track_alpha": 0.05
   },
 
   // animation_time (top level, 0–0.5 s): egui fade-in time. 0 disables it.
