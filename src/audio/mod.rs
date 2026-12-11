@@ -9871,6 +9871,112 @@ mod tests {
         assert!(ons.iter().all(|e| e.4 == 127), "gain clamps: {ons:?}");
     }
 
+    /// v333 REPRO (card t_497ae33c — user: "pitch bend MIDI commands
+    /// specifically aren't being sent to plugins"): a bend DRAWN IN THE
+    /// PIANO ROLL must reach a hosted plugin through the FULL live chain —
+    /// pattern -> stage_track_events (the JACK-callback stager, kind-7
+    /// materialization + curve-region lane skip) -> stage_edo -> queue
+    /// (BendMirror curve arm) -> partition -> plugin event list. The
+    /// v103/v297 pins prove the wire law from raw 0xE0 bytes onward;
+    /// nothing drove the chain from the PATTERN side — exactly where the
+    /// user's regression lives (the v297 dedup/bend-range hypothesis
+    /// gets tested here against CURRENT staging).
+    ///
+    /// Track range 2 st; the drawn curve demands +7 st. Expected (a
+    /// working chain): the queue auto-widens to 7 st and announces it
+    /// over RPN0 (nothing else in this session can announce 7), and the
+    /// curve stream DELIVERS bend events — a fresh fixture instance reads
+    /// 0.0, and the note-end recenter after a +7 st ramp lands 8192 as
+    /// the last delivered bend.
+    #[test]
+    fn v333_repro_roll_curve_bend_reaches_clap_plugin() {
+        use crate::midipat::{Note, NoteBend, Pattern, PPQ};
+        use crate::vsthost::StageEntry as _;
+
+        let e = crate::claphost::tests::fixture_entry("gain");
+        e.set_bend_range(2);
+
+        // The pattern the user draws in the roll: one note carrying a
+        // 0 -> +7 st ramp curve.
+        let mut pat = Pattern::new(120);
+        pat.notes.push(Note {
+            ch: 0,
+            note: 60,
+            vel: 100,
+            press: 0,
+            start: 0,
+            len: PPQ as u32,
+            bend: Some(0),
+        });
+        pat.note_bends
+            .push(NoteBend::new([(0.0f32, 0.0f32), (1.0f32, 700.0f32)]));
+        pat.len_ticks = PPQ as u32;
+
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, Clip::new(0, 0));
+        let midi_cache: Vec<Option<Arc<Pattern>>> = vec![Some(Arc::new(pat))];
+        let regions: Vec<Vec<(u32, u32)>> =
+            vec![midi_cache[0].as_ref().unwrap().curve_regions()];
+
+        // THE live block stager — the JACK callback's own call, one block
+        // covering the whole clip window.
+        let mut ev: Vec<(usize, u8, u8, u8, u8)> = Vec::new();
+        let mut ring = 0u64;
+        stage_track_events(
+            0,
+            &arr,
+            &midi_cache,
+            &regions,
+            &[],
+            false,
+            true,
+            0,
+            48_000,
+            48_000,
+            48_000,
+            &mut ev,
+            &mut ring,
+            None,
+        );
+        let n7 = ev.iter().filter(|x| x.1 == 7).count();
+        eprintln!(
+            "v333 repro: staged {} events ({n7} kind-7 curve)",
+            ev.len()
+        );
+
+        // The exact live mapper + the queue choke point.
+        let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+        let mut res = [0.0f32; 16];
+        for &(off, kind, ch, d1, d2) in ev.iter() {
+            stage_edo(&mut evq, off.min(48_000), kind, ch, d1, d2, &mut res);
+        }
+        let n_bend = evq.iter().filter(|(_, m)| m[0] & 0xF0 == 0xE0).count();
+        eprintln!("v333 repro: {n_bend} bend bytes on the wire of {} mapped", evq.len());
+
+        let sil = vec![0.0f32; 48_000];
+        let mut out = vec![0.0f32; 48_000];
+        e.process_with_midi(&sil, &mut out, &evq);
+
+        eprintln!(
+            "v333 repro: RPN0-msb={:?} last-bend={:?} drops={}",
+            e.plug_value(5),
+            e.plug_value(4),
+            e.midi_drops()
+        );
+        assert!(n7 > 0, "the drawn curve materialized NO kind-7 events at all");
+        assert_eq!(
+            e.plug_value(5),
+            Some(7.0),
+            "the curve's auto-widened +7 st range reached the plugin's RPN0 input"
+        );
+        assert_eq!(
+            e.plug_value(4),
+            Some(8192.0),
+            "curve bend events were DELIVERED (last = the note-end recenter)"
+        );
+        assert_eq!(e.midi_drops(), 0, "the curve stream never overflows the queue");
+    }
+
     /// Helper: two assets, track 0 clip at 0, track 1 clip offset by 1000.
     fn two_track_project() -> (Arc<Engine>, Arc<[f32]>, Arc<[f32]>) {
         let a0: Arc<[f32]> = Arc::from(vec![0.5f32; 2000]);
