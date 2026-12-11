@@ -1,0 +1,42 @@
+// v331 (THEME-7) worked example — a declarative overlay cap + a fader skin.
+// Pure data (design D1/D6): no code, no fs/net/env access. Drop it into
+// the themes folder (or merge the blocks into an existing theme) and pick
+// it in Settings ▸ GUI. Every key is documented in themes/theme_schema.jsonc
+// and docs/THEMING.md § "Custom elements (T4)".
+{
+  "slooper-theme": 1,
+  "name": "Overlay Cap (example)",
+  "overlay": {
+    "elements": [
+      {
+        "id": "fader-cap",
+        "layer": "surface",
+        "anchors": [
+          { "surface": "mixer.fader", "track": 0, "point": "center" }
+        ],
+        "primitives": [
+          { "kind": "rect", "x": "=$a[0].x", "y": "=$a[0].y",
+            "w": 18, "h": 4, "radius": 2, "fill": "#ff6a3d" }
+        ]
+      },
+      {
+        "id": "track-label",
+        "layer": "canvas",
+        "anchors": [
+          { "surface": "mixer.head", "track": 0, "point": "top" }
+        ],
+        "primitives": [
+          { "kind": "text", "x": "=$a[0].x", "y": "=$a[0].y",
+            "text": "SEL", "size": 10, "color": "#e8e8e8" }
+        ]
+      }
+    ]
+  },
+  "skins": {
+    "fader": {
+      "chrome": { "fill": "#2a2c33", "stroke": "#000000", "stroke_width": 1, "radius": 3 },
+      "indicator": "cap",
+      "hide_base_indicator": true
+    }
+  }
+}

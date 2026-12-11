@@ -23,12 +23,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use egui::{Color32, Context, CornerRadius, Margin, Style, TextStyle};
 
 pub mod expr;
 pub mod jsonc;
+pub mod overlay;
 pub mod schema;
 
 pub use schema::Diag;
@@ -121,6 +122,11 @@ pub struct Resolved {
     /// Non-fatal problems (unknown keys, rejected tokens) — surfaced, never
     /// silent (law 8 / § 3.3).
     pub warnings: Vec<Diag>,
+    /// v331 T4 (card t_943c0c14): the resolved `overlay` block (None =
+    /// absent OR rejected whole — row 16; either way the zero-cost path).
+    pub overlay: Option<overlay::OverlayDoc>,
+    /// v331 T4: the resolved `skins` block (None = absent/ignored).
+    pub skins: Option<overlay::SkinsDoc>,
 }
 
 /// One theme in the registry: the file on disk plus its resolve outcome.
@@ -969,6 +975,19 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         }
     }
 
+    // —— v331 T4: the overlay + skins blocks (additive top-level keys,
+    // design § 11) — resolved AFTER the floor loop so the row-21 text
+    // check sees the FINAL resolved surfaces (the values the token floor
+    // settled on). A budget violation kills the overlay BLOCK only (row
+    // 16: "tokens+skins survive"); element-level failures drop the
+    // element. Diags ride the SAME path as every other failure.
+    let floor_surfaces: Vec<Color32> = ["visuals.panel_fill", "visuals.window_fill"]
+        .iter()
+        .filter_map(|k| tok_color(k, &tokens, &palette))
+        .collect();
+    let ro = overlay::resolve_blocks(file, root, &floor_surfaces);
+    diags.extend(ro.diags);
+
     Ok(Resolved {
         id: id.to_string(),
         name,
@@ -979,6 +998,8 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         surfaces,
         windows,
         warnings: diags,
+        overlay: ro.overlay,
+        skins: ro.skins,
     })
 }
 
@@ -1251,6 +1272,10 @@ pub struct ActiveTheme {
     /// v327 (card t_ef7c20a4): the `layout.scale_interactables` opt-in —
     /// true restores the pre-v327 proportional mixer geometry.
     pub scale_interactables: bool,
+    /// v331 T4 (card t_943c0c14): the resolved custom-element layer.
+    /// `Arc` so the per-frame read side clones a pointer, never the doc.
+    pub overlay: Option<Arc<overlay::OverlayDoc>>,
+    pub skins: Option<Arc<overlay::SkinsDoc>>,
     /// v330 (card t_61687f01): the `tint.track_alpha` explicit whole-track
     /// wash — None (built-in + pre-v330 themes) lets the built-in per-(base,
     /// surface) constants in ui.rs rule.
@@ -1317,6 +1342,31 @@ pub fn scale_interactables() -> bool {
             .as_ref()
             .map(|t| t.scale_interactables)
             .unwrap_or(false)
+    })
+}
+
+/// v331 T4: the active theme's resolved overlay doc (None = no block /
+/// built-in — the zero-cost path). Clones the Arc, never the doc.
+pub fn active_overlay() -> Option<Arc<overlay::OverlayDoc>> {
+    ACTIVE_THEME.with(|a| a.borrow().as_ref().and_then(|t| t.overlay.clone()))
+}
+
+/// v331 T4: the active theme's resolved skins doc (None = no block).
+pub fn active_skins() -> Option<Arc<overlay::SkinsDoc>> {
+    ACTIVE_THEME.with(|a| a.borrow().as_ref().and_then(|t| t.skins.clone()))
+}
+
+/// v331 T4: true when the active theme declares overlay elements or skins
+/// — the paint pass and the param-row recorder run; the once-per-frame
+/// view-model snapshot is built only when a binding actually reads `$vm.*`
+/// (the docs' `needs_vm` flags). False for the built-in look and for every
+/// theme without the new blocks (card AC2: zero cost).
+pub fn overlay_active() -> bool {
+    ACTIVE_THEME.with(|a| {
+        a.borrow().as_ref().is_some_and(|t| {
+            t.overlay.as_ref().is_some_and(|d| !d.elements.is_empty())
+                || t.skins.as_ref().is_some_and(|d| !d.is_empty())
+        })
     })
 }
 
@@ -1418,6 +1468,10 @@ impl ThemeState {
                         theme.tokens.get("layout.scale_interactables"),
                         Some(TokenValue::Bool(true))
                     ),
+                    // v331 T4: the custom-element layer rides the same
+                    // resolved theme (absent blocks = None = zero cost).
+                    overlay: theme.overlay.clone().map(Arc::new),
+                    skins: theme.skins.clone().map(Arc::new),
                     // v330: the track-tint wash rides the same map; a
                     // non-number never lands (resolve-time warning).
                     track_tint_alpha: match theme.tokens.get("tint.track_alpha") {

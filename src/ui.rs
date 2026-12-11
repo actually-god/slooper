@@ -2507,6 +2507,12 @@ pub struct App {
     /// bindings of hidden tracks survive: raising the count back restores
     /// them, so lowering tracks can never destroy a binding.
     n_tracks: usize,
+    /// v331 (THEME-7): T4 overlay snapshot bookkeeping — `theme_vm_builds`
+    /// counts snapshot BUILDS (the "built once per frame only when a
+    /// binding asks for it" pin asserts it stays 0 for overlay-free
+    /// themes); `theme_vm_gen` is bumped once per build.
+    theme_vm_builds: u64,
+    theme_vm_gen: u64,
     /// Timeline loop: wrap the playhead at the loop region's end (mode
     /// below) vs. park at the project end.
     loop_tl: bool,
@@ -3712,6 +3718,8 @@ impl App {
             track_sel: vec![0],
             track_sel_anchor: 0,
             n_tracks: cfg.n_tracks.clamp(1, MAX_LOOPS),
+            theme_vm_builds: 0,
+            theme_vm_gen: 0,
             loop_tl: cfg.loop_tl,
             loop_mode: cfg.loop_mode.min(2),
             loop_area: (cfg.loop_area_start, cfg.loop_area_end),
@@ -6339,6 +6347,15 @@ impl App {
                     };
                     let out =
                         crate::fxgui::param_row(ui, ui.id().with(("v74param", k)), &spec, &mut v);
+                    // v331 (THEME-7): the param row joins the anchor
+                    // registry + the paint-only knob seam.
+                    self.mix_geom.param_rows.push(out.r.rect);
+                    if crate::theme::active_skins().is_some() {
+                        let norm = ((v - spec.v_min)
+                            / (spec.v_max - spec.v_min).max(1e-9))
+                            .clamp(0.0, 1.0);
+                        self.skin_seam(ui, "knob", out.r.rect, false, self.seam_vars(0, norm));
+                    }
                     if p_changed(&out.r, before, &mut v) {
                         entry.set_param(k, v);
                     }
@@ -25594,7 +25611,177 @@ impl App {
     /// The whole window's content. Split out from [`eframe::App::ui`] so
     /// headless tests can drive the real widget tree (panels, DnD, mixer)
     /// through `egui::Context::run` without an eframe frame.
+    /// v331 (THEME-7): build the T4 view-model snapshot — read-only,
+    /// bounded, no handles/paths/names (§ 11.3). Called ONLY when the
+    /// active theme declares overlays/skins that bind `$vm.*` (the
+    /// needs_vm flags gate it: zero cost for the built-in look and for
+    /// themes without overlays — the AC2 pin owns that).
+    fn overlay_vm(&self) -> crate::theme::overlay::OverlayVm {
+        use crate::theme::overlay::*;
+        let n = self.n_tracks.min(crate::audio::MAX_LOOPS);
+        let mut colors = Vec::with_capacity(n);
+        let mut flags = Vec::with_capacity(n);
+        let mut norms = Vec::with_capacity(n);
+        let mut rects = Vec::with_capacity(n);
+        let mut sc = Vec::with_capacity(n);
+        let mut routes = Vec::with_capacity(n);
+        let mut route_master = Vec::with_capacity(n);
+        let eng = &self.backend.engine;
+        let gain_max = gain_amp(127);
+        for t in 0..n {
+            let c = self
+                .trk_color
+                .get(t)
+                .copied()
+                .flatten()
+                .and_then(|i| CLIP_PALETTE.get(i as usize).copied())
+                .unwrap_or(COL_CLIP);
+            colors.push([c.r(), c.g(), c.b(), c.a()]);
+            // Flag bits per the VmTrack doc: 0 selected, 1 mute, 2 solo,
+            // 3 rec-arm. The mute table has no published getter yet —
+            // the bit stays 0 in v1 (documented seam gap).
+            let mut f = 0u8;
+            if self.is_track_sel(t) {
+                f |= 1;
+            }
+            if eng.track_solo(t) {
+                f |= 4;
+            }
+            if self.midi_rec.get(t).is_some_and(|s| s.armed) {
+                f |= 8;
+            }
+            flags.push(f);
+            let vol = vol_amp(self.trk_vol[t]);
+            let gn = (gain_amp(self.trk_gain[t]) / gain_max).clamp(0.0, 1.0);
+            let pn = pan01(self.trk_pan[t]);
+            norms.push((vol, gn, pn));
+            let rr = |v: &Vec<egui::Rect>| v.get(t).copied().unwrap_or(egui::Rect::NOTHING);
+            rects.push(TrackRects {
+                column: rr(&self.mix_geom.column),
+                head: rr(&self.mix_geom.head),
+                fader: rr(&self.mix_geom.fader),
+                gain: rr(&self.mix_geom.gain),
+                pan: rr(&self.mix_geom.pan),
+                strip: rr(&self.mix_geom.strip),
+            });
+            sc.push(eng.sc_send(t));
+            routes.push(eng.track_route(t));
+            route_master.push(eng.track_route_master(t));
+        }
+        let fader = (self.master_midi as f32 / 127.0).clamp(0.0, 1.0);
+        let master = match self.meter_state.as_ref() {
+            Some(m) => VmMaster {
+                level: m.l_peak.max(m.r_peak).clamp(0.0, 1.0),
+                peak: m.l_hold.max(m.r_hold).clamp(0.0, 1.0),
+                fader,
+            },
+            None => VmMaster {
+                fader,
+                ..Default::default()
+            },
+        };
+        let params = self
+            .mix_geom
+            .param_rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| VmParam {
+                track: 0,
+                kind: i as u8,
+                norm: 0.0,
+                rect: *r,
+            })
+            .collect();
+        let (edges, _truncated) = build_edges(
+            &VmInput {
+                n_tracks: n,
+                colors: &colors,
+                flags: &flags,
+                norms: &norms,
+                rects: &rects,
+                sc: &sc,
+                routes: &routes,
+                route_master: &route_master,
+                master,
+            },
+            n,
+        );
+        let tracks = (0..n)
+            .map(|t| VmTrack {
+                idx: t as u16,
+                color: colors[t],
+                flags: flags[t],
+                fader: norms[t].0,
+                gain: norms[t].1,
+                pan: norms[t].2,
+                column: rects[t].column,
+                head: rects[t].head,
+                fader_r: rects[t].fader,
+                gain_r: rects[t].gain,
+                pan_r: rects[t].pan,
+                strip_r: rects[t].strip,
+            })
+            .collect();
+        OverlayVm {
+            tracks,
+            edges,
+            params,
+            master,
+            gen: self.theme_vm_gen,
+        }
+    }
+
+    /// v331: the skin-seam variable pack for track `t` (SeamVars).
+    fn seam_vars(&self, t: usize, norm: f32) -> crate::theme::overlay::SeamVars {
+        let c = self
+            .trk_color
+            .get(t)
+                .copied()
+                .flatten()
+                .and_then(|i| CLIP_PALETTE.get(i as usize).copied())
+                .unwrap_or(COL_CLIP);
+        crate::theme::overlay::SeamVars {
+            norm,
+            // v1: the mute table has no published getter — the bit stays
+            // false (documented seam gap).
+            mute: false,
+            solo: self.backend.engine.track_solo(t),
+            rec: self.midi_rec.get(t).is_some_and(|s| s.armed),
+            selected: self.is_track_sel(t),
+            color: [c.r(), c.g(), c.b(), c.a()],
+        }
+    }
+
+    /// v331 (THEME-7): paint-only skin seam — the base widget keeps
+    /// hit-testing, ranges, hover text, keyboard/MIDI-learn behavior;
+    /// the seam never registers interaction (the AC4 pin owns it).
+    fn skin_seam(
+        &self,
+        ui: &egui::Ui,
+        kind: &str,
+        rect: egui::Rect,
+        vertical: bool,
+        vars: crate::theme::overlay::SeamVars,
+    ) {
+        if crate::theme::active_skins().is_none() {
+            return;
+        }
+        crate::theme::overlay::skin_paint(
+            ui.ctx(),
+            kind,
+            rect,
+            vertical,
+            &vars,
+            egui::Order::Middle,
+        );
+    }
+
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
+        // v331 (THEME-7): the T4 anchor registry resets ONCE per frame,
+        // before any surface records — every surface pushes exactly once
+        // per frame, so a surface that is not painted leaves NOTHING
+        // behind and its anchors drop (the hidden-surface rule, § 11.6).
+        self.mix_geom = MixGeom::default();
         // v249 (card t_0ebc1af5): paint-pass reset of the meter-pump
         // visibility flag — surfaces that need the expensive pump
         // re-arm it as they paint (master_out_body).
@@ -26541,6 +26728,46 @@ impl App {
             } else if cancel || !open {
                 self.value_dialog = None;
             }
+        }
+        // v331 (THEME-7): the T4 custom-element pass — the LAST thing
+        // every frame, paint-tier only (v251/v269 law: this pass NEVER
+        // calls request_repaint; the source pin owns it).
+        if let Some(doc) = crate::theme::active_overlay() {
+            let skins_need = crate::theme::active_skins().is_some_and(|s| s.needs_vm);
+            let built = if doc.needs_vm || skins_need {
+                self.theme_vm_builds += 1;
+                self.theme_vm_gen += 1;
+                Some(self.overlay_vm())
+            } else {
+                None
+            };
+            let empty = crate::theme::overlay::OverlayVm::default();
+            let vm = built.as_ref().unwrap_or(&empty);
+            let labels: Vec<String> = (0..self.n_tracks.min(crate::audio::MAX_LOOPS))
+                .map(|t| format!("Track {}", t + 1))
+                .collect();
+            let stats = crate::theme::overlay::paint(&crate::theme::overlay::OverlayFrame {
+                ctx: ui.ctx(),
+                doc: &doc,
+                vm,
+                geom: crate::theme::overlay::AnchorGeom {
+                    column: &self.mix_geom.column,
+                    head: &self.mix_geom.head,
+                    fader: &self.mix_geom.fader,
+                    gain: &self.mix_geom.gain,
+                    pan: &self.mix_geom.pan,
+                    strip: &self.mix_geom.strip,
+                    master_meter: self.mix_geom.master_meter,
+                    master_fader: self.mix_geom.master_fader,
+                    params: &vm.params,
+                },
+                labels: Some(&labels),
+                // v1: the resolve-time protected-anchor rejection (row
+                // 19) IS the contract; the paint-time overlap drop stays
+                // empty until the protected-rect registry lands.
+                protected: &[],
+            });
+            let _ = stats;
         }
     }
 }
@@ -34068,13 +34295,41 @@ const MIX_COL_MIN_H: f32 = MIX_COL_FH_TOP + MIX_COL_FADER_H + MIX_COL_FH_RESERVE
 /// pattern): pins hit-test exact column rects instead of guessing.
 /// Length ALWAYS equals `n_tracks` — columns scrolled off carry
 /// `Rect::NOTHING` so callers index by track.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct MixGeom {
     head: Vec<egui::Rect>,
     fader: Vec<egui::Rect>,
     gain: Vec<egui::Rect>,
     pan: Vec<egui::Rect>,
     // v260 (SC-LISTEN): send_gain/send_pan rects retired with the v99 rows.
+    // v331 (THEME-7): the T4 anchor registry — per-track recorded rects.
+    // Length ALWAYS equals `n_tracks` for the mix-page vecs; off-screen
+    // entries carry `Rect::NOTHING` so callers index by track.
+    column: Vec<egui::Rect>,
+    strip: Vec<egui::Rect>,
+    /// v331: fx-chain param-row rects, recorded by params_body.
+    param_rows: Vec<egui::Rect>,
+    /// v331: master-section rects. Schema surfaces for now — recording
+    /// is a follow-up; until then their anchors drop (the hidden-surface
+    /// rule, § 11.6).
+    master_meter: egui::Rect,
+    master_fader: egui::Rect,
+}
+
+impl Default for MixGeom {
+    fn default() -> Self {
+        Self {
+            head: Vec::new(),
+            fader: Vec::new(),
+            gain: Vec::new(),
+            pan: Vec::new(),
+            column: Vec::new(),
+            strip: Vec::new(),
+            param_rows: Vec::new(),
+            master_meter: egui::Rect::NOTHING,
+            master_fader: egui::Rect::NOTHING,
+        }
+    }
 }
 
 /// v68 (S4): the full-page mixer. One channel column per track: header
@@ -34213,7 +34468,8 @@ fn mix_strip_hit(app: &App, py: f32) -> Option<usize> {
 
 fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     let base = ui.max_rect();
-    app.mix_geom = MixGeom::default();
+    // v331: the registry reset lives at the TOP of ui_root now — one
+    // reset per frame covers every surface in any paint order.
     // v184 (MIX-SCR-1): the header row carries the scroll-mode toggle.
     ui.horizontal(|ui| {
         ui.label(
@@ -34299,8 +34555,11 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
             app.mix_geom.fader.push(egui::Rect::NOTHING);
             app.mix_geom.gain.push(egui::Rect::NOTHING);
             app.mix_geom.pan.push(egui::Rect::NOTHING);
+            app.mix_geom.column.push(egui::Rect::NOTHING);
             continue;
         }
+        // v331: the column rect joins the T4 anchor registry.
+        app.mix_geom.column.push(col);
         ui.scope_builder(
             egui::UiBuilder::new()
                 .id_salt(("mixcol", t))
@@ -34667,6 +34926,15 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     app.mix_geom.gain.push(rg.rect);
     app.mix_geom.pan.push(rp.rect);
     // v260 (SC-LISTEN): send_gain/send_pan geometry retired with the rows.
+    // v331 (THEME-7): paint-only skin seams over the vol + gain faders —
+    // the base widgets keep hit-testing, ranges and hover text (AC4).
+    if crate::theme::active_skins().is_some() {
+        let gain_max = gain_amp(127);
+        let vol_n = vol_amp(app.trk_vol[t]);
+        let gn = (gain_amp(app.trk_gain[t]) / gain_max).clamp(0.0, 1.0);
+        app.skin_seam(ui, "fader", rv.rect, true, app.seam_vars(t, vol_n));
+        app.skin_seam(ui, "fader", rg.rect, true, app.seam_vars(t, gn));
+    }
 }
 
 // v277 (card t_e780ec9c): v253's 26 px header-band constant is RETIRED —
@@ -34901,6 +35169,8 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
                     egui::pos2(base.max.x, y + th),
                 ),
             ));
+            // v331: the strip rect joins the T4 anchor registry.
+            app.mix_geom.strip.push(r);
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .id_salt(("mixstrip", t))
@@ -34918,6 +35188,10 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
                 y + th + TRACK_SEP_HIT * 0.5,
                 egui::Stroke::new(1.0, crate::kit::active_palette().sep_soft),
             );
+        } else {
+            // v331: an off-screen strip leaves NOTHING behind — its
+            // anchors drop (the hidden-surface rule).
+            app.mix_geom.strip.push(egui::Rect::NOTHING);
         }
         y += th + TRACK_SEP_HIT;
     }
@@ -55612,6 +55886,398 @@ mod tests {
             }
         }
         out
+    }
+
+    // ── v331 (THEME-7, card t_943c0c14): the custom-element layer, painted
+    // through REAL frames (the resolver pins live in theme/tests.rs). ──────
+
+    /// v331 fixture: one overlay element — a red cap anchored to track 0's
+    /// mixer fader rect (geometry binds `$a[0]`, the resolved anchor) —
+    /// plus a knob skin. No `$vm` binding: the snapshot must stay unbuilt.
+    fn v331_overlay_theme() -> &'static str {
+        r##"{
+  "slooper-theme": 1,
+  "name": "V331 Overlay",
+  "overlay": { "elements": [
+    { "id": "cap", "layer": "surface",
+      "anchors": [ { "surface": "mixer.fader", "track": 0 } ],
+      "primitives": [ { "kind": "rect", "x": "=$a[0].x", "y": "=$a[0].y",
+                        "w": 18, "h": 4, "fill": "#ff0000" } ] } ] },
+  "skins": { "knob": { "indicator": "pointer" } }
+}"##
+    }
+
+    /// One zero-input frame with the FULL output kept (the pins scan for
+    /// the overlay's exact red — `out.shapes` is the pre-tessellation
+    /// clip list, the census pattern).
+    fn v331_overlay_frame(app: &mut App, ctx: &egui::Context) -> egui::FullOutput {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        // The textures law: an unapplied delta panics on Drop — consume
+        // it before the shapes are scanned (the census pattern).
+        out.textures_delta.clear();
+        out
+    }
+
+    /// Every rect painted in the overlay's exact red.
+    fn v331_red_rects(out: &egui::FullOutput) -> Vec<egui::Rect> {
+        let red = egui::Color32::from_rgb(255, 0, 0);
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Rect(r) = &cs.shape {
+                if r.fill == red {
+                    v.push(r.rect);
+                }
+            }
+        }
+        v
+    }
+
+    /// AC1: the overlay cap paints ON the anchored fader rect and FOLLOWS
+    /// the surface when the mixer scrolls — on BOTH built-in bases (the
+    /// loop runs the whole sequence on Dark AND Light, the v330 rig's
+    /// `light_theme` seam; resolver pins cover the scheme matrix).
+    #[test]
+    fn v331_overlay_paint_and_follow() {
+        let dir = std::env::temp_dir().join(format!("sp-v331cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cap.theme.jsonc"), v331_overlay_theme()).unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+
+        // BOTH built-in bases (card AC1): the whole paint+follow sequence
+        // runs on Dark and Light.
+        for light in [false, true] {
+        let mut app = headless_app("v331cap");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.light_theme = light;
+        app.ui_theme = "cap".to_string();
+        app.mix_tab = true; // the mix page records the column/fader rects
+        app.show_mixer = true;
+        app.mixer_scroll_linked = true;
+
+        let out = v331_overlay_frame(&mut app, &ctx);
+        let caps = v331_red_rects(&out);
+        if caps.is_empty() {
+            eprintln!(
+                "DIAG v331: overlay={} skins={} faders={} strips={} cols={} fader0={:?} ui_theme={}",
+                crate::theme::active_overlay().is_some(),
+                crate::theme::active_skins().is_some(),
+                app.mix_geom.fader.len(),
+                app.mix_geom.strip.len(),
+                app.mix_geom.column.len(),
+                app.mix_geom.fader.first(),
+                app.ui_theme,
+            );
+        }
+        assert!(!caps.is_empty(), "the overlay cap must paint (light={light})");
+        let cap0 = caps[0];
+        let fader = app
+            .mix_geom
+            .fader
+            .first()
+            .copied()
+            .unwrap_or(egui::Rect::NOTHING);
+        // The anchor resolves to a POINT on the fader surface; the cap
+        // must intersect the anchored rect (min or center anchor, either
+        // way it rides the surface).
+        assert!(
+            fader.width() > 0.0 && cap0.intersects(fader),
+            "cap {cap0:?} must ride the fader {fader:?}"
+        );
+
+        // SCROLL: the fader rect moves; the cap must follow, never stale.
+        let shift = 80.0;
+        app.mix_hscroll += shift;
+        let out2 = v331_overlay_frame(&mut app, &ctx);
+        let caps2 = v331_red_rects(&out2);
+        assert!(!caps2.is_empty(), "the cap survives the scroll");
+        let cap1 = caps2[0];
+        let fader1 = app
+            .mix_geom
+            .fader
+            .first()
+            .copied()
+            .unwrap_or(egui::Rect::NOTHING);
+        assert!(
+            (cap1.min.x - cap0.min.x + shift).abs() < 2.0,
+            "cap must follow the scroll: old {} new {} shift {shift}",
+            cap0.min.x,
+            cap1.min.x
+        );
+        assert!(
+            cap1.intersects(fader1),
+            "cap {cap1:?} rides the moved fader {fader1:?} (light={light})"
+        );
+        } // for light
+
+        // Cleanup (the theme-global restore law).
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC2: the snapshot is built ONLY when a binding asks for it — an
+    /// overlay theme WITHOUT `$vm` bindings builds zero snapshots (the
+    /// built-in look pays nothing either: no overlay → the pass never
+    /// runs). The counter is the gate.
+    #[test]
+    fn v331_overlay_no_snapshot_without_keys() {
+        // (a) built-in theme: no overlay → the pass never runs.
+        let mut app = headless_app("v331nosnap");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        crate::theme::set_active_theme(None);
+        app.mix_tab = true;
+        app.show_mixer = true;
+        for _ in 0..2 {
+            let _ = v331_overlay_frame(&mut app, &ctx);
+        }
+        assert_eq!(
+            app.theme_vm_builds, 0,
+            "no overlay → the snapshot must never be built"
+        );
+
+        // (b) an overlay theme whose bindings are all anchor-relative:
+        // the overlay PAINTS but the snapshot stays unbuilt.
+        let dir = std::env::temp_dir().join(format!("sp-v331nosnap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cap.theme.jsonc"), v331_overlay_theme()).unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+        let mut app = headless_app("v331nosnap2");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "cap".to_string();
+        app.mix_tab = true;
+        app.show_mixer = true;
+        let out = v331_overlay_frame(&mut app, &ctx);
+        assert!(
+            !v331_red_rects(&out).is_empty(),
+            "the overlay paints (the pass ran)"
+        );
+        assert_eq!(
+            app.theme_vm_builds, 0,
+            "anchor-relative bindings only → no snapshot"
+        );
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC3: an overlay covering a control never swallows its gesture —
+    /// the pass is paint-only (OverlayFrame carries `&Context`, never a
+    /// `Ui`: it CANNOT allocate widgets or register interaction), and the
+    /// resolve-time protected-anchor rejection (row 19) keeps named
+    /// protected surfaces out of anchor reach. Behavioral proof: with the
+    /// cap painted ON the fader center, a drag still moves the fader.
+    #[test]
+    fn v331_overlay_click_through() {
+        let dir = std::env::temp_dir().join(format!("sp-v331click-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cap.theme.jsonc"), v331_overlay_theme()).unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+
+        let mut app = headless_app("v331click");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "cap".to_string();
+        app.mix_tab = true;
+        app.show_mixer = true;
+        app.mixer_scroll_linked = true;
+        // Frame 1: the theme applies + the cap paints ON the fader.
+        let _ = v331_overlay_frame(&mut app, &ctx);
+        let fader = app.mix_geom.fader.first().copied().unwrap_or(egui::Rect::NOTHING);
+        assert!(fader.width() > 0.0, "the mixer fader must be recorded");
+        let cap = v331_red_rects(&v331_overlay_frame(&mut app, &ctx));
+        assert!(!cap.is_empty(), "the cap must paint over the fader");
+        assert!(cap[0].intersects(fader), "the cap covers the fader");
+
+        // A vertical-slider drag through the cap must still move the
+        // fader (press frame, move+release frame — the headless law).
+        let before = app.trk_vol[0];
+        let mid = fader.center();
+        let up = egui::pos2(mid.x, mid.y - 40.0);
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(mid, egui::PointerButton::Primary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(up), btn(up, egui::PointerButton::Primary, false)],
+        );
+        let after = app.trk_vol[0];
+        assert_ne!(
+            before, after,
+            "the drag must reach the fader THROUGH the painted overlay"
+        );
+
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC4: a skin changes NOTHING observable about the base widget —
+    /// the recorded hit rect is identical, the same drag lands the fader
+    /// on the same value with and without the skin, and the seam's paint
+    /// is purely additive (the census in the fader region grows, never
+    /// loses, pixels).
+    #[test]
+    fn v331_skin_values_identical() {
+        const OVERLAY_NO_SKIN: &str = r##"{
+  "slooper-theme": 1,
+  "name": "V331 NoSkin",
+  "overlay": { "elements": [
+    { "id": "cap", "layer": "surface",
+      "anchors": [ { "surface": "mixer.fader", "track": 0 } ],
+      "primitives": [ { "kind": "rect", "x": "=$a[0].x", "y": "=$a[0].y",
+                        "w": 18, "h": 4, "fill": "#ff0000" } ] } ] }
+}"##;
+        const OVERLAY_WITH_SKIN: &str = r##"{
+  "slooper-theme": 1,
+  "name": "V331 Skin",
+  "overlay": { "elements": [
+    { "id": "cap", "layer": "surface",
+      "anchors": [ { "surface": "mixer.fader", "track": 0 } ],
+      "primitives": [ { "kind": "rect", "x": "=$a[0].x", "y": "=$a[0].y",
+                        "w": 18, "h": 4, "fill": "#ff0000" } ] } ] },
+  "skins": { "fader": { "chrome": { "fill": "#2a2c33" },
+                        "indicator": "cap", "hide_base_indicator": true } }
+}"##;
+
+        /// One sandboxed measurement: (recorded fader rect, value after
+        /// the same drag, census of the fader region).
+        fn measure(tag: &str, theme: &str) -> (egui::Rect, u8, Vec<u32>) {
+            let dir = std::env::temp_dir().join(format!("sp-v331skin-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("skin.theme.jsonc"), theme).unwrap();
+            let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+            std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+
+            let mut app = headless_app(&format!("v331skin{tag}"));
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            clear_canvas(&mut app);
+            app.ui_theme = "skin".to_string();
+            app.mix_tab = true;
+            app.show_mixer = true;
+            app.mixer_scroll_linked = true;
+            let _ = v331_overlay_frame(&mut app, &ctx);
+            let rect = app.mix_geom.fader.first().copied().unwrap_or(egui::Rect::NOTHING);
+            assert!(rect.width() > 0.0, "the fader must be recorded");
+            // The SAME drag in both runs.
+            let mid = rect.center();
+            let up = egui::pos2(mid.x, mid.y - 40.0);
+            frame(
+                &mut app,
+                &ctx,
+                vec![btn(mid, egui::PointerButton::Primary, true)],
+            );
+            frame(
+                &mut app,
+                &ctx,
+                vec![moved(up), btn(up, egui::PointerButton::Primary, false)],
+            );
+            let vol = app.trk_vol[0];
+            let census = frame_color_census(&mut app, &ctx, rect.expand(6.0));
+
+            match saved {
+                Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+                None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+            }
+            crate::kit::set_active_palette(None);
+            crate::theme::set_active_theme(None);
+            let _ = std::fs::remove_dir_all(&dir);
+            (rect, vol, census)
+        }
+
+        let (rect_a, vol_a, cen_a) = measure("a", OVERLAY_NO_SKIN);
+        let (rect_b, vol_b, cen_b) = measure("b", OVERLAY_WITH_SKIN);
+
+        assert_eq!(rect_a, rect_b, "the skin must not move the hit rect");
+        assert_eq!(vol_a, vol_b, "the skin must not change the value");
+        assert!(
+            vol_a != 0 || vol_b != 0,
+            "the drag must actually move the fader (a no-op pin proves nothing)"
+        );
+        // The seam is ACTIVE: the with-skin census carries pixels the
+        // no-skin one does not (additive paint, never a loss).
+        let lost: Vec<u32> = cen_a.iter().filter(|c| !cen_b.contains(c)).copied().collect();
+        assert!(
+            lost.is_empty(),
+            "the skin must never REMOVE base pixels: lost {lost:?}"
+        );
+        assert!(
+            cen_b.len() > cen_a.len(),
+            "the skin must add pixels (the seam painted): {} vs {}",
+            cen_a.len(),
+            cen_b.len()
+        );
+    }
+
+    /// v251/v269 paint-tier law: the overlay pass NEVER requests a repaint
+    /// (a source pin owns it — active lines only, concat-split needles so
+    /// this pin cannot pass vacuously off its own literals).
+    #[test]
+    fn v331_overlay_no_repaint_wake() {
+        // (a) the paint engine itself never requests a repaint.
+        let src = include_str!("theme/overlay.rs");
+        let hits: Vec<&str> = src
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && t.contains("request_repaint")
+            })
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "the overlay pass must never wake the repaint loop: {hits:?}"
+        );
+        // (b) the pass call site exists and is ACTIVE (the needle is
+        // concat-split: this file's own literal never spells it whole).
+        let ui_src = include_str!("ui.rs");
+        let needle = concat!("crate::theme::overlay::", "paint(&");
+        let active = ui_src
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("///") && t.contains(needle)
+            })
+            .count();
+        assert_eq!(active, 1, "exactly one active overlay-pass call site");
     }
 
     /// v304 helper: one frame's painted-color census — every Rect/Circle

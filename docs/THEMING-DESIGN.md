@@ -1172,3 +1172,46 @@ for the engine card's reference; not a PR, never merged.
 10. **Docs:** `THEMING.md` overlay/skins sections + `theme_schema.jsonc`
     blocks + a `docs/themes/analog` worked example — engine card or the docs
     sweep card `t_17b1db96` (sequence per the series manifest).
+
+### 11.11 Implementation amendments (v331, card `t_943c0c14` — SHIPPED)
+
+The engine shipped with these deltas against the § 11 sketch (the design
+wins on conflict; reality is recorded here so the next reader trusts the
+code):
+
+1. **Anchor bindings resolve to POINTS.** `$a[i]` carries the resolved
+   anchor `Pos2` with `.x` / `.y` only (the sketch implied rect fields).
+   Rect extents are available through the view-model instead:
+   `$vm.track[i].<surface>.w/.h/.cx/.cy`.
+2. **Master + param surfaces ship unrecorded.** The anchor table names
+   `master.meter`, `master.fader` and `param.row`, but v1 records only
+   `mixer.column|head|fader|gain|pan|strip` (plus param rows where the
+   fx-chain editor paints them). Anchors to an unrecorded surface DROP
+   per the hidden-surface rule (§ 11.6) — never a stale rect. Recording
+   the master section is a follow-up.
+3. **The mute flag bit ships as 0.** The VM publishes selected / solo /
+   rec-arm; the mute table has no published getter yet, so bit 1 is
+   reserved-false until one lands (the `SeamVars.mute` seam field has the
+   same gap).
+4. **`when` gates are reserved.** The expression language has no bool
+   result in an overlay context (only the skin-seam context answers
+   bools), so a `when` gate cannot be expressed yet — a non-bool gate
+   skips the element with a diagnostic. Comparison functions are a
+   follow-up to the shared language (additive; existing inputs unaffected).
+5. **Paint-time protected-overlap drop is deferred.** v1 ships the
+   resolve-time protected-anchor rejection (row 19) as THE contract; the
+   `protected` rect list in `OverlayFrame` is empty until the protected-
+   rect registry lands. The pass is paint-only by construction
+   (`OverlayFrame` carries `&Context`, never a `Ui` — it cannot allocate
+   widgets or register interaction), so clicks cannot be swallowed.
+6. **Skin seams wired in v1:** `fader` (mix-column vol + gain) and
+   `knob` (fx-chain param rows). `toggle` / `led` schemas validate and
+   resolve; their seams land with the analog-theme card.
+7. **Budget semantics confirmed:** a budget violation (elements / prims
+   per element / total prims / binding nodes) rejects the WHOLE overlay
+   block; a malformed BINDING or unknown anchor drops only its element.
+   The frame-budget tripwire uses `FRAME_BUDGET_MS = 2.0` at the max
+   load (64 tracks, 1024 prims).
+8. **The pass is the LAST step of `ui_root`** and never calls
+   `request_repaint` (v251/v269 paint-tier law; the source pin
+   `v331_overlay_no_repaint_wake` owns it, concat-split needles).

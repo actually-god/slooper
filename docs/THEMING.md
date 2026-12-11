@@ -407,6 +407,75 @@ High contrast (black panel, bright text and accent):
 A light-base variant is `"base": "light"` plus the same overrides — note the
 floor is checked against the LIGHT surfaces then.
 
+## Custom elements (T4) — `overlay` and `skins`
+
+Themes can draw custom elements ON TOP of the base GUI and re-skin the four
+core widgets — still pure data (no code execution, no fs/net/env access; a
+theme stays data by design).
+
+### `overlay` — anchored primitives
+
+`overlay.elements[]` lists elements; each element carries:
+
+- `id` (unique string), `layer`: `"surface"` (L1 — clipped to the anchor's
+  rect) or `"canvas"` (L2 — above the panels, clip = the anchor union),
+  an optional `when` bool-expression gate (RESERVED in v1: the expression
+  language cannot yet produce a bool in an overlay context — a follow-up
+  adds comparison functions; a non-bool gate skips the element with a
+  diagnostic) and optional `for: "edges"` (one iteration per routing
+  edge — the patch-cable pattern).
+- `anchors[]`: `{ "surface": <name>, "track": <int or "=expr"> }` — a
+  surface is one of `mixer.column|head|fader|gain|pan|strip`,
+  `master.meter|fader`, `param.row` or `topbar.status` (protected —
+  anchoring to it is rejected). An anchor that is hidden, scrolled out or
+  absent this frame DROPS the element — never a stale rect. `$a[0]`,
+  `$a[1]` bind the resolved anchor points (`.x` / `.y`).
+- `primitives[]`: the closed set — `rect`, `circle`, `line`, `bezier`,
+  `text`, `image`. Every numeric/color parameter accepts a literal or a
+  `"=expr"` binding over the expression language plus the read-only
+  view-model `$vm.*` below.
+
+An `image` `src` names a file inside the theme's OWN asset folder
+(`themes/<name>/`); names are validated (no traversal, lowercase, PNG,
+≤ 2048 px, ≤ 4 MiB per theme). A decode failure falls back to a flat
+fill + a diagnostic — never a crash.
+
+### The view-model `$vm.*` (read-only)
+
+Binding `$vm.*` asks the engine for a once-per-frame snapshot — built ONLY
+when some binding actually reads it (a theme without `$vm` bindings pays
+nothing; the built-in look pays nothing):
+
+- `$vm.track[i]` — `.color`, `.flags` bits (selected / mute / solo /
+  rec-arm), `.fader`, `.gain`, `.pan` (0..1 through the SAME helpers the
+  dB readouts use), and the recorded surface rects
+  (`.column/.head/.fader/.gain/.pan/.strip` each with `.x/.y/.w/.h/.cx/.cy`).
+- `$vm.edges[k]` — `.src`, `.dst`, `.kind`: the REAL routing topology
+  (sidechain sends + master-bound routes).
+- `$vm.master` — `.level`, `.peak`, `.fader`.
+
+No handles, paths or names cross into the theme — the snapshot is plain
+data, bounded (≤ 512 edges, truncated-with-diagnostic above that).
+
+### `skins` — paint-only widget recipes
+
+`skins.fader|knob|toggle|led` each accept
+`{ "chrome": { "fill" | "src" | "stroke" | "stroke_width" | "radius", "fit" },
+"indicator": "cap" | "pointer", "hide_base_indicator": bool }`.
+A skin re-paints ONLY: the base widget keeps hit-testing, ranges, hover
+text, keyboard/MIDI-learn behavior and cursor. `hide_base_indicator`
+requires an indicator AND a chrome (a rejection otherwise — never a hole).
+
+### Budgets and the failure model (design § 11.5)
+
+Caps: 256 elements, 64 primitives per element, 1024 primitives total,
+512 edges, 256 binding nodes, 2048 px images, 4 MiB of assets per theme.
+A budget violation rejects the whole `overlay` block (tokens and skins
+survive); an element-level problem (malformed binding, unknown anchor,
+sub-floor text color) drops ONLY that element. Every diagnosis carries
+line:col and rides the STATUS echo — never a Settings list. The overlay
+pass is paint-tier: it never requests a repaint (v251/v269 law).
+
 ## Not themable (v1)
 
 - **Data palettes** — clip/note/lane colors, grid, meters, spectrum, the clip
@@ -420,7 +489,10 @@ floor is checked against the LIGHT surfaces then.
   `layout.scale_interactables` (v327): whether mixer controls scale with
   their container or stay fixed while the blank space flexes.
 - **Code / custom widgets** — none. Themes are data by design; a scripted-hook
-  tier would be a new ABI major with its own design.
+  tier would be a new ABI major with its own design. v331 (T4) added the
+  DECLARATIVE custom-element layer — `overlay` primitives + `skins` recipes
+  (above) — still pure data: no code execution, and the skin tier is
+  paint-only (the base widget keeps every behavior).
 
 ## Troubleshooting
 
