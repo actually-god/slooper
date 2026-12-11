@@ -641,6 +641,47 @@ pub fn default_corners() -> [i16; 4] {
     [0, 1, 0, 1]
 }
 
+/// v335 (card t_a4c0609e): the mixer subwindow's TWO renderings — the
+/// docked STRIP layout (one strip per track, `mixer_body`) and the
+/// COLUMN layout (one tall channel column per track — the mix-page
+/// painter reused INSIDE the window, no twin). F9 / the toolbar toggle /
+/// the rebindable action flip between them; the dock edge picks the
+/// default (see `MixerViewMemory`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum MixerView {
+    /// One horizontal strip per track (the historic docked layout).
+    #[default]
+    Strip,
+    /// One vertical channel column per track (the mix-page layout).
+    Columns,
+}
+
+/// v335 (card t_a4c0609e): the remembered view PER DOCK-EDGE CLASS — a
+/// manual flip within an edge is remembered per class, so moving back
+/// restores it. `side` (left/right docks) defaults to STRIPS,
+/// `top_bottom` to COLUMNS (the "other layout" the 2026-12-10 report
+/// asked for), and `float` tracks the LAST-USED view: the mixer's paint
+/// pass writes it every frame the window displays, so floating shows
+/// exactly what the mixer showed last (a flip while floating updates
+/// the same field through the flip seam).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MixerViewMemory {
+    pub side: MixerView,
+    pub top_bottom: MixerView,
+    pub float: MixerView,
+}
+
+impl Default for MixerViewMemory {
+    fn default() -> Self {
+        Self {
+            side: MixerView::Strip,
+            top_bottom: MixerView::Columns,
+            float: MixerView::Strip,
+        }
+    }
+}
+
 /// Everything Settings persists.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)] // partial / hand-edited files keep the rest at defaults
@@ -1005,6 +1046,14 @@ pub struct Config {
     /// VERTICAL scroll stays the v34 R6 / v52 R5 law (follow-tracks).
     #[serde(default = "default_true")]
     pub mixer_scroll_linked: bool,
+    /// v335 (card t_a4c0609e): the mixer subwindow's remembered view per
+    /// dock-edge class (see `MixerViewMemory`). F9 / the toolbar toggle /
+    /// the rebindable action flip the EFFECTIVE view and persist it as
+    /// the current class's choice; the dock edge picks the default. Old
+    /// configs without the key load the defaults (side=strips,
+    /// top/bottom=columns, float=strips).
+    #[serde(default)]
+    pub mixer_view: MixerViewMemory,
     /// v170 (card t_3d0dfae8): "Never warn again" for removing a NON-EMPTY
     /// child track. Set from the standard confirm dialog (kit::confirm);
     /// true = removing a child track with clips happens without the
@@ -1186,6 +1235,7 @@ impl Default for Config {
             spectrum_line: false,
             spec_peak_hold: false,
             mixer_scroll_linked: true,
+            mixer_view: MixerViewMemory::default(),
             lane_rm_never_warn: false,
             save_overwrite_never_warn: false,
             show_midi: true,
