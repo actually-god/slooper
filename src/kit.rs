@@ -995,7 +995,9 @@ pub enum ModSurface {
     /// The docked/floating mixer strip (mix_panel_rect): shift+wheel =
     /// horizontal scroll (the v184 MIX-SCR-1 law).
     Mixer,
-    /// The full-window mix page (mix_tab): shift+wheel = horizontal scroll.
+    /// The mixer window's column view (v335, card t_a4c0609e):
+    /// shift+wheel = horizontal scroll. The strip view shares the
+    /// mapping below (the arbiter keys the view inside the panel rect).
     MixPage,
     /// The automation curve canvas (auto_canvas_rect): alt = snap bypass
     /// (freehand placement) — the precision vocabulary.

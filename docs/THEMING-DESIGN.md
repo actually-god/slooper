@@ -1101,7 +1101,7 @@ for the engine card's reference; not a PR, never merged.
     p95/max deltas sit inside run-to-run jitter (one run's overlay p95 came
     in BELOW baseline). The overlay's share of the frame is ~20 paint shapes
     (6× 25-point polylines + 12 plug circles + 4 skin shapes) against the
-    thousands the 64-track mix page already paints. The mechanism is
+    thousands the 64-track mixer column view already paints. The mechanism is
     confirmed: declarative data → anchored beziers over REAL routing state,
     skinned slider, sub-0.03 ms at the worst track count the app allows.
 - **Traps hit (for the engine card):** (1) JSON carrying `"#rrggbb"` colors
