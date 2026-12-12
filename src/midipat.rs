@@ -211,13 +211,6 @@ pub const NB_MAX_PTS: usize = 16;
 /// Full deflection of a note curve in cents (spec range decision).
 pub const NB_MAX_CENTS: f32 = 2400.0;
 
-/// Cents → playback frequency multiplier. Composes MULTIPLICATIVELY
-/// after the note's base frequency and any detune (B_T13 lesson: bends
-/// must compose with detune, never replace it).
-pub fn cents_to_freq_mult(cents: f32) -> f32 {
-    (cents * (1.0 / 1200.0)).exp2()
-}
-
 impl NoteBend {
     /// Sanitize + wrap a control-point list (what the UI/API hands in).
     /// Accepts plain `(t, cents)` tuples — unshaped points, the v105 form.
@@ -1865,11 +1858,6 @@ mod tests {
         }
         assert_eq!(c.cents_at(-0.5), 0.0, "hold first");
         assert_eq!(c.cents_at(3.0), 1200.0, "hold last — 808 slides stay put");
-        // The engine's freq mult composes multiplicatively (B_T13).
-        assert!((cents_to_freq_mult(1200.0) - 2.0).abs() < 1e-6);
-        assert!((cents_to_freq_mult(-1200.0) - 0.5).abs() < 1e-6);
-        assert!((cents_to_freq_mult(0.0) - 1.0).abs() < 1e-9);
-        assert!((cents_to_freq_mult(100.0) - 2f32.powf(1.0 / 12.0)).abs() < 1e-5);
     }
 
     #[test]
@@ -2688,5 +2676,18 @@ mod tests {
         // The EXPORT lane sounds the shape (it differs from unshaped):
         let lane_plain = mk(None).bake_bends_for_export();
         assert_ne!(lane_shaped, lane_plain, "shape must reach the audible bake");
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `cents_to_freq_mult` is
+    /// GONE — the production bend path converts cents to SEMITONES
+    /// (roll-space), never to a frequency multiplier. Needles concat!-split
+    /// (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_midipat() {
+        let src = include_str!("midipat.rs");
+        assert!(
+            !src.contains(concat!("fn ", "cents_to_freq_mult(")),
+            "cents_to_freq_mult retired (v345)"
+        );
     }
 }
