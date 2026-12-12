@@ -1,7 +1,7 @@
 // v33: load-time profiler for the plugin open path. Usage:
 //   cargo run --release --example v33_load_probe -- <path> [<path> ...]
 // Prints one `T <kind> <ms> <path>` line per plugin (plus LOADFAIL rows).
-// Run each hostile vendor in its own child (see the v19 audit driver note).
+// Run each hostile vendor in its own child (see the v19 audit driver: examples/plugin_one.rs).
 use std::path::PathBuf;
 use std::time::Instant;
 
