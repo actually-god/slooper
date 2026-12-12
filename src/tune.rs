@@ -90,8 +90,9 @@ pub fn tune_key(k: u8) -> f64 {
 }
 
 /// Cent width of one EDO step.
+#[allow(dead_code)] // the R1 identity pin reads it (v345: was pub)
 #[inline]
-pub fn cents_per_step(n: u32) -> f64 {
+fn cents_per_step(n: u32) -> f64 {
     1200.0 / n as f64
 }
 
@@ -1690,5 +1691,18 @@ mod tests {
         for k in 0..=127u8 {
             assert!(label(12, 60, k).pack.is_none(), "N=12 k={k}");
         }
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `cents_per_step` (the
+    /// R1 1200/N identity) stays private — tested, not public API.
+    /// Needles concat!-split (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_tune() {
+        let src = include_str!("tune.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "cents_per_step(")),
+            "cents_per_step must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "cents_per_step(n: u32)")));
     }
 }
