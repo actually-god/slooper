@@ -77,6 +77,7 @@ Section "slooper"
   File "${SLOOPER_SRC}\LICENSE"
   File "${SLOOPER_SRC}\LICENSE-GPL-2.0.txt"
   File "${SLOOPER_SRC}\THIRD-PARTY-NOTICES.md"
+  File "${SLOOPER_SRC}\LICENSE-OFL-EdoAccidentals.txt"
 
   CreateDirectory "$SMPROGRAMS\slooper"
   CreateShortcut "$SMPROGRAMS\slooper\slooper.lnk" "$INSTDIR\slooper.exe" "" "$INSTDIR\slooper.exe" 0
@@ -112,6 +113,7 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\LICENSE-GPL-2.0.txt"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.md"
+  Delete "$INSTDIR\LICENSE-OFL-EdoAccidentals.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 
