@@ -452,7 +452,8 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
    table persists positionally too: layout changes require a width change +
    a migration arm in `midi::migrate_shortcuts` — never renumber in place.
 4. **Behavior specs live in tests and docs** (`README.md`, `docs/USAGE.md`,
-   `IDEA.md`, `tests/e2e.rs`, and the `vNN_*` pins). Current pins: the
+   `tests/e2e.rs`, and the `vNN_*` pins; `IDEA.md` is a one-line project
+   blurb, not a spec). Current pins: the
    metronome defines the grid and runs on its own free-running clock while
    the transport is stopped (metro on + transport off = click track,
    playhead frozen, clips silent); the click is
