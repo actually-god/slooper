@@ -66,8 +66,8 @@ you can edit — see [USAGE.md](USAGE.md#presets).
 
 | Effect | File | What it does | Key params |
 | --- | --- | --- | --- |
-| **Compressor** | `compressor.rs` | Leveler: peak detector, soft-knee ratio, makeup, parallel mix | threshold −60–0 dB · ratio ≤24 · attack · release · knee · makeup · mix |
-| **Sidechain Compressor** | `sidechain_comp.rs` | Feed-forward ducking keyed by the mixer **SC** row — key-only at depth 1 (the sidechain demo effect) | key threshold · ratio · attack · release · duck amount |
+| **Compressor** | `compressor.rs` | Leveler: peak detector, soft-knee ratio, makeup, parallel mix; **ext sc** blends the slot's sidechain key into the detector (100% = key-only) and **duck** scales the reduction (the factory preset *Sidechain duck* = the old Sidechain Compressor) | threshold −60–0 dB · ratio ≤24 · attack · release · knee · makeup · mix · ext sc · duck |
+| ~~Sidechain Compressor~~ *(deprecated v349)* | `sidechain_comp.rs` | Superseded by Compressor (**ext sc** 100% + **duck**). Still seeded and loadable so saved chains keep working; no longer offered in the **+ effect** picker | key threshold · ratio · attack · release · duck amount |
 | **Limiter** | `limiter.rs` | Transparent clipper/limiting with three modes, or a per-side hard clipper for parallel-NY chains | mode · threshold dB · ratio · attack (0.05 ms min) · release |
 | **Multiband** | `multiband.rs` | LR-crossover 3-band compressor **or** maximiser with per-band gain and mix | low/mid/high crossover · per-band threshold · per-band gain · ratio · maximise |
 | **Transient** | `transient.rs` | Splits attack vs sustain with two envelopes and re-balances them — more punch or more body, after the fact | detect ms · smooth ms · transient 0–2.5 · sustain 0–2.5 |

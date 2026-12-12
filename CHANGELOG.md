@@ -6,6 +6,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ## [Unreleased]
 
+### Changed
+
+- **Sidechain Compressor folded into Compressor.** The stock Compressor
+  gains a **duck** slider (how much of the computed gain reduction is
+  applied; 100% = the old behavior, so existing chains and presets sound
+  identical). With **ext sc** at 100% the detector listens to the key only,
+  which makes Compressor a full sidechain ducker — the new factory preset
+  **Sidechain duck** reproduces the old Sidechain Compressor's defaults
+  (at a hard knee — the two soft-knee curves differ slightly). The old *Sidechain Compressor* is deprecated: it no longer
+  appears in the **+ effect** picker, but stays installed and loadable so
+  every saved chain and project that uses it keeps working.
+
 ### Added
 
 - **Timeline horizontal scrollbar.** The arrangement grid gets a visible
