@@ -90,13 +90,6 @@ extern "C" fn destroy(state: *mut core::ffi::c_void) {
     }
 }
 
-/// Amplitude -> dBFS (20*log10) with a hard floor so silence can never
-/// produce -inf/NaN.
-#[inline]
-fn db(x: f32) -> f32 {
-    (if x < 1.0e-7 { 1.0e-7 } else { x }).ln() * 8.685889638
-}
-
 extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const f32) -> f32 {
     run(state, input, params, 0.0)
 }
@@ -146,11 +139,11 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     // amt = 0 leaves the original target expression untouched (bit-exact).
     if attack != st.k_att {
         st.k_att = attack;
-        st.c_att = (-(1.0 / (attack as f64 * 0.001 * sr))).exp() as f32;
+        st.c_att = dsp::one_pole_ms(attack as f64, sr) as f32;
     }
     if release != st.k_rel {
         st.k_rel = release;
-        st.c_rel = (-(1.0 / (release as f64 * 0.001 * sr))).exp() as f32;
+        st.c_rel = dsp::one_pole_ms(release as f64, sr) as f32;
     }
     if ratio != st.k_ratio {
         st.k_ratio = ratio;
@@ -175,7 +168,7 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     //   over <= 0        -> 0 dB
     //   0 < over < knee  -> (1/R-1) * over^2 / (2*knee)   (quadratic knee)
     //   over >= knee     -> (1/R-1) * (over - knee/2)     (hard slope)
-    let over = db(st.env) - threshold;
+    let over = dsp::db(st.env) - threshold;
     let gr = if over <= 0.0 {
         0.0
     } else if knee > 0.0 && over < knee {

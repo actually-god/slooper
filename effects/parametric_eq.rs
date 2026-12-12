@@ -92,7 +92,7 @@ impl Biquad {
         let (freq, gain, q) = ((freq as f64).clamp(10.0, hi), gain as f64, (q as f64).clamp(0.05, 40.0));
         let w0 = core::f64::consts::TAU * freq / sr;
         let (sw, cw) = w0.sin_cos();
-        let alpha = sw / (2.0 * q);
+        let alpha = dsp::rbj_alpha(sw, q);
         let a = (10.0_f64).powf(gain / 40.0); // peaking/shelf amplitude
         let sab = a.sqrt();
         // Shelf slope: the plain-Q alpha (same alpha as every other type).
@@ -235,7 +235,7 @@ struct ParametricEq {
 impl ParametricEq {
     fn new(sample_rate: f64) -> Self {
         let sr = if sample_rate.is_finite() && sample_rate > 1.0 { sample_rate } else { 48000.0 };
-        let an_release = (-(1.0 / (sr * 0.08))).exp(); // ~80 ms peak decay
+        let an_release = dsp::one_pole_tau(sr * 0.08); // ~80 ms peak decay
         let mut s = Self {
             sr,
             bands: core::array::from_fn(|_| Biquad::new()),

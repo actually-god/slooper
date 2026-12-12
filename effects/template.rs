@@ -100,6 +100,25 @@
 include!("effect_api.rs");
 
 // ---------------------------------------------------------------------------
+// OPTIONAL SHARED DSP HELPERS (v352) — the `dsp::` module in effect_api.rs
+// ---------------------------------------------------------------------------
+// The contract file also carries a small ABI-free helper module so new
+// scripts don't re-derive the same filter math (and so a fix lands once,
+// not in seven copies):
+//   dsp::db(x)              amplitude -> dBFS (hard 1e-7 floor)
+//   dsp::one_pole_ms(ms,sr) one-pole coeff from a time constant in ms
+//   dsp::one_pole_tau(tau)  one-pole coeff from a time constant in samples
+//   dsp::one_pole_hz(fc,sr) one-pole coeff from a true cutoff frequency
+//                           (the `one_c` convention: exp(-2*pi*fc/sr))
+//   dsp::rbj_alpha(sw,q)    RBJ biquad alpha = sin(w0)/(2Q)
+//   dsp::DspBiquad          DF1 biquad + BYPASS + NaN-reset run()
+//   dsp::DspAllpass1        first-order allpass (a + z^-1)/(1 + a z^-1)
+// Example: inside the k_* guard below, `st.c = dsp::one_pole_ms(att_ms, sr);`.
+// Per-site clamps (floors, coeff caps) stay AT THE CALL SITE — they are
+// voice, not math — and coefficients are computed only while the knob
+// changes, never per sample.
+
+// ---------------------------------------------------------------------------
 // 2. State — one per enabled (loop, effect-slot) instance.
 // ---------------------------------------------------------------------------
 struct Tremolo {

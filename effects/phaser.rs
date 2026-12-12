@@ -90,6 +90,10 @@ fn path(s: &mut St, side: usize, x: f64, lfo: f64, base: f64, fb: f64, stages: u
         let t = (core::f64::consts::PI * fc / s.sr).tan();
         let a = (t - 1.0) / (t + 1.0);
         // y = a*x + x1 - a*y1  (first-order allpass)
+        // v352: dsp::DspAllpass1 (effect_api.rs) is the shared first-order
+        // allpass, but it runs the a*(x-y1)+x1 association — this inline
+        // form keeps its own op order (goldened by the v230 fleet pins),
+        // so it stays put. New scripts should start from the helper.
         let ny = a * y + s.x1[side][k] - a * s.y1[side][k];
         s.x1[side][k] = y;
         s.y1[side][k] = ny;
