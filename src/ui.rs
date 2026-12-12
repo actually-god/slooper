@@ -99567,18 +99567,45 @@ mod tests {
         for i in 0..const_n {
             std::fs::write(lib.join(format!("s{i:05}.wav")), b"RIFFxxxxWAVEfmt ").unwrap();
         }
+        // v350 (card t_01e0f271): ARM THE PARK BEFORE THE WORKER EXISTS. The
+        // import seam spawns the rack-index worker immediately; with the
+        // permits still at their unlimited default (-1) it walked freely in
+        // the gap before a post-import `store(2)` landed — on a loaded CI
+        // runner that gap covered 8 batches (2048 files) and the "parked
+        // after two" assert read 2048 != 512. So: gate the worker at its
+        // entry, arm permits = 2, only THEN import, then open the gate. The
+        // guard resets both knobs on ANY exit (a panicking pin must not
+        // leak permits = 2 into the next rack pin).
+        struct WorkerKnobsReset;
+        impl Drop for WorkerKnobsReset {
+            fn drop(&mut self) {
+                crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
+                crate::assets::RACK_WORKER_BATCH_PERMITS
+                    .store(-1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _reset = WorkerKnobsReset;
+        crate::assets::RACK_WORKER_GATE.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::assets::RACK_WORKER_BATCH_PERMITS.store(2, std::sync::atomic::Ordering::Relaxed);
         let imp = structured(&mut app, "assets.import", json!({"path": lib}));
         assert_eq!(imp["kind"], "rack_folder");
         assert_eq!(imp["indexing"], json!(true));
         let fi = app.rack.len() - 1;
         let lib_str = lib.to_string_lossy().into_owned();
+        // Deterministic progressive fill: the worker is held at the gate with
+        // exactly two permits; open the gate, observe the partial listing,
+        // then release the rest.
         crate::assets::RACK_WORKER_GATE.store(false, std::sync::atomic::Ordering::Relaxed);
-        // Deterministic progressive fill: park the worker after TWO batches,
-        // observe the partial listing, then release the rest.
-        crate::assets::RACK_WORKER_BATCH_PERMITS.store(2, std::sync::atomic::Ordering::Relaxed);
         let two = 2 * crate::assets::RACK_SCAN_BATCH;
         let mut partial_seen = v316_pump_until(&mut app, &ctx, 30, |a| a.rack[fi].files.len() >= two);
         assert!(partial_seen, "the first two batches land while the worker is parked");
+        // The park must HOLD, not merely be observed once: keep pumping (the
+        // worker has every chance to overrun) and the listing stays at two
+        // batches — the observable "bounded + progressive" half of v316.
+        for _ in 0..40 {
+            frame(&mut app, &ctx, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert_eq!(app.rack[fi].files.len(), two, "permits park the worker after two batches");
         crate::assets::RACK_WORKER_BATCH_PERMITS.store(-1, std::sync::atomic::Ordering::Relaxed);
 
