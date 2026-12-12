@@ -186,7 +186,8 @@ impl Automation {
     /// `clip_pos` covering `play_len` source samples from `cut`, looping
     /// the curve with period `len_samples` (R4 semantics: the clip window
     /// CLIPS the asset, never stretches it).
-    pub fn eval_at(&self, clip_pos: i64, pos: i64, cut: i64, play_len: i64) -> f32 {
+    #[allow(dead_code)] // the R4 semantics pin reads it (v345: was pub)
+    fn eval_at(&self, clip_pos: i64, pos: i64, cut: i64, play_len: i64) -> f32 {
         let rel = pos.saturating_sub(clip_pos).saturating_add(cut);
         let local = if self.len_samples.max(1) == 0 {
             0
@@ -372,11 +373,6 @@ pub const TARGET_TRACK_MUTE: &str = "track.mute";
 pub const TARGET_TRACK_SOLO: &str = "track.solo";
 pub const TARGET_MASTER_VOL: &str = "master.vol";
 pub const TARGET_MASTER_TEMPO: &str = "master.tempo";
-
-/// True for target ids of the form `synth:<idx>` / `fx:<row>:<idx>`.
-pub fn is_plugin_target(t: &str) -> bool {
-    t.starts_with("synth:") || t.starts_with("fx:")
-}
 
 /// Human-readable target name for windows and status lines. Plugin
 /// v34 R11: where inside the CURVE a timeline position lands for one
@@ -758,8 +754,6 @@ mod tests {
     fn v11_target_helpers() {
         assert_eq!(describe_target("track.vol"), "track volume");
         assert_eq!(describe_target("fx:2:3"), "effect row 2 param 3");
-        assert!(is_plugin_target("synth:0"));
-        assert!(!is_plugin_target("track.vol"));
         assert_eq!(target_range(TARGET_MASTER_TEMPO), (20.0, 300.0));
         assert_eq!(target_range("synth:5"), (0.0, 1.0));
     }
@@ -806,5 +800,23 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `is_plugin_target` is
+    /// GONE — the predicate lives inline at its five production sites (the
+    /// BIND picker + value dispatch); `eval_at` (R4 clip-window semantics)
+    /// stays private. Needles concat!-split (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_automation() {
+        let src = include_str!("automation.rs");
+        assert!(
+            !src.contains(concat!("fn ", "is_plugin_target(")),
+            "is_plugin_target retired (v345)"
+        );
+        assert!(
+            !src.contains(concat!("pub fn ", "eval_at(")),
+            "eval_at must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "eval_at(&self")));
     }
 }
