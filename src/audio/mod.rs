@@ -1330,7 +1330,9 @@ pub struct Engine {
     selected: AtomicU8,
     /// Live input monitoring master switch (Settings checkbox; default on).
     /// Off mutes the pass-through only — levels, recording and playback
-    /// are untouched. Gate on the RT thread via `monitor_amp`.
+    /// are untouched. The RT mix gates on this atomic INLINE in
+    /// `Proc::process` (`if !monitor_on { mon_amp = 0.0 }`); `monitor_amp`
+    /// below is the test-facing mirror of that rule, not the gate itself.
     monitor_on: AtomicBool,
     /// v32: live MIDI input feeds the synthesizers (Settings checkbox;
     /// default on). Off means incoming MIDI drives bindings, the recorder
@@ -1674,7 +1676,7 @@ impl Engine {
     }
 
     #[inline]
-    pub fn rec_read(&self, i: usize, off: u32) -> f32 {
+    fn rec_read(&self, i: usize, off: u32) -> f32 {
         unsafe { *self.rec_bufs[i].add(off as usize) }
     }
 
@@ -2013,7 +2015,7 @@ impl Engine {
     /// track's amp when monitoring is on, hard zero when off. The RT mix
     /// gates through the same atomic — pinned by
     /// `monitoring_toggle_gates_live_input`.
-    pub fn monitor_amp(&self, sel_amp: f32) -> f32 {
+    fn monitor_amp(&self, sel_amp: f32) -> f32 {
         if self.monitor_on.load(Ordering::Relaxed) {
             sel_amp
         } else {
@@ -16586,6 +16588,31 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             active(concat!("*slot = ClipXfCfg", " { id, nodes }")),
             1,
             "single table write, inside the gated setter"
+        );
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `monitor_amp` /
+    /// `rec_read` are pin-facing mirrors of LIVE behavior (the monitoring
+    /// toggle + latency-take regression pins) and stay private; the
+    /// monitor_on field doc must no longer claim the RT gates "via
+    /// monitor_amp" (it gates inline in Proc::process). Needles
+    /// concat!-split (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_audio() {
+        let src = include_str!("mod.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "monitor_amp(")),
+            "monitor_amp must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "monitor_amp(&self")));
+        assert!(
+            !src.contains(concat!("pub fn ", "rec_read(")),
+            "rec_read must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "rec_read(&self")));
+        assert!(
+            !src.contains(concat!("Gate on the RT thread ", "via")),
+            "the false monitor_on doc claim must stay retired (v345)"
         );
     }
 }

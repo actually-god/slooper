@@ -546,7 +546,7 @@ impl Arrangement {
     }
 
     /// Every `(track, lane, clip)` index placing this asset.
-    pub fn clips_of(&self, asset: u32) -> Vec<(usize, usize, usize)> {
+    fn clips_of(&self, asset: u32) -> Vec<(usize, usize, usize)> {
         let mut out = Vec::new();
         for (t, tr) in self.tracks.iter().enumerate() {
             for (l, lane) in tr.lanes.iter().enumerate() {
@@ -975,5 +975,18 @@ mod tests {
                 assert!(got.len() > 50, "fixture lost its overlaps? {} pairs", got.len());
             }
         }
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `clips_of` stays
+    /// private — one arrangement-query pin reads it; nothing in production
+    /// does. Needles concat!-split (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_arrange() {
+        let src = include_str!("arrange.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "clips_of(")),
+            "clips_of must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "clips_of(&self")));
     }
 }
