@@ -5947,54 +5947,22 @@ impl App {
         // v35: PARAMETERS window joins the dock system — registry slot,
         // shared body, floating chrome (with carry) owned here.
         // v82: the title string has ONE home (registry slot + window).
-        let idx = self.dyn_reg(DynKind::Params, Self::params_title(entry.name()));
-        if self.dyn_dock_skip(idx) {
-            return;
-        }
-        let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
-        let mut open = true;
-        let ms = win_min_size(self, idx);
-        let mut w = egui::Window::new(Self::params_title(entry.name()))
-            .id(egui::Id::new("slooper_params_win"))
-            .default_pos([420.0, 140.0])
-            .default_width(460.0)
-            .default_height(460.0)
-            .min_width(ms[0])
-            .min_height(ms[1])
-            .open(&mut open);
-        if let Some(r) = self.dyn_rect(idx) {
-            w = w
-                .default_pos([r[0], r[1]])
-                .default_width(r[2])
-                .default_height(r[3]);
-        }
-        if dragging {
-            w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
-        }
-        // v305 (card t_34178526): a geometry writer (windows.move/resize,
-        // undock, layout restore) staged a forced rect — default_* is
-        // ignored once the Area/Resize state exists, so consume the
-        // request through the two public levers. Skipped while the user
-        // carries the window (the request survives to the next frame).
-        let forced = if dragging {
-            None
-        } else {
-            self.take_float_rect_req(idx)
-        };
-        if let Some(p) = forced {
-            w = apply_forced_rect(w, p);
-        }
-        // v305 phase 2: while a forced rect is HELD the body fills the
-        // offered rect — the window frame is CONTENT-sized.
-        let holding = self.float_rect_hold_get(idx).is_some();
-        let resp = w.show(ctx, |ui| forced_body(holding, ui, |ui| {
-            body_clipped(ui, |ui| self.params_body(ui, target, &entry))
-        }));
+        let title = Self::params_title(entry.name());
+        let idx = self.dyn_reg(DynKind::Params, title.clone());
+        // v348: ONE floating scaffold (`dyn_window`) — dock-skip, open flag,
+        // floor, carry, forced-rect adoption, rect memory all live there.
+        let (open, _) = self.dyn_window(
+            ctx,
+            idx,
+            true,
+            title,
+            egui::Id::new("slooper_params_win"),
+            |w| w.default_pos([420.0, 140.0]).default_width(460.0).default_height(460.0),
+            true,
+            |app, ui| app.params_body(ui, target, &entry),
+        );
         if !open {
             self.params_win = None;
-        }
-        if let Some(out) = resp.map(|r| r.response.rect) {
-            self.dyn_remember(idx, out);
         }
     }
 
@@ -7003,53 +6971,21 @@ impl App {
         };
         let (hw, hh) = ed.size_hint();
         let idx = self.dyn_reg(DynKind::Fx(t, r), title.clone());
-        if self.dyn_dock_skip(idx) {
-            return;
-        }
-        let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
-        let mut open = true;
-        let ms = win_min_size(self, idx);
-        let mut w = egui::Window::new(RichText::new(title).strong())
-            .id(egui::Id::new(("fxeditor", t, r)))
-            .open(&mut open)
-            .resizable(true)
-            .default_size([hw + 16.0, hh + 64.0])
-            .min_width(ms[0])
-            .min_height(ms[1]);
-        if let Some(rc) = self.dyn_rect(idx) {
-            w = w
-                .default_pos([rc[0], rc[1]])
-                .default_width(rc[2])
-                .default_height(rc[3]);
-        }
-        if dragging {
-            w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
-        }
-        // v44: deliberately NOT wrapped in `body_clipped` — the plugin
+        // v44: deliberately NOT body_clipped (clip=false) — the plugin
         // editor is a native window with its own WM-pinned size (v36);
         // its content floor is the editor's real minimum.
-        // v305 (card t_34178526): a geometry writer (windows.move/resize,
-        // undock, layout restore) staged a forced rect — default_* is
-        // ignored once the Area/Resize state exists, so consume the
-        // request through the two public levers. Skipped while the user
-        // carries the window (the request survives to the next frame).
-        let forced = if dragging {
-            None
-        } else {
-            self.take_float_rect_req(idx)
-        };
-        if let Some(p) = forced {
-            w = apply_forced_rect(w, p);
-        }
-        // v305 phase 2: while a forced rect is HELD the body fills the
-        // offered rect — the window frame is CONTENT-sized.
-        let holding = self.float_rect_hold_get(idx).is_some();
-        let resp = w.show(ui, |ui| forced_body(holding, ui, |ui| self.fx_editor_body(ui, t, r)));
+        let (open, _) = self.dyn_window(
+            ui.ctx(),
+            idx,
+            true,
+            RichText::new(title).strong(),
+            egui::Id::new(("fxeditor", t, r)),
+            |w| w.resizable(true).default_size([hw + 16.0, hh + 64.0]),
+            false,
+            |app, ui| app.fx_editor_body(ui, t, r),
+        );
         if !open {
             self.fx_editor = None;
-        }
-        if let Some(out) = resp.map(|rr| rr.response.rect) {
-            self.dyn_remember(idx, out);
         }
     }
 
@@ -12851,50 +12787,17 @@ impl App {
         // v35: DRUM MACHINE joins the dock system — registry slot, one
         // shared body, floating chrome (with carry tracking) owned here.
         let idx = self.dyn_reg(DynKind::Drums, "DRUM MACHINE".into());
-        if self.dyn_dock_skip(idx) {
-            return;
-        }
-        let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
-        let mut open = self.show_drums;
-        let ctx = ui.ctx().clone();
-        let ms = win_min_size(self, idx);
-        let mut w = egui::Window::new("drum machine")
-            .id(egui::Id::new("drum_machine_window"))
-            .open(&mut open)
-            .resizable(true)
-            .default_width(760.0)
-            .min_width(ms[0])
-            .min_height(ms[1]);
-        if let Some(r) = self.dyn_rect(idx) {
-            w = w
-                .default_pos([r[0], r[1]])
-                .default_width(r[2])
-                .default_height(r[3]);
-        }
-        if dragging {
-            w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
-        }
-        // v305 (card t_34178526): a geometry writer (windows.move/resize,
-        // undock, layout restore) staged a forced rect — default_* is
-        // ignored once the Area/Resize state exists, so consume the
-        // request through the two public levers. Skipped while the user
-        // carries the window (the request survives to the next frame).
-        let forced = if dragging {
-            None
-        } else {
-            self.take_float_rect_req(idx)
-        };
-        if let Some(p) = forced {
-            w = apply_forced_rect(w, p);
-        }
-        // v305 phase 2: while a forced rect is HELD the body fills the
-        // offered rect — the window frame is CONTENT-sized.
-        let holding = self.float_rect_hold_get(idx).is_some();
-        let resp = w.show(&ctx, |ui| forced_body(holding, ui, |ui| body_clipped(ui, |ui| self.drum_win_body(ui))));
+        let (open, _) = self.dyn_window(
+            ui.ctx(),
+            idx,
+            self.show_drums,
+            "drum machine",
+            egui::Id::new("drum_machine_window"),
+            |w| w.resizable(true).default_width(760.0),
+            true,
+            |app, ui| app.drum_win_body(ui),
+        );
         self.show_drums = open;
-        if let Some(out) = resp.map(|r| r.response.rect) {
-            self.dyn_remember(idx, out);
-        }
     }
 
     /// v39: MASTER OUT — the pro master section, mirroring the meter
@@ -12904,51 +12807,17 @@ impl App {
     /// A dynamic (dockable) window; default docks right next to the MIXER.
     fn master_out_window(&mut self, ui: &mut egui::Ui) {
         let idx = self.dyn_reg(DynKind::Master, "MASTER OUT".into());
-        if self.dyn_dock_skip(idx) {
-            return;
-        }
-        let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
-        let mut open = self.show_master;
-        let ctx = ui.ctx().clone();
-        let ms = win_min_size(self, idx);
-        let mut w = egui::Window::new("master out")
-            .id(egui::Id::new("master_out_window"))
-            .open(&mut open)
-            .resizable(true)
-            .default_width(560.0)
-            .default_height(190.0)
-            .min_width(ms[0])
-            .min_height(ms[1]);
-        if let Some(r) = self.dyn_rect(idx) {
-            w = w
-                .default_pos([r[0], r[1]])
-                .default_width(r[2])
-                .default_height(r[3]);
-        }
-        if dragging {
-            w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
-        }
-        // v305 (card t_34178526): a geometry writer (windows.move/resize,
-        // undock, layout restore) staged a forced rect — default_* is
-        // ignored once the Area/Resize state exists, so consume the
-        // request through the two public levers. Skipped while the user
-        // carries the window (the request survives to the next frame).
-        let forced = if dragging {
-            None
-        } else {
-            self.take_float_rect_req(idx)
-        };
-        if let Some(p) = forced {
-            w = apply_forced_rect(w, p);
-        }
-        // v305 phase 2: while a forced rect is HELD the body fills the
-        // offered rect — the window frame is CONTENT-sized.
-        let holding = self.float_rect_hold_get(idx).is_some();
-        let resp = w.show(&ctx, |ui| forced_body(holding, ui, |ui| body_clipped(ui, |ui| self.master_out_body(ui))));
+        let (open, _) = self.dyn_window(
+            ui.ctx(),
+            idx,
+            self.show_master,
+            "master out",
+            egui::Id::new("master_out_window"),
+            |w| w.resizable(true).default_width(560.0).default_height(190.0),
+            true,
+            |app, ui| app.master_out_body(ui),
+        );
         self.show_master = open;
-        if let Some(out) = resp.map(|r| r.response.rect) {
-            self.dyn_remember(idx, out);
-        }
     }
 
     /// v123: the ONE clip-LED clear seam — "reset I", the small clip LED
@@ -13987,47 +13856,24 @@ impl App {
                 &mut action,
             );
         } else {
-            let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
-            let ms = win_min_size(self, idx);
-            let mut w = egui::Window::new("Automation")
-                .id(egui::Id::new("dynwin-auto"))
-                .default_pos([190.0, 320.0])
+            // v348: the shared floating scaffold (`dyn_window`).
+            let (o, _) = self.dyn_window(
+                ui.ctx(),
+                idx,
+                true,
+                "Automation",
+                egui::Id::new("dynwin-auto"),
                 // v44: explicit natural size (HEAD auto-expanded from
                 // content to ~685x459; a clipped body needs the defaults —
                 // 620 was too narrow and truncated the length DragValue).
-                .default_width(AUTO_WIN_W)
-                .default_height(AUTO_WIN_H)
-                .min_width(ms[0])
-                .min_height(ms[1])
-                .open(&mut open);
-            if let Some(r) = self.dyn_rect(idx) {
-                w = w
-                    .default_pos([r[0], r[1]])
-                    .default_width(r[2])
-                    .default_height(r[3]);
-            }
-            if dragging {
-                w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
-            }
-            // v305 (card t_34178526): a geometry writer (windows.move/resize,
-            // undock, layout restore) staged a forced rect — default_* is
-            // ignored once the Area/Resize state exists, so consume the
-            // request through the two public levers. Skipped while the user
-            // carries the window (the request survives to the next frame).
-            let forced = if dragging {
-                None
-            } else {
-                self.take_float_rect_req(idx)
-            };
-            if let Some(p) = forced {
-                w = apply_forced_rect(w, p);
-            }
-            // v305 phase 2: while a forced rect is HELD the body fills the
-            // offered rect — the window frame is CONTENT-sized.
-            let holding = self.float_rect_hold_get(idx).is_some();
-            let resp = w.show(ui.ctx(), |ui| forced_body(holding, ui, |ui| {
-                body_clipped(ui, |ui| {
-                    self.auto_inner(
+                |w| {
+                    w.default_pos([190.0, 320.0])
+                        .default_width(AUTO_WIN_W)
+                        .default_height(AUTO_WIN_H)
+                },
+                true,
+                |app, ui| {
+                    app.auto_inner(
                         ui,
                         &mut ed,
                         &targets,
@@ -14038,11 +13884,9 @@ impl App {
                         bar_s,
                         &mut action,
                     )
-                });
-            }));
-            if let Some(out) = resp.map(|r| r.response.rect) {
-                self.dyn_remember(idx, out);
-            }
+                },
+            );
+            open = o;
         }
         if action == 1 || action == 2 {
             self.auto_commit(&mut ed, track, action == 2);
@@ -16347,47 +16191,23 @@ impl App {
             );
         } else {
             let screen = ui.ctx().viewport_rect();
-            let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
-            let ms = win_min_size(self, idx);
-            let mut w = egui::Window::new("\u{266b} Piano roll")
-                .id(egui::Id::new("piano_roll_win"))
-                .open(&mut open)
+            // v348: the shared floating scaffold (`dyn_window`).
+            let (o, r) = self.dyn_window(
+                ui.ctx(),
+                idx,
+                true,
+                "\u{266b} Piano roll",
+                egui::Id::new("piano_roll_win"),
                 // Fill the GUI: open near-fullscreen so composing gets room.
-                .default_pos(egui::pos2(36.0, 70.0))
-                .default_size([
-                    (screen.width() - 64.0).clamp(560.0, 2600.0),
-                    (screen.height() - 150.0).clamp(380.0, 2000.0),
-                ])
-                .min_width(ms[0])
-                .min_height(ms[1]);
-            if let Some(r) = self.dyn_rect(idx) {
-                w = w
-                    .default_pos([r[0], r[1]])
-                    .default_width(r[2])
-                    .default_height(r[3]);
-            }
-            if dragging {
-                w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
-            }
-            // v305 (card t_34178526): a geometry writer (windows.move/resize,
-            // undock, layout restore) staged a forced rect — default_* is
-            // ignored once the Area/Resize state exists, so consume the
-            // request through the two public levers. Skipped while the user
-            // carries the window (the request survives to the next frame).
-            let forced = if dragging {
-                None
-            } else {
-                self.take_float_rect_req(idx)
-            };
-            if let Some(p) = forced {
-                w = apply_forced_rect(w, p);
-            }
-            // v305 phase 2: while a forced rect is HELD the body fills the
-            // offered rect — the window frame is CONTENT-sized.
-            let holding = self.float_rect_hold_get(idx).is_some();
-            resp = w.show(ui, |ui| forced_body(holding, ui, |ui| {
-                body_clipped(ui, |ui| {
-                    self.roll_inner(
+                |w| {
+                    w.default_pos(egui::pos2(36.0, 70.0)).default_size([
+                        (screen.width() - 64.0).clamp(560.0, 2600.0),
+                        (screen.height() - 150.0).clamp(380.0, 2000.0),
+                    ])
+                },
+                true,
+                |app, ui| {
+                    app.roll_inner(
                         ui,
                         &mut roll,
                         sec_per_beat,
@@ -16403,11 +16223,10 @@ impl App {
                         &mut placed,
                         &mut curve_echo,
                     )
-                });
-            }));
-            if let Some(out) = resp.as_ref().map(|r| r.response.rect) {
-                self.dyn_remember(idx, out);
-            }
+                },
+            );
+            open = o;
+            resp = r;
         }
         // Keyboard focus: the LAST primary click decides. Inside the
         // window → the roll owns Ctrl+C/V/A, Delete and swallows the
@@ -21337,10 +21156,6 @@ impl App {
             DynKind::Synth(t),
             format!("\u{266a} {stem} \u{b7} track {}", t + 1),
         );
-        if self.dyn_dock_skip(idx) {
-            return;
-        }
-        let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
         // v52 R2: the sampler's window now hosts the KEY MAP inline, so
         // a FRESH sampler window opens wide enough for the C2..C6 roll
         // (tracks the user resized keep their own rect and the roll
@@ -21350,53 +21165,26 @@ impl App {
             .desc(&stem)
             .map(|d| d.params.first().is_some_and(|p| p.label == "asset"))
             .unwrap_or(false);
-        let mut open = true;
-        let ms = win_min_size(self, idx);
-        let mut w = egui::Window::new(format!("\u{266a} {stem} \u{b7} track {}", t + 1))
-            .id(egui::Id::new(("synthwin", t)))
-            .open(&mut open)
-            .default_size(if is_sampler {
-                [SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H]
-            } else {
-                // v180 (card t_bd658af5): was 420 — clipped the kit rows'
-                // tail; the budget math lives at SYNTH_WIN_DEF_W.
-                [SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H]
-            })
-            .min_width(ms[0])
-            .min_height(ms[1]);
-        if let Some(r) = self.dyn_rect(idx) {
-            w = w
-                .default_pos([r[0], r[1]])
-                .default_width(r[2])
-                .default_height(r[3]);
-        }
-        if dragging {
-            w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
-        }
-        // v305 (card t_34178526): a geometry writer (windows.move/resize,
-        // undock, layout restore) staged a forced rect — default_* is
-        // ignored once the Area/Resize state exists, so consume the
-        // request through the two public levers. Skipped while the user
-        // carries the window (the request survives to the next frame).
-        let forced = if dragging {
-            None
-        } else {
-            self.take_float_rect_req(idx)
-        };
-        if let Some(p) = forced {
-            w = apply_forced_rect(w, p);
-        }
-        // v305 phase 2: while a forced rect is HELD the body fills the
-        // offered rect — the window frame is CONTENT-sized.
-        let holding = self.float_rect_hold_get(idx).is_some();
-        let resp = w.show(ui, |ui| forced_body(holding, ui, |ui| {
-            body_clipped(ui, |ui| self.synth_sliders_body(ui, t))
-        }));
+        let (open, _) = self.dyn_window(
+            ui.ctx(),
+            idx,
+            true,
+            format!("\u{266a} {stem} \u{b7} track {}", t + 1),
+            egui::Id::new(("synthwin", t)),
+            |w| {
+                w.default_size(if is_sampler {
+                    [SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H]
+                } else {
+                    // v180 (card t_bd658af5): was 420 — clipped the kit rows'
+                    // tail; the budget math lives at SYNTH_WIN_DEF_W.
+                    [SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H]
+                })
+            },
+            true,
+            |app, ui| app.synth_sliders_body(ui, t),
+        );
         if !open {
             self.synth_win = None;
-        }
-        if let Some(out) = resp.map(|r| r.response.rect) {
-            self.dyn_remember(idx, out);
         }
     }
 
@@ -22374,7 +22162,6 @@ impl App {
         size: (i32, i32),
         painted: bool,
     ) {
-        let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
         let mut open = true;
         let mut w = egui::Window::new(win_title(self, idx))
             .id(egui::Id::new(("embed-chrome", kind.key())))
@@ -22383,12 +22170,7 @@ impl App {
             .collapsible(false)
             .constrain(false)
             .fade_in(false);
-        if let Some(r) = self.dyn_rect(idx) {
-            w = w
-                .default_pos([r[0], r[1]])
-                .default_width(r[2])
-                .default_height(r[3]);
-        } else {
+        if self.dyn_rect(idx).is_none() {
             // No remembered float rect yet: open just big enough to hold
             // the plugin's own area (chrome borders included). W12c: the
             // plugin's area is physical px, the chrome speaks points —
@@ -22396,9 +22178,9 @@ impl App {
             let (sw, sh) = crate::vstedit::editor_slot_points(size, ctx.pixels_per_point());
             w = w.default_size(egui::vec2(sw + 16.0, sh + 30.0));
         }
-        if dragging {
-            w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
-        }
+        // v348: remembered rect + carry follow through the shared scaffold
+        // half; NO forced-rect adoption (the plugin owns this size, v305).
+        let (w, _) = self.dyn_float_prep(idx, w, false);
         let resp = w.show(ctx, |ui| {
             body_clipped(ui, |ui| self.embed_body(ui, xid, size, painted))
         });
@@ -26743,6 +26525,103 @@ impl App {
     /// rect (the "subwindow shrinks a little every drag" corruption).
     fn dyn_dock_skip(&self, idx: usize) -> bool {
         is_docked(self, idx)
+    }
+
+    /// v348 (card t_f8c72fc0): the geometry half of the ONE floating-window
+    /// scaffold — remembered rect as the fresh-state default, the carry
+    /// follow (`current_pos` while the user drags the window to a dock
+    /// edge), and — when `adopt_forced` — the v305 staged-rect adoption.
+    /// Returns the configured window plus `holding` (a forced rect is HELD:
+    /// the body must fill the offered rect, see `forced_body`). The
+    /// embed-chrome calls it with `adopt_forced = false`: its size belongs
+    /// to the plugin (v305 law), everything else is shared.
+    fn dyn_float_prep<'a>(
+        &mut self,
+        idx: usize,
+        mut w: egui::Window<'a>,
+        adopt_forced: bool,
+    ) -> (egui::Window<'a>, bool) {
+        let dragging = self.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
+        if let Some(r) = self.dyn_rect(idx) {
+            w = w
+                .default_pos([r[0], r[1]])
+                .default_width(r[2])
+                .default_height(r[3]);
+        }
+        if dragging {
+            w = w.current_pos(egui::pos2(self.drag_pos[0], self.drag_pos[1]));
+        }
+        if !adopt_forced {
+            return (w, false);
+        }
+        // v305 (card t_34178526): a geometry writer (windows.move/resize,
+        // undock, layout restore) staged a forced rect — default_* is
+        // ignored once the Area/Resize state exists, so consume the
+        // request through the two public levers. Skipped while the user
+        // carries the window (the request survives to the next frame).
+        let forced = if dragging {
+            None
+        } else {
+            self.take_float_rect_req(idx)
+        };
+        if let Some(p) = forced {
+            w = apply_forced_rect(w, p);
+        }
+        // v305 phase 2: while a forced rect is HELD the body fills the
+        // offered rect — the window frame is CONTENT-sized.
+        (w, self.float_rect_hold_get(idx).is_some())
+    }
+
+    /// v348 (card t_f8c72fc0): THE floating chrome of every dockable
+    /// dynamic window — one home for the preamble/tail that nine renderers
+    /// used to hand-roll (statement order had already drifted in
+    /// auto/roll). Contract, in order: (1) a docked window (`dyn_dock_skip`,
+    /// v213 DOCK-HOLD — also while carried) paints NOTHING here — the dock
+    /// pass owns its body — and yields `(open0, None)`; (2) the window (title + id +
+    /// the caller's `shape` = default-size/resizable only) is built with the
+    /// shared `.open` flag, the `win_min_size` floor (the v305 ONE
+    /// floor home), then `dyn_float_prep`; (3) the body runs through
+    /// `forced_body` (+ `body_clipped` when `clip`, v44: the fx editor's
+    /// native plugin window is deliberately unclipped); (4) the frame's
+    /// rect is remembered (`dyn_remember`: persisted float rect + config
+    /// dirty). Returns `(open, response)` — the caller maps `!open` onto
+    /// its OWN close flag (the owner-flag differs per window). `open0` is
+    /// the initial flag (`show_drums`/`show_master` windows start from
+    /// their owner flag; everyone else passes `true`).
+    #[allow(clippy::too_many_arguments)]
+    fn dyn_window<R>(
+        &mut self,
+        ctx: &egui::Context,
+        idx: usize,
+        open0: bool,
+        title: impl Into<egui::WidgetText>,
+        id: egui::Id,
+        shape: impl for<'o> FnOnce(egui::Window<'o>) -> egui::Window<'o>,
+        clip: bool,
+        body: impl FnOnce(&mut App, &mut egui::Ui) -> R,
+    ) -> (bool, Option<egui::InnerResponse<Option<R>>>) {
+        if self.dyn_dock_skip(idx) {
+            return (open0, None);
+        }
+        let mut open = open0;
+        let ms = win_min_size(self, idx);
+        let w = shape(egui::Window::new(title).id(id).open(&mut open))
+            .min_width(ms[0])
+            .min_height(ms[1]);
+        let (w, holding) = self.dyn_float_prep(idx, w, true);
+        let resp = w.show(ctx, |ui| {
+            forced_body(holding, ui, |ui| {
+                if clip {
+                    body_clipped(ui, |ui| body(self, ui))
+                } else {
+                    body(self, ui)
+                }
+            })
+        });
+        if let Some(out) = resp.as_ref().map(|r| r.response.rect) {
+            self.dyn_remember(idx, out);
+        }
+        (open, resp)
     }
 
     /// v0.15: the two right-click popups every automatable value answers
@@ -37171,50 +37050,18 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
         DynKind::Synths(t),
         format!("SYNTHS \u{2014} track {}", t + 1),
     );
-    if app.dyn_dock_skip(idx) {
-        return;
-    }
-    let dragging = app.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
-    let mut open = true;
-    let ms = win_min_size(app, idx);
-    let mut w =
-        egui::Window::new(RichText::new(format!("SYNTHS \u{2014} track {}", t + 1)).strong())
-            .id(egui::Id::new(("dynwin-synthpick", t)))
-            .open(&mut open)
-            .min_width(ms[0])
-            .min_height(ms[1])
-            .default_height(460.0);
-    if let Some(r) = app.dyn_rect(idx) {
-        w = w
-            .default_pos([r[0], r[1]])
-            .default_width(r[2])
-            .default_height(r[3]);
-    }
-    if dragging {
-        w = w.current_pos(egui::pos2(app.drag_pos[0], app.drag_pos[1]));
-    }
-    // v305 (card t_34178526): a geometry writer (windows.move/resize,
-    // undock, layout restore) staged a forced rect — default_* is
-    // ignored once the Area/Resize state exists, so consume the
-    // request through the two public levers. Skipped while the user
-    // carries the window (the request survives to the next frame).
-    let forced = if dragging {
-        None
-    } else {
-        app.take_float_rect_req(idx)
-    };
-    if let Some(p) = forced {
-        w = apply_forced_rect(w, p);
-    }
-    // v305 phase 2: while a forced rect is HELD the body fills the
-    // offered rect — the window frame is CONTENT-sized.
-    let holding = app.float_rect_hold_get(idx).is_some();
-    let resp = w.show(ui, |ui| forced_body(holding, ui, |ui| body_clipped(ui, |ui| synth_pick_body(ui, app, t))));
+    let (open, _) = app.dyn_window(
+        ui.ctx(),
+        idx,
+        true,
+        RichText::new(format!("SYNTHS \u{2014} track {}", t + 1)).strong(),
+        egui::Id::new(("dynwin-synthpick", t)),
+        |w| w.default_height(460.0),
+        true,
+        |app, ui| synth_pick_body(ui, app, t),
+    );
     if !open {
         app.synth_pick = None;
-    }
-    if let Some(out) = resp.map(|r| r.response.rect) {
-        app.dyn_remember(idx, out);
     }
 }
 
@@ -41574,55 +41421,22 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App) {
         format!("MIXER CHAIN — track {}", loop_i + 1)
     };
     let idx = app.dyn_reg(DynKind::Chain(loop_i), title.clone());
-    if app.dyn_dock_skip(idx) {
-        return;
-    }
-    let dragging = app.free_drag.map(|(i, _)| i == idx).unwrap_or(false);
-    let mut open = true;
-    let ms = win_min_size(app, idx);
-    let mut w = egui::Window::new(RichText::new(title).strong())
-            .id(egui::Id::new(("dynwin-chain", loop_i)))
-            .open(&mut open)
-            .min_width(ms[0])
-            .min_height(ms[1])
-            // v44: HEAD auto-sized this window to its content's DESIRED
-            // extent (measured 617x630 fresh: slot list + add-row + rescan);
-            // the clipped body propagates only mins, so pin the natural
-            // opening size. Users may now shrink freely below it (R1).
-            .default_size([617.0, 630.0]);
-    if let Some(r) = app.dyn_rect(idx) {
-        w = w
-            .default_pos([r[0], r[1]])
-            .default_width(r[2])
-            .default_height(r[3]);
-    }
-    if dragging {
-        w = w.current_pos(egui::pos2(app.drag_pos[0], app.drag_pos[1]));
-    }
-    // v305 (card t_34178526): a geometry writer (windows.move/resize,
-    // undock, layout restore) staged a forced rect — default_* is
-    // ignored once the Area/Resize state exists, so consume the
-    // request through the two public levers. Skipped while the user
-    // carries the window (the request survives to the next frame).
-    let forced = if dragging {
-        None
-    } else {
-        app.take_float_rect_req(idx)
-    };
-    if let Some(p) = forced {
-        w = apply_forced_rect(w, p);
-    }
-    // v305 phase 2: while a forced rect is HELD the body fills the
-    // offered rect — the window frame is CONTENT-sized.
-    let holding = app.float_rect_hold_get(idx).is_some();
-    let resp = w.show(ui, |ui| forced_body(holding, ui, |ui| {
-        body_clipped(ui, |ui| chain_win_body(ui, app, loop_i))
-    }));
+    let (open, _) = app.dyn_window(
+        ui.ctx(),
+        idx,
+        true,
+        RichText::new(title).strong(),
+        egui::Id::new(("dynwin-chain", loop_i)),
+        // v44: HEAD auto-sized this window to its content's DESIRED
+        // extent (measured 617x630 fresh: slot list + add-row + rescan);
+        // the clipped body propagates only mins, so pin the natural
+        // opening size. Users may now shrink freely below it (R1).
+        |w| w.default_size([617.0, 630.0]),
+        true,
+        |app, ui| chain_win_body(ui, app, loop_i),
+    );
     if !open {
         app.fx_window = None;
-    }
-    if let Some(out) = resp.map(|r| r.response.rect) {
-        app.dyn_remember(idx, out);
     }
 }
 
@@ -78720,9 +78534,11 @@ mod tests {
             .replace(' ', "")),
             "hosted rows must bind through the ONE automation gesture seam"
         );
-        // The title has ONE home (def + 2 calls, and the format literal
-        // exists exactly once in the whole production scan).
-        assert_eq!(ui_src.matches("params_title(").count(), 3);
+        // The title has ONE home (def + 1 call, and the format literal
+        // exists exactly once in the whole production scan). v348: the
+        // scaffold takes the title ONCE (registry slot + window share the
+        // local), so the two former call sites collapsed into one.
+        assert_eq!(ui_src.matches("params_title(").count(), 2);
         assert_eq!(
             ui_src
                 .matches(&concat!(r#"format!("{name}\u{2014}"#, r#"parameters")"#).replace(' ', ""))
@@ -106574,14 +106390,19 @@ mod tests {
         assert_eq!(win_min_size(&app, params), [80.0, 70.0]);
     }
 
-    /// v305 source law: EVERY floating-window builder consumes the staged
-    /// forced rect and reads the ONE floor home. The card's bug class was
-    /// "builders apply default_* only, which egui ignores once the state
-    /// exists" — a builder that forgets the adoption silently reverts.
+    /// v305 source law (RETARGETED by v348): EVERY floating-window builder
+    /// consumes the staged forced rect and reads the ONE floor home. The
+    /// card's bug class was "builders apply default_* only, which egui
+    /// ignores once the state exists" — a builder that forgets the
+    /// adoption silently reverts. v348 hoisted the nine hand-rolled
+    /// copies into ONE home (`dyn_window` → `dyn_float_prep`), so the law
+    /// is now: the adoption call lives in exactly two places (the shared
+    /// scaffold + the primary `draw_float`), the floor is read by the
+    /// scaffold exactly once, and every dyn builder routes through the
+    /// scaffold (v348_dyn_window_scaffold_single_home pins that half).
     /// The embed-chrome (WM-managed plugin chrome, not MCP-addressable)
     /// deliberately does NOT adopt — its size belongs to the plugin.
-    /// Regions are the builder fns (each hosts exactly one float window);
-    /// needles are concat!-split so this pin's own source can never
+    /// Needles are concat!-split so this pin's own source can never
     /// satisfy the scan (W12e), and the prod-window truncation at the
     /// column-0 `mod tests` keeps the pin out of its own scan.
     #[test]
@@ -106606,22 +106427,13 @@ mod tests {
             flat.len()
         );
         let needle = concat!("apply_forced_rect", "(w,p)");
-        let self_floor = concat!("win_min_size", "(self,idx)");
-        let app_floor = concat!("win_min_size", "(app,idx)");
-        // (builder fn, expected floor receiver shape)
-        let builders = [
-            ("fnparams_window", self_floor),
-            ("fnfx_editor_window", self_floor),
-            ("fndrum_window", self_floor),
-            ("fnmaster_out_window", self_floor),
-            ("fnauto_pass", self_floor),
-            ("fnroll_pass", self_floor),
-            ("fnsynth_sliders_window", self_floor),
-            ("fnsynth_pick_window", app_floor),
-            ("fneffects_window", app_floor),
-            ("fndraw_float", app_floor),
-        ];
-        for (fname, floor) in builders {
+        // Total adoption sites: the shared scaffold + draw_float.
+        assert_eq!(
+            flat.matches(needle).count(),
+            2,
+            "adoption call sites drifted from 2 (dyn_float_prep + draw_float)"
+        );
+        let region_of = |fname: &str| -> String {
             let fs = flat
                 .find(fname)
                 .unwrap_or_else(|| panic!("{fname} vanished from the prod window"));
@@ -106629,22 +106441,22 @@ mod tests {
             let show = rest
                 .find("w.show(")
                 .unwrap_or_else(|| panic!("{fname}: no float show call"));
-            let region = &rest[..show];
-            assert!(
-                region.contains(needle),
-                "{fname}: the float builder must consume the staged rect"
-            );
-            assert!(
-                region.contains(floor),
-                "{fname}: the builder must read win_min_size (the one floor home)"
-            );
-        }
-        // Total adoption sites: exactly the ten builders.
-        assert_eq!(
-            flat.matches(needle).count(),
-            10,
-            "adoption call sites drifted from 10"
+            rest[..show].to_string()
+        };
+        // The shared half adopts AND the primary float builder adopts.
+        let prep = region_of("fndyn_float_prep");
+        assert!(prep.contains(needle), "dyn_float_prep must consume the staged rect");
+        let win = region_of("fndyn_window");
+        assert!(
+            win.contains(concat!("win_min_size", "(self,idx)")),
+            "the scaffold must read win_min_size (the one floor home)"
         );
+        assert!(
+            win.contains(concat!("dyn_float_prep", "(idx,w,true)")),
+            "the scaffold must adopt through dyn_float_prep"
+        );
+        let df = region_of("fndraw_float");
+        assert!(df.contains(needle) && df.contains(concat!("win_min_size", "(app,idx)")));
         // The embed-chrome does NOT adopt (WM-managed size).
         let ea = flat
             .find("(\"embed-chrome\",kind.key())")
@@ -106652,9 +106464,148 @@ mod tests {
         let esub = &flat[ea..];
         let eregion = &esub[..esub.find("w.show(").expect("embed show")];
         assert!(
-            !eregion.contains(needle),
+            !eregion.contains(needle) && eregion.contains(concat!("dyn_float_prep", "(idx,w,false)")),
             "embed-chrome must not adopt — its size belongs to the plugin"
         );
+    }
+
+    /// v348 (card t_f8c72fc0) source law: the floating/docked window
+    /// scaffold has ONE home. Every dockable dynamic window's builder
+    /// (params, fx editor, drums, master, automation, roll, synth sliders,
+    /// synth picker, mixer chain) routes through `App::dyn_window`; none
+    /// of them hand-rolls the preamble/tail (`free_drag` carry probe,
+    /// `dyn_remember`, forced-rect adoption, `win_min_size`, the open
+    /// flag's `w.show`) again — a dock-law amendment (v47/v82/v213/v305)
+    /// is now ONE edit. The embed-chrome keeps its own show (plugin-owned
+    /// size) but shares the geometry half. Polarity: the scaffold's own
+    /// body still carries each step (so a gutted scaffold goes red too).
+    #[test]
+    fn v348_dyn_window_scaffold_single_home() {
+        let src = include_str!("ui.rs");
+        let prod: String = src
+            .split("\nmod tests")
+            .next()
+            .unwrap()
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("///")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(prod.len() > 100_000, "prod window vacated");
+        // fn region: from `fn name(` to the next fn/attr boundary.
+        let region = |name: &str| -> String {
+            let needle = format!("fn {name}");
+            let at = prod
+                .find(&needle)
+                .unwrap_or_else(|| panic!("{name} vanished"));
+            let rest = &prod[at + needle.len()..];
+            let end = ["\n    fn ", "\nfn ", "\n    #[allow", "\n    pub fn "]
+                .iter()
+                .filter_map(|b| rest.find(b))
+                .min()
+                .unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+        let hand_rolled = [
+            concat!("free_drag", ".map(|(i, _)| i == idx)"),
+            concat!("self.dyn_remember", "(idx"),
+            concat!("app.dyn_remember", "(idx"),
+            concat!("take_float_rect", "_req(idx)"),
+            concat!("apply_forced", "_rect("),
+            concat!("win_min", "_size("),
+            concat!("float_rect_hold", "_get("),
+            concat!("self.dyn_dock", "_skip(idx)"),
+            concat!("app.dyn_dock", "_skip(idx)"),
+        ];
+        let builders = [
+            "params_window",
+            "fx_editor_window",
+            "drum_window",
+            "master_out_window",
+            "auto_pass",
+            "roll_pass",
+            "synth_sliders_window",
+            "synth_pick_window",
+            "effects_window",
+        ];
+        for b in builders {
+            let r = region(b);
+            assert!(
+                r.contains(concat!(".dyn_window", "(")),
+                "{b}: must route through the shared dyn_window scaffold"
+            );
+            if b == "auto_pass" || b == "roll_pass" {
+                // Their docked-or-floating `if docked` fork keeps no
+                // scaffold step of its own either.
+            }
+            for h in hand_rolled {
+                // auto/roll keep exactly ONE dock-skip read in their thin
+                // `*_window` wrappers, which are separate fns — none here.
+                assert!(
+                    !r.contains(h),
+                    "{b}: hand-rolls scaffold step `{h}` — it belongs in dyn_window"
+                );
+            }
+        }
+        // Polarity: the scaffold carries every step it owns.
+        let w = region("dyn_window");
+        for must in [
+            concat!("self.dyn_dock", "_skip(idx)"),
+            concat!("win_min", "_size(self, idx)"),
+            concat!("self.dyn_float", "_prep(idx, w, true)"),
+            concat!("forced", "_body("),
+            concat!("self.dyn_remember", "(idx, out)"),
+        ] {
+            assert!(w.contains(must), "dyn_window lost step `{must}`");
+        }
+        let prep = region("dyn_float_prep");
+        for must in [
+            concat!("free_drag", ".map(|(i, _)| i == idx)"),
+            concat!("current", "_pos("),
+            concat!("take_float_rect", "_req(idx)"),
+            concat!("apply_forced", "_rect(w, p)"),
+        ] {
+            assert!(prep.contains(must), "dyn_float_prep lost step `{must}`");
+        }
+        // embed-chrome: shares the geometry half, still owns its show().
+        let e = region("embed_chrome");
+        assert!(e.contains(concat!("dyn_float_prep", "(idx, w, false)")));
+        assert!(!e.contains(concat!("free_drag", ".map(")));
+    }
+
+    /// v348 behavior: the shared scaffold still does its job through the
+    /// real UI. A FLOATING drum machine (a) paints, (b) is remembered —
+    /// the persisted float rect is populated and config marked dirty (the
+    /// `dyn_remember` tail), and (c) once DOCKED the scaffold yields
+    /// completely (no ghost float: the body paints exactly once, the
+    /// DOCK-HOLD contract of `dyn_dock_skip`).
+    #[test]
+    fn v348_scaffold_remembers_float_rect_and_yields_when_docked() {
+        let mut app = headless_app("v348scaffold");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        app.show_master = false;
+        app.show_drums = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!is_docked(&app, 4), "drums start floating");
+        let r = win_rect(&app, 4);
+        assert!(
+            r[2] > 8.0 && r[3] > 8.0,
+            "the scaffold's dyn_remember tail stored the floating rect: {r:?}"
+        );
+        // Dock it: the floating copy must vanish (scaffold yields).
+        dock_at(&mut app, 4, 1, egui::pos2(1380.0, 300.0));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(is_docked(&app, 4));
+        assert!(app.dock_rects[4][2] > 8.0, "docked body painted");
+        // The open flag still maps back to the owner's flag: dock-close
+        // clears show_drums (the owner flag the scaffold returns through).
+        set_visible(&mut app, 4, false);
+        assert!(!app.show_drums);
     }
 
     /// v305 source law: windows.resize clamps with the ONE floor home —
