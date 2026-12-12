@@ -33,6 +33,13 @@ fn main() -> eframe::Result {
         #[cfg(windows)]
         slooper::crash::note_panic(info);
         eprintln!("[slooper] panic: {info}");
+        // v355 (row 22): the ONE stand-down — the theme overlay pass runs
+        // under catch_unwind, and a hook that aborts at panic START would
+        // pre-empt that guard. Only while the pass is guarded; any other
+        // panic still aborts below.
+        if slooper::theme::overlay::pass_is_guarded() {
+            return;
+        }
         std::process::abort();
     }));
     // v94/MCP-01: `slooper --mcp-bridge` = stdio↔HTTP shim for stdio-only
