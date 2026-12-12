@@ -679,9 +679,10 @@ impl Instance {
         }
     }
 
-    /// Readback of the published (normalized) custom-curve table —
-    /// pins, the map-window preview, and `spawn_fresh` carry-over.
-    pub fn map_nodes_snapshot(&self) -> Vec<crate::xfcurve::XfNode> {
+    /// Readback of the published (normalized) custom-curve table — the pin
+    /// suite verifies `set_map_nodes` normalization and the `spawn_fresh`
+    /// carry-over through it.
+    fn map_nodes_snapshot(&self) -> Vec<crate::xfcurve::XfNode> {
         self.map_xf.read().map(|t| t.to_vec()).unwrap_or_default()
     }
 
@@ -5429,5 +5430,19 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             lin,
             "dangling custom -> bit-exact linear, even after custom played"
         );
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `map_nodes_snapshot`
+    /// stays private — the v193 normalization + spawn_fresh carry-over pins
+    /// read through it; nothing in production does. Needles concat!-split
+    /// (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_synth() {
+        let src = include_str!("synth.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "map_nodes_snapshot(")),
+            "map_nodes_snapshot must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "map_nodes_snapshot(&self")));
     }
 }

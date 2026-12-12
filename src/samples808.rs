@@ -23,7 +23,7 @@
 //! "808-Kit" drum-kit preset (v69 format) that arms 16 of the pack sounds
 //! onto a track in one click from the kit bar.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Folder name (under the app data dir) the pack is seeded into.
 pub const PACK_DIRNAME: &str = "808";
@@ -143,34 +143,6 @@ pub fn pack_dir() -> PathBuf {
 /// its own sub-folder group.
 pub fn samples_root() -> PathBuf {
     data_dir().join("samples")
-}
-
-/// True when `path` is the seeded pack folder (compared trimmed/absolute).
-pub fn is_pack_dir(path: &str) -> bool {
-    let p = Path::new(path.trim());
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(p)
-    } else {
-        p.to_path_buf()
-    };
-    // Lexically normalise "./" and "../" segments (the folder string may
-    // come from a config file written with a slightly different form).
-    let norm = |q: &Path| -> PathBuf {
-        let mut out = PathBuf::new();
-        for c in q.components() {
-            match c {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
-    };
-    norm(&abs) == norm(&pack_dir())
 }
 
 /// Seed the pack: create the folder and (re)write every file whose CONTENT
@@ -524,13 +496,9 @@ mod tests {
     }
 
     #[test]
-    fn pack_dir_follows_xdg_and_is_comparable() {
+    fn pack_dir_follows_xdg() {
         let dir = pack_dir();
         assert!(dir.ends_with("samples/808"));
-        let s = dir.to_string_lossy().into_owned();
-        assert!(is_pack_dir(&s));
-        assert!(is_pack_dir(&format!("{s}/")));
-        assert!(!is_pack_dir("/somewhere/else"));
     }
 
     #[test]
@@ -562,5 +530,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::env::remove_var("XDG_DATA_HOME");
         std::env::remove_var(crate::paths::DATA_DIR_ENV);
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `is_pack_dir` is GONE —
+    /// production compares through pack_dir() directly. Needles
+    /// concat!-split (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_samples808() {
+        let src = include_str!("samples808.rs");
+        assert!(
+            !src.contains(concat!("fn ", "is_pack_dir(")),
+            "is_pack_dir retired (v345)"
+        );
     }
 }
