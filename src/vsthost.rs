@@ -3104,6 +3104,7 @@ fn lib_cache() -> &'static Mutex<std::collections::BTreeMap<PathBuf, CachedLib>>
 static INSTANTIATIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Instantiations performed so far — observability + test hook.
+#[allow(dead_code)] // the v17 scan-cache pin reads it (v345: was pub)
 fn instantiation_count() -> u64 {
     INSTANTIATIONS.load(Ordering::Relaxed)
 }
@@ -3221,6 +3222,7 @@ const IDLE_TICK_MS: u64 = 30;
 static GUI_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 
 /// GUI-thread iterations so far; increases once per pump tick.
+#[allow(dead_code)] // the v16 pump-rate pin reads it (v345: was pub)
 fn gui_heartbeat() -> u64 {
     GUI_HEARTBEAT.load(Ordering::Relaxed)
 }

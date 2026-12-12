@@ -1675,6 +1675,7 @@ impl Engine {
         unsafe { self.rec_bufs[i].add(off as usize).write(v) };
     }
 
+    #[allow(dead_code)] // latency-take pin readback only (v345: was pub)
     #[inline]
     fn rec_read(&self, i: usize, off: u32) -> f32 {
         unsafe { *self.rec_bufs[i].add(off as usize) }
@@ -2015,6 +2016,7 @@ impl Engine {
     /// track's amp when monitoring is on, hard zero when off. The RT mix
     /// gates through the same atomic — pinned by
     /// `monitoring_toggle_gates_live_input`.
+    #[allow(dead_code)] // observation API of that pin only (v345: was pub)
     fn monitor_amp(&self, sel_amp: f32) -> f32 {
         if self.monitor_on.load(Ordering::Relaxed) {
             sel_amp
