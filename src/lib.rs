@@ -257,4 +257,33 @@ mod hygiene_tests {
              add a one-line pointer to the docs/AGENT-GUIDE.md roster: {dead:?}"
         );
     }
+
+    /// v341 (card t_cf06dd20): examples/v33_load_probe.rs used to point its
+    /// child-process guidance at a "v19 audit driver note" that exists
+    /// nowhere in the tree. The real v19 audit driver IS in the tree:
+    /// examples/plugin_one.rs ("v19: audit ONE plugin path in a dedicated
+    /// process"). Pin all three legs of that contract so the pointer can
+    /// never rot back into a phantom reference.
+    #[test]
+    fn v341_load_probe_points_at_real_v19_driver() {
+        use std::path::Path;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let probe = std::fs::read_to_string(root.join("examples/v33_load_probe.rs"))
+            .expect("examples/v33_load_probe.rs vanished");
+        // Negative leg: the dead "audit driver note" phrasing is gone.
+        assert!(
+            !probe.contains("audit driver note"),
+            "v33_load_probe.rs references the phantom 'v19 audit driver note' again"
+        );
+        // Positive leg: the guidance names the real v19 audit driver file.
+        assert!(
+            probe.contains("examples/plugin_one.rs"),
+            "v33_load_probe.rs no longer points at the real v19 audit driver (examples/plugin_one.rs)"
+        );
+        // Resolve leg: the pointer's target exists in this checkout.
+        assert!(
+            root.join("examples/plugin_one.rs").is_file(),
+            "examples/plugin_one.rs vanished — v33_load_probe's pointer is dead"
+        );
+    }
 }
