@@ -78465,9 +78465,19 @@ mod tests {
             5,
             "every presetbar surface carries its folder for clipped hovers"
         );
-        assert!(
-            !prod.contains("clip_rect().max.x"),
-            "measurement must not fork: only kit::row_clipped reads the clip edge"
+        // v340 (card t_7915a9b0) retarget — the v279 write-inventory move
+        // (sanctioned site 1->2): the clip-edge read gains ONE sanctioned
+        // site, the grid scrollbar's hit-band clamp — a VISIBILITY
+        // boundary (the band may not own pixels egui's clip makes
+        // ungrabbable), NOT truncation measurement, so kit::row_clipped
+        // stays the only truncation reader. Exact count: a second fork
+        // still fails the pin.
+        assert_eq!(
+            prod.matches("clip_rect().max.x").count(),
+            1,
+            "the only clip-edge reader in ui.rs is the v340 grid scrollbar's \
+             band clamp (a visibility boundary); truncation measurement stays \
+             kit::row_clipped's alone"
         );
         let pb = include_str!("presetbar.rs");
         assert_eq!(pb.matches("kit::row_clipped(").count(), 1);
