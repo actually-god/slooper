@@ -56932,6 +56932,727 @@ mod tests {
         assert_eq!(active, 1, "exactly one active overlay-pass call site");
     }
 
+    // =========================================================================
+    // v338 (ANALOG-1, card t_1403f4be): the bundled 'analog' theme —
+    // hardware-console chrome + textured knob/slider/fader/toggle/LED skins
+    // on the T4 engine. Every behavioral pin drives the REAL UI through
+    // frame(); the theme ships BUNDLED (App::new publishes it — no theme
+    // sandbox needed to select it).
+    // =========================================================================
+
+    /// v338 helper: one frame's FULL output with an explicit event list
+    /// (the v331 rig — shapes are the pre-tessellation clip list; the
+    /// textures law consumes the delta before anything reads shapes).
+    fn v338_frame(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                events,
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        out.textures_delta.clear();
+        out
+    }
+
+    /// v338 helper: the deterministic shape dump — every Rect/Circle/Text
+    /// shape as (clip, geometry, colors); the opaque variants collapse to a
+    /// per-shape marker (identical across themes — the theme paints
+    /// rect/circle/line/text only, and the marker keeps their ORDER).
+    /// `animation_time` is zeroed by the caller (v89 pin law).
+    fn v338_shape_dump(out: &egui::FullOutput) -> String {
+        let mut s = String::new();
+        for cs in &out.shapes {
+            s.push_str(&format!("{:?}", cs.clip_rect));
+            match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    s.push_str(&format!("R{:?}|{:?}|{:?}", r.rect, r.fill, r.stroke));
+                }
+                egui::epaint::Shape::Circle(c) => {
+                    s.push_str(&format!("C{:?}|{:?}|{:?}", c.center, c.radius, c.fill));
+                }
+                egui::epaint::Shape::Text(t) => {
+                    let mut cols = String::new();
+                    for sec in &t.galley.job.sections {
+                        cols.push_str(&format!("{:?}", sec.format.color));
+                    }
+                    s.push_str(&format!("T{:?}|{:?}|{}", t.pos, t.galley.size(), cols));
+                }
+                _ => s.push('O'),
+            }
+            s.push(';');
+        }
+        s
+    }
+
+    /// v338 helper: does a Rect shape with this exact fill cover `pt`?
+    fn v338_rect_at(out: &egui::FullOutput, pt: egui::Pos2, color: egui::Color32) -> bool {
+        out.shapes.iter().any(|cs| {
+            matches!(&cs.shape,
+                egui::epaint::Shape::Rect(r) if r.fill == color && r.rect.contains(pt))
+        })
+    }
+
+    /// v338 helper: how many shapes paint inside `rect` (the v331 AC4
+    /// census-growth protocol — a skin/overlay ADDS paint, never removes).
+    fn v338_shapes_in(out: &egui::FullOutput, rect: egui::Rect) -> usize {
+        out.shapes
+            .iter()
+            .filter(|cs| cs.clip_rect.intersects(rect))
+            .count()
+    }
+
+    /// v338 helper: the analog fader grooves (the skin's chrome fill) inside
+    /// `within`, top-to-bottom.
+    fn v338_grooves(out: &egui::FullOutput, within: egui::Rect) -> Vec<egui::Rect> {
+        let groove = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
+        let mut v: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| {
+                if let egui::epaint::Shape::Rect(r) = &cs.shape {
+                    if r.fill == groove && r.rect.height() > 8.0 && r.rect.intersects(within) {
+                        return Some(r.rect);
+                    }
+                }
+                None
+            })
+            .collect();
+        v.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+        v
+    }
+
+    /// AC1: selecting `analog` (the Settings-level seam — the sync reads
+    /// `ui_theme` every frame, LIVE, no restart) restyles the frame;
+    /// selecting built-in restores BYTE-IDENTICAL shapes.
+    #[test]
+    fn v338_analog_live_restyle() {
+        let mut app = headless_app("v338resty");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_mixer = true;
+        for _ in 0..2 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        // Baseline: the built-in look.
+        let base = v338_shape_dump(&v338_frame(&mut app, &ctx, vec![]));
+        // LIVE select — no restart, the apply seam keys on ui_theme. The
+        // egui STYLE lands the NEXT frame (Ui::new snapshots
+        // global_style at frame start; the seam runs inside the frame),
+        // so one settle frame precedes the asserted dump — the real app
+        // paints continuously and never shows the transition.
+        app.ui_theme = "analog".to_string();
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let out_a = v338_frame(&mut app, &ctx, vec![]);
+        let dump_a = v338_shape_dump(&out_a);
+        assert_ne!(base, dump_a, "analog must restyle the frame");
+        // The skin's signature: the fader groove color paints (the mix-page
+        // faders carry the fader skin once the theme is active).
+        let groove = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
+        assert!(
+            out_a
+                .shapes
+                .iter()
+                .any(|cs| matches!(&cs.shape,
+                    egui::epaint::Shape::Rect(r) if r.fill == groove)),
+            "the fader skin's groove must paint under analog"
+        );
+        // Built-in restore — byte-identical once settled (the D3 identity
+        // protocol; the style restore lands the next frame, same law).
+        app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let dump_b = v338_shape_dump(&v338_frame(&mut app, &ctx, vec![]));
+        assert_eq!(base, dump_b, "built-in must restore byte-identical shapes");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC2 (paint-only): every skinned control returns identical values,
+    /// hover text and hit rects with and without the theme. The mix-page
+    /// vol fader (recorded hit rect + drag + tooltip) is the probe; the
+    /// strip/master seams carry their own pins below.
+    #[test]
+    fn v338_analog_paint_only() {
+        let mut app = headless_app("v338paint");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        // v335: the column view lives inside the mixer window — float it
+        // (the deterministic rig; the window records the fader rects).
+        v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
+        app.show_mixer = true;
+
+        // — analog: hover text + the recorded hit rect + the drag value.
+        app.ui_theme = "analog".to_string();
+        let _ = v338_frame(&mut app, &ctx, vec![]); // style settle (v338 law)
+        let out_a = v338_frame(&mut app, &ctx, vec![]);
+        let fa = app.mix_geom.fader.first().copied().unwrap_or(egui::Rect::NOTHING);
+        assert!(fa.width() > 0.0, "the column fader must be recorded");
+        // The proven hover probe (the v175 family): the tooltip is
+        // base-owned — the skin never touches on_hover_text.
+        let tip_a = hover_until_tip(&mut app, &ctx, fa.center(), &["Track playback volume"])
+            .iter()
+            .find(|t| t.contains("Track playback volume"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !tip_a.is_empty(),
+            "the base hover text must paint under the skin"
+        );
+        let before = app.trk_vol[0];
+        let mid = fa.center();
+        let up = egui::pos2(mid.x, mid.y - 40.0);
+        v338_frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, true)]);
+        v338_frame(
+            &mut app,
+            &ctx,
+            vec![moved(up), btn(up, egui::PointerButton::Primary, false)],
+        );
+        let v_a = app.trk_vol[0];
+        assert_ne!(before, v_a, "the drag must reach the skinned fader");
+        app.set_trk_vol(0, before);
+
+        // — built-in: the SAME inputs land the SAME value, the SAME rect,
+        //   the SAME hover text.
+        app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+        let _ = v338_frame(&mut app, &ctx, vec![]); // style settle (v338 law)
+        let out_b = v338_frame(&mut app, &ctx, vec![]);
+        let fb = app.mix_geom.fader.first().copied().unwrap_or(egui::Rect::NOTHING);
+        assert_eq!(fa, fb, "the recorded hit rect must be theme-invariant");
+        let tip_b = hover_until_tip(&mut app, &ctx, fb.center(), &["Track playback volume"])
+            .iter()
+            .find(|t| t.contains("Track playback volume"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(!tip_b.is_empty(), "the hover text is base-owned — identical");
+        assert_eq!(tip_a, tip_b, "the hover text is byte-identical across themes");
+        v338_frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, true)]);
+        v338_frame(
+            &mut app,
+            &ctx,
+            vec![moved(up), btn(up, egui::PointerButton::Primary, false)],
+        );
+        let v_b = app.trk_vol[0];
+        assert_eq!(v_a, v_b, "the same drag must land the same value");
+
+        // — additive census: the skin ADDS paint over the fader region,
+        //   never loses any (the v331 AC4 protocol).
+        let ca = v338_shapes_in(&out_a, fa);
+        let cb = v338_shapes_in(&out_b, fb);
+        assert!(ca > cb, "the skin must be purely additive: {ca} vs {cb}");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC3 (law 8): ≥ 3:1 for text AND control state on every skin — the
+    /// chrome tokens against both app surfaces + the selection surface, and
+    /// the state-driven plate colors (evaluated through the REAL seam
+    /// binding path) against the re-painted label. The worst ratio is
+    /// stated in the theme header comment.
+    #[test]
+    fn v338_analog_contrast_matrix() {
+        let e = crate::theme::bundled_entries()
+            .into_iter()
+            .find(|e| e.id == "analog")
+            .expect("analog bundled");
+        let t = e.theme.expect("valid");
+        let c32 = |c: [u8; 4]| egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+        let tok = |k: &str| match t.tokens.get(k) {
+            Some(crate::theme::TokenValue::Color(c)) => c32(*c),
+            _ => panic!("token {k} missing"),
+        };
+        let panel = tok("visuals.panel_fill");
+        let window = tok("visuals.window_fill");
+        let sel = tok("visuals.selection_bg");
+        let chrome = |k: &str| match t.chrome.get(k) {
+            Some(c) => c32(*c),
+            None => panic!("chrome token {k} missing"),
+        };
+        let mut worst = f32::MAX;
+        let mut worst_pair = String::new();
+        let mut check = |fg: egui::Color32, bg: egui::Color32, pair: &str| {
+            let r = crate::kit::contrast_ratio(fg, bg);
+            if r < worst {
+                worst = r;
+                worst_pair = pair.to_string();
+            }
+            assert!(r >= 3.0, "{pair}: {r:.2} < 3.00");
+        };
+        // The text family on every surface (the resolve machinery already
+        // rejected otherwise — this pin MEASURES and states the matrix).
+        for k in [
+            "chrome.text",
+            "chrome.muted",
+            "chrome.accent",
+            "chrome.danger",
+            "chrome.destroy",
+            "chrome.warn",
+            "chrome.rec_on",
+            "chrome.auto",
+            "chrome.caption",
+            "chrome.readout",
+        ] {
+            check(chrome(k), panel, &format!("{k} on panel"));
+            check(chrome(k), window, &format!("{k} on window"));
+        }
+        check(chrome("chrome.text"), sel, "chrome.text on selection");
+        check(chrome("chrome.muted"), sel, "chrome.muted on selection");
+
+        // The skin plates — through the REAL binding path (eval_ex over the
+        // seam context, exactly what skin_paint evaluates).
+        let skins = t.skins.expect("skins");
+        let plate = |skin: &crate::theme::overlay::Skin, sv: crate::theme::overlay::SeamVars| {
+            let empty = crate::theme::overlay::OverlayVm::default();
+            let ctxb = crate::theme::overlay::BindCtx {
+                vm: &empty,
+                iter: None,
+                track_idx: None,
+                anchors: [None, None],
+                anchor_track: None,
+                seam: Some(sv),
+            };
+            match skin.chrome.as_ref().expect("plate has chrome") {
+                crate::theme::overlay::Chrome::Vector { fill, .. } => {
+                    c32(crate::theme::overlay::eval_ex(fill, &ctxb)
+                        .and_then(|v| match v {
+                            crate::theme::expr::Value::Color(c) => Ok(c),
+                            o => Err(format!("needs a color, got {}", o.type_name())),
+                        })
+                        .expect("plate fill evaluates"))
+                }
+                _ => panic!("the analog plates are vector recipes"),
+            }
+        };
+        let sv = |mute: bool, solo: bool, rec: bool| crate::theme::overlay::SeamVars {
+            mute,
+            solo,
+            rec,
+            ..Default::default()
+        };
+        let label = chrome("chrome.text");
+        let toggle = skins.get("toggle").expect("toggle skin");
+        let led = skins.get("led").expect("led skin");
+        check(plate(toggle, sv(true, false, false)), label, "mute plate vs label");
+        check(plate(toggle, sv(false, true, false)), label, "solo plate vs label");
+        check(plate(toggle, sv(false, false, false)), label, "rest plate vs label");
+        check(plate(led, sv(false, false, true)), label, "rec lamp vs label");
+        check(plate(led, sv(false, false, false)), label, "lamp rest vs label");
+        eprintln!(
+            "DIAG v338 contrast: worst {worst:.2} ({worst_pair}) — the theme header states the matrix"
+        );
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC6: `analog` appears in the Settings combo + MCP `ui_theme` choices
+    /// (both read the published registry), resolves from the EMBEDDED copy
+    /// with zero diagnostics, and is reserved (a user file can never shadow
+    /// it). THEMING.md lists it beside `minimal`.
+    #[test]
+    fn v338_analog_choices() {
+        let (dir, saved) = theme_sandbox_files("v338choices", &[]);
+        crate::theme::rescan(&dir);
+        let reg = crate::theme::registry();
+        assert!(
+            reg.iter().any(|e| e.id == "analog"),
+            "analog in the published registry: {:?}",
+            reg.iter().map(|e| e.id.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(reg[0].id, "minimal", "bundled themes lead the registry");
+        assert_eq!(reg[1].id, "analog", "analog is bundled too");
+        assert!(
+            crate::theme::choices().iter().any(|c| c == "analog"),
+            "the Settings combo + MCP choices list it"
+        );
+        assert!(
+            crate::theme::RESERVED_IDS.contains(&"analog"),
+            "reserved — a user file can never shadow it"
+        );
+        let disk = dir.join("analog.theme.jsonc");
+        assert!(disk.exists(), "the reference copy seeds");
+        assert_eq!(
+            std::fs::read_to_string(&disk).unwrap(),
+            include_str!("../themes/analog.theme.jsonc"),
+            "reference copy content-equal to the embedded one"
+        );
+        // The doc lists it beside minimal.
+        let doc = include_str!("../docs/THEMING.md");
+        assert!(doc.contains("analog"), "THEMING.md lists the analog theme");
+        theme_sandbox_restore(dir, saved);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC5: the ledger doc names every skin → its alternate path + the
+    /// out-of-reach list (the declutter-ledger standard, docs/themes/minimal.md).
+    #[test]
+    fn v338_analog_ledger_doc() {
+        let doc = include_str!("../docs/themes/analog.md");
+        for needle in [
+            "skins.fader",
+            "skins.knob",
+            "skins.toggle",
+            "skins.led",
+            "tape",
+            "cheeks",
+            "ticks",
+            "vu_needle",
+            "alternate path",
+            "Out of reach",
+        ] {
+            assert!(doc.contains(needle), "the ledger must name {needle}");
+        }
+    }
+
+    /// The VM mute bit + SeamVars.mute ride the REAL state — the
+    /// `track_on` getter the mixer's mute button already reads
+    /// (§ 11.11.3's "no published getter" gap, closed by v338).
+    #[test]
+    fn v338_mute_bit() {
+        let app = headless_app("v338mute");
+        app.backend.engine.set_track_on(0, false);
+        let vm = app.overlay_vm();
+        assert!(vm.tracks[0].mute(), "the VM mute bit follows track_on");
+        assert!(app.seam_vars(0, 0.5).mute, "the seam binding follows too");
+        app.backend.engine.set_track_on(0, true);
+        let vm2 = app.overlay_vm();
+        assert!(!vm2.tracks[0].mute(), "the bit clears with the state");
+        assert!(!app.seam_vars(0, 0.5).mute);
+    }
+
+    /// The master section's anchors record when the body paints (§ 11.11.2
+    /// follow-up) and drop when it doesn't (the hidden-surface rule); the
+    /// VU needle rides `master.meter` and ADDS paint to the meter face
+    /// (the census-growth protocol — the bars/readouts stay underneath).
+    #[test]
+    fn v338_master_anchors() {
+        let mut app = headless_app("v338master");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_master = true;
+        // The docked MASTER body materializes over the 3-pass layout
+        // warm-up (the v249 rig law) — warm before the census baseline.
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        // Built-in: the face + fader record; the census baseline.
+        let out_b = v338_frame(&mut app, &ctx, vec![]);
+        let meter = app.mix_geom.master_meter;
+        let fader = app.mix_geom.master_fader;
+        assert!(meter.width() > 1.0, "the meter face must record: {meter:?}");
+        assert!(fader.width() > 1.0, "the master fader must record: {fader:?}");
+        let cb = v338_shapes_in(&out_b, meter);
+        // Analog: the needle + hub + scale dome ADD paint to the face.
+        app.ui_theme = "analog".to_string();
+        let out_a = v338_frame(&mut app, &ctx, vec![]);
+        let ca = v338_shapes_in(&out_a, meter);
+        assert!(ca > cb, "the VU needle must add paint: {ca} vs {cb}");
+        // Closed: the anchors drop (row 18 — never a stale rect).
+        app.show_master = false;
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.mix_geom.master_meter,
+            egui::Rect::NOTHING,
+            "a closed master section leaves NOTHING behind"
+        );
+        assert_eq!(app.mix_geom.master_fader, egui::Rect::NOTHING);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// MUST 3: mute/solo as hardware switch plates, REC/STOP as a hardware
+    /// lamp — on BOTH mixer surfaces. The plate color is state-driven off
+    /// the seam's OWN state (no cross-talk); the base labels ride the
+    /// plates; every CLICK still toggles (the status echo is the proof —
+    /// paint-only at button level).
+    #[test]
+    fn v338_toggle_led_seams() {
+        let mut app = headless_app("v338seams");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_mixer = true;
+        app.ui_theme = "analog".to_string();
+        // Start muted — the mute plate must glow its state color.
+        app.backend.engine.set_track_on(0, false);
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+
+        let mute_plate = egui::Color32::from_rgb(0x3d, 0x41, 0x48);
+        let solo_plate = egui::Color32::from_rgb(0x6e, 0x5a, 0x2a);
+        let lamp_glow = egui::Color32::from_rgb(0x6e, 0x2f, 0x2a);
+
+        // — strip mute: the "mute" label's cell carries the mute plate.
+        //   (Single surface in this pin — the column view opens later —
+        //   so the galley search needs no x-side filter.)
+        let pts = galley_centers(&mut app, &ctx, "mute", true);
+        let mute_pt = pts
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("the strip paints a mute cell (found: {pts:?})"));
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(
+            v338_rect_at(&out, mute_pt, mute_plate),
+            "the muted strip's plate must carry the state color"
+        );
+        // Click-through: the base button still toggles (the echo proves
+        // it). The toggle rides Cmd::ToggleTrackOn — the NULL backend
+        // never drains the queue (the ui::tests law), so the pin drives
+        // the engine state the RT would deliver; the plate must follow
+        // (state-driven, both ways).
+        app.status = String::new();
+        click_pt(&mut app, &ctx, mute_pt);
+        assert_eq!(app.status, "track 1: unmuted", "the mute click echoes");
+        app.backend.engine.set_track_on(0, true);
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(
+            !v338_rect_at(&out, mute_pt, mute_plate),
+            "the plate must clear when unmuted (state-driven, both ways)"
+        );
+
+        // — strip solo: click → echo + the solo plate.
+        app.status = String::new();
+        let pts = galley_centers(&mut app, &ctx, "solo", true);
+        let solo_pt = pts
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("the strip paints a solo cell (found: {pts:?})"));
+        click_pt(&mut app, &ctx, solo_pt);
+        assert_eq!(app.status, "track 1: soloed", "the solo click echoes");
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(
+            v338_rect_at(&out, solo_pt, solo_plate),
+            "the soloed cell must carry the solo plate"
+        );
+
+        // — strip REC lamp: the lamp is state-driven off the seam's own
+        //   $rec (the v218 any_rec composite: rec || midi || auto). The
+        //   arm paths are sr-gated (the NULL backend never arms through
+        //   the button), so the pin drives the SAME state the base
+        //   button's own color reads — the click handler is base-owned
+        //   and unchanged (the seam is paint-only).
+        let pts = galley_centers(&mut app, &ctx, "REC", true);
+        let rec_pt = pts
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("the strip paints a REC cell (found: {pts:?})"));
+        app.midi_rec[0].armed = true;
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(
+            v338_rect_at(&out, rec_pt, lamp_glow),
+            "the armed REC lamp must glow its state color"
+        );
+        app.midi_rec[0].armed = false;
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(
+            !v338_rect_at(&out, rec_pt, lamp_glow),
+            "the lamp must clear when disarmed (state-driven, both ways)"
+        );
+
+        // — the COLUMN surface carries the same recipes (law 6: the two
+        //   mixer surfaces never diverge). v335 rig: flip through the
+        //   toolbar, hover the docked window, filter by its rect.
+        app.backend.engine.set_track_on(0, false);
+        app.status = String::new();
+        click_exact(&mut app, &ctx, "MIX");
+        v338_frame(&mut app, &ctx, vec![]);
+        v335_hover_mixer(&mut app, &ctx, 3);
+        let dr = app.dock_rects[3];
+        let mut pts = galley_centers(&mut app, &ctx, "mute", true);
+        pts.retain(|p| p.x >= dr[0] && p.x <= dr[0] + dr[2]);
+        let col_mute_pt = pts.first().copied().expect("the column paints a mute cell");
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(
+            v338_rect_at(&out, col_mute_pt, mute_plate),
+            "the column's muted cell carries the same plate recipe"
+        );
+        click_pt(&mut app, &ctx, col_mute_pt);
+        assert_eq!(app.status, "track 1: unmuted", "the column mute echoes alike");
+        app.backend.engine.set_track_on(0, true); // the RT the Cmd would reach
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(
+            !v338_rect_at(&out, col_mute_pt, mute_plate),
+            "the column plate clears alike"
+        );
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// MUST 2 (the strip half): the dock-strip vol/gain/pan sliders join
+    /// the fader seam — the grooves paint, the base slider keeps the drag,
+    /// and the SAME drag lands the SAME value with and without the theme.
+    #[test]
+    fn v338_fader_seam_strip() {
+        let mut app = headless_app("v338fseam");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_mixer = true;
+        // The docked mixer body materializes over the 3-pass layout
+        // warm-up (the v249 rig law) — warm BEFORE recording any geometry,
+        // or the first frames' rects sit at unsettled dock positions.
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        app.ui_theme = "analog".to_string();
+        let out_a = v338_frame(&mut app, &ctx, vec![]);
+        let strip = app
+            .mix_geom
+            .strip
+            .first()
+            .copied()
+            .unwrap_or(egui::Rect::NOTHING);
+        assert!(strip.width() > 1.0, "the strip must be recorded");
+        // The three level grooves (vol/gain/pan) paint over the sliders.
+        let grooves = v338_grooves(&out_a, strip);
+        assert!(grooves.len() >= 3, "vol/gain/pan grooves: {grooves:?}");
+
+        // Built-in: the grooves are gone (additive, never persistent).
+        app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+        let out_b = v338_frame(&mut app, &ctx, vec![]);
+        assert!(v338_grooves(&out_b, strip).is_empty(), "built-in is clean");
+
+        // The drag reaches THROUGH the skin, and the same drag lands the
+        // same value without it (the rect is layout-invariant, v327).
+        app.ui_theme = "analog".to_string();
+        let out_c = v338_frame(&mut app, &ctx, vec![]);
+        let vol = v338_grooves(&out_c, strip)[0];
+        let before = app.trk_vol[0];
+        let mid = vol.center();
+        let right = egui::pos2(mid.x + 24.0, mid.y);
+        v338_frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, true)]);
+        v338_frame(
+            &mut app,
+            &ctx,
+            vec![moved(right), btn(right, egui::PointerButton::Primary, false)],
+        );
+        let v_a = app.trk_vol[0];
+        assert_ne!(before, v_a, "the drag must move the skinned slider");
+        app.set_trk_vol(0, before);
+        app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        v338_frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, true)]);
+        v338_frame(
+            &mut app,
+            &ctx,
+            vec![moved(right), btn(right, egui::PointerButton::Primary, false)],
+        );
+        assert_eq!(v_a, app.trk_vol[0], "the same drag lands the same value");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// `for: "tracks"` paints one instance per visible track, each in that
+    /// track's OWN color (the scribble-tape identity read) — and the hidden
+    /// tracks drop through the anchor rule (the rig's off-screen strips
+    /// leave NOTHING behind).
+    #[test]
+    fn v338_tracks_iteration_paint() {
+        let src = r##"{
+  "slooper-theme": 1,
+  "name": "V338 Tracks",
+  "overlay": { "elements": [
+    { "id": "tape", "layer": "surface", "for": "tracks",
+      "anchors": [ { "surface": "mixer.strip", "track": "=$track", "point": "center" } ],
+      "primitives": [ { "kind": "rect", "x": "=$track.rect.strip.x",
+                        "y": "=$track.rect.strip.y",
+                        "w": "=$track.rect.strip.w", "h": 3.0,
+                        "fill": "=$track.color" } ] } ] }
+}"##;
+        let dir = std::env::temp_dir().join(format!("sp-v338tracks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tape338.theme.jsonc"), src).unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+
+        let mut app = headless_app("v338tracks");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_mixer = true;
+        app.ui_theme = "tape338".to_string();
+        // Distinct colors per track — the tape must carry each one.
+        let n = app.n_tracks.min(crate::theme::overlay::MAX_ELEMENTS);
+        for t in 0..n.min(crate::ui::CLIP_PALETTE.len()) {
+            app.set_trk_color(t, Some(t as u8));
+        }
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let mut painted = 0;
+        for t in 0..n {
+            let strip = app
+                .mix_geom
+                .strip
+                .get(t)
+                .copied()
+                .unwrap_or(egui::Rect::NOTHING);
+            if !(strip.is_finite() && strip.width() > 1.0) {
+                continue; // off-screen: the anchor drops (row 18)
+            }
+            let want = crate::ui::CLIP_PALETTE
+                .get(t)
+                .copied()
+                .unwrap_or(crate::ui::COL_CLIP);
+            let zone =
+                egui::Rect::from_min_size(strip.min, egui::vec2(strip.width(), 4.0));
+            let hit = out.shapes.iter().any(|cs| {
+                matches!(&cs.shape,
+                    egui::epaint::Shape::Rect(r)
+                        if r.fill == want && r.rect.intersects(zone))
+            });
+            assert!(hit, "track {t}: the tape must carry the track color {want:?}");
+            painted += 1;
+        }
+        assert!(painted >= 1, "at least one visible strip paints a tape");
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No new repaint wake (v251/v269 law): the overlay module NEVER calls
+    /// `request_repaint` actively (its two textual mentions are doc
+    /// comments), the seam functions this card added are wake-free, and no
+    /// analog seam call-site block introduces one.
+    #[test]
+    fn v338_seams_no_repaint_wake() {
+        let ov = include_str!("theme/overlay.rs");
+        let active = ov
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && t.contains("request_repaint")
+            })
+            .count();
+        assert_eq!(active, 0, "the overlay module must never wake the repaint");
+        // The seam functions (skin_seam + skin_label are adjacent in ui.rs;
+        // skin_paint + skin_text run to the end of overlay.rs).
+        let ui_src = include_str!("ui.rs");
+        let seam = &ui_src[ui_src.find("fn skin_seam(").expect("skin_seam")
+            ..ui_src.find("pub fn ui_root(").expect("ui_root")];
+        assert!(!seam.contains("request_repaint"), "the seam helpers must not wake");
+        let tail = &ov[ov.find("pub fn skin_paint(").expect("skin_paint")..];
+        assert!(!tail.contains("request_repaint"), "skin_paint/skin_text must not wake");
+        // The call sites are one-line `skin_seam`/`skin_label` calls into
+        // the wake-free helpers above — a marker-window scan would only
+        // false-positive on unrelated neighbours (and on this pin's own
+        // source), so the function-body proof IS the coverage (v331's
+        // module scan owns the pass itself).
+    }
+
     /// v304 helper: one frame's painted-color census — every Rect/Circle
     /// fill+stroke and galley section color intersecting `clip`, packed and
     /// sorted (order-free multiset). The in-process identity protocol of
@@ -57757,9 +58478,10 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert!(app.status.starts_with("themes: "), "reload echo: {}", app.status);
         // flat + the seeded worked example (prepare() writes hello.theme.jsonc
-        // into every fresh folder) + the BUNDLED minimal (v307 retarget, law
-        // 10: bundled themes lead every registry) = 3 found.
-        assert!(app.status.contains("3 found"), "reload echo: {}", app.status);
+        // into every fresh folder) + the BUNDLED minimal + analog (v338
+        // retarget, law 10: bundled themes lead every registry — both ship
+        // bundled now) = 4 found.
+        assert!(app.status.contains("4 found"), "reload echo: {}", app.status);
         theme_sandbox_restore(dir, saved);
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);

@@ -186,65 +186,35 @@
           { "kind": "rect", "x": "=$track.rect.column.x + $track.rect.column.w - 3.0",
             "y": "=$track.rect.column.y",
             "w": 3.0, "h": "=$track.rect.column.h", "fill": "#4a3524", "radius": 0.0 },
-          { "kind": "line", "x0": "=$track.rect.column.x + 1.0",
-            "y0": "=$track.rect.column.y + 4.0",
-            "x1": "=$track.rect.column.x + 1.0",
-            "y1": "=$track.rect.column.y + $track.rect.column.h - 4.0",
-            "width": 1.0, "color": "#5d4530" },
-          { "kind": "line", "x0": "=$track.rect.column.x + $track.rect.column.w - 2.0",
-            "y0": "=$track.rect.column.y + 4.0",
-            "x1": "=$track.rect.column.x + $track.rect.column.w - 2.0",
-            "y1": "=$track.rect.column.y + $track.rect.column.h - 4.0",
-            "width": 1.0, "color": "#5d4530" }
+          { "kind": "rect", "x": "=$track.rect.column.x + 1.0",
+            "y": "=$track.rect.column.y + 4.0",
+            "w": 1.0, "h": "=$track.rect.column.h - 8.0", "fill": "#5d4530", "radius": 0.0 },
+          { "kind": "rect", "x": "=$track.rect.column.x + $track.rect.column.w - 2.0",
+            "y": "=$track.rect.column.y + 4.0",
+            "w": 1.0, "h": "=$track.rect.column.h - 8.0", "fill": "#5d4530", "radius": 0.0 }
         ] },
-      // Tick scales on the mix-page vol/gain faders (MUST 2): four warm
-      // ticks per fader on the groove's left shoulder — the rail itself
-      // is the skin's chrome stroke; the strip's 18 px level rows carry
-      // cap + rail via the skin (their tick gap is recorded in the
-      // ledger — no strip-slider anchor rects in v1).
+      // Tick scales on the mix-page vol/gain faders (MUST 2): two warm
+      // ticks per fader at the 25%/75% travel marks (1-px RECTS, not
+      // lines — the frame-budget pin's tessellation lesson; the budget
+      // pin also prices every $track reference, so the scale carries two
+      // ticks per fader — the ledger's v1 gap list records the strip
+      // rows' missing anchors). The rail itself is the skin's chrome
+      // stroke; the clip (the fader rect) keeps the ticks inside.
       { "id": "ticks", "layer": "surface", "for": "tracks",
         "anchors": [ { "surface": "mixer.fader", "track": "=$track", "point": "center" } ],
         "primitives": [
-          { "kind": "line", "x0": "=$track.rect.fader.x + 2.0",
-            "y0": "=$track.rect.fader.y + 4.0 + 0.2 * ($track.rect.fader.h - 8.0)",
-            "x1": "=$track.rect.fader.x + 5.0",
-            "y1": "=$track.rect.fader.y + 4.0 + 0.2 * ($track.rect.fader.h - 8.0)",
-            "width": 1.0, "color": "#8a7d68" },
-          { "kind": "line", "x0": "=$track.rect.fader.x + 2.0",
-            "y0": "=$track.rect.fader.y + 4.0 + 0.4 * ($track.rect.fader.h - 8.0)",
-            "x1": "=$track.rect.fader.x + 5.0",
-            "y1": "=$track.rect.fader.y + 4.0 + 0.4 * ($track.rect.fader.h - 8.0)",
-            "width": 1.0, "color": "#8a7d68" },
-          { "kind": "line", "x0": "=$track.rect.fader.x + 2.0",
-            "y0": "=$track.rect.fader.y + 4.0 + 0.6 * ($track.rect.fader.h - 8.0)",
-            "x1": "=$track.rect.fader.x + 5.0",
-            "y1": "=$track.rect.fader.y + 4.0 + 0.6 * ($track.rect.fader.h - 8.0)",
-            "width": 1.0, "color": "#8a7d68" },
-          { "kind": "line", "x0": "=$track.rect.fader.x + 2.0",
-            "y0": "=$track.rect.fader.y + 4.0 + 0.8 * ($track.rect.fader.h - 8.0)",
-            "x1": "=$track.rect.fader.x + 5.0",
-            "y1": "=$track.rect.fader.y + 4.0 + 0.8 * ($track.rect.fader.h - 8.0)",
-            "width": 1.0, "color": "#8a7d68" },
-          { "kind": "line", "x0": "=$track.rect.gain.x + 2.0",
-            "y0": "=$track.rect.gain.y + 4.0 + 0.2 * ($track.rect.gain.h - 8.0)",
-            "x1": "=$track.rect.gain.x + 5.0",
-            "y1": "=$track.rect.gain.y + 4.0 + 0.2 * ($track.rect.gain.h - 8.0)",
-            "width": 1.0, "color": "#8a7d68" },
-          { "kind": "line", "x0": "=$track.rect.gain.x + 2.0",
-            "y0": "=$track.rect.gain.y + 4.0 + 0.4 * ($track.rect.gain.h - 8.0)",
-            "x1": "=$track.rect.gain.x + 5.0",
-            "y1": "=$track.rect.gain.y + 4.0 + 0.4 * ($track.rect.gain.h - 8.0)",
-            "width": 1.0, "color": "#8a7d68" },
-          { "kind": "line", "x0": "=$track.rect.gain.x + 2.0",
-            "y0": "=$track.rect.gain.y + 4.0 + 0.6 * ($track.rect.gain.h - 8.0)",
-            "x1": "=$track.rect.gain.x + 5.0",
-            "y1": "=$track.rect.gain.y + 4.0 + 0.6 * ($track.rect.gain.h - 8.0)",
-            "width": 1.0, "color": "#8a7d68" },
-          { "kind": "line", "x0": "=$track.rect.gain.x + 2.0",
-            "y0": "=$track.rect.gain.y + 4.0 + 0.8 * ($track.rect.gain.h - 8.0)",
-            "x1": "=$track.rect.gain.x + 5.0",
-            "y1": "=$track.rect.gain.y + 4.0 + 0.8 * ($track.rect.gain.h - 8.0)",
-            "width": 1.0, "color": "#8a7d68" }
+          { "kind": "rect", "x": "=$track.rect.fader.x + 2.0",
+            "y": "=$track.rect.fader.y + 0.25 * $track.rect.fader.h",
+            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 },
+          { "kind": "rect", "x": "=$track.rect.fader.x + 2.0",
+            "y": "=$track.rect.fader.y + 0.75 * $track.rect.fader.h",
+            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 },
+          { "kind": "rect", "x": "=$track.rect.gain.x + 2.0",
+            "y": "=$track.rect.gain.y + 0.25 * $track.rect.gain.h",
+            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 },
+          { "kind": "rect", "x": "=$track.rect.gain.x + 2.0",
+            "y": "=$track.rect.gain.y + 0.75 * $track.rect.gain.h",
+            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 }
         ] },
       // The VU needle (STRETCH / design § 11.7 row 7): a needle + hub +
       // scale dome on the MASTER meter face, anchored at its bottom
@@ -257,12 +227,12 @@
       { "id": "vu_needle", "layer": "surface",
         "anchors": [ { "surface": "master.meter", "point": "bottom" } ],
         "primitives": [
-          { "kind": "arc", "cx": "$a[0].x", "cy": "$a[0].y", "r": 32.0,
+          { "kind": "arc", "cx": "=$a[0].x", "cy": "=$a[0].y", "r": 32.0,
             "a0": -140.0, "a1": -40.0, "width": 1.0, "color": "#8a7d68" },
-          { "kind": "line", "x0": "$a[0].x", "y0": "$a[0].y",
-            "x1": "$a[0].x + ($vm.master.level - 0.5) * 36.0", "y1": "$a[0].y - 30.0",
+          { "kind": "line", "x0": "=$a[0].x", "y0": "=$a[0].y",
+            "x1": "=$a[0].x + ($vm.master.level - 0.5) * 36.0", "y1": "=$a[0].y - 30.0",
             "width": 2.0, "color": "#d9a45f" },
-          { "kind": "circle", "cx": "$a[0].x", "cy": "$a[0].y", "r": 2.5,
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y", "r": 2.5,
             "fill": "#d9a45f" }
         ] }
     ]
