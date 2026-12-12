@@ -425,6 +425,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Release-chain rpm leg moved off the EOL Fedora 40 image.** The `.rpm`
+  packager job and the distro smoke matrix now run `fedora:45` (a supported
+  release); the spec skips debuginfo generation so rpm 6 accepts the prebuilt
+  binary. The package payload and the glibc 2.35 floor are unchanged.
 - **F9 / the MIX toggle now flip the MIXER WINDOW's layout** (strip ⇄
   channel columns) instead of taking over the main GUI — the timeline
   grid is never replaced. The dock edge picks the default view

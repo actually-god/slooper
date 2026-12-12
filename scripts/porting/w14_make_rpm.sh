@@ -56,6 +56,11 @@ cp -a "$PKG/LICENSE" "$PKG/LICENSE-GPL-2.0.txt" "$PKG/THIRD-PARTY-NOTICES.md" \
   "$PKG/LICENSE-OFL-EdoAccidentals.txt" "$SRC/"
 
 cat > "$ROOT/SPECS/slooper.spec" <<EOF
+# Prebuilt, already-stripped binary: no debuginfo/debugsource subpackages.
+# rpm >= 4.20 (Fedora 42+) aborts on the empty debugsourcefiles.list the
+# auto-generation produces for a binary with no DWARF (v346, found by the
+# fedora:45 bump); older rpm tolerated it.
+%global debug_package %{nil}
 Name:           slooper
 Version:        $RPMVER
 Release:        $RPMREL%{?dist}
@@ -73,8 +78,8 @@ BuildArch:      x86_64
 # jack / Wayland / GL are dlopen'd at runtime -> weak deps only.
 # The JACK line is the rpm mirror of the deb's
 # "Recommends: pipewire-jack | libjack-jackd2-0": on Fedora exactly two
-# packages provide libjack.so.0 (dnf repoquery --whatprovides, fc40,
-# verified 2026-11-25) - the PipeWire JACK shim libs and jack2's server
+# packages provide libjack.so.0 (dnf repoquery --whatprovides, fc45,
+# re-verified 2026-12-12; first verified fc40 2026-11-25) - the PipeWire JACK shim libs and jack2's server
 # package. The previously shipped "pipewire-jack-libs" never existed in
 # any Fedora release, and dnf skips unresolvable weak deps SILENTLY, so
 # the v0.24.0 rpm pulled no JACK provider (t_590eb1f1).
