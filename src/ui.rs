@@ -31476,6 +31476,36 @@ fn apply_forced_rect(w: egui::Window, r: [f32; 4]) -> egui::Window {
         .max_size(egui::vec2(r[2], r[3]))
 }
 
+/// v342 (card t_8d973f5d): the gap-fill half of [`forced_body`], hoisted
+/// to its own home so the DOCKED bindings body shares the exact same
+/// filler (law 6 — one renderer, no twin). A window frame is CONTENT-
+/// sized (`Frame::outer_rect` = content min_rect + margins): a body
+/// SHORTER than the rect it was offered lets the frame — and with it the
+/// docked panel (`PanelState` stores the content-sized frame, so the
+/// panel self-collapses to content height on the NEXT frame) — shrink
+/// onto the content. A short body (an empty/short bindings list)
+/// therefore pins the window at content height and every divider drag
+/// snaps back on its release frame. Filling the genuine gap — measured
+/// against the content's real extent (`min_rect().max`), NOT the cursor:
+/// the cursor is the next-item position and wraps to the left edge after
+/// full-width content, so a cursor-based gap is nonsense — makes the
+/// frame register the offered rect. When the body already fills it (the
+/// common case — roll/drums/chain bodies fill it) there is no gap and
+/// NOTHING is allocated: an allocate — even zero-size — rides the item
+/// spacing into `min_rect`, which re-offers +spacing px EVERY frame (the
+/// v305 ratchet). The rect ENDS at the offered edge, so `min_rect.max`
+/// lands on it and the next frame re-offers the same rect (stable).
+/// Contract: the caller's ui must have a FINITE offered rect (every
+/// `body_clipped` child does; an unbounded parent never reaches a body).
+fn fill_offered_gap(ui: &mut egui::Ui) {
+    let offer = ui.max_rect();
+    let used = ui.min_rect().max;
+    let gap = (offer.max - used).max(egui::vec2(0.0, 0.0));
+    if gap.x > 0.0 || gap.y > 0.0 {
+        ui.allocate_rect(egui::Rect::from_min_size(used, gap), egui::Sense::hover());
+    }
+}
+
 /// v305 (card t_34178526): run the window body, then — while a forced
 /// rect is HELD — fill the offered rect. The window frame is CONTENT-
 /// sized (`Frame::outer_rect` = content min_rect + margins), so a body
@@ -31483,7 +31513,8 @@ fn apply_forced_rect(w: egui::Window, r: [f32; 4]) -> egui::Window {
 /// next frame; filling makes the content register the full size. Hover
 /// sense only — no interaction, and a no-op once the body already fills
 /// the offered rect (the phase-2 hold; the phase-1 clamp lives in
-/// `apply_forced_rect`).
+/// `apply_forced_rect`). v342: the fill itself is [`fill_offered_gap`],
+/// shared with the docked bindings body.
 fn forced_body<R>(
     holding: bool,
     ui: &mut egui::Ui,
@@ -31491,28 +31522,7 @@ fn forced_body<R>(
 ) -> R {
     let out = body(ui);
     if holding {
-        // The window frame is CONTENT-sized, so a body SHORTER than the
-        // forced rect would let the window shrink back off it on the next
-        // frame. Fill the genuine gap — but measure the gap against the
-        // content's real extent (`min_rect().max`), NOT the cursor: the
-        // cursor is the next-item position and wraps to the left edge
-        // after full-width content, so a cursor-based gap is nonsense.
-        // When the body already fills the offered rect (the common case —
-        // roll/drums/chain bodies fill it) there is no gap and NOTHING is
-        // allocated: an allocate — even zero-size — rides the item spacing
-        // into `min_rect`, which re-offers +spacing px EVERY frame (the
-        // ratchet this pin caught).
-        let offer = ui.max_rect();
-        let used = ui.min_rect().max;
-        let gap = (offer.max - used).max(egui::vec2(0.0, 0.0));
-        if gap.x > 0.0 || gap.y > 0.0 {
-            // The rect ENDS at the offered edge, so min_rect.max lands on
-            // it and the next frame re-offers the same rect (stable).
-            ui.allocate_rect(
-                egui::Rect::from_min_size(used, gap),
-                egui::Sense::hover(),
-            );
-        }
+        fill_offered_gap(ui);
     }
     out
 }
@@ -32142,6 +32152,18 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
             app.status = format!("unbound: {}", describe_binding_target(&vb));
         }
     }
+    // v342 (card t_8d973f5d): the body ALWAYS fills the rect it was
+    // offered. An empty/short bindings list used to collapse the
+    // content-sized frame onto the content — the docked panel follows
+    // (egui stores the content-sized frame in PanelState), so the window
+    // could not be grown past its content: the user's report "doesn't
+    // let you extend it when there's nothing further bound". The v305
+    // filler idiom, ONE home with `forced_body` (law 6): growing the
+    // window now shows empty space, and the size the divider realizes is
+    // what `remember_dock_size` persists (v98/v337 contract). No-op when
+    // the body already fills (the stacked-edge members: gap = 0, no
+    // allocate, no ratchet).
+    fill_offered_gap(ui);
 }
 
 fn describe_binding_target(vb: &crate::config::ValueBind) -> String {
@@ -97264,6 +97286,260 @@ mod tests {
             rows.iter().all(|p| p.y > after[1] && p.y < after[1] + after[3]),
             "all rows sit INSIDE the grown dock rect: {rows:?} vs {after:?}"
         );
+    }
+
+    // ---- v342 (card t_8d973f5d): MIDI BINDINGS grows to any size -------
+    //
+    // User report: "The MIDI bindings subwindow, when docked, doesn't let
+    // you extend it when there's nothing further bound." VERIFIED clamp
+    // (probe + egui 0.36.2 source): a window frame is CONTENT-sized; egui
+    // stores that content-sized frame in PanelState, so a lone bottom
+    // panel with a short body self-collapses to content height on the
+    // SECOND frame (probe: offered 230 -> 135, no drag needed) and every
+    // divider drag snaps back on its release frame. The v305 gap-fill
+    // idiom (`fill_offered_gap`, shared with `forced_body`) inside the
+    // bindings body makes the frame register the offered rect instead.
+
+    /// R1: BINDINGS alone on the bottom edge with ZERO bound controls —
+    /// the divider drag grows it far past the content, the growth STICKS
+    /// (no snap-back), the body shows empty space (the frame rect exceeds
+    /// the natural content height), and the size PERSISTS.
+    #[test]
+    fn v342_lone_bottom_empty_grows_and_sticks() {
+        let mut app = headless_app("v342lone");
+        app.drain_events();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        // Float the monitor so BINDINGS owns the bottom edge ALONE.
+        undock_to(&mut app, 2, [40.0, 40.0]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            is_docked(&app, 1) && dock_edge(&app, 1) == 2,
+            "BINDINGS alone on the bottom edge"
+        );
+        assert!(app.value_binds.is_empty(), "zero bound controls");
+        let before = app.dock_rects[1];
+        // The pre-fix frame collapsed to the ~135 px content height on
+        // the second frame; the offered size must SURVIVE settling.
+        assert!(
+            before[3] > 180.0,
+            "the offered size survives settling (pre-fix: content collapse): {before:?}"
+        );
+        // Drag the bottom dock's TOP divider up (the v213 recipe).
+        let strip_top = before[1];
+        let x = ctx.viewport_rect().center().x;
+        drag_pt(
+            &mut app,
+            &ctx,
+            egui::pos2(x, strip_top - 3.0),
+            egui::pos2(x, (strip_top - 300.0).max(30.0)),
+        );
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let after = app.dock_rects[1];
+        assert!(
+            after[3] > before[3] + 80.0,
+            "the divider drag GREW the window: {} -> {}",
+            before[3],
+            after[3]
+        );
+        // Sticks: three more frames, no snap-back, no ratchet.
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            (app.dock_rects[1][3] - after[3]).abs() < 1.0,
+            "the growth STICKS (no snap-back): {} -> {}",
+            after[3],
+            app.dock_rects[1][3]
+        );
+        // Empty space: the frame reaches far past the natural content
+        // height of an empty bindings body (probe: ~135 px).
+        assert!(
+            after[3] > 300.0,
+            "the body FILLED the offered rect (empty space shows): {}",
+            after[3]
+        );
+        // Persists (v98 contract: the divider-realized size is the record).
+        assert!(
+            app.side_wins.binds[3] > before[3] + 40.0,
+            "the grown height PERSISTS: {}",
+            app.side_wins.binds[3]
+        );
+        settle_plugin_drop();
+    }
+
+    /// R2+R3: the DEFAULT stacked bottom edge (BINDINGS shares it with
+    /// the MONITOR) with 2 bound controls — the strip divider still
+    /// grows the window, the growth sticks, and the filler allocates
+    /// NOTHING when the member already fills (the v305 ratchet guard:
+    /// height stable across frames).
+    #[test]
+    fn v342_stacked_bottom_few_controls_grows_no_ratchet() {
+        let mut app = headless_app("v342stack");
+        app.drain_events();
+        let ctx = egui::Context::default();
+        for i in 0..2u8 {
+            app.value_binds.push(crate::config::ValueBind {
+                target: crate::automation::TARGET_TRACK_VOL.to_string(),
+                track: 0,
+                bind: crate::midi::MidiBind { ty: 1, ch: 0, d1: 20 + i },
+                kind: 0,
+                lo: 0,
+                hi: 127,
+            });
+        }
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            is_docked(&app, 1) && dock_edge(&app, 1) == 2,
+            "BINDINGS on the default bottom strip"
+        );
+        let before = app.dock_rects[1];
+        // The strip's TOP divider (v213 recipe: the min of the two
+        // members' tops).
+        let strip_top = before[1].min(app.dock_rects[2][1]);
+        assert!(strip_top > 100.0, "bottom strip visible: {strip_top}");
+        let x = ctx.viewport_rect().center().x;
+        drag_pt(
+            &mut app,
+            &ctx,
+            egui::pos2(x, strip_top - 3.0),
+            egui::pos2(x, strip_top - 260.0),
+        );
+        let mut heights: Vec<f32> = Vec::new();
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+            heights.push(app.dock_rects[1][3]);
+        }
+        let after = app.dock_rects[1];
+        assert!(
+            after[3] > before[3] + 40.0,
+            "the strip drag GREW BINDINGS: {} -> {}",
+            before[3],
+            after[3]
+        );
+        let lo = heights.iter().fold(f32::INFINITY, |a, h| a.min(*h));
+        let hi = heights.iter().fold(f32::NEG_INFINITY, |a, h| a.max(*h));
+        assert!(
+            hi - lo < 1.0,
+            "no ratchet: the grown height is STABLE across frames ({hi} vs {lo})"
+        );
+        assert!(
+            app.side_wins.binds[3] > before[3] + 40.0,
+            "the grown height PERSISTS: {}",
+            app.side_wins.binds[3]
+        );
+        settle_plugin_drop();
+    }
+
+    /// R4 guard (width axis): BINDINGS alone on the LEFT edge. The
+    /// sabotage battery (filler call removed) proved the SIDE-DOCK WIDTH
+    /// was never the collapse axis — the docked header fills the offered
+    /// width, so the frame tracks the recorded width even without the
+    /// body filler (sabotage run: 483 = the recorded 500, a divider drag
+    /// 483 -> 624 stuck). The collapse axis is the PANEL axis (height for
+    /// bottom/top panels; pins 1/2/4). This pin guards the pre-existing
+    /// side-dock width grow (v49/v98 contract) against regression and
+    /// proves the v342 filler does not break it.
+    #[test]
+    fn v342_lone_side_width_grow_guard() {
+        let mut app = headless_app("v342side");
+        app.drain_events();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        // Float the rack so BINDINGS owns the left edge ALONE, then dock
+        // it there; give it a recorded width of 500 (what a committed
+        // divider drag would persist).
+        undock_to(&mut app, 0, [40.0, 40.0]);
+        dock_at(&mut app, 1, 0, egui::pos2(700.0, 400.0));
+        win_rect_mut(&mut app, 1)[2] = 500.0;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            is_docked(&app, 1) && dock_edge(&app, 1) == 0,
+            "BINDINGS alone on the left edge"
+        );
+        let before = app.dock_rects[1];
+        assert!(
+            before[2] > 400.0,
+            "the offered width survives settling (pre-fix: content collapse): {before:?}"
+        );
+        // Drag the left dock's RIGHT divider rightward — the handle band
+        // rides OUTSIDE the content rect (the v44 recipe: +2 px; the
+        // content side would grab the window body instead).
+        let edge_x = before[0] + before[2];
+        let y = ctx.viewport_rect().center().y;
+        drag_pt(
+            &mut app,
+            &ctx,
+            egui::pos2(edge_x + 2.0, y),
+            egui::pos2(edge_x + 150.0, y),
+        );
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let after = app.dock_rects[1];
+        assert!(
+            after[2] > before[2] + 80.0,
+            "the divider drag GREW the width: {} -> {}",
+            before[2],
+            after[2]
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            (app.dock_rects[1][2] - after[2]).abs() < 1.0,
+            "the growth STICKS: {} -> {}",
+            after[2],
+            app.dock_rects[1][2]
+        );
+        assert!(
+            app.side_wins.binds[2] > before[2] + 40.0,
+            "the grown width PERSISTS: {}",
+            app.side_wins.binds[2]
+        );
+        settle_plugin_drop();
+    }
+
+    /// R4 (stacked side edge): BINDINGS shares the LEFT edge with the
+    /// RACK — the member's frame used to collapse to the content HEIGHT;
+    /// now it fills its share of the strip.
+    #[test]
+    fn v342_stacked_side_member_grows_height() {
+        let mut app = headless_app("v342stackside");
+        app.drain_events();
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // Dock BINDINGS on the left edge (the rank comes from the drop
+        // point) and record a 500 px share.
+        dock_at(&mut app, 1, 0, egui::pos2(700.0, 400.0));
+        win_rect_mut(&mut app, 1)[3] = 500.0;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            is_docked(&app, 1) && dock_edge(&app, 1) == 0,
+            "BINDINGS stacked on the left edge"
+        );
+        assert!(
+            is_docked(&app, 0) && dock_edge(&app, 0) == 0,
+            "the rack shares the edge"
+        );
+        let b = app.dock_rects[1];
+        assert!(
+            b[3] > 250.0,
+            "the member FILLS its share (pre-fix: content-height collapse): {b:?}"
+        );
+        settle_plugin_drop();
     }
 
     // ---- v215 (card t_0a148554): track SOLO UI --------------------------
