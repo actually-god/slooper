@@ -90,6 +90,7 @@ pub fn tune_key(k: u8) -> f64 {
 }
 
 /// Cent width of one EDO step.
+#[allow(dead_code)] // the R1 identity pin reads it (v345: was pub)
 #[inline]
 fn cents_per_step(n: u32) -> f64 {
     1200.0 / n as f64

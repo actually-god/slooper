@@ -682,6 +682,7 @@ impl Instance {
     /// Readback of the published (normalized) custom-curve table — the pin
     /// suite verifies `set_map_nodes` normalization and the `spawn_fresh`
     /// carry-over through it.
+    #[allow(dead_code)] // the v193 normalization pin reads it (v345: was pub)
     fn map_nodes_snapshot(&self) -> Vec<crate::xfcurve::XfNode> {
         self.map_xf.read().map(|t| t.to_vec()).unwrap_or_default()
     }

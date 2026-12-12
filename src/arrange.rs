@@ -546,6 +546,7 @@ impl Arrangement {
     }
 
     /// Every `(track, lane, clip)` index placing this asset.
+    #[allow(dead_code)] // the arrangement-query pin reads it (v345: was pub)
     fn clips_of(&self, asset: u32) -> Vec<(usize, usize, usize)> {
         let mut out = Vec::new();
         for (t, tr) in self.tracks.iter().enumerate() {
