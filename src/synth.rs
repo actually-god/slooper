@@ -1974,6 +1974,83 @@ mod tests {
         );
     }
 
+    // ============ v343 piano build-pipeline hygiene (card t_83917989) ============
+    // synths/piano.rs.template drifted four stamps behind synths/piano.rs
+    // (stamp 5 vs 9, pre-v332) while tools/build_piano.py still rewrote the
+    // shipped piano wholesale from it — any piano.rs edit not mirrored into
+    // the template was one regeneration away from a silent revert (the
+    // v105/v106/v164 + stamp-6..9 fixes were missing from it). v343 retired
+    // the template; these pins keep that state: no shadow source, one gated
+    // in-place splice, and a live anchor in exactly the shape the splice
+    // requires (single-line `const BLOB_B64: &str = "<base64>";`).
+
+    const BUILD_PIANO_PY: &str = include_str!("../tools/build_piano.py");
+
+    #[test]
+    fn v343_piano_build_template_retired_no_shadow_copy() {
+        // The template file must stay OUT of the tree, and the build tool
+        // must stay free of the template-splice marker. Sabotage classes:
+        // re-adding the file, or re-wiring a %%BLOB%%-style substitution.
+        let tpl = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("synths")
+            .join("piano.rs.template");
+        assert!(
+            !tpl.exists(),
+            "synths/piano.rs.template is retired (v343, card t_83917989): \
+             a mirror template of piano.rs silently reverted the v164 + \
+             stamp-6..9 fixes when build_piano.py regenerated from it. \
+             Regenerate by splicing into the live file (tools/build_piano.py)."
+        );
+        assert!(
+            !BUILD_PIANO_PY.contains("%%BLOB%%"),
+            "build_piano.py must not consume a template blob marker"
+        );
+    }
+
+    #[test]
+    fn v343_piano_build_tool_splices_in_place_with_gate() {
+        // The only write path: find the single BLOB_B64 anchor in the LIVE
+        // piano.rs and refuse to write unless exactly one is found.
+        assert!(
+            BUILD_PIANO_PY.contains(r#"const BLOB_B64: &str = ""#),
+            "build_piano.py lost its BLOB_B64 splice anchor"
+        );
+        assert!(
+            BUILD_PIANO_PY.contains("splice refused"),
+            "build_piano.py lost its unique-anchor refusal gate"
+        );
+        assert!(
+            !BUILD_PIANO_PY.contains("TEMPLATE = "),
+            "build_piano.py must not read a template file (v343 retired it)"
+        );
+    }
+
+    #[test]
+    fn v343_piano_blob_anchor_is_single_line_base64() {
+        // The shipped piano must keep the anchor the splice requires:
+        // exactly one `const BLOB_B64: &str = "<base64>";` on ONE line.
+        // A reformat (wrapped value, second const, rename) breaks the
+        // regeneration path silently — this pin goes red first.
+        let src = BUNDLED
+            .iter()
+            .find(|(n, _)| *n == "piano.rs")
+            .expect("piano bundled")
+            .1;
+        let hits: Vec<&str> = src.lines().filter(|l| l.starts_with("const BLOB_B64")).collect();
+        assert_eq!(hits.len(), 1, "exactly one BLOB_B64 const line, got {}", hits.len());
+        let rest = hits[0]
+            .strip_prefix("const BLOB_B64: &str = \"")
+            .and_then(|r| r.strip_suffix("\";"))
+            .expect("anchor shape: const BLOB_B64: &str = \"...\";");
+        assert!(!rest.is_empty(), "blob anchor is empty");
+        assert!(
+            rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='),
+            "blob anchor must be pure base64 for the in-place splice"
+        );
+    }
+
     #[test]
     fn invalid_scripts_are_rejected_with_reasons() {
         let reg = test_registry("reject");
