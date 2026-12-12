@@ -8,6 +8,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Timeline horizontal scrollbar.** The arrangement grid gets a visible
+  horizontal scrollbar along its bottom edge: it appears only when the
+  project is wider than the view, and dragging it pans the timeline —
+  ruler, lanes and the culling window all follow the one pan offset the
+  wheel already drives. It adopts the mixer's floating-scroll-bar chrome
+  (dormant until the pointer is near, faint on hover, full grip on the
+  bar) in the kit's scrollbar colors, and a project that fits the window
+  shows no bar at all.
 - **Bundled "analog" theme — hardware-console skin.** A warm, muted
   mixer-console look that ships inside the binary (Settings ▸ GUI ▸ ui
   theme, beside `minimal`): wood-grain end cheeks on the mix columns, a
