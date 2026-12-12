@@ -2336,6 +2336,47 @@ mod tests {
     }
 
     #[test]
+    fn v354_bundled_scripts_export_lean_desc_ladder() {
+        // v354 (card t_76b8df67): the bundled scripts retired the dead
+        // middle rungs. validate() probes ENTRY_V4 FIRST and reads
+        // process_sc/process_st/set_sync/stereo/param_meta from the v4
+        // table, so DESC2/DESC3 + slooper_effect_info_v2/_v3 were never
+        // read by any current host: ~200 duplicated descriptor lines of
+        // dead weight inside every shipped dylib — and worse, agents
+        // copying a bundled script kept teaching the 3-table ladder.
+        // The lean convention (crush.rs and friends) is DESC (v1
+        // fallback for pre-v4 hosts) + DESC4 + the v1/v4 entry points.
+        // THIRD-PARTY scripts may still export any rung: the host keeps
+        // the v2/v3 probe legs + EffectInfoV2/V3 types, and effect_api.rs
+        // still documents them. This pin binds the BUNDLED set only
+        // (fx::EXAMPLES; template.rs is covered by the v144 family).
+        for (name, src) in EXAMPLES {
+            for dead in [
+                "static DESC2",
+                "static DESC3",
+                "slooper_effect_info_v2",
+                "slooper_effect_info_v3",
+            ] {
+                assert!(
+                    !src.contains(dead),
+                    "{name} still exports the dead {dead:?} rung — the loader probes v4 first and never reads it (v354 lean convention; third-party scripts keep the right to export it)"
+                );
+            }
+            for need in [
+                "static DESC:",
+                "static DESC4:",
+                "fn slooper_effect_info()",
+                "fn slooper_effect_info_v4()",
+            ] {
+                assert!(
+                    src.contains(need),
+                    "{name} lacks {need:?} — every bundled script keeps the v1 fallback + the v4 table (v354 lean convention)"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "slow-tier: wall-clock heavy (script-compile/render)"]
     fn bundled_examples_load_with_custom_guis() {
         // A fresh effects folder seeds template + examples; every one must
