@@ -268,7 +268,10 @@ fn transport_set(app: &mut App, args: &Value) -> ToolResult {
              loop | bpm | beats | metronome",
         ));
     }
-    if playing == Some(true) && app.sample_rate == 0 {
+    // seconds/bar convert through the engine rate (bar_samples clamps a 0-rate
+    // beat length up to 1): at sr==0 they would seek to sample 0/N-1 and the ack
+    // would echo that as observed. Refuse like clips.pos_trio, BEFORE any apply.
+    if (playing == Some(true) || pos_secs.is_some() || bar.is_some()) && app.sample_rate == 0 {
         return Err(ToolError::busy(
             "the audio engine is not ready yet (sample rate unknown) \u{2014} retry shortly",
         ));
