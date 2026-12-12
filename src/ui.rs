@@ -41968,7 +41968,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
 
     // --- add ------------------------------------------------------
     ui.horizontal(|ui| {
-        let stems = app.fx_registry.stems();
+        // v349: deprecated stock scripts stay loadable but are not offered.
+        let stems = app.fx_registry.pickable_stems();
         egui::ComboBox::from_id_salt(("addfx", loop_i))
             .selected_text("+ effect")
             .show_ui(ui, |ui| {
