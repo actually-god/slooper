@@ -613,6 +613,36 @@ mod tests {
         );
     }
 
+    // v346 (t_1c4c0f02): the rpm packager container and the W13b smoke
+    // matrix track a SUPPORTED Fedora (F40 went EOL 2025-05; it only kept
+    // working off the archive feed). Both must name the SAME release, at
+    // or above the floor, and the spec must opt out of debuginfo (rpm 6
+    // aborts on an empty debugsourcefiles.list for a prebuilt binary).
+    // Needles are concat!-split so this source never matches itself.
+    #[test]
+    fn v346_rpm_leg_pins_a_supported_fedora_in_both_places() {
+        let fedora_ver = |text: &str, prefix: &str| -> u32 {
+            let line = text
+                .lines()
+                .find(|l| l.trim_start().starts_with(prefix) && l.contains("fedora:"))
+                .unwrap_or_else(|| panic!("no active `{prefix}` fedora line"));
+            let tail = line.split(concat!("fedo", "ra:")).nth(1).unwrap();
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or_else(|_| panic!("unparseable fedora tag in {line:?}"))
+        };
+        let wf = w11_repo_file(".github/workflows/release.yml");
+        let mx = w11_repo_file("scripts/porting/w13b_matrix.sh");
+        let job = fedora_ver(&wf, concat!("container", ":"));
+        let matrix = fedora_ver(&mx, concat!("IMAGES=(arch", "linux"));
+        assert_eq!(job, matrix, "rpm job container and w13b matrix must pin the same Fedora");
+        assert!(job >= 43, "Fedora {job} is EOL (F42 EOL 2026-05-27) - bump the rpm leg");
+        let rpm = w11_repo_file("scripts/porting/w14_make_rpm.sh");
+        assert!(
+            rpm.contains(concat!("%global debug_", "package %{nil}")),
+            "rpm spec must disable debuginfo generation (empty debugsourcefiles.list abort)"
+        );
+    }
+
     #[test]
     fn gpl2_win_zip_stage_ships_notice_and_gpl_text() {
         let wf = w11_repo_file(".github/workflows/release.yml");
