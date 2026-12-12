@@ -1209,8 +1209,11 @@ pub struct Config {
     pub edo_root: u8,
     /// v172 (card t_7ca820d3, edo-3): EDO -> notation font pack bindings
     /// (pack = folder or loose font under `<data_dir>/edo-fonts`; see
-    /// `crate::tune`'s pack section). Absent keys — and ALL of 12-EDO —
-    /// render the default v166 labels (Settings ▸ Tuning).
+    /// `crate::tune`'s pack section). v336 (card t_76bb6854): an ABSENT 24
+    /// falls back to the bundled `24edo-standard` pack (boot-seeded); ""
+    /// (`crate::tune::PACK_UNBOUND`) is the explicit unbind marker. Every
+    /// other absent key — and ALL of 12-EDO — renders the default v166
+    /// labels (Settings ▸ Tuning).
     #[serde(default)]
     pub edo_packs: std::collections::BTreeMap<u32, String>,
     /// Number of tracks the program exposes (clamped 1..=16). Per-track
