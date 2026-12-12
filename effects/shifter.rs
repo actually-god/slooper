@@ -22,31 +22,9 @@ const P_MIX: usize = 2; //   0..1
 const P_OUT: usize = 3; //   0..2
 const P_SPREAD: usize = 4; // 0..2 R-side shift multiplier (1 + spread)
 
-/// First-order allpass: H = (a + z^-1)/(1 + a z^-1).
-#[derive(Clone, Copy)]
-struct Ap {
-    a: f64,
-    x1: f64,
-    y1: f64,
-}
-
-impl Ap {
-    fn new(a: f64) -> Ap {
-        Ap { a, x1: 0.0, y1: 0.0 }
-    }
-    #[inline]
-    fn run(&mut self, x: f64) -> f64 {
-        let y = self.a * (x - self.y1) + self.x1;
-        self.x1 = x;
-        self.y1 = y;
-        if !y.is_finite() {
-            self.x1 = 0.0;
-            self.y1 = 0.0;
-            return 0.0;
-        }
-        y
-    }
-}
+// v352: first-order allpass moved to the shared `dsp::DspAllpass1`
+// (byte-identical law: a*(x-y1)+x1 with the same NaN reset).
+type Ap = dsp::DspAllpass1;
 
 /// One independent SSB channel: Hilbert pair + rotator + feedback tap.
 struct Ch {

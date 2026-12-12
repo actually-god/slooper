@@ -615,3 +615,161 @@ unsafe impl Sync for SyncInfoV1 {}
 unsafe impl Sync for ParamMetaV1 {}
 unsafe impl Sync for GuiApiV1 {}
 unsafe impl Sync for EffectGuiV1 {}
+
+// ---------------------------------------------------------------------------
+// OPTIONAL DSP HELPERS (v352) — shared math for effect scripts.
+// ---------------------------------------------------------------------------
+// NOT part of the C ABI: nothing here crosses into the host, no struct
+// layout or version changes, and a script that ignores this module is
+// unaffected. It exists because the same one-pole / biquad / dB / allpass
+// math was copy-pasted across the bundled scripts (compressor,
+// sidechain_comp, vfilter, vocoder, gater, parametric_eq, multiband,
+// shifter …) — a fix landing in one copy silently missed the other six.
+// Everything is namespaced under `dsp::` so a script's own local helpers
+// (`fn db`, `struct Biquad`, `fn tc` …) can never collide with these.
+//
+// The laws below are the EXACT expressions the bundled scripts already
+// ran (same operand order, same rounding) — migrating a site to a helper
+// is value-preserving, not a retune. Keep them that way: if you change a
+// law, every script using it changes audibly, and the v230 fleet golden
+// windows (src/fx.rs) will say so.
+//
+//   dsp::db(x)               amplitude -> dBFS, hard 1e-7 floor
+//   dsp::one_pole_ms(ms,sr)  one-pole coeff from a time constant in ms
+//   dsp::one_pole_tau(tau)   one-pole coeff from a time constant in SAMPLES
+//   dsp::one_pole_hz(fc,sr)  one-pole coeff from a TRUE cutoff frequency
+//                            (the `one_c` convention: exp(-2*pi*fc/sr))
+//   dsp::rbj_alpha(sw,q)     RBJ biquad alpha = sin(w0)/(2Q)
+//   dsp::DspBiquad           DF1 biquad + BYPASS + NaN-reset run()
+//   dsp::DspAllpass1         first-order allpass H = (a + z^-1)/(1 + a z^-1)
+//
+// Per-site clamp policies (floor a ms before calling, clamp a coeff
+// after, guard an exponent) stay AT THE CALL SITE — they are voice, not
+// math. Compute coefficients only while the knob changes (the k_* guard
+// idiom, see template.rs), never per sample.
+// ---------------------------------------------------------------------------
+#[allow(dead_code)]
+pub mod dsp {
+    /// Amplitude -> dBFS (20*log10) with a hard floor so silence can never
+    /// produce -inf/NaN.
+    ///
+    /// The 8.685889638 literal is the scripts' historical f32 constant —
+    /// truncating or re-deriving it (20/ln10) shifts the f32 bits and the
+    /// audio, so the excessive-precision lint is allowed here on purpose.
+    #[inline]
+    #[allow(clippy::excessive_precision)]
+    pub fn db(x: f32) -> f32 {
+        (if x < 1.0e-7 { 1.0e-7 } else { x }).ln() * 8.685889638
+    }
+
+    /// One-pole smoothing coeff from a time constant in MILLISECONDS:
+    /// `exp(-1 / (ms * 0.001 * sr))`. Clamp the ms value at the call site
+    /// if your slider needs a floor.
+    #[inline]
+    pub fn one_pole_ms(ms: f64, sr: f64) -> f64 {
+        (-(1.0 / (ms * 0.001 * sr))).exp()
+    }
+
+    /// One-pole smoothing coeff from a time constant in SAMPLES:
+    /// `exp(-1 / tau)`.
+    #[inline]
+    pub fn one_pole_tau(tau: f64) -> f64 {
+        (-(1.0 / tau)).exp()
+    }
+
+    /// One-pole lowpass coeff from a TRUE cutoff frequency (Hz):
+    /// `exp(-2*pi*fc/sr)` — the bundled scripts' `one_c` convention.
+    /// Clamp fc (or the exponent) at the call site as your slider needs.
+    #[inline]
+    pub fn one_pole_hz(fc: f64, sr: f64) -> f64 {
+        (-(core::f64::consts::TAU * fc / sr)).exp()
+    }
+
+    /// RBJ biquad alpha: `sin(w0) / (2Q)`. Feed `sin_cos()`'s sine of
+    /// `TAU * f0 / sr`.
+    #[inline]
+    pub fn rbj_alpha(sin_w0: f64, q: f64) -> f64 {
+        sin_w0 / (2.0 * q)
+    }
+
+    /// Direct-form-I biquad with the shared NaN-containment law: a
+    /// non-finite output zeroes the delay states and returns 0.0, so one
+    /// bad sample never leaks into the loop buffer. Fields are pub so a
+    /// script can glide/swap coefficients itself (see vocoder.rs).
+    #[derive(Clone, Copy)]
+    pub struct DspBiquad {
+        pub b0: f64,
+        pub b1: f64,
+        pub b2: f64,
+        pub a1: f64,
+        pub a2: f64,
+        pub x1: f64,
+        pub x2: f64,
+        pub y1: f64,
+        pub y2: f64,
+    }
+
+    impl DspBiquad {
+        /// Unity pass-through coefficients (y == x).
+        pub const BYPASS: Self = Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        };
+
+        #[inline]
+        pub fn run(&mut self, x: f64) -> f64 {
+            let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+                - self.a1 * self.y1
+                - self.a2 * self.y2;
+            self.x2 = self.x1;
+            self.x1 = x;
+            self.y2 = self.y1;
+            self.y1 = y;
+            if !y.is_finite() {
+                self.x1 = 0.0;
+                self.x2 = 0.0;
+                self.y1 = 0.0;
+                self.y2 = 0.0;
+                return 0.0;
+            }
+            y
+        }
+    }
+
+    /// First-order allpass `H(z) = (a + z^-1) / (1 + a z^-1)` with the
+    /// shared NaN-reset law. `a` stays a field so a sweeping script can
+    /// retune it per sample (phaser-style) without reallocating state.
+    #[derive(Clone, Copy)]
+    pub struct DspAllpass1 {
+        pub a: f64,
+        pub x1: f64,
+        pub y1: f64,
+    }
+
+    impl DspAllpass1 {
+        #[inline]
+        pub fn new(a: f64) -> Self {
+            Self { a, x1: 0.0, y1: 0.0 }
+        }
+
+        #[inline]
+        pub fn run(&mut self, x: f64) -> f64 {
+            let y = self.a * (x - self.y1) + self.x1;
+            self.x1 = x;
+            self.y1 = y;
+            if !y.is_finite() {
+                self.x1 = 0.0;
+                self.y1 = 0.0;
+                return 0.0;
+            }
+            y
+        }
+    }
+}
