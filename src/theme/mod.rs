@@ -66,7 +66,7 @@ pub const NO_THEME_ENV: &str = "SLOOPER_NO_THEME";
 pub const BUILTIN_ID: &str = "builtin";
 
 /// The reserved ids a theme file may never take (design D7).
-pub const RESERVED_IDS: &[&str] = &["builtin", "dark", "light", "default", "minimal"];
+pub const RESERVED_IDS: &[&str] = &["builtin", "dark", "light", "default", "minimal", "analog"];
 
 /// A file's base variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,8 +236,12 @@ pub const EXAMPLES: &[(&str, &str)] = &[(
 /// published registry, resolved from the EMBEDDED copy so they work with no
 /// themes folder at all and survive a deleted disk copy. (id, source). The
 /// ids are in [`RESERVED_IDS`], so a user file can never shadow one.
-pub const BUNDLED: &[(&str, &str)] =
-    &[("minimal", include_str!("../../themes/minimal.theme.jsonc"))];
+pub const BUNDLED: &[(&str, &str)] = &[
+    ("minimal", include_str!("../../themes/minimal.theme.jsonc")),
+    // v338 (ANALOG-1, card t_1403f4be): the hardware-console theme — the
+    // first bundled theme built on the T4 engine (overlay + skins).
+    ("analog", include_str!("../../themes/analog.theme.jsonc")),
+];
 
 /// The `file` label a bundled theme's diagnostics carry (never a real path:
 /// the hot-reload stat of it is `(0, 0)` = unchanged).

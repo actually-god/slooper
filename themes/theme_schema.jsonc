@@ -46,6 +46,8 @@
 //   contrast(a,b)       WCAG ratio of two colors (number)
 //   ensure_contrast(fg,bg,ratio)  nudge fg toward white/black until the
 //                       ratio holds — the one-call fix for law 8
+//   sel(cond,a,b)       v338: pick `a` when `cond` (a bool) holds, else
+//                       `b` — the state-driven lamp/plate idiom
 //   Budgets (work limits, deterministic): ≤ 4096 expression nodes per
 //   theme, nesting ≤ 16, ≤ 512 vars, file ≤ 256 KiB.
 //
@@ -246,7 +248,15 @@
   //                                      //   functions); a non-bool gate
   //                                      //   skips the element + diagnoses
   //       "for": "edges",                // optional: iterate per routing
-  //                                      // edge ($src/$dst/$kind bind)
+  //                                      // edge ($src/$dst/$kind bind) —
+  //                                      // or "tracks" (v338): one
+  //                                      // iteration per VM track; $track
+  //                                      // binds the index (anchor track
+  //                                      // bindings ride it) and
+  //                                      // $track.<field> binds any
+  //                                      // VmTrack field — the same table
+  //                                      // $vm.track[i] reads (color,
+  //                                      // flags, fader/gain/pan, rect.*)
   //       "anchors": [                   // 1-2 anchors; $a[0]/$a[1] bind
   //         { "surface": "mixer.fader",  // mixer.column|head|fader|gain|
   //                                      //   pan|strip, master.meter|fader,
@@ -275,11 +285,21 @@
   // nothing): $vm.track[i].{color,flags,fader,gain,pan,column,head,fader,
   // gain,pan,strip} (+ .x/.y/.w/.h/.cx/.cy on rects), $vm.edges[k].
   // {src,dst,kind}, $vm.master.{level,peak,fader}. No handles/paths/names.
+  // Inside a `for: "tracks"` iteration the SAME table answers through the
+  // iteration vars: $track (index) and $track.<field> (v338).
 
   // ---------------------------------------------------------------------
   // SKINS (T4, v331) — paint-only recipes for the four core widgets. A
   // skin re-paints ONLY: the base widget keeps hit-testing, ranges, hover
   // text, keyboard/MIDI-learn behavior and cursor.
+  // Seam homes (v338 completes the design § 11.4 list): fader = the
+  // mix-page vol/gain/pan faders + the dock-strip vol/gain/pan sliders +
+  // the master fader; knob = the fx-chain param rows; toggle = the
+  // strip + column mute/solo buttons; led = the strip + column REC/STOP
+  // lamp. A toggle/led seam answers ONLY its own control's state ($mute
+  // on the mute switch, $solo on the solo switch, $rec on the REC lamp —
+  // the others read false: no cross-talk); $norm rides the slider's own
+  // value, $color the track's painted color.
   // ---------------------------------------------------------------------
   // skins: {
   //   "fader": {                          // fader|knob|toggle|led

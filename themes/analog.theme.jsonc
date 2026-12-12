@@ -1,0 +1,240 @@
+// analog — the bundled hardware-console theme (v338, ANALOG-1, card t_1403f4be).
+//
+// A warm, muted mixer-console look written ONLY with the public theme hooks
+// (T1 tokens + the T4 overlay/skins engine, v331/PR #331). NOTHING is
+// removed, moved or resized: every control keeps its hit-test, ranges,
+// hover text, labels and status echoes (paint-only, law 1). The look:
+//   - warm charcoal panels with an amber accent (chrome tokens below);
+//   - fader grooves + caps on every level control (mix-page vol/gain/pan,
+//     dock-strip vol/gain/pan, master fader) via `skins.fader`;
+//   - knob faces on the fx-chain param rows via `skins.knob`;
+//   - mute/solo as hardware switch plates (`skins.toggle`), REC/STOP as a
+//     hardware lamp (`skins.led`) — both state-driven off the seam's OWN
+//     state, and the base labels ("on"↔"mute", "REC"↔"STOP", "solo")
+//     re-paint over the plates, so state stays readable without color
+//     (law 8 / a11y: the label swaps are the cue; the plates' lightness
+//     step is the redundant cue);
+//   - colored scribble tape on the strip + column headers in each track's
+//     OWN color (a read of the painted palette — the chip, the v330 wash
+//     and the label all stay authoritative), with screw-head rivets;
+//   - wood-grain end cheeks on the mix-page columns;
+//   - tick scales on the mix-page vol/gain faders;
+//   - a VU needle on MASTER OUT (STRETCH): it decorates the meter face and
+//     reads the SAME published master level the numeric readouts use —
+//     one source, no hidden smoothing; the METER_* bars keep their fixed
+//     colors underneath and the readouts are never replaced (§ 11.8).
+//
+// This file is BUNDLED (compiled into the binary, always available even
+// with no themes folder). The copy next to it on disk is a REFERENCE:
+// edits there change nothing — copy it to `<your-id>.theme.jsonc`, change
+// a few lines, then Settings ▸ GUI ▸ "reload themes".
+//
+// Measured contrast (law 8; WCAG ratio, floor 3:1) against the two app
+// surfaces panel #201c17 / window #27221a and the selection surface
+// #3b3325 — text-family tokens run through ensure_contrast($t, $bg, 3.0)
+// so the resolver enforces the floor even if a tone is edited later:
+//   text     #ece4d4  13.40 / 12.49 / sel 9.85   (readout = text)
+//   muted    #b0a48e   6.89 /  6.43 / sel 5.07   <- WORST pair (5.07)
+//   accent   #d9a45f   7.60 /  7.09
+//   danger   #e0938c   7.03 /  6.56     destroy #e8a49d  8.25 / 7.69
+//   warn     #d3b877   8.78 /  8.19     rec_on  #e58a86  6.70 / 6.25
+//   auto     #94c391   8.45 /  7.88
+//   caption  #a2967f   5.81 (panel)     5.42 (window)
+// Skin plates vs the re-painted label (chrome.text #ece4d4):
+//   rest #262119  12.64 · mute #3d4148  8.11 · solo #6e5a2a  5.26
+//   rec glow #6e2f2a  7.90   — all >= 3:1; the plate lightness steps are
+//   the state cue and survive color-blind reading (no hue-only state).
+// Decorative tones (hairline family, exempt like the built-in sep family —
+// they never carry state alone): groove #16120e, rail #4c4133 (1.87 on
+// groove), wood #4a3524 (1.47 on panel), grain #5d4530 (1.29 on wood),
+// tick #8a7d68 (4.63 on groove), tape rivets #16120e, VU needle/accent
+// #d9a45f (7.60 on panel).
+//
+// Out of reach per the T4 design (recorded in docs/themes/analog.md):
+// rack-ear WINDOW frames (no window-frame anchor in v1), transport "tape"
+// (no transport anchor), strip-slider tick scales (the strip's level
+// sliders carry no anchor rects — cap + rail land via the skin), PNG
+// textures (assets load from a DISK theme folder only; bundled ships
+// vector, per design § 11.1), skinned-control hover FILL (the chrome
+// covers it; tooltip + cursor + value feedback stay — v331 skin schema).
+{
+  "slooper-theme": 1,
+  "name": "Analog",
+  "base": "dark",
+
+  "vars": {
+    "bg": "#201c17",
+    "bg2": "#27221a",
+    "fg": "#ece4d4",
+    "hi": "#d9a45f"
+  },
+
+  // The warm, muted console palette. Every text-family token runs through
+  // ensure_contrast against $bg (the card's law-8 requirement — a no-op at
+  // the measured ratios above, an automatic nudge if a tone is edited).
+  // The state tones stay DISTINCT IN MEANING (danger/warn/rec/auto keep
+  // their roles) in the same calm, warm family.
+  "chrome": {
+    "accent": "$hi",
+    "text": "=ensure_contrast($fg, $bg, 3.0)",
+    "muted": "=ensure_contrast(#b0a48e, $bg, 3.0)",
+    "caption": "=ensure_contrast(#a2967f, $bg, 3.0)",
+    "readout": "=ensure_contrast($fg, $bg, 3.0)",
+    "danger": "=ensure_contrast(#e0938c, $bg, 3.0)",
+    "destroy": "=ensure_contrast(#e8a49d, $bg, 3.0)",
+    "warn": "=ensure_contrast(#d3b877, $bg, 3.0)",
+    "rec_on": "=ensure_contrast(#e58a86, $bg, 3.0)",
+    "auto": "=ensure_contrast(#94c391, $bg, 3.0)",
+    // Quiet warm hairlines (the built-in sep family's exempt tones).
+    "sep": "#2c2620",
+    "sep_soft": "#262119",
+    "edge": "#2c2620"
+  },
+
+  "visuals": {
+    "panel_fill": "$bg",
+    "window_fill": "$bg2",
+    "selection_bg": "#3b3325",
+    "widget_inactive_bg": "#2d2721",
+    "widget_hover_bg": "#3b332a",
+    "widget_active_bg": "#4c4133",
+    "button_frame": true,
+    "widget_stroke": 0,
+    "separator": "#2f2820",
+    "window_stroke": "#3b332a",
+    "window_corner_radius": 6,
+    "menu_corner_radius": 6,
+    "widget_corner_radius": 4
+  },
+
+  // NOTE: no `layout.scale_interactables` — the theme keeps the FIXED
+  // interactables law (card user-feat-20261210-fixed-interactables):
+  // decoration follows live recorded rects; controls never scale.
+  // No `surfaces` block: every control stays exactly where it is.
+
+  // --- T4 skins (paint-only; the base widgets keep everything) ---------
+  "skins": {
+    // The fader family: a near-black groove with a warm rail, the cap
+    // riding the base slider's OWN normalized value in the accent.
+    "fader": {
+      "chrome": { "fill": "#16120e", "stroke": "#4c4133", "stroke_width": 1.0, "radius": 2.0 },
+      "indicator": "cap"
+    },
+    // The knob family (fx-chain param rows): a dark face, the pointer at
+    // angle(value) — the 270° console sweep the engine paints.
+    "knob": {
+      "chrome": { "fill": "#16120e", "stroke": "#4c4133", "stroke_width": 1.0, "radius": 6.0 },
+      "indicator": "pointer"
+    },
+    // Hardware switch plates. The seam answers ONLY the control's own
+    // state (the call sites zero what the control does not own), so the
+    // chain reads per-button: mute plate / solo plate / resting plate.
+    "toggle": {
+      "chrome": {
+        "fill": "=sel($mute, #3d4148, sel($solo, #6e5a2a, #262119))",
+        "stroke": "#4c4133",
+        "stroke_width": 1.0,
+        "radius": 3.0
+      }
+    },
+    // The REC/STOP lamp: a dark bezel that glows warm red while armed —
+    // real state drives the lamp (§ 11.4); the STOP label swap re-paints
+    // over it (the a11y cue).
+    "led": {
+      "chrome": {
+        "fill": "=sel($rec, #6e2f2a, #262119)",
+        "stroke": "#4c4133",
+        "stroke_width": 1.0,
+        "radius": 9.0
+      }
+    }
+  },
+
+  // --- T4 overlays (decoration FOLLOWS the live recorded rects) --------
+  "overlay": {
+    "elements": [
+      // The scribble tape — the strip's colored identity band (MUST 4):
+      // the track's OWN painted color as a read (the VM color IS the
+      // chip/tint source), 3 px at the strip's top edge — the base label
+      // galley centers below it — with two screw-head rivets (MUST 1).
+      { "id": "tape_strip", "layer": "surface", "for": "tracks",
+        "anchors": [ { "surface": "mixer.strip", "track": "=$track", "point": "center" } ],
+        "primitives": [
+          { "kind": "rect", "x": "=$track.rect.strip.x", "y": "=$track.rect.strip.y",
+            "w": "=$track.rect.strip.w", "h": 3.0, "fill": "=$track.color", "radius": 0.0 },
+          { "kind": "circle", "cx": "=$track.rect.strip.x + 4.0",
+            "cy": "=$track.rect.strip.y + 1.5", "r": 1.5, "fill": "#16120e" },
+          { "kind": "circle", "cx": "=$track.rect.strip.x + $track.rect.strip.w - 4.0",
+            "cy": "=$track.rect.strip.y + 1.5", "r": 1.5, "fill": "#16120e" }
+        ] },
+      // The same tape on the mix-page column headers (the head rect IS
+      // the column's first row; the two mixer surfaces never diverge).
+      { "id": "tape_head", "layer": "surface", "for": "tracks",
+        "anchors": [ { "surface": "mixer.head", "track": "=$track", "point": "center" } ],
+        "primitives": [
+          { "kind": "rect", "x": "=$track.rect.head.x", "y": "=$track.rect.head.y",
+            "w": "=$track.rect.head.w", "h": 3.0, "fill": "=$track.color", "radius": 0.0 }
+        ] },
+      // Wood-grain end cheeks (MUST 1 / design § 11.7 row 4): 3 px walnut
+      // bands at the column's edges, clipped to the column, one grain
+      // line each — decoration beside the controls, never over a label.
+      { "id": "cheeks", "layer": "surface", "for": "tracks",
+        "anchors": [ { "surface": "mixer.column", "track": "=$track", "point": "center" } ],
+        "primitives": [
+          { "kind": "rect", "x": "=$track.rect.column.x", "y": "=$track.rect.column.y",
+            "w": 3.0, "h": "=$track.rect.column.h", "fill": "#4a3524", "radius": 0.0 },
+          { "kind": "rect", "x": "=$track.rect.column.x + $track.rect.column.w - 3.0",
+            "y": "=$track.rect.column.y",
+            "w": 3.0, "h": "=$track.rect.column.h", "fill": "#4a3524", "radius": 0.0 },
+          { "kind": "rect", "x": "=$track.rect.column.x + 1.0",
+            "y": "=$track.rect.column.y + 4.0",
+            "w": 1.0, "h": "=$track.rect.column.h - 8.0", "fill": "#5d4530", "radius": 0.0 },
+          { "kind": "rect", "x": "=$track.rect.column.x + $track.rect.column.w - 2.0",
+            "y": "=$track.rect.column.y + 4.0",
+            "w": 1.0, "h": "=$track.rect.column.h - 8.0", "fill": "#5d4530", "radius": 0.0 }
+        ] },
+      // Tick scales on the mix-page vol/gain faders (MUST 2): two warm
+      // ticks per fader at the 25%/75% travel marks (1-px RECTS, not
+      // lines — the frame-budget pin's tessellation lesson; the budget
+      // pin also prices every $track reference, so the scale carries two
+      // ticks per fader — the ledger's v1 gap list records the strip
+      // rows' missing anchors). The rail itself is the skin's chrome
+      // stroke; the clip (the fader rect) keeps the ticks inside.
+      { "id": "ticks", "layer": "surface", "for": "tracks",
+        "anchors": [ { "surface": "mixer.fader", "track": "=$track", "point": "center" } ],
+        "primitives": [
+          { "kind": "rect", "x": "=$track.rect.fader.x + 2.0",
+            "y": "=$track.rect.fader.y + 0.25 * $track.rect.fader.h",
+            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 },
+          { "kind": "rect", "x": "=$track.rect.fader.x + 2.0",
+            "y": "=$track.rect.fader.y + 0.75 * $track.rect.fader.h",
+            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 },
+          { "kind": "rect", "x": "=$track.rect.gain.x + 2.0",
+            "y": "=$track.rect.gain.y + 0.25 * $track.rect.gain.h",
+            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 },
+          { "kind": "rect", "x": "=$track.rect.gain.x + 2.0",
+            "y": "=$track.rect.gain.y + 0.75 * $track.rect.gain.h",
+            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 }
+        ] },
+      // The VU needle (STRETCH / design § 11.7 row 7): a needle + hub +
+      // scale dome on the MASTER meter face, anchored at its bottom
+      // center. The tip slides with $vm.master.level — the SAME published
+      // meter state the bars and numeric readouts use (one source, § 11.8
+      // honesty); the METER_* bars keep their fixed colors underneath and
+      // the readouts are never replaced. Fixed dimensions: the face is
+      // 58 pt wide and >= 56 pt tall at every dock size, so the needle
+      // (30 pt) + dome (32 pt) ride its foot at any height.
+      { "id": "vu_needle", "layer": "surface",
+        "anchors": [ { "surface": "master.meter", "point": "bottom" } ],
+        "primitives": [
+          { "kind": "arc", "cx": "=$a[0].x", "cy": "=$a[0].y", "r": 32.0,
+            "a0": -140.0, "a1": -40.0, "width": 1.0, "color": "#8a7d68" },
+          { "kind": "line", "x0": "=$a[0].x", "y0": "=$a[0].y",
+            "x1": "=$a[0].x + ($vm.master.level - 0.5) * 36.0", "y1": "=$a[0].y - 30.0",
+            "width": 2.0, "color": "#d9a45f" },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y", "r": 2.5,
+            "fill": "#d9a45f" }
+        ] }
+    ]
+  }
+}

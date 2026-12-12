@@ -413,6 +413,20 @@ fn call(name: &str, v: &[Value]) -> Result<Value, String> {
             }
             Ok(Value::Color(best))
         }
+        "sel" => {
+            // v338 (ANALOG-1, card t_1403f4be): conditional selection —
+            // `sel(cond, a, b)` picks `a` when `cond` is true, else `b`
+            // (the branches share their type at the USE site). Additive:
+            // the language had no bool-consuming function; the analog
+            // theme's state-driven lamp plates need one — the minimal
+            // form of § 11.11.4's "comparison functions are a follow-up".
+            // Existing inputs are unaffected (the name was unknown before).
+            arity(name, v, 3)?;
+            match &v[0] {
+                Value::Bool(c) => Ok(if *c { v[1].clone() } else { v[2].clone() }),
+                o => Err(format!("sel() needs a boolean condition, got {}", o.type_name())),
+            }
+        }
         _ => Err(format!("unknown function `{name}()`")),
     }
 }
@@ -449,6 +463,52 @@ mod tests {
         assert!(r >= 3.0, "ratio {r}");
         // Already-readable input is returned unchanged.
         assert_eq!(run("ensure_contrast(#ffffff, #000000, 3.0)").unwrap(), Value::Color([255, 255, 255, 255]));
+    }
+
+    /// v338 (ANALOG-1): `sel(cond, a, b)` — the bool-consuming selector
+    /// the analog lamp plates bind their state colors with. Additive:
+    /// every pre-v338 input resolves identically (the name was unknown).
+    /// NOTE: the language has NO bool literals — conditions arrive as
+    /// BINDINGS (the seam's $mute/$solo/$rec, the VM's flags), exactly
+    /// how the theme files use it; the vars callback plays that role.
+    #[test]
+    fn v338_sel_picks_by_boolean() {
+        let run_vars = |src: &str, vars: &[(&str, Value)]| -> Result<Value, String> {
+            let mut budget = 4096usize;
+            let ex = parse(src, &mut budget).map_err(|e| format!("{e:?}"))?;
+            eval(&ex, &mut |n| {
+                vars.iter()
+                    .find(|(k, _)| *k == n)
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| format!("unknown variable ${n}"))
+            })
+        };
+        // Colors — the lamp-plate path.
+        assert_eq!(
+            run_vars("sel($m, #ff0000, #00ff00)", &[("m", Value::Bool(true))]).unwrap(),
+            Value::Color([255, 0, 0, 255])
+        );
+        assert_eq!(
+            run_vars("sel($m, #ff0000, #00ff00)", &[("m", Value::Bool(false))]).unwrap(),
+            Value::Color([0, 255, 0, 255])
+        );
+        // Numbers.
+        assert_eq!(run_vars("sel($m, 5, 9)", &[("m", Value::Bool(true))]).unwrap(), Value::Num(5.0));
+        assert_eq!(run_vars("sel($m, 5, 9)", &[("m", Value::Bool(false))]).unwrap(), Value::Num(9.0));
+        // Nesting = the priority chain (the toggle-plate idiom).
+        assert_eq!(
+            run_vars("sel($m, 1, sel($s, 2, 3))", &[("m", Value::Bool(false)), ("s", Value::Bool(true))]).unwrap(),
+            Value::Num(2.0)
+        );
+        // A non-bool condition is a rejection, never a silent pick.
+        assert!(run_vars("sel($m, 2, 3)", &[("m", Value::Num(1.0))]).is_err());
+        assert!(run_vars("sel($m, 1, 2)", &[("m", Value::Color([0, 0, 0, 255]))]).is_err());
+        // Arity is enforced like every other function.
+        assert!(run_vars("sel($m, 1)", &[("m", Value::Bool(true))]).is_err());
+        // Additive: the pre-v338 language never knew the name — a bare
+        // `sel(...)` with no bool in reach still errors, and every other
+        // function is untouched (the v302 suite owns those).
+        assert!(run_vars("sel(1, 2, 3)", &[]).is_err());
     }
 
     #[test]
