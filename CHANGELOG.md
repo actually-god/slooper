@@ -8,6 +8,22 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Bundled "analog" theme — hardware-console skin.** A warm, muted
+  mixer-console look that ships inside the binary (Settings ▸ GUI ▸ ui
+  theme, beside `minimal`): wood-grain end cheeks on the mix columns, a
+  scribble-tape band on every strip and column header in the track's OWN
+  color, grooved fader rails with tick scales, mute/solo as hardware
+  switch plates, REC/STOP as a glowing lamp, and a VU needle on the master
+  meter that reads the SAME published level as the numeric readouts.
+  Everything is paint-only: each control keeps its hit-test, drag, ranges,
+  hover text and labels (the "on"↔"mute" and "REC"↔"STOP" swaps re-paint
+  over the plates, so state never depends on color alone), and selecting
+  built-in restores the exact pre-theme shapes. Measured contrast stays
+  above the 3:1 floor on every skin (worst pair 5.07:1, stated in the
+  theme header), and the frame cost at 64 tracks stays inside the engine's
+  2 ms overlay budget. Two additive engine features ride along: a
+  `sel(cond, a, b)` conditional and per-track element iteration
+  (`for: "tracks"` with `$track` bindings). See `docs/themes/analog.md`.
 - **Subwindows remember the size they last had in every dock area.**
   Move a window to an edge, give it a size, move it away — and when it
   comes back to that same edge and position, even days later, the size
