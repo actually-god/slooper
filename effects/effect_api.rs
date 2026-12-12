@@ -652,7 +652,12 @@ unsafe impl Sync for EffectGuiV1 {}
 pub mod dsp {
     /// Amplitude -> dBFS (20*log10) with a hard floor so silence can never
     /// produce -inf/NaN.
+    ///
+    /// The 8.685889638 literal is the scripts' historical f32 constant —
+    /// truncating or re-deriving it (20/ln10) shifts the f32 bits and the
+    /// audio, so the excessive-precision lint is allowed here on purpose.
     #[inline]
+    #[allow(clippy::excessive_precision)]
     pub fn db(x: f32) -> f32 {
         (if x < 1.0e-7 { 1.0e-7 } else { x }).ln() * 8.685889638
     }
