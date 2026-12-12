@@ -286,4 +286,63 @@ mod hygiene_tests {
             "examples/plugin_one.rs vanished — v33_load_probe's pointer is dead"
         );
     }
+
+    /// v347 (card t_75bf77a7): the vendored-winit `[patch.crates-io]` entry
+    /// (the v11 fix for the X11 IM-focus `.expect()` panics that kill the
+    /// whole DAW under panic=abort) applies ONLY to dependency requests its
+    /// version satisfies. If a dep bump ever requests winit >=0.31, cargo
+    /// silently drops the patch from the graph (a warning nobody gates on)
+    /// and the BadMatch death class returns with every gate green. Pin: the
+    /// lockfile resolves winit exactly once, FROM THE VENDORED PATH (a
+    /// path-patched package carries NO `source =` line; a registry one
+    /// does), at the vendored version, and the vendored tree still carries
+    /// its `SLOOPER PATCH` markers. Red => re-derive per
+    /// vendor/winit/VENDOR-NOTES.md (copy a fresh registry winit, re-apply
+    /// the SLOOPER PATCH sites) and bump `[patch]`'s base to match.
+    #[test]
+    fn v347_vendored_winit_patch_is_applied() {
+        use std::path::Path;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
+        let norm = lock.replace("\r\n", "\n");
+        let stanzas: Vec<&str> = norm
+            .split("\n[[package]]\n")
+            .filter(|b| b.lines().next() == Some("name = \"winit\""))
+            .collect();
+        assert_eq!(
+            stanzas.len(),
+            1,
+            "Cargo.lock must resolve winit exactly once (a second copy means the [patch] \
+             missed a dependency request); re-derive per vendor/winit/VENDOR-NOTES.md"
+        );
+        let st = stanzas[0];
+        assert!(
+            !st.lines().any(|l| l.starts_with("source =")),
+            "winit resolves from a registry/git source, not vendor/winit — the \
+             [patch.crates-io] entry went INERT (a dep now requests a winit version \
+             the patch does not satisfy) and the v11 X11 focus-churn panic=abort death \
+             is back; re-derive per vendor/winit/VENDOR-NOTES.md"
+        );
+        let ver = st
+            .lines()
+            .find_map(|l| l.strip_prefix("version = \""))
+            .and_then(|v| v.strip_suffix('"'))
+            .expect("winit stanza has a version");
+        let vend = std::fs::read_to_string(root.join("vendor/winit/Cargo.toml"))
+            .expect("vendor/winit/Cargo.toml vanished");
+        assert!(
+            vend.contains(&format!("version = \"{ver}\"")),
+            "lock winit {ver} != vendor/winit/Cargo.toml version"
+        );
+        let ep = std::fs::read_to_string(
+            root.join("vendor/winit/src/platform_impl/linux/x11/event_processor.rs"),
+        )
+        .expect("vendored X11 event_processor.rs vanished");
+        assert!(
+            ep.matches("SLOOPER PATCH").count() >= 2,
+            "vendored winit lost its SLOOPER PATCH markers (FocusIn/FocusOut IM handlers) \
+             — a blind re-vendor reverted the v11 fix"
+        );
+    }
+
 }
