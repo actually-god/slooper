@@ -37935,8 +37935,12 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             // grid; in the normal layout that equals `avail`, so this is
             // the clamp's math, not a second geometry — the clamp at the
             // pan router stays the single clamp); 24 = the thumb's own
-            // minimum, the mixer bar's.
-            let thumb_w = (bar_w / w.max(1.0) * bar_w).clamp(24.0, bar_w);
+            // minimum, the mixer bar's — with the mixer's degenerate-
+            // width precondition (its `bar_h >= 24` guard): a band
+            // narrower than the minimum (a clip-clamped grid squeezed by
+            // docked panels) takes the thumb = the whole band; a
+            // `clamp(24.0, bar_w)` with bar_w < 24 would PANIC min>max.
+            let thumb_w = (bar_w / w.max(1.0) * bar_w).clamp(24.0f32.min(bar_w), bar_w);
             let tx = hit.min.x + (app.hscroll / h_max) * (bar_w - thumb_w);
             if track_a > 0.0 {
                 ui.painter().rect_filled(
