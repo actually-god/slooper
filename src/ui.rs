@@ -4379,8 +4379,8 @@ impl App {
         self.selected
     }
 
-    /// Global keyboard shortcuts (IDEA.md: "simple action mapping system with
-    /// midi input and keyboard support"). Every action in MidiAction::ALL has
+    /// Global keyboard shortcuts (the action-mapping contract: MIDI input and
+    /// keyboard support, see docs/USAGE.md "Keyboard shortcuts"). Every action in MidiAction::ALL has
     /// a rebindable key slot (Settings → MIDI + Keyboard Bindings); keys are
     /// persisted. Press edges are read from the per-frame event list so key
     /// auto-repeat doesn't re-fire an action, and the keys are ignored while
