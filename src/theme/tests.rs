@@ -1421,6 +1421,9 @@ fn v315_theming_guide_documents_every_hook() {
     let expected = [
         "mix", "lighten", "darken", "alpha", "rgb", "rgba", "min", "max", "clamp", "contrast",
         "ensure_contrast",
+        // v338 (ANALOG-1): the bool-consuming selector the analog lamp
+        // plates bind with — documented in the guide's function table.
+        "sel",
     ];
     for f in expected {
         assert!(
@@ -1491,4 +1494,157 @@ fn v315_theming_guide_examples_all_resolve() {
         }
     }
     assert!(n >= 5, "expected the guide's theme examples, found {n}");
+}
+
+// ── v338 (ANALOG-1, card t_1403f4be): the bundled 'analog' theme ─────────
+
+/// The bundled analog theme resolves with ZERO warnings — the v307 bundled
+/// standard (v331_overlay_keys_resolve already walks every bundled entry;
+/// this pin states the structure the analog card ships). The plate COLORS
+/// are measured by the ui.rs contrast-matrix pin (the real seam path).
+#[test]
+fn v338_analog_bundled_resolves_clean() {
+    let e = bundled_entries()
+        .into_iter()
+        .find(|e| e.id == "analog")
+        .expect("analog is bundled");
+    assert!(e.valid, "analog rejected: {:?}", e.first_error());
+    let t = e.theme.expect("valid entry has a theme");
+    assert!(t.warnings.is_empty(), "analog warnings: {:?}", warns(&t));
+    let doc = t.overlay.expect("analog overlay block");
+    assert_eq!(doc.elements.len(), 5);
+    let per_tracks = doc
+        .elements
+        .iter()
+        .filter(|el| el.per == overlay::Per::Tracks)
+        .count();
+    assert_eq!(per_tracks, 4, "tape_strip/tape_head/cheeks/ticks are per-track");
+    assert!(doc.needs_vm, "the $track bindings gate the snapshot build");
+    let skins = t.skins.expect("analog skins block");
+    for kind in overlay::SKIN_KINDS {
+        assert!(skins.get(kind).is_some(), "skin \"{kind}\" present");
+    }
+}
+
+/// v338: `for: "tracks"` resolves to Per::Tracks; the $track bindings set
+/// needs_vm (the snapshot actually gets built); an unknown `for` value is
+/// rejected with the updated message (the element drops, not the block).
+#[test]
+fn v338_tracks_iteration_resolve() {
+    let src = r##"{
+      "slooper-theme": 1,
+      "overlay": { "elements": [
+        { "id": "tape", "layer": "surface", "for": "tracks",
+          "anchors": [ { "surface": "mixer.strip", "track": "=$track" } ],
+          "primitives": [ { "kind": "rect", "x": "=$track.rect.strip.x",
+                           "y": "=$track.rect.strip.y",
+                           "w": "=$track.rect.strip.w", "h": 3.0,
+                           "fill": "=$track.color" } ] },
+        { "id": "bad", "layer": "surface", "for": "bogus",
+          "anchors": [ { "surface": "mixer.strip", "track": 0 } ],
+          "primitives": [ { "kind": "rect", "x": 0, "y": 0, "w": 2, "h": 2,
+                           "fill": "#ffffff" } ] }
+      ] }
+    }"##;
+    let r = ok(src);
+    let doc = r.overlay.clone().expect("overlay resolved");
+    assert_eq!(doc.elements.len(), 1, "the bad element dropped");
+    assert_eq!(doc.elements[0].id, "tape");
+    assert_eq!(doc.elements[0].per, overlay::Per::Tracks);
+    assert!(doc.needs_vm, "$track.rect/color bindings read the VM");
+    assert!(
+        r.warnings
+            .iter()
+            .any(|d| d.msg.contains("\"for\" must be \"edges\" or \"tracks\"")),
+        "the updated diag rides: {:?}",
+        warns(&r)
+    );
+}
+
+/// v338 AC4: the analog theme's overlay pass at max load (64 tracks —
+/// every per-track element iterating, the master needle riding its face)
+/// stays under the engine's stated budget. The v331 rig, the REAL bundled
+/// doc, the real binding shapes.
+#[test]
+fn v338_analog_frame_budget() {
+    use crate::theme::overlay::*;
+    let e = bundled_entries()
+        .into_iter()
+        .find(|e| e.id == "analog")
+        .expect("analog");
+    let theme = e.theme.expect("valid");
+    let doc = theme.overlay.expect("overlay");
+    let n = crate::audio::MAX_LOOPS;
+    // 64 tracks of recorded geometry — every surface the analog elements
+    // anchor to is real (strip/head/column/fader/gain + the master face).
+    let rect = |t: usize, w: f32, h: f32| {
+        egui::Rect::from_min_size(egui::pos2(8.0 + t as f32 * 40.0, 100.0), egui::vec2(w, h))
+    };
+    let cols: Vec<egui::Rect> = (0..n).map(|t| rect(t, 130.0, 300.0)).collect();
+    let strips: Vec<egui::Rect> = (0..n).map(|t| rect(t, 296.0, 96.0)).collect();
+    let heads: Vec<egui::Rect> = (0..n).map(|t| rect(t, 126.0, 18.0)).collect();
+    let faders: Vec<egui::Rect> = (0..n).map(|t| rect(t, 52.0, 90.0)).collect();
+    let gains: Vec<egui::Rect> = (0..n).map(|t| rect(t, 36.0, 90.0)).collect();
+    let empty: Vec<egui::Rect> = vec![egui::Rect::NOTHING; n];
+    let tracks: Vec<VmTrack> = (0..n)
+        .map(|t| VmTrack {
+            idx: t as u16,
+            color: [t as u8, 100, 60, 255],
+            flags: 0,
+            fader: 0.5,
+            gain: 0.5,
+            pan: 0.5,
+            column: cols[t],
+            head: heads[t],
+            fader_r: faders[t],
+            gain_r: gains[t],
+            pan_r: empty[t],
+            strip_r: strips[t],
+        })
+        .collect();
+    let vm = OverlayVm {
+        tracks,
+        edges: Vec::new(),
+        params: Vec::new(),
+        master: VmMaster {
+            level: 0.5,
+            peak: 0.5,
+            fader: 0.5,
+        },
+        gen: 0,
+    };
+    let ctx = egui::Context::default();
+    let geom = AnchorGeom {
+        column: &cols,
+        head: &heads,
+        fader: &faders,
+        gain: &gains,
+        pan: &empty,
+        strip: &strips,
+        master_meter: rect(0, 58.0, 120.0),
+        master_fader: rect(1, 44.0, 18.0),
+        params: &[],
+    };
+    let labels: Vec<String> = Vec::new();
+    let frame = OverlayFrame {
+        ctx: &ctx,
+        doc: &doc,
+        vm: &vm,
+        geom,
+        labels: Some(&labels),
+        protected: &[],
+    };
+    let _ = paint(&frame); // warm
+    let t0 = std::time::Instant::now();
+    for _ in 0..20 {
+        let _ = paint(&frame);
+    }
+    let ms = t0.elapsed().as_secs_f32() * 1000.0 / 20.0;
+    // The margin rides the log (the v215 DIAG precedent): a CI red names
+    // the measured cost instead of guessing at it.
+    eprintln!("DIAG v338 budget: {ms:.3} ms/frame vs the {FRAME_BUDGET_MS} ms budget");
+    assert!(
+        ms < FRAME_BUDGET_MS,
+        "analog overlay pass {ms:.3} ms/frame exceeds the {FRAME_BUDGET_MS} ms budget at max load (64 tracks)"
+    );
 }
