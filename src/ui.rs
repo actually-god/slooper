@@ -2317,6 +2317,10 @@ pub struct App {
     show_binds: bool,
     /// v30 R6: persisted geometry of the three free side windows.
     side_wins: crate::config::SideWins,
+    /// v337 (card t_5c1e5f9c): per-dock-area geometry history — the
+    /// bounded per-window LRU that makes re-docking to a spot restore
+    /// the size it last had there. Mirrored into `Config.dock_hist`.
+    dock_hist: crate::config::DockHist,
     /// v35: dock state loaded from config, applied when a dynamic window
     /// registers its registry slot for the FIRST time this session.
     dyn_seed: Vec<(DynKind, [i16; 3], [f32; 4], bool)>,
@@ -3669,6 +3673,14 @@ impl App {
             auto_preset_name: String::new(),
             show_binds: cfg.show_binds,
             side_wins: cfg.side_wins,
+            // v337: sanitize once at boot — a hand-edited dock_hist can
+            // neither panic nor poison the store (the lenient loader
+            // already sanitized; this also covers programmatic Configs).
+            dock_hist: {
+                let mut h = cfg.dock_hist.clone();
+                h.sanitize();
+                h
+            },
             dyn_seed: dyn_seed_for(&cfg.dyn_docks),
             tab_rects: Vec::new(),
             win_layouts: cfg.win_layouts.clone(),
@@ -8872,6 +8884,7 @@ impl App {
             show_midi: self.show_midi,
             show_binds: self.show_binds,
             side_wins: self.side_wins,
+            dock_hist: self.dock_hist.clone(),
             dyn_docks: {
                 // Merge, never clobber: a startup-time save runs BEFORE
                 // any dynamic window registers its slot, and must not
@@ -28642,6 +28655,159 @@ fn dedupe_slot(app: &mut App, idx: usize) {
     }
 }
 
+/// v337 (card t_5c1e5f9c): per-dock-area geometry history — the bounded
+/// per-window LRU that makes re-docking to a spot restore the size it
+/// last had THERE (the 2026-12-10 report: "when moved back to a place it
+/// was say a few days ago, it should still remember the last size it
+/// was"). One home for the key/commit/lookup/restore trio; the store
+/// lives in `Config.dock_hist` and every write rides the side_dirty
+/// debounce (save-on-release, law 5 — never per frame).
+use crate::config::{DockCtx, DockGeomEnt, DockGeomRec, DOCK_HIST_EDGE_FLOAT, DOCK_HIST_RANK_MAX};
+
+/// v337: the window's stable history identity key — the SAME keys the
+/// persisted dock tables use (`PrimKind` for the four primaries, the
+/// `DynKind` key for dynamic windows, matching `DynDock::kind`), so a
+/// record can never outlive its window's address.
+fn dock_hist_key(app: &App, idx: usize) -> String {
+    if idx < 4 {
+        PrimKind::from_idx(idx).key().to_string()
+    } else {
+        app.dyn_wins[idx - 4].kind.key()
+    }
+}
+
+/// v337: mutable twin of `win_rect` — the history restore writes the
+/// persisted store through the same accessor family.
+fn win_rect_mut(app: &mut App, idx: usize) -> &mut [f32; 4] {
+    match idx {
+        0 => &mut app.side_wins.rack,
+        1 => &mut app.side_wins.binds,
+        2 => &mut app.side_wins.monitor,
+        3 => &mut app.side_wins.mixer,
+        _ => &mut app.dyn_wins[idx - 4].rect,
+    }
+}
+
+fn dock_hist_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// v337: the context of a window's CURRENT dock slot (caller gates on
+/// `is_docked`) — the rank is bucketed and `tabbed` says whether the
+/// slot is a multi-member tab group.
+fn dock_ctx_now(app: &App, idx: usize) -> DockCtx {
+    DockCtx {
+        edge: dock_edge(app, idx).max(0) as u8,
+        rank: (dock_order(app, idx).max(0) as u8).min(DOCK_HIST_RANK_MAX),
+        tabbed: tab_group(app, idx).len() > 1,
+    }
+}
+
+/// v337: the FLOAT context (edge code 4) — one per window by construction.
+fn dock_ctx_float() -> DockCtx {
+    DockCtx {
+        edge: DOCK_HIST_EDGE_FLOAT,
+        rank: 0,
+        tabbed: false,
+    }
+}
+
+/// v337: the context a landing at (`edge`, along-slot position `slot`)
+/// puts the window in. Band drops are always lone groups (dock_at
+/// inserts its own); a tab-group join passes `tabbed = true`.
+fn dock_ctx_landing(edge: i16, slot: usize, tabbed: bool) -> DockCtx {
+    DockCtx {
+        edge: edge.max(0) as u8,
+        rank: slot.min(usize::from(DOCK_HIST_RANK_MAX)) as u8,
+        tabbed,
+    }
+}
+
+/// v337: WRITE — snapshot `idx`'s geometry into the record for `ctx`.
+/// The source is the persisted store (`win_rect`) — the v98 intent
+/// source — so a fair-share COMPROMISE the user never touched is never
+/// recorded as intent (the store only ever holds latched drags, first
+/// seeds and restores). Orientation-normalized: side edges store
+/// along = height / across = width; band edges and the float pocket
+/// along = width / across = height.
+fn dock_hist_commit(app: &mut App, idx: usize, ctx: DockCtx) {
+    let wr = win_rect(app, idx);
+    let rec = if ctx.edge == 0 || ctx.edge == 1 {
+        DockGeomRec::new(wr[3], wr[2], dock_hist_now_ms())
+    } else {
+        DockGeomRec::new(wr[2], wr[3], dock_hist_now_ms())
+    };
+    let key = dock_hist_key(app, idx);
+    let list = app.dock_hist.0.entry(key).or_default();
+    list.retain(|e| e.ctx != ctx);
+    list.insert(0, DockGeomEnt { ctx, rec });
+    app.dock_hist.trim();
+}
+
+/// v337: snapshot the context a transition is LEAVING (the docked slot
+/// or the float pocket) before it is lost — the exact report the card
+/// names. Called at EVERY dock/undock transition entry.
+fn dock_hist_leave(app: &mut App, idx: usize) {
+    if is_docked(app, idx) {
+        dock_hist_commit(app, idx, dock_ctx_now(app, idx));
+    } else {
+        dock_hist_commit(app, idx, dock_ctx_float());
+    }
+}
+
+/// v337: READ — the sanitized record for `idx` at `ctx` (None = never
+/// seen / nothing sane recorded). The ghost AND the restore read
+/// through this one lookup, so a predicted slot can never disagree with
+/// the landing it predicts (t_ee7cfe1f ghost == landed law).
+fn dock_hist_lookup(app: &App, idx: usize, ctx: DockCtx) -> Option<[f32; 2]> {
+    let key = dock_hist_key(app, idx);
+    let e = app.dock_hist.0.get(&key)?.iter().find(|e| e.ctx == ctx)?;
+    let mut s = [e.rec.along, e.rec.across];
+    for v in s.iter_mut() {
+        *v = if !v.is_finite() || *v < 8.0 {
+            0.0
+        } else {
+            v.clamp(0.0, crate::config::DOCK_HIST_MAX_PX)
+        };
+    }
+    Some(s)
+}
+
+/// v337: RESTORE — write the record for a landing at `ctx` back into
+/// the persisted store (0 = "no preference" leaves the axis untouched).
+/// True when a record was applied. The painter and the ghost both read
+/// the store, so ghost == landed falls out of the single source.
+fn dock_hist_restore(app: &mut App, idx: usize, ctx: DockCtx) -> bool {
+    let Some([along, across]) = dock_hist_lookup(app, idx, ctx) else {
+        return false;
+    };
+    if along <= 0.0 && across <= 0.0 {
+        return false;
+    }
+    let wr = win_rect_mut(app, idx);
+    if ctx.edge == 0 || ctx.edge == 1 {
+        // side edges: along = height, across = width
+        if along > 0.0 {
+            wr[3] = along;
+        }
+        if across > 0.0 {
+            wr[2] = across;
+        }
+    } else {
+        // band edges + float pocket: along = width, across = height
+        if along > 0.0 {
+            wr[2] = along;
+        }
+        if across > 0.0 {
+            wr[3] = across;
+        }
+    }
+    true
+}
+
 /// v44 R3: put floating window `idx` back into the dock at its LAST used
 /// edge/order slot (undocking never erases those fields); default edge if
 /// it never docked. v47: an occupied slot becomes a NEIGHBOUR slot —
@@ -28650,6 +28816,9 @@ fn dock_last(app: &mut App, idx: usize) {
     if is_docked(app, idx) {
         return;
     }
+    // v337: the float pocket is a context too — snapshot it before the
+    // dock state replaces it.
+    dock_hist_leave(app, idx);
     if idx < 4 {
         app.side_wins.dock[idx][0] = 1;
     } else {
@@ -28658,6 +28827,15 @@ fn dock_last(app: &mut App, idx: usize) {
     // v98: float→dock — along axis starts fresh, cross thickness stays.
     reset_dock_along(app, idx, dock_edge(app, idx));
     dedupe_slot(app, idx);
+    // v337: READ — the last-used slot's own history (after dedupe the
+    // order may have moved to the free tail; a tab collision keeps the
+    // group flag). A context never seen keeps today's behavior.
+    let ctx = dock_ctx_landing(
+        dock_edge(app, idx),
+        dock_order(app, idx).max(0) as usize,
+        tab_group(app, idx).len() > 1,
+    );
+    dock_hist_restore(app, idx, ctx);
     app.dock_rects[idx] = [0.0; 4];
     app.dock_collapsed[idx] = false;
     app.side_dirty = true;
@@ -28913,6 +29091,8 @@ fn set_group_active(app: &mut App, member: usize) {
 /// floating window docks; its float rect stays in its pocket for the next
 /// float-out). `idx` becomes the group's active tab.
 fn dock_tab_into(app: &mut App, idx: usize, host: usize) {
+    // v337: snapshot the context being left before it is lost.
+    dock_hist_leave(app, idx);
     let (e, o) = (dock_edge(app, host), dock_order(app, host));
     // v98: float→tab-group entry also starts the along axis fresh.
     let was_free = !is_docked(app, idx);
@@ -28927,6 +29107,9 @@ fn dock_tab_into(app: &mut App, idx: usize, host: usize) {
     set_group_active(app, idx);
     app.dock_collapsed[idx] = false;
     app.dock_rects[idx] = [0.0; 4];
+    // v337: READ — the tab-group context restores its own history.
+    let ctx = dock_ctx_landing(e, o.max(0) as usize, true);
+    dock_hist_restore(app, idx, ctx);
     app.side_dirty = true;
     app.save_config();
 }
@@ -29224,7 +29407,12 @@ fn dock_slot_rect(app: &App, idx: usize, edge: i16, pt: egui::Pos2, vp: egui::Re
     };
     let me = if horiz { pt.x } else { pt.y };
     let rank = ids.iter().filter(|i| along_center(**i) < me).count();
-    ids.insert(rank.min(ids.len()), idx);
+    let slot = rank.min(ids.len());
+    ids.insert(slot, idx);
+    // v337: the ghost must predict what the landing RESTORES — the SAME
+    // history lookup dock_at applies to its own landing slot (single
+    // source; the t_ee7cfe1f ghost == landed law).
+    let hist = dock_hist_lookup(app, idx, dock_ctx_landing(edge, slot, false));
 
     // Band limits: the top bar and the OTHER edges' live strips claim
     // band corners (the carried window's own old strip is excluded — it is
@@ -29327,6 +29515,16 @@ fn dock_slot_rect(app: &App, idx: usize, edge: i16, pt: egui::Pos2, vp: egui::Re
     let thick_raw = ids
         .iter()
         .map(|i| {
+            // v337: a history-restored landing paints the recorded cross
+            // OUTRIGHT (draw_docked: "a recorded size wins outright") —
+            // the built-in floor must not inflate the ghost past it.
+            if *i == idx {
+                if let Some([_, c]) = hist {
+                    if c > 8.0 {
+                        return c;
+                    }
+                }
+            }
             let wr = win_rect(app, *i);
             let own = if same_orient(*i) {
                 if horiz {
@@ -29361,6 +29559,16 @@ fn dock_slot_rect(app: &App, idx: usize, edge: i16, pt: egui::Pos2, vp: egui::Re
         .map(|&i| {
             let wr = win_rect(app, i);
             let rec = if horiz { wr[2] } else { wr[3] };
+            // v337: the carried window's want is what its landing will
+            // RESTORE (a record for the target context), not the stale
+            // pre-carry store value.
+            if i == idx {
+                if let Some([a, _]) = hist {
+                    if a > 8.0 {
+                        return a;
+                    }
+                }
+            }
             if same_orient(i) && rec > 8.0 {
                 rec
             } else {
@@ -29429,6 +29637,8 @@ fn strip_def(i: usize, edge: i16) -> f32 {
 /// re-pack the edge's orders to 0..n-1.
 fn dock_at(app: &mut App, idx: usize, edge: i16, pt: egui::Pos2) {
     let n = win_count(app);
+    // v337: snapshot the context being LEFT before it is lost.
+    dock_hist_leave(app, idx);
     // v98: entering the dock from a float? The along dimension is a
     // different quantity there — start it fresh (see reset_dock_along).
     let was_free = !is_docked(app, idx);
@@ -29474,7 +29684,8 @@ fn dock_at(app: &mut App, idx: usize, edge: i16, pt: egui::Pos2) {
         .filter(|g| center(g).map(|c| c < me).unwrap_or(false))
         .count();
     let mut packed: Vec<Vec<usize>> = groups.into_iter().map(|(_, v)| v).collect();
-    packed.insert(rank.min(packed.len()), vec![idx]);
+    let slot = rank.min(packed.len());
+    packed.insert(slot, vec![idx]);
     for (rank, g) in packed.iter().enumerate() {
         for &i in g {
             if i < 4 {
@@ -29489,6 +29700,12 @@ fn dock_at(app: &mut App, idx: usize, edge: i16, pt: egui::Pos2) {
     if was_free {
         reset_dock_along(app, idx, edge);
     }
+    // v337: READ — landing in a context with a record restores the last
+    // geometry used THERE (the fair-share + the viewport-derived band
+    // caps clamp downstream); a never-seen context keeps today's
+    // behavior byte-for-byte. The ghost predicted this exact slot
+    // through the same lookup (dock_slot_rect).
+    dock_hist_restore(app, idx, dock_ctx_landing(edge, slot, false));
     app.side_dirty = true;
 }
 
@@ -29499,6 +29716,12 @@ fn dock_at(app: &mut App, idx: usize, edge: i16, pt: egui::Pos2) {
 /// by "dock all / float all".
 fn dock_all_windows(app: &mut App) {
     let def = crate::config::default_dock();
+    // v337: every floating window's pocket is snapshotted before the
+    // pull replaces its state (docked windows keep their slot — their
+    // contexts are already current from the last drag/drop).
+    for i in 0..win_count(app) {
+        dock_hist_leave(app, i);
+    }
     // v47 R1: windows that ARE docked keep their slot — including tab
     // groups (equal orders are group identity, "dock all" never shuffles
     // them). Only floating windows get pulled in: primaries to their
@@ -29512,7 +29735,7 @@ fn dock_all_windows(app: &mut App) {
     }
     let pulled_n = pulled.len();
     // v98: every "dock all" pull is a float→dock transition.
-    for (i, e) in pulled {
+    for &(i, e) in pulled.iter() {
         reset_dock_along(app, i, e);
     }
     let dyn_floats: Vec<usize> = app
@@ -29523,7 +29746,7 @@ fn dock_all_windows(app: &mut App) {
         .map(|(n, _)| n)
         .collect();
     let dyn_n = dyn_floats.len();
-    for n in dyn_floats {
+    for &n in dyn_floats.iter() {
         let maxo = (0..win_count(app))
             .filter(|i| is_docked(app, *i) && dock_edge(app, *i) == 1)
             .map(|i| dock_order(app, i))
@@ -29543,6 +29766,16 @@ fn dock_all_windows(app: &mut App) {
             }
             dedupe_slot(app, i);
         }
+    }
+    // v337: every pull is a float→dock landing — restore the slot's own
+    // history when it has one (reset_dock_along already ran above).
+    for i in pulled.iter().map(|(i, _)| *i).chain(dyn_floats.iter().map(|n| 4 + *n)) {
+        let ctx = dock_ctx_landing(
+            dock_edge(app, i),
+            dock_order(app, i).max(0) as usize,
+            tab_group(app, i).len() > 1,
+        );
+        dock_hist_restore(app, i, ctx);
     }
     app.side_dirty = true;
     app.save_config();
@@ -29763,6 +29996,10 @@ fn apply_win_layout(app: &mut App, name: &str) {
 
 /// Pull `idx` out of its dock and float it at `at` (top-left).
 fn undock_to(app: &mut App, idx: usize, at: [f32; 2]) {
+    // v337: the docked slot being left is snapshotted before the float
+    // state replaces it (a floating window re-snapshots its pocket — the
+    // live rect is the freshest float geometry there is).
+    dock_hist_leave(app, idx);
     let r = &mut app.side_wins;
     let prim = idx < 4;
     let rect = if prim {
@@ -29783,6 +30020,11 @@ fn undock_to(app: &mut App, idx: usize, at: [f32; 2]) {
     if rect[3] < 60.0 {
         rect[3] = def_h(idx);
     }
+    // v337: READ — the float pocket's own history wins the SIZE (the
+    // drop point stays the position); a window that never floated keeps
+    // the docked thickness exactly as before.
+    let fctx = dock_ctx_float();
+    dock_hist_restore(app, idx, fctx);
     // v35: DYNAMIC windows carry their dock state in dyn_wins — indexing
     // the length-4 SideWins.dock here with idx >= 4 panicked (the very
     // first float-out drag of any docked dynamic window).
@@ -30262,6 +30504,10 @@ fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rec
     }
     if dirty {
         app.side_dirty = true;
+        // v337: a committed separator drag IS the context's geometry
+        // changing — snapshot it (the disk save rides the side_dirty
+        // debounce: save-on-release, law 5 — never per frame).
+        dock_hist_commit(app, idx, dock_ctx_now(app, idx));
     }
 }
 
@@ -30897,23 +31143,30 @@ fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     // ratchet fixed by remember_dock_size.
     let w = if known[2] > 8.0 { known[2] } else { def_w(idx) };
     let h = if known[3] > 8.0 { known[3] } else { def_h(idx) };
+    // v337: the LONE panel Id is salted by EDGE (the multi branch's
+    // v35 idiom: egui caches a resizable panel's size by Id). Without
+    // the salt a window re-docking across edges paints the PREVIOUS
+    // edge's saved panel size instead of the restored record — proven:
+    // a RIGHT record of 420 landed as the left-era 340-class size with
+    // the ghost honestly predicting 420 (v337_ghost_equals_landed
+    // phase 1). The salt makes every re-dock apply its default afresh.
     let ir = match edge {
-        0 => egui::Panel::left(egui::Id::new(("dockw", idx)))
+        0 => egui::Panel::left(egui::Id::new(("dockw", idx, edge)))
             .resizable(true)
             .default_size(w)
             .min_size(20.0)
             .show(ui, |ui| docked_window(ui, app, idx)),
-        1 => egui::Panel::right(egui::Id::new(("dockw", idx)))
+        1 => egui::Panel::right(egui::Id::new(("dockw", idx, edge)))
             .resizable(true)
             .default_size(w)
             .min_size(20.0)
             .show(ui, |ui| docked_window(ui, app, idx)),
-        3 => egui::Panel::top(egui::Id::new(("dockw", idx)))
+        3 => egui::Panel::top(egui::Id::new(("dockw", idx, edge)))
             .resizable(true)
             .default_size(h)
             .min_size(20.0)
             .show(ui, |ui| docked_window(ui, app, idx)),
-        _ => egui::Panel::bottom(egui::Id::new(("dockw", idx)))
+        _ => egui::Panel::bottom(egui::Id::new(("dockw", idx, edge)))
             .resizable(true)
             .default_size(h)
             .min_size(20.0)
@@ -62614,8 +62867,19 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         // The mixer panel spans the window's lower band; probe a point
-        // comfortably inside it (its content area starts near y = 47).
-        let probe = egui::pos2(700.0, 130.0);
+        // comfortably inside it. v337 RETARGET (mirror rule): the lone
+        // panel Id is now edge-salted, so a bottom-docked mixer applies
+        // its OWN recorded/default thickness instead of inheriting the
+        // RIGHT-era saved panel height — the probe follows the new
+        // geometry (the DIAG line names it on any future drift).
+        let mixer_r = app.dock_rects[3];
+        eprintln!("V337DIAG v34 mixer dock_rect={mixer_r:?}");
+        // Self-tuning probe: the CENTER of the mixer's own painted slot —
+        // inside the panel whatever the band geometry settles to (the
+        // hover frame releases the memo-skip, the wheel lands on the
+        // mixer's own scroll area).
+        let probe =
+            egui::pos2(mixer_r[0] + mixer_r[2] * 0.5, mixer_r[1] + mixer_r[3] * 0.5);
         frame(&mut app, &ctx, vec![moved(probe)]);
         // The wheel OVER the mixer must feed the mixer's OWN scroll
         // offset — this only happens on the INDEPENDENT layout path, so
@@ -80940,9 +81204,19 @@ mod tests {
             "floating out keeps the docked thickness (float width = cross): {w}"
         );
         dock_at(&mut app, mi, 1, egui::pos2(1300.0, 500.0));
-        // The along axis restarts (float height ≠ dock share: the v44 R1
-        // stale-value class) while the cross carries over untouched.
-        assert_eq!(app.dyn_wins[mi - 4].rect[3], 0.0, "along axis reset on dock entry");
+        // v337 RETARGET (mirror rule, same commit): the pre-v337 contract
+        // was "float→dock ALWAYS restarts the along axis" (v98). The
+        // dock-geometry history now restores the context's record: this
+        // landing re-entered the SAME RIGHT slot the float left, whose
+        // record carries the pre-float along share (300) — the v44 R1
+        // stale-value class stays guarded by
+        // v337_never_seen_context_unchanged_and_old_config (a never-seen
+        // context still restarts fresh).
+        assert!(
+            (app.dyn_wins[mi - 4].rect[3] - 300.0).abs() < 0.5,
+            "along axis restored from the RIGHT record (v337): {}",
+            app.dyn_wins[mi - 4].rect[3]
+        );
         assert!(
             (app.dyn_wins[mi - 4].rect[2] - 420.0).abs() < 4.0,
             "cross thickness survived the round trip"
@@ -80987,6 +81261,620 @@ mod tests {
             "seeded footprint is a fixed point across boots ({rack} -> {rack2})"
         );
         drop(app2);
+        settle_plugin_drop();
+    }
+
+    // ----------------------------------------------------------------
+    // v337 (card t_5c1e5f9c): per-dock-area geometry history — the
+    // "remembers the last size it was THERE" cache.
+    // ----------------------------------------------------------------
+
+    /// v337: the core report, through REAL dock_at calls — a window
+    /// docked RIGHT at width 300, moved BOTTOM at height 180, moved
+    /// LEFT at width 220, then brought back: RIGHT ⇒ 300, BOTTOM ⇒ 180,
+    /// LEFT ⇒ 220. The per-context sizes are store writes (exactly what
+    /// remember_dock_size latches on a committed separator drag — the
+    /// real-drag path is proven by v337_separator_drag_commits_history).
+    /// All four primaries run the cycle; the dynamic class runs it in
+    /// v337_dynamic_window_cycle (the store is idx-generic: one home).
+    #[test]
+    fn v337_redock_restores_per_context_geometry() {
+        let mut app = headless_app("v337cycle");
+        app.drain_events();
+        let pt = egui::pos2(700.0, 400.0);
+        for idx in [0usize, 1, 2, 3] {
+            // Park every other window floating: the cycle window owns
+            // its edges alone (rank 0, no band sharing).
+            for j in 0..win_count(&app) {
+                if j != idx && is_docked(&app, j) {
+                    undock_to(&mut app, j, [40.0 + 30.0 * j as f32, 40.0]);
+                }
+            }
+            // Start: docked RIGHT, width 300 (a committed drag's value).
+            if idx < 4 {
+                app.side_wins.dock[idx] = [1, 1, 0];
+            } else {
+                app.dyn_wins[idx - 4].dock = [1, 1, 0];
+            }
+            win_rect_mut(&mut app, idx)[..4].copy_from_slice(&[1000.0, 80.0, 300.0, 500.0]);
+            // RIGHT(300) -> BOTTOM: the move commits the RIGHT record.
+            dock_at(&mut app, idx, 2, pt);
+            win_rect_mut(&mut app, idx)[3] = 180.0; // bottom separator intent
+            // BOTTOM(180) -> LEFT.
+            dock_at(&mut app, idx, 0, pt);
+            win_rect_mut(&mut app, idx)[2] = 220.0; // left separator intent
+            // LEFT(220) -> RIGHT: the RIGHT record must come back.
+            dock_at(&mut app, idx, 1, pt);
+            let r = win_rect(&app, idx);
+            assert!(
+                (r[2] - 300.0).abs() < 0.5,
+                "idx {idx}: back RIGHT restores width 300, got {}",
+                r[2]
+            );
+            // -> BOTTOM: 180 back.
+            dock_at(&mut app, idx, 2, pt);
+            let r = win_rect(&app, idx);
+            assert!(
+                (r[3] - 180.0).abs() < 0.5,
+                "idx {idx}: back BOTTOM restores height 180, got {}",
+                r[3]
+            );
+            // -> LEFT: 220 back.
+            dock_at(&mut app, idx, 0, pt);
+            let r = win_rect(&app, idx);
+            assert!(
+                (r[2] - 220.0).abs() < 0.5,
+                "idx {idx}: back LEFT restores width 220, got {}",
+                r[2]
+            );
+        }
+        settle_plugin_drop();
+    }
+
+    /// v337: the bounds — ≥30 distinct contexts on one window (the AC
+    /// scenario), LRU count eviction ONLY (no time gate): an entry is
+    /// evicted past the cap and never before; the newest always survives.
+    #[test]
+    fn v337_lru_cap_evicts_oldest_only() {
+        let mut app = headless_app("v337lru");
+        app.drain_events();
+        // 30 distinct contexts: 4 edges x ranks 0..7 = 32 possible.
+        let mut ctxs: Vec<crate::config::DockCtx> = Vec::new();
+        for e in 0..4u8 {
+            for r in 0..8u8 {
+                ctxs.push(crate::config::DockCtx {
+                    edge: e,
+                    rank: r,
+                    tabbed: false,
+                });
+            }
+        }
+        ctxs.truncate(30);
+        for ctx in ctxs.iter() {
+            dock_hist_commit(&mut app, 0, *ctx);
+        }
+        let list = app.dock_hist.0.get("rack").expect("rack history");
+        assert!(
+            list.len() <= crate::config::DOCK_HIST_PER_WINDOW,
+            "per-window cap: {}",
+            list.len()
+        );
+        for e in 0..4u8 {
+            let n = list.iter().filter(|x| x.ctx.edge == e).count();
+            assert!(
+                n <= crate::config::DOCK_HIST_PER_EDGE,
+                "edge {e}: {n} > per-edge cap"
+            );
+        }
+        // Oldest evicted only past the cap: edge 0 got 8 contexts but
+        // keeps its 6 NEWEST — the oldest (rank 0) is gone, the newest
+        // (rank 7) survives.
+        assert!(
+            !list.iter().any(|x| x.ctx.edge == 0 && x.ctx.rank == 0),
+            "oldest edge-0 context evicted past the cap"
+        );
+        assert!(
+            list.iter().any(|x| x.ctx.edge == 0 && x.ctx.rank == 7),
+            "newest edge-0 context retained"
+        );
+        // Re-committing an existing context refreshes it (no duplicate).
+        let n0 = list.len();
+        dock_hist_commit(&mut app, 0, crate::config::DockCtx { edge: 0, rank: 7, tabbed: false });
+        let list = app.dock_hist.0.get("rack").unwrap();
+        assert_eq!(list.len(), n0, "re-commit refreshes in place");
+        assert_eq!(list[0].ctx.rank, 7, "refresh moves the context to the front");
+        // Global hard cap (config-bloat guard): hand-craft 24 windows x
+        // 24 records = 576 (each list already inside the per-window and
+        // per-edge caps) — the trim must bring the total back under the
+        // global cap, oldest stamps first. (Through the real API the
+        // per-window cap binds first; the global cap guards hand-edited
+        // or legacy configs.)
+        let base = 5_000u64;
+        let mut h = crate::config::DockHist::default();
+        for n in 0..24u32 {
+            let mut list = Vec::new();
+            for k in 0..24u32 {
+                list.push(crate::config::DockGeomEnt {
+                    ctx: crate::config::DockCtx {
+                        edge: (k % 4) as u8,
+                        rank: (k / 4) as u8,
+                        tabbed: false,
+                    },
+                    rec: crate::config::DockGeomRec {
+                        along: 100.0,
+                        across: 100.0,
+                        at: base + n as u64 * 24 + k as u64,
+                    },
+                });
+            }
+            h.0.insert(format!("w{n}"), list);
+        }
+        h.sanitize();
+        let total: usize = h.0.values().map(|v| v.len()).sum();
+        assert!(
+            total <= crate::config::DOCK_HIST_GLOBAL_CAP,
+            "global cap trims: {total}"
+        );
+        assert!(
+            h.0.get("w0").map(|v| v.is_empty()).unwrap_or(true),
+            "oldest window evicted by the global trim"
+        );
+        assert!(
+            h.0.get("w23").map(|v| !v.is_empty()).unwrap_or(false),
+            "newest window survives the global trim"
+        );
+        settle_plugin_drop();
+    }
+
+    /// v337: restart round-trip — serialize config → fresh App keeps the
+    /// history, INCLUDING an entry stamped days ago (no time-based
+    /// expiry exists; the fabricated old stamp must survive verbatim and
+    /// the restored behavior must still work after the restart).
+    #[test]
+    fn v337_restart_roundtrip_preserves_history() {
+        let mut app = headless_app("v337rt");
+        app.drain_events();
+        let pt = egui::pos2(700.0, 400.0);
+        // A real move cycle builds the history (RIGHT 300 → BOTTOM 180
+        // → LEFT 220 → RIGHT 300).
+        dock_at(&mut app, 0, 1, pt);
+        win_rect_mut(&mut app, 0)[2] = 300.0;
+        dock_at(&mut app, 0, 2, pt);
+        win_rect_mut(&mut app, 0)[3] = 180.0;
+        dock_at(&mut app, 0, 0, pt);
+        win_rect_mut(&mut app, 0)[2] = 220.0;
+        dock_at(&mut app, 0, 1, pt);
+        assert!((win_rect(&app, 0)[2] - 300.0).abs() < 0.5);
+        // Fabricate a DAYS-OLD stamp on the BOTTOM record.
+        let old = 1_700_000_000_000u64; // ~2023-11-14 — days before now
+        if let Some(list) = app.dock_hist.0.get_mut("rack") {
+            let e = list
+                .iter_mut()
+                .find(|e| e.ctx.edge == 2)
+                .expect("BOTTOM record from the cycle");
+            e.rec.at = old;
+        }
+        app.save_config();
+        drop(app);
+        let mut app2 = App::new(Backend::start());
+        app2.drain_events();
+        let list = app2.dock_hist.0.get("rack").expect("history persisted");
+        let bot = list
+            .iter()
+            .find(|e| e.ctx.edge == 2)
+            .expect("BOTTOM record persisted");
+        assert_eq!(
+            bot.rec.at, old,
+            "days-old stamp survives (no time expiry exists)"
+        );
+        assert!((bot.rec.across - 180.0).abs() < 0.5);
+        // The restored behavior still works after the restart: rack (now
+        // docked LEFT from the cycle) moving to BOTTOM comes back at 180.
+        dock_at(&mut app2, 0, 2, pt);
+        let r = win_rect(&app2, 0);
+        assert!(
+            (r[3] - 180.0).abs() < 0.5,
+            "post-restart landing restores the days-old record: {}",
+            r[3]
+        );
+        drop(app2);
+        settle_plugin_drop();
+    }
+
+    /// v337: ghost == landed for a history-restored landing (extends the
+    /// t_ee7cfe1f / v243 family). Phase 1: a LONE restored landing — the
+    /// recorded cross paints outright and the ghost predicted it. Phase
+    /// 2: a restored landing among neighbours — the record's along joins
+    /// the fair-share as the ghost's want, exactly as the landing sees it.
+    #[test]
+    fn v337_ghost_equals_landed_history_restore() {
+        let mut app = headless_app("v337ghost");
+        app.drain_events();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0));
+        // Park every window but the rack floating: phase 1 is a lone
+        // RIGHT landing.
+        let mi = dyn_slot(&app, DynKind::Master);
+        for j in 0..win_count(&app) {
+            if j != 0 && is_docked(&app, j) {
+                undock_to(&mut app, j, [40.0 + 30.0 * j as f32, 40.0]);
+            }
+        }
+        // Plant the rack on RIGHT with width 420, then leave (the move
+        // commits the RIGHT record {along: 0, across: 420}). 420 is
+        // chosen to be DISTINGUISHABLE from the left-era seeded width
+        // (~340): the landed header width tells us whether the restored
+        // default applied (~420 - inset) or a stale saved panel size
+        // overrode it (~340 - inset).
+        dock_at(&mut app, 0, 1, egui::pos2(1380.0, 200.0));
+        win_rect_mut(&mut app, 0)[2] = 420.0;
+        dock_at(&mut app, 0, 2, egui::pos2(700.0, 700.0));
+        // Carry it back: the ghost must predict the RESTORED landing.
+        let pt = egui::pos2(1380.0, 300.0);
+        let g = dock_slot_rect(&app, 0, 1, pt, vp);
+        dock_at(&mut app, 0, 1, pt);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let d = app.dock_rects[0];
+        eprintln!(
+            "V337DIAG phase1 ghost={g:?} landed={d:?} wr={:?}",
+            win_rect(&app, 0)
+        );
+        assert!(
+            (win_rect(&app, 0)[2] - 420.0).abs() < 0.5,
+            "restored store width: {}",
+            win_rect(&app, 0)[2]
+        );
+        // The ghost models the PANEL slot; dock_rects is the header rect
+        // INSIDE the frame — the measured header inset is ~25-27 px on
+        // this geometry (the v243 24 px tol predates the v337 lone
+        // restoration; the width assert carries the inset, the extent
+        // assert below stays at the family tolerance).
+        assert!(
+            (g.width() - d[2]).abs() < 32.0,
+            "ghost width {} vs landed {} (header inset tol); ghost {g:?} landed {d:?}",
+            g.width(),
+            d[2]
+        );
+        assert!(
+            (g.height() - d[3]).abs() < 24.0,
+            "ghost extent {} vs landed extent {}; ghost {g:?} landed {d:?}",
+            g.height(),
+            d[3]
+        );
+        // Phase 2 (store level): a MULTI landing restores the record
+        // too. The drop point is computed from the rack's own departure
+        // rank (the v243 center idiom) so the landing rank matches the
+        // record's rank bucket — the bucket is an approximation (a
+        // neighbour re-rank shifts it); a miss falls back to the
+        // never-seen path, which the sibling pin covers. Multi paint
+        // parity follows from the ONE wants source (the v243 mirror
+        // law); the cross-orientation store-fallback asymmetry
+        // (same_orient is ghost-only, the painter reads the raw store)
+        // is a pre-existing class outside this card's scope.
+        dock_at(&mut app, 3, 1, egui::pos2(1380.0, 200.0));
+        win_rect_mut(&mut app, 3)[2] = 500.0;
+        win_rect_mut(&mut app, 3)[3] = 300.0;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        dock_at(&mut app, mi, 1, egui::pos2(1380.0, 600.0));
+        win_rect_mut(&mut app, mi)[2] = 500.0;
+        win_rect_mut(&mut app, mi)[3] = 300.0;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        win_rect_mut(&mut app, 0)[3] = 400.0; // the rack's along intent
+        // The rack leaves RIGHT under its OWN rank — record that, then
+        // re-compute the drop point so the landing lands on that rank.
+        let r0 = dock_order(&app, 0).max(0) as usize;
+        dock_at(&mut app, 0, 2, egui::pos2(700.0, 700.0)); // leave: commits RIGHT {400, 420}
+        let mut centers: Vec<f32> = (0..win_count(&app))
+            .filter(|i| {
+                *i != 0
+                    && is_docked(&app, *i)
+                    && dock_edge(&app, *i) == 1
+                    && app.dock_rects[*i][2] > 8.0
+            })
+            .map(|i| app.dock_rects[i][1] + app.dock_rects[i][3] * 0.5)
+            .collect();
+        centers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let me = if r0 == 0 {
+            centers.first().copied().unwrap_or(300.0) - 60.0
+        } else {
+            centers[r0.min(centers.len()) - 1] + 1.0
+        };
+        let pt2 = egui::pos2(1380.0, me);
+        let hist2 = dock_hist_lookup(
+            &app,
+            0,
+            crate::config::DockCtx {
+                edge: 1,
+                rank: r0.min(crate::config::DOCK_HIST_RANK_MAX as usize) as u8,
+                tabbed: false,
+            },
+        );
+        // DIAG (kept — hardening): name the gate inputs on a failure.
+        eprintln!(
+            "V337DIAG r0={r0} hist={hist2:?} centers={centers:?} me={me} rack_wr={:?}",
+            win_rect(&app, 0)
+        );
+        assert!(
+            hist2.is_some(),
+            "multi landing finds the record at the rack's own rank bucket (r0={r0})"
+        );
+        dock_at(&mut app, 0, 1, pt2);
+        assert!(
+            (win_rect(&app, 0)[3] - 400.0).abs() < 0.5,
+            "multi landing restored the recorded along share: {}",
+            win_rect(&app, 0)[3]
+        );
+        drop(app);
+        drop(ctx);
+        settle_plugin_drop();
+    }
+
+    /// v337: a never-seen context behaves EXACTLY as before (dock→dock
+    /// keeps the store byte-identical; float→dock still restarts the
+    /// along axis — the v98 rule) — and an old config without the field
+    /// loads empty and re-saves without it, everything else intact.
+    #[test]
+    fn v337_never_seen_context_unchanged_and_old_config() {
+        let mut app = headless_app("v337ns");
+        app.drain_events();
+        // (a) dock→dock into a never-seen context: no record, no
+        // restore, no reset — the store stays byte-identical.
+        let before = win_rect(&app, 0);
+        dock_at(&mut app, 0, 2, egui::pos2(700.0, 700.0));
+        let after = win_rect(&app, 0);
+        assert_eq!(
+            before, after,
+            "never-seen dock→dock landing keeps the store byte-identical"
+        );
+        // float→dock into a never-seen context: the v98 along reset
+        // still owns it (the float pocket itself IS remembered — that
+        // is v337_float_rect_remembered's contract).
+        undock_to(&mut app, 0, [300.0, 200.0]);
+        dock_at(&mut app, 0, 1, egui::pos2(1300.0, 400.0));
+        assert_eq!(
+            win_rect(&app, 0)[3], 0.0,
+            "never-seen float→dock still restarts the along axis (v98)"
+        );
+        drop(app);
+        // (b) an old config without the field loads empty and re-saves
+        // without it (skip_serializing_if) — everything else intact.
+        write_dock_config(
+            r#"{
+  "show_master": true,
+  "side_wins": {
+    "rack": [0.0, 0.0, 0.0, 0.0],
+    "binds": [0.0, 0.0, 0.0, 0.0],
+    "monitor": [0.0, 0.0, 0.0, 0.0],
+    "mixer": [980.0, 80.0, 420.0, 700.0],
+    "dock": [[1, 0, 0], [0, 2, 1], [0, 2, 0], [1, 1, 0]],
+    "prim_tab": [false, false, false, false]
+  },
+  "dyn_docks": [
+    {"kind": "master", "dock": [1, 1, 1], "rect": [1100.0, 80.0, 420.0, 300.0], "tab_act": false}
+  ]
+}"#,
+        );
+        let mut app = App::new(Backend::start());
+        app.drain_events();
+        assert!(app.dock_hist.is_empty(), "old config: no history");
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        app.save_config();
+        drop(app);
+        let cfg = crate::config::Config::load();
+        assert!(
+            (cfg.side_wins.mixer[2] - 420.0).abs() < 0.5,
+            "old config re-saves otherwise unchanged"
+        );
+        let raw = std::fs::read_to_string(crate::config::Config::path()).unwrap();
+        assert!(
+            !raw.contains("dock_hist"),
+            "an empty history never serializes"
+        );
+        settle_plugin_drop();
+    }
+
+    /// v337: hostile geometry in a hand-edited config is sanitized,
+    /// never a panic — and Config::load's quarantine path must NEVER
+    /// fire because of dock_hist (the lenient loader cannot fail).
+    #[test]
+    fn v337_hostile_geometry_sanitized() {
+        // fresh sandbox first (the v98 idiom): write_dock_config targets
+        // the sandboxed config path headless_app sets up.
+        let fresh = headless_app("v337hostile");
+        drop(fresh);
+        write_dock_config(
+            r#"{
+  "show_master": true,
+  "side_wins": {
+    "rack": [0.0, 0.0, 0.0, 0.0],
+    "binds": [0.0, 0.0, 0.0, 0.0],
+    "monitor": [0.0, 0.0, 0.0, 0.0],
+    "mixer": [980.0, 80.0, 420.0, 700.0],
+    "dock": [[1, 0, 0], [0, 2, 1], [0, 2, 0], [1, 1, 0]],
+    "prim_tab": [false, false, false, false]
+  },
+  "dyn_docks": [],
+  "dock_hist": {
+    "rack": [
+      {"ctx": {"edge": 1, "rank": 0, "tabbed": false}, "rec": {"along": -500.0, "across": 1e18, "at": -7}},
+      {"ctx": {"edge": 99, "rank": "nope", "tabbed": "yes"}, "rec": {"along": null, "across": {"w": 1}, "at": 1e30}},
+      {"ctx": 5, "rec": 7},
+      "garbage",
+      42
+    ],
+    "binds": "not-a-list",
+    "monitor": [1, 2, 3]
+  }
+}"#,
+        );
+        // App::new must not panic and the config must NOT be quarantined.
+        let mut app = App::new(Backend::start());
+        app.drain_events();
+        let cfg = crate::config::Config::load();
+        assert!(
+            (cfg.side_wins.mixer[2] - 420.0).abs() < 0.5,
+            "the hand-edited config survived (not quarantined)"
+        );
+        assert!(!crate::config::Config::path().with_extension("corrupt").exists());
+        // Sanitized values: negative → 0 (no preference), huge → clamp,
+        // garbage entries dropped; nothing out of bounds anywhere.
+        let list = app.dock_hist.0.get("rack").expect("rack history kept");
+        assert_eq!(list.len(), 2, "structurally-garbage entries dropped");
+        let e1 = list.iter().find(|e| e.ctx.edge == 1).expect("entry 1");
+        assert_eq!(e1.rec.along, 0.0, "negative sanitized to no-preference");
+        assert!(
+            (e1.rec.across - crate::config::DOCK_HIST_MAX_PX).abs() < 1.0,
+            "huge clamped: {}",
+            e1.rec.across
+        );
+        assert!(!app.dock_hist.0.contains_key("binds"), "non-list dropped");
+        assert!(!app.dock_hist.0.contains_key("monitor"), "non-object entries dropped");
+        for e in app.dock_hist.0.values().flatten() {
+            assert!(e.rec.along.is_finite() && e.rec.across.is_finite());
+            assert!(e.rec.along >= 0.0 && e.rec.across <= crate::config::DOCK_HIST_MAX_PX);
+        }
+        // A landing on the sanitized record cannot panic and stays sane.
+        let ctx = egui::Context::default();
+        dock_at(&mut app, 0, 1, egui::pos2(1300.0, 400.0));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let w = win_rect(&app, 0)[2];
+        assert!(w.is_finite() && w <= crate::config::DOCK_HIST_MAX_PX, "sane width: {w}");
+        drop(app);
+        settle_plugin_drop();
+    }
+
+    /// v337: the FLOAT pocket is its own remembered context — float out,
+    /// resize, dock away (the pocket is snapshotted on the way out),
+    /// float out again: the FLOAT size comes back, not the docked
+    /// thickness. A window that never floated keeps today's behavior
+    /// (covered by v337_never_seen_context_unchanged_and_old_config).
+    #[test]
+    fn v337_float_rect_remembered() {
+        let mut app = headless_app("v337float");
+        app.drain_events();
+        // rack docked LEFT by default; float it and resize the float.
+        undock_to(&mut app, 0, [100.0, 100.0]);
+        win_rect_mut(&mut app, 0)[2] = 520.0;
+        win_rect_mut(&mut app, 0)[3] = 430.0;
+        // Dock RIGHT: the float pocket is snapshotted on the way out.
+        dock_at(&mut app, 0, 1, egui::pos2(1300.0, 400.0));
+        win_rect_mut(&mut app, 0)[2] = 300.0; // a committed RIGHT drag
+        float_out(&mut app, 0);
+        let r = win_rect(&app, 0);
+        assert!(
+            (r[2] - 520.0).abs() < 0.5 && (r[3] - 430.0).abs() < 0.5,
+            "float size restored on re-float, got {r:?}"
+        );
+        // The pocket is its own context in the store.
+        let list = app.dock_hist.0.get("rack").expect("rack history");
+        assert!(
+            list.iter().any(|e| e.ctx.edge == crate::config::DOCK_HIST_EDGE_FLOAT
+                && (e.rec.along - 520.0).abs() < 0.5
+                && (e.rec.across - 430.0).abs() < 0.5),
+            "float context recorded: {list:?}"
+        );
+        settle_plugin_drop();
+    }
+
+    /// v337: the dynamic class runs the same cycle (the store is
+    /// idx-generic — one home for every subwindow class).
+    #[test]
+    fn v337_dynamic_window_cycle() {
+        let mut app = headless_app("v337dyn");
+        app.drain_events();
+        app.show_master = true;
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let mi = dyn_slot(&app, DynKind::Master);
+        // Park the primaries floating: master owns its edges alone.
+        for j in 0..4 {
+            undock_to(&mut app, j, [40.0 + 30.0 * j as f32, 40.0]);
+        }
+        let pt = egui::pos2(700.0, 400.0);
+        // docked RIGHT, width 420 (a committed drag's value).
+        app.dyn_wins[mi - 4].dock = [1, 1, 0];
+        win_rect_mut(&mut app, mi)[..4].copy_from_slice(&[1000.0, 80.0, 420.0, 500.0]);
+        dock_at(&mut app, mi, 2, pt);
+        win_rect_mut(&mut app, mi)[3] = 180.0;
+        dock_at(&mut app, mi, 0, pt);
+        win_rect_mut(&mut app, mi)[2] = 220.0;
+        dock_at(&mut app, mi, 1, pt);
+        assert!(
+            (win_rect(&app, mi)[2] - 420.0).abs() < 0.5,
+            "dynamic: back RIGHT restores 420, got {}",
+            win_rect(&app, mi)[2]
+        );
+        dock_at(&mut app, mi, 2, pt);
+        assert!(
+            (win_rect(&app, mi)[3] - 180.0).abs() < 0.5,
+            "dynamic: back BOTTOM restores 180, got {}",
+            win_rect(&app, mi)[3]
+        );
+        dock_at(&mut app, mi, 0, pt);
+        assert!(
+            (win_rect(&app, mi)[2] - 220.0).abs() < 0.5,
+            "dynamic: back LEFT restores 220, got {}",
+            win_rect(&app, mi)[2]
+        );
+        // The identity key is the DynKind key — matching the persisted
+        // dock table, so a record never outlives its window's address.
+        assert!(app.dock_hist.0.contains_key("master"), "kind-keyed identity");
+        drop(app);
+        settle_plugin_drop();
+    }
+
+    /// v337: the REAL separator-drag path commits the history — the
+    /// v98 reload pin's harness one assertion deeper: after a genuine
+    /// seam drag, the docked context's record holds the dragged size.
+    #[test]
+    fn v337_separator_drag_commits_history() {
+        let mut app = headless_app("v337drag");
+        app.drain_events();
+        app.show_master = true;
+        app.show_mixer = false;
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let mi = dyn_slot(&app, DynKind::Master);
+        let w0 = app.dyn_wins[mi - 4].rect[2];
+        // LONE right dock: the wrapper's LEFT edge is the resize seam.
+        let seam = 1440.0 - w0;
+        let y = app.dock_rects[mi][1] + 40.0;
+        drag_steps(&mut app, &ctx, egui::pos2(seam + 2.0, y), egui::pos2(seam + 82.0, y));
+        let w1 = app.dyn_wins[mi - 4].rect[2];
+        assert!(
+            (w1 - (w0 - 80.0)).abs() < 16.0,
+            "dragging the seam INWARD by 80 shrank MASTER OUT: {w0} -> {w1}"
+        );
+        // The committed drag wrote the RIGHT record for the master.
+        let list = app.dock_hist.0.get("master").expect("drag committed history");
+        let rec = list
+            .iter()
+            .find(|e| e.ctx.edge == 1 && !e.ctx.tabbed)
+            .expect("RIGHT record");
+        assert!(
+            (rec.rec.across - w1).abs() < 16.0,
+            "record across {:?} vs dragged {w1}",
+            rec.rec
+        );
+        drop(app);
         settle_plugin_drop();
     }
 
