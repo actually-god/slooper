@@ -24260,6 +24260,49 @@ impl App {
         self.export_job = ExportJob::Rendering { id, target };
     }
 
+    /// v351 (card t_83a74caa, dedup of the v34 R10 mirror): the engine
+    /// snapshot EVERY export scope shares. The render happens on a
+    /// WORKER thread against a snapshot the GUI applies to the engine
+    /// SYNCHRONOUSLY first: the queue may still hold older SetProject
+    /// copies from this frame's edits, and the worker must see exactly
+    /// the arrangement the user is looking at. ONE HOME for the law —
+    /// the next publish-table addition (set_auto_assets was the last)
+    /// lands here once and every scope sees it, so a per-track export
+    /// can never again silently render a stale arrangement against the
+    /// single-file scopes. Returns the engine handle the worker renders
+    /// against.
+    fn sync_export_snapshot(&mut self) -> std::sync::Arc<crate::audio::Engine> {
+        // Apply the on-screen truth to the engine NOW (same snapshot the
+        // queue would carry — the queued copies are harmless duplicates
+        // that keep the manager in sync).
+        self.push_project();
+        let engine = self.backend.engine.clone();
+        let table: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
+            self.assets
+                .iter()
+                .map(|a| a.data.clone())
+                .collect::<Vec<_>>(),
+        );
+        engine.set_project(
+            table,
+            std::sync::Arc::new(self.arr.clone()),
+            self.total_len(),
+        );
+        engine.set_midi_assets(std::sync::Arc::new(
+            self.assets
+                .iter()
+                .map(|a| a.pattern.clone())
+                .collect::<Vec<_>>(),
+        ));
+        engine.set_auto_assets(std::sync::Arc::new(
+            self.assets
+                .iter()
+                .map(|a| a.automation.clone())
+                .collect::<Vec<_>>(),
+        ));
+        engine
+    }
+
     fn do_export(&mut self) {
         // v34 R10: the render happens on a WORKER thread against a
         // snapshot the GUI applies to the engine SYNCHRONOUSLY first.
@@ -24328,43 +24371,16 @@ impl App {
         } else {
             None
         };
-        // Apply the on-screen truth to the engine NOW (same snapshot the
-        // queue would carry — the queued copies below are harmless
-        // duplicates that keep the manager in sync).
-        self.push_project();
-        let engine = self.backend.engine.clone();
+        // v34 R10 / v351: mirror the on-screen truth into the engine
+        // snapshot the worker renders against — the shared home every
+        // export scope routes through (ONE place for the law, ONE place
+        // for the next publish-table addition). The queued copies are
+        // harmless duplicates that keep the manager in sync.
+        let engine = self.sync_export_snapshot();
         let done = self.export_tx.clone();
         let label = path.display().to_string();
         self.status = format!("exporting: {label} …");
         self.begin_export_job(label.clone());
-        // Mirror the snapshot synchronously: the queue may still hold
-        // older SetProject copies from this frame's edits, and the worker
-        // must see exactly the arrangement the user is looking at.
-        {
-            let table: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| a.data.clone())
-                    .collect::<Vec<_>>(),
-            );
-            engine.set_project(
-                table,
-                std::sync::Arc::new(self.arr.clone()),
-                self.total_len(),
-            );
-            engine.set_midi_assets(std::sync::Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| a.pattern.clone())
-                    .collect::<Vec<_>>(),
-            ));
-            engine.set_auto_assets(std::sync::Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| a.automation.clone())
-                    .collect::<Vec<_>>(),
-            ));
-        }
         let worker = std::thread::Builder::new()
             .name("slooper-export".into())
             .spawn(move || {
@@ -24452,36 +24468,11 @@ impl App {
             self.status = format!("export: cannot create folder {}", folder.display());
             return;
         }
-        // Apply the on-screen truth to the engine NOW (v34 R10 mirror —
-        // same snapshot block as do_export; the queued copies below are
-        // harmless duplicates that keep the manager in sync).
-        self.push_project();
-        let engine = self.backend.engine.clone();
-        {
-            let table: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| a.data.clone())
-                    .collect::<Vec<_>>(),
-            );
-            engine.set_project(
-                table,
-                std::sync::Arc::new(self.arr.clone()),
-                self.total_len(),
-            );
-            engine.set_midi_assets(std::sync::Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| a.pattern.clone())
-                    .collect::<Vec<_>>(),
-            ));
-            engine.set_auto_assets(std::sync::Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| a.automation.clone())
-                    .collect::<Vec<_>>(),
-            ));
-        }
+        // v34 R10 / v351: the SAME mirror home as the single-file scopes
+        // (one place for the law, one place for the next publish-table
+        // addition). The queued copies are harmless duplicates that keep
+        // the manager in sync.
+        let engine = self.sync_export_snapshot();
         let done = self.export_tx.clone();
         let label = folder.display().to_string();
         let ntr = self.n_tracks;
@@ -109556,5 +109547,153 @@ mod tests {
         assert!(pick.contains(&"compressor".to_string()));
         assert!(!pick.contains(&"sidechain_comp".to_string()));
         assert!(app.fx_registry.stems().contains(&"sidechain_comp".to_string()), "still loadable");
+    }
+
+    /// v351 (card t_83a74caa): the export snapshot-mirror dedup law. ONE
+    /// home — `sync_export_snapshot` — owns push_project + the three-table
+    /// publish; BOTH export scopes route through it and neither carries the
+    /// mirror inline anymore, so the next publish-table addition lands once
+    /// and every scope sees it. Sabotage-proven: re-inlining the mirror into
+    /// either scope (or dropping a call site) turns this red. Source-scan:
+    /// PROD half only (this pin's own needles live after `mod tests`) with
+    /// concat! fragments — the v315 idiom.
+    #[test]
+    fn v351_export_snapshot_mirror_single_home() {
+        let whole = include_str!("ui.rs");
+        let prod = whole
+            .split("\nmod tests {")
+            .next()
+            .expect("ui.rs has the test module");
+        let fn_needle = concat!("fn sync_export_", "snapshot(&mut self)");
+        let call_needle = concat!("self.sync_export_", "snapshot()");
+        let push_needle = concat!("self.push_", "project();");
+        let proj_needle = concat!("engine.set_", "project(");
+        let midi_needle = concat!("engine.set_midi_", "assets(");
+        let auto_needle = concat!("engine.set_auto_", "assets(");
+        // (a) exactly ONE definition — and the mirror's four steps live
+        // inside it, each exactly once.
+        assert_eq!(
+            prod.matches(fn_needle).count(),
+            1,
+            "the mirror must have ONE home (fn sync_export_snapshot)"
+        );
+        let def_at = prod
+            .find(fn_needle)
+            .expect("sync_export_snapshot definition vanished");
+        let body_end = prod[def_at..]
+            .find("\n    fn ")
+            .map(|o| def_at + o)
+            .expect("no method boundary after sync_export_snapshot");
+        let body = &prod[def_at..body_end];
+        for needle in [push_needle, proj_needle, midi_needle, auto_needle] {
+            assert_eq!(
+                body.matches(needle).count(),
+                1,
+                "mirror step {needle:?} must live exactly once inside the shared home"
+            );
+        }
+        // (b) BOTH scopes route through it — exactly two call sites.
+        assert_eq!(
+            prod.matches(call_needle).count(),
+            2,
+            "do_export and do_export_tracks must EACH call the shared home"
+        );
+        // (c) NEITHER scope body carries the mirror inline anymore: slice
+        // each scope fn (def -> next method boundary) and demand the four
+        // mirror steps are ABSENT from both.
+        for scope in [
+            concat!("fn do_export(&", "mut self)"),
+            concat!("fn do_export_tracks(&", "mut self"),
+        ] {
+            let at = prod
+                .find(scope)
+                .unwrap_or_else(|| panic!("scope {scope:?} vanished"));
+            let end = prod[at..]
+                .find("\n    fn ")
+                .map(|o| at + o)
+                .expect("no method boundary after the scope fn");
+            let slice = &prod[at..end];
+            for needle in [push_needle, proj_needle, midi_needle, auto_needle] {
+                assert!(
+                    !slice.contains(needle),
+                    "mirror step {needle:?} re-appeared inline inside {scope:?} — the dedup regressed"
+                );
+            }
+        }
+        // (d) the self-admitting duplication comment is retired — the law
+        // comment keeps ONE home (the shared fn's doc).
+        assert!(
+            !prod.contains(concat!("same snapshot block as ", "do_export")),
+            "the 'same snapshot block as do_export' dup comment is back"
+        );
+    }
+
+    /// v351: the shared home actually publishes — synchronously, with
+    /// ptr-identical tables — what the GUI shows, and re-publishes on
+    /// EVERY call (the drift law: the snapshot is the CURRENT on-screen
+    /// state, never a stale one — the failure mode the dedup protects
+    /// against).
+    #[test]
+    fn v351_export_snapshot_mirrors_the_live_state() {
+        use crate::assets::Asset;
+        use std::sync::Arc;
+        let mut app = headless_app("v351snap");
+        app.sample_rate = 48_000;
+        clear_canvas(&mut app);
+        app.assets.clear();
+        let mut d = vec![0.0f32; 480];
+        d[0] = 1.0;
+        app.assets.push(Asset::audio(
+            0,
+            "snap".into(),
+            std::path::PathBuf::from("/tmp/v351snap.wav"),
+            Arc::from(d),
+            false,
+        ));
+        app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 960));
+        // (a) the shared home returns the LIVE engine handle and
+        // publishes the GUI's tables ptr-identical (moves, not copies).
+        let engine = app.sync_export_snapshot();
+        assert!(
+            Arc::ptr_eq(&engine, &app.backend.engine),
+            "the worker's render target must be the live engine"
+        );
+        let ea = engine.assets();
+        assert_eq!(ea.len(), 1, "asset table published");
+        assert!(
+            Arc::ptr_eq(&ea[0], &app.assets[0].data),
+            "the data table must be the GUI's own (ptr-identical)"
+        );
+        assert_eq!(
+            engine.midi().len(),
+            app.assets.len(),
+            "midi table published parallel to assets"
+        );
+        assert_eq!(
+            engine.auto_assets().len(),
+            app.assets.len(),
+            "automation table published parallel to assets"
+        );
+        assert_eq!(
+            engine.proj_len(),
+            app.total_len().max(1),
+            "project length published"
+        );
+        assert_eq!(
+            engine.arrangement().tracks[0].lanes[0].clips.len(),
+            1,
+            "arrangement snapshot taken at call time"
+        );
+        // (b) DRIFT LAW: edit the arrangement, re-mirror — the engine
+        // follows the CURRENT on-screen state (a stale mirror would keep
+        // the first snapshot).
+        app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 4800));
+        let engine2 = app.sync_export_snapshot();
+        assert_eq!(
+            engine2.arrangement().tracks[0].lanes[0].clips.len(),
+            2,
+            "the second call must re-publish the CURRENT arrangement"
+        );
+        assert_eq!(engine2.proj_len(), app.total_len().max(1));
     }
 }
