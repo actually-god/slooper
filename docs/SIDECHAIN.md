@@ -108,8 +108,10 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { ... }
 `EffectInfoV2` adds a `sidechain: u32` flag, and the v2 process fn takes
 one extra `sc: f32` argument (the summed key for this sample; silence
 when nothing is routed). v1 scripts are untouched — the host keeps the
-v1 vtable for them and passes no key. The bundled example is
-`effects/sidechain_comp.rs`: a feed-forward compressor whose detector
+v1 vtable for them and passes no key. The bundled reference script is
+`effects/sidechain_comp.rs` (deprecated v349 as a user-facing effect —
+the stock Compressor's `ext sc` + `duck` replace it; the script stays as
+the ABI reference and so saved chains load): a feed-forward compressor whose detector
 takes `max(|input|, depth × |sc|)`, i.e. key-only ducking at `depth = 1`.
 
 ## Offline mirror

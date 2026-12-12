@@ -21,6 +21,18 @@
 // key is EXCLUSIVELY those tracks (docs/SIDECHAIN.md § per-consumer);
 // amt = 0 keeps the detector path untouched — bit-exact pre-v207.
 //
+// v349: `duck` (0..1, default 1) scales the computed gain reduction —
+// the old Sidechain Compressor's "duck amount". With `ext sc` = 1 the
+// detector is KEY-ONLY, so ext sc 1 + duck < 1 is the classic pump of a
+// pad under a kick; duck = 1 is bit-identical to pre-v349 (x * 1.0 is
+// exact), so existing chains and presets are untouched. The stock
+// Sidechain Compressor script (sidechain_comp.rs) is DEPRECATED in
+// favour of this: it stays seeded + loadable so saved chains keep
+// working, but is no longer offered in the +effect picker (factory
+// preset "Sidechain duck" is its drop-in replacement, set at a HARD
+// knee: the two scripts' soft-knee laws differ (this one is W3C
+// slope*(over-knee/2), the old one over*slope), exactly equal at knee 0).
+//
 // ---------------------------------------------------------------------------
 // The five pieces of a slooper effect: include!("effect_api.rs"), a state
 // struct, create/process/destroy, a DESC descriptor, the entry point.
@@ -57,6 +69,7 @@ const P_KNEE: usize = 4;      // 0..24 dB
 const P_MAKEUP: usize = 5;   // 0..4 linear
 const P_MIX: usize = 6;      // 0..1 dry/wet
 const P_EXT_SC: usize = 7;   // 0..1 detector key blend (v207, appended)
+const P_DUCK: usize = 8;     // 0..1 reduction scale (v349, appended)
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     Box::into_raw(Box::new(Compressor {
@@ -114,6 +127,7 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     let makeup = unsafe { *params.add(P_MAKEUP) }.clamp(0.0, 4.0) as f64;
     let mix = unsafe { *params.add(P_MIX) }.clamp(0.0, 1.0);
     let amt = unsafe { *params.add(P_EXT_SC) }.clamp(0.0, 1.0);
+    let duck = unsafe { *params.add(P_DUCK) }.clamp(0.0, 1.0);
 
     // Threshold 0 dB with makeup at unity = pass-through (skip the maths).
     // With an external key blended (amt > 0) the KEY can drive reduction
@@ -169,6 +183,7 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     } else {
         st.slope * (over - 0.5 * knee)
     };
+    let gr = gr * duck; // v349: duck = 1 leaves gr bit-identical
     let gain = (gr as f64 * 0.16610).exp2() as f32; // 10^(gr/20) = 2^(gr*log2(10)/20)
 
     let wet = x * gain * makeup as f32;
@@ -181,7 +196,7 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     }
 }
 
-static PARAMS: [EffectParamV1; 8] = [
+static PARAMS: [EffectParamV1; 9] = [
     EffectParamV1 { label: c"threshold".as_ptr(), min: -60.0, max: 0.0, default: -18.0 },
     EffectParamV1 { label: c"ratio".as_ptr(), min: 1.0, max: 24.0, default: 4.0 },
     EffectParamV1 { label: c"attack ms".as_ptr(), min: 0.1, max: 50.0, default: 5.0 },
@@ -190,6 +205,7 @@ static PARAMS: [EffectParamV1; 8] = [
     EffectParamV1 { label: c"makeup".as_ptr(), min: 0.0, max: 4.0, default: 1.3 },
     EffectParamV1 { label: c"mix".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
     EffectParamV1 { label: c"ext sc".as_ptr(), min: 0.0, max: 1.0, default: 0.0 },
+    EffectParamV1 { label: c"duck".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
 ];
 
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
@@ -197,8 +213,8 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     name: c"Compressor".as_ptr(),
     author: c"slooper".as_ptr(),
     description:
-        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen).".as_ptr(),
-    n_params: 8,
+        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen; 100% = key-only). duck scales the reduction (the old Sidechain Compressor's duck amount).".as_ptr(),
+    n_params: 9,
     params: PARAMS.as_ptr(),
     create,
     destroy,
@@ -210,8 +226,8 @@ pub static DESC2: EffectInfoV2 = EffectInfoV2 {
     name: c"Compressor".as_ptr(),
     author: c"slooper".as_ptr(),
     description:
-        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen).".as_ptr(),
-    n_params: 8,
+        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen; 100% = key-only). duck scales the reduction (the old Sidechain Compressor's duck amount).".as_ptr(),
+    n_params: 9,
     params: PARAMS.as_ptr(),
     create,
     destroy,
@@ -223,7 +239,7 @@ pub static DESC2: EffectInfoV2 = EffectInfoV2 {
 // PARAM DISPLAY METADATA (ABI v4). Units drive the auto window + v53 kit
 // tooltips; steps/pickers mirror the quantization `process` already applies.
 // ---------------------------------------------------------------------------
-static META: [ParamMetaV1; 8] = [
+static META: [ParamMetaV1; 9] = [
     ParamMetaV1 { unit: SLOOPER_UNIT_DB, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_TIMES, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_MS, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
@@ -232,6 +248,7 @@ static META: [ParamMetaV1; 8] = [
     ParamMetaV1 { unit: SLOOPER_UNIT_TIMES, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_PERCENT, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
+    ParamMetaV1 { unit: SLOOPER_UNIT_PERCENT, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
 ];
 
 pub static DESC4: EffectInfoV4 = EffectInfoV4 {
@@ -239,8 +256,8 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     name: c"Compressor".as_ptr(),
     author: c"slooper".as_ptr(),
     description:
-        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen).".as_ptr(),
-    n_params: 8,
+        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen; 100% = key-only). duck scales the reduction (the old Sidechain Compressor's duck amount).".as_ptr(),
+    n_params: 9,
     params: PARAMS.as_ptr(),
     create,
     destroy,
