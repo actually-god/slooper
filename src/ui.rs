@@ -5337,30 +5337,41 @@ impl App {
         self.save_config();
     }
 
-    /// v204 (MIX-SC-2): the ONE interaction home for a track-level SC-popup
-    /// click (the t_d4479e3d language, `route_apply_toggle` precedent):
-    /// plain or Ctrl/Cmd-click TOGGLES one source track; Shift+click
-    /// EXTENDS a run from the last-touched anchor (purely additive). The
-    /// self track is never offered (the engine seam clears the self bit
-    /// anyway — `set_sc_send` law). Writes ride `set_sc_send_mask` (the
-    /// v110 one-write home) and echo the v179 sentences verbatim.
-    fn sc_apply_toggle(&mut self, t: usize, s: usize, shift: bool) {
-        if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
-            return; // no such track / a track never keys itself
-        }
+    /// v353 (card t_0f8efab0): the ONE shift-run/toggle/no-op-guard home
+    /// for every sidechain-mask surface — the v204 track popup
+    /// (`sc_apply_toggle`) and the chain-slot picker
+    /// (`sc_slot_apply_toggle`) were byte-parallel here (the drift class:
+    /// a run-math fix landing on one surface alone). PURE mask math: walk
+    /// the run (Shift + a matching anchor → the inclusive `anchor..=s`
+    /// range; otherwise the single click), skip the self track (a track
+    /// never keys itself — the `set_sc_send`/v186 law), toggle (plain) or
+    /// add (Shift), and collect the tracks whose bit ACTUALLY moved.
+    /// `anchor` is the caller-pre-matched anchor INDEX (the two anchors
+    /// carry different tuple shapes — the match stays at the site);
+    /// `self_track` is the target track. None = the run changed NOTHING
+    /// (the empty guard: never write or echo a state change that did not
+    /// happen). The sites keep only their mask source, setter seam,
+    /// anchor field and echo phrasing.
+    fn sc_mask_run(
+        cur: u128,
+        anchor: Option<usize>,
+        s: usize,
+        shift: bool,
+        self_track: usize,
+    ) -> Option<(u128, Vec<usize>, bool)> {
         let run: Vec<usize> = if shift {
-            match self.sc_anchor {
-                Some((at, a)) if at == t => (a.min(s)..=a.max(s)).collect(),
-                _ => vec![s],
+            match anchor {
+                Some(a) => (a.min(s)..=a.max(s)).collect(),
+                None => vec![s],
             }
         } else {
             vec![s]
         };
-        let mut m = self.sc_send[t];
-        let mut names: Vec<String> = Vec::new();
+        let mut m = cur;
+        let mut changed: Vec<usize> = Vec::new();
         let mut last_on = true;
         for &d in &run {
-            if d == t {
+            if d == self_track {
                 continue; // self is never a key — the run walk skips it
             }
             let bit = 1u128 << d;
@@ -5374,11 +5385,36 @@ impl App {
                 m &= !bit;
             }
             last_on = want;
-            names.push(format!("T{}", d + 1));
+            changed.push(d);
         }
-        if names.is_empty() {
-            return; // never echo a state change that did not happen
+        if changed.is_empty() {
+            return None;
         }
+        Some((m, changed, last_on))
+    }
+
+    /// v204 (MIX-SC-2): the ONE interaction home for a track-level SC-popup
+    /// click (the t_d4479e3d language, `route_apply_toggle` precedent):
+    /// plain or Ctrl/Cmd-click TOGGLES one source track; Shift+click
+    /// EXTENDS a run from the last-touched anchor (purely additive). The
+    /// self track is never offered (the engine seam clears the self bit
+    /// anyway — `set_sc_send` law). Writes ride `set_sc_send_mask` (the
+    /// v110 one-write home) and echo the v179 sentences verbatim.
+    fn sc_apply_toggle(&mut self, t: usize, s: usize, shift: bool) {
+        if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
+            return; // no such track / a track never keys itself
+        }
+        // v353: the anchor match is site glue (this seam's anchor is
+        // (track, source)); the run math itself lives in `sc_mask_run`.
+        let anchor = match self.sc_anchor {
+            Some((at, a)) if at == t => Some(a),
+            _ => None,
+        };
+        let Some((m, changed, last_on)) = Self::sc_mask_run(self.sc_send[t], anchor, s, shift, t)
+        else {
+            return; // no-op run — never write or echo
+        };
+        let names: Vec<String> = changed.iter().map(|d| format!("T{}", d + 1)).collect();
         self.set_sc_send_mask(t, m);
         self.fx_save_pending = true;
         if !shift {
@@ -5423,37 +5459,16 @@ impl App {
             Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
             _ => return, // no such slot (and VST rows offer no picker)
         };
-        let run: Vec<usize> = if shift {
-            match self.sc_slot_anchor {
-                Some((at, ak, a)) if at == t && ak == k => (a.min(s)..=a.max(s)).collect(),
-                _ => vec![s],
-            }
-        } else {
-            vec![s]
+        // v353: the anchor match is site glue (this seam's anchor carries
+        // the slot too); the run math lives in `sc_mask_run`.
+        let anchor = match self.sc_slot_anchor {
+            Some((at, ak, a)) if at == t && ak == k => Some(a),
+            _ => None,
         };
-        let mut m = cur;
-        let mut names: Vec<String> = Vec::new();
-        let mut last_on = true;
-        for &d in &run {
-            if d == t {
-                continue;
-            }
-            let bit = 1u128 << d;
-            let want = if shift { true } else { m & bit == 0 };
-            if want == (m & bit != 0) {
-                continue;
-            }
-            if want {
-                m |= bit;
-            } else {
-                m &= !bit;
-            }
-            last_on = want;
-            names.push(format!("track {}", d + 1));
-        }
-        if names.is_empty() {
-            return;
-        }
+        let Some((m, changed, last_on)) = Self::sc_mask_run(cur, anchor, s, shift, t) else {
+            return; // no-op run — never write or echo
+        };
+        let names: Vec<String> = changed.iter().map(|d| format!("track {}", d + 1)).collect();
         self.set_slot_sc_src(t, k, m);
         self.fx_save_pending = true;
         if !shift {
@@ -109695,5 +109710,222 @@ mod tests {
             "the second call must re-publish the CURRENT arrangement"
         );
         assert_eq!(engine2.proj_len(), app.total_len().max(1));
+    }
+
+    /// v353 (card t_0f8efab0): the SC run-math dedup law. ONE home —
+    /// `sc_mask_run` — owns the shift-run/anchor/toggle/no-op-guard walk;
+    /// BOTH v204 seams (`sc_apply_toggle`, `sc_slot_apply_toggle`) route
+    /// through it and keep only their own mask source, setter, anchor
+    /// field and echo — so a run-math fix lands once and every SC surface
+    /// sees it. Source-scan: PROD half only (this pin's own needles live
+    /// after `mod tests`) with concat! fragments — the v315/v351 idiom.
+    #[test]
+    fn v353_sc_mask_run_single_home() {
+        let whole = include_str!("ui.rs");
+        let prod = whole
+            .split("\nmod tests {")
+            .next()
+            .expect("ui.rs has the test module");
+        let def_needle = concat!("fn sc_mask_", "run(");
+        let call_needle = concat!("Self::sc_mask_", "run(");
+        // Walk-math needles: each must live EXACTLY ONCE inside the
+        // shared home and be ABSENT from both seam bodies.
+        let run_needle = concat!("let run: Vec<usize> = if shift", " {");
+        let range_needle = concat!("(a.min(s)..=a.max(s)).", "collect()");
+        let skip_needle = concat!("if d == self_track", " {");
+        let want_needle = concat!("let want = if shift { true } else { m & bit == ", "0 };");
+        let noop_needle = concat!("if want == (m & bit != ", "0) {");
+        let push_needle = concat!("changed.", "push(d);");
+        let old_skip_needle = concat!("if d == t ", "{");
+        // (a) exactly ONE definition — and the walk lives inside it once.
+        assert_eq!(
+            prod.matches(def_needle).count(),
+            1,
+            "the run math must have ONE home (fn sc_mask_run)"
+        );
+        let def_at = prod.find(def_needle).expect("sc_mask_run definition vanished");
+        let body_end = prod[def_at..]
+            .find("\n    fn ")
+            .map(|o| def_at + o)
+            .expect("no method boundary after sc_mask_run");
+        let body = &prod[def_at..body_end];
+        for needle in [
+            run_needle,
+            range_needle,
+            skip_needle,
+            want_needle,
+            noop_needle,
+            push_needle,
+        ] {
+            assert_eq!(
+                body.matches(needle).count(),
+                1,
+                "walk step {needle:?} must live exactly once inside the shared home"
+            );
+        }
+        // (b) BOTH seams route through it — exactly two call sites.
+        assert_eq!(
+            prod.matches(call_needle).count(),
+            2,
+            "sc_apply_toggle and sc_slot_apply_toggle must EACH call the shared home"
+        );
+        // (c) NEITHER seam body carries the walk inline anymore, and each
+        // keeps its own setter + save flag + anchor re-set exactly once.
+        for (scope, setter) in [
+            (
+                concat!("fn sc_apply_toggle(&", "mut self"),
+                concat!("self.set_sc_send_", "mask(t, m);"),
+            ),
+            (
+                concat!("fn sc_slot_apply_toggle(&", "mut self"),
+                concat!("self.set_slot_sc_", "src(t, k, m);"),
+            ),
+        ] {
+            let at = prod.find(scope).unwrap_or_else(|| panic!("scope {scope:?} vanished"));
+            let end = prod[at..]
+                .find("\n    fn ")
+                .map(|o| at + o)
+                .expect("no method boundary after the seam fn");
+            let slice = &prod[at..end];
+            for needle in [
+                run_needle,
+                range_needle,
+                want_needle,
+                noop_needle,
+                push_needle,
+                old_skip_needle,
+            ] {
+                assert!(
+                    !slice.contains(needle),
+                    "walk step {needle:?} re-appeared inline inside {scope:?} — the dedup regressed"
+                );
+            }
+            assert!(
+                slice.contains("self.fx_save_pending = true;"),
+                "{scope:?} must keep its save flag"
+            );
+            assert!(
+                slice.contains("if !shift {"),
+                "{scope:?} must keep its anchor re-set"
+            );
+            assert_eq!(
+                slice.matches(setter).count(),
+                1,
+                "{scope:?} must call its own setter exactly once"
+            );
+        }
+    }
+
+    /// v353: the shared home's math matrix — every branch of the run walk
+    /// the two seams depend on, called directly (pure fn; the UI-level
+    /// contract stays pinned by the v204 family + the track-surface pin
+    /// below). The no-op silence, the self-skip law and the additive
+    /// Shift run are the semantics the dedup must not drift.
+    #[test]
+    fn v353_sc_mask_run_math() {
+        // (1) plain add.
+        assert_eq!(
+            App::sc_mask_run(0, None, 2, false, 0),
+            Some((1u128 << 2, vec![2], true))
+        );
+        // (2) plain remove — last_on false.
+        assert_eq!(
+            App::sc_mask_run(1u128 << 2, None, 2, false, 0),
+            Some((0, vec![2], false))
+        );
+        // (3) shift run from the anchor: the already-on entry (2) stays
+        // silent; only the moved tracks are collected, in run order.
+        assert_eq!(
+            App::sc_mask_run(1u128 << 2, Some(2), 4, true, 0),
+            Some(((1u128 << 2) | (1u128 << 3) | (1u128 << 4), vec![3, 4], true))
+        );
+        // (4) shift WITHOUT a matching anchor behaves as a single entry.
+        assert_eq!(
+            App::sc_mask_run(0, None, 3, true, 0),
+            Some((1u128 << 3, vec![3], true))
+        );
+        // (5) an all-no-op shift run changed NOTHING — the empty guard.
+        assert_eq!(
+            App::sc_mask_run((1u128 << 2) | (1u128 << 3), Some(2), 3, true, 0),
+            None
+        );
+        // (6) the self bit is skipped INSIDE the run (a track never keys
+        // itself — the v186 law rides the walk).
+        assert_eq!(
+            App::sc_mask_run(0, Some(0), 2, true, 1),
+            Some(((1u128 << 0) | (1u128 << 2), vec![0, 2], true))
+        );
+        // (7) a descending anchor (anchor > s) still walks ascending.
+        assert_eq!(
+            App::sc_mask_run(0, Some(4), 2, true, 0),
+            Some(((1u128 << 2) | (1u128 << 3) | (1u128 << 4), vec![2, 3, 4], true))
+        );
+        // (8) the anchor is IGNORED without shift (a plain click is a
+        // single toggle, never a run).
+        assert_eq!(
+            App::sc_mask_run(0, Some(7), 1, false, 0),
+            Some((1u128 << 1, vec![1], true))
+        );
+        // (9) foreign bits survive the walk untouched.
+        assert_eq!(
+            App::sc_mask_run(1u128 << 9, None, 2, false, 0),
+            Some(((1u128 << 9) | (1u128 << 2), vec![2], true))
+        );
+    }
+
+    /// v353 (card t_0f8efab0): the drift class the card names — the mixer
+    /// SC popup (TRACK surface) and the chain-slot picker (SLOT surface)
+    /// must ride ONE run home, so run-math behavior proven on one surface
+    /// holds on the other. The v204 family pins the slot surface
+    /// (v204_sc_slot_shift_run_and_reset); this pin drives the track
+    /// surface through real clicks: plain add echoes the v179 sentence,
+    /// Shift+click extends the run additively with no-op silence, and a
+    /// full-no-op Shift click writes and echoes NOTHING (the empty guard
+    /// at UI level).
+    #[test]
+    fn v353_track_shift_run_matches_slot() {
+        let (mut app, ctx) = v204_mix("v353track");
+        v204_open_sc(&mut app, &ctx, 0);
+        // Plain click: Track 2 keys track 1.
+        let it = galley_at_last(&mut app, &ctx, "Track 2").expect("popup lists Track 2");
+        click_pt(&mut app, &ctx, it.center());
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sc_send[0], 1u128 << 1, "the plain add rides the mask");
+        assert_eq!(
+            app.status, "sidechain: T2 now keys T1",
+            "the v179 sentence echoes verbatim"
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // Shift+click Track 4: the run 2..4 extends ADDITIVELY from the
+        // anchor (Track 2 already on → silent; only 3 + 4 echo).
+        let it = galley_at_last(&mut app, &ctx, "Track 4").expect("run endpoint");
+        v94_click_mod(&mut app, &ctx, it.center(), v94_mods(false, true));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.sc_send[0],
+            (1u128 << 1) | (1u128 << 2) | (1u128 << 3),
+            "the run 2..4 is on — the SAME math the slot surface pins"
+        );
+        assert_eq!(
+            app.status, "sidechain: T3 + T4 now keys T1",
+            "one joined line; track 2 was already on (no-op stays silent)"
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // A full-no-op Shift click (Track 2, already on) changes NOTHING:
+        // no write, no echo — the empty guard at UI level.
+        let before = app.status.clone();
+        let it = galley_at_last(&mut app, &ctx, "Track 2").expect("item still listed");
+        v94_click_mod(&mut app, &ctx, it.center(), v94_mods(false, true));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.status, before, "a no-op run never echoes");
+        assert_eq!(
+            app.sc_send[0],
+            (1u128 << 1) | (1u128 << 2) | (1u128 << 3),
+            "a no-op run never writes"
+        );
     }
 }
