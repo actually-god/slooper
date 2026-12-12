@@ -214,20 +214,6 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     process,
 };
 
-pub static DESC2: EffectInfoV2 = EffectInfoV2 {
-    abi: SLOOPER_EFFECT_ABI_V2,
-    name: c"Compressor".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description:
-        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen; 100% = key-only). duck scales the reduction (the old Sidechain Compressor's duck amount).".as_ptr(),
-    n_params: 9,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-};
-
 // ---------------------------------------------------------------------------
 // PARAM DISPLAY METADATA (ABI v4). Units drive the auto window + v53 kit
 // tooltips; steps/pickers mirror the quantization `process` already applies.
@@ -268,11 +254,6 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
-    &DESC2
 }
 
 #[no_mangle]

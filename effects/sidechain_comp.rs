@@ -1,5 +1,5 @@
 // ============================================================ slooper ==
-// sidechain_comp.rs — the stock SIDECHAIN compressor (ABI v2).
+// sidechain_comp.rs — the stock SIDECHAIN compressor (sidechain-keyed).
 //
 // DEPRECATED (v349): the stock Compressor now does everything this
 // script does — `ext sc` = 1 (key-only detector) + `duck` (this script's
@@ -13,10 +13,10 @@
 // window), and every hit on the source makes this track duck — the
 // classic pump of a pad under a kick, or a bed under a voice.
 //
-// This is slooper's reference sidechain effect: it exports BOTH entry
-// points, so it also loads in older hosts (there it simply passes
-// audio through — a sidechain compressor with no key does exactly
-// that). The engine delivers `sc`, one sample per sample, as THIS
+// This is slooper's reference sidechain effect: it exports the v1
+// fallback plus the v4 table, so it also loads in older hosts (there it
+// simply passes audio through — a sidechain compressor with no key does
+// exactly that). The engine delivers `sc`, one sample per sample, as THIS
 // SLOT'S key row (v189/MIX-SC-1, docs/SIDECHAIN.md § per-consumer):
 // pick sources on the slot in the chain window ("listen") and `sc` is
 // EXCLUSIVELY the chosen tracks' mix (post sender gain/pan, immune to
@@ -30,9 +30,12 @@
 //                                     \--- (1-depth) dry leg
 //
 // ---------------------------------------------------------------------------
-// The five pieces + the v2 extra: include!("effect_api.rs"), state,
-// create/process/destroy, DESC, `slooper_effect_info`, and the ONE v2
-// addition: DESC2 + `slooper_effect_info_v2` with `process_sc`.
+// The pieces: include!("effect_api.rs"), state, create/process/destroy,
+// the v1 DESC + `slooper_effect_info` fallback, and the v4 DESC4 +
+// `slooper_effect_info_v4` carrying `process_sc` (this slot's key row)
+// and the param metadata. (v354: the unused middle rungs and their
+// v2/v3 entry symbols are retired — the loader probes v4 first and
+// never reads them.)
 // process runs on the AUDIO THREAD: no allocation, no locks, no I/O,
 // no panics — and NaN must never escape.
 // ---------------------------------------------------------------------------
@@ -191,19 +194,6 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     process,
 };
 
-pub static DESC2: EffectInfoV2 = EffectInfoV2 {
-    abi: SLOOPER_EFFECT_ABI_V2,
-    name: NAME.as_ptr(),
-    author: AUTHOR.as_ptr(),
-    description: DESC_TEXT.as_ptr(),
-    n_params: PARAMS.len() as u32,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-};
-
 // ---------------------------------------------------------------------------
 // PARAM DISPLAY METADATA (ABI v4). Units drive the auto window + v53 kit
 // tooltips; steps/pickers mirror the quantization `process` already applies.
@@ -237,11 +227,6 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
-    &DESC2
 }
 
 #[no_mangle]

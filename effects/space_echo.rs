@@ -887,33 +887,6 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     process,
 };
 
-pub static DESC2: EffectInfoV2 = EffectInfoV2 {
-    abi: SLOOPER_EFFECT_ABI_V2,
-    name: c"Echo + Reverb".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description: DESC_TEXT.as_ptr(),
-    n_params: NPARAMS,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-};
-
-pub static DESC3: EffectInfoV3 = EffectInfoV3 {
-    abi: SLOOPER_EFFECT_ABI_V3,
-    name: c"Echo + Reverb".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description: DESC_TEXT.as_ptr(),
-    n_params: NPARAMS,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-    process_st,
-};
-
 pub static GUI: EffectGuiV1 = EffectGuiV1 {
     abi: SLOOPER_EFFECT_GUI_ABI,
     want_width: 760.0,
@@ -962,16 +935,6 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
-    &DESC2
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v3() -> *const EffectInfoV3 {
-    &DESC3
 }
 
 #[no_mangle]
