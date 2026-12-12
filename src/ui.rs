@@ -26845,6 +26845,9 @@ impl App {
         // v331 (THEME-7): the T4 custom-element pass — the LAST thing
         // every frame, paint-tier only (v251/v269 law: this pass NEVER
         // calls request_repaint; the source pin owns it).
+        // v355 (row 22): the pass runs under `paint_guarded` — a panic
+        // inside it degrades THIS frame (stated diag, drawn=0) and the
+        // app keeps painting; the source pin owns the wiring.
         if let Some(doc) = crate::theme::active_overlay() {
             let skins_need = crate::theme::active_skins().is_some_and(|s| s.needs_vm);
             let built = if doc.needs_vm || skins_need {
@@ -26859,7 +26862,7 @@ impl App {
             let labels: Vec<String> = (0..self.n_tracks.min(crate::audio::MAX_LOOPS))
                 .map(|t| format!("Track {}", t + 1))
                 .collect();
-            let stats = crate::theme::overlay::paint(&crate::theme::overlay::OverlayFrame {
+            let stats = crate::theme::overlay::paint_guarded(&crate::theme::overlay::OverlayFrame {
                 ctx: ui.ctx(),
                 doc: &doc,
                 vm,
@@ -57171,10 +57174,11 @@ mod tests {
             hits.is_empty(),
             "the overlay pass must never wake the repaint loop: {hits:?}"
         );
-        // (b) the pass call site exists and is ACTIVE (the needle is
-        // concat-split: this file's own literal never spells it whole).
+        // (b) the pass call site exists, is ACTIVE, and is the GUARDED
+        // entry (v355, row 22 — the needle is concat-split: this file's
+        // own literal never spells it whole).
         let ui_src = include_str!("ui.rs");
-        let needle = concat!("crate::theme::overlay::", "paint(&");
+        let needle = concat!("crate::theme::overlay::", "paint_guarded(&");
         let active = ui_src
             .lines()
             .filter(|l| {
@@ -57183,6 +57187,101 @@ mod tests {
             })
             .count();
         assert_eq!(active, 1, "exactly one active overlay-pass call site");
+        // (c) the bare pass entry is no longer wired from the app (v355:
+        // the guard is the ONLY door; a reverted swap goes red here AND
+        // in the degrade-frame pin).
+        let bare = concat!("crate::theme::overlay::", "paint(&");
+        let bare_active = ui_src
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && !t.starts_with("///") && t.contains(bare)
+            })
+            .count();
+        assert_eq!(
+            bare_active, 0,
+            "the unguarded paint entry must not be wired: {bare_active} active call site(s)"
+        );
+    }
+
+    // =========================================================================
+    // v355 (card t_f92e1cc9): row 22's guard is WIRED — the app's
+    // overlay pass rides `paint_guarded`, so a panic inside the pass
+    // degrades the frame (stated diag, drawn=0) instead of aborting.
+    // The wiring source law lives in v331_overlay_no_repaint_wake (b)+(c);
+    // this pin drives the REAL frame through the degrade/recover cycle.
+    // =========================================================================
+
+    /// Row 22 end-to-end: with the overlay theme active, an injected
+    /// panic inside the pass → the frame COMPLETES (the guard catches
+    /// it), the cap does not paint, the rest of the frame is untouched,
+    /// the app keeps painting — and the one-shot flag is spent, so the
+    /// next frame paints the cap again (recovery, not a blackout).
+    #[test]
+    fn v355_injected_panic_degrades_pass_app_keeps_painting() {
+        let dir = std::env::temp_dir().join(format!("sp-v355guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cap.theme.jsonc"), v331_overlay_theme()).unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+
+        let mut app = headless_app("v355guard");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "cap".to_string();
+        v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
+        app.show_mixer = true;
+        app.mixer_scroll_linked = true;
+
+        let red = egui::Color32::from_rgb(255, 0, 0);
+        let non_red = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter(|cs| !matches!(&cs.shape, egui::epaint::Shape::Rect(r) if r.fill == red))
+                .count()
+        };
+
+        // Baseline: the cap paints, the frame carries app chrome.
+        let out1 = v331_overlay_frame(&mut app, &ctx);
+        assert!(
+            !v331_red_rects(&out1).is_empty(),
+            "baseline: the overlay cap must paint"
+        );
+
+        // Row 22: the injected panic degrades THIS frame — run_ui
+        // returns, the cap does not paint, the app keeps painting.
+        crate::theme::inject_panic();
+        let out2 = v331_overlay_frame(&mut app, &ctx);
+        assert!(
+            v331_red_rects(&out2).is_empty(),
+            "the panicking pass draws nothing (drawn=0 at the guard)"
+        );
+        let chrome2 = non_red(&out2);
+        assert!(chrome2 > 0, "the app keeps painting past the caught panic");
+
+        // Recovery: the one-shot flag is spent — the next frame paints,
+        // and the caught panic left the rest of the frame untouched.
+        let out3 = v331_overlay_frame(&mut app, &ctx);
+        assert!(
+            !v331_red_rects(&out3).is_empty(),
+            "recovery: the cap paints again after the caught panic"
+        );
+        assert_eq!(
+            non_red(&out3),
+            chrome2,
+            "the caught panic left the rest of the frame untouched"
+        );
+
+        // Cleanup (the theme-global restore law).
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // =========================================================================
