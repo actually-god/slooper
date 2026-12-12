@@ -217,10 +217,13 @@ either **docked** into a screen edge or a **free-floating** window:
   strip own the top-left corner, the bottom strip own the bottom-right,
   and so on — every corner is independent. The drag ghost still predicts
   the exact slot you land in under any corner configuration, the setting
-  survives restarts, and it rides window-layout templates. (The two
+  survives restarts, and it rides window-layout templates. The four dock
+  corners carry a small on-dock chip labelling which strip currently
+  wins them (hover a chip for this setting's address); the chips vanish
+  when no overlap is docked. (The two
   "pinwheel" configurations — all four corners owned by the next strip
   around the band — cannot be expressed by nested panels, so one corner
-  falls back to the side strip.)
+  falls back to the order-implied owner.)
 - **Ctrl+K — command palette.** One box for everything the Windows menu
   does plus every settings category: type to filter (`mixer`, `ports`,
   `reset`…), `↑`/`↓` to choose, `Enter` runs, `Esc` closes. Settings
