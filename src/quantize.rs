@@ -34,15 +34,6 @@ pub fn snap_start(pos: u64, unit: f64) -> u64 {
     ((pos as f64 / unit).round() * unit).max(0.0) as u64
 }
 
-/// Floor a timeline position down to the grid (used by snap-dragging, where
-/// the grab offset should keep the clip under the cursor's left edge).
-pub fn floor_start(pos: u64, unit: f64) -> u64 {
-    if !unit.is_finite() || unit <= 0.0 {
-        return pos;
-    }
-    ((pos as f64 / unit).floor() * unit).max(0.0) as u64
-}
-
 /// Round `pos` up to the next multiple of `bar` (project-length padding).
 pub fn round_up_to(pos: u64, bar: u64) -> u64 {
     if bar == 0 {
@@ -173,15 +164,6 @@ mod tests {
     }
 
     #[test]
-    fn floor_never_goes_up() {
-        let u = 12_000.0;
-        assert_eq!(floor_start(11_999, u), 0);
-        assert_eq!(floor_start(12_000, u), 12_000);
-        assert_eq!(floor_start(35_999, u), 24_000);
-        assert_eq!(floor_start(123, 0.0), 123);
-    }
-
-    #[test]
     fn round_up_bars() {
         assert_eq!(round_up_to(0, 96_000), 0);
         assert_eq!(round_up_to(1, 96_000), 96_000);
@@ -263,5 +245,18 @@ mod tests {
         assert!(t2[959..1050].iter().all(|&v| v == 0.0), "the kept tail + pad stays silent");
         // Pure silence → None (caller keeps the original take).
         assert!(quantize_take(&vec![0.0f32; 500], u).is_none());
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `floor_start` is GONE —
+    /// its doc claimed a snap-drag production use that never existed (prod
+    /// snaps with snap_start + grab offset). Needles concat!-split
+    /// (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_quantize() {
+        let src = include_str!("quantize.rs");
+        assert!(
+            !src.contains(concat!("fn ", "floor_start(")),
+            "floor_start retired (v345)"
+        );
     }
 }

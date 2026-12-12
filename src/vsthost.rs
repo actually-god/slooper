@@ -3104,7 +3104,8 @@ fn lib_cache() -> &'static Mutex<std::collections::BTreeMap<PathBuf, CachedLib>>
 static INSTANTIATIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Instantiations performed so far — observability + test hook.
-pub fn instantiation_count() -> u64 {
+#[allow(dead_code)] // the v17 scan-cache pin reads it (v345: was pub)
+fn instantiation_count() -> u64 {
     INSTANTIATIONS.load(Ordering::Relaxed)
 }
 
@@ -3221,7 +3222,8 @@ const IDLE_TICK_MS: u64 = 30;
 static GUI_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 
 /// GUI-thread iterations so far; increases once per pump tick.
-pub fn gui_heartbeat() -> u64 {
+#[allow(dead_code)] // the v16 pump-rate pin reads it (v345: was pub)
+fn gui_heartbeat() -> u64 {
     GUI_HEARTBEAT.load(Ordering::Relaxed)
 }
 
@@ -9953,5 +9955,28 @@ mod tests {
                 "the Clap token mapping sits on a COMMENT line (inactive)"
             );
         }
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `instantiation_count`
+    /// (v17 scan-cache identity) and `gui_heartbeat` (v16 pump-rate) stay
+    /// private test hooks; their counter fetch_adds SURVIVE because these
+    /// readers survive. Needles concat!-split (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_vsthost() {
+        let src = include_str!("vsthost.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "instantiation_count(")),
+            "instantiation_count must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "instantiation_count() -> u64")));
+        assert!(
+            !src.contains(concat!("pub fn ", "gui_heartbeat(")),
+            "gui_heartbeat must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "gui_heartbeat() -> u64")));
+        assert!(
+            src.contains(concat!("GUI_HEARTBEAT.fetch_add(1, Ordering::", "Relaxed);")),
+            "the pump-loop heartbeat fetch_add must survive (its reader lives)"
+        );
     }
 }
