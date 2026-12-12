@@ -2622,6 +2622,12 @@ pub struct App {
     /// drives the per-mode single source (grid ScrollArea state / own
     /// free scroll), never a mirror of this rect.
     mix_sb_rect: egui::Rect,
+    /// v340 (card t_7915a9b0): the grid's horizontal-scrollbar HIT band,
+    /// published by `central_panels` while the timeline overflows
+    /// (NOTHING while it fits — the v279 fit-zero law). Geometry-for-pins
+    /// (the `mix_sb_rect` idiom): the drag itself drives `app.hscroll`,
+    /// the one home, never a mirror of this rect.
+    grid_hsb_rect: egui::Rect,
     /// Per-track grid-block height in points (0 = automatic:
     /// `lanes × LANE_H`). The user drags the separation bar under a track
     /// to resize it; the mixer strip mirrors the same height.
@@ -3804,6 +3810,7 @@ impl App {
             mix_strip_rects: Vec::new(),
             mix_panel_rect: egui::Rect::NOTHING,
             mix_sb_rect: egui::Rect::NOTHING,
+            grid_hsb_rect: egui::Rect::NOTHING,
             sel_clips: Vec::new(),
             sel_clips_set: HashSet::new(),
             sel_anchor: None,
@@ -37660,6 +37667,16 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
+/// v340 (card t_7915a9b0): the timeline's visible HORIZONTAL scrollbar —
+/// the main GUI's floating chrome on the kit scrollbar family (the v279
+/// mixer idiom, law 6/7). Band thicknesses at the grid's bottom edge:
+/// GRID_HSB_W at full reveal (= the main GUI's egui floating bar_width),
+/// GRID_HSB_W_DORMANT dormant; the HIT band stays the full GRID_HSB_W in
+/// every state (egui: a dormant bar is still grabbable). ONE home: the bar
+/// drives `app.hscroll`, the field the wheel router + pan clamp own.
+const GRID_HSB_W: f32 = 10.0;
+const GRID_HSB_W_DORMANT: f32 = 2.0;
+
 fn central_panels(ui: &mut egui::Ui, app: &mut App) {
     egui::CentralPanel::default().show(ui, |ui| {
         // v30-batch-2: the toolbar row is an UNBOUNDED horizontal layout
@@ -37834,6 +37851,128 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                 [egui::pos2(gx, gr.min.y), egui::pos2(gx, gr.max.y)],
                 egui::Stroke::new(1.6, COL_PLAYHEAD),
             );
+        }
+        // v340 (card t_7915a9b0): the timeline's visible horizontal
+        // scrollbar — an overlay band along the grid's BOTTOM edge. It
+        // owns the grid's last pixels the way the main GUI's egui
+        // vertical bar owns its right edge and the piano roll's edge bars
+        // own theirs, so NO layout changes and the v240 visible-window
+        // measurement ordering above is untouched. Chrome = the v279
+        // mixer idiom on the kit tokens (law 6/7): DORMANT invisible
+        // until pointer-near, faint on grid hover (track 0.4, handle
+        // 0.6·outer_t, GRID_HSB_W_DORMANT tall), full + hot face on band
+        // hover/drag (track 0.7, handle 1.0, GRID_HSB_W tall); the HIT
+        // band stays the full GRID_HSB_W in every state. ONE home: the
+        // drag writes `app.hscroll` — the field the wheel router, the
+        // plain-wheel pan and the pan clamp above own — with the target
+        // math clamped to [0,1]·h_max, the clamp's own span, so the
+        // clamp stays the single clamp (no second geometry). Fit = zero:
+        // a fitting project publishes NOTHING, paints no chrome and the
+        // band stays inert (the v279 mixer's fit-zero law).
+        app.grid_hsb_rect = egui::Rect::NOTHING;
+        let h_max = (w - avail).max(0.0);
+        if h_max > 0.01 {
+            // The band spans the grid's bottom edge INSIDE the visible
+            // panel: the toolbar's known used-width leak (v30-batch-2 —
+            // the fence stops the sibling starvation, the panel max_rect
+            // still inflates) can lay the grid out WIDER than the panel
+            // clip, and egui gates hover/hit by `clip_rect().intersect`
+            // — a band running past the clip would own dead, ungrabbable
+            // pixels. Clamping to the clip keeps every painted pixel
+            // live; in the normal (unleaked) layout the clip contains
+            // the grid and this is a no-op.
+            let right = grid_area
+                .max
+                .x
+                .min(ui.clip_rect().max.x)
+                .max(grid_area.min.x);
+            let top = (grid_area.max.y - GRID_HSB_W).max(grid_area.min.y);
+            let hit = egui::Rect::from_min_max(
+                egui::pos2(grid_area.min.x, top),
+                egui::pos2(right, grid_area.max.y),
+            );
+            // Allocated AFTER the ScrollArea so the grab wins the
+            // hit-test over the lane pile inside the band (the documented
+            // late-response-wins rule — the same edge ownership the
+            // piano roll's bars take; a press over the grid's last
+            // pixels belongs to the bar while the timeline overflows).
+            let resp = ui
+                .interact(hit, egui::Id::new("grid_hsb"), Sense::drag())
+                .on_hover_text("Drag to pan the timeline \u{b7} the ruler and tracks follow");
+            let bar_hover = resp.hovered() || resp.dragged();
+            // The grid surface = the lanes' viewport + the pinned ruler
+            // (the card's own definition of "the main GUI"); hovering
+            // either reveals the bar faintly (egui's area-hover law).
+            let grid_hover = ui.rect_contains_pointer(grid_area)
+                || app
+                    .ruler_rect
+                    .is_some_and(|r| ui.rect_contains_pointer(r));
+            let width_t = ui
+                .ctx()
+                .animate_bool_responsive(egui::Id::new("grid_hsb_bar_hover"), bar_hover);
+            let outer_t = ui
+                .ctx()
+                .animate_bool_responsive(egui::Id::new("grid_hsb_outer_hover"), grid_hover);
+            let band_h = GRID_HSB_W_DORMANT + (GRID_HSB_W - GRID_HSB_W_DORMANT) * width_t;
+            // The paint band spans the SAME clamped x-range as the hit
+            // band — a track running past the clip would paint dead
+            // pixels the hit band does not own.
+            let band = egui::Rect::from_min_max(
+                egui::pos2(grid_area.min.x, grid_area.max.y - band_h),
+                egui::pos2(right, grid_area.max.y),
+            );
+            let (track_a, handle_a) = if bar_hover {
+                (0.7, 1.0)
+            } else if grid_hover {
+                (0.4, 0.6 * outer_t)
+            } else {
+                (0.0, 0.0)
+            };
+            let bar_w = hit.width().max(1.0);
+            // The thumb spans the VISIBLE fraction of the content — the
+            // mixer bar's `view_h / stack_h` shape with the band's own
+            // width standing in for `view_h` (the band IS the visible
+            // grid; in the normal layout that equals `avail`, so this is
+            // the clamp's math, not a second geometry — the clamp at the
+            // pan router stays the single clamp); 24 = the thumb's own
+            // minimum, the mixer bar's.
+            let thumb_w = (bar_w / w.max(1.0) * bar_w).clamp(24.0, bar_w);
+            let tx = hit.min.x + (app.hscroll / h_max) * (bar_w - thumb_w);
+            if track_a > 0.0 {
+                ui.painter().rect_filled(
+                    band,
+                    0.0,
+                    crate::kit::active_palette().sb_track.gamma_multiply(track_a),
+                );
+            }
+            let thumb = if bar_hover {
+                crate::kit::active_palette().sb_thumb_hi
+            } else {
+                crate::kit::active_palette().sb_thumb
+            };
+            // The 1.5 px inset scales with the animated thickness so the
+            // thumb never degenerates while the bar is thin (v279).
+            let inset = 1.5 * (band_h / GRID_HSB_W);
+            if handle_a > 0.0 {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(tx + inset, band.min.y + inset),
+                        egui::pos2(tx + thumb_w - inset, band.max.y - inset),
+                    ),
+                    3.0,
+                    thumb.gamma_multiply(handle_a),
+                );
+            }
+            if resp.dragged_by(egui::PointerButton::Primary) || resp.clicked() {
+                if let Some(pp) = resp.interact_pointer_pos() {
+                    let travel = (bar_w - thumb_w).max(1.0);
+                    let target = ((pp.x - hit.min.x - thumb_w * 0.5) / travel)
+                        .clamp(0.0, 1.0)
+                        * h_max;
+                    app.hscroll = target;
+                }
+            }
+            app.grid_hsb_rect = hit;
         }
     });
 }
@@ -102644,6 +102783,499 @@ mod tests {
         assert!(app.mix_sb_rect.is_negative(), "fitting stack -> no bar");
         let fam = v279_band_chrome(&mut app, &ctx, x0, x1);
         assert!(fam.is_empty(), "fitting stack paints NO chrome: {fam:?}");
+    }
+
+    // ==== v340 (card t_7915a9b0): main-GUI horizontal timeline
+    // ==== scrollbar — the v279 mixer idiom made horizontal.
+
+    /// v340 helper: the grid's overflow span — the SAME w/avail math the
+    /// production clamp uses. A pin recomputing it is verification, not a
+    /// second geometry home (the production code keeps the one clamp).
+    fn v340_h_max(app: &App) -> f32 {
+        let sr = app.sample_rate.max(1) as f64;
+        let total = app.total_len().max(1);
+        let px = app.px_per_sec as f64;
+        let tail = app.bar_samples() * GRID_TAIL_BARS;
+        let w = (((total + tail) as f64 / sr) * px).max(640.0) as f32;
+        (w - app.grid_view_w).max(0.0)
+    }
+
+    /// v340 rig: zoom until the timeline overflows the viewport (the
+    /// tail slack alone clears it at this zoom) and settle. At 480 px/s
+    /// the beat grid is 240 px apart — dense enough to measure the
+    /// painted x-origin shift.
+    fn v340_rig(app: &mut App, ctx: &egui::Context) {
+        app.px_per_sec = 480.0;
+        frame(app, ctx, vec![]);
+        frame(app, ctx, vec![]);
+        frame(app, ctx, vec![]);
+    }
+
+    /// v340 helper: press-drag-release the published bar to its RIGHT
+    /// END (the v254/v89 drag idiom, stepped moves between frames). The
+    /// pointer-absolute drag math clamps the fraction to 1.0, so the
+    /// offset lands at exactly h_max — the pin needs no thumb geometry
+    /// to predict it.
+    fn v340_drag_to_end(app: &mut App, ctx: &egui::Context) {
+        let bar = app.grid_hsb_rect;
+        assert!(!bar.is_negative(), "the bar must be published to drag it");
+        let grab = bar.center();
+        frame(app, ctx, vec![moved(grab)]);
+        frame(app, ctx, vec![btn(grab, egui::PointerButton::Primary, true)]);
+        let end = egui::pos2(bar.max.x + 4.0, grab.y);
+        let steps = 6;
+        for s in 1..=steps {
+            let x = grab.x + (end.x - grab.x) * (s as f32 / steps as f32);
+            frame(app, ctx, vec![moved(egui::pos2(x, grab.y))]);
+        }
+        frame(app, ctx, vec![btn(end, egui::PointerButton::Primary, false)]);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// v340 helper: the x positions of the painted VERTICAL grid lines
+    /// (beat + bar strokes, ruler and lane canvases alike) in one frame —
+    /// the painted content x-origin made measurable. Every line sits at
+    /// x0 + b·beat_px with x0 = grid.min.x − hscroll, so a pan of Δ
+    /// shifts the whole set left by exactly Δ.
+    fn v340_grid_line_xs(app: &mut App, ctx: &egui::Context) -> Vec<f32> {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        let mut v: Vec<f32> = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::LineSegment { points, stroke } = &cs.shape {
+                if (points[0].x - points[1].x).abs() < 0.01
+                    && (stroke.color == COL_BEAT_LINE || stroke.color == COL_BAR_LINE)
+                {
+                    v.push(points[0].x);
+                }
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v
+    }
+
+    /// v340 helper: raw-run one frame and collect bar-chrome shapes in
+    /// the grid's bottom band whose fill byte-matches ANY opacity of the
+    /// kit scrollbar family — the horizontal twin of v279_band_chrome
+    /// (SB_TRACK/SB_THUMB/SB_THUMB_HI have no other painter inside the
+    /// grid's x-span — the side docks sit outside it — so the match is
+    /// exact and the dormant state reads empty). The band filter is the
+    /// horizontal mirror: LONG (width >= 16) and THIN (height <=
+    /// GRID_HSB_W + 2). animation_time is zeroed by the CALLER (v89 law).
+    fn v340_band_chrome(
+        app: &mut App,
+        ctx: &egui::Context,
+        y0: f32,
+    ) -> Vec<(egui::Rect, egui::Color32)> {
+        let fam: Vec<egui::Color32> = vec![
+            crate::kit::SB_TRACK.gamma_multiply(0.4),
+            crate::kit::SB_TRACK.gamma_multiply(0.7),
+            crate::kit::SB_TRACK,
+            crate::kit::SB_THUMB.gamma_multiply(0.6),
+            crate::kit::SB_THUMB,
+            crate::kit::SB_THUMB_HI.gamma_multiply(0.6),
+            crate::kit::SB_THUMB_HI,
+        ];
+        let x0 = app.grid_vis.min.x - 2.0;
+        let x1 = app.grid_vis.max.x + 2.0;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        let mut v: Vec<(egui::Rect, egui::Color32)> = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Rect(rs) = &cs.shape {
+                let r = rs.rect;
+                if !r.is_negative()
+                    && r.width() >= 16.0
+                    && r.height() <= GRID_HSB_W + 2.0
+                    && r.min.y >= y0
+                    && r.max.y <= app.grid_vis.max.y + 1.0
+                    && r.min.x >= x0
+                    && r.max.x <= x1
+                    && fam.contains(&rs.fill)
+                {
+                    v.push((r, rs.fill));
+                }
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v
+    }
+
+    /// v340 AC1 (card t_7915a9b0): with a project wider than the window
+    /// the grid publishes a horizontal scrollbar band at its BOTTOM edge
+    /// — the overlay IS the window's last pixels (the v240 visible window
+    /// is unchanged, no layout shift). Dragging it to the end pans the
+    /// timeline to exactly the clamp's span, and the PAINTED content
+    /// x-origin follows: every surviving grid line shifts left by
+    /// exactly the new offset (the ruler and the lanes read the one
+    /// `app.hscroll`).
+    #[test]
+    fn v340_hscrollbar_drag_pans_timeline() {
+        let mut app = headless_app("v340drag");
+        let ctx = egui::Context::default();
+        v340_rig(&mut app, &ctx);
+        let h_max = v340_h_max(&app);
+        assert!(h_max > 100.0, "rig sanity: the timeline overflows: {h_max}");
+        let bar = app.grid_hsb_rect;
+        assert!(!bar.is_negative(), "overflow -> the bar is published");
+        let vis = app.grid_vis;
+        assert!(
+            (bar.min.y - (vis.max.y - GRID_HSB_W)).abs() < 0.6
+                && (bar.max.y - vis.max.y).abs() < 0.6
+                && (bar.min.x - vis.min.x).abs() < 0.6
+                && bar.max.x <= vis.max.x + 0.6
+                && bar.max.x > vis.min.x + 100.0,
+            "the bar band hugs the grid's bottom edge inside the visible \
+             panel (clip-clamped — the v30-batch-2 toolbar leak can lay the \
+             grid wider than the clip): {bar:?} vs {vis:?}"
+        );
+        // The painted content x-origin AT REST: the scanned grid-line
+        // set equals the ruler's own formula at hscroll = 0.
+        let xs0 = v340_grid_line_xs(&mut app, &ctx);
+        assert!(xs0.len() >= 3, "rig sanity: grid lines paint: {xs0:?}");
+        v340_assert_line_set(&xs0, &v340_expected_line_xs(&app, 0.0), "pre-drag");
+        v340_drag_to_end(&mut app, &ctx);
+        let h1 = app.hscroll;
+        assert!(h1 > 100.0, "the drag really panned: {h1}");
+        assert!(
+            (h1 - h_max).abs() < 0.5,
+            "drag to the end lands at the clamp's span: {h1} vs {h_max}"
+        );
+        // ...AND FOLLOWED: the same formula at the new offset — every
+        // line where the pan put it and nothing else (ruler, lanes and
+        // the culling window all read the one `app.hscroll`).
+        let xs1 = v340_grid_line_xs(&mut app, &ctx);
+        v340_assert_line_set(&xs1, &v340_expected_line_xs(&app, h1), "post-drag");
+    }
+
+    /// v340 AC2 (card t_7915a9b0): the bar and the wheel share ONE
+    /// offset (`app.hscroll`) and ONE clamp. Bar-drag to the end == the
+    /// clamp's span; a shift+wheel from there moves off it by EXACTLY
+    /// the router's Line-unit pan (the wheel reads the bar's offset — no
+    /// second state); dragging back lands on the span again (the vice
+    /// versa half: the bar writes the home the wheel moved).
+    #[test]
+    fn v340_wheel_and_bar_one_offset() {
+        let mut app = headless_app("v340agree");
+        let ctx = egui::Context::default();
+        v340_rig(&mut app, &ctx);
+        let h_max = v340_h_max(&app);
+        assert!(h_max > 400.0, "rig sanity: room for a real pan: {h_max}");
+        assert!(!app.grid_hsb_rect.is_negative(), "bar published");
+        // -- bar -> home: drag to the end.
+        v340_drag_to_end(&mut app, &ctx);
+        assert!(
+            (app.hscroll - h_max).abs() < 0.5,
+            "the bar writes the one home at the clamp's span: {}",
+            app.hscroll
+        );
+        // -- wheel reads it: shift+wheel (+2 line units) — the router's
+        //    claim is EXACT: 2·PAN_WHEEL_LINE off the bar's offset.
+        //    (egui's WheelState then spreads the gesture as a smoothing
+        //    tail over the FOLLOWING frames — the shift modifier makes
+        //    egui fold the delta into the horizontal axis, and the
+        //    grid's plain-wheel pan consumes the tail. That tail is the
+        //    EXISTING wheel behavior, not a second offset: the pin
+        //    asserts the router's exact claim now, then settles the
+        //    tail away (the v279 idiom) and proves the settled offset
+        //    still lives on the one home.)
+        let over = app.grid_hsb_rect.center();
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                moved(over),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 2.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+        );
+        let expect = (h_max - 2.0 * PAN_WHEEL_LINE).max(0.0);
+        assert!(
+            (app.hscroll - expect).abs() < 0.5,
+            "the wheel moved from the bar's offset by exactly its pan: {} \
+             vs {expect}",
+            app.hscroll
+        );
+        // Settle the smoothing tail (the v279 idiom): the pan continues
+        // through the plain-wheel path for a few frames, then stops.
+        let mut prev = app.hscroll;
+        let mut stable = 0;
+        for _ in 0..120 {
+            frame(&mut app, &ctx, vec![]);
+            if (app.hscroll - prev).abs() < 0.01 {
+                stable += 1;
+                if stable >= 3 {
+                    break;
+                }
+            } else {
+                stable = 0;
+            }
+            prev = app.hscroll;
+        }
+        assert!(stable >= 3, "the wheel pan settled");
+        let settled = app.hscroll;
+        assert!(
+            settled > 0.0 && settled < h_max - 1.0,
+            "the settled offset is the wheel's continuation of the ONE \
+             home, inside the clamp domain: {settled} vs span {h_max}"
+        );
+        // -- vice versa: the bar writes the same home back.
+        v340_drag_to_end(&mut app, &ctx);
+        assert!(
+            (app.hscroll - h_max).abs() < 0.5,
+            "the bar and the wheel never keep two offsets: {}",
+            app.hscroll
+        );
+    }
+
+    /// v340 AC3 (card t_7915a9b0): a project that FITS the window shows
+    /// no dead bar — the card's pick-one, settled on the v279 mixer's
+    /// fit-ZERO law: no published rect, no chrome at any opacity in the
+    /// bottom band (even with the pointer parked right where the bar
+    /// WOULD be), and the band stays inert (press+drag changes nothing).
+    #[test]
+    fn v340_fit_zero_no_dead_bar() {
+        let mut app = headless_app("v340fit");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        // Deterministic fit: the side windows cleared and the zoom at
+        // the 640 px floor of the content-width formula.
+        clear_canvas(&mut app);
+        app.px_per_sec = 60.0;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let h_max = v340_h_max(&app);
+        assert!(h_max <= 0.01, "rig sanity: the project fits: {h_max}");
+        assert!(app.grid_hsb_rect.is_negative(), "fit -> no bar published");
+        // Zero chrome in the bottom band at ANY family opacity.
+        let band_y = app.grid_vis.max.y - GRID_HSB_W - 2.0;
+        let fam = v340_band_chrome(&mut app, &ctx, band_y);
+        assert!(fam.is_empty(), "fit -> no chrome: {fam:?}");
+        // The band is inert: press+drag across it leaves the offset at 0.
+        let a = egui::pos2(app.grid_vis.min.x + 30.0, app.grid_vis.max.y - 5.0);
+        let b = egui::pos2(app.grid_vis.max.x - 30.0, app.grid_vis.max.y - 5.0);
+        frame(&mut app, &ctx, vec![moved(a)]);
+        frame(&mut app, &ctx, vec![btn(a, egui::PointerButton::Primary, true)]);
+        for s in 1..=4 {
+            let x = a.x + (b.x - a.x) * (s as f32 / 4.0);
+            frame(&mut app, &ctx, vec![moved(egui::pos2(x, a.y))]);
+        }
+        frame(&mut app, &ctx, vec![btn(b, egui::PointerButton::Primary, false)]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.hscroll.abs() < 0.01 && app.grid_hsb_rect.is_negative(),
+            "the fitting project's bottom band is inert: hscroll {}",
+            app.hscroll
+        );
+    }
+
+    /// v340 helper: the grid-line x set `paint_grid` MUST paint at a
+    /// given hscroll — the ruler's own math (x0 = rr.min.x − hscroll;
+    /// beats at x0 + b·beat_px inside the rect, the ±1 px edge window),
+    /// replicated here so the follow-pin can assert the SCANNED set
+    /// equals it EXACTLY at hscroll=0 and at the dragged offset — the
+    /// painted content x-origin proved by formula, not by "moved".
+    fn v340_expected_line_xs(app: &App, hscroll: f32) -> Vec<f32> {
+        let rr = app.ruler_rect.expect("ruler rect published");
+        let sr = app.sample_rate.max(1) as f64;
+        let px = app.px_per_sec as f64;
+        let beat_px = quantize::beat_samples(sr as u32, app.bpm()) * (px / sr);
+        if beat_px <= 3.0 {
+            return Vec::new();
+        }
+        let x0 = rr.min.x - hscroll;
+        let b_lo = (((rr.min.x - x0).max(0.0) as f64 / beat_px) as u64).saturating_sub(1);
+        let b_hi = (((rr.max.x - x0).max(0.0) as f64 / beat_px) as u64) + 2;
+        let mut v: Vec<f32> = Vec::new();
+        for b in b_lo..b_hi.min(b_lo + 4096) {
+            let x = x0 + (b as f64 * beat_px) as f32;
+            if x < rr.min.x - 1.0 || x > rr.max.x + 1.0 {
+                continue;
+            }
+            v.push(x);
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v
+    }
+
+    /// v340 helper: dedupe a scanned x set (the ruler AND every lane
+    /// canvas paint the same lines — duplicates are expected) and
+    /// compare it against the expected set both ways within 0.6 px: no
+    /// missing line, no extra line.
+    fn v340_assert_line_set(scanned: &[f32], expected: &[f32], ctx: &str) {
+        let dedup = |v: &[f32]| -> Vec<f32> {
+            let mut out: Vec<f32> = Vec::new();
+            for &x in v {
+                if !out.iter().any(|y| (y - x).abs() < 0.6) {
+                    out.push(x);
+                }
+            }
+            out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            out
+        };
+        let s = dedup(scanned);
+        let e = dedup(expected);
+        assert_eq!(
+            s.len(),
+            e.len(),
+            "{ctx}: painted line count {} vs expected {} (scanned {s:?})",
+            s.len(),
+            e.len()
+        );
+        for (i, (&x, &y)) in s.iter().zip(e.iter()).enumerate() {
+            assert!(
+                (x - y).abs() < 0.6,
+                "{ctx}: line {i} painted at {x}, expected {y} — the content \
+                 x-origin did not follow the pan (scanned {s:?}, expected {e:?})"
+            );
+        }
+    }
+
+    /// v340 AC5 (card t_7915a9b0): the chrome IS the v279 mixer idiom
+    /// (law 6/7 — no second scrollbar look): DORMANT paints NOTHING;
+    /// grid hover reveals faint at the dormant thickness (track 0.4,
+    /// handle 0.6); bar-band hover reveals full at GRID_HSB_W on the hot
+    /// face (track 0.7, handle 1.0). Byte-exact family scan,
+    /// animation_time=0 snaps the fades (the v89 pin law).
+    #[test]
+    fn v340_bar_chrome_floating_idiom() {
+        let mut app = headless_app("v340chrome");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v340_rig(&mut app, &ctx);
+        let bar = app.grid_hsb_rect;
+        assert!(!bar.is_negative(), "overflow -> bar published");
+        let y0 = bar.min.y - 2.0;
+        // -- DORMANT: pointer far away (over the top bar) -> nothing.
+        frame(&mut app, &ctx, vec![moved(egui::pos2(200.0, 20.0))]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let fam = v340_band_chrome(&mut app, &ctx, y0);
+        assert!(fam.is_empty(), "dormant bar paints NO chrome: {fam:?}");
+        // -- GRID hover: faint at the DORMANT thickness (egui's
+        //    area-hover law: faint + thin until the bar band is hovered).
+        //    A grid-surface point: the bar's x (inside the panel clip —
+        //    the v30-batch-2 toolbar leak can lay the grid wider than
+        //    the clip and egui's hover gate intersects it) at the grid's
+        //    mid height (above the band, so bar_hover stays false).
+        let gc = egui::pos2(bar.center().x, app.grid_vis.center().y);
+        frame(&mut app, &ctx, vec![moved(gc)]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let fam = v340_band_chrome(&mut app, &ctx, y0);
+        let track_a = crate::kit::SB_TRACK.gamma_multiply(0.4);
+        let thumb_a = crate::kit::SB_THUMB.gamma_multiply(0.6);
+        let track = fam
+            .iter()
+            .find(|(r, f)| *f == track_a && (r.height() - GRID_HSB_W_DORMANT).abs() < 0.6)
+            .map(|(r, _)| *r)
+            .expect("faint track bed at the dormant thickness");
+        assert!(
+            (track.min.x - bar.min.x).abs() < 1.5 && (track.max.x - bar.max.x).abs() < 1.5,
+            "faint track spans the bar: {track:?} vs {bar:?}"
+        );
+        assert!(
+            fam.iter().any(|(r, f)| *f == thumb_a
+                && bar.contains(r.center())
+                && r.width() >= 16.0),
+            "faint thumb inside the bar: {fam:?}"
+        );
+        // -- BAR-band hover: full reveal at GRID_HSB_W, hot face opaque.
+        frame(&mut app, &ctx, vec![moved(bar.center())]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let fam = v340_band_chrome(&mut app, &ctx, y0);
+        let track_full = crate::kit::SB_TRACK.gamma_multiply(0.7);
+        assert!(
+            fam.iter().any(|(r, f)| *f == track_full
+                && (r.height() - GRID_HSB_W).abs() < 0.6),
+            "full-reveal track at GRID_HSB_W: {fam:?}"
+        );
+        assert!(
+            fam.iter()
+                .any(|(r, f)| *f == crate::kit::SB_THUMB_HI
+                    && bar.contains(r.center())
+                    && r.width() >= 16.0),
+            "hot-face thumb opaque inside the bar: {fam:?}"
+        );
+    }
+
+    /// v340 AC4 (card t_7915a9b0): the bar is an overlay — the v240
+    /// visible-window measurement ordering is untouched and lane culling
+    /// still culls EXACTLY with the bar present: the bar band IS the
+    /// window's last pixels (grid_vis/grid_view_w are not the bar's),
+    /// and the scrolled-to-bottom body set still equals the window
+    /// intersection.
+    #[test]
+    fn v340_culling_still_culls_with_bar() {
+        let mut app = headless_app("v340cull");
+        let ctx = egui::Context::default();
+        app.n_tracks = 12;
+        app.px_per_sec = 480.0;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.grid_hsb_rect.is_negative(), "the bar is present");
+        LANE_BODIES.lock().unwrap().clear();
+        v240_scroll_bottom(&mut app, &ctx);
+        LANE_BODIES.lock().unwrap().clear();
+        frame(&mut app, &ctx, vec![]);
+        let bodies = LANE_BODIES.lock().unwrap().clone();
+        assert!(app.vscroll > 300.0, "the scroll really moved: {}", app.vscroll);
+        assert!(
+            !app.grid_hsb_rect.is_negative(),
+            "the bar survives the vertical scroll"
+        );
+        // The window is the bar's outer bound — the bar neither extends
+        // nor shrinks it (the overlay law + the untouched measurement).
+        let bar = app.grid_hsb_rect;
+        let vis = app.grid_vis;
+        assert!(
+            (bar.max.y - vis.max.y).abs() < 0.6
+                && (bar.min.y - (vis.max.y - GRID_HSB_W)).abs() < 0.6
+                && (bar.min.x - vis.min.x).abs() < 0.6
+                && bar.max.x <= vis.max.x + 0.6,
+            "the bar band == the window's last pixels (clip-clamped): \
+             {bar:?} vs {vis:?}"
+        );
+        assert_eq!(bodies, v240_visible(&app), "culling still exact with the bar");
+        assert!(
+            !bodies.is_empty() && bodies.len() < 12,
+            "the cull really fires: {bodies:?}"
+        );
     }
 
     // ==== v256 (card t_111dd0c8): subwindow glyph-honesty sweep pins ====
