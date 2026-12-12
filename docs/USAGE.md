@@ -664,6 +664,25 @@ retune exactly). A **notation font pack** — a font plus an optional
 `pack.toml` under `edo-fonts/<name>/` in the data folder — can be bound per
 EDO to draw its own glyphs on the key labels.
 
+**The bundled 24-EDO pack.** Slooper ships a notation pack for 24-EDO:
+`24edo-standard`, a subset of the Bravura SMuFL font (SIL OFL 1.1) carrying
+the two standardized quarter-tone accidentals — a **half-sharp** (slashed
+sharp) for the step 50 cents above an anchor and a **half-flat** (reversed
+flat) for the step 50 cents below one. At 24-EDO the pack is bound by
+default: intermediate rows paint the glyph next to the anchor name (`C4` +
+half-sharp), anchors keep their names, and every other EDO is untouched.
+Settings ▸ Tuning lists it with a **(bundled)** marker; picking
+**(default)** unbinds it — that choice is explicit and sticks (the default
+only fills an EDO you have never chosen). The pack is re-seeded into the
+data folder at boot when missing, but a pack you placed there yourself
+under the same name is never touched; to customize, copy the folder to a
+new name and edit the copy. Bring your own pack the same way: a folder
+with a `.ttf`/`.otf`/`.ttc` font and an optional `pack.toml` (`edo = N`,
+then `glyph = <cents> <chars>` lines keyed by the residual cents the label
+builder reports — see the bundled pack's manifest for a working example).
+The font's OFL license text ships inside the pack folder and beside the
+notices in every release artifact.
+
 ## Automation and value automation
 
 **✎ Automation** on the grid toolbar opens the automation manager — a
