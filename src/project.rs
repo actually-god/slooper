@@ -41,6 +41,15 @@ pub struct ProjAsset {
     pub name: String,
     /// Stored path (usually absolute; re-resolved by name when missing).
     pub file: String,
+    /// v339 (card t_5aa12cff): project membership travels with the
+    /// project — a committed take/bounce/merge stays pinned in the
+    /// "project assets" section across save+load instead of being
+    /// re-inferred from `dirty` + rack absence (which dropped it the
+    /// moment the rack poll absorbed its file). `serde(default)`:
+    /// project files written before v339 load as `false` — their old
+    /// takes' membership is not reconstructible from disk.
+    #[serde(default)]
+    pub project: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -409,6 +418,7 @@ mod tests {
             assets: vec![ProjAsset {
                 name: "kick".into(),
                 file: "/x/kick.wav".into(),
+                project: false,
             }],
             track_synths: vec![Some("piano".into())],
             track_synth_params: vec![vec![0.5]],
@@ -664,6 +674,7 @@ mod tests {
             assets: vec![ProjAsset {
                 name: "kick".into(),
                 file: "/x/kick.wav".into(),
+                project: false,
             }],
             n_tracks: Some(16),
             track_synths: Vec::new(),
