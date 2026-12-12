@@ -8250,4 +8250,245 @@ mod v248_pool_tests {
             "move_enabled retired (v345)"
         );
     }
+
+    // ---- v352 (card t_2b65e141): shared dsp:: helpers in effect_api.rs ----
+    // The FINDING was drift risk: the same one-pole/biquad/dB/allpass math
+    // copy-pasted across sibling scripts, so a fix lands in 1 of 7 copies.
+    // The helper laws in effects/effect_api.rs are the EXACT expressions the
+    // migrated scripts already ran — the math pin holds that contract on the
+    // host side (mod api compiles the same file), so retuning a law now has
+    // to touch the reference expression here too, deliberately.
+
+    #[test]
+    fn v352_dsp_helper_math_is_bit_exact() {
+        // One-pole laws vs the inline expressions the migrated scripts ran
+        // (same operand order => bit-equality, not tolerance).
+        for &sr in &[8000.0f64, 44100.0, 48000.0, 96000.0, 192000.0] {
+            for &ms in &[0.05f64, 0.1, 1.0, 3.0, 5.0, 60.0, 120.0, 800.0] {
+                assert_eq!(
+                    crate::fx::api::dsp::one_pole_ms(ms, sr),
+                    (-(1.0 / (ms * 0.001 * sr))).exp(),
+                    "one_pole_ms {ms}@{sr}"
+                );
+            }
+            for &tau in &[0.35f64, 1.0, 48.0, 0.08 * sr, 1.0e9] {
+                assert_eq!(
+                    crate::fx::api::dsp::one_pole_tau(tau),
+                    (-(1.0 / tau)).exp(),
+                    "one_pole_tau {tau}"
+                );
+            }
+            for &fc in &[20.0f64, 110.0, 1000.0, 3000.0, 6000.0, 20000.0] {
+                assert_eq!(
+                    crate::fx::api::dsp::one_pole_hz(fc, sr),
+                    (-(core::f64::consts::TAU * fc / sr)).exp(),
+                    "one_pole_hz {fc}@{sr}"
+                );
+            }
+            let (sw, _cw) = (0.7 * core::f64::consts::PI).sin_cos();
+            for &q in &[0.05f64, 0.5, core::f64::consts::FRAC_1_SQRT_2, 2.0, 40.0] {
+                assert_eq!(
+                    crate::fx::api::dsp::rbj_alpha(sw, q),
+                    sw / (2.0 * q),
+                    "rbj_alpha {q}"
+                );
+            }
+        }
+        // dB law + the silence floor.
+        for &x in &[1.0f32, 0.5, 0.1, 1.0e-7, 2.0] {
+            assert_eq!(
+                crate::fx::api::dsp::db(x),
+                (if x < 1.0e-7 { 1.0e-7 } else { x }).ln() * 8.685889638
+            );
+        }
+        assert_eq!(
+            crate::fx::api::dsp::db(0.0),
+            crate::fx::api::dsp::db(1.0e-9),
+            "silence must clamp to the 1e-7 floor"
+        );
+
+        // DspBiquad: BYPASS is exact pass-through; the DF1 step equation
+        // matches an inline reference; the NaN law zeroes state -> 0.0.
+        let mut b = crate::fx::api::dsp::DspBiquad::BYPASS;
+        for &x in &[0.3f64, -1.2, 0.0, 0.9] {
+            assert_eq!(b.run(x), x, "BYPASS must be y == x");
+        }
+        let mut b = crate::fx::api::dsp::DspBiquad {
+            b0: 0.41,
+            b1: 0.82,
+            b2: 0.41,
+            a1: -0.6,
+            a2: 0.3,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        };
+        let (mut r0, mut r1, mut s0, mut s1) = (0.0f64, 0.0, 0.0, 0.0);
+        let mut t = 0.123456f64;
+        for _ in 0..64 {
+            t = t * 1.1 - 0.3; // deterministic drive
+            let y = b.run(t);
+            // The law the vocoder/multiband Biquad ran, inline:
+            let ry = 0.41 * t + 0.82 * r0 + 0.41 * r1 - (-0.6) * s0 - 0.3 * s1;
+            r1 = r0;
+            r0 = t;
+            s1 = s0;
+            s0 = ry;
+            assert_eq!(y, ry, "DF1 step equation");
+        }
+        assert_eq!(b.run(f64::NAN), 0.0, "NaN containment returns 0.0");
+        assert_eq!(
+            b.run(1.0),
+            0.41,
+            "NaN reset must clear the delay states (next y == b0*x)"
+        );
+
+        // DspAllpass1: step equation + NaN law (shifter's Ap, byte-identical).
+        let mut ap = crate::fx::api::dsp::DspAllpass1::new(0.7706);
+        let (mut ax1, mut ay1) = (0.0f64, 0.0);
+        let mut t = 0.654321f64;
+        for _ in 0..64 {
+            t = t * 0.9 + 0.2;
+            let y = ap.run(t);
+            let ry = 0.7706 * (t - ay1) + ax1;
+            ax1 = t;
+            ay1 = ry;
+            assert_eq!(y, ry, "allpass step equation");
+        }
+        assert_eq!(ap.run(f64::NAN), 0.0);
+        assert_eq!(ap.run(1.0), 0.7706, "allpass NaN reset must clear state");
+    }
+
+    /// Source law: the migrated scripts call the shared `dsp::` helpers and
+    /// no longer carry their own copies of the migrated math. Both
+    /// polarities are counted on ACTIVE lines (comment lines stripped — the
+    /// v352 notes and the phaser pointer comment must not satisfy or mask
+    /// anything). Sabotage-proven both ways: restoring an inline form
+    /// reddens a gone-check, deleting a `dsp::` call reddens a count.
+    #[test]
+    fn v352_migrated_scripts_use_shared_dsp() {
+        let active = |src: &str| -> String {
+            src.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let src_of = |name: &str| -> String {
+            active(
+                EXAMPLES
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, s)| *s)
+                    .unwrap_or_else(|| panic!("{name} ships in EXAMPLES")),
+            )
+        };
+        // (file, [(needle, expected active-line occurrence count)])
+        let laws: &[(&str, &[(&str, usize)])] = &[
+            ("compressor.rs", &[
+                ("fn db(x: f32) -> f32", 0),
+                ("(-(1.0 / (attack as f64 * 0.001 * sr)))", 0),
+                ("(-(1.0 / (release as f64 * 0.001 * sr)))", 0),
+                ("dsp::db(st.env)", 1),
+                ("dsp::one_pole_ms(attack as f64, sr)", 1),
+                ("dsp::one_pole_ms(release as f64, sr)", 1),
+            ]),
+            ("sidechain_comp.rs", &[
+                ("fn db(x: f32) -> f32", 0),
+                ("(-(1.0 / (attack as f64 * 0.001 * sr)))", 0),
+                ("(-(1.0 / (release as f64 * 0.001 * sr)))", 0),
+                ("dsp::db(st.env)", 1),
+                ("dsp::one_pole_ms(attack as f64, sr)", 1),
+                ("dsp::one_pole_ms(release as f64, sr)", 1),
+            ]),
+            ("vfilter.rs", &[
+                ("(-(1.0 / (1.0 * 0.001 * sr)))", 0),
+                ("(-(1.0 / (120.0 * 0.001 * sr)))", 0),
+                ("((-1.0) / ((ms.max(0.05) * 0.001) * sr))", 0),
+                ("dsp::one_pole_ms(1.0, sr)", 1),
+                ("dsp::one_pole_ms(120.0, sr)", 1),
+                ("dsp::one_pole_ms(ms.max(0.05), sr)", 1),
+            ]),
+            ("vocoder.rs", &[
+                ("struct Biquad {", 0),
+                ("impl Biquad {", 0),
+                ("let alpha = sw / (2.0 * q);", 0),
+                ("(-(1.0 / (5.0 * 0.001 * sr)))", 0),
+                ("(-(1.0 / (60.0 * 0.001 * sr)))", 0),
+                ("(-(1.0 / ((att.max(0.1) as f64) * 0.001 * s.sr)))", 0),
+                ("(-(1.0 / ((rel.max(1.0) as f64) * 0.001 * s.sr)))", 0),
+                ("(-(core::f64::consts::TAU * 3000.0 / sr))", 0),
+                ("type Biquad = dsp::DspBiquad;", 1),
+                ("dsp::rbj_alpha(sw, q)", 1),
+                ("dsp::one_pole_ms(5.0, sr)", 1),
+                ("dsp::one_pole_ms(60.0, sr)", 1),
+                // Both process paths (mono SC + stereo) carry the guard.
+                ("dsp::one_pole_ms(att.max(0.1) as f64, s.sr)", 2),
+                ("dsp::one_pole_ms(rel.max(1.0) as f64, s.sr)", 2),
+                ("dsp::one_pole_hz(3000.0, sr)", 1),
+            ]),
+            ("gater.rs", &[
+                ("(-(1.0 / (tau * 0.35)))", 0),
+                ("(-(1.0 / tau))", 0),
+                ("dsp::one_pole_tau(tau * 0.35)", 1),
+                ("dsp::one_pole_tau(tau)", 1),
+            ]),
+            ("parametric_eq.rs", &[
+                ("let alpha = sw / (2.0 * q);", 0),
+                ("(-(1.0 / (sr * 0.08)))", 0),
+                ("dsp::rbj_alpha(sw, q)", 1),
+                ("dsp::one_pole_tau(sr * 0.08)", 1),
+                // parametric_eq KEEPS its DF2T-transposed glide Biquad — a
+                // different topology (glide + cache), not a dup of DspBiquad.
+                ("struct Biquad {", 1),
+            ]),
+            ("multiband.rs", &[
+                ("struct Biquad {", 0),
+                ("impl Biquad {", 0),
+                ("let alpha = sn / (2.0 * q);", 0),
+                ("((-1.0) * (ms.max(0.01) * 0.001) * sr).recip()", 0),
+                ("type Biquad = dsp::DspBiquad;", 1),
+                ("dsp::rbj_alpha(sn, q)", 2),
+                ("dsp::one_pole_ms(ms.max(0.01), sr)", 1),
+            ]),
+            ("shifter.rs", &[
+                ("struct Ap {", 0),
+                ("impl Ap {", 0),
+                ("type Ap = dsp::DspAllpass1;", 1),
+            ]),
+        ];
+        for (name, needles) in laws {
+            let src = src_of(name);
+            for (needle, want) in *needles {
+                let got = src.matches(needle).count();
+                assert_eq!(got, *want, "{name}: active-line count for {needle:?}");
+            }
+        }
+        // The contract file carries the helper section (code lines only —
+        // the banner comment lists the names as prose).
+        let api = active(API_SRC);
+        for needle in [
+            "pub mod dsp {",
+            "pub fn db(",
+            "pub fn one_pole_ms(",
+            "pub fn one_pole_tau(",
+            "pub fn one_pole_hz(",
+            "pub fn rbj_alpha(",
+            "pub struct DspBiquad",
+            "pub struct DspAllpass1",
+            "pub const BYPASS: Self",
+        ] {
+            assert_eq!(api.matches(needle).count(), 1, "API_SRC: {needle:?}");
+        }
+        // The template points new scripts at the helpers (comment-only, so
+        // the tremolo itself is unchanged — v230_trem still renders it).
+        assert!(
+            TEMPLATE_SRC.contains("OPTIONAL SHARED DSP HELPERS"),
+            "template must document the dsp:: helpers"
+        );
+        assert!(
+            TEMPLATE_SRC.contains("dsp::one_pole_ms"),
+            "template must show the helper call shape"
+        );
+    }
 }
