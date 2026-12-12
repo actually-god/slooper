@@ -33902,11 +33902,6 @@ fn rack_project_row(
             .get(&akey)
             .is_some_and(|e| !e.is_identity());
         let chip_w = if edited { 34.0 } else { 0.0 };
-        #[cfg(test)]
-        if name.chars().count() > 40 {
-            let head: String = name.chars().take(40).collect();
-            eprintln!("V336DIAG rack_project_row w={w} chip={chip_w} name={head}");
-        }
         let row = ui
             .horizontal(|ui| {
                 let b = ui.add_sized(
@@ -99768,31 +99763,33 @@ mod tests {
         // NOTE: Galley::text() is the FULL job text even when the row is
         // ellipsized (the '\u{2026}' replaces a glyph, not the string) — the
         // truncation is observable in the galley RECT: <= 84.5 px wide, one
-        // BUTTON-style row (~15 px; the audition echo's Small row is 10).
-        // The v178 echo is the counter-entry: the same text at full natural
-        // width (> 300 px).
+        // BUTTON-style row (~15 px). The full-identity counter-entry is
+        // asserted right below the combo pick (scan-timing note there).
         let galleys = v252_galleys(&mut app, &ctx, "TS252KICKBOOM");
-        let all = v252_galleys(&mut app, &ctx, "");
-        for (t, r) in &all {
-            if r.min.y < 470.0 {
-                let tt: String = t.chars().take(44).collect();
-                eprintln!("V252DIAG all: {:?} {:?}", tt, r);
-            }
-        }
-        eprintln!("V252DIAG status: {:?}", app.status);
-        eprintln!(
-            "V252DIAG data_dir: {:?} rack_folders: {:?} packs: {:?}",
-            crate::paths::data_dir(),
-            app.rack.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
-            app.edo_pack_infos.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
-        );
         let combo = galleys
             .iter()
             .find(|(_, r)| r.width() <= 84.0 + 0.5 && (14.0..=16.0).contains(&r.height()))
             .unwrap_or_else(|| panic!("combo label must paint truncated into the 84-px slot; galleys: {galleys:?}"));
+        // The full stem identity must REMAIN VISIBLE (the v178 law). The
+        // deterministic carrier is the selected-asset readout ("asset:
+        // <stem>"), which WRAPS but never truncates, so its galley text is
+        // always the whole stem. The counter-entry this pin used before
+        // (v252) was the project-assets row painting the stem at full
+        // natural width (> 300 px) — but that row is SCAN-TIMING DEPENDENT:
+        // the async rack scan (v286) indexes the freshly imported file and
+        // moves it out of "project assets" into the folder tree, where the
+        // v76 row honestly truncates it. The Windows runner's faster scan
+        // lands inside this pin's 3-frame read window (the stem is already a
+        // folder row, so no > 300 px galley exists); the slower Linux scan
+        // does not (the stem is still a full-width project row). A
+        // natural-width rack row is therefore NOT a stable anchor across
+        // OS/speed — the readout plus the hover below are. (v336, card
+        // t_76bb6854, law 10.)
         assert!(
-            galleys.iter().any(|(t, r)| t.contains(&stem) && r.width() > 300.0),
-            "the audition echo must still carry the FULL stem (v178): {galleys:?}"
+            galleys
+                .iter()
+                .any(|(t, _)| t.starts_with("asset: ") && t.contains(&stem)),
+            "the selected-asset readout must still carry the FULL stem (v178): {galleys:?}"
         );
         // (b) the row's trailing control survived the fixed cell: the
         // import button is painted (with EXTEND it was pushed away).
