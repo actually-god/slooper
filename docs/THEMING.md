@@ -8,7 +8,8 @@ text scale) and flip named surface flags. There is no scripting, no include of
 other files, no layout takeover.
 
 The full design rationale is [THEMING-DESIGN.md](THEMING-DESIGN.md); the
-bundled quiet example theme is documented in [themes/minimal.md](themes/minimal.md);
+bundled quiet example theme is documented in [themes/minimal.md](themes/minimal.md)
+and the bundled hardware-console theme in [themes/analog.md](themes/analog.md);
 the machine-readable contract that seeds itself into your themes folder is
 `theme_schema.jsonc`.
 
@@ -25,11 +26,11 @@ the machine-readable contract that seeds itself into your themes folder is
    whole app-data folder (and the themes folder with it).
    The folder comes seeded with `theme_schema.jsonc` (the contract — rewritten
    by the app whenever it goes stale), `hello.theme.jsonc` (the worked example)
-   and a reference copy of `minimal.theme.jsonc`.
+   and reference copies of `minimal.theme.jsonc` + `analog.theme.jsonc`.
 
 2. **Copy `hello.theme.jsonc`** to `<your-id>.theme.jsonc` — `id` is
-   `[a-z0-9_-]`, 1–32 chars; `builtin`, `dark`, `light`, `default` and
-   `minimal` are reserved. Edit it.
+   `[a-z0-9_-]`, 1–32 chars; `builtin`, `dark`, `light`, `default`,
+   `minimal` and `analog` are reserved. Edit it.
 
 3. **Settings ▸ GUI ▸ ui theme ▸ reload** (or `Ctrl+K` → `reload themes`) to
    rescan the folder, then pick your id in the same **ui theme** combo.
@@ -97,6 +98,7 @@ expr := number | #hex | $name | fn(expr,…) | expr (+|-|*|/) expr | (expr)
 | `min` / `max` / `clamp` | numbers |
 | `contrast` | WCAG contrast ratio of two colors (a number) |
 | `ensure_contrast` | nudge `fg` toward white/black until the ratio holds — the one-call fix for the contrast floor |
+| `sel` | pick `a` when `cond` (a bool) holds, else `b` — the state-driven lamp/plate idiom (v338) |
 
 Example — a derived muted text tone that always clears 3:1 on the panel:
 
@@ -308,7 +310,7 @@ The catalogue, with the real messages (paths shortened) and the fix:
 | `file too large (262145 > 262144)` | error | over the 256 KiB cap |
 | `file is not valid UTF-8` | error | save as UTF-8 |
 | `id "BadID" is not valid ([a-z0-9_-], max 32 chars)` | error | rename the file (lowercase, digits, `-`, `_`) |
-| `id "dark" is reserved` | error | reserved ids: `builtin`, `dark`, `light`, `default`, `minimal` |
+| `id "dark" is reserved` | error | reserved ids: `builtin`, `dark`, `light`, `default`, `minimal`, `analog` |
 | `id "x" is a duplicate — the first file wins` | error | two files map to one id (`a.theme.jsonc` and `a.x.theme.jsonc`) |
 | `theme "x" unavailable — using built-in` (status line) | — | the selected id no longer exists or is rejected; the built-in look runs and the id is KEPT in config, so fixing the file recovers on the next reload |
 | `unknown key "colour"` / `unknown key "chrome.accnt"` / `unknown surface key "topbar.nope"` / `unknown window key "show_nothing"` | warning | typo or a newer-app key — ignored, nothing painted |
@@ -422,8 +424,11 @@ theme stays data by design).
   an optional `when` bool-expression gate (RESERVED in v1: the expression
   language cannot yet produce a bool in an overlay context — a follow-up
   adds comparison functions; a non-bool gate skips the element with a
-  diagnostic) and optional `for: "edges"` (one iteration per routing
-  edge — the patch-cable pattern).
+  diagnostic), optional `for: "edges"` (one iteration per routing edge —
+  the patch-cable pattern) or `for: "tracks"` (v338 — one iteration per
+  VM track: `$track` binds the index, anchor track bindings ride it, and
+  `$track.<field>` reads the SAME view-model table `$vm.track[i]` does —
+  the per-track decoration family: tapes, cheeks, tick scales).
 - `anchors[]`: `{ "surface": <name>, "track": <int or "=expr"> }` — a
   surface is one of `mixer.column|head|fader|gain|pan|strip`,
   `master.meter|fader`, `param.row` or `topbar.status` (protected —
@@ -453,6 +458,9 @@ nothing; the built-in look pays nothing):
 - `$vm.edges[k]` — `.src`, `.dst`, `.kind`: the REAL routing topology
   (sidechain sends + master-bound routes).
 - `$vm.master` — `.level`, `.peak`, `.fader`.
+- Inside a `for: "tracks"` iteration (v338): `$track` (the index) and
+  `$track.<field>` — the same table as `$vm.track[i]`, so a per-track
+  element reads its own color/rects without knowing its index in advance.
 
 No handles, paths or names cross into the theme — the snapshot is plain
 data, bounded (≤ 512 edges, truncated-with-diagnostic above that).
@@ -465,6 +473,17 @@ data, bounded (≤ 512 edges, truncated-with-diagnostic above that).
 A skin re-paints ONLY: the base widget keeps hit-testing, ranges, hover
 text, keyboard/MIDI-learn behavior and cursor. `hide_base_indicator`
 requires an indicator AND a chrome (a rejection otherwise — never a hole).
+
+Seam homes (v338 completes the design § 11.4 list): **fader** = the
+mix-page vol/gain/pan faders + the dock-strip vol/gain/pan sliders + the
+master fader; **knob** = the fx-chain param rows; **toggle** = the strip +
+column mute/solo buttons; **led** = the strip + column REC/STOP lamp. A
+toggle/led seam answers ONLY its own control's state (`$mute` on the mute
+switch, `$solo` on the solo switch, `$rec` on the REC lamp — the others
+read false, so a plate never shows another control's state); `$norm`
+rides the slider's own value, `$color` the track's painted color. State-
+driven chrome colors bind through `sel` (the bundled `analog` theme is
+the worked example).
 
 ### Budgets and the failure model (design § 11.5)
 
@@ -505,7 +524,7 @@ pass is paint-tier: it never requests a repaint (v251/v269 law).
 | `topbar.version_row: false` does nothing | the surface key lives in `surfaces`, not at the top level: `"surfaces": { "topbar.version_row": false }` |
 | windows didn't move | by design — press **apply theme windows** in Settings ▸ GUI |
 | the UI is unreadable and the app won't start clean | `SLOOPER_NO_THEME=1` at boot, then fix the file |
-| edits to the seeded `minimal.theme.jsonc` do nothing | `minimal` loads from the copy embedded in the binary (the disk copy is reference only) — copy it to your own id and edit that |
+| edits to the seeded `minimal.theme.jsonc` do nothing | a BUNDLED theme (`minimal`, `analog`) loads from the copy embedded in the binary (the disk copies are reference only) — copy one to your own id and edit that |
 
 ## Where things live
 
@@ -514,5 +533,7 @@ pass is paint-tier: it never requests a repaint (v251/v269 law).
 | `theme_schema.jsonc` (in your themes folder) | the contract: every token/surface with default, range, floor pair and an `// example:` line — rewritten by the app when stale |
 | `hello.theme.jsonc` | the worked example seeded into a fresh folder |
 | `minimal.theme.jsonc` | reference copy of the bundled example theme ([ledger](themes/minimal.md)) |
+| `analog.theme.jsonc` | reference copy of the bundled hardware-console theme ([ledger](themes/analog.md)) |
 | [themes/minimal.theme.jsonc](../themes/minimal.theme.jsonc) | the bundled `minimal` theme, compiled into the binary |
+| [themes/analog.theme.jsonc](../themes/analog.theme.jsonc) | the bundled `analog` theme, compiled into the binary |
 | [THEMING-DESIGN.md](THEMING-DESIGN.md) | the design spine (decisions, tier table, failure model) |

@@ -1215,3 +1215,47 @@ code):
 8. **The pass is the LAST step of `ui_root`** and never calls
    `request_repaint` (v251/v269 paint-tier law; the source pin
    `v331_overlay_no_repaint_wake` owns it, concat-split needles).
+
+### 11.12 Analog-theme amendments (v338, card `t_1403f4be` — SHIPPED)
+
+The analog theme is the first bundled theme on the T4 engine. Its card
+needed six engine deltas; all are ADDITIVE (a theme without them behaves
+exactly as before — the v331 back-compat pins stay green):
+
+1. **`sel(cond, a, b)`** — the bool-consuming selector (expr language).
+   § 11.11.4 reserved "comparison functions" as a follow-up; this is the
+   minimal form the state-driven lamp plates need. A non-bool condition
+   is an error; existing inputs are unaffected (the name was unknown).
+2. **`for: "tracks"` iteration** — one element iteration per VM track.
+   `$track` binds the index (anchor track bindings ride it), `$track.<field>`
+   binds any VmTrack field — the SAME table `$vm.track[i]` reads. The
+   design's per-track decoration family (§ 11.7 rows 4–5: cheeks, scribble
+   strips) needs it; v1 shipped only Once/Edges. `$track.*` bindings gate
+   the snapshot build exactly like `$vm.*` (needs_vm).
+3. **The mute bit rides real state** — VM flags bit1 + `SeamVars.mute`
+   come from `!Engine::track_on(i)`, the getter the mixer's mute button
+   already reads. § 11.11.3's "no published getter" gap is CLOSED.
+4. **Master anchors recorded** — `master.meter` (the meter face rect) +
+   `master.fader` join the registry at paint time (§ 11.11.2 follow-up;
+   the fields + anchor plumbing shipped in v331, the recording is new).
+   Unrecorded-when-closed = the hidden-surface drop, unchanged.
+5. **Seam sites completed** (the § 11.11.6 handoff): `fader` joins the
+   dock-strip vol/gain/pan sliders (`level_row`), the mix-column pan
+   slider and the master fader (the design § 11.4 homes); `toggle` lands
+   on the strip + column mute/solo buttons; `led` on the strip + column
+   REC/STOP lamp. `skin_seam` returns whether a chrome landed; the
+   toggle/led sites re-paint the base label over the plate (`skin_text` —
+   the L0 intent: the label rides the plate, never hides under it).
+6. **Per-control seam state** — a toggle/led seam answers ONLY its own
+   control's state (the call sites zero the rest): kind-level skins plus
+   overlapping track states (a muted AND soloed track) would otherwise
+   cross-talk one button's plate into another's state.
+
+The theme itself ships bundled (`BUNDLED` + `RESERVED_IDS`, vector-only
+textures per § 11.1's sufficiency verdict — PNG assets need a disk theme
+folder). Out of reach per the design and recorded in
+`docs/themes/analog.md`: rack-ear window frames (no window-frame anchor
+in v1), transport tape (no transport anchor), strip-slider tick scales
+(the strip's level sliders carry no anchor rects), bundled PNG textures,
+skinned-control hover fill (the chrome covers it; tooltip + cursor +
+value feedback stay).
