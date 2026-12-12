@@ -13261,6 +13261,10 @@ impl App {
             // ---- vertical stereo meters (console master-strip look) ----
             let (mrect, m_r) =
                 ui.allocate_exact_size(egui::vec2(58.0, meter_h), Sense::click());
+            // v338 (ANALOG-1): the meter FACE joins the T4 anchor registry
+            // (the § 11.11.2 "recording the master section" follow-up) —
+            // the analog theme's VU needle rides `master.meter`.
+            self.mix_geom.master_meter = mrect;
             let (l_amp, r_amp) = match self.meter_state.as_ref() {
                 Some(ms) => (ms.l_peak, ms.r_peak),
                 None => (0.0, 0.0),
@@ -25691,11 +25695,15 @@ impl App {
                 .unwrap_or(COL_CLIP);
             colors.push([c.r(), c.g(), c.b(), c.a()]);
             // Flag bits per the VmTrack doc: 0 selected, 1 mute, 2 solo,
-            // 3 rec-arm. The mute table has no published getter yet —
-            // the bit stays 0 in v1 (documented seam gap).
+            // 3 rec-arm. v338 (ANALOG-1): the mute bit rides the REAL
+            // state — `Engine::track_on` IS the published mute table
+            // (the § 11.11.3 "no published getter" gap, closed).
             let mut f = 0u8;
             if self.is_track_sel(t) {
                 f |= 1;
+            }
+            if !eng.track_on(t) {
+                f |= 2;
             }
             if eng.track_solo(t) {
                 f |= 4;
@@ -25795,9 +25803,12 @@ impl App {
                 .unwrap_or(COL_CLIP);
         crate::theme::overlay::SeamVars {
             norm,
-            // v1: the mute table has no published getter — the bit stays
-            // false (documented seam gap).
-            mute: false,
+            // v338 (ANALOG-1): the mute bit rides the REAL state — the
+            // same `track_on` getter the mixer's mute button reads
+            // (§ 11.11.3 gap, closed). NOTE: the toggle/LED seam call
+            // sites zero the states their control does not own, so a
+            // plate never shows another control's state (no cross-talk).
+            mute: !self.backend.engine.track_on(t),
             solo: self.backend.engine.track_solo(t),
             rec: self.midi_rec.get(t).is_some_and(|s| s.armed),
             selected: self.is_track_sel(t),
@@ -25808,6 +25819,8 @@ impl App {
     /// v331 (THEME-7): paint-only skin seam — the base widget keeps
     /// hit-testing, ranges, hover text, keyboard/MIDI-learn behavior;
     /// the seam never registers interaction (the AC4 pin owns it).
+    /// v338: returns whether a chrome landed (the toggle/LED sites
+    /// re-paint the base label over their plate with [`skin_text`]).
     fn skin_seam(
         &self,
         ui: &egui::Ui,
@@ -25815,9 +25828,9 @@ impl App {
         rect: egui::Rect,
         vertical: bool,
         vars: crate::theme::overlay::SeamVars,
-    ) {
+    ) -> bool {
         if crate::theme::active_skins().is_none() {
-            return;
+            return false;
         }
         crate::theme::overlay::skin_paint(
             ui.ctx(),
@@ -25826,6 +25839,21 @@ impl App {
             vertical,
             &vars,
             egui::Order::Middle,
+        )
+    }
+
+    /// v338 (ANALOG-1): re-paint a skinned button's OWN label over the
+    /// chrome plate (the § 11.2 L0 intent — the label rides the plate,
+    /// never hides under it). The text + size come from the base widget;
+    /// the color is the theme's resolved text token (kit single source).
+    fn skin_label(&self, ui: &egui::Ui, rect: egui::Rect, label: &str) {
+        crate::theme::overlay::skin_text(
+            ui.ctx(),
+            egui::Order::Middle,
+            rect,
+            label,
+            ui.text_style_height(&egui::TextStyle::Button),
+            crate::kit::active_palette().text,
         );
     }
 
@@ -34116,6 +34144,24 @@ fn master_volume_controls(ui: &mut egui::Ui, app: &mut App) {
             "Master volume: -inf .. +6 dB. Right-click for exact entry and \
              automation (right-drag never changes the value).",
         );
+    // v338 (ANALOG-1): the master fader joins the T4 anchor registry +
+    // the fader skin seam (the design § 11.4 homes completed — a console's
+    // master fader matches its strips). Paint-only: hit-test, drag and
+    // hover stay in the base widget; the seam answers ONLY its own value.
+    app.mix_geom.master_fader = msl.rect;
+    if crate::theme::active_skins().is_some() {
+        let norm = (app.master_midi as f32 / 127.0).clamp(0.0, 1.0);
+        app.skin_seam(
+            ui,
+            "fader",
+            msl.rect,
+            false,
+            crate::theme::overlay::SeamVars {
+                norm,
+                ..Default::default()
+            },
+        );
+    }
     let mut mvr = ui
         .add_sized(
             egui::vec2(50.0, 18.0),
@@ -35129,17 +35175,28 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         })))
         .small()
         .min_size(egui::vec2(56.0, 0.0));
-        if ui
+        let rec_resp = ui
             .add_sized([56.0, 18.0], rec_btn)
             .on_hover_text(
                 "Record: arms every ticked source (audio take, MIDI take, \
                  write automation) on this track \u{b7} choose sources in \
                  the Mixer dock strip. Stop bounces the takes to assets + \
                  clips at the playhead.",
-            )
-            .clicked()
-        {
+            );
+        if rec_resp.clicked() {
             app.toggle_record_all(t);
+        }
+        // v338 (ANALOG-1): the column's REC/STOP lamp + mute switch join
+        // the strip's seams (same recipes, same per-control state — the
+        // two mixer surfaces never diverge; law 6).
+        if app.skin_seam(ui, "led", rec_resp.rect, false, {
+            let mut sv = app.seam_vars(t, 0.0);
+            sv.mute = false;
+            sv.solo = false;
+            sv.rec = any_rec;
+            sv
+        }) {
+            app.skin_label(ui, rec_resp.rect, rec_lbl);
         }
         let mute_resp = ui
             .add_sized(
@@ -35166,6 +35223,17 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             app.backend.cmd(Cmd::ToggleTrackOn { i: t });
             // v174 (TS-020): parity echo with the dock strip (v72 contract).
             app.status = format!("track {}: {}", t + 1, if on { "muted" } else { "unmuted" });
+        }
+        // v338 (ANALOG-1): the column's mute switch — the strip's recipe
+        // (plate answers ONLY the mute state; the "on"↔"mute" label swap
+        // re-paints over the plate).
+        if app.skin_seam(ui, "toggle", mute_resp.rect, false, {
+            let mut sv = app.seam_vars(t, 0.0);
+            sv.solo = false;
+            sv.rec = false;
+            sv
+        }) {
+            app.skin_label(ui, mute_resp.rect, if on { "on" } else { "mute" });
         }
     });
     // v215 (card t_0a148554): SOLO row — full-width button, pressed =
@@ -35195,6 +35263,15 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             t + 1,
             if sol { "unsoloed" } else { "soloed" }
         );
+    }
+    // v338 (ANALOG-1): the column's solo switch — the strip's recipe.
+    if app.skin_seam(ui, "toggle", solo_resp.rect, false, {
+        let mut sv = app.seam_vars(t, 0.0);
+        sv.mute = false;
+        sv.rec = false;
+        sv
+    }) {
+        app.skin_label(ui, solo_resp.rect, "solo");
     }
     // Fader labels above (auto-state marker parity with the strip).
     let (vshow, vauto) = level_shown(app, t, KIND_VOL);
@@ -35354,6 +35431,13 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // v174 (TS-020): pan commit echo (same law as vol/gain above).
     if (!rp.dragged() && rp.changed()) || rp.drag_stopped() {
         app.status = format!("track {}: pan {}", t + 1, pan_text(pv));
+    }
+    // v338 (ANALOG-1): the column's pan slider joins the fader seam —
+    // strip parity, one skin family for every level control (vol/gain
+    // already ride it above; paint-only per the v331 AC4 contract).
+    if crate::theme::active_skins().is_some() {
+        let norm = (pv as f32 / 127.0).clamp(0.0, 1.0);
+        app.skin_seam(ui, "fader", rp.rect, false, app.seam_vars(t, norm));
     }
     ui.horizontal(|ui| {
         ui.add_sized(
@@ -36508,16 +36592,29 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 crate::kit::active_palette().warn
             })))
             .small();
-        if ui
+        let rec_resp = ui
             .add_sized([MIX_STRIP_REC_W, row_h], rec_btn)
             .on_hover_text(
                 "Record: arms every ticked source (audio take, MIDI take, \
                  write automation) on this track at once; stop bounces the \
                  takes to assets + clips at the playhead",
-            )
-            .clicked()
-        {
+            );
+        if rec_resp.clicked() {
             app.toggle_record_all(t);
+        }
+        // v338 (ANALOG-1): REC/STOP as a hardware lamp (skins.led) — the
+        // base button keeps hit-test, hover text and the command; the
+        // chrome paints the lamp face (state-driven off the seam's own
+        // $rec) and skin_label re-paints the REC/STOP text over it (the
+        // label swap IS the a11y cue — it survives the chrome).
+        if app.skin_seam(ui, "led", rec_resp.rect, false, {
+            let mut sv = app.seam_vars(t, 0.0);
+            sv.mute = false;
+            sv.solo = false;
+            sv.rec = any_rec; // the button's OWN state (v218: rec || midi || auto)
+            sv
+        }) {
+            app.skin_label(ui, rec_resp.rect, rec_lbl);
         }
         // v52 R4: RECORD GROUP membership (joined tracks arm/stop together
         // via the top-bar master; the loop "l" selector below is LINKED
@@ -36667,22 +36764,34 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             // v174 (TS-020): name + value of the flip (v72 echo contract).
             app.status = format!("track {}: {}", t + 1, if on { "muted" } else { "unmuted" });
         }
+        // v338 (ANALOG-1): mute as a hardware switch (skins.toggle) —
+        // the plate answers ONLY the mute state (the seam zeros the
+        // states it does not own: no cross-talk); the base's own
+        // "on"↔"mute" label swap re-paints over the plate, so the state
+        // stays readable without color alone (law 8 / a11y).
+        if app.skin_seam(ui, "toggle", mute_resp.rect, false, {
+            let mut sv = app.seam_vars(t, 0.0);
+            sv.solo = false;
+            sv.rec = false;
+            sv
+        }) {
+            app.skin_label(ui, mute_resp.rect, if on { "on" } else { "mute" });
+        }
         // v215 (card t_0a148554): SOLO — additive multi-solo audition,
         // reserved slot beside mute ("solo = mute everything except the
         // soloed set"; mute still wins; keys/takes/stems never gated).
         let sol = app.backend.engine.track_solo(t);
         let solo_btn = egui::Button::selectable(sol, "solo")
             .small();
-        if ui
+        let solo_resp = ui
             .add_sized([MIX_STRIP_MUTE_W, row_h], solo_btn)
             .on_hover_text(
                 "Solo: while ANY track is soloed, only soloed tracks reach \
                  the mix \u{b7} the mix plays their UNION (mute wins over \
                  solo; a solo never silences a sidechain key, a recording \
                  or a per-track stem export)",
-            )
-            .clicked()
-        {
+            );
+        if solo_resp.clicked() {
             // v215: direct atomic set (vol/gain/pan family — the
             // engine is the source of truth; headless pins can
             // observe it, the NULL backend never drains the queue).
@@ -36693,6 +36802,18 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 t + 1,
                 if sol { "unsoloed" } else { "soloed" }
             );
+        }
+        // v338 (ANALOG-1): solo as a hardware switch (skins.toggle) —
+        // the plate answers ONLY the solo state; the label rides the
+        // plate unchanged (the plate's lightness step is the state cue —
+        // the "solo" label stays exactly as the base paints it).
+        if app.skin_seam(ui, "toggle", solo_resp.rect, false, {
+            let mut sv = app.seam_vars(t, 0.0);
+            sv.mute = false;
+            sv.rec = false;
+            sv
+        }) {
+            app.skin_label(ui, solo_resp.rect, "solo");
         }
         // v218 (MIX-DENSE): the lane +/- and the clip/lane readout MOVED
         // to the tail row — the header row at 296pt could not carry
@@ -40510,6 +40631,14 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
                 };
                 format!("track {}: {} {} dB", i + 1, label.trim(), db_num(amp))
             };
+        }
+        // v338 (ANALOG-1): the strip's level sliders join the fader seam
+        // (design § 11.4 homes: docked-strip faders — vol/gain/pan through
+        // the ONE fader recipe). Paint-only: the base slider keeps
+        // hit-testing, drag, ranges and hover text (v331 AC4 extended).
+        if crate::theme::active_skins().is_some() {
+            let norm = (v as f32 / 127.0).clamp(0.0, 1.0);
+            app.skin_seam(ui, "fader", r.rect, false, app.seam_vars(i, norm));
         }
         // v20 R3: right-click the slider OR its readout and the automation
         // asset appears directly (vol/pan; double-click sets an exact

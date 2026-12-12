@@ -266,6 +266,11 @@ pub enum Per {
     /// Draw the element once per VM edge; the iteration answers `$src`,
     /// `$dst`, `$kind` to every binding of the element.
     Edges,
+    /// v338 (ANALOG-1): draw the element once per VM track; the iteration
+    /// answers `$track` (the index — anchor track bindings ride it) and
+    /// `$track.<field>` (any VmTrack field, the same table `$vm.track[i]`
+    /// reads) to every binding of the element.
+    Tracks,
 }
 
 /// One resolved overlay element.
@@ -499,7 +504,10 @@ fn element_needs_vm(e: &Element) -> bool {
 
 fn ex_needs_vm(ex: &expr::Ex) -> bool {
     match ex {
-        expr::Ex::Var(n) => n.starts_with("vm."),
+        // v338: the `for: "tracks"` iteration vars (`$track`, `$track.*`)
+        // read the VM's track table — they gate the snapshot build exactly
+        // like the `$vm.*` paths do.
+        expr::Ex::Var(n) => n.starts_with("vm.") || n == "track" || n.starts_with("track."),
         expr::Ex::Call(_, args) => args.iter().any(ex_needs_vm),
         expr::Ex::Bin(_, a, b) => ex_needs_vm(a) || ex_needs_vm(b),
         expr::Ex::Neg(a) => ex_needs_vm(a),
@@ -565,13 +573,16 @@ fn resolve_element(
             return Ok(None);
         }
     };
-    // for: "edges" (absent = once)
+    // for: "edges" | "tracks" (absent = once)
     let per = match get("for") {
         None => Per::Once,
         Some(n) => match &n.val {
             jsonc::Val::Str(s) if s == "edges" => Per::Edges,
+            // v338 (ANALOG-1): the per-track iteration (tapes, cheeks,
+            // tick scales — the design's per-track decoration family).
+            jsonc::Val::Str(s) if s == "tracks" => Per::Tracks,
             _ => {
-                elem_diag(file, n.pos, diags, &id, "\"for\" must be \"edges\"");
+                elem_diag(file, n.pos, diags, &id, "\"for\" must be \"edges\" or \"tracks\"");
                 return Ok(None);
             }
         },
@@ -1304,6 +1315,9 @@ pub struct BindCtx<'a> {
     pub vm: &'a OverlayVm,
     /// `for: "edges"` iteration: (src, dst, kind).
     pub iter: Option<(u16, u16, u8)>,
+    /// v338: `for: "tracks"` iteration — the track index this iteration
+    /// paints (`$track` / `$track.<field>` bindings resolve through it).
+    pub track_idx: Option<u16>,
     /// Resolved anchor points of this iteration (`$a[0].x` …).
     pub anchors: [Option<Pos2>; 2],
     /// The FIRST anchor's resolved track (the `source: "anchor"` text
@@ -1621,6 +1635,19 @@ pub fn vm_lookup(name: &str, ctx: &BindCtx) -> Result<expr::Value, String> {
             _ => {}
         }
     }
+    // v338: iteration context (for: "tracks") — `$track` binds the index,
+    // `$track.<field>` binds any VmTrack field (the SAME table the
+    // `$vm.track[i]` paths read: color, flags, fader/gain/pan, rect.*).
+    if let Some(t) = ctx.track_idx {
+        if name == "track" {
+            return Ok(expr::Value::Num(t as f64));
+        }
+        if let Some(tail) = name.strip_prefix("track.") {
+            if let Some(tr) = ctx.vm.tracks.get(t as usize) {
+                return track_field(tr, tail);
+            }
+        }
+    }
     // Seam context (skin paints).
     if let Some(s) = ctx.seam {
         return match name {
@@ -1814,19 +1841,26 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
 }
 
 fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
-    let iterations: Vec<Option<(u16, u16, u8)>> = match el.per {
-        Per::Once => vec![None],
+    // v338: Per::Tracks joins the iteration families — one iteration per
+    // VM track (the per-track decoration family; an anchor's `"=$track"`
+    // track binding rides the same index).
+    let iterations: Vec<(Option<(u16, u16, u8)>, Option<u16>)> = match el.per {
+        Per::Once => vec![(None, None)],
         Per::Edges => frame
             .vm
             .edges
             .iter()
-            .map(|e| Some((e.src, e.dst, e.kind)))
+            .map(|e| (Some((e.src, e.dst, e.kind)), None))
+            .collect(),
+        Per::Tracks => (0..frame.vm.tracks.len())
+            .map(|t| (None, Some(t as u16)))
             .collect(),
     };
-    for iter in iterations {
+    for (iter, track_idx) in iterations {
         let mut ctx = BindCtx {
             vm: frame.vm,
             iter,
+            track_idx,
             anchors: [None, None],
             anchor_track: None,
             seam: None,
@@ -2341,6 +2375,7 @@ pub fn skin_paint(
     let ctxb = BindCtx {
         vm: &empty,
         iter: None,
+        track_idx: None,
         anchors: [None, None],
         anchor_track: None,
         seam: Some(*vars),
