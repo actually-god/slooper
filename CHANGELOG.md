@@ -733,6 +733,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **A malformed custom theme can no longer take the app down with it.**
+  The custom-element overlay pass now runs behind its shipped panic
+  guard: if painting a theme's elements or skins ever trips an internal
+  error, that frame's overlay pass is skipped with a stated diagnostic
+  and the app keeps running — painting the overlay again on the next
+  frame. Well-formed themes see no change; the guard costs nothing.
 - **The MIDI bindings window grows to any size.** Docked with few or no
   bound controls, the bindings subwindow refused to extend beyond its
   content: dragging the dock divider snapped the window back to the
