@@ -50,20 +50,23 @@ cp -a "$PKG/usr/share/pixmaps/slooper.png" "$SRC/usr/share/pixmaps/"
 tar -C "$SRC" -czf "$SRC/slooper-$RPMVER-usr.tar.gz" usr
 # License docs ride as separate sources (t_2d1da517): the embedded piano
 # blob derives from the GPL-2 TimGM6mb soundfont, so the rpm must ship
-# notice + full GPL-2 text in its docdir.
-cp -a "$PKG/LICENSE" "$PKG/LICENSE-GPL-2.0.txt" "$PKG/THIRD-PARTY-NOTICES.md" "$SRC/"
+# notice + full GPL-2 text in its docdir. v336 (t_76bb6854): the bundled
+# 24-EDO pack subsets Bravura (SIL OFL 1.1) — its full text rides too.
+cp -a "$PKG/LICENSE" "$PKG/LICENSE-GPL-2.0.txt" "$PKG/THIRD-PARTY-NOTICES.md" \
+  "$PKG/LICENSE-OFL-EdoAccidentals.txt" "$SRC/"
 
 cat > "$ROOT/SPECS/slooper.spec" <<EOF
 Name:           slooper
 Version:        $RPMVER
 Release:        $RPMREL%{?dist}
 Summary:        Clip-based DAW with MIDI and keyboard control (JACK)
-License:        MIT and GPL-2.0-only
+License:        MIT and GPL-2.0-only and OFL-1.1
 URL:            https://github.com/actually-god/slooper
 Source0:        slooper-%{version}-usr.tar.gz
 Source1:        LICENSE
 Source2:        LICENSE-GPL-2.0.txt
 Source3:        THIRD-PARTY-NOTICES.md
+Source4:        LICENSE-OFL-EdoAccidentals.txt
 BuildArch:      x86_64
 
 # Hard deps ride rpm's automatic requires (the binary's real NEEDED set).
@@ -104,8 +107,9 @@ install -m 755 usr/bin/slooper                   %{buildroot}/usr/bin/
 install -m 644 usr/share/applications/slooper.desktop %{buildroot}/usr/share/applications/
 install -m 644 usr/share/pixmaps/slooper.png      %{buildroot}/usr/share/pixmaps/
 # t_2d1da517: GPL-2 notice + text must travel on-media with the binary
+# v336: the OFL text for the bundled 24-EDO font subset rides along
 install -d %{buildroot}%{_docdir}/slooper
-install -m 644 %{SOURCE1} %{SOURCE2} %{SOURCE3} %{buildroot}%{_docdir}/slooper/
+install -m 644 %{SOURCE1} %{SOURCE2} %{SOURCE3} %{SOURCE4} %{buildroot}%{_docdir}/slooper/
 
 %post
 touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
@@ -125,6 +129,7 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 %doc %{_docdir}/slooper/LICENSE
 %doc %{_docdir}/slooper/LICENSE-GPL-2.0.txt
 %doc %{_docdir}/slooper/THIRD-PARTY-NOTICES.md
+%doc %{_docdir}/slooper/LICENSE-OFL-EdoAccidentals.txt
 
 %changelog
 * $(date +'%a %b %d %Y') actually-god <actually-god@users.noreply.github.com> - $RPMVER-$RPMREL
@@ -144,6 +149,8 @@ rpm -qpl "$BUILT" | grep -qx '/usr/bin/slooper' || { echo "FATAL: rpm payload mi
 # t_2d1da517 license-disclosure assert: read the built payload
 rpm -qpl "$BUILT" | grep -q '/usr/share/doc/slooper/LICENSE-GPL-2.0.txt' || { echo "FATAL: rpm payload missing LICENSE-GPL-2.0.txt" >&2; exit 5; }
 rpm -qpl "$BUILT" | grep -q '/usr/share/doc/slooper/THIRD-PARTY-NOTICES.md' || { echo "FATAL: rpm payload missing THIRD-PARTY-NOTICES.md" >&2; exit 5; }
+# v336 (t_76bb6854): the bundled font subset's OFL text must ride too
+rpm -qpl "$BUILT" | grep -q '/usr/share/doc/slooper/LICENSE-OFL-EdoAccidentals.txt' || { echo "FATAL: rpm payload missing LICENSE-OFL-EdoAccidentals.txt" >&2; exit 5; }
 OUT="$(pwd)/$(basename "$BUILT")"
 cp "$BUILT" "$OUT"
 echo "$OUT"

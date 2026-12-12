@@ -707,6 +707,126 @@ fn parse_pack_manifest(
     }
 }
 
+// ---------------------------------------------------------------------------
+// v336 (card t_76bb6854): the BUNDLED 24-EDO notation pack.
+//
+// The edo-3 scan only ever sees `<data_dir>/edo-fonts` — so the bundled
+// pack ships IN THE BINARY (embedded below) and is SEEDED into that folder
+// at boot, following the seed_api law: stamped content is ours (refresh on
+// content difference), an unstamped file is the user's and is NEVER touched
+// (a user's own pack under the bundled name survives byte-identical). The
+// seed is idempotent and offline; every write rides the
+// `crate::paths::data_dir()` joins (the mixed-separator Windows law), and a
+// failed write is a skipped pack, never a boot failure — the scanner's
+// existing malformed-pack path degrades to default labels.
+//
+// Glyphs: the SMuFL Stein quarter-tone pair — U+E282 "half sharp (quarter-
+// tone sharp)" for the +50 residual and U+E280 "reversed flat (quarter-tone
+// flat)" for -50 — subset from Bravura 1.482 (OFL-1.1, (c) 2026 Steinberg
+// Media Technologies GmbH) and RENAMED per OFL section 3 (a Modified
+// Version may not use the Reserved Font Name "Bravura"; the subset's name
+// table reads "Slooper Edo Accidentals", the copyright + license records
+// ride verbatim). The v166 tie law makes EVERY 24-EDO intermediate read
+// (lower anchor)+50c, so +50 is the glyph 24-EDO paints; -50 is the
+// mirrored half-flat convention and fires under other EDO bindings (signed
+// residuals exist in non-tie EDOs, e.g. 19-EDO's -37).
+// ---------------------------------------------------------------------------
+
+/// Folder name of the bundled pack under [`PACKS_DIR`] — the display/binding
+/// name, listed with a "bundled" marker in the Settings combo.
+pub const BUNDLED_PACK_NAME: &str = "24edo-standard";
+/// The EDO the bundled pack binds to BY DEFAULT — only while the user has
+/// made no explicit choice (see [`ensure_bundled_default`]).
+pub const BUNDLED_PACK_EDO: u32 = 24;
+/// The EXPLICIT unbind marker stored in `Config::edo_packs`: the Settings
+/// "(default)" pick writes this instead of removing the key, so "no choice
+/// yet" (absent — the bundled default may fill it) and "user said default"
+/// (explicit — never overwritten) stay distinguishable. An empty name
+/// matches no pack, so [`pack_part_for`] degrades it to default labels.
+pub const PACK_UNBOUND: &str = "";
+/// Font file name inside the bundled pack folder (the subset).
+pub const BUNDLED_FONT_NAME: &str = "edo-accidentals.otf";
+/// License file name inside the bundled pack folder (OFL-1.1 verbatim —
+/// the packaging precedent ships the same text beside THIRD-PARTY-NOTICES).
+pub const BUNDLED_LICENSE_NAME: &str = "OFL.txt";
+/// The stamp line marking a seeded manifest as OURS (the seed_api law:
+/// stamped = bundled content, refreshed on difference; unstamped = the
+/// user's, never touched). It is a comment, so the manifest parser skips
+/// it — the stamp is echo-free.
+const BUNDLED_STAMP: &str = "# slooper-bundled-pack: 24edo-standard v1";
+
+/// The bundled subset (~16 KB: exactly U+E280 + U+E282 — the reproducible
+/// pyftsubset command rides in the manifest's header comment).
+const BUNDLED_FONT: &[u8] =
+    include_bytes!("../assets/edo-fonts/24edo-standard/edo-accidentals.otf");
+/// The bundled manifest (stamp + provenance + `edo = 24` + glyph map).
+const BUNDLED_MANIFEST: &str = include_str!("../assets/edo-fonts/24edo-standard/pack.toml");
+/// The bundled license text (OFL-1.1, verbatim from the release).
+const BUNDLED_LICENSE: &str = include_str!("../assets/edo-fonts/24edo-standard/OFL.txt");
+
+/// Seed the bundled pack into [`packs_dir`] — the boot call site, BEFORE
+/// the boot scan (App::new).
+pub fn seed_bundled_pack() {
+    seed_bundled_pack_at(&packs_dir());
+}
+
+/// The seed body over an explicit root (pins point this at a sandbox
+/// without touching env — the `scan_packs_at` idiom). Rules:
+/// * folder absent → seed font + manifest + license;
+/// * manifest carries [`BUNDLED_STAMP`] → ours: refresh on content
+///   difference ([`write_if_diff`] keeps steady boots write-free);
+/// * anything else — a manifest without the stamp, or a folder whose
+///   manifest cannot be read — is the user's: NEVER write into it.
+pub fn seed_bundled_pack_at(root: &Path) {
+    let dir = root.join(BUNDLED_PACK_NAME);
+    let mp = dir.join(PACK_MANIFEST);
+    match std::fs::read_to_string(&mp) {
+        // Ours: refresh below.
+        Ok(t) if t.lines().any(|l| l.trim() == BUNDLED_STAMP) => {}
+        // A manifest without our stamp is the user's pack — never touch.
+        Ok(_) => return,
+        // No manifest: seed only a truly absent folder; a folder we cannot
+        // read a manifest from is not ours to write into.
+        Err(_) if dir.exists() => return,
+        Err(_) => {}
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    write_if_diff(&dir.join(BUNDLED_FONT_NAME), BUNDLED_FONT);
+    write_if_diff(&mp, BUNDLED_MANIFEST.as_bytes());
+    write_if_diff(&dir.join(BUNDLED_LICENSE_NAME), BUNDLED_LICENSE.as_bytes());
+}
+
+/// Write only on content difference (the seed_api staleness law). A failed
+/// write is a skipped seed, never a panic — the next boot retries.
+fn write_if_diff(path: &Path, bytes: &[u8]) {
+    if std::fs::read(path).map(|b| b != bytes).unwrap_or(true) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+/// True when the published registry holds a pack under `name` (the
+/// default-binding gate — a binding to a pack that is not loadable would
+/// only ever degrade to default labels anyway).
+pub fn has_pack(name: &str) -> bool {
+    rd(&PACKS).contains_key(name)
+}
+
+/// v336: the bundled pack is EDO 24's DEFAULT binding — ONLY while the
+/// user has made no explicit choice. A missing key gets the bundled pack
+/// (when the registry holds it); [`PACK_UNBOUND`] ("") is the user's
+/// explicit unbind and is NEVER overwritten; any other name is the user's
+/// choice and is never touched. Applied at boot (App::new) and at the MCP
+/// apply seam, so a cleared binding set falls back to the same default —
+/// and the explicit unbind survives both.
+pub fn ensure_bundled_default(map: &mut BTreeMap<u32, String>) {
+    if map.contains_key(&BUNDLED_PACK_EDO) || !has_pack(BUNDLED_PACK_NAME) {
+        return;
+    }
+    map.insert(BUNDLED_PACK_EDO, BUNDLED_PACK_NAME.to_owned());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1367,5 +1487,208 @@ mod tests {
         assert!(label_live(61).pack.is_none(), "unbind repaints");
         assert_eq!(label_live(61).text, "C4+50c", "default text never rewritten");
         set(back.0, back.1);
+    }
+
+    // ---- v336 (card t_76bb6854): the bundled 24-EDO font pack ----
+
+    /// A fresh sandbox root for the seed pins (the v172 scan idiom: unique
+    /// dir, cleaned up both ends).
+    fn v336_sandbox(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("v336-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn v336_bundled_seed_scan_contract() {
+        // AC: fresh root -> seed -> the EXACT edo-3 scan the boot uses
+        // finds the bundled pack: valid (the skrifa gate passed), hint 24,
+        // the Stein half-accidental glyph map, license text beside it.
+        let root = v336_sandbox("seed");
+        seed_bundled_pack_at(&root);
+        let scan = scan_packs_at(&root);
+        assert!(scan.errors.is_empty(), "clean seed: {:?}", scan.errors);
+        assert_eq!(scan.packs.len(), 1);
+        let p = &scan.packs[0];
+        assert_eq!(p.name, BUNDLED_PACK_NAME);
+        assert_eq!(p.family, "slooper-edo-24edo-standard");
+        assert_eq!(p.edo_hint, Some(BUNDLED_PACK_EDO));
+        assert_eq!(
+            p.glyphs.get(&50).map(String::as_str),
+            Some("\u{e282}"),
+            "half-sharp (quarter-tone sharp) at +50"
+        );
+        assert_eq!(
+            p.glyphs.get(&-50).map(String::as_str),
+            Some("\u{e280}"),
+            "half-flat (reversed flat) at -50"
+        );
+        assert_eq!(p.font_bytes, BUNDLED_FONT, "bytes ride the registry");
+        // The stamped manifest is parse-clean (the stamp is a comment).
+        let t = std::fs::read_to_string(root.join(BUNDLED_PACK_NAME).join(PACK_MANIFEST)).unwrap();
+        let mut hint = None;
+        let mut glyphs = BTreeMap::new();
+        let mut notes = Vec::new();
+        parse_pack_manifest(&t, &mut hint, &mut glyphs, &mut notes);
+        assert!(notes.is_empty(), "manifest notes: {notes:?}");
+        assert_eq!(hint, Some(24));
+        assert_eq!(glyphs.len(), 2);
+        // License text ships with the pack (the packaging precedent).
+        assert!(root
+            .join(BUNDLED_PACK_NAME)
+            .join(BUNDLED_LICENSE_NAME)
+            .is_file());
+        // The decision record's cmap verification, PINNED: the embedded
+        // font's own charmap carries exactly the two mapped codepoints
+        // (skrifa — the same crate family the loader gate uses).
+        let fr = skrifa::FontRef::from_index(BUNDLED_FONT, 0).expect("valid font");
+        let cm = skrifa::charmap::Charmap::new(&fr);
+        let g_sharp = cm.map(0xE282u32).expect("U+E282 in the subset cmap");
+        let g_flat = cm.map(0xE280u32).expect("U+E280 in the subset cmap");
+        assert_ne!(g_sharp, g_flat, "distinct glyphs");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn v336_bundled_seed_never_overwrites_user_pack() {
+        // AC: a user's OWN pack under the bundled name (no stamp) survives
+        // byte-identical — the seed law never writes into it.
+        let root = v336_sandbox("user");
+        let dir = root.join(BUNDLED_PACK_NAME);
+        std::fs::create_dir_all(&dir).unwrap();
+        let user_manifest = "edo = 24\nglyph = 50 \u{3A6}\n".as_bytes().to_vec();
+        std::fs::write(dir.join("my-font.ttf"), v172_real_font()).unwrap();
+        std::fs::write(dir.join(PACK_MANIFEST), &user_manifest).unwrap();
+        seed_bundled_pack_at(&root);
+        seed_bundled_pack_at(&root); // idempotent, still theirs
+        assert_eq!(
+            std::fs::read(dir.join(PACK_MANIFEST)).unwrap(),
+            user_manifest,
+            "the user's manifest is untouched"
+        );
+        assert!(
+            !dir.join(BUNDLED_FONT_NAME).exists(),
+            "no bundled font dropped in"
+        );
+        assert!(
+            !dir.join(BUNDLED_LICENSE_NAME).exists(),
+            "no license dropped in"
+        );
+        // Their pack still scans as theirs.
+        let scan = scan_packs_at(&root);
+        assert_eq!(scan.packs.len(), 1);
+        assert_eq!(
+            scan.packs[0].glyphs.get(&50).map(String::as_str),
+            Some("\u{3A6}")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn v336_bundled_seed_refreshes_stamped_copy() {
+        // Our stamped copy with corrupted bytes refreshes to the embedded
+        // content (the seed_api staleness law); a re-seed changes nothing.
+        let root = v336_sandbox("refresh");
+        seed_bundled_pack_at(&root);
+        let dir = root.join(BUNDLED_PACK_NAME);
+        let mut bytes = BUNDLED_FONT.to_vec();
+        bytes[100] ^= 0xFF;
+        std::fs::write(dir.join(BUNDLED_FONT_NAME), &bytes).unwrap();
+        // A user edit of a STAMPED manifest is refreshed too (stamped =
+        // ours) — the edit KEEPS the stamp line (that is the seeder's
+        // rule; a stamp-less manifest is the user's and never touched,
+        // pinned by v336_bundled_seed_never_overwrites_user_pack).
+        let stamped = std::fs::read_to_string(dir.join(PACK_MANIFEST)).unwrap();
+        std::fs::write(dir.join(PACK_MANIFEST), format!("tampered\n{stamped}")).unwrap();
+        seed_bundled_pack_at(&root);
+        assert_eq!(
+            std::fs::read(dir.join(BUNDLED_FONT_NAME)).unwrap(),
+            BUNDLED_FONT,
+            "font refreshed"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(PACK_MANIFEST)).unwrap(),
+            BUNDLED_MANIFEST.as_bytes(),
+            "manifest refreshed"
+        );
+        seed_bundled_pack_at(&root); // steady state
+        assert_eq!(std::fs::read(dir.join(BUNDLED_FONT_NAME)).unwrap(), BUNDLED_FONT);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn v336_default_binding_law() {
+        // The bundled pack is 24-EDO's default ONLY while the user made no
+        // explicit choice: absent key + pack in the registry -> insert;
+        // "" (PACK_UNBOUND) and any other name -> never overwritten; no
+        // default is invented when the pack is not loadable; only 24.
+        let _g = PackGuard::new();
+        set_packs(vec![]);
+        let mut m = BTreeMap::new();
+        ensure_bundled_default(&mut m);
+        assert!(m.is_empty(), "absent pack -> no default invented");
+        set_packs(vec![v172_pack(BUNDLED_PACK_NAME, &[(50, "\u{e282}")], Some(24))]);
+        assert!(has_pack(BUNDLED_PACK_NAME));
+        ensure_bundled_default(&mut m);
+        assert_eq!(m.get(&24).map(String::as_str), Some(BUNDLED_PACK_NAME));
+        m.insert(24, PACK_UNBOUND.to_owned());
+        ensure_bundled_default(&mut m);
+        assert_eq!(m.get(&24).map(String::as_str), Some(""), "explicit unbind sticks");
+        m.insert(24, "my-pack".to_owned());
+        ensure_bundled_default(&mut m);
+        assert_eq!(m.get(&24).map(String::as_str), Some("my-pack"), "user choice sticks");
+        let mut m2 = BTreeMap::new();
+        ensure_bundled_default(&mut m2);
+        assert_eq!(m2.len(), 1, "only 24 defaults");
+    }
+
+    #[test]
+    fn v336_bundled_24edo_glyph_law() {
+        // The bundled glyph map through the label home: EVERY 24-EDO
+        // intermediate at four roots paints the Glyph part (lower-anchor
+        // base + U+E282); anchors stay free; 12-EDO never decorates. The
+        // exhaustive sweep doubles as the tie-law proof for the map: no
+        // 24-EDO row ever carries a -50 residual (the v166 lower-row law),
+        // so -50 stays the half-flat convention for other bindings.
+        let _g = PackGuard::new();
+        set_packs(vec![PackInfo {
+            name: BUNDLED_PACK_NAME.to_owned(),
+            family: pack_family_name(BUNDLED_PACK_NAME),
+            edo_hint: Some(24),
+            glyphs: [
+                (50i64, "\u{e282}".to_string()),
+                (-50, "\u{e280}".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            font_bytes: vec![7; 64],
+        }]);
+        set_pack_bindings([(24u32, BUNDLED_PACK_NAME.to_owned())].into_iter().collect());
+        for &root in &[0u8, 60, 69, 127] {
+            for k in 0u8..=127 {
+                let l = label(24, root, k);
+                if l.anchor {
+                    assert!(l.pack.is_none(), "anchor k={k} root={root}");
+                } else {
+                    // Intermediates read "<lower anchor>+50c" (v166 law) —
+                    // strip the suffix to get the composed base.
+                    let base = l.text.strip_suffix("+50c").expect("tie law: +50c suffix");
+                    assert_eq!(
+                        l.pack,
+                        Some(PackPart::Glyph {
+                            base: base.to_owned(),
+                            glyph: "\u{e282}".to_owned(),
+                            family: "slooper-edo-24edo-standard".to_owned(),
+                        }),
+                        "intermediate k={k} root={root}: {:?}",
+                        l.text
+                    );
+                }
+            }
+        }
+        // 12-EDO: all anchors, nothing decorated even with the pack bound.
+        for k in 0..=127u8 {
+            assert!(label(12, 60, k).pack.is_none(), "N=12 k={k}");
+        }
     }
 }

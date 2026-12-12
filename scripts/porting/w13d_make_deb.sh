@@ -47,8 +47,10 @@ mkdir -p "$ROOT/DEBIAN"
 # under /usr/share/doc/<pkg>/.
 cp -a "$PKG/usr" "$ROOT/usr"
 mkdir -p "$ROOT/usr/share/doc/slooper"
+# v336 (t_76bb6854): the bundled 24-EDO font subset (Bravura, OFL-1.1) —
+# its full license text rides under the doc dir like the others.
 cp -a "$PKG/LICENSE" "$PKG/LICENSE-GPL-2.0.txt" "$PKG/THIRD-PARTY-NOTICES.md" \
-  "$ROOT/usr/share/doc/slooper/"
+  "$PKG/LICENSE-OFL-EdoAccidentals.txt" "$ROOT/usr/share/doc/slooper/"
 
 cat > "$ROOT/DEBIAN/control" <<EOF
 Package: slooper
