@@ -8490,13 +8490,12 @@ impl App {
             }
             out.sort();
             let id = self.assets.len() as u32;
-            self.assets.push(Asset::midi(
-                id,
-                name,
-                std::path::PathBuf::new(),
-                Arc::new(out),
-                true,
-            ));
+            // v339: the selection merge is a project render — the flag
+            // keeps its row even after a save-in-place clears dirty.
+            self.assets.push(
+                Asset::midi(id, name, std::path::PathBuf::new(), Arc::new(out), true)
+                    .mark_project(),
+            );
         } else {
             // Audio: sum the laid-out slices, clip gain + fades baked in
             // (exact same windows/fade law the mix render uses).
@@ -8529,13 +8528,17 @@ impl App {
                 }
             }
             let id = self.assets.len() as u32;
-            self.assets.push(Asset::audio(
-                id,
-                name,
-                std::path::PathBuf::new(),
-                Arc::from(buf.into_boxed_slice()),
-                true,
-            ));
+            // v339: the selection merge is a project render (see above).
+            self.assets.push(
+                Asset::audio(
+                    id,
+                    name,
+                    std::path::PathBuf::new(),
+                    Arc::from(buf.into_boxed_slice()),
+                    true,
+                )
+                .mark_project(),
+            );
         }
         // Replace the selection with the one merged clip.
         for (t, k, c) in ids.iter().rev() {
@@ -11552,13 +11555,11 @@ impl App {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.assets.push(Asset::automation_asset(
-            id,
-            name.clone(),
-            path,
-            Arc::new(auto),
-            false,
-        ));
+        // v339: the automation take bounce is project-owned.
+        self.assets.push(
+            Asset::automation_asset(id, name.clone(), path, Arc::new(auto), false)
+                .mark_project(),
+        );
         self.last_auto_asset = Some(id); // v34 R1
         let pos = snap_start(start, self.snap_unit());
         let lane = self.arr.place_auto(
@@ -15032,13 +15033,18 @@ impl App {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.assets.push(Asset::automation_asset(
-            id,
-            name.clone(),
-            path,
-            std::sync::Arc::new(auto.clone()),
-            false,
-        ));
+        // v339: a NEW automation asset is project-owned (v293 extraction —
+        // the MCP write rides the same home).
+        self.assets.push(
+            Asset::automation_asset(
+                id,
+                name.clone(),
+                path,
+                std::sync::Arc::new(auto.clone()),
+                false,
+            )
+            .mark_project(),
+        );
         self.last_auto_asset = Some(id); // v34 R1: newest curve = overwrite fallback
         let pos = at.unwrap_or_else(|| snap_start(self.backend.engine.pos(), self.snap_unit()));
         let lane = self
@@ -15321,8 +15327,10 @@ impl App {
             .unwrap_or_default();
         let pat = Arc::new(pat);
         let len = pat.len_samples(self.sample_rate.max(1));
-        self.assets
-            .push(Asset::midi(id, name.clone(), path, pat, false));
+        // v339: the take/bounce render is project-owned (one home: the flag).
+        self.assets.push(
+            Asset::midi(id, name.clone(), path, pat, false).mark_project(),
+        );
         let pos = snap_start(start, self.snap_unit());
         let lane = self.arr.place_auto(t, Clip::new(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
         // Re-scan so the rack shows the new file instantly.
@@ -19523,8 +19531,10 @@ impl App {
             .unwrap_or_default();
         let pat = Arc::new(pat.clone());
         let len = pat.len_samples(self.sample_rate.max(1));
-        self.assets
-            .push(Asset::midi(id, name.clone(), path, pat, false));
+        // v339: the take/bounce render is project-owned (one home: the flag).
+        self.assets.push(
+            Asset::midi(id, name.clone(), path, pat, false).mark_project(),
+        );
         let pos = snap_start(self.backend.engine.pos(), self.snap_unit());
         let track = track.min(self.n_tracks - 1);
         let lane = self.arr.place_auto(
@@ -20109,6 +20119,7 @@ impl App {
             dirty: false,
             pattern: Some(std::sync::Arc::new(crate::midipat::Pattern::new(120))),
             automation: None,
+            project: false,
         });
         self.assets.len() - 1
     }
@@ -22999,7 +23010,11 @@ impl App {
         }
         let id = self.assets.len() as u32;
         let len = data.len() as u64;
-        self.assets.push(Asset::audio(id, name, path, data, dirty));
+        // v339 (card t_5aa12cff): a committed take is a FIRST-CLASS
+        // project asset — the rack poll absorbing its file can never
+        // un-pin it (the "project assets empty themselves" bug).
+        self.assets
+            .push(Asset::audio(id, name, path, data, dirty).mark_project());
         self.sel_asset = Some(id as usize);
         // v201: placement honors the ghost. Without the grid opt-in the
         // clip lands EXACTLY where the ghost painted (snap governs drags,
@@ -23087,8 +23102,9 @@ impl App {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or(base);
-            self.assets
-                .push(Asset::midi(id, name.clone(), path, Arc::new(merged), false));
+            self.assets.push(
+                Asset::midi(id, name.clone(), path, Arc::new(merged), false).mark_project(),
+            );
             self.sel_asset = Some(id as usize);
             self.rack_reindex_after_write(Some(0));
             self.push_project();
@@ -23134,8 +23150,9 @@ impl App {
                 }
             }
             let id = self.assets.len() as u32;
-            self.assets
-                .push(Asset::audio(id, name.clone(), path, mixed, dirty));
+            self.assets.push(
+                Asset::audio(id, name.clone(), path, mixed, dirty).mark_project(),
+            );
             self.sel_asset = Some(id as usize);
             self.rack_reindex_after_write(Some(0));
             self.push_project();
@@ -23460,6 +23477,11 @@ impl App {
                 .map(|a| ProjAsset {
                     name: a.name.clone(),
                     file: a.path.to_string_lossy().into_owned(),
+                    // v339: membership travels with the project — the
+                    // pinned section survives save+load instead of being
+                    // re-inferred (which dropped every take the rack poll
+                    // had absorbed).
+                    project: a.project,
                 })
                 .collect(),
             track_synths: self.track_synth.clone(),
@@ -23716,13 +23738,17 @@ impl App {
                     .and_then(|s| crate::automation::Automation::from_json(&s))
                 {
                     Ok(auto) => {
-                        assets.push(Asset::automation_asset(
+                        let mut na = Asset::automation_asset(
                             i as u32,
                             pa.name.clone(),
                             fp,
                             Arc::new(auto),
                             false,
-                        ));
+                        );
+                        // v339: restore first-class membership (the one
+                        // legitimate non-birth writer — save side mirrors).
+                        na.project = pa.project;
+                        assets.push(na);
                         continue;
                     }
                     Err(_) => missing += 1,
@@ -23733,13 +23759,15 @@ impl App {
                 let fp = found.unwrap_or_default();
                 match Pattern::load_mid(&fp) {
                     Ok(pat) => {
-                        assets.push(Asset::midi(
+                        let mut na = Asset::midi(
                             i as u32,
                             pa.name.clone(),
                             fp,
                             Arc::new(pat),
                             false,
-                        ));
+                        );
+                        na.project = pa.project; // v339 restore
+                        assets.push(na);
                         continue;
                     }
                     Err(_) => missing += 1,
@@ -23749,24 +23777,34 @@ impl App {
                     .as_ref()
                     .and_then(|p| crate::audio_io::decode_to_mono(p, sr).ok())
                 {
-                    Some(v) => assets.push(Asset::audio(
-                        i as u32,
-                        pa.name.clone(),
-                        found.unwrap_or_default(),
-                        Arc::from(v),
-                        false,
-                    )),
+                    Some(v) => {
+                        let mut na = Asset::audio(
+                            i as u32,
+                            pa.name.clone(),
+                            found.unwrap_or_default(),
+                            Arc::from(v),
+                            false,
+                        );
+                        na.project = pa.project; // v339 restore
+                        assets.push(na);
+                    }
                     None => {
                         missing += 1;
                         // Keep the id space intact: missing audio becomes a
                         // silent placeholder (its clips simply play nothing).
-                        assets.push(Asset::audio(
+                        // v339: membership survives the missing file — a
+                        // project take whose wav left disk still belongs to
+                        // the project (the pre-v339 empty path rode the
+                        // `!in_set` term; the flag keeps that contract).
+                        let mut na = Asset::audio(
                             i as u32,
                             pa.name.clone(),
                             PathBuf::new(),
                             Arc::from(vec![]),
                             false,
-                        ));
+                        );
+                        na.project = pa.project;
+                        assets.push(na);
                     }
                 }
             }
@@ -32940,13 +32978,23 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
         #[cfg(test)]
         RACK_SET_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    // a DIRTY asset is always project-pinned even when its path lives in a
-    // rack file (the pre-v225 `&& !a.dirty` term, same semantics).
+    // v339 (card t_5aa12cff): FIRST-CLASS membership — `a.project` is the
+    // committed take/bounce/merge's permanent home (set at birth via
+    // mark_project, restored at load, gone only with an explicit remove).
+    // The two INFERRED terms stay exactly as they were: a DIRTY asset is
+    // always project-pinned even when its path lives in a rack file (the
+    // pre-v225 `&& !a.dirty` term), and an asset whose path left the rack
+    // (folder removed / file renamed away) stays listed. Pre-v339 the
+    // filter was ONLY those two terms, so the v286 fingerprint poll —
+    // which absorbs a committed take's file into the rack set ~2 s after
+    // it lands — silently un-pinned every take: the user's "project
+    // assets empty themselves" report. ADDITIVE only: nothing the old
+    // formula pinned is unpinned; the flag just adds the takes back.
     let extra: Vec<(usize, String, bool, u8)> = app
         .assets
         .iter()
         .enumerate()
-        .filter(|(_, a)| a.dirty || !app.rack_path_set.contains(&a.path))
+        .filter(|(_, a)| a.project || a.dirty || !app.rack_path_set.contains(&a.path))
         .map(|(k, a)| {
             (
                 k,
@@ -61065,6 +61113,7 @@ mod tests {
             dirty: false,
             pattern: None,
             automation: Some(std::sync::Arc::new(auto)),
+            project: false,
         });
         app.arr
             .insert(0, 0, crate::arrange::Clip::new(idx as u32, 0));
@@ -97401,6 +97450,9 @@ mod tests {
     /// AC1 semantics matrix (identical to the pre-v225 formula): a non-dirty
     /// asset whose path IS a rack file is not project-pinned; the SAME asset
     /// dirty IS; an outside-path asset is; the count header tracks all three.
+    /// v339 (card t_5aa12cff) adds the FOURTH term: the first-class project
+    /// flag pins a clean rack-resident asset forever — the committed-take
+    /// contract the inferred formula could not keep.
     #[test]
     fn v225_pinned_semantics_matrix() {
         let (mut app, ctx, base, lib) = v225_rig("v225matrix");
@@ -97432,6 +97484,18 @@ mod tests {
             1,
             "clearing dirty re-excludes the rack-resident asset"
         );
+        // v339 (card t_5aa12cff): the FIRST-CLASS membership term — a clean
+        // rack-resident asset flagged project stays pinned forever (the
+        // committed-take contract); clearing the flag hands it back to the
+        // rack's inference.
+        app.assets[kp].project = true;
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (2)", true).len(),
+            1,
+            "the project flag pins a clean rack-resident asset"
+        );
+        app.assets[kp].project = false;
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -97679,6 +97743,318 @@ mod tests {
         // v286: the MCP seams (import + list) ride the async lane too.
         assert_eq!(mcp.matches(concat!("app.rack_resca", "n(")).count(), 0);
         assert_eq!(mcp.matches(concat!("rack_index_start", "(")).count(), 2);
+    }
+
+    // ================= v339 (card t_5aa12cff) =================
+    // The pinned "project assets" section must NEVER empty itself: a
+    // committed take/bounce/merge is a FIRST-CLASS project asset
+    // (`Asset::project`) — no rack rescan and no v286 fingerprint poll
+    // may drop it. Pre-v339 the section inferred membership from `dirty`
+    // + rack absence, so the poll un-pinned every committed take ~2 s
+    // after it landed ("project assets empty themselves"). These pins
+    // lock the contract end to end.
+
+    /// v339 rig: a real rack folder + a real sample rate so
+    /// `take_pipeline` exports the take's wav for real.
+    fn v339_rig(tag: &str) -> (App, egui::Context, std::path::PathBuf, std::path::PathBuf) {
+        let mut app = headless_app(tag);
+        let base = std::env::temp_dir().join(format!("sp-uity-{tag}"));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("v339lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        v28_wav(&lib, "pad.wav");
+        v28_wav(&lib, "ring.wav");
+        app.rack[0].path = lib.display().to_string();
+        app.rack_rescan(0);
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        (app, ctx, base, lib)
+    }
+
+    /// Record a take through the live pump's own event seam (the exact
+    /// call `handle_evt` routes into `take_pipeline`).
+    fn v339_record_take(app: &mut App) -> usize {
+        app.handle_evt(crate::audio::Evt::Take {
+            track: 0,
+            at: 0,
+            data: Arc::from(vec![0.25f32; 480]),
+            preview: false,
+            device: None,
+        });
+        app.assets.len() - 1
+    }
+
+    /// Settle the rig's seed fingerprint jobs BEFORE planting anything
+    /// (v286 law, see the v225 scan-button pin): a worker whose baseline
+    /// walk lands after the plant would index the file before the pin's
+    /// first assert and mask the regression.
+    fn v339_settle(app: &mut App, ctx: &egui::Context) {
+        assert!(
+            v316_pump_until(app, ctx, 10, |a| a.rack_index_jobs.is_empty()),
+            "the rig's seed index jobs must settle before the plant"
+        );
+    }
+
+    /// AC1 (the core regression): a take recorded into a folder that IS in
+    /// the rack stays listed — through the async fingerprint-poll cycle
+    /// (the user's actual trigger) AND the sync rescan home.
+    #[test]
+    fn v339_recorded_take_survives_rack_absorption() {
+        let (mut app, ctx, base, lib) = v339_rig("v339absorb");
+        frame(&mut app, &ctx, vec![]);
+        v339_settle(&mut app, &ctx);
+        let k = v339_record_take(&mut app);
+        let path = app.assets[k].path.clone();
+        assert!(path.starts_with(&lib), "the take landed inside the rack folder");
+        assert!(path.exists(), "the wav is on disk");
+        assert!(!app.assets[k].dirty, "a committed take is clean");
+        assert!(
+            app.assets[k].project,
+            "a committed take is a first-class project asset"
+        );
+        assert!(
+            !app.rack_path_set.contains(&path),
+            "precondition: the rack set has not absorbed the take yet"
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "the fresh take paints in the section"
+        );
+        // Cycle 1 — the ASYNC fingerprint-poll lane (the v286 live tick):
+        // past the 2 s gate, the worker walks, the verdict changes, the
+        // scan lands and absorbs the file. Bounded pump, never a sleep.
+        let absorbed = v316_pump_until(&mut app, &ctx, 10, |a| {
+            a.rack_index_jobs.is_empty() && a.rack_path_set.contains(&path)
+        });
+        assert!(
+            absorbed,
+            "the fingerprint poll must absorb the take's file (bounded pump)"
+        );
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "the row SURVIVES the rack's absorption (async poll cycle) — \
+             pre-v339 this is exactly where the section went empty"
+        );
+        // Cycle 2 — the SYNC rescan home (a second, idempotent absorption).
+        app.rack_rescan(0);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.rack_path_set.contains(&path),
+            "the rescan keeps the file in the rack set"
+        );
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "the row survives the sync rescan cycle too"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC2 ("all current instances"): a second take of the same device/track
+    /// is its own row (the v205 unique-name convention) — both survive the
+    /// rescan that absorbs them.
+    #[test]
+    fn v339_second_take_own_row() {
+        let (mut app, ctx, base, _lib) = v339_rig("v339second");
+        frame(&mut app, &ctx, vec![]);
+        v339_settle(&mut app, &ctx);
+        let k1 = v339_record_take(&mut app);
+        let k2 = v339_record_take(&mut app);
+        let n1 = app.assets[k1].name.clone();
+        let n2 = app.assets[k2].name.clone();
+        assert_eq!(
+            n2,
+            format!("{n1}-2"),
+            "the second take takes the v205 unique name"
+        );
+        assert!(
+            app.assets[k1].project && app.assets[k2].project,
+            "both takes are project assets"
+        );
+        app.rack_rescan(0);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (2)", true).len(),
+            1,
+            "both takes listed after the rescan absorbed them"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC3 (renders + explicit remove): a piano-roll bounce and an asset
+    /// merge are project renders — their rows survive the rescan; the
+    /// explicit project-side remove still removes row AND file.
+    #[test]
+    fn v339_bounces_and_merges_keep_rows() {
+        let (mut app, ctx, base, lib) = v339_rig("v339bounce");
+        frame(&mut app, &ctx, vec![]);
+        v339_settle(&mut app, &ctx);
+        // Piano-roll bounce (render commit).
+        let mut pat = crate::midipat::Pattern::new(120);
+        app.save_piano_roll(&mut pat, 0);
+        let kb = app.assets.len() - 1;
+        assert!(
+            app.assets[kb].project,
+            "the piano-roll bounce is a project asset"
+        );
+        // Asset merge (render commit): two library files mixed into a new
+        // one written into record_dir like a take.
+        let k1 = app.ensure_asset(&lib.join("pad.wav")).unwrap();
+        let k2 = app.ensure_asset(&lib.join("ring.wav")).unwrap();
+        app.sel_asset = Some(k1);
+        app.merge_assets(k2);
+        let km = app.assets.len() - 1;
+        let nm = app.assets[km].name.clone();
+        let pm = app.assets[km].path.clone();
+        assert!(app.assets[km].project, "the merge result is a project asset");
+        assert!(!app.assets[km].dirty, "the merge exported cleanly");
+        // The rescan absorbs both renders — the rows must stay.
+        app.rack_rescan(0);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.rack_path_set.contains(&pm),
+            "the merge's file was absorbed into the rack set"
+        );
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (2)", true).len(),
+            1,
+            "both render rows survive the rescan"
+        );
+        // The explicit project-side remove still removes (row + file).
+        let pd = pm.to_string_lossy().into_owned();
+        app.request_rack_delete(&pd);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.pending_confirm.is_some(),
+            "the standard confirmation seam opens"
+        );
+        let yes = v170_click_target(&mut app, &ctx, "Delete");
+        click_pt(&mut app, &ctx, yes);
+        assert!(!pm.exists(), "the Yes verdict unlinks the merge's file");
+        assert!(
+            !app.assets.iter().any(|a| a.path == pm),
+            "the asset left the table"
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_centers(&mut app, &ctx, &nm, true).is_empty(),
+            "the removed row is gone"
+        );
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "only the bounce row remains"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC4 (never empties on its own): the row survives (a) a rescan with
+    /// the file present, (b) a rescan after the file was deleted outside
+    /// the app, (c) the rack folder moving away. Only an explicit remove
+    /// drops the row (t_f8d94d5c's law).
+    #[test]
+    fn v339_rescan_never_empties_section() {
+        let (mut app, ctx, base, _lib) = v339_rig("v339gone");
+        frame(&mut app, &ctx, vec![]);
+        v339_settle(&mut app, &ctx);
+        let k = v339_record_take(&mut app);
+        let path = app.assets[k].path.clone();
+        // (a) file present + rescan: absorbed into the set, row stays.
+        app.rack_rescan(0);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.rack_path_set.contains(&path),
+            "the rescan absorbed the file"
+        );
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "(a) the row survives the file-present rescan"
+        );
+        // (b) the user deletes the wav OUTSIDE the app — the section never
+        // auto-removes.
+        std::fs::remove_file(&path).unwrap();
+        app.rack_rescan(0);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !app.rack_path_set.contains(&path),
+            "the rescan dropped the dead file from the rack set"
+        );
+        assert_eq!(
+            app.assets.len(),
+            k + 1,
+            "the asset table never shrank on its own"
+        );
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "(b) the row survives the file's death"
+        );
+        // (c) the rack folder moves away: the set no longer holds the path.
+        app.rack[0].path = base.join("moved-away").display().to_string();
+        app.rack_mark_changed();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "project assets (1)", true).len(),
+            1,
+            "(c) the row survives the folder's departure"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// AC5 (save/load): membership is recorded in the project file and
+    /// restored by apply_load — a loaded take whose file IS a rack file in
+    /// the new app stays listed (the pre-v339 load path rebuilt everything
+    /// clean, dropping every take instantly).
+    #[test]
+    fn v339_project_flag_persists_save_load() {
+        let (mut app, ctx, base, lib) = v339_rig("v339persist");
+        frame(&mut app, &ctx, vec![]);
+        v339_settle(&mut app, &ctx);
+        let k = v339_record_take(&mut app);
+        let name = app.assets[k].name.clone();
+        // The real save seam (build_project + file write, v197 pattern).
+        let pr = app.build_project("v339p".into());
+        assert!(
+            pr.assets.iter().any(|a| a.name == name && a.project),
+            "the save recorded the membership"
+        );
+        let pth = crate::project::project_path(&base, "v339p");
+        crate::project::save(&pth, &pr).expect("project save");
+        drop(app);
+        let pr2 = crate::project::load(&pth).expect("project load");
+        // A second app whose rack CONTAINS the take's folder — the exact
+        // world that dropped loaded takes pre-v339.
+        let (mut app2, ctx2, base2, _lib2) = v339_rig("v339persist2");
+        app2.rack[0].path = lib.display().to_string();
+        app2.rack_rescan(0);
+        app2.apply_load(&base, &pr2, &LoadSel::all());
+        app2.sample_rate = 48_000;
+        frame(&mut app2, &ctx2, vec![]);
+        let lk = app2
+            .assets
+            .iter()
+            .position(|a| a.name == name)
+            .expect("the take loaded");
+        assert!(
+            app2.assets[lk].project,
+            "membership restored by apply_load"
+        );
+        assert!(
+            app2.rack_path_set.contains(&app2.assets[lk].path),
+            "the loaded file is a rack file in this app (the old drop condition)"
+        );
+        frame(&mut app2, &ctx2, vec![]);
+        assert_eq!(
+            galley_centers(&mut app2, &ctx2, "project assets (1)", true).len(),
+            1,
+            "the loaded take stays listed (header count — unambiguous)"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
     }
 
     /// v316 (card t_f19e15eb): pump frames until `done` holds, bounded by
