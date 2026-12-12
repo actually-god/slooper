@@ -1648,3 +1648,154 @@ fn v338_analog_frame_budget() {
         "analog overlay pass {ms:.3} ms/frame exceeds the {FRAME_BUDGET_MS} ms budget at max load (64 tracks)"
     );
 }
+
+// ── v355 (card t_f92e1cc9): row 22's guard is the wired contract — the
+// app's overlay pass rides `paint_guarded`, so a panic inside the pass
+// degrades the frame instead of aborting it. This pin proves the
+// contract at the pass level; the real-frame degrade/recover pin lives
+// in ui.rs (v355_injected_panic_degrades_pass_app_keeps_painting). ────
+
+/// The guard contract, unit level: under an injected panic
+/// `paint_guarded` returns the stated degrade stats (drawn=0,
+/// first_diag set) instead of unwinding; the bare `paint` PANICS under
+/// the same injection (the negative control — the injection is real,
+/// not vacuous); the flag is one-shot (the next pass is clean).
+#[test]
+fn v355_paint_guarded_catches_injected_panic() {
+    let ctx = Context::default();
+    let doc = overlay::OverlayDoc {
+        elements: vec![],
+        needs_vm: false,
+    };
+    let vm = overlay::OverlayVm::default();
+    let geom = overlay::AnchorGeom {
+        column: &[],
+        head: &[],
+        fader: &[],
+        gain: &[],
+        pan: &[],
+        strip: &[],
+        master_meter: egui::Rect::NOTHING,
+        master_fader: egui::Rect::NOTHING,
+        params: &[],
+    };
+    let frame = overlay::OverlayFrame {
+        ctx: &ctx,
+        doc: &doc,
+        vm: &vm,
+        geom,
+        labels: None,
+        protected: &[],
+    };
+
+    // Clean pass: no diag, nothing drawn (the empty doc draws nothing).
+    let clean = overlay::paint_guarded(&frame);
+    assert_eq!(clean.drawn, 0);
+    assert!(
+        clean.first_diag.is_none(),
+        "a clean pass states no error: {clean:?}"
+    );
+
+    // Negative control: the injection really panics inside the bare
+    // pass (sabotage-proof: drop the paint_panic_hook call from paint()
+    // and THIS leg fails — the guard can only catch a real panic).
+    crate::theme::inject_panic();
+    let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay::paint(&frame)));
+    assert!(raw.is_err(), "the injected panic must escape bare paint");
+
+    // The guarded pass degrades: stated diag, drawn=0 — the app lives.
+    crate::theme::inject_panic();
+    let stats = overlay::paint_guarded(&frame);
+    assert_eq!(stats.drawn, 0, "the panicking pass draws nothing");
+    assert_eq!(
+        stats.first_diag.as_deref(),
+        Some("internal error painting overlays"),
+        "row 22: the error is stated"
+    );
+
+    // One-shot: the next guarded pass is clean again (no blackout).
+    let after = overlay::paint_guarded(&frame);
+    assert!(after.first_diag.is_none(), "the flag is one-shot: {after:?}");
+}
+
+/// v355 hook cooperation: main.rs's process panic hook aborts on every
+/// panic at panic START — before any unwind — so a `catch_unwind` guard
+/// is unreachable unless the hook stands down for it. The hook consults
+/// `overlay::pass_is_guarded()`. Behavior leg: a recording hook with the
+/// SAME policy sees `true` inside the guarded pass and `false` outside,
+/// and the depth is balanced after the unwind. Source leg: main.rs's
+/// active hook consults the policy BEFORE its abort.
+#[test]
+fn v355_hook_policy_stands_down_only_inside_the_guard() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEEN_GUARDED: AtomicU32 = AtomicU32::new(0);
+    static SEEN_BARE: AtomicU32 = AtomicU32::new(0);
+    SEEN_GUARDED.store(0, Ordering::SeqCst);
+    SEEN_BARE.store(0, Ordering::SeqCst);
+
+    let ctx = Context::default();
+    let doc = overlay::OverlayDoc { elements: vec![], needs_vm: false };
+    let vm = overlay::OverlayVm::default();
+    let frame = overlay::OverlayFrame {
+        ctx: &ctx,
+        doc: &doc,
+        vm: &vm,
+        geom: overlay::AnchorGeom {
+            column: &[],
+            head: &[],
+            fader: &[],
+            gain: &[],
+            pan: &[],
+            strip: &[],
+            master_meter: egui::Rect::NOTHING,
+            master_fader: egui::Rect::NOTHING,
+            params: &[],
+        },
+        labels: None,
+        protected: &[],
+    };
+
+    assert!(!overlay::pass_is_guarded(), "outside the pass: not guarded");
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {
+        // The policy main.rs applies: abort unless guarded. Record it.
+        if overlay::pass_is_guarded() {
+            SEEN_GUARDED.fetch_add(1, Ordering::SeqCst);
+        } else {
+            SEEN_BARE.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    // (1) a panic INSIDE the guarded pass: hook sees guarded=true.
+    crate::theme::inject_panic();
+    let stats = overlay::paint_guarded(&frame);
+    // (2) the same injected panic through the BARE pass (no guard): the
+    // hook sees guarded=false — the abort path stays for everything else.
+    crate::theme::inject_panic();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay::paint(&frame)));
+    std::panic::set_hook(prev);
+
+    assert_eq!(
+        stats.first_diag.as_deref(),
+        Some("internal error painting overlays")
+    );
+    assert_eq!(SEEN_GUARDED.load(Ordering::SeqCst), 1, "hook stood down inside the guard");
+    assert_eq!(SEEN_BARE.load(Ordering::SeqCst), 1, "hook keeps aborting outside the guard");
+    assert!(!overlay::pass_is_guarded(), "depth balanced after the unwind");
+
+    // Source leg: main.rs's ACTIVE hook consults the policy before abort.
+    let m = include_str!("../main.rs");
+    let active = |needle: &str| -> Option<usize> {
+        let mut off = 0usize;
+        for line in m.lines() {
+            let t = line.trim_start();
+            if line.contains(needle) && !t.starts_with("//") {
+                return Some(off);
+            }
+            off += line.len() + 1;
+        }
+        None
+    };
+    let i_policy = active(concat!("overlay::pass_is_", "guarded()")).expect("main hook consults the guard policy");
+    let i_abort = active(concat!("std::process::", "abort();")).expect("hook still aborts (v42 rule)");
+    assert!(i_policy < i_abort, "the policy check precedes the abort");
+}

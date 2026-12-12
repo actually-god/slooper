@@ -629,6 +629,8 @@ enum Tok {
 
 /// Test-only panic injector (design § 8 item 9: a pin proves the resolver
 /// hook path returns `Err` instead of unwinding into the GUI thread).
+/// v355: `check` takes the context name — the resolver AND the overlay
+/// paint pass (row 22's guard) ride this one-shot seam.
 #[cfg(test)]
 mod panic_hook {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -636,9 +638,9 @@ mod panic_hook {
     pub(crate) fn inject() {
         NEXT.store(true, Ordering::SeqCst);
     }
-    pub(crate) fn check() {
+    pub(crate) fn check(what: &str) {
         if NEXT.swap(false, Ordering::SeqCst) {
-            panic!("injected resolver panic");
+            panic!("injected {what} panic");
         }
     }
 }
@@ -651,7 +653,7 @@ fn resolver_panic_hook() {}
 
 #[cfg(test)]
 fn resolver_panic_hook() {
-    panic_hook::check();
+    panic_hook::check("resolver");
 }
 
 fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>> {
