@@ -1577,7 +1577,9 @@ distro's image and memcheck, not with ASan on a different host.
   libm.so.6 — the FIRST failure is in libm, not libc) — the matrix
   genuinely bites on build-distro drift. fedora:40 (EOL since May 2026)
   STILL installs from live dnf mirrors — image stays usable for now; if it
-  rots, bump to fedora:41+ in IMAGES (fedora is not the floor tier, the
+  rots, bump to fedora:41+ in IMAGES [DONE v346 2026-12-12: release.yml rpm job + w13b IMAGES
+  now fedora:45; w14_make_rpm.sh gained `%global debug_package %{nil}` because rpm 6
+  aborts on an empty debugsourcefiles.list] (fedora is not the floor tier, the
   floor is the 2.35 tier the ubuntu-22.04 container represents). Parsed
   the verdict wrong on the first run (asserted the JSON line ENDS in `}`;
   it is an ARRAY ending `}]` — the FAIL diag printed a perfectly good

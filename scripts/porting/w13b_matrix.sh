@@ -13,7 +13,7 @@
 #
 # usage: w13b_matrix.sh /abs/or/rel/path/to/slooper [image ...]
 #   images default to the W13b set: archlinux:latest debian:12
-#   ubuntu:22.04 fedora:40.  Requires docker; no root on the host needed.
+#   ubuntu:22.04 fedora:45.  Requires docker; no root on the host needed.
 #
 # CI: release.yml runs this against the freshly built exe (release gate).
 set -u
@@ -25,7 +25,7 @@ BIN="$(readlink -f "$BIN")"
 
 IMAGES=("$@")
 if [ ${#IMAGES[@]} -eq 0 ]; then
-  IMAGES=(archlinux:latest debian:12 ubuntu:22.04 fedora:40)
+  IMAGES=(archlinux:latest debian:12 ubuntu:22.04 fedora:45)
 fi
 
 # Runtime packages = the exe's NEEDED set (libX11, libstdc++, libgcc_s,

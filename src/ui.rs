@@ -27322,7 +27322,9 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // View/Window menu exists for exactly this reason).
                     let wresp = ui
                         .button("Windows")
-                        .on_hover_text("Show / hide / re-dock any window; layout actions.");
+                        .on_hover_text(
+                            "Show / hide / re-dock any window; layout actions; dock corner priority.",
+                        );
                     // v47: CloseOnClickOutside, NOT the menu default — the
                     // layout-name box is a TextEdit, and CloseOnClick would
                     // kill the popup the instant it is focused. Action buttons
@@ -29344,6 +29346,20 @@ fn snap_zone(vp: egui::Rect, pt: egui::Pos2) -> Option<i16> {
     }
 }
 
+/// v344 (DOCK-CORNERS discoverability, card t_fee57d58): the corner
+/// vocabulary in ONE home (bridge-kit law 6). v299 kept the meeting-edge
+/// table local to each consumer; the dock corner map (a second consumer
+/// of the SAME words) made the duplication a drift smell, so the tables
+/// live here. The v299 source-shape pin that pinned the table inside
+/// `corner_toggle` was retargeted to this home in the same commit
+/// (mirror rule, doctrine law 10).
+const CORNER_MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
+const CORNER_EDGE_NAME: [&str; 4] = ["left", "right", "bottom", "top"];
+const CORNER_TAG: [&str; 4] = ["TL", "TR", "BL", "BR"];
+/// One-letter owner tag for the corner map chips: the map labels each
+/// corner with WHO wins it; single letters stay inside the bundled fonts.
+const CORNER_INITIAL: [&str; 4] = ["L", "R", "B", "T"];
+
 /// v299 (DOCK-CORNERS): the order `side_frames` reserves the four dock
 /// edges in, derived from `SideWins::corners`. An edge reserved EARLIER
 /// spans its band FULL LENGTH and therefore owns the corners where it
@@ -29364,8 +29380,7 @@ fn snap_zone(vp: egui::Rect, pt: egui::Pos2) -> Option<i16> {
 fn dock_reserve_order(app: &App) -> [i16; 4] {
     // The edges meeting at each corner: TL=(L,T) TR=(R,T) BL=(L,B)
     // BR=(R,B). Edge ids as everywhere in the dock model: 0 left,
-    // 1 right, 2 bottom, 3 top.
-    const MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
+    // 1 right, 2 bottom, 3 top. (Table: CORNER_MEET, one home.)
     // Is there a reservation chain x -> ... -> y in `edges`?
     let reaches = |edges: &[(i16, i16)], x: i16, y: i16| -> bool {
         let mut stack = vec![x];
@@ -29387,7 +29402,7 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
         false
     };
     let mut edges: Vec<(i16, i16)> = Vec::new();
-    for (corner, &(a, b)) in MEET.iter().enumerate() {
+    for (corner, &(a, b)) in CORNER_MEET.iter().enumerate() {
         // The owner reserves FIRST at this corner (else the other edge).
         let (x, y) = if app.side_wins.corners[corner] == a {
             (a, b)
@@ -29424,9 +29439,8 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
 /// preview, control readout and landing can never disagree (the v243
 /// mirror law, corner half).
 fn corner_owner_at(app: &App, corner: usize) -> i16 {
-    const MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
     let order = dock_reserve_order(app);
-    let (a, b) = MEET[corner];
+    let (a, b) = CORNER_MEET[corner];
     let pa = order.iter().position(|&e| e == a).unwrap_or(usize::MAX);
     let pb = order.iter().position(|&e| e == b).unwrap_or(usize::MAX);
     if pa <= pb {
@@ -29923,10 +29937,8 @@ fn reset_window_layout(app: &mut App) {
 /// idioms, no new chrome.
 fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
     // Edges meeting at each corner: TL=(L,T) TR=(R,T) BL=(L,B) BR=(R,B).
-    const MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
-    const EDGE_NAME: [&str; 4] = ["left", "right", "bottom", "top"];
-    const CORNER_TAG: [&str; 4] = ["TL", "TR", "BL", "BR"];
-    let (a, b) = MEET[corner];
+    // (Tables: CORNER_MEET / CORNER_EDGE_NAME / CORNER_TAG — one home.)
+    let (a, b) = CORNER_MEET[corner];
     let tag = CORNER_TAG[corner];
     // A corrupt/foreign value heals to the first meeting edge (the pick
     // must be one of the two — any other edge would own nothing here).
@@ -29938,15 +29950,18 @@ fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
         // no other edge can ever be offered here.
         for &e in &[a, b] {
             if ui
-                .selectable_label(cur == e, format!("{} strip", EDGE_NAME[e as usize]))
+                .selectable_label(
+                    cur == e,
+                    format!("{} strip", CORNER_EDGE_NAME[e as usize]),
+                )
                 .on_hover_text(format!(
                     "Which strip runs corner-to-corner where the {} and {} \
                      docks meet. Per corner — the side strips win by default. \
                      (A full pinwheel — all four corners owned by the next \
                      edge around — cannot be honoured by nested panels; one \
-                     corner falls back to the side strip.)",
-                    EDGE_NAME[a as usize],
-                    EDGE_NAME[b as usize],
+                     corner falls back to the order-implied owner.)",
+                    CORNER_EDGE_NAME[a as usize],
+                    CORNER_EDGE_NAME[b as usize],
                 ))
                 .clicked()
             {
@@ -29954,11 +29969,80 @@ fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
                 app.save_config();
                 app.status = format!(
                     "dock corner {tag}: {} strip on top",
-                    EDGE_NAME[e as usize]
+                    CORNER_EDGE_NAME[e as usize]
                 );
             }
         }
     });
+}
+
+/// v344 (DOCK-CORNERS discoverability, card t_fee57d58): the corner map —
+/// one chip at each corner of the dock band labelling WHO wins that
+/// corner. The label is the EFFECTIVE owner (`corner_owner_at`, the ONE
+/// home the ghost, the landing and the popup readout share), so the map
+/// can never disagree with the layout; a pinwheel-fallback corner
+/// discloses itself in the hover (the fallback stays honest, never
+/// silent). PAINT + HOVER only: the chip claims NO click (the window
+/// header underneath keeps its drag — pinned), so the dock geometry is
+/// untouched (doctrine law 1). The chip look is the established carry-chip
+/// idiom (fill + 1 px accent ring + small galley on the Foreground layer)
+/// reusing `COL_CARRY_CHIP` — no new color or chrome (laws 6-7). Shown
+/// only where corner priority means something: two or more distinct
+/// edges hold a docked window.
+fn corner_map_pass(ui: &mut egui::Ui, app: &App, band: egui::Rect) {
+    let mut held = [false; 4];
+    for i in 0..win_count(app) {
+        if win_visible(app, i) && is_docked(app, i) && app.dock_rects[i][2] > 8.0 {
+            held[dock_edge(app, i) as usize] = true;
+        }
+    }
+    if held.iter().filter(|h| **h).count() < 2 {
+        return;
+    }
+    let pal = crate::kit::active_palette();
+    let fid = ui.style().text_styles[&egui::TextStyle::Small].clone();
+    let p = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("dock-corner-map"),
+    ));
+    for (c, tag) in CORNER_TAG.iter().enumerate() {
+        let owner = corner_owner_at(app, c);
+        let label = format!("{tag}·{}", CORNER_INITIAL[owner as usize]);
+        let galley = p.layout_no_wrap(label, fid.clone(), pal.accent);
+        let sz = galley.size() + egui::vec2(12.0, 6.0);
+        let min = match c {
+            0 => band.min + egui::vec2(4.0, 4.0),
+            1 => egui::pos2(band.max.x - sz.x - 4.0, band.min.y + 4.0),
+            2 => egui::pos2(band.min.x + 4.0, band.max.y - sz.y - 4.0),
+            _ => egui::pos2(band.max.x - sz.x - 4.0, band.max.y - sz.y - 4.0),
+        };
+        let chip = egui::Rect::from_min_size(min, sz);
+        p.rect_filled(chip, 3.0, COL_CARRY_CHIP);
+        p.rect_stroke(
+            chip,
+            3.0,
+            egui::Stroke::new(1.0, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+        p.galley(chip.min + egui::vec2(6.0, 3.0), galley, pal.accent);
+        // HOVER-only feedback: `Sense::hover` claims no click, so the
+        // header's drag survives under the chip. The tip names the path
+        // to the control and discloses a pinwheel fallback if this
+        // corner's stored pick is NOT what the layout honours.
+        let pick = app.side_wins.corners.get(c).copied().unwrap_or(0);
+        let mut tip = format!(
+            "Dock corner {tag}: the {name} strip runs corner-to-corner here. Set it in the Windows menu, \"dock corners\".",
+            name = CORNER_EDGE_NAME[owner as usize],
+        );
+        if pick != owner {
+            tip.push_str(&format!(
+                " Your pick ({}) is overridden here — a full pinwheel cannot be honoured; one corner falls back.",
+                CORNER_EDGE_NAME[pick as usize],
+            ));
+        }
+        ui.interact(chip, egui::Id::new(("dock-corner-map", c)), egui::Sense::hover())
+            .on_hover_text(tip);
+    }
 }
 
 /// Capture the ENTIRE arrangement — all float rects, dock slots, tab
@@ -31671,6 +31755,9 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
     free_drag_pass(ui, app);
     let carried = app.free_drag.map(|(i, _)| i);
     let n = win_count(app);
+    // v344: the dock band (below the top bar, right of any open side
+    // panel) — the corner map pins its chips to THESE corners.
+    let band = ui.available_rect_before_wrap();
     // v47 R1: tab strips hit-test through `tab_rects`, refreshed every
     // frame the dock draws (cleared first so a stale tab can never steal).
     app.tab_rects.clear();
@@ -31998,6 +32085,9 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             }
         }
     }
+    // v344: the corner map rides the SAME pass — it annotates the dock
+    // geometry this pass just reserved.
+    corner_map_pass(ui, app, band);
 }
 
 /// v29 R7: the automation manager's bindings rack — all MIDI-to-VALUE
@@ -106069,9 +106159,19 @@ mod tests {
             .find("\n}\n")
             .expect("corner_toggle closes at column 0");
         let body = &rest[..end];
-        assert!(
-            body.contains("const MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];"),
-            "the meeting-edge table (TL=L/T TR=R/T BL=L/B BR=R/B)"
+        // v344 RETARGET (mirror rule, doctrine law 10): the meeting-edge
+        // table moved OUT of the control body to the module home
+        // CORNER_MEET — the v344 corner map is a second consumer of the
+        // same words (bridge-kit law 6: one home, no twins). The control
+        // still offers ONLY the corner's meeting pair (asserted below).
+        assert_eq!(
+            prod.matches(concat!(
+                "const CORNER_MEET: [(i16, i16); 4] = ",
+                "[(0, 3), (1, 3), (0, 2), (1, 2)];"
+            ))
+            .count(),
+            1,
+            "the meeting-edge table lives in the ONE module home (v344 hoist)"
         );
         assert_eq!(
             body.matches(concat!("for &e in &[a, b]", " {")).count(),
@@ -106104,6 +106204,270 @@ mod tests {
         );
     }
 
+    // ---- v344 (DOCK-CORNERS discoverability, card t_fee57d58) -----------
+
+    /// v344 half (a): EVERY corner pick takes effect independently — all
+    /// 16 configurations driven headless; the realized strip geometry
+    /// matches the EFFECTIVE owner (`corner_owner_at`, the ONE home) at
+    /// every corner, and the effective table matches the pinwheel-break
+    /// table exactly: two pinwheel configs fall back at BR, the other 14
+    /// honour all four picks. The v299 pins covered TL and the card's
+    /// example only; this is the whole space (the acceptance criterion's
+    /// table-driven pin).
+    #[test]
+    fn v344_sixteen_corner_configs_realize_their_owner() {
+        let mut app = headless_app("v344six");
+        let ctx = egui::Context::default();
+        v299_dock_bindings_on_top(&mut app, &ctx);
+        // Effective-owner table, TL-first, measured ground truth. Edge
+        // ids: 0 left, 1 right, 2 bottom, 3 top.
+        let expected: [[i16; 4]; 16] = [
+            [0, 1, 0, 1], // 0000 stock: the side strips win every corner
+            [3, 1, 0, 1], // 0001 TL=top
+            [0, 3, 0, 1], // 0010 TR=top
+            [3, 3, 0, 1], // 0011 TL+TR=top
+            [0, 1, 2, 1], // 0100 BL=bottom
+            [3, 1, 2, 1], // 0101
+            [0, 3, 2, 2], // 0110 PINWHEEL: BR falls back to bottom
+            [3, 3, 2, 1], // 0111
+            [0, 1, 0, 2], // 1000 BR=bottom
+            [3, 1, 0, 1], // 1001 PINWHEEL: BR falls back to right
+            [0, 3, 0, 2], // 1010
+            [3, 3, 0, 2], // 1011
+            [0, 1, 2, 2], // 1100 BL+BR=bottom
+            [3, 1, 2, 2], // 1101
+            [0, 3, 2, 2], // 1110
+            [3, 3, 2, 2], // 1111 fully honourable
+        ];
+        // The dock band: viewport minus the 44 px top bar; the realized
+        // strips carry panel margins inside it, so the edge tests get a
+        // 20 px tolerance (the v299 pins' own margins).
+        const TOP: f32 = 44.0 + 20.0;
+        const BOT: f32 = 853.0 - 20.0;
+        const LEF: f32 = 20.0;
+        const RIG: f32 = 1440.0 - 20.0;
+        for mask in 0..16u32 {
+            let corners = [
+                if mask & 1 != 0 { 3 } else { 0 },
+                if mask & 2 != 0 { 3 } else { 1 },
+                if mask & 4 != 0 { 2 } else { 0 },
+                if mask & 8 != 0 { 2 } else { 1 },
+            ];
+            app.side_wins.corners = corners;
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let owners = expected[mask as usize];
+            let fallbacks = (0..4).filter(|c| owners[*c] != corners[*c]).count();
+            assert_eq!(
+                fallbacks,
+                if mask == 0b0110 || mask == 0b1001 {
+                    1
+                } else {
+                    0
+                },
+                "mask {mask:04b}: pinwheel fallback count (BR only)"
+            );
+            let l = v299_strip_rect(&app, 0).expect("left strip");
+            let r = v299_strip_rect(&app, 1).expect("right strip");
+            let b = v299_strip_rect(&app, 2).expect("bottom strip");
+            let t = v299_strip_rect(&app, 3).expect("top strip");
+            for (c, own) in owners.iter().enumerate() {
+                let own = *own;
+                assert_eq!(
+                    corner_owner_at(&app, c),
+                    own,
+                    "mask {mask:04b} corner {c}: effective owner"
+                );
+                // The realized geometry follows the EFFECTIVE owner: the
+                // owning strip spans the band AT this corner, the other
+                // meeting edge is inset there.
+                match own {
+                    0 => {
+                        if c == 0 {
+                            assert!(l.min.y <= TOP, "mask {mask:04b}: left owns TL (full height): {l:?}");
+                            assert!(t.min.x >= l.max.x - 20.0, "mask {mask:04b}: TL: top inset by left: {t:?} {l:?}");
+                        } else {
+                            assert!(l.max.y >= BOT, "mask {mask:04b}: left owns BL (full height): {l:?}");
+                            assert!(b.min.x >= l.max.x - 20.0, "mask {mask:04b}: BL: bottom inset by left: {b:?} {l:?}");
+                        }
+                    }
+                    1 => {
+                        if c == 1 {
+                            assert!(r.min.y <= TOP, "mask {mask:04b}: right owns TR (full height): {r:?}");
+                            assert!(t.max.x <= r.min.x + 20.0, "mask {mask:04b}: TR: top inset by right: {t:?} {r:?}");
+                        } else {
+                            assert!(r.max.y >= BOT, "mask {mask:04b}: right owns BR (full height): {r:?}");
+                            assert!(b.max.x <= r.min.x + 20.0, "mask {mask:04b}: BR: bottom inset by right: {b:?} {r:?}");
+                        }
+                    }
+                    2 => {
+                        if c == 2 {
+                            assert!(b.min.x <= LEF, "mask {mask:04b}: bottom owns BL (corner-to-corner): {b:?}");
+                            assert!(l.max.y <= b.min.y + 20.0, "mask {mask:04b}: BL: left inset by bottom: {l:?} {b:?}");
+                        } else {
+                            assert!(b.max.x >= RIG, "mask {mask:04b}: bottom owns BR (corner-to-corner): {b:?}");
+                            assert!(r.max.y <= b.min.y + 20.0, "mask {mask:04b}: BR: right inset by bottom: {r:?} {b:?}");
+                        }
+                    }
+                    _ => {
+                        if c == 0 {
+                            assert!(t.min.x <= LEF, "mask {mask:04b}: top owns TL (corner-to-corner): {t:?}");
+                            assert!(l.min.y >= t.max.y - 20.0, "mask {mask:04b}: TL: left inset by top: {l:?} {t:?}");
+                        } else {
+                            assert!(t.max.x >= RIG, "mask {mask:04b}: top owns TR (corner-to-corner): {t:?}");
+                            assert!(r.min.y >= t.max.y - 20.0, "mask {mask:04b}: TR: right inset by top: {r:?} {t:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// v344 half (b): the corner map — a chip at each corner of the dock
+    /// band labelling the EFFECTIVE owner (painted galleys; the quadrant
+    /// assert IS the position pin). Stock config: sides win all four.
+    /// Pinwheel config 0110: the BR chip shows who WINS (bottom), not
+    /// what was picked (right) — the fallback is never silent. Hidden
+    /// where corners mean nothing (nothing docked).
+    #[test]
+    fn v344_corner_map_labels_the_effective_owner() {
+        let mut app = headless_app("v344map");
+        let ctx = egui::Context::default();
+        v299_dock_bindings_on_top(&mut app, &ctx);
+        let chips = |app: &mut App, ctx: &egui::Context| -> Vec<(String, egui::Pos2)> {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut v = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    let txt = t.galley.text();
+                    if ["TL·", "TR·", "BL·", "BR·"]
+                        .iter()
+                        .any(|p| txt.starts_with(p))
+                    {
+                        let p = t.pos + t.galley.rect.center().to_vec2();
+                        v.push((txt.to_string(), p));
+                    }
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            v
+        };
+        // Stock: the side strips win every corner.
+        let v = chips(&mut app, &ctx);
+        assert_eq!(v.len(), 4, "four corner chips painted: {v:?}");
+        for (txt, p) in &v {
+            match txt.as_str() {
+                "TL·L" => assert!(p.x < 300.0 && p.y < 200.0, "TL chip at the top-left corner: {p:?}"),
+                "TR·R" => assert!(p.x > 1100.0 && p.y < 200.0, "TR chip at the top-right corner: {p:?}"),
+                "BL·L" => assert!(p.x < 300.0 && p.y > 650.0, "BL chip at the bottom-left corner: {p:?}"),
+                "BR·R" => assert!(p.x > 1100.0 && p.y > 650.0, "BR chip at the bottom-right corner: {p:?}"),
+                other => panic!("unexpected chip label {other:?}"),
+            }
+        }
+        // Pinwheel 0110: BR picked RIGHT, effective owner is BOTTOM — the
+        // map shows the winner.
+        app.side_wins.corners = [0, 3, 2, 1];
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let v = chips(&mut app, &ctx);
+        let mut labels: Vec<&str> = v.iter().map(|(t, _)| t.as_str()).collect();
+        labels.sort();
+        assert_eq!(
+            labels,
+            vec!["BL·B", "BR·B", "TL·L", "TR·T"],
+            "the map labels the EFFECTIVE owner (BR shows the fallback winner)"
+        );
+        // Nothing docked: no overlap to arbitrate, no chips.
+        float_all_windows(&mut app);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(chips(&mut app, &ctx).is_empty(), "no chips with an empty dock");
+    }
+
+    /// v344 half (b): the chip claims NO click — the window header under
+    /// it still arms the carry (a click-sensing chip would steal the
+    /// press and this pin goes red).
+    #[test]
+    fn v344_corner_map_never_steals_header_clicks() {
+        let mut app = headless_app("v344steal");
+        let ctx = egui::Context::default();
+        v299_dock_bindings_on_top(&mut app, &ctx);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // Inside the TL chip (band.min + 4,4 .. +4,+19) AND on the left
+        // strip's header.
+        let p = egui::pos2(30.0, 60.0);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
+        );
+        frame(&mut app, &ctx, vec![moved(egui::pos2(p.x + 40.0, p.y + 40.0))]);
+        assert!(
+            app.free_drag.is_some(),
+            "the header under the chip still arms the carry — the chip \
+             claims no click (hover-only)"
+        );
+    }
+
+    /// v344 half (b) source law (doctrine law 10): the corner map is
+    /// paint + hover ONLY (no click sense, effective-owner labels, the
+    /// carry-chip layer idiom), ONE call site at the end of the dock
+    /// pass, and the Windows popup entry point names the control.
+    #[test]
+    fn v344_corner_map_is_paint_and_hover_only() {
+        let prod = include_str!("ui.rs");
+        assert_eq!(
+            prod.matches(concat!("fn corner_map", "_pass(ui: &mut egui::Ui")).count(),
+            1,
+            "ONE corner-map renderer (bridge-kit: no twins)"
+        );
+        assert_eq!(
+            prod.matches(concat!("corner_map_pass(ui, app, ", "band)")).count(),
+            1,
+            "ONE call site, in the dock pass"
+        );
+        let start = prod
+            .find("fn corner_map_pass")
+            .expect("corner_map_pass home");
+        let rest = &prod[start..];
+        let end = rest.find("\n}\n").expect("corner_map_pass closes at column 0");
+        let body = &rest[..end];
+        assert!(
+            body.contains("egui::Sense::hover()"),
+            "the chip is hover-only feedback"
+        );
+        assert!(
+            !body.contains("Sense::click()"),
+            "the chip claims NO click (the header's drag survives)"
+        );
+        assert!(
+            body.contains("corner_owner_at(app, c)"),
+            "the label is the EFFECTIVE owner (the ONE ownership home)"
+        );
+        assert!(
+            body.contains("layer_painter"),
+            "the Foreground-layer chip idiom (above the dock content)"
+        );
+        assert!(
+            prod.contains(concat!("layout actions; dock corner ", "priority")),
+            "the Windows button hover names the corner control (aid #2)"
+        );
+    }
     // ───────────── v301 (IGRAPH-2, card t_96fc12ea) ─────────────
 
     /// One tall-viewport frame (AUDIO PORTS is below the 853-px fold —
