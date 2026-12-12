@@ -50,8 +50,8 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         s1: Stage { vl: 0.0, vb: 0.0 },
         s2: Stage { vl: 0.0, vb: 0.0 },
         env: 0.0,
-        c_att: (-(1.0 / (1.0 * 0.001 * sr))).exp(),
-        c_rel: (-(1.0 / (120.0 * 0.001 * sr))).exp(),
+        c_att: dsp::one_pole_ms(1.0, sr),
+        c_rel: dsp::one_pole_ms(120.0, sr),
         k_att: 1.0,
         k_rel: 120.0,
     })) as *mut core::ffi::c_void
@@ -65,7 +65,8 @@ extern "C" fn destroy(state: *mut core::ffi::c_void) {
 
 #[inline]
 fn tc(ms: f64, sr: f64) -> f64 {
-    ((-1.0) / ((ms.max(0.05) * 0.001) * sr)).exp()
+    // v352: shared one-pole law; the 0.05 ms floor stays local (voice).
+    dsp::one_pole_ms(ms.max(0.05), sr)
 }
 
 #[inline]

@@ -110,11 +110,6 @@ extern "C" fn process(_state: *mut core::ffi::c_void, input: f32, _params: *cons
     input
 }
 
-#[inline]
-fn db(x: f32) -> f32 {
-    (if x < 1.0e-7 { 1.0e-7 } else { x }).ln() * 8.685889638
-}
-
 extern "C" fn process_sc(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -> f32 {
     if state.is_null() {
         return input;
@@ -135,11 +130,11 @@ extern "C" fn process_sc(state: *mut core::ffi::c_void, input: f32, params: *con
     let sr = st.sr;
     if attack != st.k_att {
         st.k_att = attack;
-        st.c_att = (-(1.0 / (attack as f64 * 0.001 * sr))).exp() as f32;
+        st.c_att = dsp::one_pole_ms(attack as f64, sr) as f32;
     }
     if release != st.k_rel {
         st.k_rel = release;
-        st.c_rel = (-(1.0 / (release as f64 * 0.001 * sr))).exp() as f32;
+        st.c_rel = dsp::one_pole_ms(release as f64, sr) as f32;
     }
     if ratio != st.k_ratio || knee != st.k_knee {
         st.k_ratio = ratio;
@@ -162,7 +157,7 @@ extern "C" fn process_sc(state: *mut core::ffi::c_void, input: f32, params: *con
     }
 
     // --- soft-knee gain computer on the envelope level (dB domain) ------
-    let lvl = db(st.env);
+    let lvl = dsp::db(st.env);
     let over = lvl - threshold;
     let half = st.half;
     let reduction_db = if over <= 0.0 {
