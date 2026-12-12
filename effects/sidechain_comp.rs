@@ -1,6 +1,13 @@
 // ============================================================ slooper ==
 // sidechain_comp.rs — the stock SIDECHAIN compressor (ABI v2).
 //
+// DEPRECATED (v349): the stock Compressor now does everything this
+// script does — `ext sc` = 1 (key-only detector) + `duck` (this script's
+// duck amount) + the factory preset "Sidechain duck". This script stays
+// seeded and loadable ONLY so saved chains/projects that reference the
+// stem keep working; it is no longer offered in the +effect picker.
+// New work: use the Compressor.
+//
 // A compressor whose detector listens to ANOTHER track: route one or
 // more source tracks into this strip's "Sidechain in" row (mixer CHAIN
 // window), and every hit on the source makes this track duck — the
@@ -64,7 +71,7 @@ const P_DEPTH: usize = 5;     // 0..1 duck amount
 static NAME: &core::ffi::CStr = c"Sidechain Compressor";
 static AUTHOR: &core::ffi::CStr = c"slooper";
 static DESC_TEXT: &core::ffi::CStr =
-    c"Compressor whose detector listens to other tracks — pick them per effect (chain window: listen) or use the mixer Sidechain in bus. Keys duck this track.";
+    c"DEPRECATED - use Compressor (ext sc 100% + duck; preset Sidechain duck). Kept so saved chains still load. Detector listens to other tracks (chain window: listen) or the mixer Sidechain in bus; keys duck this track.";
 
 static PARAMS: [EffectParamV1; 6] = [
     EffectParamV1 { label: c"Threshold (key dB)".as_ptr(), min: -60.0, max: 0.0, default: -24.0 },

@@ -534,12 +534,34 @@ pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)
                 ]),
             ),
         ],
+        // v349: the compressor's drop-in for the deprecated Sidechain
+        // Compressor script — key-only detector (ext sc 100%), that
+        // script's defaults (-24 dB key threshold, 4:1, 5/180 ms) and its
+        // 0.8 duck amount, unity makeup, full wet. KNEE 0: the two scripts
+        // use different soft-knee laws (Compressor = W3C slope*(over-k/2),
+        // the old script = over*slope), so a hard knee is the one setting
+        // where the fold is numerically exact. Every param is set so
+        // loading is deterministic from any start.
+        "compressor" => vec![(
+            "Sidechain duck",
+            vec![
+                ("threshold", -24.0),
+                ("ratio", 4.0),
+                ("attack ms", 5.0),
+                ("release ms", 180.0),
+                ("knee dB", 0.0),
+                ("makeup", 1.0),
+                ("mix", 1.0),
+                ("ext sc", 1.0),
+                ("duck", 0.8),
+            ],
+        )],
         _ => Vec::new(),
     }
 }
 
 /// Every stem that ships factory presets.
-pub const BUILTIN_PRESET_STEMS: [&str; 2] = ["parametric_eq", "space_echo"];
+pub const BUILTIN_PRESET_STEMS: [&str; 3] = ["parametric_eq", "space_echo", "compressor"];
 
 /// Marker file (inside the user-preset folder) recording that the factory
 /// presets have already been seeded once. Its presence means "this folder
@@ -738,6 +760,14 @@ pub fn preset_from_json(text: &str) -> Result<Vec<(String, f64)>, String> {
 /// for the release data-dir grep gate (release-build.md §1.6). `seed_api`
 /// purges OUR copies of these names (and their `.build` artifacts).
 const RETIRED_EXAMPLES: &[&str] = &["echo3", "panmatic", "goodizer"];
+
+/// v349: stock effects that are DEPRECATED, not retired. They stay in
+/// `EXAMPLES` (seeded + compiled + loadable, so every saved chain and
+/// project that stores the stem keeps working — removal would break
+/// them), but the new-effect pickers no longer OFFER them: the stock
+/// Compressor covers the role (`ext sc` + `duck`). Contrast
+/// `RETIRED_EXAMPLES`, which are purged from the data dir outright.
+pub const DEPRECATED_EXAMPLES: &[&str] = &["sidechain_comp"];
 
 /// True when script content is one of OUR copies: every bundled script
 /// (and every copy the seeder ever wrote) opens with the `slooper ==`
@@ -1473,6 +1503,16 @@ impl Registry {
             .iter()
             .filter(|e| e.fns.is_some())
             .map(|e| e.stem.clone())
+            .collect()
+    }
+
+    /// v349: the stems the new-effect pickers OFFER — [`Self::stems`]
+    /// minus [`DEPRECATED_EXAMPLES`]. Deprecated scripts still load
+    /// (`desc`/`create_instance`/saved chains are unaffected).
+    pub fn pickable_stems(&self) -> Vec<String> {
+        self.stems()
+            .into_iter()
+            .filter(|s| !DEPRECATED_EXAMPLES.contains(&s.as_str()))
             .collect()
     }
 
@@ -2373,7 +2413,7 @@ mod tests {
                 assert!(d.sidechain, "{stem} must ride the per-instance SC feed (v207)");
                 assert!(!d.stereo, "{stem} keeps the pure-v2 SC shape (v207)");
             }
-            assert_eq!(reg.desc("compressor").unwrap().params.len(), 8);
+            assert_eq!(reg.desc("compressor").unwrap().params.len(), 9);
             assert_eq!(reg.desc("limiter").unwrap().params.len(), 7);
             assert_eq!(reg.desc("multiband").unwrap().params.len(), 15);
             assert_eq!(reg.desc("vfilter").unwrap().params.len(), 11);
@@ -3945,8 +3985,8 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         .unwrap();
         assert_eq!(
             seed_builtin_presets(&dir2),
-            10,
-            "11 factory presets minus the hand-written one"
+            11,
+            "12 factory presets minus the hand-written one"
         );
         assert_eq!(
             std::fs::read_to_string(user_preset_path(&dir2, "parametric_eq", "Bass boost"))
@@ -6799,7 +6839,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         // Compressor: 19.5 dB over a -30 threshold at ratio 24 = ~-18.7 dB.
         let [base, duck, back] = probe(
             "compressor",
-            &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 1.0],
+            &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 1.0, 1.0],
             &quiet,
             0.3,
         );
@@ -6807,7 +6847,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert!(back > base * 0.7, "compressor: recovery {back} vs {base}");
         let [b0, d0, _] = probe(
             "compressor",
-            &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 0.0],
+            &[-30.0, 24.0, 0.5, 10.0, 0.0, 1.0, 1.0, 0.0, 1.0],
             &quiet,
             0.3,
         );
@@ -7266,7 +7306,8 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
 
     /// Anchored from PRE-v230 HEAD (main @ 1e42082) by the capture run.
     const V230_GOLDS: &[(&str, V230Golden)] = &[
-        ("compressor", V230Golden { win: [-10.991, -13.692, -4.357, -4.133, -13.864, -14.012], sil: -240.000 }),
+        // v349: re-captured — the fleet program sweeps EVERY param incl. the new duck (idx 8), so the windows moved by design.
+        ("compressor", V230Golden { win: [-9.856, -11.285, -4.232, -3.985, -12.770, -12.922], sil: -240.000 }),
         ("sidechain_comp", V230Golden { win: [-16.050, -20.087, -12.832, -12.711, -19.231, -19.454], sil: -240.000 }),
         ("transient", V230Golden { win: [-10.792, -10.500, -3.936, -3.591, -18.357, -18.502], sil: -240.000 }),
         ("enhancer", V230Golden { win: [-7.219, -5.966, -1.368, -1.075, -12.803, -14.035], sil: -240.000 }),
@@ -7751,6 +7792,211 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         }
         drop(inst);
         drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===================================================================
+    // v349: Sidechain Compressor folded into Compressor (card t_68eb44c0).
+    // Compressor gains `duck`; sidechain_comp is DEPRECATED — still in
+    // EXAMPLES (loadable for saved chains) but not pickable.
+    // ===================================================================
+
+    fn v349_run(reg: &Registry, stem: &str, params: &[f32], n: usize, x: f32, key: f32) -> Vec<f32> {
+        let inst = reg.create_instance(stem, 48000.0, &[]).unwrap_or_else(|| panic!("{stem}"));
+        let mut p = [0.0f32; MAX_PARAMS];
+        p[..params.len()].copy_from_slice(params);
+        (0..n).map(|_| unsafe { inst.call_sample_sc(x, &p, key) }).collect()
+    }
+
+    /// Absolute-window dBFS (dsp-audio-probe.md) of the last 2400 samples.
+    fn v349_tail_db(v: &[f32]) -> f64 {
+        let a = &v[v.len() - 2400..];
+        let rms = (a.iter().map(|y| (*y as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt();
+        20.0 * rms.max(1e-12).log10()
+    }
+
+    #[test]
+    fn v349_compressor_duck_param_shape_and_default() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v349shape");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let d = reg.desc("compressor").expect("compressor");
+        assert_eq!(d.params.len(), 9, "ext sc stays idx 7; duck appended at idx 8");
+        assert_eq!(d.params[7].label, "ext sc");
+        assert_eq!(d.params[8].label, "duck");
+        assert!((d.params[8].default - 1.0).abs() < 1e-6, "default 1 = pre-v349 sound");
+        assert!(d.params[8].min == 0.0 && d.params[8].max == 1.0);
+        let inst = reg.create_instance("compressor", 48000.0, &[]).unwrap();
+        assert_eq!(inst.param_meta(8).unit, SLOOPER_UNIT_PERCENT, "duck shows as %");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// duck = 1 must be BIT-identical to the 8-param (pre-v349) law; a
+    /// stale saved chain pads param 8 with its default (1.0).
+    #[test]
+    fn v349_compressor_duck_one_is_bit_exact_and_padded_chains_match() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v349exact");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let base = [-30.0f32, 6.0, 2.0, 80.0, 6.0, 1.3, 1.0, 0.0];
+        let mut with = base.to_vec();
+        with.push(1.0);
+        let a = v349_run(&reg, "compressor", &base, 4800, 0.5, 0.0); // slot 8 = 0 (raw zero pad)
+        let b = v349_run(&reg, "compressor", &with, 4800, 0.5, 0.0);
+        let da = v349_tail_db(&a);
+        let db_ = v349_tail_db(&b);
+        // ABSOLUTE law (DC 0.5 = -6.02 dB, 23.98 over -30, 6:1, 6 dB knee:
+        // gr = -0.8333*(23.98-3) = -17.48 dB, +2.28 dB makeup 1.3 on 0.5)
+        // -> 20log10(0.5*10^(-17.48/20)*1.3) = -21.2 dBFS, so duck=1 is the
+        // untouched pre-v349 gain law, not merely "different from duck 0".
+        assert!((db_ - (-21.2)).abs() < 0.3, "duck 1 absolute {db_:.2} dBFS");
+        // duck=0 (raw zero pad) is a pure pass-through of the gain law:
+        assert!(da > -8.0, "duck 0 applies no reduction (tail {da:.2} dBFS)");
+        // duck=1 compresses: -30 thr, 6:1 on a 0.5 sine-free DC ≈ clearly lower
+        assert!(db_ < da - 6.0, "duck 1 applies the full reduction: {db_:.2} vs {da:.2}");
+        // Same input through two fresh instances = identical bits (determinism control).
+        let b2 = v349_run(&reg, "compressor", &with, 4800, 0.5, 0.0);
+        assert_eq!(b, b2);
+        // Seed-padding law: Instance::new with the 8 stored values pads duck with its default.
+        let inst = reg.create_instance("compressor", 48000.0, &base).unwrap();
+        let mut p = [0.0f32; MAX_PARAMS];
+        p[..8].copy_from_slice(&base);
+        p[8] = reg.desc("compressor").unwrap().params[8].default;
+        let c: Vec<f32> = (0..4800).map(|_| unsafe { inst.call_sample_sc(0.5, &p, 0.0) }).collect();
+        assert_eq!(c, b, "an 8-value saved chain padded with duck's default is bit-identical to duck=1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fold: Compressor(ext sc 1, duck 0.8, sidechain_comp defaults)
+    /// tracks the old script — key-only detection, same reduction law —
+    /// with ABSOLUTE-window dBFS pins and negative controls.
+    #[test]
+    fn v349_compressor_sidechain_duck_tracks_old_script() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v349fold");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        // (-24 key thr, 4:1, 5 ms, 180 ms, HARD knee, duck .8): the two
+        // scripts' soft-knee laws differ (see the knee pin below), so exact
+        // parity is a knee-0 property.
+        let old = [-24.0f32, 4.0, 5.0, 180.0, 0.0, 0.8];
+        let newp = [-24.0f32, 4.0, 5.0, 180.0, 0.0, 1.0, 1.0, 1.0, 0.8];
+        let (x, key, n) = (0.25f32, 0.5f32, 24000usize);
+        let o = v349_run(&reg, "sidechain_comp", &old, n, x, key);
+        let c = v349_run(&reg, "compressor", &newp, n, x, key);
+        let (od, cd) = (v349_tail_db(&o), v349_tail_db(&c));
+        // Key 0.5 = -6.02 dB, 17.98 dB over -24; reduction = .75*17.98*.8
+        // = 10.79 dB on input 0.25 (-12.04 dBFS) -> -22.83 dBFS absolute.
+        assert!((od - (-22.83)).abs() < 0.1, "old script absolute {od:.3}");
+        assert!((cd - (-22.83)).abs() < 0.1, "folded compressor absolute {cd:.3}");
+        assert!((od - cd).abs() < 0.05, "fold must track the old script: old {od:.3} vs new {cd:.3}");
+        assert!(od < -12.04 - 3.0 && od > -12.04 - 12.0, "ducked window absolute {od:.2} dBFS");
+        // Negative control 1: no key -> NO ducking on either.
+        let o0 = v349_tail_db(&v349_run(&reg, "sidechain_comp", &old, n, x, 0.0));
+        let c0 = v349_tail_db(&v349_run(&reg, "compressor", &newp, n, x, 0.0));
+        assert!((o0 - (-12.04)).abs() < 0.05 && (c0 - (-12.04)).abs() < 0.05, "silent key: {o0:.2}/{c0:.2}");
+        // Negative control 2: ext sc 0 -> DEAF to the key. The detector then
+        // hears the input itself (-12.04 dB = 11.96 over -24): reduction
+        // .75*11.96*.8 = 7.18 dB -> -19.22 dBFS absolute; the key-driven
+        // run above (-22.83) is clearly deeper, and a key of 0 gives the
+        // SAME -19.22 (proof the key is ignored, not merely quieter).
+        let mut deaf = newp;
+        deaf[7] = 0.0;
+        let dd = v349_tail_db(&v349_run(&reg, "compressor", &deaf, n, x, key));
+        let dd0 = v349_tail_db(&v349_run(&reg, "compressor", &deaf, n, x, 0.0));
+        assert!((dd - (-19.22)).abs() < 0.1, "ext sc 0 absolute {dd:.2}");
+        assert!((dd - dd0).abs() < 1e-4, "ext sc 0 must ignore the key: {dd:.4} vs {dd0:.4}");
+        assert!(dd > cd + 3.0, "key-only detection ducks deeper: {cd:.2} vs {dd:.2}");
+        // Duck scaling is monotone: duck 0.4 sits between no-duck and duck 0.8.
+        let mut half = newp;
+        half[8] = 0.4;
+        let hd = v349_tail_db(&v349_run(&reg, "compressor", &half, n, x, key));
+        assert!(hd > cd + 1.0 && hd < -12.04 - 0.5, "duck 0.4 mid-way: {hd:.2} (0.8 → {cd:.2})");
+        // Honest delta pin: with a 6 dB soft knee the two laws DIFFER by
+        // duck*(1-1/R)*knee/2 = 1.8 dB (Compressor's W3C offset law is
+        // shallower). Pinned so nobody "fixes" one side silently, and so the
+        // docs' knee-0 caveat stays true.
+        let (mut o6, mut c6) = (old, newp);
+        o6[4] = 6.0;
+        c6[4] = 6.0;
+        let (od6, cd6) = (
+            v349_tail_db(&v349_run(&reg, "sidechain_comp", &o6, n, x, key)),
+            v349_tail_db(&v349_run(&reg, "compressor", &c6, n, x, key)),
+        );
+        assert!(((cd6 - od6) - 1.8).abs() < 0.1, "knee-6 law delta {:.3} dB, want 1.8", cd6 - od6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v349_sidechain_duck_preset_matches_old_defaults() {
+        let ps = builtin_presets("compressor");
+        let (name, pairs) = ps.iter().find(|(n, _)| *n == "Sidechain duck").expect("preset");
+        assert_eq!(*name, "Sidechain duck");
+        let get = |l: &str| pairs.iter().find(|(k, _)| *k == l).unwrap_or_else(|| panic!("{l}")).1;
+        assert_eq!(pairs.len(), 9, "all nine compressor params set");
+        assert_eq!(get("ext sc"), 1.0, "key-only detector");
+        assert_eq!(get("duck"), 0.8);
+        // Mirrors sidechain_comp.rs PARAMS defaults.
+        let sc_src = include_str!("../effects/sidechain_comp.rs");
+        for (needle, v) in [
+            ("min: -60.0, max: 0.0, default: -24.0", get("threshold")),
+            ("min: 1.0, max: 24.0, default: 4.0", get("ratio")),
+            ("min: 0.1, max: 50.0, default: 5.0", get("attack ms")),
+            ("min: 10.0, max: 800.0, default: 180.0", get("release ms")),
+        ] {
+            assert!(sc_src.contains(needle), "{needle}");
+            let d: f32 = needle.rsplit("default: ").next().unwrap().parse().unwrap();
+            assert_eq!(d, v, "{needle}");
+        }
+        // Knee is the one DELIBERATE departure (different soft-knee laws; the
+        // fold test pins the 1.8 dB delta): hard knee = exact parity.
+        assert_eq!(get("knee dB"), 0.0);
+        // Every label maps onto a real compressor param.
+        let c_src = include_str!("../effects/compressor.rs");
+        for (l, _) in pairs {
+            assert!(c_src.contains(&format!("label: c\"{l}\"")), "label {l} not in compressor PARAMS");
+        }
+        assert!(BUILTIN_PRESET_STEMS.contains(&"compressor"));
+    }
+
+    /// Deprecation contract: still bundled + loadable (saved chains),
+    /// but absent from the picker list.
+    #[test]
+    fn v349_sidechain_comp_deprecated_loadable_not_pickable() {
+        if !rustc_available() {
+            return;
+        }
+        assert!(DEPRECATED_EXAMPLES.contains(&"sidechain_comp"));
+        assert!(
+            EXAMPLES.iter().any(|(n, _)| *n == "sidechain_comp.rs"),
+            "must stay seeded so saved chains load (no removal)"
+        );
+        for d in DEPRECATED_EXAMPLES {
+            assert!(
+                EXAMPLES.iter().any(|(n, _)| n.trim_end_matches(".rs") == *d),
+                "{d}: deprecated names must be real EXAMPLES entries (retire = RETIRED_EXAMPLES)"
+            );
+        }
+        let dir = temp_dir("v349dep");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        assert!(reg.stems().contains(&"sidechain_comp".to_string()), "still loads");
+        assert!(reg.desc("sidechain_comp").is_some_and(|d| d.sidechain));
+        assert!(reg.create_instance("sidechain_comp", 48000.0, &[]).is_some());
+        let pick = reg.pickable_stems();
+        assert!(!pick.contains(&"sidechain_comp".to_string()), "hidden from the picker");
+        assert!(pick.contains(&"compressor".to_string()), "negative control: others stay offered");
+        assert_eq!(pick.len() + DEPRECATED_EXAMPLES.len(), reg.stems().len());
+        let d = reg.desc("sidechain_comp").unwrap();
+        assert!(d.description.as_deref().unwrap_or("").contains("DEPRECATED"), "the hover text says so");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

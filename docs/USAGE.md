@@ -1014,7 +1014,9 @@ the list = first in the signal path). Open it with the strip's **FX** chip:
   (EQ, compressor, limiter, multiband dynamics, transient designer, delay,
   echo+reverb, convolution reverb, chorus, flanger, phaser, auto pan, gater,
   overdrive, wave shaper, crusher, filter, enhancer, pitch shifter,
-  frequency shifter, stereo spread, vocoder, sidechain compressor — the
+  frequency shifter, stereo spread, vocoder, and the deprecated sidechain
+  compressor — kept loadable for old projects, hidden from this picker; use
+  the Compressor's **ext sc** + **duck** instead — the
   roster of all 23 with their key parameters is
   [EFFECT-SUITE.md](EFFECT-SUITE.md))
   on first run; stock files are updated/added automatically on app updates

@@ -41872,7 +41872,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
 
     // --- add ------------------------------------------------------
     ui.horizontal(|ui| {
-        let stems = app.fx_registry.stems();
+        // v349: deprecated stock scripts stay loadable but are not offered.
+        let stems = app.fx_registry.pickable_stems();
         egui::ComboBox::from_id_salt(("addfx", loop_i))
             .selected_text("+ effect")
             .show_ui(ui, |ui| {
@@ -109495,5 +109496,38 @@ mod tests {
             1,
             "ui.rs calls the registry from exactly one place (the arbiter)"
         );
+    }
+
+    /// v349 (card t_68eb44c0): the track/master chain window's "+ effect"
+    /// picker must list `pickable_stems()` (deprecated stock scripts such
+    /// as sidechain_comp stay loadable but are not OFFERED). Source pin on
+    /// the combo's own region (the popup's scroll fold hides alphabetically
+    /// late stems, so a painted-negative would pass vacuously); needles are
+    /// concat-split and only ACTIVE lines count.
+    #[test]
+    fn v349_effect_picker_offers_pickable_stems_only() {
+        let src = include_str!("ui.rs");
+        let anchor = ["egui::ComboBox::from_id_salt((\"add", "fx\", loop_i))"].concat();
+        let at = src.find(&anchor).expect("add-fx combo exists");
+        let region = &src[at.saturating_sub(700)..at];
+        let active = |needle: &str| -> usize {
+            region
+                .lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("//") && l.contains(needle)
+                })
+                .count()
+        };
+        let pick = ["fx_registry.pickable", "_stems()"].concat();
+        let all = ["fx_registry.", "stems()"].concat();
+        assert_eq!(active(&pick), 1, "the combo must source its rows from pickable_stems()");
+        assert_eq!(active(&all), 0, "the combo must not enumerate the raw stems() list");
+        // The registry law behind it (behavior): deprecated hidden, others offered.
+        let app = headless_app("v349picker");
+        let pick = app.fx_registry.pickable_stems();
+        assert!(pick.contains(&"compressor".to_string()));
+        assert!(!pick.contains(&"sidechain_comp".to_string()));
+        assert!(app.fx_registry.stems().contains(&"sidechain_comp".to_string()), "still loadable");
     }
 }
