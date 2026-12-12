@@ -418,33 +418,6 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     process,
 };
 
-pub static DESC2: EffectInfoV2 = EffectInfoV2 {
-    abi: SLOOPER_EFFECT_ABI_V2,
-    name: c"Vocoder".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description: c"18-band vocoder: this track's audio is the CARRIER, route a voice/synth via the mixer sidechain-in as MODULATOR. ABI v3: per-band carrier decorrelation (mono downmix unchanged).".as_ptr(),
-    n_params: NPARAMS as u32,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-};
-
-pub static DESC3: EffectInfoV3 = EffectInfoV3 {
-    abi: SLOOPER_EFFECT_ABI_V3,
-    name: c"Vocoder".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description: c"18-band vocoder: this track's audio is the CARRIER, route a voice/synth via the mixer sidechain-in as MODULATOR. ABI v3: per-band carrier decorrelation (mono downmix unchanged).".as_ptr(),
-    n_params: NPARAMS as u32,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-    process_st,
-};
-
 // ---------------------------------------------------------------------------
 // PARAM DISPLAY METADATA (ABI v4). Units drive the auto window + v53 kit
 // tooltips; steps/pickers mirror the quantization `process` already applies.
@@ -481,16 +454,6 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
-    &DESC2
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v3() -> *const EffectInfoV3 {
-    &DESC3
 }
 
 #[no_mangle]

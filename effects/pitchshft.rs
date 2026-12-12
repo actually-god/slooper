@@ -574,35 +574,6 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     process,
 };
 
-pub static DESC2: EffectInfoV2 = EffectInfoV2 {
-    abi: SLOOPER_EFFECT_ABI_V2,
-    name: c"pitch shifter".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description:
-        c"Pitch shifter / chromatic corrector / tuner meter (Pitch Shifter, Pitcher and Tuner task). Internal YIN detector; mono sources track best. ABI v3: dual delay lines, R rail modulation-phase spread.".as_ptr(),
-    n_params: NPARAMS as u32,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-};
-
-pub static DESC3: EffectInfoV3 = EffectInfoV3 {
-    abi: SLOOPER_EFFECT_ABI_V3,
-    name: c"pitch shifter".as_ptr(),
-    author: c"slooper".as_ptr(),
-    description:
-        c"Pitch shifter / chromatic corrector / tuner meter (Pitch Shifter, Pitcher and Tuner task). Internal YIN detector; mono sources track best. ABI v3: dual delay lines, R rail modulation-phase spread.".as_ptr(),
-    n_params: NPARAMS as u32,
-    params: PARAMS.as_ptr(),
-    create,
-    destroy,
-    process,
-    process_sc,
-    process_st,
-};
-
 // ---- ABI v4 (tier 6): param metadata (mode picker + engineering units) ---
 // True-stereo from tier 5b (declared here honestly); set_sync stays null.
 
@@ -632,7 +603,8 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     abi: SLOOPER_EFFECT_ABI_V4,
     name: c"pitch shifter".as_ptr(),
     author: c"slooper".as_ptr(),
-    description: DESC3.description,
+    description:
+        c"Pitch shifter / chromatic corrector / tuner meter (Pitch Shifter, Pitcher and Tuner task). Internal YIN detector; mono sources track best. ABI v3: dual delay lines, R rail modulation-phase spread.".as_ptr(),
     n_params: NPARAMS as u32,
     params: PARAMS.as_ptr(),
     create,
@@ -648,16 +620,6 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 {
-    &DESC2
-}
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_info_v3() -> *const EffectInfoV3 {
-    &DESC3
 }
 
 #[no_mangle]
