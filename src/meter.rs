@@ -290,7 +290,7 @@ impl LufsMeter {
     /// Since v231 this saturates at [`WINDOW_RING`] — the ring is all
     /// the raw window history kept; the session-long I/LRA state lives
     /// in the accumulators.
-    pub fn windows_done(&self) -> usize {
+    fn windows_done(&self) -> usize {
         self.filled
     }
 
@@ -1161,7 +1161,7 @@ impl MeterRing {
         n
     }
 
-    pub fn frames_available(&self) -> usize {
+    pub(crate) fn frames_available(&self) -> usize {
         self.head.load(Ordering::Acquire) - self.tail.load(Ordering::Relaxed)
     }
 }
@@ -3287,5 +3287,24 @@ mod tests {
             loud > quiet + 1.0,
             "full feed must lift the spectrum projection (loud {loud} vs quiet {quiet})"
         );
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `windows_done` is a
+    /// test-facing ring counter (private); `frames_available` is
+    /// pub(crate) — the ui.rs meter-drain pin reads it cross-module, but it
+    /// is not public API. Needles concat!-split (vacuity doctrine).
+    #[test]
+    fn v345_dead_surface_meter() {
+        let src = include_str!("meter.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "windows_done(")),
+            "windows_done must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "windows_done(&self")));
+        assert!(
+            !src.contains(concat!("pub fn ", "frames_available(")),
+            "frames_available must never be plain pub (v345)"
+        );
+        assert!(src.contains(concat!("pub(crate) fn ", "frames_available(")));
     }
 }

@@ -1280,7 +1280,7 @@ impl Instance {
     /// Process one sample with this instance's own current slider values.
     /// Call only from a single thread that owns the instance (offline
     /// renders); the live audio path uses the generation-stamped snapshot.
-    pub fn process_private(&self, input: f32) -> f32 {
+    fn process_private(&self, input: f32) -> f32 {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
         unsafe { self.call_sample(input, &p) }
@@ -1345,7 +1345,7 @@ impl Instance {
     /// Same contract as [`Self::call_sample_st`]: a live instance whose
     /// owner lock is held, caller-frozen params.
     #[inline]
-    pub unsafe fn process_raw(&self, input: (f32, f32), sc: f32, params: &[f32; MAX_PARAMS]) -> (f32, f32) {
+    unsafe fn process_raw(&self, input: (f32, f32), sc: f32, params: &[f32; MAX_PARAMS]) -> (f32, f32) {
         self.call_sample_st(input.0, input.1, params, sc)
     }
 
@@ -2128,54 +2128,6 @@ pub fn merge_entries(
         }
     }
     out
-}
-
-/// GUI order after a toggle: enable → snap to the end of the enabled block,
-/// disable → drop into the alphabetical disabled block.
-pub fn resort_entries(entries: &mut Vec<UiEntry>, stems: &[String]) {
-    let enabled: Vec<UiEntry> = entries.iter().filter(|e| e.enabled).cloned().collect();
-    let mut v = merge_entries(&enabled, stems, &[]);
-    // merge_entries starts from `enabled` (all enabled) and appends nothing;
-    // the disabled half must come from `stems` fresh:
-    for s in stems {
-        if !v.iter().any(|e| e.stem == *s) {
-            v.push(UiEntry {
-                stem: s.clone(),
-                enabled: false,
-                params: Vec::new(),
-            });
-        }
-    }
-    *entries = v;
-}
-
-/// Swap `k` with the neighbouring enabled entry (chain reordering in the
-/// window). Returns true when the list changed.
-pub fn move_enabled(entries: &mut [UiEntry], k: usize, up: bool) -> bool {
-    let mut idx: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.enabled)
-        .map(|(i, _)| i)
-        .collect();
-    let pos = match idx.iter().position(|&i| i == k) {
-        Some(p) => p,
-        None => return false,
-    };
-    let new_pos = if up {
-        if pos == 0 {
-            return false;
-        }
-        pos - 1
-    } else {
-        if pos + 1 >= idx.len() {
-            return false;
-        }
-        pos + 1
-    };
-    idx.swap(pos, new_pos);
-    entries.swap(idx[pos], idx[new_pos]);
-    true
 }
 
 /// Values a chain slot should use: stored ones, padded with the descriptor
@@ -3060,7 +3012,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_and_resort_rules() {
+    fn merge_entry_order_rules() {
         let stems: Vec<String> = ["clean", "fuzz", "trem"]
             .iter()
             .map(|s| s.to_string())
@@ -3089,50 +3041,6 @@ mod tests {
                 .map(|e| (e.stem.as_str(), e.enabled))
                 .collect::<Vec<_>>(),
             vec![("trem", true), ("fuzz", true), ("clean", false)]
-        );
-        // Toggle a disabled one on: snaps to the end of the enabled block.
-        v.iter_mut().find(|e| e.stem == "clean").unwrap().enabled = true;
-        resort_entries(&mut v, &stems);
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("trem", true), ("fuzz", true), ("clean", true)]
-        );
-        // Disable the head of the chain: it drops to the disabled block,
-        // the rest keeps its order.
-        v[0].enabled = false;
-        resort_entries(&mut v, &stems);
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("fuzz", true), ("clean", true), ("trem", false)]
-        );
-    }
-
-    #[test]
-    fn move_enabled_walks_the_chain_order() {
-        let mut v: Vec<UiEntry> = ["a", "b", "c", "d"]
-            .iter()
-            .map(|s| UiEntry {
-                stem: s.to_string(),
-                enabled: *s != "c",
-                params: vec![],
-            })
-            .collect();
-        // v order: a(on) b(on) c(off) d(on) — enabled chain is a,b,d.
-        assert!(move_enabled(&mut v, 3, true), "d moves up past b");
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("a", true), ("d", true), ("c", false), ("b", true)]
-        );
-        assert!(!move_enabled(&mut v, 0, true), "head cannot go up");
-        assert!(
-            !move_enabled(&mut v, 2, true),
-            "disabled entries never move"
         );
     }
 
@@ -8064,6 +7972,34 @@ mod v248_pool_tests {
         assert_eq!(
             n, 1,
             "compile_effect must take the per-artifact lock exactly once; found {n}"
+        );
+    }
+
+    /// v345 (card t_096e194e) dead-pub-surface pin: `process_private` /
+    /// `process_raw` are the offline-DSP pin drivers and stay PRIVATE; the
+    /// vestigial UiEntry reorder helpers are GONE (no production surface
+    /// ever touched them). Needles concat!-split (vacuity doctrine) — this
+    /// scan reads the whole file, pin literals included.
+    #[test]
+    fn v345_dead_surface_fx() {
+        let src = include_str!("fx.rs");
+        assert!(
+            !src.contains(concat!("pub fn ", "process_private(")),
+            "process_private must stay private (v345)"
+        );
+        assert!(src.contains(concat!("fn ", "process_private(&self")));
+        assert!(
+            !src.contains(concat!("pub unsafe fn ", "process_raw(")),
+            "process_raw must stay private (v345)"
+        );
+        assert!(src.contains(concat!("unsafe fn ", "process_raw(&self")));
+        assert!(
+            !src.contains(concat!("fn ", "resort_entries(")),
+            "resort_entries retired (v345)"
+        );
+        assert!(
+            !src.contains(concat!("fn ", "move_enabled(")),
+            "move_enabled retired (v345)"
         );
     }
 }
