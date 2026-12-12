@@ -42258,6 +42258,107 @@ fn fit_mono(ui: &egui::Ui, s: &str, px: f32) -> String {
     out
 }
 
+/// v339 (card t_b548bab9): ONE painter for the MIDI monitor's message rows —
+/// the last-message frame AND the log lines ride it (law 6: no twin). The
+/// ladder degrades by WIDTH, measured per row (the fit_mono idiom —
+/// monospace glyph width, never a guessed budget):
+///
+/// 1. the `[ts]` + event-name prefix fits -> ONE line; the describe rides
+///    the MEASURED remainder (truncated with '…', skipped when nothing
+///    readable is left) and the hex tail only on the wide rung (v44 order);
+/// 2. it does not fit -> the row STACKS in two lines: ts + name on top (the
+///    event name keeps its full width whenever it fits beside a >=2-glyph
+///    ts stub — it is what the user reads), the describe below.
+///
+/// At no width does the row end up blank: the fixed prefix is the part that
+/// survives, exactly like v44 R1 promised — the old single-row layout just
+/// clipped it out of existence once the window got narrower than the prefix
+/// (the user's "shows empty" report). Returns the row's primary response —
+/// the caller hangs the v177 hover text on it. `prominent` selects the
+/// last-message frame's styling (strong name, plain describe, separator
+/// before the hex tail).
+fn midi_msg_row(
+    ui: &mut egui::Ui,
+    ts: &str,
+    type_name: &str,
+    describe: &str,
+    raw_hex: &str,
+    wide: bool,
+    prominent: bool,
+) -> egui::Response {
+    let avail = ui.available_width();
+    let fid = ui.style().text_styles[&egui::TextStyle::Monospace].clone();
+    let cw = ui.ctx().fonts_mut(|f| f.glyph_width(&fid, '0')).max(1.0);
+    let s = ui.spacing().item_spacing.x;
+    let ts_bracketed = format!("[{ts}]");
+    let ts_px = (ts.chars().count() + 2) as f32 * cw;
+    let name_px = type_name.chars().count() as f32 * cw;
+    let name_rt = |txt: String| {
+        let rt = RichText::new(txt).monospace();
+        if prominent {
+            rt.strong()
+        } else {
+            rt
+        }
+    };
+    let desc_rt = |txt: String| {
+        let rt = RichText::new(txt).monospace();
+        if prominent {
+            rt
+        } else {
+            rt.weak()
+        }
+    };
+    if ts_px + s + name_px <= avail {
+        // Rung 1 — one line: [ts] + name + describe on the measured
+        // remainder; the hex tail rides only the wide rung (v44 order).
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(ts_bracketed.as_str()).weak().monospace());
+            ui.label(name_rt(type_name.to_string()));
+            let mut rest = ui.available_width();
+            if wide {
+                rest -= (raw_hex.chars().count() + 2) as f32 * cw + s;
+                if prominent {
+                    rest -= s; // the separator's breathing room
+                }
+            }
+            if rest >= 2.0 * cw {
+                ui.label(desc_rt(fit_mono(ui, describe, rest)));
+            }
+            if wide {
+                if prominent {
+                    ui.separator();
+                }
+                ui.label(RichText::new(format!("| {raw_hex}")).weak().monospace());
+            }
+        })
+        .response
+    } else {
+        // Rung 2 — stacked: line 1 keeps the sacred prefix (the event name
+        // takes its full width whenever it fits beside a >=2-glyph ts
+        // stub), line 2 the describe. The hex never rides a stacked row:
+        // stacking implies a width below the v44 `wide` gate anyway.
+        let (ts_w, name_w) = if name_px + s + 2.0 * cw <= avail {
+            ((avail - s - name_px).max(2.0 * cw), name_px)
+        } else {
+            let tw = ((avail - s) * 0.4).max(2.0 * cw);
+            (tw, (avail - s - tw).max(2.0 * cw))
+        };
+        let r = ui
+            .horizontal(|ui| {
+                ui.label(
+                    RichText::new(fit_mono(ui, &ts_bracketed, ts_w))
+                        .weak()
+                        .monospace(),
+                );
+                ui.label(name_rt(fit_mono(ui, type_name, name_w)));
+            })
+            .response;
+        ui.label(desc_rt(fit_mono(ui, describe, avail)));
+        r
+    }
+}
+
 fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
     // v25: ONE honest state line instead of a static paragraph.
     // It says what the monitor sees RIGHT NOW; the pw-link
@@ -42269,6 +42370,14 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
     // forcing the window wide — status text wraps, the hex tail and the
     // source list give way when narrow, and log lines truncate with the
     // timestamp + event name (the part you read) always intact.
+    //
+    // v339 (card t_b548bab9): "fold first, clip later" now holds at EVERY
+    // width. The old single-row layout clipped the ts + event name out of
+    // existence once the window got narrower than the fixed prefix (the
+    // user's "shows empty" report at the stock ~96.5 px dock): the rows
+    // ride midi_msg_row — the describe truncates on the measured
+    // remainder, and a row that cannot carry its prefix stacks in two
+    // lines. The fold ORDER above is untouched.
     let wide = ui.available_width() >= 430.0;
     ui.horizontal_wrapped(|ui| {
         let (state, warn) = match (&app.last_midi, app.midi_sources.is_empty()) {
@@ -42340,29 +42449,20 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
         egui::Frame::group(ui.style())
             .inner_margin(6.0)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("[{}]", last.ts)).weak().monospace());
-                    ui.label(RichText::new(last.type_name).strong().monospace());
-                    let name_w = ui.available_width();
-                    ui.label(
-                        RichText::new(if wide {
-                            last.describe.clone()
-                        } else {
-                            fit_mono(ui, &last.describe, (name_w * 0.55).max(40.0))
-                        })
-                        .monospace(),
-                    );
-                    // The raw bytes are debugging detail — a narrow
-                    // monitor drops them first (v44 fold order).
-                    if wide {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("| {}", last.raw_hex))
-                                .weak()
-                                .monospace(),
-                        );
-                    }
-                });
+                // v339: the SAME row painter as the log lines (law 6 — no
+                // twin), prominent styling: strong name, plain describe,
+                // the hex separator. The raw bytes stay debugging detail —
+                // a narrow monitor drops them first (v44 fold order), and
+                // a too-narrow row now STACKS instead of clipping blank.
+                midi_msg_row(
+                    ui,
+                    &last.ts,
+                    last.type_name,
+                    &last.describe,
+                    &last.raw_hex,
+                    wide,
+                    true,
+                );
             });
     }
 
@@ -42394,27 +42494,20 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
         .show(ui, |ui| {
             // Newest first (log is push_front).
             for line in app.midi_log.iter() {
-                // One budgeted row: ts + name are sacred, describe
-                // truncates, hex rides only when wide (v44 R1).
-                let avail = ui.available_width();
-                let desc_w = (avail - 190.0 - if wide { 110.0 } else { 0.0 }).max(50.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("[{}]", line.ts)).weak().monospace());
-                    ui.label(RichText::new(line.type_name).monospace());
-                    ui.label(
-                        RichText::new(fit_mono(ui, &line.describe, desc_w))
-                            .weak()
-                            .monospace(),
-                    );
-                    if wide {
-                        ui.label(
-                            RichText::new(format!("| {}", line.raw_hex))
-                                .weak()
-                                .monospace(),
-                        );
-                    }
-                })
-                .response
+                // v339: ONE row painter for every row — ts + name are
+                // sacred, describe truncates on the measured remainder,
+                // hex rides only when wide (v44 R1), and a row too narrow
+                // for its fixed prefix STACKS in two lines instead of
+                // clipping to blank (the "shows empty" fix).
+                midi_msg_row(
+                    ui,
+                    &line.ts,
+                    line.type_name,
+                    &line.describe,
+                    &line.raw_hex,
+                    wide,
+                    false,
+                )
                 // v177 (ts-022 AC2 + the v160 truth law): every row states
                 // where it came from and what consumes such messages —
                 // TRUE for any message class and any synth class (stock
@@ -103466,6 +103559,145 @@ mod tests {
                     title.is_none(),
                     "w={w}: below the budget the v44 R1 gate folds the title out: {title:?}"
                 );
+            }
+        }
+    }
+
+    // ---------------- v339 (card t_b548bab9) ----------------
+
+    /// v339: the MIDI MONITOR body must render READABLE text at ANY width.
+    /// User report: "The MIDI monitor just shows empty if it doesn't have
+    /// enough horizontal space to fully render everything." At the stock
+    /// ~96.5 px dock the fixed `[ts]` + event-name prefix (~20 mono chars +
+    /// spacing) overflows the non-wrapping row and egui clips the trailing
+    /// galleys out of existence — the log LOOKS blank even with entries.
+    /// The ladder (full -> describe truncates -> the row stacks in two
+    /// lines) must keep timestamp + event name painted at every width;
+    /// v44 R1's fold ORDER (hex + source list give way first) is untouched.
+    ///
+    /// Visibility note: egui EMITS clipped galleys (that is why the v25/v44
+    /// emission probes stayed green on the broken layout) — this pin checks
+    /// the galley is fully inside the window body, or a deliberate '…'
+    /// truncation of it: what the USER actually sees.
+    #[test]
+    fn v339_monitor_body_renders_name_at_every_width() {
+        // (window width, wide-rung expectation). NOTE: the v44 `wide` gate
+        // reads BODY width (>=430), so a 430 px window (~418 px body) is
+        // still a line-tier width — the wide rung of the ladder is 560.
+        for (w, wide_rung) in [
+            (96.5f32, false),
+            (160.0, false),
+            (300.0, false),
+            (430.0, false),
+            (560.0, true),
+        ] {
+            // fresh ctx per width: egui remembers a window's size by id.
+            let ctx = egui::Context::default();
+            let mut app = headless_app("v339body");
+            app.show_midi = true;
+            app.midi_sources = vec!["dev:out".into()];
+            app.last_midi = Some(MidiLine {
+                ts: "12:34:56".into(),
+                type_name: "NOTE ON",
+                describe: "ch 01  note C4 (60)  vel 100".into(),
+                raw_hex: "90 3C 64".into(),
+            });
+            app.midi_log.push_back(MidiLine {
+                ts: "12:34:56".into(),
+                type_name: "NOTE ON",
+                describe: "ch 01  note C4 (60)  vel 100".into(),
+                raw_hex: "90 3C 64".into(),
+            });
+            app.midi_log.push_back(MidiLine {
+                ts: "12:34:57".into(),
+                type_name: "PITCH BEND",
+                describe: "ch 01  value 8192".into(),
+                raw_hex: "E0 00 40".into(),
+            });
+            frame(&mut app, &ctx, vec![]);
+            float_out(&mut app, 2);
+            app.side_wins.monitor = [600.0, 300.0, w, 235.0];
+            for _ in 0..2 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let r = win_rect(&app, 2);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            // Body band: below the titlebar carry, inside the window rect.
+            let body = egui::Rect::from_min_max(
+                egui::pos2(r[0] - 1.0, r[1] + 26.0),
+                egui::pos2(r[0] + r[2] + 1.0, r[1] + r[3]),
+            );
+            let mut galleys: Vec<(String, egui::Rect)> = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    let local = t.galley.rect;
+                    let rect =
+                        egui::Rect::from_min_size(t.pos + local.min.to_vec2(), local.size());
+                    if body.intersects(rect) {
+                        galleys.push((t.galley.text().to_string(), rect));
+                    }
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            // DIAG: the exact painted inventory at this width — the blank-row
+            // mechanism reads straight off this list in any red log.
+            eprintln!("V339DIAG w={w} win={r:?} body={body:?}");
+            for (t, g) in &galleys {
+                eprintln!("  V339DIAG   {g:?} {t:?}");
+            }
+            let texts: Vec<&str> = galleys.iter().map(|(t, _)| t.as_str()).collect();
+            assert!(!galleys.is_empty(), "w={w}: the monitor body paints SOMETHING");
+            // The event name renders: full galley fully inside the body, or
+            // a deliberate fit_mono '…' truncation of it.
+            for name in ["NOTE ON", "PITCH BEND"] {
+                let ok = galleys.iter().any(|(t, g)| {
+                    if t == name {
+                        g.min.x >= body.min.x - 0.5 && g.max.x <= body.max.x + 0.5
+                    } else if let Some(stem) = t.strip_suffix('\u{2026}') {
+                        !stem.is_empty() && name.starts_with(stem) && body.intersects(*g)
+                    } else {
+                        false
+                    }
+                });
+                assert!(
+                    ok,
+                    "w={w}: the event name {name:?} does not render readably — painted: {texts:?}"
+                );
+            }
+            // The timestamp renders too (full or truncated).
+            let ts_ok = galleys.iter().any(|(t, g)| {
+                if t == "[12:34:56]" || t == "[12:34:57]" {
+                    g.min.x >= body.min.x - 0.5 && g.max.x <= body.max.x + 0.5
+                } else if let Some(stem) = t.strip_suffix('\u{2026}') {
+                    ("[12:34:56]").starts_with(stem) || ("[12:34:57]").starts_with(stem)
+                } else {
+                    false
+                }
+            });
+            assert!(
+                ts_ok,
+                "w={w}: the timestamp does not render readably — painted: {texts:?}"
+            );
+            // v44 R1 fold order: the hex tail + source list ride ONLY the
+            // wide rung (the existing body-width gate — untouched).
+            let hex = galleys.iter().any(|(t, _)| t.contains("90 3C 64"));
+            let srcs = galleys.iter().any(|(t, _)| t.contains("sources auto-linked"));
+            if wide_rung {
+                assert!(hex, "w={w}: the wide rung still carries the hex tail");
+                assert!(srcs, "w={w}: the wide rung still lists the sources");
+            } else {
+                assert!(!hex, "w={w}: narrow rows still fold the hex tail (v44 order)");
+                assert!(!srcs, "w={w}: narrow body still folds the source list (v44 order)");
             }
         }
     }
