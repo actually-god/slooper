@@ -2,7 +2,10 @@
 """Build slooper's bundled piano: extract the 'Piano 1' instrument from
 TimGM6mb.sf2 (GPL-2, Tim Brechbill — see synths/THIRD-PARTY-NOTICES.md)
 into a compact binary blob and splice it (base64) into synths/piano.rs
-via synths/piano.rs.template.
+IN PLACE — the live file is the single source. v343 (card t_83917989)
+retired the old build template after it drifted four stamps behind
+piano.rs and a regeneration off it silently reverted the v164 +
+stamp-6..9 fixes.
 
 Source soundfont (NOT vendored here; 5.3 MB):
     http://deb.debian.org/debian/pool/main/t/timgm6mb-soundfont/timgm6mb-soundfont_1.3.orig.tar.gz
@@ -19,9 +22,11 @@ temperament everywhere (verified against `fluidsynth -F` reference
 renders, within 10 cents = the recording's own temperament).
 
 Usage:  python3 tools/build_piano.py TimGM6mb.sf2 [--check]
-Writes synths/piano.rs from the template + blob.
+Rewrites ONLY the BLOB_B64 line of synths/piano.rs; every other byte of
+the live file is preserved verbatim, and the write is refused unless
+exactly one anchor line is found.
 """
-import argparse, base64, hashlib, math, os, struct, sys
+import argparse, base64, hashlib, math, os, re, struct, sys
 
 try:
     import numpy as np
@@ -30,7 +35,6 @@ except ImportError:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-TEMPLATE = os.path.join(ROOT, "synths", "piano.rs.template")
 OUT = os.path.join(ROOT, "synths", "piano.rs")
 
 GEN_ATTENUATION = 48
@@ -287,11 +291,25 @@ def main():
     b64 = base64.b64encode(bytes(blob)).decode()
     if args.check:
         return
-    tpl = open(TEMPLATE).read()
-    assert "%%BLOB%%" in tpl
-    out = tpl.replace("%%BLOB%%", b64)
-    open(OUT, "w").write(out)
-    print("wrote", OUT, len(out), "bytes")
+    # v343 (card t_83917989): splice IN PLACE — the live synths/piano.rs is
+    # the single source (v149 doctrine). The old build template drifted four
+    # stamps behind piano.rs and a regeneration off it silently reverted the
+    # v164 + stamp-6..9 fixes. Replace exactly the BLOB_B64 line; every other
+    # byte survives verbatim (newline='' at both ends: no CRLF translation on
+    # any platform). Refuse to write unless exactly one anchor is found.
+    cur = open(OUT, "r", newline="").read()
+    anchor = re.compile(r'(const BLOB_B64: &str = ")[^"]*(";)')
+    hits = len(anchor.findall(cur))
+    if hits != 1:
+        sys.exit(
+            f"splice refused: expected exactly one BLOB_B64 anchor line in {OUT}, "
+            f"found {hits} — refusing to write; the const must stay a single line"
+        )
+    out = anchor.sub(lambda m: m.group(1) + b64 + m.group(2), cur, count=1)
+    assert len(anchor.findall(out)) == 1
+    with open(OUT, "w", newline="") as f:
+        f.write(out)
+    print("spliced", OUT, len(out), "bytes")
 
 
 if __name__ == "__main__":
