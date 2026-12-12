@@ -72,8 +72,8 @@ On Debian/Ubuntu you can skip the tar entirely: grab
 `slooper-<version>_amd64.deb` from the same Releases page — apt pulls the
 runtime deps for you (`sudo apt install ./slooper-<version>_amd64.deb`,
 remove again with `sudo apt remove slooper`). Fedora/openSUSE likewise:
-`slooper-<version>-1.fc40.x86_64.rpm`
-(`sudo dnf install ./slooper-<version>-1.fc40.x86_64.rpm` or
+`slooper-<version>-1.fc45.x86_64.rpm`
+(`sudo dnf install ./slooper-<version>-1.fc45.x86_64.rpm` or
 `sudo rpm -Uvh …rpm`). Same binary, same payload as the tar.zst — the
 packages exist to answer "there's no .deb/.rpm" reports; the tar.zst
 stays the reference artifact.
