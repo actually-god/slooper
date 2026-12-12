@@ -937,6 +937,11 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tmix_column\tapp.synth_pick = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
 Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, why: "skip:continuous-scroll — v254 (card t_2408681d) scrollbar drag sets a continuous view offset; the strips+viewport moving IS the feedback, and a per-frame status echo would spam (the v34 R6 / v184 wheel paths to the same offset never echo)" },
+    // v340 (t_7915a9b0): the grid's horizontal scrollbar drag — the same
+    // continuous-scroll class as the mixer bar above: the ruler+lane pan
+    // moving IS the feedback, and the wheel paths to the same offset
+    // never echo either.
+    Ex { kind: "blk", site: "ui.rs\tcentral_panels\tapp.hscroll = target;", n: 1, why: "skip:continuous-scroll — v340 (card t_7915a9b0) grid horizontal-scrollbar drag sets a continuous view offset; the ruler+lanes panning IS the feedback, and a per-frame status echo would spam (the wheel paths to the same offset never echo)" },
     // v271 (t_e1e33b3c): the lane-seam resize setter — the seam drag writes
     // the height per frame; the lane growing under the pointer IS the
     // feedback (v254 continuous-scroll class), the hover echo names the
