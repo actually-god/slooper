@@ -268,8 +268,8 @@ extern "C" fn process_st(
     if smooth != s.k_smooth {
         s.k_smooth = smooth;
         let tau = (smooth.max(0.1) * 0.001 * s.sr).max(1.0);
-        s.c_a = (-(1.0 / (tau * 0.35))).exp();
-        s.c_r = (-(1.0 / tau)).exp();
+        s.c_a = dsp::one_pole_tau(tau * 0.35);
+        s.c_r = dsp::one_pole_tau(tau);
     }
     let c = if raw > s.gate { s.c_a } else { s.c_r };
     s.gate = c * s.gate + (1.0 - c) * raw;
