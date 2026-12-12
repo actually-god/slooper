@@ -8260,6 +8260,7 @@ mod v248_pool_tests {
     // to touch the reference expression here too, deliberately.
 
     #[test]
+    #[allow(clippy::excessive_precision)] // the 8.685889638 reference is the scripts' load-bearing f32 literal
     fn v352_dsp_helper_math_is_bit_exact() {
         // One-pole laws vs the inline expressions the migrated scripts ran
         // (same operand order => bit-equality, not tolerance).
