@@ -717,6 +717,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The MIDI bindings window grows to any size.** Docked with few or no
+  bound controls, the bindings subwindow refused to extend beyond its
+  content: dragging the dock divider snapped the window back to the
+  height of the list, and the size you reached never stuck. The body now
+  always fills the window it is given — the space below the last bound
+  control is simply empty — so the divider drag grows the window, the
+  grown size is the one remembered for that dock area, and it behaves
+  the same whether the window sits alone on an edge or stacked with
+  other windows.
 - **Pitch bends drawn in the piano roll now reach hosted plugins.**
   Per-note pitch curves (and glide-lane glides) were partially or wholly
   lost on the way to VST/VST3/CLAP instruments: right after a plugin was
