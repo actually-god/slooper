@@ -1840,11 +1840,15 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
     stats
 }
 
+/// v338: one element iteration's bindings — `(edge, track_idx)`: the edge
+/// family fills the first slot, the `for: "tracks"` family the second.
+type IterBind = (Option<(u16, u16, u8)>, Option<u16>);
+
 fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
     // v338: Per::Tracks joins the iteration families — one iteration per
     // VM track (the per-track decoration family; an anchor's `"=$track"`
     // track binding rides the same index).
-    let iterations: Vec<(Option<(u16, u16, u8)>, Option<u16>)> = match el.per {
+    let iterations: Vec<IterBind> = match el.per {
         Per::Once => vec![(None, None)],
         Per::Edges => frame
             .vm

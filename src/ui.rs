@@ -57014,7 +57014,12 @@ mod tests {
                     s.push_str(&format!("R{:?}|{:?}|{:?}", r.rect, r.fill, r.stroke));
                 }
                 egui::epaint::Shape::Circle(c) => {
-                    s.push_str(&format!("C{:?}|{:?}|{:?}", c.center, c.radius, c.fill));
+                    // The marker is "Cir", NOT a bare "C" — a bare-C format
+                    // prefix would collide with the v166 note-name source
+                    // scan's needle (the ledger's substring-trap class), and
+                    // THAT scan reads comments too — do not quote the needle
+                    // here, even to explain its absence.
+                    s.push_str(&format!("Cir{:?}|{:?}|{:?}", c.center, c.radius, c.fill));
                 }
                 egui::epaint::Shape::Text(t) => {
                     let mut cols = String::new();
