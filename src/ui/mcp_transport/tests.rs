@@ -349,3 +349,41 @@ fn v290_transport_event_arm_shares_the_mirror_body() {
         assert!(me.contains(needle), "mcp_transport must ride the shared seam {needle}");
     }
 }
+
+/// v346: seconds/bar need the engine rate; at sr==0 they used to silently seek
+/// to sample 0 / bar-1 (bar_samples clamps to 1) and ack it as observed.
+/// Refused with `busy` BEFORE anything applies (atomic), as clips.pos_trio does.
+#[test]
+fn v346_transport_set_seconds_bar_refused_while_rate_unknown() {
+    let mut app = headless_app("v346rate");
+    app.sample_rate = 0;
+    app.backend.engine.seek_to(777);
+    for args in [
+        json!({"seconds": 2.0}),
+        json!({"bar": 4}),
+        json!({"bar": 4, "bpm": 90}),
+        json!({"seconds": 1.0, "metronome": true}),
+    ] {
+        let e = is_error(&mut app, "transport.set", args.clone());
+        assert_eq!(e["error"], json!("busy"), "{args} must be refused at sr==0: {e}");
+        assert!(e["message"].as_str().unwrap_or_default().contains("not ready"), "{args}: {e}");
+        assert_eq!(app.backend.engine.pos(), 777, "{args}: playhead must not move");
+    }
+    assert!(!app.metro_on, "refusal is atomic: metronome flag must not half-apply");
+    // raw position stays rate-independent
+    let s = structured(&mut app, "transport.set", json!({"position": 1234}));
+    assert_eq!(s["transport"]["position"], json!(1234));
+}
+
+/// v346 positive polarity: once the rate is known the same inputs seek correctly.
+#[test]
+fn v346_transport_set_seconds_bar_seek_when_rate_known() {
+    let mut app = headless_app("v346ok");
+    app.sample_rate = 48_000;
+    let s = structured(&mut app, "transport.set", json!({"seconds": 2.0}));
+    assert_eq!(s["transport"]["position"], json!(96_000));
+    let bar = app.bar_samples();
+    let s = structured(&mut app, "transport.set", json!({"bar": 4}));
+    assert_eq!(s["transport"]["position"], json!(3 * bar));
+    assert!(3 * bar > 3, "bar length must be a real length at a known rate");
+}
