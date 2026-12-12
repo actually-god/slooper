@@ -186,6 +186,7 @@ impl Automation {
     /// `clip_pos` covering `play_len` source samples from `cut`, looping
     /// the curve with period `len_samples` (R4 semantics: the clip window
     /// CLIPS the asset, never stretches it).
+    #[allow(dead_code)] // the R4 semantics pin reads it (v345: was pub)
     fn eval_at(&self, clip_pos: i64, pos: i64, cut: i64, play_len: i64) -> f32 {
         let rel = pos.saturating_sub(clip_pos).saturating_add(cut);
         let local = if self.len_samples.max(1) == 0 {

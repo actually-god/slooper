@@ -290,6 +290,7 @@ impl LufsMeter {
     /// Since v231 this saturates at [`WINDOW_RING`] — the ring is all
     /// the raw window history kept; the session-long I/LRA state lives
     /// in the accumulators.
+    #[allow(dead_code)] // meter-pin ring readback only (v345: was pub)
     fn windows_done(&self) -> usize {
         self.filled
     }
@@ -1161,6 +1162,7 @@ impl MeterRing {
         n
     }
 
+    #[allow(dead_code)] // ui.rs meter-drain pin reads it cross-module (v345: was pub)
     pub(crate) fn frames_available(&self) -> usize {
         self.head.load(Ordering::Acquire) - self.tail.load(Ordering::Relaxed)
     }

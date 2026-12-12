@@ -1280,6 +1280,7 @@ impl Instance {
     /// Process one sample with this instance's own current slider values.
     /// Call only from a single thread that owns the instance (offline
     /// renders); the live audio path uses the generation-stamped snapshot.
+    #[allow(dead_code)] // offline-DSP pin driver only (v345: was pub, zero production callers)
     fn process_private(&self, input: f32) -> f32 {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1344,6 +1345,7 @@ impl Instance {
     /// # Safety
     /// Same contract as [`Self::call_sample_st`]: a live instance whose
     /// owner lock is held, caller-frozen params.
+    #[allow(dead_code)] // raw-stereo pin driver only (v345: was pub)
     #[inline]
     unsafe fn process_raw(&self, input: (f32, f32), sc: f32, params: &[f32; MAX_PARAMS]) -> (f32, f32) {
         self.call_sample_st(input.0, input.1, params, sc)
@@ -3035,7 +3037,7 @@ mod tests {
             enabled: true,
             params: vec![],
         });
-        let mut v = merge_entries(&v, &stems, &[]);
+        let v = merge_entries(&v, &stems, &[]);
         assert_eq!(
             v.iter()
                 .map(|e| (e.stem.as_str(), e.enabled))
