@@ -688,6 +688,10 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui/igraph_view.rs", "const ROW_H: f32 = 20.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_layout_geometry + v301_igraph_edges_anchor_on_rows); card comment on t_2076e182
     ("ui/igraph_view.rs", "const STUB_LEN: f32 = 24.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_layout_geometry + v301_igraph_edges_anchor_on_rows); card comment on t_2076e182
     ("tune.rs", "pub const BUNDLED_PACK_EDO: u32 = 24;", 1), // v336 (card t_76bb6854): NOT geometry — the bundled 24-EDO pack's default-binding EDO number, caught by the mechanical const scan; ONE home for the default binding (tune::ensure_bundled_default); pinned by v336_default_binding_law; card comment on t_2076e182
+    ("config.rs", "pub const DOCK_HIST_PER_WINDOW: usize = 32;", 1), // v337 (card t_5c1e5f9c): dock-geometry-history LRU cap — persistence bound (zero geometry), single home read only by DockHist::trim; card comment on t_5c1e5f9c
+    ("config.rs", "pub const DOCK_HIST_PER_EDGE: usize = 6;", 1), // v337 (card t_5c1e5f9c): per-(window,edge) history cap — persistence bound (zero geometry), single home read only by DockHist::trim; card comment on t_5c1e5f9c
+    ("config.rs", "pub const DOCK_HIST_GLOBAL_CAP: usize = 512;", 1), // v337 (card t_5c1e5f9c): hard global record cap so a config cannot grow unbounded — persistence bound (zero geometry), single home read only by DockHist::trim; card comment on t_5c1e5f9c
+    ("config.rs", "pub const DOCK_HIST_MAX_PX: f32 = 16384.0;", 1), // v337 (card t_5c1e5f9c): hostile-input clamp ceiling for a hand-edited history rect — persistence bound (not layout geometry), single home read by DockGeomRec::new + the restore lookup; card comment on t_5c1e5f9c
 ];
 
 

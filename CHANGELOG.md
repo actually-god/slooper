@@ -22,6 +22,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   bring your own packs as before (font + optional `pack.toml` under
   `edo-fonts/<name>/`). The font's full OFL license text ships inside the
   pack folder and in every release artifact.
+- **Subwindows remember the size they last had in every dock area.**
+  Move a window to an edge, give it a size, move it away — and when it
+  comes back to that same edge and position, even days later, the size
+  you left there is restored (the blue ghost slot shows it before you
+  drop). Every window — the four panels and every tool/plugin window —
+  keeps a bounded most-recently-used history per dock area and per
+  floating pocket; there is no time expiry, and the cache is capped so
+  the config can never grow unbounded. A spot never used before opens
+  with the default size exactly as before; hand-edited garbage in the
+  saved history is sanitized, never a crash.
 - **Custom UI elements and widget skins from themes.** A theme can now draw
   its own bounded overlay elements — rectangles, lines, circles, arcs,
   béziers, polylines, text and images — anchored to named surfaces (mixer

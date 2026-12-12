@@ -602,6 +602,220 @@ impl WinLayout {
     }
 }
 
+/// v337 (card t_5c1e5f9c): per-dock-area geometry history — the
+/// "remembers the last size it was THERE" cache. Every subwindow (the
+/// four primaries and every dynamic window) keeps a bounded LRU of
+/// geometry records, one per DOCK CONTEXT, so moving a window around any
+/// number of times and bringing it back to a place it used to occupy —
+/// even days later — restores the size it last had there.
+///
+/// The bounds are COUNT-based only: NO time expiry (the report asked for
+/// entries days old to survive), eviction is LRU. The hard global cap
+/// keeps a long-running config from growing unbounded.
+pub const DOCK_HIST_PER_WINDOW: usize = 32;
+pub const DOCK_HIST_PER_EDGE: usize = 6;
+pub const DOCK_HIST_GLOBAL_CAP: usize = 512;
+pub const DOCK_HIST_MAX_PX: f32 = 16384.0;
+/// The FLOAT context's edge code (the four dock edges are 0..3) — a
+/// window's float rect is remembered as its own context, beside the
+/// per-edge dock records.
+pub const DOCK_HIST_EDGE_FLOAT: u8 = 4;
+/// Along-slot rank buckets: orders above this share the top bucket (a
+/// window deep in a long stack still finds its own place back).
+pub const DOCK_HIST_RANK_MAX: u8 = 7;
+
+/// v337: one remembered geometry for one dock context. `along`/`across`
+/// follow the window's edge orientation — edge 0/1 (left/right): along =
+/// height, across = width; edge 2/3 (bottom/top): along = width, across
+/// = height; the FLOAT context: along = float width, across = float
+/// height. `at` is the unix-ms stamp of the last commit — LRU order
+/// ONLY, never an expiry gate.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DockGeomRec {
+    pub along: f32,
+    pub across: f32,
+    pub at: u64,
+}
+
+impl DockGeomRec {
+    /// The ONLY write path into a record: hostile values (non-finite,
+    /// sub-8 px, past DOCK_HIST_MAX_PX) sanitize to the store's own
+    /// never-recorded convention (0.0 = "no preference") / the clamp.
+    pub fn new(along: f32, across: f32, at: u64) -> Self {
+        let clean = |v: f32| {
+            if !v.is_finite() || v < 8.0 {
+                0.0
+            } else {
+                v.min(DOCK_HIST_MAX_PX)
+            }
+        };
+        DockGeomRec {
+            along: clean(along),
+            across: clean(across),
+            at,
+        }
+    }
+}
+
+/// v337: the dock context a record belongs to — the exact edge, the
+/// along-slot rank BUCKET (0..=DOCK_HIST_RANK_MAX) and whether the window
+/// sat in a multi-member tab group. The same triple is "the same place"
+/// for the user; a context never seen has no record and the landing
+/// keeps the pre-v337 behavior.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct DockCtx {
+    pub edge: u8,
+    pub rank: u8,
+    pub tabbed: bool,
+}
+
+/// v337: one entry — a context plus the geometry last used there.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DockGeomEnt {
+    pub ctx: DockCtx,
+    pub rec: DockGeomRec,
+}
+
+/// v337: window identity key → recency-ordered contexts (most recent
+/// first). The keys are the persisted dock tables' own identity keys
+/// (`PrimKind` for the four primaries, the `DynKind` key for dynamic
+/// windows), so a record can never outlive its window's address.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DockHist(pub std::collections::BTreeMap<String, Vec<DockGeomEnt>>);
+
+impl DockHist {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Enforce every bound after a mutation — per-window count,
+    /// per-(window, edge) count, global count. Recency = list position
+    /// (most recent first); the global pass drops the oldest `at` stamps
+    /// first. Count-based ONLY — never a time gate.
+    pub fn trim(&mut self) {
+        for list in self.0.values_mut() {
+            list.truncate(DOCK_HIST_PER_WINDOW);
+            let mut per_edge = [0usize; 4];
+            list.retain(|e| {
+                if e.ctx.edge >= DOCK_HIST_EDGE_FLOAT {
+                    // the float context is one entry by construction
+                    return true;
+                }
+                let s = e.ctx.edge as usize;
+                per_edge[s] += 1;
+                per_edge[s] <= DOCK_HIST_PER_EDGE
+            });
+        }
+        let total: usize = self.0.values().map(|v| v.len()).sum();
+        if total > DOCK_HIST_GLOBAL_CAP {
+            let mut all: Vec<(u64, String, usize)> = Vec::new();
+            for (k, v) in self.0.iter() {
+                for (p, e) in v.iter().enumerate() {
+                    all.push((e.rec.at, k.clone(), p));
+                }
+            }
+            all.sort();
+            // Oldest stamps first. Group the doomed positions per list
+            // and remove each list newest-index-first, so an earlier
+            // removal never shifts a not-yet-removed entry's index.
+            let mut doomed: std::collections::BTreeMap<String, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for entry in all.iter().take(total - DOCK_HIST_GLOBAL_CAP) {
+                doomed.entry(entry.1.clone()).or_default().push(entry.2);
+            }
+            for (k, mut ps) in doomed {
+                ps.sort_unstable();
+                if let Some(v) = self.0.get_mut(&k) {
+                    for p in ps.iter().rev() {
+                        if *p < v.len() {
+                            v.remove(*p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sanitize values + enforce bounds — the hostile-input gate (a
+    /// hand-edited config can neither panic nor poison the store).
+    pub fn sanitize(&mut self) {
+        for list in self.0.values_mut() {
+            for e in list.iter_mut() {
+                e.rec = DockGeomRec::new(e.rec.along, e.rec.across, e.rec.at);
+            }
+        }
+        self.trim();
+    }
+}
+
+/// v337: the LENIENT loader for `dock_hist`. Config::load quarantines
+/// the WHOLE config on a serde error, so a hand-edited history must
+/// never be able to fail parsing: decode into a Value tree, keep every
+/// structurally sane entry, sanitize the rest. Garbage becomes "no
+/// record" — never a lost config, never a panic.
+fn de_dock_hist<'de, D>(de: D) -> Result<DockHist, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(de)?;
+    let mut out = DockHist::default();
+    if let serde_json::Value::Object(map) = v {
+        for (k, val) in map {
+            let serde_json::Value::Array(entries) = val else {
+                continue;
+            };
+            let mut list = Vec::new();
+            for e in entries {
+                if let Some(ent) = dock_ent_from_value(&e) {
+                    list.push(ent);
+                }
+            }
+            if !list.is_empty() {
+                out.0.insert(k, list);
+            }
+        }
+    }
+    out.sanitize();
+    Ok(out)
+}
+
+fn dock_ent_from_value(v: &serde_json::Value) -> Option<DockGeomEnt> {
+    let serde_json::Value::Object(o) = v else {
+        return None;
+    };
+    let serde_json::Value::Object(ctx) = o.get("ctx")? else {
+        return None;
+    };
+    let serde_json::Value::Object(rec) = o.get("rec")? else {
+        return None;
+    };
+    let num = |x: Option<&serde_json::Value>| x.and_then(|v| v.as_f64());
+    let ctx = DockCtx {
+        edge: num(ctx.get("edge"))
+            .filter(|n| (0.0..=f64::from(DOCK_HIST_EDGE_FLOAT)).contains(n))
+            .unwrap_or(0.0) as u8,
+        rank: num(ctx.get("rank")).unwrap_or(0.0).clamp(0.0, 255.0) as u8,
+        tabbed: ctx.get("tabbed").and_then(|v| v.as_bool()).unwrap_or(false),
+    };
+    let at = num(rec.get("at")).filter(|n| *n >= 0.0).unwrap_or(0.0) as u64;
+    let f = |x: Option<&serde_json::Value>| -> f32 {
+        match num(x) {
+            Some(n) if n.is_finite() && n >= 8.0 => n as f32,
+            _ => 0.0,
+        }
+    };
+    Some(DockGeomEnt {
+        ctx,
+        rec: DockGeomRec {
+            along: f(rec.get("along")),
+            across: f(rec.get("across")),
+            at,
+        },
+    })
+}
+
 impl Default for SideWins {
     fn default() -> Self {
         SideWins {
@@ -1085,6 +1299,18 @@ pub struct Config {
     /// apply, delete. Each holds the complete dock/float/tab geometry.
     #[serde(default)]
     pub win_layouts: Vec<WinLayout>,
+    /// v337 (card t_5c1e5f9c): per-dock-area geometry history — each
+    /// subwindow remembers the size it last had in every place it was
+    /// docked (and its float rect), so re-docking to a spot restores it
+    /// even days later. Additive + default: configs without the field
+    /// load empty; the lenient loader can never quarantine a config over
+    /// it; an empty history does not serialize at all.
+    #[serde(
+        default,
+        deserialize_with = "de_dock_hist",
+        skip_serializing_if = "DockHist::is_empty"
+    )]
+    pub dock_hist: DockHist,
     /// v25: panel/window theme — "dark" (default) or "light". The
     /// arrangement canvas and piano roll keep their fixed studio palette
     /// either way (contrast for editing is intentional).
@@ -1243,6 +1469,7 @@ impl Default for Config {
             side_wins: SideWins::default(),
             dyn_docks: Vec::new(),
             win_layouts: Vec::new(),
+            dock_hist: DockHist::default(),
             theme: default_theme(),
             ui_theme: String::new(),
             mpe: false,
