@@ -38,50 +38,10 @@ const P_MIX: usize = 6; //     0..1
 const P_OUT: usize = 7; //     0..2
 const P_SPREAD: usize = 8; //  0..1 band-interleave depth
 
-#[derive(Clone, Copy)]
-struct Biquad {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-    x1: f64,
-    x2: f64,
-    y1: f64,
-    y2: f64,
-}
-
-impl Biquad {
-    const BYPASS: Biquad = Biquad {
-        b0: 1.0,
-        b1: 0.0,
-        b2: 0.0,
-        a1: 0.0,
-        a2: 0.0,
-        x1: 0.0,
-        x2: 0.0,
-        y1: 0.0,
-        y2: 0.0,
-    };
-    #[inline]
-    fn run(&mut self, x: f64) -> f64 {
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
-            - self.a1 * self.y1
-            - self.a2 * self.y2;
-        self.x2 = self.x1;
-        self.x1 = x;
-        self.y2 = self.y1;
-        self.y1 = y;
-        if !y.is_finite() {
-            self.x1 = 0.0;
-            self.x2 = 0.0;
-            self.y1 = 0.0;
-            self.y2 = 0.0;
-            return 0.0;
-        }
-        y
-    }
-}
+// v352: the DF1 biquad + NaN-reset run() + BYPASS const moved to the
+// shared `dsp::DspBiquad` (byte-identical laws); bpf() below still builds
+// the coefficients field-by-field.
+type Biquad = dsp::DspBiquad;
 
 #[derive(Clone, Copy)]
 struct Band {
@@ -133,7 +93,7 @@ fn bpf(f0: f64, q: f64, sr: f64) -> Biquad {
     let q = q.max(0.5);
     let w0 = core::f64::consts::TAU * f0 / sr;
     let (sw, cw) = w0.sin_cos();
-    let alpha = sw / (2.0 * q);
+    let alpha = dsp::rbj_alpha(sw, q);
     let a0 = 1.0 + alpha;
     Biquad {
         b0: alpha / a0,
@@ -183,8 +143,8 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         bands: Vec::new(),
         k_flo: 220.0,
         k_fhi: 7500.0,
-        c_att: (-(1.0 / (5.0 * 0.001 * sr))).exp(),
-        c_rel: (-(1.0 / (60.0 * 0.001 * sr))).exp(),
+        c_att: dsp::one_pole_ms(5.0, sr),
+        c_rel: dsp::one_pole_ms(60.0, sr),
         k_att: 5.0,
         k_rel: 60.0,
         k_peak: 1.3, // PARAMS default peakiness; a host starting elsewhere trips the guard
@@ -193,7 +153,7 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         lp: 0.0,
         lp_l: 0.0,
         lp_r: 0.0,
-        c_lp3k: (-(core::f64::consts::TAU * 3000.0 / sr)).exp(),
+        c_lp3k: dsp::one_pole_hz(3000.0, sr),
     };
     rebuild(&mut st);
     Box::into_raw(Box::new(st)) as *mut core::ffi::c_void
@@ -245,11 +205,11 @@ extern "C" fn process_sc(
 
     if att != s.k_att {
         s.k_att = att;
-        s.c_att = (-(1.0 / ((att.max(0.1) as f64) * 0.001 * s.sr))).exp();
+        s.c_att = dsp::one_pole_ms(att.max(0.1) as f64, s.sr);
     }
     if rel != s.k_rel {
         s.k_rel = rel;
-        s.c_rel = (-(1.0 / ((rel.max(1.0) as f64) * 0.001 * s.sr))).exp();
+        s.c_rel = dsp::one_pole_ms(rel.max(1.0) as f64, s.sr);
     }
     if peak != s.k_peak {
         s.k_peak = peak;
@@ -358,11 +318,11 @@ extern "C" fn process_st(
 
     if att != s.k_att {
         s.k_att = att;
-        s.c_att = (-(1.0 / ((att.max(0.1) as f64) * 0.001 * s.sr))).exp();
+        s.c_att = dsp::one_pole_ms(att.max(0.1) as f64, s.sr);
     }
     if rel != s.k_rel {
         s.k_rel = rel;
-        s.c_rel = (-(1.0 / ((rel.max(1.0) as f64) * 0.001 * s.sr))).exp();
+        s.c_rel = dsp::one_pole_ms(rel.max(1.0) as f64, s.sr);
     }
     if peak != s.k_peak {
         s.k_peak = peak;

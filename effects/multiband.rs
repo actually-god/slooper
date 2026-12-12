@@ -37,44 +37,16 @@ const P_EXT_SC: usize = 14; // 0..1 band-detector key blend (v207, appended)
 
 /// A 2nd-order Butterworth section (low or high). Coefficients recomputed
 /// only when the crossover frequency moves.
-#[derive(Clone, Copy)]
-struct Biquad {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-    x1: f64,
-    x2: f64,
-    y1: f64,
-    y2: f64,
-}
-
-impl Biquad {
-    fn run(&mut self, x: f64) -> f64 {
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
-            - self.a1 * self.y1
-            - self.a2 * self.y2;
-        self.x2 = self.x1;
-        self.x1 = x;
-        self.y2 = self.y1;
-        self.y1 = y;
-        if !y.is_finite() {
-            self.x1 = 0.0;
-            self.x2 = 0.0;
-            self.y1 = 0.0;
-            self.y2 = 0.0;
-            return 0.0;
-        }
-        y
-    }
-}
+// v352: the DF1 biquad + NaN-reset run() moved to the shared
+// `dsp::DspBiquad` (byte-identical laws); butter_lp/butter_hp below still
+// build the coefficients field-by-field.
+type Biquad = dsp::DspBiquad;
 
 fn butter_lp(fc: f64, sr: f64) -> Biquad {
     let w = (core::f64::consts::TAU * fc / sr).min(core::f64::consts::PI * 0.95);
     let (sn, cs) = w.sin_cos();
     let q = core::f64::consts::FRAC_1_SQRT_2; // 0.7071 Butterworth
-    let alpha = sn / (2.0 * q);
+    let alpha = dsp::rbj_alpha(sn, q);
     let a0 = 1.0 + alpha;
     Biquad {
         b0: ((1.0 - cs) / 2.0) / a0,
@@ -93,7 +65,7 @@ fn butter_hp(fc: f64, sr: f64) -> Biquad {
     let w = (core::f64::consts::TAU * fc / sr).min(core::f64::consts::PI * 0.95);
     let (sn, cs) = w.sin_cos();
     let q = core::f64::consts::FRAC_1_SQRT_2;
-    let alpha = sn / (2.0 * q);
+    let alpha = dsp::rbj_alpha(sn, q);
     let a0 = 1.0 + alpha;
     Biquad {
         b0: ((1.0 + cs) / 2.0) / a0,
@@ -208,7 +180,8 @@ extern "C" fn destroy(state: *mut core::ffi::c_void) {
 
 #[inline]
 fn tc(ms: f64, sr: f64) -> f64 {
-    ((-1.0) * (ms.max(0.01) * 0.001) * sr).recip().exp().clamp(0.0, 0.999999)
+    // v352: shared one-pole law; the 0.01 ms floor + coeff clamp stay local.
+    dsp::one_pole_ms(ms.max(0.01), sr).clamp(0.0, 0.999999)
 }
 
 extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const f32) -> f32 {
