@@ -9,7 +9,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 ### Added
 
 - **Piano roll velocity lane: draw one curve, every bar snaps to it.** A new
-  **velocity: bars | curve** selector in the roll's top row (or hold **Z** while
+  **vel curve** toggle in the roll's top row (or hold **Z** while
   dragging in the lane) turns the lane drag into a freehand curve stroke; on
   release each bar under the stroke takes the curve's height at its horizontal
   midpoint (selected notes only when a selection exists), as one undo step.
