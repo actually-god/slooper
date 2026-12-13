@@ -68,6 +68,22 @@ jobs:
       # NOT cargo's exit code: the v35/v73 vendor exit-hush (lib.rs
       # hush_vendor_exit_trap, armed in test builds on BOTH OSes) can force
       # exit 0 after libtest printed `test result: FAILED`. The hush stays.
+      # v376 (t_2895d794): the wrap now covers EVERY lib-suite run — the
+      # Doctests + both isolated-pair steps below were bare `cargo test`
+      # until here (vendor-load audit at 2e7c6cd: no sfizz/VST/CLAP dlopen
+      # in any of their bodies, so the hush could not fire TODAY — the wrap
+      # is the future-proofing for a vendor-loading pin landing in these
+      # heap-corruption steps). The only unwrapped cargo-test steps are the
+      # two deliberate exceptions, each pinned by paths.rs
+      # v376_every_ci_suite_run_is_guard_wrapped:
+      #   - "Compile lib tests" (--no-run): compiles only, no `test result:`
+      #     line can exist — the guard's missing-summary rule would
+      #     FALSE-FAIL it. Not a suite run.
+      #   - the v259 CLAP-evidence step (win job, continue-on-error): its
+      #     evidence-line verdict is STRONGER than the guard's — "evidence:
+      #     painted" prints only after both paint/size asserts, ruling out
+      #     skip-paths AND filtered-out vacuity at once (a guard-wrapped
+      #     0-passed/filtered-out run still prints a passing summary line).
       - name: Lib suite, fast tier (headless, citest profile)
         # Quick-tier pins = what scripts/test-quick.sh runs locally.
         run: bash scripts/ci-suite-guard.sh linux-fast-tier target/test-logs/ci-linux-fast.log cargo test --profile citest --lib --locked
@@ -85,16 +101,16 @@ jobs:
           cargo build --profile citest --bins --locked
           bash scripts/ci-suite-guard.sh linux-slow-tier target/test-logs/ci-linux-slow.log cargo test --profile citest --lib --locked -- --ignored
       - name: Doctests
-        run: cargo test --profile citest --doc --locked
+        run: bash scripts/ci-suite-guard.sh linux-doctests target/test-logs/ci-linux-doctests.log cargo test --profile citest --doc --locked
       - name: Script-editor pair in isolated processes
         run: |
-          cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v36_script_fx_editor_docks
-          cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v36_script_fx_editor_resizes
+          bash scripts/ci-suite-guard.sh linux-pair-editor-docks target/test-logs/ci-linux-pair-editor-docks.log cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v36_script_fx_editor_docks
+          bash scripts/ci-suite-guard.sh linux-pair-editor-resizes target/test-logs/ci-linux-pair-editor-resizes.log cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v36_script_fx_editor_resizes
       - name: Script-FX pair in isolated processes
         run: |
-          cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v20_fx_auto_slider_rmb_auto
-          cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v20_fx_bridge_slider_rmb_auto
-          cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v20_fx_pair_teardown_survives_heap_churn
+          bash scripts/ci-suite-guard.sh linux-pair-fx-auto-slider target/test-logs/ci-linux-pair-fx-auto-slider.log cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v20_fx_auto_slider_rmb_auto
+          bash scripts/ci-suite-guard.sh linux-pair-fx-bridge-slider target/test-logs/ci-linux-pair-fx-bridge-slider.log cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v20_fx_bridge_slider_rmb_auto
+          bash scripts/ci-suite-guard.sh linux-pair-fx-teardown target/test-logs/ci-linux-pair-fx-teardown.log cargo test --profile citest --lib --locked -- --include-ignored --exact ui::tests::v20_fx_pair_teardown_survives_heap_churn
       - name: Clippy zero
         run: |
           set -o pipefail
