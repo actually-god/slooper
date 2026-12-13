@@ -267,6 +267,15 @@ multi-select (Ctrl/Shift+click) and the routing popups' Shift+click
 "turn a run on" carry their affordance in the hover text, not the cursor.
 Hosted plugin GUIs (VST3/CLAP editors) are outside this.
 
+**The wheel goes to the window under the cursor.** Where windows overlap,
+the wheel gesture acts on the TOPMOST surface at the pointer — never on a
+window stacked underneath: with a synth window over the piano roll, the
+wheel over the synth acts on the synth and the roll stays put, while the
+wheel over the roll's exposed part scrolls the roll. The same rule guards
+the main timeline (a floating window covering the pointer blocks its
+Ctrl/Shift+wheel gestures), and raising a window (clicking its title)
+hands the wheel over to it on the next frame.
+
 ## The asset rack
 
 A fresh install ships a **bundled TR-808 pack** — 24 one-shots sampled
