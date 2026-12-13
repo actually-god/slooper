@@ -540,6 +540,17 @@ enum ExportJob {
     Done { id: u64, target: String, ok: bool, message: String },
 }
 
+/// v365 (card t_7cc00c74): what a bare Delete/Backspace acts on when the
+/// pointer rests over a selection-less surface (rack rows deliberately
+/// absent — the confirmed file-removal question is the operator's).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DelHover {
+    /// A bound-controls row of the bindings window (index into `value_binds`).
+    ValueBind(usize),
+    /// A drum-machine step cell (pad, step).
+    DrumStep(usize, usize),
+}
+
 /// v0.11 R5: the automation manager window's editing state.
 struct AutoEdit {
     /// Existing asset being edited in place (None = unsaved new curve).
@@ -3105,6 +3116,12 @@ pub struct App {
     /// as (pad, step, rect); tests drive real clicks without color
     /// archaeology (same pattern as `smap_probe`). Written every painted frame.
     drum_probe: Vec<(usize, usize, egui::Rect)>,
+    /// v365 (card t_7cc00c74): the Delete/Backspace target the POINTER is
+    /// over, registered by the paint of the surface that owns it (bound-
+    /// control rows, drum step cells) and consumed by `handle_shortcuts`
+    /// next frame — the `auto_edit_pts` last-frame pattern. Reset at the
+    /// top of `ui_root` so a closed window can never leave a stale target.
+    del_hover: Option<DelHover>,
     /// v52 R3: set when "commit to track" pressed with nothing stampable.
     /// The status line was far too easy to miss — a live user concluded the
     /// button "doesn't work at all" after pressing it on an empty pattern.
@@ -4052,6 +4069,7 @@ impl App {
             smap_preset_name: String::new(),
             smap_xf_name: String::new(),
             drum_probe: Vec::new(),
+            del_hover: None,
             drum_commit_note: None,
             smap_sel: None,
             smap_hold: None,
@@ -4855,6 +4873,25 @@ impl App {
         if pressed_keys.contains(&egui::Key::F9) {
             self.toggle_mixer_view();
             return; // swallow the key
+        }
+
+        // v365 (card t_7cc00c74): Delete/Backspace over the surfaces that
+        // own a pointer-resolved target (bound-control row, automation
+        // canvas node, drum step) acts on THAT target through the same
+        // body its button/RMB uses — BEFORE the clip branch, so a clip
+        // selection parked behind an open window never eats the key the
+        // user aimed at the window. Rack rows stay key-less on purpose
+        // (confirmed file removal — the operator's doctrine call).
+        if pressed_keys
+            .iter()
+            .any(|k| matches!(k, egui::Key::Delete | egui::Key::Backspace))
+        {
+            let hover = ctx.pointer_hover_pos();
+            if self.delete_key_hover_target()
+                || hover.is_some_and(|h| self.delete_key_auto_node(h))
+            {
+                return; // swallow the key
+            }
         }
 
         // Selected clips delete with Delete/Backspace — same vocabulary as
@@ -14248,10 +14285,17 @@ impl App {
                             s + 1
                         ));
                         self.drum_probe.push((p, s, resp.rect));
+                        if resp.hovered() {
+                            self.del_hover = Some(DelHover::DrumStep(p, s));
+                        }
                         if resp.clicked() {
                             let dv = pad.vel.max(1);
                             let now = self.drum.grid[p][s];
-                            self.drum.grid[p][s] = if now == 0 { dv } else { 0 };
+                            if now == 0 {
+                                self.drum.grid[p][s] = dv;
+                            } else {
+                                self.drum_step_off(p, s);
+                            }
                             dirty = true;
                             if now == 0 {
                                 if let Some(k) = pad.asset {
@@ -14322,6 +14366,72 @@ impl App {
         if dirty {
             self.save_config();
         }
+    }
+
+    /// v365 (card t_7cc00c74): THE drum step-off body — a click on a lit
+    /// step and Delete/Backspace over it both land here. Silent (no
+    /// status) — the caller owns the echo (the click path never had one).
+    fn drum_step_off(&mut self, p: usize, s: usize) -> bool {
+        match self.drum.grid.get_mut(p).and_then(|r| r.get_mut(s)) {
+            Some(v) if *v != 0 => {
+                *v = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// v365 (card t_7cc00c74): Delete/Backspace over a selection-less
+    /// surface (bound-control row, drum step). Returns true when the key
+    /// was claimed.
+    fn delete_key_hover_target(&mut self) -> bool {
+        match self.del_hover {
+            Some(DelHover::ValueBind(i)) => {
+                self.unbind_value_bind(i);
+                true
+            }
+            Some(DelHover::DrumStep(p, s)) => {
+                if self.drum_step_off(p, s) {
+                    self.save_config();
+                    self.status = format!("drums: pad {} step {} off", p + 1, s + 1);
+                } else {
+                    self.status = format!("drums: pad {} step {} is already empty", p + 1, s + 1);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// v365 (card t_7cc00c74): Delete/Backspace with the pointer over the
+    /// automation manager's curve canvas — the node under the pointer
+    /// (else the selected one) goes through the SAME body as RMB.
+    fn delete_key_auto_node(&mut self, hover: egui::Pos2) -> bool {
+        let over = self.auto_edit.is_some()
+            // 8 px of slack: a dot on the canvas edge (the clamped first/last
+            // node, a node at the range floor) is hit by the SAME radius
+            // `nearest_auto_node` uses, even when its centre sits on the rect.
+            && self.auto_canvas_rect.is_some_and(|r| r.expand(8.0).contains(hover));
+        if !over {
+            return false;
+        }
+        let under = self
+            .auto_edit_pts
+            .iter()
+            .filter(|(_, c)| (*c - hover).length_sq() < 64.0)
+            .min_by(|a, b| {
+                (a.1 - hover)
+                    .length_sq()
+                    .total_cmp(&(b.1 - hover).length_sq())
+            })
+            .map(|(i, _)| *i);
+        let Some(mut ed) = self.auto_edit.take() else {
+            return false;
+        };
+        let idx = under.unwrap_or(ed.sel);
+        self.status = auto_delete_node(&mut ed, idx);
+        self.auto_edit = Some(ed);
+        true
     }
 
     fn auto_window(&mut self, ui: &mut egui::Ui) {
@@ -14945,21 +15055,7 @@ impl App {
         if resp.secondary_clicked() {
             let pos = ui.input(|i| i.pointer.interact_pos()).unwrap();
             if let Some(idx) = nearest_auto_node(&ed.nodes, pos, x_of, y_of) {
-                if ed.nodes.len() > 1 {
-                    ed.nodes.remove(idx);
-                    ed.sel = ed.sel.min(ed.nodes.len().saturating_sub(1));
-                    ed.drag = None;
-                    ed.changed = true;
-                    self.status = format!(
-                        "automation: node #{} deleted \u{b7} {id}",
-                        idx + 1,
-                        id = ed.target
-                    );
-                } else {
-                    self.status =
-                        "automation: the last node always stays \u{b7} use Close to discard"
-                            .to_string();
-                }
+                self.status = auto_delete_node(ed, idx);
             }
         }
         // v27: double-click a node cycles the curvature of the
@@ -16430,6 +16526,14 @@ impl App {
                 // v38 R6: the delete key answers (was silent — "did my
                 // keypress even do anything?").
                 self.status = format!("deleted {k} note(s)");
+            } else if d {
+                // v365 (card t_7cc00c74): no selected notes — the SELECTED
+                // glide (legacy lane) answers Delete/Backspace through the
+                // same body as Shift+RMB / the menu row.
+                if let Some(gi) = roll.sel_bend.filter(|i| *i < roll.pat.bend_segs.len()) {
+                    roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, gi);
+                    self.status = "glide deleted".into();
+                }
             }
             // v52 R6: Page Up / Page Down = octave nudge on the whole
             // selection (rows are semitones \u{2014} \u{b1}12), clamped
@@ -17321,12 +17425,7 @@ impl App {
                     rdel = true;
                 }
                 if rdel {
-                    roll.pat.bend_segs.remove(si);
-                    // v105: re-bake so a deleted orphan can't leave ghost
-                    // pitch-bend events (bake clears the empty case).
-                    roll.pat.bake_bends();
-                    roll.sel_bend = None;
-                    roll.changed = true;
+                    roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, si);
                     self.status = "glide deleted".into();
                 } else if rbake {
                     let g = &mut roll.pat.bend_segs[si];
@@ -18477,14 +18576,7 @@ impl App {
                         // as deleting a note). Clearing the LAST glide must
                         // also clear the baked events (bake skips empties).
                         if let Some((i, _)) = bend_hit_at(&roll.pat.bend_segs, pt) {
-                            roll.pat.bend_segs.remove(i);
-                            if roll.pat.bend_segs.is_empty() {
-                                roll.pat.bends.clear();
-                            } else {
-                                roll.pat.bake_bends();
-                            }
-                            roll.sel_bend = None;
-                            roll.changed = true;
+                            roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, i);
                             self.status = "glide deleted".into();
                         }
                     } else if let Some((i, _, _)) = note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
@@ -26501,6 +26593,8 @@ impl App {
         // v334: the curve-canvas rect follows the same per-frame reset
         // (auto_inner re-registers it while the manager paints).
         self.auto_canvas_rect = None;
+        // v365: the Delete-key hover target re-registers while painting.
+        self.del_hover = None;
         // v335: the mix page no longer takes over the center area —
         // BOTH mixer layouts publish `mix_panel_rect` (the window-body
         // wrapper), so the pointer test alone yields shift+wheel over
@@ -28241,6 +28335,25 @@ fn format_gv(v: f32) -> String {
 }
 
 /// Canvas hit-test: node index within 8 px of `pos`, if any.
+/// v365 (card t_7cc00c74): THE curve-node removal body — RMB on a dot and
+/// Delete/Backspace over the canvas both land here. The last node always
+/// stays. Returns the status echo.
+fn auto_delete_node(ed: &mut AutoEdit, idx: usize) -> String {
+    if ed.nodes.len() > 1 && idx < ed.nodes.len() {
+        ed.nodes.remove(idx);
+        ed.sel = ed.sel.min(ed.nodes.len().saturating_sub(1));
+        ed.drag = None;
+        ed.changed = true;
+        format!(
+            "automation: node #{} deleted \u{b7} {id}",
+            idx + 1,
+            id = ed.target
+        )
+    } else {
+        "automation: the last node always stays \u{b7} use Close to discard".to_string()
+    }
+}
+
 fn nearest_auto_node(
     nodes: &[crate::automation::Node],
     pos: egui::Pos2,
@@ -32637,6 +32750,7 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
     let mut unbind: Option<usize> = None;
     let mut learn: Option<usize> = None;
     for (i, vb) in app.value_binds.clone().iter().enumerate() {
+        let row_y0 = ui.cursor().min.y;
         let lbl = targets
             .iter()
             .find(|(id, _)| *id == vb.target)
@@ -32697,6 +32811,15 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
                 unbind = Some(i);
             }
         });
+        // v365: the whole row (label + action line) is the Delete-key
+        // target while the pointer rests on it.
+        let row = egui::Rect::from_min_max(
+            egui::pos2(ui.max_rect().min.x, row_y0),
+            egui::pos2(ui.max_rect().max.x, ui.min_rect().max.y),
+        );
+        if ui.rect_contains_pointer(row) {
+            app.del_hover = Some(DelHover::ValueBind(i));
+        }
     }
     if let Some(i) = learn {
         if let Some(vb) = app.value_binds.get(i) {
@@ -32710,11 +32833,7 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
         }
     }
     if let Some(i) = unbind {
-        if i < app.value_binds.len() {
-            let vb = app.value_binds.remove(i);
-            app.save_config();
-            app.status = format!("unbound: {}", describe_binding_target(&vb));
-        }
+        app.unbind_value_bind(i);
     }
     // v342 (card t_8d973f5d): the body ALWAYS fills the rect it was
     // offered. An empty/short bindings list used to collapse the
@@ -32728,6 +32847,43 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
     // the body already fills (the stacked-edge members: gap = 0, no
     // allocate, no ratchet).
     fill_offered_gap(ui);
+}
+
+impl App {
+    /// v365 (card t_7cc00c74): THE value-binding removal body — the row's
+    /// × button and the Delete/Backspace key both land here (law 6: one
+    /// destructive body, one status voice).
+    fn unbind_value_bind(&mut self, i: usize) {
+        if i < self.value_binds.len() {
+            let vb = self.value_binds.remove(i);
+            self.save_config();
+            self.status = format!("unbound: {}", describe_binding_target(&vb));
+        }
+    }
+}
+
+/// v365 (card t_7cc00c74): THE glide-removal body — Shift+RMB, the lane's
+/// `del glide` button, the glide menu row and Delete/Backspace on the
+/// selected glide all land here. Clearing the LAST glide also clears the
+/// baked events (bake skips empties).
+fn roll_delete_glide(
+    pat: &mut Pattern,
+    sel_bend: &mut Option<usize>,
+    changed: &mut bool,
+    i: usize,
+) -> bool {
+    if i >= pat.bend_segs.len() {
+        return false;
+    }
+    pat.bend_segs.remove(i);
+    if pat.bend_segs.is_empty() {
+        pat.bends.clear();
+    } else {
+        pat.bake_bends();
+    }
+    *sel_bend = None;
+    *changed = true;
+    true
 }
 
 fn describe_binding_target(vb: &crate::config::ValueBind) -> String {
@@ -40717,14 +40873,7 @@ fn roll_rmb_menu(
                 .on_hover_text("Remove this glide now — or Shift+right-click it")
                 .clicked()
             {
-                roll.pat.bend_segs.remove(i);
-                if roll.pat.bend_segs.is_empty() {
-                    roll.pat.bends.clear();
-                } else {
-                    roll.pat.bake_bends();
-                }
-                roll.sel_bend = None;
-                roll.changed = true;
+                roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, i);
                 roll.menu_anchor = None;
                 *status = "glide deleted".into();
                 ui.close();
@@ -111443,5 +111592,180 @@ mod tests {
         let body = &body[..body.find("\n    }\n").unwrap()];
         let push = concat!("self.push_", "project();");
         assert_eq!(body.lines().filter(|l| { let t = l.trim_start(); !t.starts_with("//") && t.contains(push) }).count(), 1, "undo/redo must push the arrangement to the engine");
+    }
+
+    // ---- v365 (card t_7cc00c74): Delete/Backspace reaches the rest ----
+
+    /// Bound-control row: Delete (and Backspace) with the pointer on a row
+    /// removes THAT row through the × body; elsewhere it does nothing.
+    #[test]
+    fn v365_delete_key_unbinds_hovered_value_bind_row() {
+        let mut app = headless_app("v365vb");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        app.value_binds
+            .push(v124_vb(crate::automation::TARGET_TRACK_VOL, 20));
+        app.value_binds
+            .push(v124_vb(crate::automation::TARGET_TRACK_PAN, 21));
+        app.open_auto_editor(None);
+        frame(&mut app, &ctx, vec![]);
+        let first = galley_at(&mut app, &ctx, "> T1").expect("bound row painted");
+        // Pointer NOT on a row: the key must leave both binds alone.
+        let away = egui::pos2(2.0, 2.0);
+        frame(&mut app, &ctx, vec![moved(away)]);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
+        assert_eq!(app.value_binds.len(), 2, "no hover target = no delete");
+        // Hover the FIRST row (vol) and press Delete: that row goes, the
+        // other (pan) rides through.
+        let at = first.center();
+        frame(&mut app, &ctx, vec![moved(at)]);
+        frame(&mut app, &ctx, vec![moved(at)]);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
+        assert_eq!(app.value_binds.len(), 1, "hovered row removed");
+        assert_eq!(
+            app.value_binds[0].target,
+            crate::automation::TARGET_TRACK_PAN,
+            "the OTHER row rides through"
+        );
+        assert!(app.status.starts_with("unbound: "), "x voice: {}", app.status);
+        // Backspace is the same verb on the remaining row (now first).
+        frame(&mut app, &ctx, vec![moved(away)]);
+        frame(&mut app, &ctx, vec![moved(at)]);
+        frame(&mut app, &ctx, vec![moved(at)]);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Backspace));
+        assert!(app.value_binds.is_empty(), "Backspace unbinds too");
+    }
+
+    /// Drum step: Delete over a lit step turns it off (the click body);
+    /// over an empty step it says so; with the pointer elsewhere it is inert.
+    #[test]
+    fn v365_delete_key_clears_hovered_drum_step() {
+        let mut app = headless_app("v365drum");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        app.show_drums = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        app.drum.grid[0][0] = 100;
+        app.drum.grid[0][2] = 90;
+        frame(&mut app, &ctx, vec![]);
+        let cell = |app: &App, p: usize, s: usize| {
+            app.drum_probe
+                .iter()
+                .find(|(pp, ss, _)| *pp == p && *ss == s)
+                .map(|(_, _, r)| r.center())
+                .expect("step cell painted")
+        };
+        // Pointer away: inert.
+        frame(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
+        assert_eq!(app.drum.grid[0][0], 100, "no hover = no delete");
+        // Hover step 0 and Delete.
+        let c0 = cell(&app, 0, 0);
+        frame(&mut app, &ctx, vec![moved(c0)]);
+        frame(&mut app, &ctx, vec![moved(c0)]);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
+        assert_eq!(app.drum.grid[0][0], 0, "hovered step off");
+        assert_eq!(app.drum.grid[0][2], 90, "neighbour untouched");
+        assert!(app.status.contains("step 1 off"), "echo: {}", app.status);
+        // Backspace on step 2.
+        let c2 = cell(&app, 0, 2);
+        frame(&mut app, &ctx, vec![moved(c2)]);
+        frame(&mut app, &ctx, vec![moved(c2)]);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Backspace));
+        assert_eq!(app.drum.grid[0][2], 0, "Backspace clears the step too");
+        // Already-empty step: honest echo, nothing re-lit.
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
+        assert_eq!(app.drum.grid[0][2], 0);
+        assert!(app.status.contains("already empty"), "echo: {}", app.status);
+    }
+
+    /// Automation canvas: Delete with the pointer on a node removes that
+    /// node (the RMB body), the last node always stays.
+    #[test]
+    fn v365_delete_key_removes_hovered_automation_node() {
+        let mut app = headless_app("v365auto");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        app.open_auto_editor(None);
+        frame(&mut app, &ctx, vec![]);
+        let n0 = app.auto_edit.as_ref().unwrap().nodes.len();
+        // Add a node with the proven v18 canvas scan.
+        let mut cp = None;
+        'outer: for y in (380i32..=560).step_by(6) {
+            for x in (260i32..=700).step_by(40) {
+                let p = egui::pos2(x as f32, y as f32);
+                frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
+                frame(&mut app, &ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
+                if app.auto_edit.as_ref().unwrap().nodes.len() == n0 + 1 {
+                    cp = Some(p);
+                    break 'outer;
+                }
+            }
+        }
+        let p = cp.expect("click empty canvas adds a node");
+        // Pointer on the new node: Delete removes it.
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
+        assert_eq!(
+            app.auto_edit.as_ref().unwrap().nodes.len(),
+            n0,
+            "Delete removed the node under the pointer"
+        );
+        assert!(app.status.contains("deleted"), "RMB voice: {}", app.status);
+        // Pointer off the canvas: inert.
+        frame(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
+        assert_eq!(app.auto_edit.as_ref().unwrap().nodes.len(), n0);
+    }
+
+    /// Roll glide: Delete/Backspace with a glide SELECTED and no selected
+    /// notes removes it through the Shift+RMB/menu body, clearing the
+    /// baked events with the last one.
+    #[test]
+    fn v365_delete_key_removes_selected_glide() {
+        let mut app = headless_app("v365glide");
+        let ctx = egui::Context::default();
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.bend_segs.push(crate::midipat::BendSeg {
+                t0: 480,
+                v0: 0.0,
+                t1: 1440,
+                v1: 3.0,
+                curve: 0.0,
+            });
+            r.pat.bake_bends();
+            r.sel_bend = Some(0);
+            r.focused = true;
+        }
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.piano_roll.as_ref().unwrap().pat.bends.is_empty());
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(r.pat.bend_segs.is_empty(), "selected glide deleted");
+        assert!(r.pat.bends.is_empty(), "no ghost pitch-bend left");
+        assert!(r.sel_bend.is_none());
+        assert_eq!(app.status, "glide deleted");
+    }
+
+    /// Clip Delete is unchanged AND outranks nothing it should not: with
+    /// no hover target the selected clip still goes.
+    #[test]
+    fn v365_delete_key_clip_branch_unchanged() {
+        let mut app = headless_app("v365clip");
+        let ctx = egui::Context::default();
+        frame_keys(&mut app, &ctx, vec![]);
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.arr.insert(0, 0, Clip::new(a, 48_000));
+        app.select_one((0, 0, 0));
+        assert_eq!(n_clips(&app), 1);
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
+        assert_eq!(n_clips(&app), 0, "clip Delete still works");
     }
 }
