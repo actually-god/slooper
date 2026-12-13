@@ -111712,7 +111712,15 @@ mod tests {
         assert_eq!(
             app.auto_edit.as_ref().unwrap().nodes.len(),
             n0,
-            "Delete removed the node under the pointer"
+            "Delete removed the node under the pointer: DIAG p={p:?} rect={:?} pts={:?} \
+             hover={:?} del_hover={:?} text_focus={} status={:?} sel={}",
+            app.auto_canvas_rect,
+            app.auto_edit_pts,
+            ctx.pointer_hover_pos(),
+            app.del_hover,
+            ctx.text_edit_focused(),
+            app.status,
+            app.auto_edit.as_ref().unwrap().sel
         );
         assert!(app.status.contains("deleted"), "RMB voice: {}", app.status);
         // Pointer off the canvas: inert.
