@@ -53,8 +53,6 @@ pub const MAX_BIND_NODES: usize = 256;
 pub const MAX_PRIMS_TOTAL: usize = 1024;
 /// View-model edge cap — truncation is a warning, never silent (§ 11.3).
 pub const MAX_EDGES: usize = 512;
-/// View-model param-row cap (§ 11.3).
-pub const MAX_PARAMS: usize = 512;
 /// One image asset's size cap (§ 11.5).
 pub const MAX_IMAGE_BYTES: u64 = 512 * 1024;
 /// One image's pixel-dimension cap (§ 11.5).
@@ -1394,7 +1392,6 @@ impl VmTrack {
 /// v1; recorded as a § 11.3 amendment).
 pub const EDGE_KIND_MASTER: u8 = 0;
 pub const EDGE_KIND_SC: u8 = 1;
-pub const EDGE_KIND_SLOT: u8 = 2;
 
 /// One topology edge — INDICES ONLY, never names (§ 11.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1535,29 +1532,6 @@ pub fn build_edges(input: &VmInput, n: usize) -> (Vec<VmEdge>, bool) {
         }
     }
     (out, truncated)
-}
-
-// --- the frame's param-row recorder (fxgui::param_row feeds params[]) ------
-
-thread_local! {
-    static PARAM_ROWS: std::cell::RefCell<Vec<VmParam>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Record one painted param row (called by `fxgui::param_row` ONLY while
-/// an overlay/skin theme is active — zero cost otherwise).
-pub fn record_param_row(p: VmParam) {
-    PARAM_ROWS.with(|r| {
-        let mut rows = r.borrow_mut();
-        if rows.len() < MAX_PARAMS {
-            rows.push(p);
-        }
-    });
-}
-
-/// Drain the recorder (the VM build takes the frame's rows).
-pub fn take_param_rows() -> Vec<VmParam> {
-    PARAM_ROWS.with(|r| std::mem::take(&mut *r.borrow_mut()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2403,12 +2377,6 @@ fn asset_size(name: &str) -> Option<(u32, u32)> {
 // paint seam. Paint-only: the seam allocates NO response; the base widget
 // keeps hit-test, ranges, hover text, keyboard and value computation.
 // ---------------------------------------------------------------------------
-
-/// True when the active theme has a skin for `kind` (the renderer uses it
-/// to decide whether its own in-rect text needs the re-paint path).
-pub fn skin_active(kind: &str) -> bool {
-    crate::theme::active_skins().map(|d| d.get(kind).is_some()).unwrap_or(false)
-}
 
 /// Paint the active skin for `kind` over `rect` (clipped to it). `vars`
 /// carries the seam context ($norm / $mute / …); `vertical` orients the
