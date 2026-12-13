@@ -68,10 +68,21 @@ pub const MAX_THEME_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// Per-frame cost budget at 64 tracks (§ 11.5; the frame-budget pin
 /// tripwires it — the spike measured ~75× headroom, § 11.9).
 pub const FRAME_BUDGET_MS: f32 = 2.0;
-/// Bezier/arc tessellation steps per curve (the polyline paint form; the
-/// spike's 24-step cable measured +0.027 ms/frame at 64 tracks — 8 keeps
-/// the sampled curve sub-pixel at fader-scale and cable-sag geometry).
+/// Bezier/arc tessellation steps per curve — the FLOOR of the polyline
+/// paint form (the spike's 24-step cable measured +0.027 ms/frame at 64
+/// tracks — 8 keeps the sampled curve sub-pixel at fader-scale geometry).
+/// v383: a bezier no longer uses this flat count — see [`cubic_steps`]
+/// (length/curvature-adaptive: a cable across 20+ tracks showed facets at
+/// a fixed 8). Arcs keep it.
 pub const CURVE_SUBDIV: usize = 8;
+/// v383: the adaptive bezier's CEILING (steps per curve). The worst
+/// REAL cable — 20+ rows across a tall strip stack, ~2900 px — wants ~150
+/// at the flatness tolerance below; 160 holds it, and caps a hostile
+/// control polygon so the v358 frame-budget pin holds at any geometry.
+pub const CURVE_SUBDIV_MAX: usize = 160;
+/// v383: the chord-deviation tolerance (px) the adaptive tessellation
+/// holds a bezier to — sub-pixel at 1x, so no facet is visible.
+pub const CURVE_FLAT_TOL_PX: f32 = 0.1;
 /// The VM's edge dst sentinel for master-bound routes (§ 11.3 kind Master).
 pub const EDGE_MASTER: u16 = u16::MAX;
 
@@ -140,7 +151,18 @@ pub struct Anchor {
     pub point: Point,
     /// Fixed xy offset added to the resolved point (§ 11.2).
     pub offset: (f32, f32),
+    /// v383: `"scale_to": [w, h]` — the base size (pt) this anchor's
+    /// offset and every `$a[i].k`-scaled dimension were AUTHORED for. The
+    /// live factor is `min(rect.w / w, rect.h / h)` over the NON-ZERO axes
+    /// (a 0 axis is ignored: `[0, 30]` = height only), 1.0 at the base
+    /// size, clamped to `ANCHOR_K_RANGE`: a jack plate that grows with its
+    /// track grows the cable's plug, sag and halo with it. None = k 1.0.
+    pub scale_to: Option<(f32, f32)>,
 }
+
+/// v383: the clamp of an anchor's `k` factor (a hostile / degenerate rect
+/// can never blow a plug up past 4x or collapse it below a quarter).
+pub const ANCHOR_K_RANGE: (f32, f32) = (0.25, 4.0);
 
 // ---------------------------------------------------------------------------
 // Primitives — the CLOSED set (§ 11.10 item 1). Every geometric parameter
@@ -233,6 +255,15 @@ pub enum Prim {
         text: String,
         size: f32,
         color: expr::Ex,
+        /// v383: `"align"` — where (x, y) sits on the galley (default
+        /// top-left, the v331 behavior).
+        align: TextAlign,
+        /// v383: optional backing plate color — a padded rounded rect
+        /// painted behind the galley (the law-8 surface the text is read
+        /// against; the theme picks a plate that clears 3:1 with the text).
+        plate: Option<expr::Ex>,
+        /// v383: optional 1 px plate outline (the cable kind's color).
+        plate_stroke: Option<expr::Ex>,
     },
     /// Image — a theme-folder PNG (§ 11.5 asset rules).
     Image {
@@ -245,6 +276,18 @@ pub enum Prim {
     },
 }
 
+/// v383: where a text primitive's (x, y) sits on its galley/plate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    /// (x, y) = the top-left corner (the v331 default).
+    TopLeft,
+    /// (x, y) = the center.
+    Center,
+    /// (x, y) = the left edge, vertically centered (a tag hung off a
+    /// point — the cable label's form).
+    MidLeft,
+}
+
 /// Where a text primitive's content comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextSource {
@@ -253,6 +296,13 @@ pub enum TextSource {
     /// Copy the anchor surface's own painted label (track surfaces only in
     /// v1; other surfaces drop the element this frame — row-18 shape).
     Anchor,
+    /// v383: the cable's own label, composed at paint time from the
+    /// iteration's `(src, dst, kind)` + the paint-time slot-name copies
+    /// (`OverlayFrame::edge_names`) — `SC T3 -> T5`, `T2 -> T4`,
+    /// `SC <effect> T3 -> T5`. Names NEVER enter the VM (§ 11.3 label
+    /// rule); only valid inside a `for: \"cables\"` / `\"edges\"` element
+    /// (anywhere else the prim drops, the row-18 shape).
+    Edge,
 }
 
 /// Z-layer (§ 11.2). L0 (skins) is the `skins` block, not an element layer.
@@ -572,7 +622,11 @@ fn prim_needs_vm(p: &Prim) -> bool {
         Prim::Polyline { pts, color, .. } => {
             pts.iter().any(|(a, b)| ex_needs_vm(a) || ex_needs_vm(b)) || ex_needs_vm(color)
         }
-        Prim::Text { x, y, color, .. } => [x, y, color].iter().any(|e| ex_needs_vm(e)),
+        Prim::Text { x, y, color, plate, plate_stroke, .. } => {
+            [x, y, color].iter().any(|e| ex_needs_vm(e))
+                || plate.as_ref().is_some_and(ex_needs_vm)
+                || plate_stroke.as_ref().is_some_and(ex_needs_vm)
+        }
         Prim::Image { x, y, w, h, .. } => [x, y, w, h].iter().any(|e| ex_needs_vm(e)),
     }
 }
@@ -794,7 +848,29 @@ fn resolve_anchor(file: &str, a: &jsonc::Node, id: &str, diags: &mut Vec<Diag>) 
             }
         };
     }
-    Ok(Some(Anchor { surface, track, point, offset }))
+    // v383: scale_to (optional [w, h], both finite > 0)
+    let mut scale_to = None;
+    if let Some(o) = get("scale_to") {
+        let ok = match &o.val {
+            jsonc::Val::Arr(pair) if pair.len() == 2 => match (&pair[0].val, &pair[1].val) {
+                (jsonc::Val::Num(w), jsonc::Val::Num(h))
+                    if w.is_finite() && h.is_finite() && *w >= 0.0 && *h >= 0.0 && (*w > 0.0 || *h > 0.0) =>
+                {
+                    Some((*w as f32, *h as f32))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match ok {
+            Some(v) => scale_to = Some(v),
+            None => {
+                anchor_diag(file, o.pos, id, diags, "anchor scale_to must be [w, h] (>= 0, not both 0)");
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(Anchor { surface, track, point, offset, scale_to }))
 }
 
 /// Resolve one binding node into an `expr::Ex`. `Ok(None)` = rejected with
@@ -1024,13 +1100,29 @@ fn resolve_prim(
                 None => TextSource::Literal,
                 Some(n) => match &n.val {
                     jsonc::Val::Str(s) if s == "anchor" => TextSource::Anchor,
+                    jsonc::Val::Str(s) if s == "edge" => TextSource::Edge,
                     _ => {
-                        prim_diag(file, n.pos, id, diags, "text source must be \"anchor\"");
+                        prim_diag(file, n.pos, id, diags, "text source must be \"anchor\" or \"edge\"");
                         return Ok(None);
                     }
                 },
             };
             let mut text = String::new();
+            // v383: align (optional) — "top_left" | "center" | "mid_left"
+            let align = match get("align") {
+                None => TextAlign::TopLeft,
+                Some(n) => match &n.val {
+                    jsonc::Val::Str(s) if s == "top_left" => TextAlign::TopLeft,
+                    jsonc::Val::Str(s) if s == "center" => TextAlign::Center,
+                    jsonc::Val::Str(s) if s == "mid_left" => TextAlign::MidLeft,
+                    _ => {
+                        prim_diag(file, n.pos, id, diags, "text align must be top_left, center or mid_left");
+                        return Ok(None);
+                    }
+                },
+            };
+            let plate = opt_col!("plate")?;
+            let plate_stroke = opt_col!("plate_stroke")?;
             if source == TextSource::Literal {
                 match get("text") {
                     Some(n) => match &n.val {
@@ -1086,6 +1178,9 @@ fn resolve_prim(
                 text,
                 size: opt_num!("size", 12.0)?,
                 color,
+                align,
+                plate,
+                plate_stroke,
             }))
         }
         "image" => {
@@ -1376,6 +1471,9 @@ pub struct BindCtx<'a> {
     pub track_idx: Option<u16>,
     /// Resolved anchor points of this iteration (`$a[0].x` …).
     pub anchors: [Option<Pos2>; 2],
+    /// v383: each anchor's live scale factor (`$a[i].k`; 1.0 when the
+    /// anchor declares no `scale_to`).
+    pub anchor_k: [f32; 2],
     /// The FIRST anchor's resolved track (the `source: "anchor"` text
     /// label copy rides it; None = no track surface this iteration).
     pub anchor_track: Option<u16>,
@@ -1701,6 +1799,7 @@ pub fn vm_lookup(name: &str, ctx: &BindCtx) -> Result<expr::Value, String> {
         return Ok(match tail {
             "x" => expr::Value::Num(p.x as f64),
             "y" => expr::Value::Num(p.y as f64),
+            "k" => expr::Value::Num(ctx.anchor_k.get(idx).copied().unwrap_or(1.0) as f64),
             _ => return Err(format!("unknown anchor field \"{}\"", tail)),
         });
     }
@@ -1719,13 +1818,7 @@ pub fn vm_lookup(name: &str, ctx: &BindCtx) -> Result<expr::Value, String> {
             "is_slot" => return Ok(expr::Value::Bool(kind == EDGE_KIND_SLOT)),
             "is_route" => return Ok(expr::Value::Bool(kind == EDGE_KIND_ROUTE)),
             "hot" | "show" | "dense" => {
-                let end_hot = |i: u16| {
-                    ctx.vm
-                        .tracks
-                        .get(i as usize)
-                        .is_some_and(|t| t.selected() || t.hover())
-                };
-                let hot = end_hot(src) || end_hot(dst);
+                let hot = edge_is_hot(ctx.vm, src, dst);
                 return Ok(expr::Value::Bool(match name {
                     "hot" => hot,
                     "dense" => ctx.vm.dense,
@@ -1888,6 +1981,25 @@ pub struct OverlayFrame<'a> {
     /// Protected rects — an element whose L2 anchor union overlaps one is
     /// dropped (the conservative v1 form of the clip contract).
     pub protected: &'a [Rect],
+    /// v383: paint-time slot-name copies for per-effect SC cable labels:
+    /// `(src track, dst track, effect name)` — one row per script slot of
+    /// `dst` that listens to `src`. Names NEVER enter the VM (§ 11.3 label
+    /// rule); the labeller reads them here, the same way `labels` rides.
+    pub edge_slots: &'a [(u16, u16, String)],
+}
+
+/// One edge label queued for the declutter pass (v383).
+#[derive(Clone, Debug)]
+struct PendingLabel {
+    content: String,
+    pos: Pos2,
+    size: f32,
+    color: Color32,
+    align: TextAlign,
+    plate: Option<Color32>,
+    stroke: Option<Color32>,
+    clip: Rect,
+    hot: bool,
 }
 
 /// What the pass did (the pins assert these counts).
@@ -1895,6 +2007,15 @@ pub struct OverlayFrame<'a> {
 pub struct PaintStats {
     pub drawn: usize,
     pub dropped: usize,
+    /// v383: cable labels painted / declutter-dropped this pass.
+    pub labels_drawn: usize,
+    pub labels_dropped: usize,
+    /// v383: the Foreground popup areas open this frame (the geometric
+    /// yield's input; computed once per pass).
+    popups: Vec<Rect>,
+    /// v383: edge labels queued by the cable elements; the declutter pass
+    /// at the end of `paint` sorts them hot-first and paints the survivors.
+    pending: Vec<PendingLabel>,
     /// The first runtime failure message of the pass (once-per-activation
     /// status echo material; None = clean).
     pub first_diag: Option<String>,
@@ -1917,9 +2038,8 @@ pub fn paint_guarded(frame: &OverlayFrame) -> PaintStats {
         Err(_) => {
             eprintln!("slooper: internal error painting overlays");
             PaintStats {
-                drawn: 0,
-                dropped: 0,
                 first_diag: Some("internal error painting overlays".into()),
+                ..PaintStats::default()
             }
         }
     }
@@ -1962,19 +2082,177 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
     // v358 (ANALOG-2): L2 YIELDS to an open popup/menu — the Foreground
     // canvas paints above popups (the same order), and the Route/SC
     // popups are the authoritative routing editor: a cable must never
-    // sit on top of the menu being read. Cables return the frame the
-    // popup closes (paint-only; nothing is cached or stale).
-    let yield_l2 = egui::Popup::is_any_open(frame.ctx);
+    // sit on top of the menu being read.
+    // v383: the yield is GEOMETRIC. v358 yielded the WHOLE layer while ANY
+    // popup was open (`Popup::is_any_open`) — the Route / SC menus are
+    // CloseOnClickOutside (they stay up for multi-toggle), so a pick made
+    // in one (or in a combo/menu of an unrelated subwindow) hid EVERY
+    // cable, the new one included, until the user dismissed the menu: the
+    // "cables don't render until I close the subwindow" report. Now only
+    // a cable whose curve (or plug) touches an open popup's area is held
+    // back; every other cable — and the pick that was just made — paints
+    // on the very next frame.
+    stats.popups = open_popup_rects(frame.ctx);
     for el in &frame.doc.elements {
-        if yield_l2 {
-            break;
-        }
         if el.layer != Layer::Canvas {
             continue;
         }
         paint_element(frame, el, &mut stats);
     }
+    flush_edge_labels(frame, &mut stats);
     stats
+}
+
+/// v383: the area rects of the Foreground popups/menus open this frame
+/// (egui keeps ONE open popup per viewport; its Area is a visible
+/// Foreground layer — the theme's own L2 layer has no Area state and the
+/// tooltip order is separate, so neither lands here).
+fn open_popup_rects(ctx: &Context) -> Vec<Rect> {
+    if !egui::Popup::is_any_open(ctx) {
+        return Vec::new();
+    }
+    let l2 = Id::new("slooper-theme-l2");
+    ctx.memory(|m| {
+        m.areas()
+            .visible_layer_ids()
+            .into_iter()
+            .filter(|l| l.order == Order::Foreground && l.id != l2)
+            .filter_map(|l| m.area_rect(l.id))
+            .filter(|r| r.is_finite() && r.width() > 1.0 && r.height() > 1.0)
+            .collect()
+    })
+}
+
+/// v383: slack (px) the popup test grows a popup rect by — a cable that
+/// merely grazes a menu's border is held back too (no 1-px overpaint).
+const POPUP_YIELD_PAD: f32 = 4.0;
+
+fn hits_popup(popups: &[Rect], r: Rect) -> bool {
+    popups.iter().any(|p| p.expand(POPUP_YIELD_PAD).intersects(r))
+}
+
+/// v383: does ANY bezier of this canvas iteration (or, for an element
+/// without curves, its clip union) touch an open popup? Evaluated ONLY
+/// while a popup is open (the common frame pays nothing).
+fn iteration_hits_popup(el: &Element, ctx: &BindCtx, union: Rect, popups: &[Rect]) -> bool {
+    let mut had_curve = false;
+    for prim in &el.prims {
+        if let Prim::Bezier { x0, y0, cx0, cy0, cx1, cy1, x1, y1, .. } = prim {
+            had_curve = true;
+            let ev = |e: &expr::Ex| eval_num(e, ctx).ok().map(|v| v as f32);
+            let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g), Some(h)) =
+                (ev(x0), ev(y0), ev(cx0), ev(cy0), ev(cx1), ev(cy1), ev(x1), ev(y1))
+            else {
+                continue;
+            };
+            let pts = cubic_points(Pos2::new(a, b), Pos2::new(c, d), Pos2::new(e, f), Pos2::new(g, h));
+            // Plug radius (8 px halo) at both ends + every chord's bbox.
+            let end = |q: Pos2| Rect::from_center_size(q, Vec2::splat(18.0));
+            if hits_popup(popups, end(pts[0])) || hits_popup(popups, end(pts[pts.len() - 1])) {
+                return true;
+            }
+            if pts.windows(2).any(|w| hits_popup(popups, Rect::from_two_pos(w[0], w[1]))) {
+                return true;
+            }
+        }
+    }
+    !had_curve && hits_popup(popups, union)
+}
+
+/// v383: paint the queued edge labels. DECLUTTER RULE (stated): labels are
+/// placed HOT-FIRST (a cable of the selected / hovered track claims its
+/// label before any other), then in element order; a label is dropped
+/// when its plate would overlap an already-placed label's plate, would
+/// touch an open popup, or does not fit wholly inside its clip (a
+/// half-visible label reads as garbage). Never moved, never shrunk — a
+/// dropped label degrades to the bare (still readable) cable.
+fn flush_edge_labels(frame: &OverlayFrame, stats: &mut PaintStats) {
+    if stats.pending.is_empty() {
+        return;
+    }
+    let mut pending = std::mem::take(&mut stats.pending);
+    pending.sort_by_key(|l| !l.hot); // stable: hot first, then paint order
+    let mut placed: Vec<Rect> = Vec::with_capacity(pending.len());
+    let lid = LayerId::new(Order::Foreground, Id::new("slooper-theme-l2"));
+    for l in pending {
+        let mut p = frame.ctx.layer_painter(lid);
+        p.set_clip_rect(l.clip);
+        let galley = p.layout_no_wrap(l.content.clone(), egui::FontId::proportional(l.size), l.color);
+        let pad = Vec2::new(LABEL_PAD_X, LABEL_PAD_Y);
+        let size = galley.size() + pad * 2.0;
+        let top_left = match l.align {
+            TextAlign::TopLeft => l.pos,
+            TextAlign::Center => l.pos - size * 0.5,
+            TextAlign::MidLeft => Pos2::new(l.pos.x, l.pos.y - size.y * 0.5),
+        };
+        let plate = Rect::from_min_size(top_left, size);
+        let fits = l.clip.contains_rect(plate);
+        if !fits
+            || hits_popup(&stats.popups, plate)
+            || placed.iter().any(|q| q.expand(LABEL_GAP).intersects(plate))
+        {
+            stats.labels_dropped += 1;
+            continue;
+        }
+        placed.push(plate);
+        if let Some(fill) = l.plate {
+            p.add(Shape::rect_filled(plate, CornerRadius::same(3), fill));
+            if let Some(sc) = l.stroke {
+                p.add(Shape::rect_stroke(
+                    plate,
+                    CornerRadius::same(3),
+                    Stroke::new(1.0, sc),
+                    egui::StrokeKind::Inside,
+                ));
+            }
+        }
+        p.galley(plate.min + pad, galley, l.color);
+        stats.labels_drawn += 1;
+    }
+}
+
+/// v383: label plate padding (pt) and the minimum gap kept between two
+/// placed labels' plates.
+const LABEL_PAD_X: f32 = 4.0;
+const LABEL_PAD_Y: f32 = 1.0;
+const LABEL_GAP: f32 = 2.0;
+
+/// v383: is either end of the edge hot (selected / under the pointer)?
+/// The ONE definition `$hot` and the label declutter share.
+fn edge_is_hot(vm: &OverlayVm, src: u16, dst: u16) -> bool {
+    let end_hot = |i: u16| vm.tracks.get(i as usize).is_some_and(|t| t.selected() || t.hover());
+    end_hot(src) || end_hot(dst)
+}
+
+/// v383: the cable's label text. Track ids read 1-based (T3 = track 3 —
+/// the same numbering the SC / Route popups and status echoes use).
+fn edge_label_text(frame: &OverlayFrame, src: u16, dst: u16, kind: u8) -> Option<String> {
+    let ends = format!("T{} -> T{}", src as u32 + 1, dst as u32 + 1);
+    match kind {
+        EDGE_KIND_SC => Some(format!("SC {ends}")),
+        EDGE_KIND_ROUTE => Some(ends),
+        EDGE_KIND_SLOT => {
+            let mut names = frame
+                .edge_slots
+                .iter()
+                .filter(|(s, d, _)| *s == src && *d == dst)
+                .map(|(_, _, n)| n.as_str());
+            let first = names.next();
+            let extra = names.count();
+            Some(match first {
+                Some(n) => {
+                    let n: String = n.chars().take(14).collect();
+                    if extra > 0 {
+                        format!("{n} +{extra} {ends}")
+                    } else {
+                        format!("{n} {ends}")
+                    }
+                }
+                None => format!("FX SC {ends}"),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// v338: one element iteration's bindings — `(edge, track_idx)`: the edge
@@ -2027,6 +2305,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             iter,
             track_idx,
             anchors: [None, None],
+            anchor_k: [1.0, 1.0],
             anchor_track: None,
             seam: None,
         };
@@ -2075,8 +2354,21 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
                 failed = true;
                 break;
             };
+            // v383: the anchor's live scale (jack plate growth) scales its
+            // authored offset and rides `$a[i].k` for the theme's own math.
+            let k = match a.scale_to {
+                Some((bw, bh)) => {
+                    let kw = if bw > 0.0 { r.width() / bw } else { f32::MAX };
+                    let kh = if bh > 0.0 { r.height() / bh } else { f32::MAX };
+                    kw.min(kh).clamp(ANCHOR_K_RANGE.0, ANCHOR_K_RANGE.1)
+                }
+                None => 1.0,
+            };
             if let Some(p) = ctx.anchors.get_mut(i) {
-                *p = Some(a.point.at(r) + egui::vec2(a.offset.0, a.offset.1));
+                *p = Some(a.point.at(r) + egui::vec2(a.offset.0 * k, a.offset.1 * k));
+            }
+            if let Some(kk) = ctx.anchor_k.get_mut(i) {
+                *kk = k;
             }
             if i == 0 {
                 ctx.anchor_track = track;
@@ -2108,6 +2400,16 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             }
             panel_clip.unwrap_or(u)
         };
+        // v383: the geometric popup yield — see `paint`.
+        if el.layer == Layer::Canvas && !stats.popups.is_empty() {
+            let mut u = rects[0];
+            for r in &rects[1..] {
+                u = u.union(*r);
+            }
+            if iteration_hits_popup(el, &ctx, u, &stats.popups) {
+                continue;
+            }
+        }
         // The layer painter: L1 rides the surface's own layer (panel
         // surfaces on Background, window surfaces on Middle — the § 11.2
         // amendment), L2 on Foreground (the dock-ghost precedent).
@@ -2301,10 +2603,34 @@ fn paint_prim(
             p.add(Shape::line(out, Stroke::new(*width, col)));
             true
         }
-        Prim::Text { x, y, source, text, size, color } => {
+        Prim::Text { x, y, source, text, size, color, align, plate, plate_stroke } => {
             let (Ok(px), Ok(py), Ok(col)) = (n(x), n(y), c(color)) else { return false };
+            if !px.is_finite() || !py.is_finite() {
+                return false;
+            }
+            // v383: the edge label is QUEUED, not painted — the declutter
+            // pass (`flush_edge_labels`) places the whole pass's labels
+            // hot-first so no two ever overprint.
+            if *source == TextSource::Edge {
+                let Some((src, dst, kind)) = ctx.iter else { return false };
+                let Some(content) = edge_label_text(frame, src, dst, kind) else { return false };
+                let pc = plate.as_ref().and_then(|e| c(e).ok());
+                let sc = plate_stroke.as_ref().and_then(|e| c(e).ok());
+                stats.pending.push(PendingLabel {
+                    content,
+                    pos: Pos2::new(px as f32, py as f32),
+                    size: *size,
+                    color: col,
+                    align: *align,
+                    plate: pc,
+                    stroke: sc,
+                    clip: p.clip_rect(),
+                    hot: edge_is_hot(frame.vm, src, dst),
+                });
+                return true;
+            }
             let content: &str = match source {
-                TextSource::Literal => text.as_str(),
+                TextSource::Literal | TextSource::Edge => text.as_str(),
                 TextSource::Anchor => {
                     // Paint-time label copy (§ 11.3 label rule): the track
                     // surfaces only in v1; names NEVER enter the VM.
@@ -2318,7 +2644,23 @@ fn paint_prim(
             };
             let fid = egui::FontId::proportional(*size);
             let galley = p.layout_no_wrap(content.to_owned(), fid, col);
-            p.galley(Pos2::new(px as f32, py as f32), galley, col);
+            // v383: align + plate apply to literal/anchor text too (the
+            // default TopLeft / no plate is the v331 paint, byte-equal).
+            let origin = Pos2::new(px as f32, py as f32);
+            let gs = galley.size();
+            let at = match align {
+                TextAlign::TopLeft => origin,
+                TextAlign::Center => origin - gs * 0.5,
+                TextAlign::MidLeft => Pos2::new(origin.x, origin.y - gs.y * 0.5),
+            };
+            if let Some(fill) = plate.as_ref().and_then(|e| c(e).ok()) {
+                let pr = Rect::from_min_size(at - Vec2::new(LABEL_PAD_X, LABEL_PAD_Y), gs + Vec2::new(LABEL_PAD_X, LABEL_PAD_Y) * 2.0);
+                p.add(Shape::rect_filled(pr, CornerRadius::same(3), fill));
+                if let Some(sc) = plate_stroke.as_ref().and_then(|e| c(e).ok()) {
+                    p.add(Shape::rect_stroke(pr, CornerRadius::same(3), Stroke::new(1.0, sc), egui::StrokeKind::Inside));
+                }
+            }
+            p.galley(at, galley, col);
             true
         }
         Prim::Image { x, y, w, h, src, fit } => {
@@ -2401,12 +2743,31 @@ fn arc_points(c: Pos2, r: f32, a0: f32, a1: f32) -> Vec<Pos2> {
         .collect()
 }
 
-/// The cubic's tessellated polyline ([`CURVE_SUBDIV`] steps — the spike's
-/// cable path, § 11.9).
+/// v383: the bezier's step count from its OWN control polygon. A cubic's
+/// chord error over n uniform steps is <= (1/8) * max|B''| / n^2 with
+/// |B''| <= 6 * max(|P0-2P1+P2|, |P1-2P2+P3|); solving for the tolerance
+/// gives n. Short/flat curves keep the [`CURVE_SUBDIV`] floor (so a
+/// fader-scale curve costs exactly what it did), long/slack ones grow to
+/// the [`CURVE_SUBDIV_MAX`] ceiling. Non-finite input degrades to the
+/// floor (the finite guards upstream already drop those prims).
+fn cubic_steps(a: Pos2, c0: Pos2, c1: Pos2, b: Pos2) -> usize {
+    let d0 = (a.to_vec2() - c0.to_vec2() * 2.0 + c1.to_vec2()).length();
+    let d1 = (c0.to_vec2() - c1.to_vec2() * 2.0 + b.to_vec2()).length();
+    let m = d0.max(d1);
+    if !m.is_finite() {
+        return CURVE_SUBDIV;
+    }
+    let n = (0.75 * m / CURVE_FLAT_TOL_PX).sqrt().ceil();
+    (n as usize).clamp(CURVE_SUBDIV, CURVE_SUBDIV_MAX)
+}
+
+/// The cubic's tessellated polyline (v383: [`cubic_steps`] adaptive steps,
+/// was a flat [`CURVE_SUBDIV`] — the spike's cable path, § 11.9).
 fn cubic_points(a: Pos2, c0: Pos2, c1: Pos2, b: Pos2) -> Vec<Pos2> {
-    (0..=CURVE_SUBDIV)
+    let steps = cubic_steps(a, c0, c1, b);
+    (0..=steps)
         .map(|i| {
-            let t = i as f32 / CURVE_SUBDIV as f32;
+            let t = i as f32 / steps as f32;
             let u = 1.0 - t;
             Pos2::new(
                 u * u * u * a.x + 3.0 * u * u * t * c0.x + 3.0 * u * t * t * c1.x + t * t * t * b.x,
@@ -2557,6 +2918,7 @@ pub fn skin_paint(
         iter: None,
         track_idx: None,
         anchors: [None, None],
+        anchor_k: [1.0, 1.0],
         anchor_track: None,
         seam: Some(*vars),
     };

@@ -36,7 +36,10 @@
 //     64-track rack with every track keyed from two others is 128 wires,
 //     a hairball; the v358 pin also measures the full-density frame far
 //     inside the 2 ms engine budget). Cables clip to the mixer viewport
-//     and yield while a popup (the Route/SC menus) is open.
+//     and the cables an open popup (the Route/SC menus) overlaps yield
+//     until it closes (v383: geometric, per cable). v383 also gives every
+//     cable a LABEL plate (kind + endpoints), an adaptive curve (no
+//     facets) and plug/sag/plate that scale with the track's jack plate.
 //   - a VU needle on MASTER OUT (STRETCH): it decorates the meter face and
 //     reads the SAME published master level the numeric readouts use —
 //     one source, no hidden smoothing; the METER_* bars keep their fixed
@@ -185,25 +188,25 @@
       // (anchors mixer.strip_jack / mixer.column_jack); nothing but paint
       // lives there. Whichever rendering is not on screen simply drops.
       { "id": "jacks_strip", "layer": "surface", "for": "tracks",
-        "anchors": [ { "surface": "mixer.strip_jack", "track": "=$track", "point": "center" } ],
+        "anchors": [ { "surface": "mixer.strip_jack", "track": "=$track", "point": "center", "scale_to": [0, 30] } ],
         "primitives": [
-          { "kind": "rect", "x": "=$a[0].x - 7.0", "y": "=$a[0].y - 15.0",
-            "w": 14.0, "h": 30.0, "fill": "#1a1510", "radius": 3.0,
+          { "kind": "rect", "x": "=$a[0].x - 7.0 * min($a[0].k, 1.5)", "y": "=$a[0].y - 15.0 * $a[0].k",
+            "w": "=14.0 * min($a[0].k, 1.5)", "h": "=30.0 * $a[0].k", "fill": "#1a1510", "radius": 3.0,
             "stroke": "#4c4133", "stroke_width": 1.0 },
-          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y - 8.0", "r": 3.5,
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y - 8.0 * $a[0].k", "r": "=3.5 * min($a[0].k, 1.5)",
             "fill": "#0e0b08", "stroke": "#8a7d68", "stroke_width": 1.5 },
-          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y + 8.0", "r": 3.5,
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y + 8.0 * $a[0].k", "r": "=3.5 * min($a[0].k, 1.5)",
             "fill": "#0e0b08", "stroke": "#8a7d68", "stroke_width": 1.5 }
         ] },
       { "id": "jacks_column", "layer": "surface", "for": "tracks",
-        "anchors": [ { "surface": "mixer.column_jack", "track": "=$track", "point": "center" } ],
+        "anchors": [ { "surface": "mixer.column_jack", "track": "=$track", "point": "center", "scale_to": [30, 0] } ],
         "primitives": [
-          { "kind": "rect", "x": "=$a[0].x - 15.0", "y": "=$a[0].y - 7.0",
-            "w": 30.0, "h": 14.0, "fill": "#1a1510", "radius": 3.0,
+          { "kind": "rect", "x": "=$a[0].x - 15.0 * $a[0].k", "y": "=$a[0].y - 7.0 * min($a[0].k, 1.5)",
+            "w": "=30.0 * $a[0].k", "h": "=14.0 * min($a[0].k, 1.5)", "fill": "#1a1510", "radius": 3.0,
             "stroke": "#4c4133", "stroke_width": 1.0 },
-          { "kind": "circle", "cx": "=$a[0].x - 7.0", "cy": "=$a[0].y", "r": 3.5,
+          { "kind": "circle", "cx": "=$a[0].x - 7.0 * $a[0].k", "cy": "=$a[0].y", "r": "=3.5 * min($a[0].k, 1.5)",
             "fill": "#0e0b08", "stroke": "#8a7d68", "stroke_width": 1.5 },
-          { "kind": "circle", "cx": "=$a[0].x + 7.0", "cy": "=$a[0].y", "r": 3.5,
+          { "kind": "circle", "cx": "=$a[0].x + 7.0 * $a[0].k", "cy": "=$a[0].y", "r": "=3.5 * min($a[0].k, 1.5)",
             "fill": "#0e0b08", "stroke": "#8a7d68", "stroke_width": 1.5 }
         ] },
       // The cables themselves — ONE element per mixer rendering, one
@@ -218,76 +221,114 @@
       { "id": "cables_strip", "layer": "canvas", "for": "cables", "clip": "mixer.view",
         "when": "=$show",
         "anchors": [
-          { "surface": "mixer.strip_jack", "track": "=$src", "point": "center", "offset": [0, -8] },
-          { "surface": "mixer.strip_jack", "track": "=$dst", "point": "center", "offset": [0, 8] } ],
+          { "surface": "mixer.strip_jack", "track": "=$src", "point": "center", "offset": [0, -8], "scale_to": [0, 30] },
+          { "surface": "mixer.strip_jack", "track": "=$dst", "point": "center", "offset": [0, 8], "scale_to": [0, 30] } ],
         "primitives": [
           { "kind": "bezier", "x0": "=$a[0].x", "y0": "=$a[0].y",
-            "cx0": "=$a[0].x + (30.0 + 8.0 * $kind + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y))", "cy0": "=$a[0].y + 12.0",
-            "cx1": "=$a[1].x + (30.0 + 8.0 * $kind + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y))", "cy1": "=$a[1].y + 12.0",
+            "cx0": "=$a[0].x + (30.0 + 8.0 * $kind) * min($a[0].k, 1.5) + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y)", "cy0": "=$a[0].y + 12.0 * $a[0].k",
+            "cx1": "=$a[1].x + (30.0 + 8.0 * $kind) * min($a[1].k, 1.5) + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y)", "cy1": "=$a[1].y + 12.0 * $a[1].k",
             "x1": "=$a[1].x", "y1": "=$a[1].y",
             "width": "=sel($hot, 8.0, 0.0)", "color": "=rgba(217, 164, 95, 0.35)" },
           { "kind": "bezier", "x0": "=$a[0].x", "y0": "=$a[0].y",
-            "cx0": "=$a[0].x + (30.0 + 8.0 * $kind + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y))", "cy0": "=$a[0].y + 12.0",
-            "cx1": "=$a[1].x + (30.0 + 8.0 * $kind + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y))", "cy1": "=$a[1].y + 12.0",
+            "cx0": "=$a[0].x + (30.0 + 8.0 * $kind) * min($a[0].k, 1.5) + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y)", "cy0": "=$a[0].y + 12.0 * $a[0].k",
+            "cx1": "=$a[1].x + (30.0 + 8.0 * $kind) * min($a[1].k, 1.5) + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y)", "cy1": "=$a[1].y + 12.0 * $a[1].k",
             "x1": "=$a[1].x", "y1": "=$a[1].y",
             "width": "=sel($hot, 3.5, 2.0)", "color": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
-            "r": "=sel($is_route, 4.5, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_route, 4.5 * min($a[0].k, 1.5), 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
-            "r": "=sel($is_sc, 5.0, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_sc, 5.0 * min($a[0].k, 1.5), 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
-            "r": "=sel($is_sc, 2.4, 0.0)", "fill": "#16120e" },
-          { "kind": "rect", "x": "=$a[0].x - 4.0", "y": "=$a[0].y - 4.0",
-            "w": "=sel($is_slot, 8.0, 0.0)", "h": 8.0, "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_sc, 2.4 * min($a[0].k, 1.5), 0.0)", "fill": "#16120e" },
+          { "kind": "rect", "x": "=$a[0].x - 4.0 * min($a[0].k, 1.5)", "y": "=$a[0].y - 4.0 * min($a[0].k, 1.5)",
+            "w": "=sel($is_slot, 8.0 * min($a[0].k, 1.5), 0.0)", "h": "=8.0 * min($a[0].k, 1.5)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
-            "r": "=sel($hot, 8.0, 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 },
+            "r": "=sel($hot, 8.0 * min($a[0].k, 1.5), 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 },
           { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
-            "r": "=sel($is_route, 4.5, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_route, 4.5 * min($a[1].k, 1.5), 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
-            "r": "=sel($is_sc, 5.0, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_sc, 5.0 * min($a[1].k, 1.5), 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
-            "r": "=sel($is_sc, 2.4, 0.0)", "fill": "#16120e" },
-          { "kind": "rect", "x": "=$a[1].x - 4.0", "y": "=$a[1].y - 4.0",
-            "w": "=sel($is_slot, 8.0, 0.0)", "h": 8.0, "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_sc, 2.4 * min($a[1].k, 1.5), 0.0)", "fill": "#16120e" },
+          { "kind": "rect", "x": "=$a[1].x - 4.0 * min($a[1].k, 1.5)", "y": "=$a[1].y - 4.0 * min($a[1].k, 1.5)",
+            "w": "=sel($is_slot, 8.0 * min($a[1].k, 1.5), 0.0)", "h": "=8.0 * min($a[1].k, 1.5)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
-            "r": "=sel($hot, 8.0, 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 }
+            "r": "=sel($hot, 8.0 * min($a[1].k, 1.5), 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 },
+          // v383: the cable's LABEL — kind + endpoints (SC T3 -> T5 /
+          // T2 -> T4 / <effect> T3 -> T5), a plate on the curve MIDPOINT
+          // (cubic t = 0.5: (P0 + 3 C0 + 3 C1 + P1) / 8), staggered 18 pt per
+          // kind (strips: route above / slot on / sc below the midpoint;
+          // columns: the reverse — each away from the viewport edge its
+          // cable loops toward) so the cables
+          // between the SAME two tracks keep separate plates. Text = the engine's
+          // `edge` source (paint-time copy, names never enter the VM); the
+          // engine declutters hot-first and never overprints two labels.
+          // Law 8, measured by the v383 pin from the live tokens: text
+          // #ece0bf on the plate #16120e = 14.18:1, on the panel #201c17 =
+          // 12.89:1, on the window #27221a = 12.02:1 (>= 3:1 vs BOTH the
+          // surface it sits on and the panel); the 1 px kind-colored
+          // outline vs panel / window is 6.40 / 5.96 (sc), 12.89 / 12.02
+          // (route), 9.32 / 8.69 (slot) — the outline, not the dark plate
+          // (1.10 vs panel by design), separates it.
+          { "kind": "text", "source": "edge", "align": "center", "size": 10.0,
+            "x": "=($a[0].x + 3.0 * ($a[0].x + (30.0 + 8.0 * $kind) * min($a[0].k, 1.5) + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y)) + 3.0 * ($a[1].x + (30.0 + 8.0 * $kind) * min($a[1].k, 1.5) + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y)) + $a[1].x) / 8.0", "y": "=($a[0].y + 3.0 * ($a[0].y + 12.0 * $a[0].k) + 3.0 * ($a[1].y + 12.0 * $a[1].k) + $a[1].y) / 8.0 - 18.0 * ($kind - 2.0)",
+            "color": "#ece0bf", "plate": "#16120e", "plate_stroke": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" }
         ] },
       { "id": "cables_column", "layer": "canvas", "for": "cables", "clip": "mixer.view",
         "when": "=$show",
         "anchors": [
-          { "surface": "mixer.column_jack", "track": "=$src", "point": "center", "offset": [-7, 0] },
-          { "surface": "mixer.column_jack", "track": "=$dst", "point": "center", "offset": [7, 0] } ],
+          { "surface": "mixer.column_jack", "track": "=$src", "point": "center", "offset": [-7, 0], "scale_to": [30, 0] },
+          { "surface": "mixer.column_jack", "track": "=$dst", "point": "center", "offset": [7, 0], "scale_to": [30, 0] } ],
         "primitives": [
           { "kind": "bezier", "x0": "=$a[0].x", "y0": "=$a[0].y",
-            "cx0": "=$a[0].x", "cy0": "=$a[0].y + (18.0 + 6.0 * $kind + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x))",
-            "cx1": "=$a[1].x", "cy1": "=$a[1].y + (18.0 + 6.0 * $kind + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x))",
+            "cx0": "=$a[0].x", "cy0": "=$a[0].y + (18.0 + 6.0 * $kind) * $a[0].k + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x)",
+            "cx1": "=$a[1].x", "cy1": "=$a[1].y + (18.0 + 6.0 * $kind) * $a[1].k + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x)",
             "x1": "=$a[1].x", "y1": "=$a[1].y",
             "width": "=sel($hot, 8.0, 0.0)", "color": "=rgba(217, 164, 95, 0.35)" },
           { "kind": "bezier", "x0": "=$a[0].x", "y0": "=$a[0].y",
-            "cx0": "=$a[0].x", "cy0": "=$a[0].y + (18.0 + 6.0 * $kind + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x))",
-            "cx1": "=$a[1].x", "cy1": "=$a[1].y + (18.0 + 6.0 * $kind + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x))",
+            "cx0": "=$a[0].x", "cy0": "=$a[0].y + (18.0 + 6.0 * $kind) * $a[0].k + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x)",
+            "cx1": "=$a[1].x", "cy1": "=$a[1].y + (18.0 + 6.0 * $kind) * $a[1].k + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x)",
             "x1": "=$a[1].x", "y1": "=$a[1].y",
             "width": "=sel($hot, 3.5, 2.0)", "color": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
-            "r": "=sel($is_route, 4.5, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_route, 4.5 * min($a[0].k, 1.5), 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
-            "r": "=sel($is_sc, 5.0, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_sc, 5.0 * min($a[0].k, 1.5), 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
-            "r": "=sel($is_sc, 2.4, 0.0)", "fill": "#16120e" },
-          { "kind": "rect", "x": "=$a[0].x - 4.0", "y": "=$a[0].y - 4.0",
-            "w": "=sel($is_slot, 8.0, 0.0)", "h": 8.0, "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_sc, 2.4 * min($a[0].k, 1.5), 0.0)", "fill": "#16120e" },
+          { "kind": "rect", "x": "=$a[0].x - 4.0 * min($a[0].k, 1.5)", "y": "=$a[0].y - 4.0 * min($a[0].k, 1.5)",
+            "w": "=sel($is_slot, 8.0 * min($a[0].k, 1.5), 0.0)", "h": "=8.0 * min($a[0].k, 1.5)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
-            "r": "=sel($hot, 8.0, 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 },
+            "r": "=sel($hot, 8.0 * min($a[0].k, 1.5), 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 },
           { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
-            "r": "=sel($is_route, 4.5, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_route, 4.5 * min($a[1].k, 1.5), 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
-            "r": "=sel($is_sc, 5.0, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_sc, 5.0 * min($a[1].k, 1.5), 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
-            "r": "=sel($is_sc, 2.4, 0.0)", "fill": "#16120e" },
-          { "kind": "rect", "x": "=$a[1].x - 4.0", "y": "=$a[1].y - 4.0",
-            "w": "=sel($is_slot, 8.0, 0.0)", "h": 8.0, "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+            "r": "=sel($is_sc, 2.4 * min($a[1].k, 1.5), 0.0)", "fill": "#16120e" },
+          { "kind": "rect", "x": "=$a[1].x - 4.0 * min($a[1].k, 1.5)", "y": "=$a[1].y - 4.0 * min($a[1].k, 1.5)",
+            "w": "=sel($is_slot, 8.0 * min($a[1].k, 1.5), 0.0)", "h": "=8.0 * min($a[1].k, 1.5)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
           { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
-            "r": "=sel($hot, 8.0, 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 }
+            "r": "=sel($hot, 8.0 * min($a[1].k, 1.5), 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 },
+          // v383: the cable's LABEL — kind + endpoints (SC T3 -> T5 /
+          // T2 -> T4 / <effect> T3 -> T5), a plate on the curve MIDPOINT
+          // (cubic t = 0.5: (P0 + 3 C0 + 3 C1 + P1) / 8), staggered 18 pt per
+          // kind (strips: route above / slot on / sc below the midpoint;
+          // columns: the reverse — each away from the viewport edge its
+          // cable loops toward) so the cables
+          // between the SAME two tracks keep separate plates. Text = the engine's
+          // `edge` source (paint-time copy, names never enter the VM); the
+          // engine declutters hot-first and never overprints two labels.
+          // Law 8, measured by the v383 pin from the live tokens: text
+          // #ece0bf on the plate #16120e = 14.18:1, on the panel #201c17 =
+          // 12.89:1, on the window #27221a = 12.02:1 (>= 3:1 vs BOTH the
+          // surface it sits on and the panel); the 1 px kind-colored
+          // outline vs panel / window is 6.40 / 5.96 (sc), 12.89 / 12.02
+          // (route), 9.32 / 8.69 (slot) — the outline, not the dark plate
+          // (1.10 vs panel by design), separates it.
+          { "kind": "text", "source": "edge", "align": "center", "size": 10.0,
+            "x": "=($a[0].x + 3.0 * ($a[0].x) + 3.0 * ($a[1].x) + $a[1].x) / 8.0", "y": "=($a[0].y + 3.0 * ($a[0].y + (18.0 + 6.0 * $kind) * $a[0].k + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x)) + 3.0 * ($a[1].y + (18.0 + 6.0 * $kind) * $a[1].k + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x)) + $a[1].y) / 8.0 + 18.0 * ($kind - 2.0)",
+            "color": "#ece0bf", "plate": "#16120e", "plate_stroke": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" }
         ] },
       // The scribble tape — the strip's colored identity band (MUST 4):
       // the track's OWN painted color as a read (the VM color IS the

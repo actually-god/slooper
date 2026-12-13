@@ -705,6 +705,7 @@ fn v331_overlay_frame_budget() {
                 track: Some(AnchorTrack::Lit(t)),
                 point: Point::Center,
                 offset: (0.0, 0.0),
+                scale_to: None,
             }],
             prims: (0..4)
                 .map(|k| Prim::Circle {
@@ -764,6 +765,7 @@ fn v331_overlay_frame_budget() {
         geom,
         labels: Some(&[]),
         protected: &[],
+        edge_slots: &[],
     };
     let _ = paint(&frame); // warm
     let t0 = std::time::Instant::now();
@@ -1661,6 +1663,7 @@ fn v338_analog_frame_budget() {
         geom,
         labels: Some(&labels),
         protected: &[],
+        edge_slots: &[],
     };
     let _ = paint(&frame); // warm
     let t0 = std::time::Instant::now();
@@ -1733,6 +1736,9 @@ fn v358_cables_density_fallback_and_budget() {
             gen: 0,
         };
         let ctx = egui::Context::default();
+        // v383: edge labels lay out text — fonts install on the first run.
+        let mut warm = ctx.run_ui(egui::RawInput::default(), |_| {});
+        warm.textures_delta.clear();
         let geom = AnchorGeom {
             column: &cols,
             head: &heads,
@@ -1748,7 +1754,7 @@ fn v358_cables_density_fallback_and_budget() {
             params: &[],
         };
         let labels: Vec<String> = Vec::new();
-        let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[] };
+        let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[], edge_slots: &[] };
         let _ = paint(&frame); // warm
         let t0 = std::time::Instant::now();
         let mut stats = PaintStats::default();
@@ -1798,7 +1804,7 @@ fn v358_normalled_master_routes_draw_no_cable_and_drop_nothing() {
         master_meter: egui::Rect::NOTHING, master_fader: egui::Rect::NOTHING, params: &[],
     };
     let labels: Vec<String> = Vec::new();
-    let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[] };
+    let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[], edge_slots: &[] };
     let with_master = paint(&frame);
     // Control: the SAME frame with NO edges at all. The bare rig leaves
     // most per-track anchors (tapes, cheeks...) empty, so both runs carry
@@ -1818,6 +1824,7 @@ fn v358_normalled_master_routes_draw_no_cable_and_drop_nothing() {
         },
         labels: Some(&labels),
         protected: &[],
+        edge_slots: &[],
     };
     let none = paint(&frame_none);
     assert_eq!(cable_count(&vm.edges), 0, "master-bound edges are not cables");
@@ -1868,6 +1875,7 @@ fn v355_paint_guarded_catches_injected_panic() {
         geom,
         labels: None,
         protected: &[],
+        edge_slots: &[],
     };
 
     // Clean pass: no diag, nothing drawn (the empty doc draws nothing).
@@ -1938,6 +1946,7 @@ fn v355_hook_policy_stands_down_only_inside_the_guard() {
         },
         labels: None,
         protected: &[],
+        edge_slots: &[],
     };
 
     assert!(!crate::theme::guarded(), "outside the pass: not guarded");
@@ -2044,4 +2053,330 @@ fn v379_resolver_hook_policy_stands_down_only_inside_the_guard() {
     let i_depth = active(concat!("GuardDepth::", "enter()")).expect("resolve enters the depth");
     let i_catch = active(concat!("std::panic::catch_", "unwind(")).expect("resolve catches");
     assert!(i_depth < i_catch, "depth entered before the catch");
+}
+
+// ── v383 (card t_def61be0): analog patch-cable fidelity — pass-level pins.
+// Every pin paints the REAL bundled analog doc through `overlay::paint`
+// inside a real `Context::run_ui` pass and reads the shapes the engine
+// emitted (no re-call of the implementer). The ui.rs v383 pins drive the
+// mixer itself through frames. ────────────────────────────────────────────
+
+mod v383 {
+    use super::*;
+    use crate::theme::overlay::*;
+    use egui::epaint::Shape;
+
+    pub const ROUTE: egui::Color32 = egui::Color32::from_rgb(0xec, 0xe0, 0xbf);
+    pub const PLATE: egui::Color32 = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
+
+    /// The strip-class rig: `n` tracks stacked `pitch` pt apart, every jack
+    /// plate `14 x (30 * grow)` (the mixer's growth law), one wide view.
+    pub struct Rig {
+        pub jacks: Vec<egui::Rect>,
+        pub view: egui::Rect,
+        pub tracks: Vec<VmTrack>,
+    }
+
+    pub fn strip_rig(n: usize, pitch: f32, grow: f32) -> Rig {
+        let jacks = (0..n)
+            .map(|t| {
+                egui::Rect::from_center_size(
+                    egui::pos2(500.0, 100.0 + t as f32 * pitch),
+                    egui::vec2(14.0, 30.0 * grow),
+                )
+            })
+            .collect();
+        Rig {
+            jacks,
+            view: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1400.0, 100.0 + n as f32 * pitch + 200.0)),
+            tracks: (0..n).map(|t| VmTrack { idx: t as u16, ..Default::default() }).collect(),
+        }
+    }
+
+    pub struct Painted {
+        pub stats: PaintStats,
+        pub shapes: Vec<egui::epaint::ClippedShape>,
+    }
+
+    pub fn paint_edges(rig: &Rig, edges: Vec<VmEdge>, slots: &[(u16, u16, String)], popups_open: bool) -> Painted {
+        let e = bundled_entries().into_iter().find(|e| e.id == "analog").expect("analog");
+        let doc = e.theme.expect("valid").overlay.expect("overlay");
+        let n = rig.tracks.len();
+        let empty: Vec<egui::Rect> = vec![egui::Rect::NOTHING; n];
+        let vm = OverlayVm {
+            tracks: rig.tracks.clone(),
+            dense: cable_count(&edges) > CABLE_DENSE_CAP,
+            edges,
+            params: Vec::new(),
+            master: VmMaster::default(),
+            gen: 0,
+        };
+        let ctx = egui::Context::default();
+        let labels: Vec<String> = Vec::new();
+        let mut stats = PaintStats::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 6000.0))),
+                ..Default::default()
+            },
+            |ui| {
+                if popups_open {
+                    egui::Popup::open_id(ui.ctx(), egui::Id::new("v383-test-popup"));
+                }
+                let geom = AnchorGeom {
+                    column: &empty, head: &empty, fader: &empty, gain: &empty, pan: &empty, strip: &empty,
+                    strip_jack: &rig.jacks, column_jack: &[],
+                    mixer_view: rig.view,
+                    master_meter: egui::Rect::NOTHING, master_fader: egui::Rect::NOTHING, params: &[],
+                };
+                let frame = OverlayFrame {
+                    ctx: ui.ctx(), doc: &doc, vm: &vm, geom, labels: Some(&labels),
+                    protected: &[], edge_slots: slots,
+                };
+                stats = paint(&frame);
+            },
+        );
+        out.textures_delta.clear();
+        Painted { stats, shapes: std::mem::take(&mut out.shapes) }
+    }
+
+    pub fn bodies(p: &Painted, color: egui::Color32) -> Vec<Vec<egui::Pos2>> {
+        p.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Path(pp) if !pp.closed && pp.stroke.color == egui::epaint::ColorMode::Solid(color) => {
+                    Some(pp.points.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn label_texts(p: &Painted) -> Vec<(String, egui::Rect)> {
+        p.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Text(t) if t.galley.text().contains("->") => {
+                    Some((t.galley.text().to_string(), egui::Rect::from_min_size(t.pos, t.galley.size())))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The largest turning angle (degrees) between consecutive chords.
+    pub fn max_turn_deg(pts: &[egui::Pos2]) -> f32 {
+        let mut worst = 0.0f32;
+        for w in pts.windows(3) {
+            let (a, b) = (w[1] - w[0], w[2] - w[1]);
+            if a.length() < 1e-3 || b.length() < 1e-3 {
+                continue;
+            }
+            let cos = (a.dot(b) / (a.length() * b.length())).clamp(-1.0, 1.0);
+            worst = worst.max(cos.acos().to_degrees());
+        }
+        worst
+    }
+}
+
+use crate::theme::overlay::{
+    CURVE_SUBDIV, CURVE_SUBDIV_MAX, EDGE_KIND_ROUTE, EDGE_KIND_SC, EDGE_KIND_SLOT, VmEdge, VmTrack,
+};
+use egui::epaint::Shape;
+
+/// v383 AC1 (angular): a ROUTE cable 20 rows apart (a ~2900 px strip span)
+/// has no visible facet: the sampled polyline's largest chord-to-chord
+/// turning angle stays under `FACET_BOUND_DEG` (stated: 7 deg — the
+/// adaptive tessellation measures ~5 deg at its CURVE_SUBDIV_MAX ceiling
+/// on this span; the old flat 8 steps measure > 30 deg on the same
+/// curve, asserted as the negative control so the bound discriminates),
+/// the step count grew past the flat floor, AND a SHORT cable keeps the
+/// floor (no cost for curves that were already smooth).
+#[test]
+fn v383_long_cable_has_no_facets() {
+    use v383::*;
+    const FACET_BOUND_DEG: f32 = 7.0;
+    let rig = strip_rig(24, 144.0, 1.0);
+    let long = paint_edges(&rig, vec![VmEdge { src: 0, dst: 20, kind: EDGE_KIND_ROUTE }], &[], false);
+    let bodies_l = bodies(&long, ROUTE);
+    assert_eq!(bodies_l.len(), 1, "one route cable body");
+    let pts = &bodies_l[0];
+    let turn = max_turn_deg(pts);
+    eprintln!("DIAG v383 long cable: {} pts, max turn {turn:.2} deg", pts.len());
+    assert!(pts.len() > CURVE_SUBDIV + 1, "adaptive steps exceed the flat floor: {}", pts.len());
+    assert!(pts.len() <= CURVE_SUBDIV_MAX + 1, "steps stay under the ceiling: {}", pts.len());
+    assert!(turn < FACET_BOUND_DEG, "no visible facet: {turn:.2} deg >= {FACET_BOUND_DEG}");
+    // Negative control: the pre-v383 flat-8 polyline of the SAME curve.
+    let p = |i: usize| pts[i];
+    let (a, b) = (p(0), p(pts.len() - 1));
+    let sag = 0.12 * (b.y - a.y).abs();
+    let c0 = egui::pos2(a.x + 30.0 + 8.0 * EDGE_KIND_ROUTE as f32 + sag, a.y + 12.0);
+    let c1 = egui::pos2(b.x + 30.0 + 8.0 * EDGE_KIND_ROUTE as f32 + sag, b.y + 12.0);
+    let flat: Vec<egui::Pos2> = (0..=CURVE_SUBDIV)
+        .map(|i| {
+            let t = i as f32 / CURVE_SUBDIV as f32;
+            let u = 1.0 - t;
+            egui::pos2(
+                u * u * u * a.x + 3.0 * u * u * t * c0.x + 3.0 * u * t * t * c1.x + t * t * t * b.x,
+                u * u * u * a.y + 3.0 * u * u * t * c0.y + 3.0 * u * t * t * c1.y + t * t * t * b.y,
+            )
+        })
+        .collect();
+    let flat_turn = max_turn_deg(&flat);
+    assert!(flat_turn > 2.0 * FACET_BOUND_DEG, "the old 8-step polyline faceted ({flat_turn:.1} deg): the bound discriminates");
+    // Cost scales with the curve: an adjacent-row cable (~1/20 the span)
+    // needs a fraction of the long cable's steps, never the ceiling.
+    let short = paint_edges(&rig, vec![VmEdge { src: 0, dst: 1, kind: EDGE_KIND_ROUTE }], &[], false);
+    let short_n = bodies(&short, ROUTE)[0].len();
+    assert!(short_n < pts.len() / 2 && short_n > CURVE_SUBDIV, "short {short_n} vs long {}", pts.len());
+}
+
+/// v383 AC2 (scaling): the cable's sag (the bulge OUT of the jack column)
+/// and plug radius GROW with the jack plate (1.0 = the v358 geometry, the
+/// min-height track), monotonically across the whole 1..=2 growth range,
+/// and the whole cable + plugs stay inside the mixer viewport at both
+/// extremes (never clips its own plug).
+#[test]
+fn v383_cable_sag_and_plug_scale_with_the_jack_plate() {
+    use v383::*;
+    let mut prev_bulge = 0.0f32;
+    let mut prev_r = 0.0f32;
+    let mut first_bulge = 0.0f32;
+    for grow in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        let rig = strip_rig(8, 96.0 * grow, grow);
+        let p = paint_edges(&rig, vec![VmEdge { src: 1, dst: 3, kind: EDGE_KIND_ROUTE }], &[], false);
+        let pts = &bodies(&p, ROUTE)[0];
+        let jack_x = rig.jacks[1].center().x;
+        let bulge = pts.iter().map(|q| q.x - jack_x).fold(0.0f32, f32::max);
+        // The OUT plug: a ROUTE disc at the cable's first point.
+        let r = p
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                Shape::Circle(c) if c.fill == ROUTE && (c.center - pts[0]).length() < 0.6 => Some(c.radius),
+                _ => None,
+            })
+            .fold(0.0f32, f32::max);
+        eprintln!("DIAG v383 grow {grow}: bulge {bulge:.1} plug r {r:.2}");
+        assert!(bulge > prev_bulge, "grow {grow}: the sag bulge grows ({prev_bulge} -> {bulge})");
+        assert!(r >= prev_r, "grow {grow}: the plug never shrinks ({prev_r} -> {r})");
+        if grow == 1.0 {
+            first_bulge = bulge;
+            assert!((r - 4.5).abs() < 0.02, "k = 1 is the v358 plug radius exactly: {r}");
+        }
+        for q in pts.iter() {
+            assert!(rig.view.contains(*q), "grow {grow}: cable point {q:?} inside the viewport");
+        }
+        assert!(rig.view.contains_rect(egui::Rect::from_center_size(pts[0], egui::Vec2::splat(2.0 * r + 2.0))), "plug inside the viewport");
+        prev_bulge = bulge;
+        prev_r = r;
+    }
+    assert!(prev_bulge > 1.4 * first_bulge, "at 2x growth the loop is clearly larger: {first_bulge} -> {prev_bulge}");
+}
+
+/// v383 AC3 (labels): every cable carries a label naming its kind and
+/// endpoints; per-effect picks name the slot; labels never overprint
+/// (pairwise plate test) under an 18-cable pile where most WOULD collide;
+/// and the declutter is HOT-FIRST: of two cables whose labels coincide the
+/// hot one's label survives even when it is painted second.
+#[test]
+fn v383_labels_name_every_cable_declutter_hot_first_and_never_overprint() {
+    use v383::*;
+    let rig = strip_rig(24, 60.0, 1.0);
+    let edges = vec![
+        VmEdge { src: 0, dst: 2, kind: EDGE_KIND_SC },
+        VmEdge { src: 4, dst: 6, kind: EDGE_KIND_ROUTE },
+        VmEdge { src: 8, dst: 10, kind: EDGE_KIND_SLOT },
+    ];
+    let slots = vec![(8u16, 10u16, "Sidechain Compressor".to_string())];
+    let p = paint_edges(&rig, edges, &slots, false);
+    let texts: Vec<String> = label_texts(&p).into_iter().map(|(t, _)| t).collect();
+    assert!(texts.iter().any(|t| t == "SC T1 -> T3"), "sidechain label: {texts:?}");
+    assert!(texts.iter().any(|t| t == "T5 -> T7"), "route label: {texts:?}");
+    assert!(
+        texts.iter().any(|t| t == "Sidechain Comp T9 -> T11"),
+        "per-effect label names the effect (14-char cap): {texts:?}"
+    );
+    assert_eq!((p.stats.labels_drawn, p.stats.labels_dropped), (3, 0));
+
+    // 18 cables piled on tightly stacked rows: whatever the declutter keeps never overprints.
+    let pile: Vec<VmEdge> = (0..18)
+        .map(|k| VmEdge { src: k as u16, dst: (k + 3) as u16, kind: [EDGE_KIND_SC, EDGE_KIND_ROUTE][k % 2] })
+        .collect();
+    let rig = strip_rig(24, 12.0, 1.0);
+    let p = paint_edges(&rig, pile, &[], false);
+    let labels = label_texts(&p);
+    assert_eq!(p.stats.labels_drawn + p.stats.labels_dropped, 18, "every cable's label is accounted for");
+    assert!(p.stats.labels_dropped > 0, "the pile genuinely collides (the rule is exercised)");
+    for (i, (_, a)) in labels.iter().enumerate() {
+        for (_, b) in &labels[i + 1..] {
+            assert!(!a.intersects(*b), "two labels overprint: {a:?} vs {b:?}");
+        }
+    }
+
+    let mut rig = strip_rig(24, 60.0, 1.0);
+    // Hot-first: tracks 0->1 (cold, listed FIRST) and 2->3 (track 2 selected)
+    // with jack rects arranged so both labels land on the same spot.
+    rig.jacks[2] = rig.jacks[0].translate(egui::vec2(0.0, 0.5));
+    rig.jacks[3] = rig.jacks[1].translate(egui::vec2(0.0, 0.5));
+    rig.tracks[2].flags |= VmTrack::F_SELECTED;
+    let edges = vec![
+        VmEdge { src: 0, dst: 1, kind: EDGE_KIND_ROUTE },
+        VmEdge { src: 2, dst: 3, kind: EDGE_KIND_ROUTE },
+    ];
+    let p = paint_edges(&rig, edges, &[], false);
+    let labels = label_texts(&p);
+    assert_eq!(labels.len(), 1, "coincident labels: exactly one survives: {labels:?}");
+    assert_eq!(labels[0].0, "T3 -> T4", "the HOT cable's label wins although it was painted second");
+    assert_eq!((p.stats.labels_drawn, p.stats.labels_dropped), (1, 1));
+}
+
+/// v383 AC4 (yield, engine level): with a popup open only the cables whose
+/// geometry touches it are held back — the layer no longer vanishes whole.
+/// (The ui.rs pins drive the real Route/SC/Windows menus.)
+#[test]
+fn v383_engine_has_no_whole_layer_popup_yield() {
+    let src = include_str!("overlay.rs");
+    let active: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !active.contains(concat!("let yield_l2 = egui::Popup::", "is_any_open")),
+        "the whole-layer popup yield is retired (v383): the yield is per-cable geometric"
+    );
+    assert!(active.contains("iteration_hits_popup("), "the per-iteration geometric yield is wired");
+}
+
+/// v383 the new binding/keys are validated, not trusted: a malformed
+/// `scale_to` / `align` / text source drops the element with a stated diag
+/// (never a silent no-op).
+#[test]
+fn v383_new_theme_keys_are_validated() {
+    for (frag, needle) in [
+        (r#""scale_to": [0, 0]"#, "scale_to"),
+        (r#""scale_to": [10]"#, "scale_to"),
+        (r#""scale_to": "big""#, "scale_to"),
+    ] {
+        let src = format!(
+            r##"{{"slooper-theme":1,"overlay":{{"elements":[{{"id":"x","layer":"surface",
+            "anchors":[{{"surface":"mixer.column","track":0,{frag}}}],
+            "primitives":[{{"kind":"rect","x":0,"y":0,"w":4,"h":4,"fill":"#8a6a4a"}}]}}]}}}}"##
+        );
+        let r = ok(&src);
+        assert!(r.overlay.as_ref().is_none_or(|d| d.elements.is_empty()), "{frag}: element dropped");
+        assert!(warns(&r).iter().any(|w| w.contains(needle)), "{frag}: stated diag: {:?}", warns(&r));
+    }
+    let src = r##"{"slooper-theme":1,"overlay":{"elements":[{"id":"x","layer":"surface",
+        "anchors":[{"surface":"mixer.column","track":0,"scale_to":[30,0]}],
+        "primitives":[{"kind":"text","text":"hi","align":"sideways","color":"#ece0bf"}]}]}}"##;
+    let r = ok(src);
+    assert!(r.overlay.as_ref().is_none_or(|d| d.elements.is_empty()));
+    assert!(warns(&r).iter().any(|w| w.contains("align")), "{:?}", warns(&r));
+    let src = r##"{"slooper-theme":1,"overlay":{"elements":[{"id":"x","layer":"surface",
+        "anchors":[{"surface":"mixer.column","track":0,"scale_to":[30,0]}],
+        "primitives":[{"kind":"text","source":"edge","align":"center","color":"#ece0bf"}]}]}}"##;
+    let r = ok(src);
+    assert_eq!(r.overlay.expect("valid edge text").elements.len(), 1, "scale_to [w,0] + edge text resolve");
 }
