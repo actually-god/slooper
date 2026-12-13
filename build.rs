@@ -58,6 +58,20 @@ fn main() {
         .opt_level(2)
         .warnings(false)
         .compile("slooper_ffiguard");
+    // v362: throw fixtures live in their own archive; cargo_metadata(false) =
+    // no unconditional link-lib (only cfg(test) #[link]s it).
+    cc::Build::new()
+        .cpp(true)
+        .file("src/ffiguard/ffiguard_test.cpp")
+        .opt_level(2)
+        .warnings(false)
+        .cargo_metadata(false)
+        .compile("slooper_ffiguard_test");
+    println!(
+        "cargo:rustc-link-search=native={}",
+        std::env::var("OUT_DIR").unwrap()
+    );
+    println!("cargo:rerun-if-changed=src/ffiguard/ffiguard_test.cpp");
 }
 
 /// v217 (card t_e894ae51): bake `git describe` of the checkout being built
