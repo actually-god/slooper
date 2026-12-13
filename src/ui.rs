@@ -755,6 +755,21 @@ enum RollGesture {
     /// rides `PianoRoll::vel_live`; release samples it at every affected
     /// bar and commits all of them as ONE history entry.
     VelCurve,
+    /// v386 (card t_e3392369): Shift+LMB PAINT stroke — one note per snap
+    /// step along the pressed `row`. `vlo..=vhi` = the step indices already
+    /// visited (the drag only ever extends this span, so a step is never
+    /// painted twice); `n` = notes laid so far (status echo).
+    Paint { row: u8, vlo: i64, vhi: i64, n: u32 },
+    /// v386 (card t_e3392369): Shift+RMB SWEEP delete — every note (or, in
+    /// the legacy bend lane, glide) the pointer crosses is deleted. `prev` =
+    /// the previous frame's pointer (each frame tests the SEGMENT prev→now,
+    /// so a fast stroke cannot skip anything); `n` / `g` = notes / glides
+    /// deleted so far.
+    /// Notes and (legacy bend lane) glides alike.
+    /// `from` = the press point (the sweep goes live once the pointer is
+    /// more than egui's click distance away from it — a stationary
+    /// Shift+RMB click keeps the single-delete verbs); `live` = past that.
+    Sweep { from: egui::Pos2, prev: egui::Pos2, live: bool, n: u32, g: u32 },
     /// v271 (t_e1e33b3c): drag the velocity-lane seam to resize the
     /// view window's height (the track-separator idiom). `h0`/`y0` =
     /// height + pointer y at grab; the lane grows with the signed delta
@@ -17003,12 +17018,19 @@ impl App {
             self.audition_note(n);
         }
         if let Some(n) = placed {
+            // v386: a paint stroke's own echo ("paint: drag along a row…" /
+            // "painting C4 · 5 note(s)") must survive the audition line.
+            let paint_echo = self.status.starts_with("paint").then(|| self.status.clone());
             self.audition_note(n);
-            // v38 R6: keep BOTH facts in one echo — what happened AND
-            // what the user is hearing (the audition line used to
-            // silently overwrite the placement echo, so a placed note
-            // looked like an unconfirmed click — the "2/3 dead" feel).
-            self.status = format!("placed \u{b7} {}", self.status);
+            if let Some(e) = paint_echo {
+                self.status = e;
+            } else {
+                // v38 R6: keep BOTH facts in one echo — what happened AND
+                // what the user is hearing (the audition line used to
+                // silently overwrite the placement echo, so a placed note
+                // looked like an unconfirmed click — the "2/3 dead" feel).
+                self.status = format!("placed \u{b7} {}", self.status);
+            }
         }
         // ---- toolbar actions deferred (need &mut self) ----
         if clear {
@@ -17472,6 +17494,14 @@ impl App {
         let tick_of = |t: f64| -> u32 { (t.max(0.0) * PPQ as f64 / sec_per_beat).round() as u32 };
         let snap = |t: f64| (t / step_sec).floor() * step_sec;
         let snap_up = |t: f64| (t / step_sec).ceil() * step_sec;
+        // v386: the Shift-paint stroke lays ONE note per snap step; with snap
+        // OFF (a one-sample step would be thousands of notes) the step falls
+        // back to a sixteenth so the stroke stays musical.
+        let paint_step_sec = if self.snap_on {
+            step_sec
+        } else {
+            sec_per_beat / 4.0
+        };
 
         // v52 R6: numeric start/end/curve edits for the selected glide
         // ("easy start and end point edits and curvature amounts").
@@ -18533,6 +18563,51 @@ impl App {
             }
             None
         };
+        // v386 (card t_e3392369): one step of the Shift+RMB SWEEP — deletes
+        // every note (legacy bend lane: glide) under the SEGMENT a→b, tested
+        // at ~1 px spacing with the SAME `note_hit` a press uses, so a fast
+        // stroke that jumped many px between two frames still removes
+        // everything it crossed. The ruler band and velocity lane are not
+        // note surface. Returns (notes, glides) deleted.
+        let sweep_step = |pat: &mut Pattern,
+                          sel: &mut Vec<usize>,
+                          anchor: &mut Option<usize>,
+                          sel_bend: &mut Option<usize>,
+                          a: egui::Pos2,
+                          b: egui::Pos2|
+         -> (u32, u32) {
+            let (mut dn, mut dg) = (0u32, 0u32);
+            for p in roll_sweep_samples(a, b) {
+                if !in_grid(p) || in_ruler(p) || in_vel(p) {
+                    continue;
+                }
+                if in_bend(p) {
+                    if let Some((i, _)) = bend_hit_at(&pat.bend_segs, p) {
+                        let mut ch = false;
+                        if roll_delete_glide(pat, sel_bend, &mut ch, i) {
+                            dg += 1;
+                        }
+                    }
+                } else if let Some((i, _, _)) = note_hit(&pat.notes, &pat.note_bends, p) {
+                    roll_remove_note_at(pat, sel, anchor, i);
+                    dn += 1;
+                }
+            }
+            if dn > 0 {
+                // v101/v105: a deleted note's curve leaves the audible lane.
+                pat.bake_bends();
+                pat.compact_note_bends();
+            }
+            (dn, dg)
+        };
+        // v386: the Shift tools' cursor inputs — Shift alone (no Ctrl/Alt)
+        // arms the paint tool; Shift + the RIGHT button down is the sweep.
+        let (shift_tool, rmb_down) = ui.input(|i| {
+            (
+                i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt,
+                i.pointer.button_down(egui::PointerButton::Secondary),
+            )
+        });
         // v38 R5: MODE CURSOR — say what a press WILL do before
         // it happens: pointing hand over a note body (select /
         // drag; wheel trims velocity), side-arrows on an end cap
@@ -18544,7 +18619,13 @@ impl App {
         let hover_icon = hover.and_then(|hp| {
             // v271: the lane-seam grab band reads as a resize handle first
             // (the track-separator idiom) — before the grid's own cursors.
-            if in_vel_handle(hp) {
+            if matches!(roll.gesture, RollGesture::Paint { .. }) {
+                // v386: a paint stroke in flight.
+                Some(ROLL_PAINT_CURSOR)
+            } else if matches!(roll.gesture, RollGesture::Sweep { .. }) {
+                // v386: a sweep delete in flight.
+                Some(ROLL_SWEEP_CURSOR)
+            } else if in_vel_handle(hp) {
                 Some(egui::CursorIcon::ResizeVertical)
             } else if in_vel(hp) && vel_curve_now {
                 // v382: curve mode reads on the pointer itself.
@@ -18552,6 +18633,11 @@ impl App {
             } else if in_ruler(hp) || matches!(roll.gesture, RollGesture::Seek) {
                 // v296: the main ruler's pointing hand (click/drag to seek).
                 Some(egui::CursorIcon::PointingHand)
+            } else if shift_tool && in_grid(hp) && !in_vel(hp) && (rmb_down || !in_bend(hp)) {
+                // v386: Shift held over the grid ARMS the tools — the pencil
+                // cell before a press (paint), the delete cursor the moment
+                // the right button is down (sweep).
+                Some(if rmb_down { ROLL_SWEEP_CURSOR } else { ROLL_PAINT_CURSOR })
             } else if in_grid(hp) {
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, hp) {
                     Some((_, n0, n1)) => {
@@ -18960,7 +19046,40 @@ impl App {
                         "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents \
                          \u{b7} wheel = amount \u{b7} strip below = type"
                             .into();
-                } else {
+                    } else if mods.shift && !mods.command {
+                        // v386 (card t_e3392369): Shift+LMB = PAINT (the FL
+                        // paint-tool gesture). The row is LOCKED to the
+                        // pressed row; the stroke lays one note per snap
+                        // step as the pointer travels (the drag handler
+                        // extends the visited span). This REPLACES the old
+                        // Shift range-select / add-marquee — Ctrl/Cmd is the
+                        // sole select modifier now.
+                        let k0 = ((sec / paint_step_sec).floor() as i64).max(0);
+                        let tos = |s: i64| tick_of(s as f64 * paint_step_sec);
+                        let a = tos(k0);
+                        let b = tos(k0 + 1);
+                        let laid = roll_paint_note(
+                            &mut roll.pat,
+                            row,
+                            roll.new_vel,
+                            a,
+                            b.saturating_sub(a).max(1),
+                        ) as u32;
+                        roll.gesture = RollGesture::Paint {
+                            row,
+                            vlo: k0,
+                            vhi: k0,
+                            n: laid,
+                        };
+                        if laid > 0 {
+                            roll.changed = true;
+                            *placed = Some(row);
+                        }
+                        self.status = format!(
+                            "paint: drag along a row \u{b7} release to finish \u{b7} {} (Shift held)",
+                            note_name(row)
+                        );
+                    } else {
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
                     Some((idx, n0, n1)) => {
                         let x1p = x_of(n1);
@@ -19000,26 +19119,10 @@ impl App {
                                 }
                                 roll.sel_notes.sort_unstable();
                                 roll.sel_anchor = Some(idx);
-                            } else if mods.shift {
-                                if let Some(a) =
-                                    roll.sel_anchor.filter(|a| roll.pat.notes.get(*a).is_some())
-                                {
-                                    let (a0, a1) =
-                                        (roll.pat.notes[a].start, roll.pat.notes[idx].start);
-                                    let (lo_t, hi_t) = (a0.min(a1), a0.max(a1));
-                                    roll.sel_notes = roll
-                                        .pat
-                                        .notes
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, n)| n.start >= lo_t && n.start <= hi_t)
-                                        .map(|(i, _)| i)
-                                        .collect();
-                                } else {
-                                    roll.sel_notes = vec![idx];
-                                    roll.sel_anchor = Some(idx);
-                                }
                             } else if !roll.sel_notes.contains(&idx) {
+                                // v386: the Shift range-select that lived
+                                // here is RETIRED (Shift+LMB paints now; the
+                                // paint branch above takes the press first).
                                 roll.sel_notes = vec![idx];
                                 roll.sel_anchor = Some(idx);
                             }
@@ -19058,11 +19161,13 @@ impl App {
                         roll.changed = true;
                     }
                     None => {
-                        if mods.command || mods.shift {
-                            // Rubber-band on empty space.
+                        if mods.command {
+                            // Rubber-band on empty space (v386: Ctrl/Cmd
+                            // only — Shift paints). Ctrl adds nothing
+                            // special: a plain marquee replaces.
                             roll.gesture = RollGesture::Marquee {
                                 from: pt,
-                                add: mods.shift,
+                                add: false,
                             };
                         } else {
                             // Draw a new note (drag lengthens it).
@@ -19097,8 +19202,91 @@ impl App {
                         }
                     }
                 }
+            } else if mods.shift
+                && !mods.command
+                && matches!(roll.gesture, RollGesture::None)
+                && in_grid(pt)
+                && !in_ruler(pt)
+                && !in_vel(pt)
+                && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
+            {
+                // v386 (card t_e3392369): Shift+RMB PRESS arms the sweep
+                // delete. Nothing is removed until the pointer actually
+                // drags (a stationary Shift+RMB click keeps the v105
+                // curve-first / v37 single delete via `secondary_clicked`).
+                roll.gesture = RollGesture::Sweep {
+                    from: pt,
+                    prev: pt,
+                    live: false,
+                    n: 0,
+                    g: 0,
+                };
+                roll.menu_anchor = None;
+                self.status = "sweep delete: drag over notes \u{b7} release to finish".into();
             } else if resp.dragged() {
                 match roll.gesture {
+                    RollGesture::Paint { row, vlo, vhi, n } => {
+                        // v386: extend the stroke to the pointer's snap step
+                        // (the row stays LOCKED). Shift released = the stroke
+                        // stops laying notes.
+                        if mods.shift {
+                            let x = pt.x.clamp(grid_x0, rect.max.x - SB);
+                            let k = ((sec_at(x) / paint_step_sec).floor() as i64).max(0);
+                            let (mut lo, mut hi) = (vlo, vhi);
+                            let tos = |st: i64| tick_of(st as f64 * paint_step_sec);
+                            let laid = roll_paint_extend(
+                                &mut roll.pat,
+                                row,
+                                roll.new_vel,
+                                &mut lo,
+                                &mut hi,
+                                k,
+                                &tos,
+                            );
+                            roll.gesture = RollGesture::Paint {
+                                row,
+                                vlo: lo,
+                                vhi: hi,
+                                n: n + laid,
+                            };
+                            if laid > 0 {
+                                roll.changed = true;
+                                *placed = Some(row);
+                            }
+                            self.status = format!(
+                                "painting {} \u{b7} {} note(s) \u{b7} release to finish",
+                                note_name(row),
+                                n + laid
+                            );
+                        }
+                    }
+                    RollGesture::Sweep { from, prev, live, n, g } => {
+                        if mods.shift {
+                            let a = if live { prev } else { from };
+                            let (dn, dg) = sweep_step(
+                                &mut roll.pat,
+                                &mut roll.sel_notes,
+                                &mut roll.sel_anchor,
+                                &mut roll.sel_bend,
+                                a,
+                                pt,
+                            );
+                            if dn + dg > 0 {
+                                roll.changed = true;
+                            }
+                            roll.gesture = RollGesture::Sweep {
+                                from,
+                                prev: pt,
+                                live: true,
+                                n: n + dn,
+                                g: g + dg,
+                            };
+                            self.status = format!(
+                                "sweep delete \u{b7} {} deleted \u{b7} release to finish",
+                                n + dn + g + dg
+                            );
+                        }
+                    }
                     RollGesture::Move {
                         idx,
                         off,
@@ -19445,6 +19633,61 @@ impl App {
                     }
                     roll.sel_anchor = roll.sel_notes.first().copied();
                     self.status = format!("selected {} note(s) by box", roll.sel_notes.len());
+                } else if let RollGesture::Paint { row, vlo, vhi, n } = roll.gesture {
+                    // v386: the release frame's final pointer position still
+                    // extends the stroke; the history observer commits the
+                    // whole stroke as ONE entry once the button is up.
+                    let mut total = n;
+                    if mods.shift {
+                        let x = pt.x.clamp(grid_x0, rect.max.x - SB);
+                        let k = ((sec_at(x) / paint_step_sec).floor() as i64).max(0);
+                        let (mut lo, mut hi) = (vlo, vhi);
+                        let tos = |st: i64| tick_of(st as f64 * paint_step_sec);
+                        let laid = roll_paint_extend(
+                            &mut roll.pat,
+                            row,
+                            roll.new_vel,
+                            &mut lo,
+                            &mut hi,
+                            k,
+                            &tos,
+                        );
+                        total += laid;
+                        if laid > 0 {
+                            roll.changed = true;
+                            *placed = Some(row);
+                        }
+                    }
+                    self.status = if total > 0 {
+                        format!("painted {total} note(s) \u{b7} Ctrl+Z undoes the stroke")
+                    } else {
+                        "painted 0 note(s) \u{b7} those steps already hold a note".into()
+                    };
+                } else if let RollGesture::Sweep { from, prev, live, n, g } = roll.gesture {
+                    // v386: final segment to the release point, then ONE
+                    // result line. A never-live sweep (no drag) deletes
+                    // nothing here — the click path owns that.
+                    let (mut dn, mut dg) = (n, g);
+                    if mods.shift {
+                        let (a, b) = sweep_step(
+                            &mut roll.pat,
+                            &mut roll.sel_notes,
+                            &mut roll.sel_anchor,
+                            &mut roll.sel_bend,
+                            if live { prev } else { from },
+                            pt,
+                        );
+                        dn += a;
+                        dg += b;
+                        if a + b > 0 {
+                            roll.changed = true;
+                        }
+                    }
+                    self.status = if dg > 0 {
+                        format!("deleted {dn} note(s) + {dg} glide(s) \u{b7} Ctrl+Z undoes the sweep")
+                    } else {
+                        format!("deleted {dn} note(s) \u{b7} Ctrl+Z undoes the sweep")
+                    };
                 } else if matches!(roll.gesture, RollGesture::VelCurve) {
                     // v382: commit the stroke — every eligible bar's value
                     // := the curve at its MIDPOINT, in ONE mutation (the
@@ -19765,10 +20008,16 @@ impl App {
                     let _ = p_changed(&rr, br0, &mut roll.row_h);
                     ui.label(
                         RichText::new(
-                            "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} ctrl/shift+drag = box select \u{b7} right-click = menu \u{b7} Shift+RMB = delete \u{b7} Z+drag in the velocity lane = curve",
+                            "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} Ctrl+drag = box select \u{b7} Shift+drag = paint a row of notes \u{b7} right-click = menu \u{b7} Shift+RMB (drag) = sweep delete \u{b7} Z+drag in the velocity lane = curve",
                         )
                         .weak()
                         .small(),
+                    )
+                    .on_hover_text(
+                        "Shift+drag PAINTS a line of notes along the row you pressed (one per snap step) \
+                         \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away \
+                         \u{b7} Ctrl+click / Ctrl+drag selects (Shift no longer does) \
+                         \u{b7} one Ctrl+Z undoes a whole stroke",
                     );
                 });
         // v55 (S2): the piano-roll right-click menu. The anchor clears
@@ -33086,6 +33335,113 @@ impl App {
     }
 }
 
+/// v386 (card t_e3392369): the cursor icons of the Shift paint / sweep
+/// tools — ONE home for the pinned mapping. `Cell` (the thick plus) reads as
+/// "pencil" and is NOT used by any other roll cursor (Crosshair = place,
+/// PointingHand = move, ResizeHorizontal = trim); `NotAllowed` is the
+/// delete-class cursor.
+const ROLL_PAINT_CURSOR: egui::CursorIcon = egui::CursorIcon::Cell;
+const ROLL_SWEEP_CURSOR: egui::CursorIcon = egui::CursorIcon::NotAllowed;
+
+/// v386: lay ONE paint-stroke note unless a same-pitch note already covers
+/// any part of `[start, start+len)` (a `.mid` cannot hold overlapping
+/// same-pitch notes, and the stroke must never duplicate what is there).
+/// True when a note was added.
+fn roll_paint_note(pat: &mut Pattern, row: u8, vel: u8, start: u32, len: u32) -> bool {
+    let end = start.saturating_add(len.max(1));
+    let taken = pat.notes.iter().any(|n| {
+        n.note == row && n.start < end && start < n.start.saturating_add(n.len.max(1))
+    });
+    if taken {
+        return false;
+    }
+    pat.notes.push(crate::midipat::Note {
+        ch: 0,
+        note: row,
+        vel,
+        press: 0,
+        start,
+        len: len.max(1),
+        bend: None,
+    });
+    true
+}
+
+/// v386: extend a paint stroke's visited span `vlo..=vhi` to include step
+/// `k`, laying a note on every newly covered step (capped per call so a
+/// teleporting pointer cannot stall a frame). `tick_of_step(k)` = the
+/// step's start tick. Returns notes laid.
+fn roll_paint_extend(
+    pat: &mut Pattern,
+    row: u8,
+    vel: u8,
+    vlo: &mut i64,
+    vhi: &mut i64,
+    k: i64,
+    tick_of_step: &dyn Fn(i64) -> u32,
+) -> u32 {
+    const MAX_STEPS_PER_CALL: i64 = 4096;
+    let mut laid = 0;
+    let mut one = |pat: &mut Pattern, s: i64| {
+        let a = tick_of_step(s);
+        let b = tick_of_step(s + 1);
+        if roll_paint_note(pat, row, vel, a, b.saturating_sub(a).max(1)) {
+            laid += 1;
+        }
+    };
+    if k > *vhi {
+        let to = k.min(*vhi + MAX_STEPS_PER_CALL);
+        for s in (*vhi + 1)..=to {
+            one(pat, s);
+        }
+        *vhi = to;
+    } else if k < *vlo {
+        let to = k.max(*vlo - MAX_STEPS_PER_CALL);
+        for s in (to..*vlo).rev() {
+            one(pat, s);
+        }
+        *vlo = to;
+    }
+    laid
+}
+
+/// v386: remove note `i` keeping the selection indices honest (the
+/// sweep deletes mid-frame, so every later index shifts down).
+fn roll_remove_note_at(
+    pat: &mut Pattern,
+    sel_notes: &mut Vec<usize>,
+    sel_anchor: &mut Option<usize>,
+    i: usize,
+) {
+    if i >= pat.notes.len() {
+        return;
+    }
+    pat.notes.remove(i);
+    sel_notes.retain(|s| *s != i);
+    for s in sel_notes.iter_mut() {
+        if *s > i {
+            *s -= 1;
+        }
+    }
+    *sel_anchor = match *sel_anchor {
+        Some(a) if a == i => None,
+        Some(a) if a > i => Some(a - 1),
+        o => o,
+    };
+}
+
+/// v386: the sample points of the segment `a`→`b`, about 1 px apart and
+/// always including both ends — the sweep tests EVERY one, so a pointer
+/// that jumped hundreds of px between two frames still crosses what it
+/// crossed (hit = the same `note_hit` a press uses).
+fn roll_sweep_samples(a: egui::Pos2, b: egui::Pos2) -> Vec<egui::Pos2> {
+    let len = (b - a).length();
+    let n = (len.ceil() as usize).clamp(1, 4000);
+    (0..=n)
+        .map(|i| a + (b - a) * (i as f32 / n as f32))
+        .collect()
+}
+
 /// v365 (card t_7cc00c74): THE glide-removal body — Shift+RMB, the lane's
 /// `del glide` button, the glide menu row and Delete/Backspace on the
 /// selected glide all land here. Clearing the LAST glide also clears the
@@ -41117,7 +41473,10 @@ fn roll_rmb_menu(
             }
             if ui
                 .button("Delete note (Shift+RMB)")
-                .on_hover_text("Remove this note now — or Shift+right-click it")
+                .on_hover_text(
+                    "Remove this note now \u{2014} or Shift+right-click it \u{b7} \
+                     Shift+right-DRAG sweeps many notes away",
+                )
                 .clicked()
             {
                 let mut ts = targets.clone();
@@ -41155,7 +41514,10 @@ fn roll_rmb_menu(
             );
             if ui
                 .button("Delete glide (Shift+RMB)")
-                .on_hover_text("Remove this glide now — or Shift+right-click it")
+                .on_hover_text(
+                    "Remove this glide now \u{2014} or Shift+right-click it \u{b7} \
+                     Shift+right-DRAG sweeps many away",
+                )
                 .clicked()
             {
                 roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, i);
@@ -41171,7 +41533,9 @@ fn roll_rmb_menu(
         _ => {
             ui.label(RichText::new("no note under the cursor").weak());
             ui.label(
-                RichText::new("drag to draw \u{b7} Shift+RMB on a note deletes")
+                RichText::new(
+                    "drag to draw \u{b7} Shift+drag paints a row \u{b7} Shift+RMB (drag) deletes",
+                )
                     .weak()
                     .small(),
             );
@@ -51342,11 +51706,19 @@ mod tests {
             2,
             "ctrl+click toggles in"
         );
+        // v386 CONTRACT CHANGE: Shift+click no longer range-selects (Shift
+        // paints now; Ctrl/Cmd is the sole select modifier) — the click lands
+        // on an occupied step, so it changes neither selection nor notes.
         click_mod(&mut app, &ctx, b0, egui::Modifiers::SHIFT);
         assert_eq!(
             app.piano_roll.as_ref().unwrap().sel_notes.len(),
             2,
-            "shift+click runs from anchor"
+            "shift+click leaves the selection alone (v386: shift-select retired)"
+        );
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().pat.notes.len(),
+            2,
+            "…and paints nothing onto an occupied step"
         );
         click_mod(&mut app, &ctx, b1, egui::Modifiers::COMMAND);
         assert_eq!(
@@ -70502,6 +70874,368 @@ mod tests {
             &ctx,
             vec![egui::Event::ModifiersChanged(Default::default())],
         );
+    }
+
+    // =========================================================================
+    // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
+    // (FL paint-tool style), Shift+RMB DRAG sweep-deletes, distinct cursors,
+    // Shift-select retired (Ctrl/Cmd is the sole select modifier).
+    // Rig: v52 roll (160 px/beat, 120 bpm, row_h 11, vscroll 500) with snap =
+    // sixteenth -> one step = 40 px = 120 ticks; row 60's centre y below.
+    // =========================================================================
+
+    fn v386_shift(on: bool) -> egui::Event {
+        egui::Event::ModifiersChanged(if on {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        })
+    }
+
+    /// (canvas, grid_x0, y of row `r`'s centre) with snap = sixteenth.
+    fn v386_rig(app: &mut App, ctx: &egui::Context) -> (egui::Rect, f32) {
+        let c = v52_roll_rig(app, ctx);
+        app.snap_on = true;
+        app.snap_sub = 3;
+        frame(app, ctx, vec![]);
+        (c, c.min.x + 58.0)
+    }
+
+    fn v386_row_y(c: egui::Rect, row: u8) -> f32 {
+        c.max.y - 10.0 + 500.0 - 11.0 * (row as f32 + 0.5)
+    }
+
+    fn v386_note(note: u8, start: u32, len: u32) -> crate::midipat::Note {
+        crate::midipat::Note { ch: 0, note, vel: 100, press: 0, start, len, bend: None }
+    }
+
+    /// Cursor the frame ends with (FullOutput), after applying `events`.
+    fn v386_frame_cursor(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::CursorIcon {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let ic = out.platform_output.cursor_icon;
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        ic
+    }
+
+    #[test]
+    fn v386_shift_drag_paints_a_row_of_snapped_notes_one_undo_step() {
+        let mut app = headless_app("v386paint");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y = v386_row_y(c, 60);
+        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let a = egui::pos2(gx0 + 2.0 * 40.0 + 10.0, y); // step 2
+        let m = egui::pos2(gx0 + 4.0 * 40.0 + 10.0, y + 30.0); // step 4, 3 rows off
+        let b = egui::pos2(gx0 + 6.0 * 40.0 + 10.0, y - 25.0); // step 6, other side
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        assert!(app.status.contains("paint"), "press echo: {}", app.status);
+        frame(&mut app, &ctx, vec![moved(m)]);
+        frame(&mut app, &ctx, vec![moved(b)]);
+        frame(&mut app, &ctx, vec![moved(b), btn(b, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        let mut got: Vec<(u8, u32, u32)> =
+            r.pat.notes.iter().map(|n| (n.note, n.start, n.len)).collect();
+        got.sort_unstable();
+        let want: Vec<(u8, u32, u32)> = (2..=6).map(|k| (60u8, k * 120, 120u32)).collect();
+        assert_eq!(got, want, "one 1-step note per snap step, row LOCKED to the pressed row");
+        assert_eq!(r.hist.undo_len(), undo0 + 1, "the whole stroke is ONE undo step");
+        assert!(app.status.contains("painted 5 note(s)"), "result echo: {}", app.status);
+        assert!(r.sel_notes.is_empty(), "painting does not select");
+    }
+
+    #[test]
+    fn v386_paint_back_over_the_stroke_and_over_notes_never_duplicates() {
+        let mut app = headless_app("v386paintocc");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y = v386_row_y(c, 60);
+        // A note already holds step 3.
+        app.piano_roll.as_mut().unwrap().pat.notes.push(v386_note(60, 3 * 120, 120));
+        frame(&mut app, &ctx, vec![]);
+        let at = |k: f32| egui::pos2(gx0 + k * 40.0 + 10.0, y);
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(at(2.0))]);
+        frame(&mut app, &ctx, vec![moved(at(2.0)), btn(at(2.0), egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(at(5.0))]);
+        // Back across the stroke: nothing removed, nothing duplicated.
+        frame(&mut app, &ctx, vec![moved(at(2.0))]);
+        frame(&mut app, &ctx, vec![moved(at(0.0))]);
+        frame(&mut app, &ctx, vec![moved(at(0.0)), btn(at(0.0), egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        let mut starts: Vec<u32> = r.pat.notes.iter().map(|n| n.start / 120).collect();
+        starts.sort_unstable();
+        assert_eq!(starts, vec![0, 1, 2, 3, 4, 5], "steps 0..=5 once each (3 pre-existed)");
+        assert!(app.status.contains("painted 5 note(s)"), "5 NEW notes: {}", app.status);
+    }
+
+    #[test]
+    fn v386_shift_no_longer_selects_ctrl_still_does() {
+        let mut app = headless_app("v386noshiftsel");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y = v386_row_y(c, 60);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(v386_note(60, 0, 120));
+            r.pat.notes.push(v386_note(60, 4 * 120, 120));
+        }
+        frame(&mut app, &ctx, vec![]);
+        let n0 = egui::pos2(gx0 + 20.0, y);
+        let n1 = egui::pos2(gx0 + 4.0 * 40.0 + 20.0, y);
+        click_pt(&mut app, &ctx, n0);
+        assert_eq!(app.piano_roll.as_ref().unwrap().sel_notes, vec![0], "plain click selects");
+        // Shift+click on the OTHER note: no range-select (and nothing duplicated).
+        click_mod(&mut app, &ctx, n1, egui::Modifiers::SHIFT);
+        {
+            let r = app.piano_roll.as_ref().unwrap();
+            assert_eq!(r.sel_notes, vec![0], "shift+click must NOT extend the selection");
+            assert_eq!(r.pat.notes.len(), 2, "painting onto an occupied step adds nothing");
+        }
+        // Shift+drag on EMPTY canvas paints, never rubber-bands.
+        let e0 = egui::pos2(gx0 + 8.0 * 40.0 + 10.0, v386_row_y(c, 70));
+        let e1 = egui::pos2(gx0 + 8.0 * 40.0 + 10.0, v386_row_y(c, 50));
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(e0)]);
+        frame(&mut app, &ctx, vec![moved(e0), btn(e0, egui::PointerButton::Primary, true)]);
+        assert!(
+            !matches!(app.piano_roll.as_ref().unwrap().gesture, RollGesture::Marquee { .. }),
+            "shift must not arm the marquee"
+        );
+        frame(&mut app, &ctx, vec![moved(e1)]);
+        frame(&mut app, &ctx, vec![moved(e1), btn(e1, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().sel_notes,
+            vec![0],
+            "the vertical shift-drag selected nothing"
+        );
+        // Ctrl+click still adds to the selection.
+        click_mod(&mut app, &ctx, n1, egui::Modifiers::COMMAND);
+        assert_eq!(app.piano_roll.as_ref().unwrap().sel_notes.len(), 2, "ctrl+click toggles in");
+        // Ctrl+drag a box on empty canvas still selects (replaces).
+        let from = egui::pos2(gx0 + 10.0 * 40.0, v386_row_y(c, 80));
+        let to = egui::pos2(gx0 + 2.0, v386_row_y(c, 40));
+        frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::COMMAND), moved(from)]);
+        frame(&mut app, &ctx, vec![moved(from), btn(from, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(to)]);
+        frame(&mut app, &ctx, vec![moved(to), btn(to, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().sel_notes.len(),
+            3,
+            "ctrl+drag box still selects every note it touches (the 2 + the painted one)"
+        );
+    }
+
+    #[test]
+    fn v386_shift_rmb_fast_sweep_deletes_exactly_the_crossed_notes_one_undo_step() {
+        let mut app = headless_app("v386sweep");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y60 = v386_row_y(c, 60);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            // K = 4 notes on row 60 (steps 1, 3, 5, 7) + two it must NOT touch:
+            // one on another row, one past the stroke's end.
+            for k in [1u32, 3, 5, 7] {
+                r.pat.notes.push(v386_note(60, k * 120, 120));
+            }
+            r.pat.notes.push(v386_note(64, 3 * 120, 120));
+            r.pat.notes.push(v386_note(60, 12 * 120, 120));
+            r.sel_notes = vec![0];
+        }
+        frame(&mut app, &ctx, vec![]);
+        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let a = egui::pos2(gx0 + 10.0, y60);
+        let b = egui::pos2(gx0 + 9.0 * 40.0, y60); // ONE jump over all 4 notes
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Secondary, true)]);
+        assert!(app.status.contains("sweep delete"), "press echo: {}", app.status);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 6, "press alone deletes nothing");
+        frame(&mut app, &ctx, vec![moved(b)]); // the single fast frame
+        frame(&mut app, &ctx, vec![moved(b), btn(b, egui::PointerButton::Secondary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        let mut left: Vec<(u8, u32)> = r.pat.notes.iter().map(|n| (n.note, n.start)).collect();
+        left.sort_unstable();
+        assert_eq!(left, vec![(60, 12 * 120), (64, 3 * 120)], "exactly the 4 crossed notes went");
+        assert!(app.status.contains("deleted 4 note(s)"), "result echo: {}", app.status);
+        assert_eq!(r.hist.undo_len(), undo0 + 1, "the whole sweep is ONE undo step");
+        assert!(matches!(r.gesture, RollGesture::None), "gesture ended");
+        assert!(r.sel_notes.is_empty(), "the selected note was swept: selection stays honest");
+        assert!(
+            galley_at(&mut app, &ctx, "Delete note").is_none(),
+            "no context menu opens at the end of a sweep"
+        );
+    }
+
+    #[test]
+    fn v386_shift_rmb_sweep_takes_glides_in_the_legacy_lane() {
+        let mut app = headless_app("v386sweepglide");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let bot = c.max.y - 10.0;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.bend_segs.push(crate::midipat::BendSeg {
+                t0: 480,
+                v0: 0.0,
+                t1: 1440,
+                v1: 3.0,
+                curve: 0.0,
+            });
+            r.pat.bake_bends();
+        }
+        frame(&mut app, &ctx, vec![]);
+        let bend_c = bot - 23.0;
+        let a = egui::pos2(gx0 + 100.0, bend_c + 4.0);
+        let b = egui::pos2(gx0 + 600.0, bend_c - 6.0);
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Secondary, true)]);
+        frame(&mut app, &ctx, vec![moved(b)]);
+        frame(&mut app, &ctx, vec![moved(b), btn(b, egui::PointerButton::Secondary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(r.pat.bend_segs.is_empty(), "the sweep removed the glide");
+        assert!(r.pat.bends.is_empty(), "and its baked events");
+        assert!(app.status.contains("glide"), "echo names glides: {}", app.status);
+    }
+
+    #[test]
+    fn v386_cursor_mapping_armed_and_in_flight() {
+        let mut app = headless_app("v386cursor");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y = v386_row_y(c, 60);
+        app.piano_roll.as_mut().unwrap().pat.notes.push(v386_note(60, 4 * 120, 120));
+        frame(&mut app, &ctx, vec![]);
+        let empty = egui::pos2(gx0 + 40.0, y);
+        let on_note = egui::pos2(gx0 + 4.0 * 40.0 + 20.0, y);
+        // Distinct from every existing roll cursor.
+        assert_ne!(ROLL_PAINT_CURSOR, ROLL_SWEEP_CURSOR);
+        for existing in [
+            egui::CursorIcon::Crosshair,
+            egui::CursorIcon::PointingHand,
+            egui::CursorIcon::ResizeHorizontal,
+            egui::CursorIcon::ResizeVertical,
+            egui::CursorIcon::ZoomIn,
+            egui::CursorIcon::Default,
+        ] {
+            assert_ne!(ROLL_PAINT_CURSOR, existing);
+            assert_ne!(ROLL_SWEEP_CURSOR, existing);
+        }
+        // Unarmed baseline: crosshair on empty grid.
+        assert_eq!(
+            v386_frame_cursor(&mut app, &ctx, vec![moved(empty)]),
+            egui::CursorIcon::Crosshair
+        );
+        // Shift HELD (before any press): paint cursor, on empty AND over a note.
+        assert_eq!(
+            v386_frame_cursor(&mut app, &ctx, vec![v386_shift(true), moved(empty)]),
+            ROLL_PAINT_CURSOR,
+            "paint-armed on empty grid"
+        );
+        assert_eq!(
+            v386_frame_cursor(&mut app, &ctx, vec![moved(on_note)]),
+            ROLL_PAINT_CURSOR,
+            "paint-armed over a note (a press there paints, it never moves)"
+        );
+        // Painting (button down, mid-stroke): still paint.
+        frame(&mut app, &ctx, vec![moved(empty), btn(empty, egui::PointerButton::Primary, true)]);
+        assert_eq!(
+            v386_frame_cursor(&mut app, &ctx, vec![moved(egui::pos2(empty.x + 60.0, y))]),
+            ROLL_PAINT_CURSOR,
+            "painting"
+        );
+        frame(&mut app, &ctx, vec![moved(empty), btn(empty, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        // Sweep-armed (Shift + right button down) and sweeping.
+        let q = egui::pos2(gx0 + 8.0 * 40.0, y);
+        assert_eq!(
+            v386_frame_cursor(
+                &mut app,
+                &ctx,
+                vec![moved(q), btn(q, egui::PointerButton::Secondary, true)]
+            ),
+            ROLL_SWEEP_CURSOR,
+            "sweep armed (right button down)"
+        );
+        assert_eq!(
+            v386_frame_cursor(&mut app, &ctx, vec![moved(egui::pos2(q.x + 50.0, y))]),
+            ROLL_SWEEP_CURSOR,
+            "sweeping"
+        );
+        frame(&mut app, &ctx, vec![btn(q, egui::PointerButton::Secondary, false)]);
+        // Releasing the modifier reverts the cursor the same frame.
+        let far_empty = egui::pos2(gx0 + 30.0 * 40.0, y);
+        assert_eq!(
+            v386_frame_cursor(&mut app, &ctx, vec![v386_shift(false), moved(far_empty)]),
+            egui::CursorIcon::Crosshair,
+            "shift released: back to place"
+        );
+        assert_eq!(
+            v386_frame_cursor(&mut app, &ctx, vec![moved(on_note)]),
+            egui::CursorIcon::PointingHand,
+            "…and the move hand over a note"
+        );
+    }
+
+    #[test]
+    fn v386_notation_surfaces_say_paint_and_sweep() {
+        let src = include_str!("ui.rs");
+        // Active-line scan with concat-split needles (self-include vacuity law).
+        let has = |needle: &str| {
+            src.lines().any(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//") && l.contains(needle)
+            })
+        };
+        let hint = ["Shift+drag = paint", " a row of notes"].concat();
+        let sweep = ["Shift+RMB (drag)", " = sweep delete"].concat();
+        let ctrl = ["Ctrl+drag", " = box select"].concat();
+        let old = ["ctrl/shift+drag", " = box select"].concat();
+        assert!(has(&hint) && has(&sweep) && has(&ctrl), "roll hint line names the tools");
+        assert!(!has(&old), "the old shift-select hint is gone");
+        let hover = ["Shift+drag PAINTS", " a line of notes"].concat();
+        assert!(has(&hover), "hover text on the roll hint");
+        let menu = ["Shift+right-DRAG", " sweeps many notes away"].concat();
+        assert!(has(&menu), "the menu's Delete note row teaches the sweep");
+        for (rel, needles) in [
+            (
+                "../docs/USAGE.md",
+                vec!["| Piano roll canvas | Shift | drag |", "Piano roll canvas | Shift + right button |"],
+            ),
+            ("../CHANGELOG.md", vec!["Shift+drag paints"]),
+        ] {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(rel);
+            let txt = std::fs::read_to_string(&p).unwrap_or_default();
+            for n in needles {
+                assert!(txt.contains(n), "{rel} lost: {n}");
+            }
+        }
     }
 
     #[test]
