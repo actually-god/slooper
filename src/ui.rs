@@ -668,6 +668,11 @@ struct PianoRoll {
     /// (NbDraw): `(t, cents)` points in draw order, t normalized to the
     /// note body (spec docs/SAMPLER-PITCH.md § 4).
     nb_live: Vec<(f32, f32)>,
+    /// v382 (card t_5acd5b6c): the velocity-lane CURVE stroke in flight
+    /// (VelCurve): `(seconds, velocity 0..127 unrounded)` in draw order.
+    /// Stored in the time/value domain (not pixels) so a scroll or zoom
+    /// mid-stroke cannot detach it from the bars.
+    vel_live: Vec<(f64, f32)>,
     /// v105: curve snapshot at the grab of an Alt+Z magnitude warp
     /// (NbWarp) — the warp scales from these bases every frame, never
     /// compounds on itself.
@@ -745,6 +750,11 @@ enum RollGesture {
     BendCurve { idx: usize },
     /// v52 R6: drag a bar in the velocity lane (absolute from pointer y).
     VelDrag { idx: usize },
+    /// v382 (card t_5acd5b6c): freehand CURVE stroke across the velocity
+    /// lane (curve mode, or Z held in the lane). The in-flight polyline
+    /// rides `PianoRoll::vel_live`; release samples it at every affected
+    /// bar and commits all of them as ONE history entry.
+    VelCurve,
     /// v271 (t_e1e33b3c): drag the velocity-lane seam to resize the
     /// view window's height (the track-separator idiom). `h0`/`y0` =
     /// height + pointer y at grab; the lane grows with the signed delta
@@ -828,6 +838,60 @@ fn undo_combo(ctx: &egui::Context, keys: &[Option<egui::Key>; N_ACTIONS]) -> Opt
             _ => None,
         })
     })
+}
+
+/// v382 (card t_5acd5b6c): the curve's height (velocity, unrounded) at
+/// `sec`, linearly interpolated between the drawn samples. The stroke is
+/// read as a FUNCTION of time: samples are ordered by x first, so a
+/// right-to-left stroke or a wobble that doubles back reads the same as
+/// a left-to-right one. `None` outside the stroke's x-extent (or with
+/// fewer than two samples).
+fn vel_curve_at(pts: &[(f64, f32)], sec: f64) -> Option<f32> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut p: Vec<(f64, f32)> = pts.to_vec();
+    p.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (lo, hi) = (p[0].0, p[p.len() - 1].0);
+    if hi <= lo || sec < lo - 1e-9 || sec > hi + 1e-9 {
+        return None;
+    }
+    let i = p.partition_point(|q| q.0 < sec);
+    if i == 0 {
+        return Some(p[0].1);
+    }
+    let (a, b) = (p[i - 1], p[i.min(p.len() - 1)]);
+    if b.0 - a.0 <= 1e-12 {
+        return Some(b.1);
+    }
+    let f = ((sec - a.0) / (b.0 - a.0)).clamp(0.0, 1.0) as f32;
+    Some(a.1 + (b.1 - a.1) * f)
+}
+
+/// v382: commit a finished velocity-curve stroke. Every note whose bar
+/// MIDPOINT (start + len/2) lies inside the stroke's x-extent gets its
+/// velocity set to the curve's height there (rounded, clamped 1..=127 —
+/// the `vel_at_y` floor). With a selection only the selected notes are
+/// eligible. Returns how many notes were set.
+fn apply_vel_curve(
+    pat: &mut Pattern,
+    sel: &[usize],
+    pts: &[(f64, f32)],
+    sec_per_beat: f64,
+) -> usize {
+    let mut n_set = 0;
+    for (i, n) in pat.notes.iter_mut().enumerate() {
+        if !sel.is_empty() && !sel.contains(&i) {
+            continue;
+        }
+        let mid_tick = n.start as f64 + n.len.max(1) as f64 / 2.0;
+        let sec = mid_tick * sec_per_beat / PPQ as f64;
+        if let Some(v) = vel_curve_at(pts, sec) {
+            n.vel = (v.round() as i32).clamp(1, 127) as u8;
+            n_set += 1;
+        }
+    }
+    n_set
 }
 
 /// v377: roll-buffer twin of `App::history_observe` — the per-roll stack
@@ -2657,6 +2721,9 @@ pub struct App {
     /// v268 (t_91a42416): pitch-curve draw mode (Config mirror;
     /// 0 = continuous smart-fit multi-point, 1 = simple single segment).
     nb_draw_mode: u8,
+    /// v382 (card t_5acd5b6c): velocity-lane edit mode (Config mirror;
+    /// 0 = bars, 1 = curve).
+    vel_edit_mode: u8,
     /// v34 R1: automation manager snap selector (its own, persisted).
     auto_snap_on: bool,
     auto_snap_sub: usize,
@@ -3902,6 +3969,7 @@ impl App {
             // v271: raw storage — the frame read clamps to the lane bounds.
             vel_lane_h: cfg.vel_lane_h,
             nb_draw_mode: cfg.nb_draw_mode,
+            vel_edit_mode: cfg.vel_edit_mode,
             auto_snap_on: cfg.auto_snap_on,
             auto_snap_sub: sub_idx(cfg.auto_snap_sub),
             last_auto_asset: None,
@@ -9508,6 +9576,7 @@ impl App {
             // v271: exact user geometry survives reload (t_66272336 lesson).
             vel_lane_h: self.vel_lane_h,
             nb_draw_mode: self.nb_draw_mode,
+            vel_edit_mode: self.vel_edit_mode,
             dir_memo: self.dir_memo.clone(),
             vol_scale_v2: true,
             project_dir: self.project_dir.clone(),
@@ -9708,6 +9777,8 @@ impl App {
             "vel_lane_h" => self.vel_lane_h = cfg.vel_lane_h,
             // v268: pitch-curve draw mode (0 continuous / 1 simple).
             "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
+            // v382: velocity-lane edit mode (0 bars / 1 curve).
+            "vel_edit_mode" => self.vel_edit_mode = cfg.vel_edit_mode.min(1),
             "project_dir" => self.project_dir = cfg.project_dir.clone(),
             "dir_memo" => self.dir_memo = cfg.dir_memo.clone(),
             "rack_collapsed" => {
@@ -17084,7 +17155,13 @@ impl App {
                     let mut to_default = false;
                     egui::ComboBox::from_id_salt("roll_track_pick")
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .width(190.0)
+                        // v382: 190 -> 122 px pays for the new `vel curve`
+                        // toggle further along this row (the row WAS the
+                        // window-width setter: any added widget widened the
+                        // window and shifted every roll layout pin). The
+                        // popup rows stay full-width; only the collapsed
+                        // label ellipsizes.
+                        .width(122.0)
                         .selected_text(RichText::new(cur_label).small())
                         .show_ui(ui, |ui| {
                             if ui
@@ -17271,6 +17348,34 @@ impl App {
                                 "pitch-curve draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
                             } else {
                                 "pitch-curve draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
+                            };
+                        }
+                    }
+
+                    // v382 (card t_5acd5b6c): the velocity-lane EDIT-MODE
+                    // toggle — same top config row + selectable family as
+                    // the draw-mode pair above (law 3: flow layout, never a
+                    // canvas band, so it cannot overlap the lane at any
+                    // height). ONE widget, not a labelled pair: the toolbar
+                    // already fills the default window width, and a
+                    // 3-widget pair widened the window past the screen
+                    // (scrollbar off-screen, census pins red). Lit = curve;
+                    // the hover names the other entry. Persisted in Config
+                    // `vel_edit_mode`.
+                    {
+                        let active = self.vel_edit_mode == 1;
+                        let tip = if active {
+                            "velocity lane: CURVE mode \u{2014} drag across the lane to draw ONE freehand curve; on release every bar under the stroke snaps to it (each bar's top = the curve's height at the bar's horizontal MIDPOINT; only the selected notes when a selection exists). One undo step per stroke. Click to switch back to bars (drag one bar at a time)."
+                        } else {
+                            "velocity lane: BARS mode \u{2014} drag a bar to set its velocity. Click for curve mode (draw one freehand curve and every bar under it snaps to it); or hold Z while dragging in the lane."
+                        };
+                        if ui.selectable_label(active, "vel curve").on_hover_text(tip).clicked() {
+                            self.vel_edit_mode = u8::from(!active);
+                            self.save_config();
+                            self.status = if self.vel_edit_mode == 1 {
+                                "velocity lane: curve \u{b7} drag across the lane \u{b7} every bar under the stroke snaps to it".to_string()
+                            } else {
+                                "velocity lane: bars \u{b7} drag a bar to set its velocity".to_string()
                             };
                         }
                     }
@@ -18053,6 +18158,17 @@ impl App {
                 .round()
                 .max(1.0) as u8
         };
+        // v382: the UNROUNDED twin of `vel_at_y` (same geometry, same 1.0
+        // floor) — the curve stroke keeps sub-integer height so the
+        // interpolated samples round once, at commit.
+        let vel_f = |y: f32| {
+            (((vel_lane.max.y - VEL_PAD - y) / vel_travel).clamp(0.0, 1.0) * 127.0).max(1.0)
+        };
+        // v382: curve entry — the Config mode OR a bare Z held (Ctrl+Z is
+        // undo, v377; bare Z over a GRID note is the pitch curve, which
+        // never reaches this branch because the lane is below the grid).
+        let vel_curve_now = self.vel_edit_mode == 1
+            || ui.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command);
 
         // v=0 floor the bars stand on (== the fill rect's bottom:
         // the law's anchor, now visible).
@@ -18200,6 +18316,19 @@ impl App {
                         },
                     ),
                 );
+            }
+            // v382 (card t_5acd5b6c): the in-flight curve stroke — the
+            // selected-edge token (law 7: no new colour), drawn over the
+            // bars and under the baseline rail. Mapped through the lane's
+            // ONE geometry (`vel_bar_top`), so it sits exactly where the
+            // bar tops will land.
+            if matches!(roll.gesture, RollGesture::VelCurve) && roll.vel_live.len() >= 2 {
+                let pts: Vec<egui::Pos2> = roll
+                    .vel_live
+                    .iter()
+                    .map(|(sec, v)| egui::pos2(x_of(*sec), vel_bar_top(*v)))
+                    .collect();
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0, COL_VEL_EDGE_SEL)));
             }
             // Baseline rail — bars stand on a visible floor; drawn LAST
             // so it reads as the lane, never as part of a bar.
@@ -18422,6 +18551,9 @@ impl App {
             // (the track-separator idiom) — before the grid's own cursors.
             if in_vel_handle(hp) {
                 Some(egui::CursorIcon::ResizeVertical)
+            } else if in_vel(hp) && vel_curve_now {
+                // v382: curve mode reads on the pointer itself.
+                Some(egui::CursorIcon::Crosshair)
             } else if in_ruler(hp) || matches!(roll.gesture, RollGesture::Seek) {
                 // v296: the main ruler's pointing hand (click/drag to seek).
                 Some(egui::CursorIcon::PointingHand)
@@ -18722,6 +18854,16 @@ impl App {
                             roll.gesture = RollGesture::Marquee { from: pt, add: false };
                         }
                     }
+                } else if in_vel(pt) && vel_curve_now {
+                    // v382 (card t_5acd5b6c): curve mode (Config) or Z held
+                    // in the lane — the press starts ONE freehand stroke
+                    // anywhere in the lane (a miss is fine: the curve
+                    // reaches bars it never touched). Nothing mutates
+                    // until release, so the whole stroke is one history
+                    // entry.
+                    roll.gesture = RollGesture::VelCurve;
+                    roll.vel_live = vec![(sec_at(pt.x), vel_f(pt.y))];
+                    self.status = "velocity curve \u{b7} drag across the lane \u{b7} release to set every bar under it".into();
                 } else if in_vel(pt) {
                     if let Some(i) = vel_hit_at(&roll.pat.notes, pt) {
                         if !roll.sel_notes.contains(&i) {
@@ -19207,6 +19349,22 @@ impl App {
                             roll.changed = true;
                         }
                     }
+                    RollGesture::VelCurve => {
+                        // v382: sample the pointer in the time/value
+                        // domain; a same-x move only updates the last
+                        // sample's height (the NbDraw rule).
+                        let sec = sec_at(pt.x.clamp(grid_x0, rect.max.x - SB));
+                        let v = vel_f(pt.y);
+                        let live = &mut roll.vel_live;
+                        match live.last_mut() {
+                            Some(lp) if (sec - lp.0).abs() < 1e-6 => lp.1 = v,
+                            _ => live.push((sec, v)),
+                        }
+                        self.status = format!(
+                            "velocity curve \u{b7} {} \u{b7} release to set every bar under it",
+                            v.round() as u8
+                        );
+                    }
                     RollGesture::VelDrag { idx } => {
                         let v = vel_at_y(pt.y);
                         if roll.sel_notes.contains(&idx) {
@@ -19292,6 +19450,20 @@ impl App {
                     }
                     roll.sel_anchor = roll.sel_notes.first().copied();
                     self.status = format!("selected {} note(s) by box", roll.sel_notes.len());
+                } else if matches!(roll.gesture, RollGesture::VelCurve) {
+                    // v382: commit the stroke — every eligible bar's value
+                    // := the curve at its MIDPOINT, in ONE mutation (the
+                    // history observer commits one entry once the button
+                    // is up).
+                    let live = std::mem::take(&mut roll.vel_live);
+                    let sel = roll.sel_notes.clone();
+                    let n = apply_vel_curve(&mut roll.pat, &sel, &live, sec_per_beat);
+                    if n > 0 {
+                        roll.changed = true;
+                        self.status = format!("velocity curve: {n} note(s) set");
+                    } else {
+                        self.status = "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set".into();
+                    }
                 } else if let RollGesture::NbDraw { idx } = roll.gesture {
                     // v105 (pb-3): commit the freehand stroke. RDP-simplify
                     // (ε = 4 ¢, spec § 4), land-on-target sugar preserved
@@ -19598,7 +19770,7 @@ impl App {
                     let _ = p_changed(&rr, br0, &mut roll.row_h);
                     ui.label(
                         RichText::new(
-                            "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} ctrl/shift+drag = box select \u{b7} right-click = menu \u{b7} Shift+RMB = delete",
+                            "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} ctrl/shift+drag = box select \u{b7} right-click = menu \u{b7} Shift+RMB = delete \u{b7} Z+drag in the velocity lane = curve",
                         )
                         .weak()
                         .small(),
@@ -19924,6 +20096,7 @@ impl App {
                     edit_asset: edit,
                     sel_bend: None,
                     nb_live: Vec::new(),
+                    vel_live: Vec::new(),
             nb_base: Vec::new(),
             sel_nb_pt: None,
             nb_pts: Vec::new(),
@@ -51149,6 +51322,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let c = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("canvas");
         click_pt(&mut app, &ctx, egui::pos2(c.max.x - 5.0, c.min.y + 12.0));
+        eprintln!("DIAG canvas {c:?} note {:?} vel {:?} flat {:?}", galley_at(&mut app,&ctx,"Z+drag a note"), galley_at(&mut app,&ctx,"vel curve"), galley_at(&mut app,&ctx,"simple"));
         assert!(
             app.piano_roll.as_ref().unwrap().vscroll_px > 0.0,
             "vertical scrollbar click scrolls the pitch view"
@@ -54008,6 +54182,7 @@ mod tests {
             edit_asset: None,
             sel_bend: None,
             nb_live: Vec::new(),
+            vel_live: Vec::new(),
             nb_base: Vec::new(),
             sel_nb_pt: None,
             nb_pts: Vec::new(),
@@ -54279,6 +54454,7 @@ mod tests {
             edit_asset: Some(a3),
             sel_bend: None,
             nb_live: Vec::new(),
+            vel_live: Vec::new(),
             nb_base: Vec::new(),
             sel_nb_pt: None,
             nb_pts: Vec::new(),
@@ -88587,6 +88763,7 @@ mod tests {
             edit_asset: None,
             sel_bend: None,
             nb_live: Vec::new(),
+            vel_live: Vec::new(),
             nb_base: Vec::new(),
             sel_nb_pt: None,
             nb_pts: Vec::new(),
@@ -113110,5 +113287,367 @@ mod tests {
         assert_eq!(n_clips(&app), 1);
         frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
         assert_eq!(n_clips(&app), 0, "clip Delete still works");
+    }
+
+    // ═══════ v382 (card t_5acd5b6c): velocity-lane CURVE-draw mode ═══════
+    // Requirements: ~/.hermes/cache/scratch/slooper-v382/REQUIREMENTS.md
+
+    /// Rig: roll with `n` notes, bar MIDPOINTS at grid_x0 + 80k + 20 (160
+    /// px/beat halved to 80 so six fit), lane at 240 px (0.54 vel/px so the
+    /// +-1 line tolerance is measurable). Returns (grid_x0, lane bottom y).
+    fn v382_rig(app: &mut App, ctx: &egui::Context, n: usize) -> (f32, f32) {
+        let c = v52_roll_rig(app, ctx);
+        app.vel_lane_h = 240.0;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.px_per_beat = 80.0;
+            for k in 0..n {
+                r.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note: 60 + k as u8,
+                    vel: 64,
+                    press: 0,
+                    start: 480 * k as u32,
+                    len: 240,
+                    bend: None,
+                });
+            }
+        }
+        frame(app, ctx, vec![]);
+        (c.min.x + 58.0, c.max.y - 10.0)
+    }
+
+    /// Velocity under lane-y `y` by the lane's ONE geometry (VEL_PAD 2,
+    /// travel = H - 4) — the pin's independent copy of `vel_f`.
+    fn v382_vel_at(bot: f32, y: f32) -> f32 {
+        ((bot - 2.0 - y) / (240.0 - 4.0)).clamp(0.0, 1.0) * 127.0
+    }
+
+    /// Press at the polyline's head, move through the rest, release.
+    fn v382_stroke(app: &mut App, ctx: &egui::Context, pts: &[egui::Pos2]) {
+        let p0 = pts[0];
+        frame(app, ctx, vec![moved(p0), btn(p0, egui::PointerButton::Primary, true)]);
+        for p in &pts[1..] {
+            frame(app, ctx, vec![moved(*p)]);
+        }
+        let last = *pts.last().unwrap();
+        frame(app, ctx, vec![moved(last), btn(last, egui::PointerButton::Primary, false)]);
+        frame(app, ctx, vec![]);
+    }
+
+    /// Center of the LAST painted galley whose text is EXACTLY `needle`
+    /// ("curve" substring-matches 'clear curve' and the hint line).
+    fn v382_exact(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Pos2> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let hit = out.shapes.iter().rev().find_map(|cs| match &cs.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                let l = t.galley.rect;
+                Some(t.pos + (l.center() - l.min))
+            }
+            _ => None,
+        });
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        hit
+    }
+
+    fn v382_vels(app: &App) -> Vec<u8> {
+        app.piano_roll.as_ref().unwrap().pat.notes.iter().map(|n| n.vel).collect()
+    }
+
+    #[test]
+    fn v382_curve_stroke_diagonal_sets_every_bar_to_the_line() {
+        let mut app = headless_app("v382diag");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        // Straight diagonal, left-bottom -> right-top, x 5..450 (every
+        // bar midpoint 20..420 inside), y bot-20 .. bot-200.
+        let (xa, ya, xb, yb) = (gx + 5.0, bot - 20.0, gx + 450.0, bot - 200.0);
+        let pts: Vec<egui::Pos2> = (0..=9)
+            .map(|i| {
+                let f = i as f32 / 9.0;
+                egui::pos2(xa + (xb - xa) * f, ya + (yb - ya) * f)
+            })
+            .collect();
+        v382_stroke(&mut app, &ctx, &pts);
+        let got = v382_vels(&app);
+        for (k, v) in got.iter().enumerate() {
+            let x = gx + 80.0 * k as f32 + 20.0;
+            let y = ya + (yb - ya) * (x - xa) / (xb - xa);
+            let want = v382_vel_at(bot, y);
+            assert!(
+                (*v as f32 - want).abs() <= 1.0,
+                "bar {k}: vel {v}, line says {want:.2} (status {})",
+                app.status
+            );
+        }
+        assert!(got[5] > got[0] + 40, "rising line: {got:?}");
+        assert!(app.status.contains("6 note(s) set"), "status echo: {}", app.status);
+    }
+
+    #[test]
+    fn v382_curve_stroke_non_monotonic_follows_the_wobble() {
+        let mut app = headless_app("v382wob");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        // Up to x+210, down to x+330, up again to x+450 — a W/M shape.
+        let knots = [(5.0f32, 30.0f32), (210.0, 190.0), (330.0, 40.0), (450.0, 150.0)];
+        let mut pts = vec![];
+        for w in knots.windows(2) {
+            for i in 0..6 {
+                let f = i as f32 / 6.0;
+                pts.push(egui::pos2(
+                    gx + w[0].0 + (w[1].0 - w[0].0) * f,
+                    bot - (w[0].1 + (w[1].1 - w[0].1) * f),
+                ));
+            }
+        }
+        pts.push(egui::pos2(gx + 450.0, bot - 150.0));
+        v382_stroke(&mut app, &ctx, &pts);
+        let got = v382_vels(&app);
+        for (k, v) in got.iter().enumerate() {
+            let x = 80.0 * k as f32 + 20.0;
+            let h = knots
+                .windows(2)
+                .find(|w| x >= w[0].0 && x <= w[1].0)
+                .map(|w| w[0].1 + (w[1].1 - w[0].1) * (x - w[0].0) / (w[1].0 - w[0].0))
+                .unwrap();
+            let want = v382_vel_at(bot, bot - h);
+            assert!((*v as f32 - want).abs() <= 1.5, "bar {k}: vel {v}, curve says {want:.2}");
+        }
+        // The peak bar (x 260 ~ near the 210 knot) beats both valley bars.
+        assert!(got[2] > got[4] + 30 && got[2] > got[0] + 30, "non-monotonic: {got:?}");
+    }
+
+    #[test]
+    fn v382_curve_stroke_only_touches_bars_inside_its_extent() {
+        let mut app = headless_app("v382ext");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        // x 150..290 covers midpoints 180 and 260 -> bars 2 and 3 only.
+        let y = bot - 200.0;
+        v382_stroke(
+            &mut app,
+            &ctx,
+            &[egui::pos2(gx + 150.0, y), egui::pos2(gx + 220.0, y), egui::pos2(gx + 290.0, y)],
+        );
+        let got = v382_vels(&app);
+        assert_eq!(&got[..2], &[64, 64], "left of the stroke untouched: {got:?}");
+        assert_eq!(&got[4..], &[64, 64], "right of the stroke untouched: {got:?}");
+        assert!(got[2] > 100 && got[3] > 100, "bars under it set: {got:?}");
+        assert!(app.status.contains("2 note(s) set"), "{}", app.status);
+        // Right-to-left reads the same as left-to-right.
+        let mut app2 = headless_app("v382rtl");
+        let ctx2 = egui::Context::default();
+        let (gx2, bot2) = v382_rig(&mut app2, &ctx2, 6);
+        app2.vel_edit_mode = 1;
+        let y2 = bot2 - 200.0;
+        v382_stroke(
+            &mut app2,
+            &ctx2,
+            &[egui::pos2(gx2 + 290.0, y2), egui::pos2(gx2 + 220.0, y2), egui::pos2(gx2 + 150.0, y2)],
+        );
+        assert_eq!(v382_vels(&app2), got, "stroke direction does not matter");
+    }
+
+    #[test]
+    fn v382_curve_stroke_honours_selection_and_clamps() {
+        let mut app = headless_app("v382sel");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        app.piano_roll.as_mut().unwrap().sel_notes = vec![1, 3];
+        // A stroke across the whole lane at the very top, then the very
+        // bottom: clamp to 127 / floor 1, never 0.
+        let top = bot - 239.0; // lane top row -> clamped to 127
+        v382_stroke(&mut app, &ctx, &[egui::pos2(gx + 5.0, top), egui::pos2(gx + 450.0, top)]);
+        let got = v382_vels(&app);
+        assert_eq!(got, vec![64, 127, 64, 127, 64, 64], "selected only, clamped 127");
+        // The lane's floor row gives vel 1, never 0.
+        let floor = bot - 2.0;
+        v382_stroke(&mut app, &ctx, &[egui::pos2(gx + 5.0, floor), egui::pos2(gx + 450.0, floor)]);
+        assert_eq!(v382_vels(&app), vec![64, 1, 64, 1, 64, 64], "floor is 1: {}", app.status);
+    }
+
+    #[test]
+    fn v382_curve_stroke_is_one_undo_step() {
+        let mut app = headless_app("v382undo");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        frame_keys(&mut app, &ctx, vec![]);
+        frame_keys(&mut app, &ctx, vec![]); // history base seeded
+        let before = v382_vels(&app);
+        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let pts: Vec<egui::Pos2> = (0..8)
+            .map(|i| egui::pos2(gx + 5.0 + 60.0 * i as f32, bot - 20.0 - 20.0 * i as f32))
+            .collect();
+        v382_stroke(&mut app, &ctx, &pts);
+        frame_keys(&mut app, &ctx, vec![]);
+        let after = v382_vels(&app);
+        assert_ne!(after, before, "the stroke changed velocities");
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().hist.undo_len(),
+            undo0 + 1,
+            "exactly ONE history entry for the whole stroke"
+        );
+        app.piano_roll.as_mut().unwrap().focused = true;
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(v382_vels(&app), before, "ONE Ctrl+Z restores every velocity: {}", app.status);
+        app.piano_roll.as_mut().unwrap().focused = true;
+        v377_combo(&mut app, &ctx, egui::Key::Z, true);
+        assert_eq!(v382_vels(&app), after, "Ctrl+Shift+Z redoes the stroke");
+    }
+
+    #[test]
+    fn v382_bars_mode_unchanged_and_z_held_is_a_momentary_curve() {
+        let mut app = headless_app("v382bars");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        assert_eq!(app.vel_edit_mode, 0, "default = bars");
+        // Bars mode: a press+drag on ONE bar sets only that bar.
+        let p = egui::pos2(gx + 80.0 * 2.0 + 20.0, bot - 120.0);
+        drag_pt(&mut app, &ctx, p, p + egui::vec2(0.0, -20.0));
+        frame(&mut app, &ctx, vec![]);
+        let v = v382_vels(&app);
+        assert_ne!(v[2], 64, "bar under the pointer moved: {v:?}");
+        assert!(v.iter().enumerate().all(|(i, x)| i == 2 || *x == 64), "bars mode = per-bar only: {v:?}");
+        // Z held (bars mode still configured): the same lane drag is a curve.
+        // (the bar drag selected note 2 — clear it so the stroke targets all)
+        app.piano_roll.as_mut().unwrap().sel_notes.clear();
+        let zdown = egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let y = bot - 200.0;
+        let (a, b) = (egui::pos2(gx + 5.0, y), egui::pos2(gx + 450.0, y));
+        frame(&mut app, &ctx, vec![zdown.clone(), moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        for i in 1..=8 {
+            frame(&mut app, &ctx, vec![moved(a + egui::vec2(55.0 * i as f32, 0.0))]);
+        }
+        frame(&mut app, &ctx, vec![moved(b)]);
+        frame(&mut app, &ctx, vec![moved(b), btn(b, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let v = v382_vels(&app);
+        assert!(v.iter().all(|x| *x > 100), "Z-held stroke set ALL bars: {v:?} ({})", app.status);
+        assert_eq!(app.vel_edit_mode, 0, "Z is momentary — the stored mode is untouched");
+    }
+
+    #[test]
+    fn v382_curve_stroke_paints_while_in_flight() {
+        let mut app = headless_app("v382paint");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        let a = egui::pos2(gx + 5.0, bot - 20.0);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        for i in 1..6 {
+            frame(&mut app, &ctx, vec![moved(a + egui::vec2(70.0 * i as f32, -25.0 * i as f32))]);
+        }
+        assert!(
+            matches!(app.piano_roll.as_ref().unwrap().gesture, RollGesture::VelCurve),
+            "stroke armed: {}",
+            app.status
+        );
+        assert!(app.piano_roll.as_ref().unwrap().vel_live.len() >= 5, "samples recorded");
+        // The polyline paints (a 2 px COL_VEL_EDGE_SEL Shape::Path).
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let painted = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::epaint::Shape::LineSegment { .. } => false,
+            egui::epaint::Shape::Path(l) => {
+                l.points.len() >= 5
+                    && l.stroke.width == 2.0
+                    && l.stroke.color == egui::epaint::ColorMode::Solid(COL_VEL_EDGE_SEL)
+            }
+            _ => false,
+        });
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        assert!(painted, "the in-flight curve paints as a visible polyline");
+        // Release commits and clears the in-flight buffer.
+        let e = a + egui::vec2(350.0, -125.0);
+        frame(&mut app, &ctx, vec![moved(e), btn(e, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.piano_roll.as_ref().unwrap().vel_live.is_empty(), "buffer cleared on commit");
+    }
+
+    #[test]
+    fn v382_mode_toggle_lives_in_top_row_persists_and_never_overlaps_lane() {
+        let mut app = headless_app("v382toggle");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        for h in [12.0f32, 30.0, 60.0, 240.0] {
+            app.vel_lane_h = h;
+            frame(&mut app, &ctx, vec![]);
+            let lane_top = bot - h.clamp(VEL_LANE_MIN_H, VEL_LANE_MAX_H);
+            let lane = egui::Rect::from_min_max(egui::pos2(grid_x0, lane_top - TRACK_SEP_HIT), egui::pos2(c.max.x - 10.0, bot));
+            {
+                let r = v382_exact(&mut app, &ctx, "vel curve")
+                    .map(|p| egui::Rect::from_center_size(p, egui::vec2(6.0, 10.0)))
+                    .unwrap_or_else(|| panic!("vel curve painted at lane height {h}"));
+                assert!(r.max.y <= c.min.y + 0.5, "'vel curve' {r:?} sits in the TOP row (canvas top {})", c.min.y);
+                assert!(!r.intersects(lane), "'vel curve' overlaps the lane/seam at {h}");
+            }
+        }
+        app.vel_lane_h = 30.0;
+        frame(&mut app, &ctx, vec![]);
+        let cr = v382_exact(&mut app, &ctx, "vel curve").expect("curve toggle");
+        click_pt(&mut app, &ctx, cr);
+        assert_eq!(app.vel_edit_mode, 1, "click selects curve (status {})", app.status);
+        assert!(app.status.contains("velocity lane: curve"), "echo: {}", app.status);
+        let snap = app.config_snapshot();
+        assert_eq!(snap.vel_edit_mode, 1, "mode rides the Config snapshot");
+        let br = v382_exact(&mut app, &ctx, "vel curve").expect("toggle again");
+        click_pt(&mut app, &ctx, br);
+        assert_eq!(app.vel_edit_mode, 0, "toggle back (status {})", app.status);
+    }
+
+    #[test]
+    fn v382_vel_curve_at_math_and_config_default() {
+        let pts = [(0.0f64, 10.0f32), (1.0, 110.0), (2.0, 10.0)];
+        assert_eq!(vel_curve_at(&pts, 0.5), Some(60.0));
+        assert_eq!(vel_curve_at(&pts, 1.0), Some(110.0));
+        assert_eq!(vel_curve_at(&pts, 1.5), Some(60.0));
+        assert_eq!(vel_curve_at(&pts, 2.1), None, "outside the extent");
+        assert_eq!(vel_curve_at(&pts[..1], 0.0), None, "one sample is no curve");
+        let rev = [(2.0f64, 10.0f32), (1.0, 110.0), (0.0, 10.0)];
+        assert_eq!(vel_curve_at(&rev, 0.5), Some(60.0), "draw order does not matter");
+        let c: crate::config::Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.vel_edit_mode, 0, "old configs load bars");
+        let c2: crate::config::Config = serde_json::from_str(r#"{"vel_edit_mode":1}"#).unwrap();
+        assert_eq!(c2.vel_edit_mode, 1, "curve round-trips");
+    }
+
+    #[test]
+    fn v382_docs_hint_and_changelog_name_the_mode() {
+        let usage = include_str!("../docs/USAGE.md");
+        assert!(usage.contains("**vel curve**"), "USAGE roll section names the selector");
+        let log = include_str!("../CHANGELOG.md");
+        let unrel = &log[log.find("## [Unreleased]").unwrap()..];
+        let unrel = &unrel[..unrel[3..].find("\n## [").map(|i| i + 3).unwrap_or(unrel.len())];
+        assert!(unrel.contains("velocity") && unrel.contains("curve"), "CHANGELOG Unreleased entry");
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find(concat!("#[cfg(", "test)]\n", "mod tests")).unwrap_or(src.len())];
+        assert!(prod.contains(concat!("Z+drag in the velocity lane ", "= curve")), "roll hint string");
     }
 }
