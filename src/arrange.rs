@@ -171,7 +171,7 @@ impl Clip {
 /// One lane: a horizontal strip of clips. Lane 0 is the track itself; lanes
 /// 1.. are the track's child tracks. Overlapping clips — within a lane or
 /// across lanes — always sum additively.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lane {
     pub clips: Vec<Clip>,
 }
@@ -192,7 +192,7 @@ impl Lane {
 }
 
 /// A track: the base lane plus any number of child lanes, index 0 = base.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub lanes: Vec<Lane>,
 }
@@ -388,7 +388,7 @@ impl Arrangement {
 }
 
 /// The whole project's musical content: exactly `MAX_LOOPS` tracks.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Arrangement {
     pub tracks: Vec<Track>,
 }

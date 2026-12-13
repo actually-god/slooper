@@ -486,6 +486,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("theme/overlay.rs", "pub const MAX_IMAGE_PX: u32 = 2048;", 1), // v331 THEME-7 (card t_943c0c14): T4 overlay budget/validation constant (design § 11.5) — NOT layout geometry; the v176 scan is mechanical over EVERY local const, theme files included.
     ("theme/overlay.rs", "pub const MAX_PRIMS_PER_ELEMENT: usize = 64;", 1), // v331 THEME-7 (card t_943c0c14): T4 overlay budget/validation constant (design § 11.5) — NOT layout geometry; the v176 scan is mechanical over EVERY local const, theme files included.
     ("theme/overlay.rs", "pub const MAX_PRIMS_TOTAL: usize = 1024;", 1), // v331 THEME-7 (card t_943c0c14): T4 overlay budget/validation constant (design § 11.5) — NOT layout geometry; the v176 scan is mechanical over EVERY local const, theme files included.
+    ("history.rs", "pub const HISTORY_CAP: usize = 100;", 1), // v377 (card t_ab112cd0): undo-stack entry bound (docs/UNDO-DESIGN.md) — NOT layout geometry; the v176 scan is mechanical over EVERY local const.
     ("midiin.rs", "const CAP: usize = 1024;", 1), // non-UI file midiin.rs: ABI/plumbing const
     ("vstedit/win32.rs", "const CLR_INVALID: u32 = 0xFFFF_FFFF;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/win32.rs", "const CONTAINER_BG: u32 = 0x00B4_162A;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
