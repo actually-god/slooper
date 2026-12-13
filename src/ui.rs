@@ -3485,6 +3485,13 @@ pub(crate) fn preview_set_from_cfg(cfg: &Config) -> Vec<usize> {
 /// literal at exactly 1x in prod — all three echo sites (double-click
 /// cycle, type-strip pick, wheel bend) format through it, so the pin,
 /// the strips and the status line can never drift apart in wording.
+/// v362 (t_ffb2b350): status-echo copy lives here once, not hand-written per surface.
+const ECHO_PREVIEW_STOPPED: &str = "preview stopped";
+const ECHO_PREVIEW_NO_SYNTH: &str = "preview: no synth available";
+/// Map-full echo interpolates the REAL slot capacity (synth::MAX_MAP_SLOTS).
+fn echo_smap_full() -> String {
+    format!("sampler map: full ({} slots)", crate::synth::MAX_MAP_SLOTS)
+}
 const AUTO_SEG_ECHO: &str = "automation: segment into node #";
 
 impl App {
@@ -7279,7 +7286,7 @@ impl App {
             // v0.10 parallel preview: stop ONLY this asset's voices;
             // previews of other assets keep playing.
             self.backend.cmd(Cmd::PreviewStop { id: Some(k as u32) });
-            self.status = "preview stopped".into();
+            self.status = ECHO_PREVIEW_STOPPED.into();
             return;
         }
         if self.sample_rate == 0 {
@@ -11920,7 +11927,7 @@ impl App {
             }
             let m = self.sampler_maps[t].as_mut().expect("seeded");
             if m.slots.len() >= crate::synth::MAX_MAP_SLOTS {
-                self.status = "sampler map: full (64 slots)".into();
+                self.status = echo_smap_full();
                 break;
             }
             let root = m
@@ -12009,7 +12016,7 @@ impl App {
                 }
                 if hit == 0 {
                     if full {
-                        self.status = "sampler map: full (64 slots)".into();
+                        self.status = echo_smap_full();
                         return;
                     }
                     m.slots.push(crate::config::SamplerSlotSave {
@@ -12029,7 +12036,7 @@ impl App {
             }
             SmapDrop::Empty => {
                 if full {
-                    self.status = "sampler map: full (64 slots)".into();
+                    self.status = echo_smap_full();
                     return;
                 }
                 m.slots.push(crate::config::SamplerSlotSave {
@@ -15634,7 +15641,7 @@ impl App {
         let key = self.assets[id].path.to_string_lossy().into_owned();
         if self.preview_playing.as_deref() == Some(key.as_str()) {
             self.stop_previews();
-            self.status = "preview stopped".into();
+            self.status = ECHO_PREVIEW_STOPPED.into();
             return;
         }
         let Some(pat) = self.assets[id].pattern.clone() else {
@@ -15659,7 +15666,7 @@ impl App {
             // v46: through private COPIES of the tracks' instruments — an
             // asset preview can never leave MIDI in a live synth.
             if self.audition_tracks(&route, ev) == 0 {
-                self.status = "preview: no synth available".into();
+                self.status = ECHO_PREVIEW_NO_SYNTH.into();
                 return;
             }
             if self.metro_on {
@@ -15678,7 +15685,7 @@ impl App {
                 self.preview_playing = Some(key);
                 self.status = "preview playing \u{b7} default (piano)".into();
             }
-            None => self.status = "preview: no synth available".into(),
+            None => self.status = ECHO_PREVIEW_NO_SYNTH.into(),
         }
     }
 
@@ -15740,7 +15747,7 @@ impl App {
                     // metronome transient too, or the clicks stack.
                     self.backend.cmd(Cmd::PreviewStop { id: None });
                     if self.audition_tracks(&route, ev) == 0 {
-                        self.status = "preview: no synth available".into();
+                        self.status = ECHO_PREVIEW_NO_SYNTH.into();
                     } else {
                         if self.metro_on {
                             self.preview_metro_only(pat, from_tick);
@@ -15764,7 +15771,7 @@ impl App {
                     "preview playing \u{b7} default (piano) \u{b7} space or STOP ends it"
                         .into();
             } else {
-                self.status = "preview: no synth available".into();
+                self.status = ECHO_PREVIEW_NO_SYNTH.into();
             }
         }
         if from_tick > 0 && self.preview_playing.is_some() {
@@ -15958,7 +15965,7 @@ impl App {
             if space {
                 if self.preview_running() {
                     self.stop_previews();
-                    self.status = "preview stopped".into();
+                    self.status = ECHO_PREVIEW_STOPPED.into();
                 } else {
                     preview = true;
                 }
@@ -16363,7 +16370,7 @@ impl App {
         // the roll closing all land here, and the status line confirms.
         if stop_preview {
             self.stop_previews();
-            self.status = "preview stopped".into();
+            self.status = ECHO_PREVIEW_STOPPED.into();
         }
         if save {
             match roll.edit_asset {
@@ -20503,7 +20510,7 @@ impl App {
                         let sp = self.assets[k].path.to_string_lossy().into_owned();
                         if let Some(Some(m)) = self.sampler_maps.get_mut(t) {
                             if m.slots.len() >= crate::synth::MAX_MAP_SLOTS {
-                                self.status = "sampler map: full (64 slots)".into();
+                                self.status = echo_smap_full();
                             } else {
                                 let root = m
                                     .slots
@@ -110271,5 +110278,20 @@ mod tests {
             (1u128 << 1) | (1u128 << 2) | (1u128 << 3),
             "a no-op run never writes"
         );
+    }
+
+    /// v362 (t_ffb2b350): echo copy has ONE const home; map-full interpolates the real capacity.
+    #[test]
+    fn v362_echo_literals_have_one_home() {
+        let src = include_str!("ui.rs");
+        let assign = concat!("self.status = ", "\"");
+        for lit in ["preview stopped", "preview: no synth available", "sampler map: full ("] {
+            let needle = format!("{}{}", assign, lit);
+            assert_eq!(src.matches(needle.as_str()).count(), 0, "inline echo literal {lit:?} must use its const/fn");
+        }
+        assert!(src.contains(concat!("self.status = ECHO_PREVIEW", "_STOPPED.into()")));
+        assert!(src.contains(concat!("self.status = echo_smap", "_full()")));
+        assert_eq!(echo_smap_full(), format!("sampler map: full ({} slots)", crate::synth::MAX_MAP_SLOTS));
+        assert_eq!(ECHO_PREVIEW_NO_SYNTH, "preview: no synth available");
     }
 }
