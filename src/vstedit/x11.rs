@@ -677,10 +677,7 @@ struct Shared {
     params: SharedPatch,
 }
 
-/// Teardown hand-off of the shadow's model parameter values:
-/// `(param id, normalized)`, harvested alongside the state chunk (see
-/// [`EditorWindow::take_patch`]).
-type SharedPatch = Arc<Mutex<Option<Vec<(u32, f32)>>>>;
+use super::SharedPatch;
 
 impl Shared {
     fn new() -> Self {
@@ -742,18 +739,7 @@ impl EditorWindow {
     /// SECOND, which reproduces the closed window exactly for both vendor
     /// families. `None` when nothing was harvested (VST2, unchanged).
     pub fn take_patch(&mut self) -> Option<crate::vsthost::VstPatch> {
-        let chunk = self.take_state()?;
-        let params = self
-            .params
-            .lock()
-            .ok()
-            .and_then(|mut p| p.take())
-            .unwrap_or_default();
-        Some(crate::vsthost::VstPatch {
-            chunk,
-            params,
-            program: None,
-        })
+        super::assemble_patch(&self.state, &self.params)
     }
 
     /// v22: non-destructive peek at the harvested chunk (see `take_state`).
@@ -819,20 +805,7 @@ impl EditorWindow {
     /// bound) for the `effEditClose` + window teardown to finish, so the
     /// plugin instance may be dropped safely afterwards. Idempotent.
     pub fn close(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // v16: wake the pump thread immediately. Without the post the
-        // hand-off waits a full idle tick (≥30 ms, the old fixed cadence);
-        // with it, close settles on the next iteration.
-        crate::vsthost::post(move || ());
-        for _ in 0..500 {
-            if self.closed.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // Only reachable if the GUI thread is wedged inside plugin code;
-        // report rather than hang the host forever.
-        eprintln!("[vstedit] {} close did not settle in 5 s", self.path);
+        super::close_handshake(&self.stop, &self.closed, &self.path);
     }
 }
 
@@ -1332,7 +1305,7 @@ impl Editor {
         // Latin-1 conversion, which mangles the em dash in a taskbar;
         // modern WMs read _NET_WM_NAME (UTF-8_STRING) first — set BOTH,
         // same bytes: XStoreName for legacy WMs, the property for truth.
-        let title_full = format!("slooper \u{2014} {}", self.title);
+        let title_full = super::identity_title(&self.title);
         if let Ok(cname) = CString::new(title_full.as_str()) {
             XStoreName(self.d, self.win, cname.as_ptr());
         }
@@ -2075,7 +2048,7 @@ impl Editor3 {
         );
         // v85: identity title — _NET_WM_NAME (UTF-8) + WM_NAME (legacy),
         // identical bytes (see the VST2 `decorate` note).
-        let title_full = format!("slooper \u{2014} {}", self.title);
+        let title_full = super::identity_title(&self.title);
         if let Ok(cname) = CString::new(title_full.as_str()) {
             XStoreName(self.d, self.win, cname.as_ptr());
         }
@@ -2145,33 +2118,11 @@ impl Editor3 {
         }
         match p.save_state() {
             Ok(bytes) => {
-                match p.get_parameters() {
-                    Ok(all) => {
-                        // v24: ride-along parameter snapshot — but ONLY the
-                        // params this shadow actually saw move (the v23
-                        // whole-model snapshot replanted resting MIDI-CC /
-                        // bender values on reopen and silenced the synth).
-                        // With a chunk that carries no values, this edited
-                        // set is exactly the user's edits; with one that
-                        // does, it overrides just what was touched.
-                        let psnap: Vec<(u32, f32)> = all
-                            .into_iter()
-                            .filter(|x| edited.contains(&x.id))
-                            .map(|x| (x.id, x.value as f32))
-                            .collect();
-                        if let (Ok(mut cell), Ok(mut pcell)) =
-                            (shared.state.lock(), shared.params.lock())
-                        {
-                            *cell = Some(bytes);
-                            *pcell = Some(psnap);
-                        }
-                    }
-                    Err(_) => {
-                        if let Ok(mut cell) = shared.state.lock() {
-                            *cell = Some(bytes);
-                        }
-                    }
-                }
+                let all = p
+                    .get_parameters()
+                    .ok()
+                    .map(|v| v.into_iter().map(|x| (x.id, x.value)));
+                super::commit_harvest(&shared.state, &shared.params, bytes, all, edited);
             }
             Err(e) => {
                 if dbg {
@@ -2680,7 +2631,7 @@ impl EditorClap {
             self.win,
             STRUCTURE_NOTIFY_MASK | KEY_PRESS_MASK | KEY_RELEASE_MASK | FOCUS_CHANGE_MASK,
         );
-        let title_full = format!("slooper \u{2014} {}", self.title);
+        let title_full = super::identity_title(&self.title);
         if let Ok(cname) = CString::new(title_full.as_str()) {
             XStoreName(self.d, self.win, cname.as_ptr());
         }
