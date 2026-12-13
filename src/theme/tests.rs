@@ -2067,7 +2067,6 @@ mod v383 {
     use egui::epaint::Shape;
 
     pub const ROUTE: egui::Color32 = egui::Color32::from_rgb(0xec, 0xe0, 0xbf);
-    pub const PLATE: egui::Color32 = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
 
     /// The strip-class rig: `n` tracks stacked `pitch` pt apart, every jack
     /// plate `14 x (30 * grow)` (the mixer's growth law), one wide view.
@@ -2186,7 +2185,7 @@ use egui::epaint::Shape;
 
 /// v383 AC1 (angular): a ROUTE cable 20 rows apart (a ~2900 px strip span)
 /// has no visible facet: the sampled polyline's largest chord-to-chord
-/// turning angle stays under `FACET_BOUND_DEG` (stated: 7 deg — the
+/// turning angle stays under the 7 deg facet bound (stated — the
 /// adaptive tessellation measures ~5 deg at its CURVE_SUBDIV_MAX ceiling
 /// on this span; the old flat 8 steps measure > 30 deg on the same
 /// curve, asserted as the negative control so the bound discriminates),
@@ -2195,7 +2194,7 @@ use egui::epaint::Shape;
 #[test]
 fn v383_long_cable_has_no_facets() {
     use v383::*;
-    const FACET_BOUND_DEG: f32 = 7.0;
+    let facet_bound_deg: f32 = 7.0;
     let rig = strip_rig(24, 144.0, 1.0);
     let long = paint_edges(&rig, vec![VmEdge { src: 0, dst: 20, kind: EDGE_KIND_ROUTE }], &[], false);
     let bodies_l = bodies(&long, ROUTE);
@@ -2205,7 +2204,7 @@ fn v383_long_cable_has_no_facets() {
     eprintln!("DIAG v383 long cable: {} pts, max turn {turn:.2} deg", pts.len());
     assert!(pts.len() > CURVE_SUBDIV + 1, "adaptive steps exceed the flat floor: {}", pts.len());
     assert!(pts.len() <= CURVE_SUBDIV_MAX + 1, "steps stay under the ceiling: {}", pts.len());
-    assert!(turn < FACET_BOUND_DEG, "no visible facet: {turn:.2} deg >= {FACET_BOUND_DEG}");
+    assert!(turn < facet_bound_deg, "no visible facet: {turn:.2} deg >= {facet_bound_deg}");
     // Negative control: the pre-v383 flat-8 polyline of the SAME curve.
     let p = |i: usize| pts[i];
     let (a, b) = (p(0), p(pts.len() - 1));
@@ -2223,7 +2222,7 @@ fn v383_long_cable_has_no_facets() {
         })
         .collect();
     let flat_turn = max_turn_deg(&flat);
-    assert!(flat_turn > 2.0 * FACET_BOUND_DEG, "the old 8-step polyline faceted ({flat_turn:.1} deg): the bound discriminates");
+    assert!(flat_turn > 2.0 * facet_bound_deg, "the old 8-step polyline faceted ({flat_turn:.1} deg): the bound discriminates");
     // Cost scales with the curve: an adjacent-row cable (~1/20 the span)
     // needs a fraction of the long cable's steps, never the ceiling.
     let short = paint_edges(&rig, vec![VmEdge { src: 0, dst: 1, kind: EDGE_KIND_ROUTE }], &[], false);
