@@ -2733,6 +2733,12 @@ pub struct App {
     snap_sub: usize,
     /// Index into [`SUBDIVISIONS`] for the quantize-button grid.
     q_sub: usize,
+    /// v389 (custom snap fractions 1/4): a user `1/N` (whole-note
+    /// denominator) that OVERRIDES `snap_sub` for every snap-unit consumer
+    /// while `Some`. Always `None` until the entry UI lands (slices 2-4).
+    snap_custom: Option<u32>,
+    /// v389: same override for the quantize-button grid (`q_sub`).
+    q_custom: Option<u32>,
     /// v52 R6: wheel-tick velocity trim step for the piano roll.
     roll_vel_step: u8,
     /// v271 (t_e1e33b3c): velocity-lane view-window height (px) — user
@@ -3988,6 +3994,8 @@ impl App {
             metro_grid_key: String::new(),
             q_sub: sub_idx(cfg.q_sub),
             snap_sub: sub_idx(cfg.snap_sub),
+            snap_custom: None,
+            q_custom: None,
             roll_vel_step: cfg.roll_vel_step.clamp(1, 32),
             // v271: raw storage — the frame read clamps to the lane bounds.
             vel_lane_h: cfg.vel_lane_h,
@@ -5119,7 +5127,7 @@ impl App {
         } else if self.snap_on {
             (
                 self.snap_unit(),
-                SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].1.to_string(),
+                self.snap_label(),
             )
         } else {
             (1.0, "1 sample".to_string())
@@ -5184,7 +5192,7 @@ impl App {
             return;
         }
         let step_ticks: i64 = if self.snap_on {
-            ((PPQ as u32) / SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].0.max(1)).max(1) as i64
+            quantize::denom_ticks(PPQ as u32, self.snap_denom()) as i64
         } else {
             1
         };
@@ -5449,7 +5457,7 @@ impl App {
     fn set_snap_on(&mut self, on: bool) {
         self.snap_on = on;
         self.status = if on {
-            format!("snap: on \u{b7} {} grid", SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].1)
+            format!("snap: on \u{b7} {} grid", self.snap_label())
         } else {
             "snap: off \u{b7} placement lands on any sample".into()
         };
@@ -7815,7 +7823,30 @@ impl App {
     }
 
     fn q_unit(&self) -> f64 {
-        quantize::unit_samples(self.sample_rate, self.bpm(), SUBDIVISIONS[self.q_sub].0)
+        quantize::unit_samples_denom(self.sample_rate, self.bpm(), self.q_denom())
+    }
+
+    /// v389: the snap grid as a whole-note denominator (`1/N`) — the user's
+    /// custom fraction when set, else the SUBDIVISIONS row's `4 * steps`.
+    fn snap_denom(&self) -> u32 {
+        self.snap_custom.unwrap_or_else(|| {
+            quantize::denom_of_steps(SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].0)
+        })
+    }
+
+    /// v389: the quantize-button grid as a whole-note denominator.
+    fn q_denom(&self) -> u32 {
+        self.q_custom.unwrap_or_else(|| {
+            quantize::denom_of_steps(SUBDIVISIONS[self.q_sub.min(SUBDIVISIONS.len() - 1)].0)
+        })
+    }
+
+    /// v389: display name of the active snap grid (custom = `1/N`).
+    fn snap_label(&self) -> String {
+        match self.snap_custom {
+            Some(n) => format!("1/{n}"),
+            None => SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].1.to_string(),
+        }
     }
 
     /// v34 R8: directory a named picker should open at (if remembered
@@ -7846,7 +7877,7 @@ impl App {
         // resolution: one sample. Placement, drags and clip resize then
         // land on any sample boundary, never the subdivision grid.
         if self.snap_on {
-            quantize::unit_samples(self.sample_rate, self.bpm(), SUBDIVISIONS[self.snap_sub].0)
+            quantize::unit_samples_denom(self.sample_rate, self.bpm(), self.snap_denom())
         } else {
             1.0
         }
@@ -16499,7 +16530,7 @@ impl App {
         let sec_per_beat = 60.0 / roll.pat.bpm.max(20) as f64;
         // Snap OFF (main header checkbox) = one sample, not a subdivision.
         let step_sec = if self.snap_on {
-            sec_per_beat / SUBDIVISIONS[self.snap_sub].0.max(1) as f64
+            sec_per_beat * quantize::BEATS_PER_WHOLE as f64 / self.snap_denom() as f64
         } else {
             1.0 / sr as f64
         };
@@ -17265,8 +17296,7 @@ impl App {
                         .on_hover_text("Snap every note onto the quantize grid")
                         .clicked()
                     {
-                        let q_step = SUBDIVISIONS[self.q_sub].0.max(1);
-                        let step = (PPQ as u32 * 4 / q_step.max(1)).max(1);
+                        let step = quantize::denom_ticks(PPQ as u32, self.q_denom());
                         let n = roll.pat.notes.len();
                         roll.pat.quantize_grid(step, true);
                         roll.changed = true;
@@ -115159,5 +115189,125 @@ mod tests {
         assert!(doc.contains("2026-12-13") && doc.contains("OVERRULES"), "analog.md records the overruling");
         let des = include_str!("../docs/THEMING-DESIGN.md");
         assert!(des.contains("v387 amendment (2026-12-13"), "THEMING-DESIGN § 11.13 records the overruling");
+    }
+
+    // ---- v389 (custom snap fractions 1/4): 1/N unit math -----------------
+
+    /// AC1: every unit consumer resolves a custom denominator; snap_unit
+    /// stays finite and > 0 for every accepted N; snap off stays 1 sample.
+    #[test]
+    fn v389_snap_unit_resolves_custom_denominators() {
+        let mut app = headless_app("v389unit");
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.snap_on = true;
+        for n in [5u32, 7, 16, 24] {
+            app.snap_custom = Some(n);
+            assert_eq!(app.snap_unit(), 24_000.0 * 4.0 / n as f64, "snap 1/{n}");
+            app.q_custom = Some(n);
+            assert_eq!(app.q_unit(), 24_000.0 * 4.0 / n as f64, "quantize 1/{n}");
+            assert_eq!(app.snap_label(), format!("1/{n}"));
+        }
+        for n in 1..=quantize::MAX_DENOMINATOR {
+            app.snap_custom = Some(n);
+            let u = app.snap_unit();
+            assert!(u.is_finite() && u > 0.0, "1/{n} -> {u}");
+        }
+        app.snap_on = false;
+        assert_eq!(app.snap_unit(), 1.0, "snap off = one sample, custom or not");
+    }
+
+    /// AC3: the six built-ins are byte-identical through the new denominator
+    /// path (unit, tick step, label) at several tempos and rates.
+    #[test]
+    fn v389_builtins_byte_identical_through_denominator_path() {
+        let mut app = headless_app("v389builtin");
+        app.snap_on = true;
+        for (sr, bpm) in [(48_000u32, 120u32), (44_100, 97), (96_000, 333), (22_050, 20)] {
+            app.sample_rate = sr;
+            app.metro_bpm = bpm.to_string();
+            for (i, (steps, name)) in SUBDIVISIONS.iter().enumerate() {
+                app.snap_sub = i;
+                app.q_sub = i;
+                assert_eq!(app.snap_custom, None);
+                assert_eq!(app.snap_denom(), 4 * steps);
+                assert_eq!(
+                    app.snap_unit().to_bits(),
+                    quantize::unit_samples(sr, app.bpm(), *steps).to_bits(),
+                    "snap {name} @ {sr}/{bpm}"
+                );
+                assert_eq!(
+                    app.q_unit().to_bits(),
+                    quantize::unit_samples(sr, app.bpm(), *steps).to_bits(),
+                    "quantize {name}"
+                );
+                assert_eq!(app.snap_label(), *name);
+                assert_eq!(
+                    quantize::denom_ticks(PPQ as u32, app.snap_denom()),
+                    PPQ as u32 / steps,
+                    "roll tick step {name}"
+                );
+            }
+        }
+    }
+
+    /// AC1 (roll_nudge): arrow nudge steps by the custom 1/7 tick step.
+    #[test]
+    fn v389_roll_nudge_steps_by_custom_denominator() {
+        let mut app = headless_app("v389nudge");
+        let ctx = egui::Context::default();
+        app.snap_on = true;
+        app.snap_custom = Some(7); // 1920 / 7 = 274.28 -> 274 ticks
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 100,
+                press: 0,
+                start: 480,
+                len: 120,
+                bend: None,
+            });
+            r.sel_notes = vec![0];
+            r.focused = true;
+        }
+        frame(&mut app, &ctx, vec![]);
+        let start = |app: &App| app.piano_roll.as_ref().unwrap().pat.notes[0].start;
+        let k = |app: &mut App, ctx: &egui::Context, key, m| {
+            frame(app, ctx, vec![key_ev(key, m), key_up(key, m)]);
+            frame(app, ctx, vec![]);
+        };
+        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(start(&app), 480 + 274, "one 1/7 step later");
+        k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(start(&app), 480);
+        app.snap_custom = None;
+        app.snap_sub = 3;
+        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(start(&app), 480 + 120, "back to the sixteenth built-in");
+    }
+
+    /// AC1 (roll step_sec) + the retired-call-site guard: the roll's grid
+    /// step and the nudge/snap/quantize consumers all read the denominator
+    /// seam, not the SUBDIVISIONS table directly. Needles are concat-split
+    /// so this pin cannot match its own literals.
+    #[test]
+    fn v389_consumers_read_the_denominator_seam() {
+        let src = include_str!("ui.rs");
+        let hits = |needle: &str| {
+            src.lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("//") && !t.starts_with("assert") && l.contains(needle)
+                })
+                .count()
+        };
+        assert_eq!(hits(concat!("sec_per_beat * quantize::BEATS_PER_WHOLE as f64 / self.", "snap_denom() as f64")), 1, "roll step_sec");
+        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "snap_denom())")), 1, "roll_nudge");
+        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "q_denom())")), 1, "roll quantize button");
+        assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "snap_denom())")), 1, "snap_unit");
+        assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "q_denom())")), 1, "q_unit");
     }
 }
