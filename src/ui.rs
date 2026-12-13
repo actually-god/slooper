@@ -5022,8 +5022,7 @@ impl App {
         let idx = ed.sel;
         let lo = if idx > 0 { ed.nodes[idx - 1].t + 1 } else { 0 };
         let hi = ed.nodes.get(idx + 1).map(|q| q.t - 1).unwrap_or(len);
-        let msg;
-        if dx != 0 {
+        let msg = if dx != 0 {
             let unit = if coarse {
                 bar_s
             } else if ed.snap_on {
@@ -5041,12 +5040,12 @@ impl App {
                 return;
             }
             ed.nodes[idx].t = new;
-            msg = format!(
+            format!(
                 "automation: node #{} nudged {} \u{b7} {:.3}s",
                 idx + 1,
                 if dx < 0 { "earlier" } else { "later" },
                 new as f64 / sr as f64
-            );
+            )
         } else {
             let frac = if coarse { 0.10 } else { 0.01 };
             let step = (rmax - rmin).abs().max(1e-9) * frac;
@@ -5057,8 +5056,8 @@ impl App {
                 return;
             }
             ed.nodes[idx].v = new;
-            msg = format!("automation: node #{} nudged to {:.3} \u{b7} {}", idx + 1, new, ed.target);
-        }
+            format!("automation: node #{} nudged to {:.3} \u{b7} {}", idx + 1, new, ed.target)
+        };
         ed.changed = true;
         self.status = msg;
     }
