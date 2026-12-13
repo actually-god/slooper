@@ -110696,8 +110696,8 @@ mod tests {
     // rects the mixer recorded the SAME frame.
     // =========================================================================
 
-    /// v358 rig: analog active, a SIDECHAIN edge A->B (track 0 keys track
-    /// 1) and a ROUTE edge C->D (track 2 -> track 3, master off) through
+    /// v358 rig: analog active, a SIDECHAIN edge A->B (track 0 keys
+    /// track 1) and a ROUTE edge C->D (track 2 -> track 3, master off) through
     /// the REAL setters; track 9 selected (so no involved track is hot).
     ///
     /// `columns` floats the mixer window in the COLUMN view, else the
