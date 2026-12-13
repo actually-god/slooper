@@ -29818,9 +29818,9 @@ fn wheel_over(
 /// as a full-viewport fallback area, so `layer_id_at` returns exactly
 /// that layer when no window covers the pointer.)
 fn wheel_uncovered(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.pointer.hover_pos()).map_or(true, |p| {
+    ctx.input(|i| i.pointer.hover_pos()).is_none_or(|p| {
         ctx.layer_id_at(p)
-            .map_or(true, |l| l.order != egui::Order::Middle)
+            .is_none_or(|l| l.order != egui::Order::Middle)
     })
 }
 
@@ -61165,12 +61165,12 @@ mod tests {
         // The window ids have ONE home too: the literals live only in
         // the consts, the builders reference the consts.
         assert_eq!(
-            ui_src.matches(concat!("\"piano_roll_win\"")).count(),
+            ui_src.matches("\"piano_roll_win\"").count(),
             1,
             "the roll window id literal exists only at its const"
         );
         assert_eq!(
-            ui_src.matches(concat!("\"dynwin-auto\"")).count(),
+            ui_src.matches("\"dynwin-auto\"").count(),
             1,
             "the auto window id literal exists only at its const"
         );
