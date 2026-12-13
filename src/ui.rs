@@ -1286,6 +1286,11 @@ const COL_LANE_DIVIDER: Color32 = Color32::from_rgb(106, 106, 124);
 /// its reason, per the ts-028 "token or exempt-with-reason" rule.
 const COL_SKIP_FG: Color32 = Color32::from_rgb(205, 210, 226);
 const COL_SKIP_FG_HOVER: Color32 = Color32::from_rgb(240, 244, 255);
+/// Skip button hover / press feedback wash (v378, card t_9cd01ec2): was an
+/// inline `from_white_alpha(if clicked {40} else {16})` computed literal the
+/// v176 tripwire could not see. Values unchanged (paint-neutral).
+const COL_SKIP_WASH_HOVER: Color32 = Color32::from_rgba_premultiplied(16, 16, 16, 16);
+const COL_SKIP_WASH_PRESS: Color32 = Color32::from_rgba_premultiplied(40, 40, 40, 40);
 /// Row-edge grab tolerance — shared HOME for the two historical values.
 /// The arrangement lane grabs 1 px WIDER than a piano-roll note: lanes are
 /// big targets with dense content beside them, notes need tighter
@@ -39110,7 +39115,11 @@ fn skip_button(ui: &mut egui::Ui, to_start: bool) -> egui::Response {
         p.rect_filled(
             r.shrink(1.0),
             3.0,
-            egui::Color32::from_white_alpha(if resp.clicked() { 40 } else { 16 }),
+            if resp.clicked() {
+                COL_SKIP_WASH_PRESS
+            } else {
+                COL_SKIP_WASH_HOVER
+            },
         );
     }
     let fg = if resp.hovered() {
