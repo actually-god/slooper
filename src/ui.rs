@@ -33380,7 +33380,7 @@ fn roll_paint_extend(
     k: i64,
     tick_of_step: &dyn Fn(i64) -> u32,
 ) -> u32 {
-    const MAX_STEPS_PER_CALL: i64 = 4096;
+    let max_steps_per_call: i64 = 4096;
     let mut laid = 0;
     let mut one = |pat: &mut Pattern, s: i64| {
         let a = tick_of_step(s);
@@ -33390,13 +33390,13 @@ fn roll_paint_extend(
         }
     };
     if k > *vhi {
-        let to = k.min(*vhi + MAX_STEPS_PER_CALL);
+        let to = k.min(*vhi + max_steps_per_call);
         for s in (*vhi + 1)..=to {
             one(pat, s);
         }
         *vhi = to;
     } else if k < *vlo {
-        let to = k.max(*vlo - MAX_STEPS_PER_CALL);
+        let to = k.max(*vlo - max_steps_per_call);
         for s in (to..*vlo).rev() {
             one(pat, s);
         }
