@@ -2970,18 +2970,29 @@ fn asset_size(name: &str) -> Option<(u32, u32)> {
 // keeps hit-test, ranges, hover text, keyboard and value computation.
 // ---------------------------------------------------------------------------
 
-/// Paint the active skin for `kind` over `rect` (clipped to it). `vars`
-/// carries the seam context ($norm / $mute / …); `vertical` orients the
-/// cap; `order` is the HOST surface's layer (a central-panel widget paints
-/// its skin on Background, a window widget on Middle). Returns true when
-/// a skin painted.
+/// v388 (ANALOG-S1, defect D1): the HOST surface a skin paints into — the
+/// calling `Ui`'s own layer + clip rect. A skin is a paint-order citizen of
+/// its host: it lands in the host's layer right after the base widget
+/// (z-order = paint order, so a floating window above the host covers it)
+/// and is clipped to `rect ∩ host.clip` (a strip scrolled/clipped out of
+/// its panel paints nothing outside the panel). No global skin layer.
+#[derive(Clone, Copy, Debug)]
+pub struct SkinHost {
+    pub layer: LayerId,
+    pub clip: Rect,
+}
+
+/// Paint the active skin for `kind` over `rect` (clipped to `rect ∩
+/// host.clip`). `vars` carries the seam context ($norm / $mute / …);
+/// `vertical` orients the cap; `host` is the calling Ui's layer + clip
+/// (see [`SkinHost`]). Returns true when a skin painted.
 pub fn skin_paint(
     ctx: &Context,
     kind: &str,
     rect: Rect,
     vertical: bool,
     vars: &SeamVars,
-    order: Order,
+    host: SkinHost,
 ) -> bool {
     let Some(doc) = crate::theme::active_skins() else { return false };
     let Some(skin) = doc.get(kind) else { return false };
@@ -2996,9 +3007,8 @@ pub fn skin_paint(
         anchor_track: None,
         seam: Some(*vars),
     };
-    let lid = LayerId::new(order, Id::new("slooper-theme-skin"));
-    let mut p = ctx.layer_painter(lid);
-    p.set_clip_rect(rect);
+    let mut p = ctx.layer_painter(host.layer);
+    p.set_clip_rect(rect.intersect(host.clip));
     // chrome
     if let Some(chrome) = &skin.chrome {
         match chrome {
@@ -3105,12 +3115,12 @@ pub fn skin_paint(
 
 /// Re-paint a widget's in-rect label over a painted skin, centered (the
 /// § 11.2 L0 intent — text is never covered by the skin's chrome).
-pub fn skin_text(ctx: &Context, order: Order, rect: Rect, text: &str, size: f32, color: Color32) {
+pub fn skin_text(ctx: &Context, host: SkinHost, rect: Rect, text: &str, size: f32, color: Color32) {
     if text.trim().is_empty() {
         return;
     }
-    let lid = LayerId::new(order, Id::new("slooper-theme-skin-text"));
-    let p = ctx.layer_painter(lid);
+    let mut p = ctx.layer_painter(host.layer);
+    p.set_clip_rect(host.clip);
     let fid = egui::FontId::proportional(size);
     let galley = p.layout_no_wrap(text.to_owned(), fid, color);
     let pos = Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0);
