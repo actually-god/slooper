@@ -10317,7 +10317,7 @@ impl App {
     /// — validation, copy naming and the status echo stay with the verb).
     /// Owns: the asset-table path rewrite (+ `a.name` when `new_name` is
     /// Some = an in-place rename), the v122 path-keyed-state re-key (edits
-    /// + pristine source + open editor + deferred commit follow the file —
+    /// and the pristine source plus open editor plus deferred commit follow the file —
     /// else they detach silently and the next load drops the edit), the
     /// rack-listing follow (rename = rewrite the row in place; move = prune
     /// the old row), the async re-index and `push_project`. A future rack
