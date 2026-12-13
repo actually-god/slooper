@@ -25,6 +25,82 @@ pub fn unit_samples(sr: u32, bpm: u32, sub: u32) -> f64 {
     beat_samples(sr, bpm) / sub.max(1) as f64
 }
 
+/// v389 (custom snap fractions 1/4): a grid step may also be given as a
+/// DENOMINATOR `n` = "1/n of a whole note" (4 beats of quarter notes), so
+/// 1/16 = 4 steps per beat. The six built-in subdivisions map exactly:
+/// steps-per-beat 1,2,3,4,6,8 = 1/4,1/8,1/12,1/16,1/24,1/32 (`n = 4*steps`).
+pub const BEATS_PER_WHOLE: u32 = 4;
+/// Largest accepted denominator (1/1024 of a whole note).
+pub const MAX_DENOMINATOR: u32 = 1024;
+
+/// Built-in steps-per-beat -> its whole-note denominator (`4 * steps`).
+pub fn denom_of_steps(steps: u32) -> u32 {
+    steps.max(1).saturating_mul(BEATS_PER_WHOLE)
+}
+
+/// Grid-unit length in samples for a `1/n` whole-note step. For the
+/// built-ins this is bit-identical to [`unit_samples`] (`4x` and `/4` are
+/// exact power-of-two scalings); `n = 0` is treated as 1.
+pub fn unit_samples_denom(sr: u32, bpm: u32, n: u32) -> f64 {
+    beat_samples(sr, bpm) * BEATS_PER_WHOLE as f64 / n.max(1) as f64
+}
+
+/// Piano-roll ticks of a `1/n` step at `ppq` ticks per beat, rounded to
+/// the nearest tick and never below 1 (exact for the built-ins).
+pub fn denom_ticks(ppq: u32, n: u32) -> u32 {
+    let n = n.max(1) as u64;
+    let whole = ppq as u64 * BEATS_PER_WHOLE as u64;
+    (((whole + n / 2) / n).max(1)).min(u32::MAX as u64) as u32
+}
+
+/// Why a typed denominator was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenomError {
+    /// Nothing (or only whitespace) typed.
+    Empty,
+    /// Not a plain positive integer (letters, sign, decimal point, ...).
+    NotANumber,
+    /// Zero has no step.
+    Zero,
+    /// Beyond [`MAX_DENOMINATOR`] (or too big to even parse).
+    TooLarge,
+}
+
+impl std::fmt::Display for DenomError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DenomError::Empty => write!(f, "type a whole number"),
+            DenomError::NotANumber => write!(f, "digits only (1/N, N a whole number)"),
+            DenomError::Zero => write!(f, "N must be at least 1"),
+            DenomError::TooLarge => write!(f, "N is at most {MAX_DENOMINATOR}"),
+        }
+    }
+}
+
+/// Parse the denominator text field: digits only, `1..=MAX_DENOMINATOR`.
+/// Pure and total — never panics. The sample-rate side of the rule (step
+/// must be >= 1 sample) is [`denominator_fits`].
+pub fn parse_denominator(text: &str) -> Result<u32, DenomError> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err(DenomError::Empty);
+    }
+    if !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DenomError::NotANumber);
+    }
+    match t.parse::<u32>() {
+        Ok(0) => Err(DenomError::Zero),
+        Ok(n) if n <= MAX_DENOMINATOR => Ok(n),
+        // Err = u32 overflow of an all-digit string.
+        _ => Err(DenomError::TooLarge),
+    }
+}
+
+/// True when a `1/n` step is at least one sample long at `sr`/`bpm`.
+pub fn denominator_fits(sr: u32, bpm: u32, n: u32) -> bool {
+    unit_samples_denom(sr, bpm, n) >= 1.0
+}
+
 /// Snap a timeline position to the nearest multiple of `unit`.
 /// Non-finite or non-positive units pass the position through unchanged.
 pub fn snap_start(pos: u64, unit: f64) -> u64 {
@@ -148,6 +224,73 @@ mod tests {
         // Guard against zero tempo / zero subdivision.
         assert!(beat_samples(48_000, 0).is_finite());
         assert!((unit_samples(48_000, 120, 0) - 24_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v389_unit_samples_denom_matches_beat_math() {
+        let (sr, bpm) = (48_000, 120);
+        let beat = beat_samples(sr, bpm);
+        for n in [5u32, 7, 16, 24] {
+            assert_eq!(unit_samples_denom(sr, bpm, n), beat * 4.0 / n as f64, "1/{n}");
+        }
+        // Built-ins: table steps -> denominators, bit-identical units.
+        for (steps, den) in [(1u32, 4u32), (2, 8), (3, 12), (4, 16), (6, 24), (8, 32)] {
+            assert_eq!(denom_of_steps(steps), den);
+            for (s, b) in [(48_000u32, 120u32), (44_100, 97), (96_000, 333), (22_050, 20)] {
+                assert_eq!(
+                    unit_samples_denom(s, b, den).to_bits(),
+                    unit_samples(s, b, steps).to_bits(),
+                    "1/{den} @ {s}/{b}"
+                );
+            }
+        }
+        assert!(unit_samples_denom(48_000, 120, 0).is_finite());
+    }
+
+    #[test]
+    fn v389_denom_ticks_exact_for_builtins_and_never_zero() {
+        for (steps, den) in [(1u32, 4u32), (2, 8), (3, 12), (4, 16), (6, 24), (8, 32)] {
+            assert_eq!(denom_ticks(480, den), 480 / steps, "1/{den}");
+        }
+        assert_eq!(denom_ticks(480, 7), 274); // 1920/7 = 274.28
+        assert_eq!(denom_ticks(480, 5), 384);
+        assert_eq!(denom_ticks(480, MAX_DENOMINATOR), 2); // 1.875 rounds up
+        assert!(denom_ticks(480, 0) >= 1 && denom_ticks(1, u32::MAX) == 1);
+    }
+
+    #[test]
+    fn v389_parse_denominator_total_and_strict() {
+        assert_eq!(parse_denominator("16"), Ok(16));
+        assert_eq!(parse_denominator("  7 "), Ok(7));
+        assert_eq!(parse_denominator("007"), Ok(7));
+        assert_eq!(parse_denominator("1"), Ok(1));
+        assert_eq!(parse_denominator("1024"), Ok(1024));
+        assert_eq!(parse_denominator(""), Err(DenomError::Empty));
+        assert_eq!(parse_denominator("   "), Err(DenomError::Empty));
+        assert_eq!(parse_denominator("0"), Err(DenomError::Zero));
+        assert_eq!(parse_denominator("000"), Err(DenomError::Zero));
+        for bad in ["abc", "-4", "+4", "2.5", "1/4", "4 4", "\u{663}", "1e3", "0x10"] {
+            assert_eq!(parse_denominator(bad), Err(DenomError::NotANumber), "{bad:?}");
+        }
+        assert_eq!(parse_denominator("1025"), Err(DenomError::TooLarge));
+        assert_eq!(parse_denominator("4294967296"), Err(DenomError::TooLarge));
+        assert_eq!(
+            parse_denominator("99999999999999999999999999"),
+            Err(DenomError::TooLarge)
+        );
+        // Messages never empty (they feed the field's status text).
+        for e in [DenomError::Empty, DenomError::NotANumber, DenomError::Zero, DenomError::TooLarge] {
+            assert!(!e.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn v389_denominator_fits_one_sample_rule() {
+        assert!(denominator_fits(48_000, 120, MAX_DENOMINATOR));
+        // 20 bpm @ 8 kHz is slow (fits); an absurdly low rate cannot hold 1/1024.
+        assert!(denominator_fits(8_000, 999, MAX_DENOMINATOR)); // 1.875 samples
+        assert!(!denominator_fits(1_000, 999, MAX_DENOMINATOR));
+        assert!(denominator_fits(1_000, 999, 16));
     }
 
     #[test]
