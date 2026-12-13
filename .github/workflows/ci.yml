@@ -145,7 +145,7 @@ jobs:
         run: Copy-Item target/citest/slooper.exe target/citest/slooper-probe.exe
       - name: Compile lib tests
         run: cargo test --profile citest --lib --no-run --locked
-      - name: Port pins w2..w8 (incl. the #[cfg(windows)] set)
+      - name: Port pins w2..w14 (incl. the #[cfg(windows)] set)
         # v84 (t_dc8d6666): bash so the same log-guard (scripts/
         # ci-suite-guard.sh) wraps the run on both OSes — verdict from the
         # tee'd local log, never cargo's exit code / pwsh propagation.
