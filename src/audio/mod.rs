@@ -4746,7 +4746,7 @@ pub(crate) fn midi3_raw(kind: u8, ch: u8, d1: u8, d2: u8) -> [u8; 3] {
 /// roll-space pitch bend (midipat ±12 st law) is injected immediately
 /// before the remapped note-on. The v103 `queue()` choke point rescales it
 /// into the track's announced bend range and fires the RPN0 burst on its
-/// own; the v164 spike (`examples/edo_bend_spike.rs`, ADLplug) proved
+/// own; the v164 spike (since retired; live arbiter `examples/v165_bend_probe.rs`, ADLplug) proved
 /// plugins LATCH that pre-note bend from the note's first sample. Lane
 /// bends (kind 5) compose with the track's last-note residual kept in
 /// `res[ch]`, so a glide moves RELATIVE to the EDO offset instead of

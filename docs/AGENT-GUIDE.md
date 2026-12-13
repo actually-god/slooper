@@ -333,8 +333,6 @@ examples/       live dev probes run via `cargo run --example <name>`.
                 sinco_emu) — recoverable from git history if ever
                 wanted again; lore lives in the skill references.
                   examples/editor_smoke    VST2 editor paints (X11 smoke)
-                  examples/edo_bend_spike  v164 hosted-plugin pitch-bend
-                                  physics probe (EDO onset behavior)
                   examples/plugin_audit    all plugins audibly alive
                   examples/v266_remove_midopen
                                   v266 loader-seam repro rig: remove an FX
@@ -348,7 +346,6 @@ examples/       live dev probes run via `cargo run --example <name>`.
                   examples/alv_editor_live editor-during-RT crash repro
                   examples/mcp_tool_dump   live MCP table -> docs/MCP.md
                   examples/v165_bend_probe v165 bend-audibility audio arbiter
-                  examples/v165_diag       v165 IMidiMapping param-route diag
                   examples/latency_probe   v281 latency audit rig (two-client
                                   impulse loopback; methodology of docs/LATENCY.md)
 tests/e2e.rs    end-to-end tests that drive a LIVE JACK server
