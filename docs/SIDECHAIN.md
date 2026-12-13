@@ -96,23 +96,47 @@ Everything runs on the realtime thread with zero allocations and no locks:
   from an audible track or give the sender its own instrument.
   (Poly tracks, whose copies render independently, key regardless.)
 
-## Script ABI v2
+## Script ABI v4 (sidechain key; v2 legacy)
 
-A scripted effect opts into the sidechain with a second entry point:
+A scripted effect takes the sidechain key through the **v4 table**, the
+newest rung of the optional ladder. Export `slooper_effect_info_v4`
+returning an `EffectInfoV4` whose nullable `process_sc` slot is
+`Some(fn)`:
 
 ```rust
 #[no_mangle]
-pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { ... }
+pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 { &DESC4 }
 ```
 
-`EffectInfoV2` adds a `sidechain: u32` flag, and the v2 process fn takes
-one extra `sc: f32` argument (the summed key for this sample; silence
-when nothing is routed). v1 scripts are untouched — the host keeps the
-v1 vtable for them and passes no key. The bundled reference script is
-`effects/sidechain_comp.rs` (deprecated v349 as a user-facing effect —
-the stock Compressor's `ext sc` + `duck` replace it; the script stays as
-the ABI reference and so saved chains load): a feed-forward compressor whose detector
-takes `max(|input|, depth × |sc|)`, i.e. key-only ducking at `depth = 1`.
+`process_sc(state, input, params, sc)` receives `sc: f32`, the summed key
+for this slot (sources picked on the effect itself feed it exclusively,
+else the strip's sidechain bus; silence / 0.0 when nothing is routed).
+A mono key-only effect sets `process_st` to null and `stereo` to 0; the
+v4 sidechain flag is then set. A v4 table that carries BOTH `process_sc`
+and a real `process_st` is never flagged as a sidechain slot (exact-v2
+rule, `v144`/`v354` pins in `src/fx.rs`). `process_sc` set to null keeps
+the mono fallback: the host runs `process` on the mid sample, so the
+slot never claims a key it does not read. Do not stub the fn to fake the
+capability.
+
+The loader probes v4, then v3, v2, v1 and runs the newest table it finds
+(`effects/template.rs`, "THE OPTIONAL LADDER", is the copy-me skeleton).
+The v4 table also carries `set_sync` and `param_meta`, which a v2 export
+cannot — the reason new sidechain effects should start at v4.
+
+**v2 is legacy, compat-only.** A script that still exports only
+`slooper_effect_info_v2` loads through the same `process_sc` shape and
+keeps working, but it cannot publish transport sync, param metadata or a
+stereo pair. Do not copy the v2 table for new work. The v354 sweep
+removed the dead v2/v3 entry symbols from the bundled scripts; the loader
+still reads v2 for third-party builds.
+
+The bundled reference is `effects/sidechain_comp.rs`, now a v1 + v4
+script (its `DESC4` / `slooper_effect_info_v4` carry `process_sc`). It is
+deprecated as a user-facing effect: the stock Compressor's `ext sc` +
+`duck` replace it, and the script stays as the `process_sc` ABI reference
+so saved chains load. Its detector takes `max(|input|, depth × |sc|)`,
+i.e. key-only ducking at `depth = 1`.
 
 ## Offline mirror
 
@@ -200,7 +224,7 @@ are unchanged by this ruling.
 ## Hosted plugin side-chain bus (v260)
 
 Hosted plugins that expose a side-chain input now HEAR the selected
-sources; scripts keep their ABI-v2 `process_sc` path untouched, and
+sources; scripts keep their ABI-v4 `process_sc` path untouched, and
 plugins without a SC input behave exactly as before (no bus, no key).
 
 * **VST3.** At open, the audio INPUT bus list is enumerated
