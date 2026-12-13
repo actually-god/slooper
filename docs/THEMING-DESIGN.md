@@ -834,6 +834,11 @@ attack-surface expansion a data theme could get (a file could shadow the
 whole UI), and the user's ask is decorative — the simplest design that fully
 serves the goal is paint-only.
 
+> **v387 note (2026-12-13):** the user's request for cable drag-patching
+> overrules the "paint-only, popups are the one edit path" rationale FOR
+> CABLES ONLY. It ships App-side (`ui.interact` over recorded jack rects),
+> not through this deferred contract — the theme engine stays input-free.
+
 **The deferred interactive contract (specified now so the analog cards never
 re-invent it; NOT shipped by the T4 engine):** an element may carry
 `on: { click: "<action>" }` where `<action>` is drawn from a CLOSED table
@@ -1265,7 +1270,14 @@ value feedback stay).
 ANALOG-2 draws the routing table as patch cables with the bundled analog
 theme. **Interactivity decision (the card's gate): NONE** — § 11.2 ships
 overlays non-interactive and DEFERS the `on: { click }` contract, so cables
-are decoration; the Route/SC popups remain the one edit path. Engine deltas
+are decoration; the Route/SC popups remain the one edit path.
+**v387 amendment (2026-12-13, user request — card `t_b470fb82`):** the user
+asked to create routes / sidechains by DRAGGING a cable between jacks. That
+overrules "popups are the one edit path" for the analog theme, NOT the
+overlay contract: the engine still allocates no widget and still defers
+`on: { click }`. The drag is App-side hit-testing over the recorded jack
+rects with a Foreground rubber-band painter; writes ride the existing
+Route/SC seams. Engine deltas
 (all additive — a theme without them behaves exactly as before):
 
 1. **`for: "cables"`** — one iteration per routing edge EXCEPT the
