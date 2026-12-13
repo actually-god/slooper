@@ -26847,8 +26847,14 @@ impl App {
             rect,
             vertical,
             &vars,
-            egui::Order::Middle,
+            Self::skin_host(ui),
         )
+    }
+
+    /// v388 (ANALOG-S1): the host surface a skin paints into — this Ui's
+    /// OWN layer + clip rect (no global skin layer; defect D1).
+    fn skin_host(ui: &egui::Ui) -> crate::theme::overlay::SkinHost {
+        crate::theme::overlay::SkinHost { layer: ui.layer_id(), clip: ui.clip_rect() }
     }
 
     /// v338 (ANALOG-1): re-paint a skinned button's OWN label over the
@@ -26858,7 +26864,7 @@ impl App {
     fn skin_label(&self, ui: &egui::Ui, rect: egui::Rect, label: &str) {
         crate::theme::overlay::skin_text(
             ui.ctx(),
-            egui::Order::Middle,
+            Self::skin_host(ui),
             rect,
             label,
             ui.text_style_height(&egui::TextStyle::Button),
@@ -59533,6 +59539,165 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
+    /// v388 (ANALOG-S1, defect D1): a skin never lands outside its HOST's
+    /// clip. Frame level: with the analog mixer clipped to a short panel,
+    /// every fader groove's shape clip sits inside the mixer panel and at
+    /// least one groove is genuinely cut by it (non-vacuous). Direct: a
+    /// `skin_paint` under a host clip smaller than the widget rect emits only
+    /// shapes whose clip ⊆ the host clip, and a rect wholly outside the host
+    /// clip leaves nothing visible.
+    #[test]
+    fn v388_skin_clips_to_host_clip_rect() {
+        let mut app = headless_app("v388clip");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.n_tracks = 8;
+        app.ui_theme = "analog".to_string();
+        v335_float_columns(&mut app, [700.0, 80.0, 300.0, 260.0]);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let panel = app.mix_panel_rect;
+        assert!(!panel.is_negative(), "the mixer panel rect must be published");
+        let groove = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
+        let grooves: Vec<&egui::epaint::ClippedShape> = out
+            .shapes
+            .iter()
+            .filter(|cs| {
+                matches!(&cs.shape,
+                    egui::epaint::Shape::Rect(r) if r.fill == groove && r.rect.height() > 8.0)
+            })
+            .collect();
+        assert!(!grooves.is_empty(), "the analog fader skin must paint");
+        // The VISIBLE part of every skin groove (its rect ∩ the shape clip)
+        // is empty, inside the scroll viewport, or in the header band above
+        // it (the pan row lives in the window's own header, fully visible).
+        let slack = panel.expand(1.0);
+        let mut cut = 0;
+        for cs in &grooves {
+            let egui::epaint::Shape::Rect(r) = &cs.shape else { continue };
+            let vis = r.rect.intersect(cs.clip_rect);
+            let empty = vis.width() <= 0.0 || vis.height() <= 0.0;
+            if empty || vis.area() < r.rect.area() - 0.5 {
+                cut += 1;
+            }
+            assert!(
+                empty || slack.contains_rect(vis) || vis.max.y <= panel.min.y,
+                "skin groove {:?} paints visibly outside the mixer panel {:?} (clip {:?})",
+                r.rect,
+                panel,
+                cs.clip_rect
+            );
+        }
+        assert!(cut > 0, "a short mixer panel must cut at least one groove (non-vacuous)");
+
+        // Direct mechanism: rect ∩ host clip.
+        let host_clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+        let layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("v388-host"));
+        let host = crate::theme::overlay::SkinHost { layer, clip: host_clip };
+        let vars = app.seam_vars(0, 0.5);
+        let straddle = egui::Rect::from_min_max(egui::pos2(60.0, 60.0), egui::pos2(160.0, 160.0));
+        let outside = egui::Rect::from_min_max(egui::pos2(300.0, 300.0), egui::pos2(360.0, 400.0));
+        let mut painted = [false; 2];
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| {
+                painted[0] = crate::theme::overlay::skin_paint(ui.ctx(), "fader", straddle, true, &vars, host);
+                painted[1] = crate::theme::overlay::skin_paint(ui.ctx(), "fader", outside, true, &vars, host);
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(painted[0] && painted[1], "the analog fader skin must resolve");
+        assert!(!out2.shapes.is_empty());
+        for cs in &out2.shapes {
+            assert!(
+                host_clip.contains_rect(cs.clip_rect) || cs.clip_rect.area() <= 0.0,
+                "skin clip {:?} must sit inside the host clip {:?}",
+                cs.clip_rect,
+                host_clip
+            );
+            assert!(
+                cs.clip_rect.intersect(outside).area() <= 0.0,
+                "a rect wholly outside the host clip paints nothing visible"
+            );
+        }
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v388 (ANALOG-S1): z-order = paint order. A skin lands in its HOST's
+    /// layer, never a global skin layer: painted into a Background host it
+    /// sorts BEHIND a Middle window's shape, into a Foreground host IN FRONT
+    /// of it. Source side: the global skin layer ids are gone and the seam
+    /// passes the Ui's own layer + clip rect.
+    #[test]
+    fn v388_skin_z_order_follows_host_layer() {
+        let mut app = headless_app("v388z");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "analog".to_string();
+        for _ in 0..2 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let vars = app.seam_vars(0, 0.5);
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 120.0));
+        let marker = egui::Color32::from_rgb(1, 2, 3);
+        let groove = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
+        let run = |order: egui::Order| {
+            let host = crate::theme::overlay::SkinHost {
+                layer: egui::LayerId::new(order, egui::Id::new("v388-z-host")),
+                clip: egui::Rect::EVERYTHING,
+            };
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                    time: Some(test_time()),
+                    ..Default::default()
+                },
+                |ui| {
+                    // The "window": a Middle-layer marker shape.
+                    let wl = egui::LayerId::new(egui::Order::Middle, egui::Id::new("v388-z-window"));
+                    ui.ctx().layer_painter(wl).rect_filled(rect, 0.0, marker);
+                    crate::theme::overlay::skin_paint(ui.ctx(), "fader", rect, true, &vars, host);
+                },
+            );
+            out.textures_delta.clear();
+            let idx = |c: egui::Color32| {
+                out.shapes.iter().position(|cs| {
+                    matches!(&cs.shape, egui::epaint::Shape::Rect(r) if r.fill == c && r.rect.height() > 8.0)
+                })
+            };
+            (idx(groove).expect("groove"), idx(marker).expect("marker"))
+        };
+        let (g_bg, m_bg) = run(egui::Order::Background);
+        assert!(g_bg < m_bg, "a Background-host skin must sit under the Middle window");
+        let (g_fg, m_fg) = run(egui::Order::Foreground);
+        assert!(g_fg > m_fg, "a Foreground-host skin must sit over the Middle window");
+
+        // Source anchors: no global skin layer ids; the seam carries the host.
+        let ov = include_str!("theme/overlay.rs");
+        let gone = concat!("slooper-theme", "-skin\"");
+        assert!(!ov.contains(gone), "the global skin layer id is gone (D1)");
+        let ui_src = include_str!("ui.rs");
+        let seam_start = ui_src.find(concat!("fn skin_", "host(")).expect("skin_host");
+        let seam = &ui_src[seam_start..seam_start + 400];
+        assert!(
+            seam.contains("ui.layer_id()") && seam.contains("ui.clip_rect()"),
+            "the seam passes the host Ui's layer and clip rect"
+        );
+        let sk = &ui_src[ui_src.find(concat!("fn skin_", "seam(")).expect("skin_seam")..seam_start];
+        assert!(!sk.contains("Order::Middle"), "the seam hardcodes no layer order");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
     /// `for: "tracks"` paints one instance per visible track, each in that
     /// track's OWN color (the scribble-tape identity read) — and the hidden
     /// tracks drop through the anchor rule (the rig's off-screen strips
@@ -59619,7 +59784,7 @@ mod tests {
             })
             .count();
         assert_eq!(active, 0, "the overlay module must never wake the repaint");
-        // The seam functions (skin_seam + skin_label are adjacent in ui.rs;
+        // The seam functions (skin_seam + skin_host + skin_label are adjacent in ui.rs;
         // skin_paint + skin_text run to the end of overlay.rs).
         let ui_src = include_str!("ui.rs");
         let seam = &ui_src[ui_src.find("fn skin_seam(").expect("skin_seam")
