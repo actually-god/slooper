@@ -678,6 +678,9 @@ struct PianoRoll {
     /// where the roll's preview (button / SPACE) begins and where the bar
     /// rests while stopped. Set by clicking/dragging the roll's ruler band.
     start_tick: u32,
+    /// v377 (card t_ab112cd0): this roll buffer's own undo history (note
+    /// edits are buffer-local until SAVE; the stack dies with the roll).
+    hist: crate::history::History<Pattern>,
 }
 
 /// One in-flight piano-roll canvas gesture.
@@ -773,6 +776,73 @@ struct KnobLearn {
 /// Down) — appended after the v210 edit family, never moves.
 const NUDGE_SLOTS: [usize; 4] = [104, 105, 106, 107];
 
+/// v377 (card t_ab112cd0): everything the PROJECT undo history restores —
+/// the arrangement plus the user-owned binding tables (MIDI value binds,
+/// action binds + calibrations, keyboard slots). Assets are NOT in here:
+/// removing one clears the history instead (ids are table indices —
+/// docs/UNDO-DESIGN.md).
+#[derive(Clone, PartialEq)]
+struct ProjSnap {
+    arr: Arrangement,
+    value_binds: Vec<crate::config::ValueBind>,
+    midi_binds: [Option<MidiBind>; N_ACTIONS],
+    knob_cal: Vec<Option<MidiAxisCal>>,
+    short_keys: [Option<egui::Key>; N_ACTIONS],
+}
+
+/// v377: the Ctrl/Cmd+key history combo in this frame's events, read from
+/// the rebindable Undo/Redo slots: `Some(false)` = undo, `Some(true)` =
+/// redo (the redo slot's key, OR Shift + the undo key — the fixed alias).
+/// Requires the command modifier (a bare key is never history); key
+/// auto-repeat is accepted so a held Ctrl+Z keeps stepping back.
+fn undo_combo(ctx: &egui::Context, keys: &[Option<egui::Key>; N_ACTIONS]) -> Option<bool> {
+    let uk = keys[MidiAction::idx(MidiAction::Undo)];
+    let rk = keys[MidiAction::idx(MidiAction::Redo)];
+    ctx.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.command => {
+                if Some(*key) == uk {
+                    Some(modifiers.shift)
+                } else if Some(*key) == rk && !modifiers.shift {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+    })
+}
+
+/// v377: roll-buffer twin of `App::history_observe` — the per-roll stack
+/// watches `pat` (bpm excluded: the roll mirrors the project tempo every
+/// frame, which is not an edit) and commits ONE entry per finished edit.
+/// `force` commits a pending change even mid-gesture (undo pressed first).
+fn roll_hist_observe(roll: &mut PianoRoll, pointer_down: bool, force: bool) {
+    // bpm (project tempo mirror) and len_ticks (derived from the notes
+    // after every `changed` frame) are NOT edits: normalise them on the
+    // base so only real content differences commit.
+    let (bpm, len) = (roll.pat.bpm, roll.pat.len_ticks);
+    match roll.hist.base_mut() {
+        None => {
+            roll.hist.seed(roll.pat.clone());
+            return;
+        }
+        Some(b) => {
+            b.bpm = bpm;
+            b.len_ticks = len;
+        }
+    }
+    if roll.hist.base() != Some(&roll.pat) && (force || !pointer_down) {
+        roll.hist.commit(roll.pat.clone());
+    }
+}
+
 /// Number of bindable actions — one keyboard slot per entry of
 /// [`MidiAction::ALL`].
 pub const N_ACTIONS: usize = MidiAction::ALL.len();
@@ -807,6 +877,10 @@ const SHORTCUT_DEFAULTS: [Option<egui::Key>; N_ACTIONS] = {
     a[105] = Some(egui::Key::ArrowRight);
     a[106] = Some(egui::Key::ArrowUp);
     a[107] = Some(egui::Key::ArrowDown);
+    // v377 (card t_ab112cd0): the history pair — fires with Ctrl/Cmd held
+    // (never as a bare key), see `undo_combo`.
+    a[108] = Some(egui::Key::Z); // undo
+    a[109] = Some(egui::Key::Y); // redo
     a
 };
 
@@ -2580,6 +2654,9 @@ pub struct App {
 
     // --- project content (GUI master copies; engine holds Arc snapshots) ---
     arr: Arrangement,
+    /// v377 (card t_ab112cd0): the project undo/redo history (arrangement +
+    /// binding tables; docs/UNDO-DESIGN.md).
+    hist: crate::history::History<ProjSnap>,
     assets: Vec<Asset>,
     /// v245: waveform thumbnails keyed by (asset, cols) in a bounded LRU
     /// (cleared on structural edits; a data edit drops that asset's variants).
@@ -3808,6 +3885,7 @@ impl App {
                 format!("{}", cfg.latency_ms)
             },
             arr: Arrangement::new(),
+            hist: Default::default(),
             assets: Vec::new(),
             wave: WaveCache::default(),
             px_per_sec: ZOOM_DEFAULT,
@@ -4408,6 +4486,11 @@ impl App {
     /// auto-repeat doesn't re-fire an action, and the keys are ignored while
     /// ANY text box has focus.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // v377 (card t_ab112cd0): the history detector runs FIRST every
+        // frame — before any early return — so edits made while a modal /
+        // learn mode / roll owns the keyboard are still recorded.
+        let down = ctx.input(|i| i.pointer.any_down());
+        self.history_observe(down, false);
         // v356 (card t_e816e1c2): an open STANDARD confirm dialog
         // (kit::confirm) is modal for the KEYBOARD — Space / Delete / Ctrl+S
         // etc. must not act on the tree behind a destructive question the
@@ -4690,6 +4773,20 @@ impl App {
             return; // swallow all keys while a MIDI cell is listening
         }
 
+        // v377 (card t_ab112cd0): Ctrl/Cmd+Z / Ctrl/Cmd+Y (or Ctrl+Shift+Z)
+        // — the history pair. Reads the rebindable Undo/Redo slots; sits
+        // AFTER the confirm / text-focus / roll-focus / learn-mode guards
+        // above (all of which return before here), so a dialog, a typing
+        // field, the roll's own stack or a key-learn cell always wins.
+        if let Some(redo) = undo_combo(ctx, &self.short_keys) {
+            if redo {
+                self.redo_project();
+            } else {
+                self.undo_project();
+            }
+            return; // swallow the key
+        }
+
         // Collect this frame's key presses in ONE input pass (the old
         // per-slot closure locked the input state up to N_ACTIONS times per
         // frame). Press edges come from the event list so auto-repeat never
@@ -4781,7 +4878,11 @@ impl App {
             // v363: the nudge quartet fires from its own scan below (it
             // needs Shift = coarse and auto-repeat, which this
             // press-edge list drops by design).
-            if NUDGE_SLOTS.contains(&i) {
+            // v377: the history pair is a COMBO-only action (Ctrl/Cmd held,
+            // handled above) — a bare Z/Y press must never step history.
+            if NUDGE_SLOTS.contains(&i)
+                || matches!(MidiAction::ALL[i], MidiAction::Undo | MidiAction::Redo)
+            {
                 continue;
             }
             if let Some(k) = self.short_keys[i] {
@@ -5060,6 +5161,88 @@ impl App {
         };
         ed.changed = true;
         self.status = msg;
+    }
+
+    /// v377 (card t_ab112cd0): is the live project state different from the
+    /// history base? (arrangement + binding tables — see [`ProjSnap`].)
+    fn hist_dirty(&self) -> bool {
+        match self.hist.base() {
+            None => false,
+            Some(b) => {
+                b.arr != self.arr
+                    || b.value_binds != self.value_binds
+                    || b.midi_binds != self.midi_binds
+                    || b.knob_cal != self.knob_cal
+                    || b.short_keys != self.short_keys
+            }
+        }
+    }
+
+    fn hist_snap(&self) -> ProjSnap {
+        ProjSnap {
+            arr: self.arr.clone(),
+            value_binds: self.value_binds.clone(),
+            midi_binds: self.midi_binds,
+            knob_cal: self.knob_cal.clone(),
+            short_keys: self.short_keys,
+        }
+    }
+
+    /// v377: THE history detector — seed on first sight; afterwards commit
+    /// ONE entry per finished edit (state differs from the base AND no
+    /// pointer button is down, so a whole drag is one step). `force`
+    /// commits a pending mid-gesture change right now (undo pressed while
+    /// a button is held must still capture it).
+    fn history_observe(&mut self, pointer_down: bool, force: bool) {
+        if self.hist.base().is_none() {
+            let s = self.hist_snap();
+            self.hist.seed(s);
+            return;
+        }
+        if self.hist_dirty() && (force || !pointer_down) {
+            let s = self.hist_snap();
+            self.hist.commit(s);
+        }
+    }
+
+    /// v377: restore a history snapshot into the live project — the same
+    /// push/cancel/clear seams every other arrangement rewrite runs.
+    fn history_apply(&mut self, s: ProjSnap) {
+        self.cancel_grid_gestures();
+        self.arr = s.arr;
+        self.value_binds = s.value_binds;
+        self.midi_binds = s.midi_binds;
+        self.knob_cal = s.knob_cal;
+        self.short_keys = s.short_keys;
+        self.sel_clips.clear();
+        self.sel_anchor = None;
+        self.push_project();
+        self.save_config();
+    }
+
+    pub(crate) fn undo_project(&mut self) {
+        self.history_observe(false, true);
+        match self.hist.undo().cloned() {
+            Some(s) => {
+                self.history_apply(s);
+                self.status = format!(
+                    "undo \u{b7} {} step(s) left \u{b7} Ctrl+Shift+Z redoes",
+                    self.hist.undo_len()
+                );
+            }
+            None => self.status = "nothing to undo".into(),
+        }
+    }
+
+    pub(crate) fn redo_project(&mut self) {
+        self.history_observe(false, true);
+        match self.hist.redo().cloned() {
+            Some(s) => {
+                self.history_apply(s);
+                self.status = format!("redo \u{b7} {} step(s) to redo", self.hist.redo_len());
+            }
+            None => self.status = "nothing to redo".into(),
+        }
     }
 
     /// v335 (card t_a4c0609e): THE flip seam — F9, the rebindable
@@ -16106,6 +16289,9 @@ impl App {
         // The roll has NO own tempo: the metronome bpm IS the project
         // tempo, and the pattern grid follows it every frame.
         roll.pat.bpm = self.bpm().clamp(20, 999) as u16;
+        // v377 (card t_ab112cd0): the roll buffer's own history — one
+        // entry per finished note edit (docs/UNDO-DESIGN.md).
+        roll_hist_observe(&mut roll, ui.ctx().input(|i| i.pointer.any_down()), false);
         let sr = self.sample_rate.max(1);
         let sec_per_beat = 60.0 / roll.pat.bpm.max(20) as f64;
         // Snap OFF (main header checkbox) = one sample, not a subdivision.
@@ -16176,6 +16362,36 @@ impl App {
                     i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
                 )
             });
+            // v377: Ctrl+Z / Ctrl+Y while the roll owns the keyboard steps the
+            // ROLL's stack (note edits are buffer-local until SAVE), never
+            // the project's — `handle_shortcuts` returned early for us.
+            if let Some(redo) = undo_combo(ui.ctx(), &self.short_keys) {
+                roll_hist_observe(&mut roll, true, true);
+                let step = if redo { roll.hist.redo() } else { roll.hist.undo() }.cloned();
+                match step {
+                    Some(p) => {
+                        let bpm = roll.pat.bpm;
+                        roll.pat = p;
+                        roll.pat.bpm = bpm;
+                        roll.changed = true;
+                        roll.sel_notes.clear();
+                        roll.sel_anchor = None;
+                        roll.drag_notes.clear();
+                        roll.gesture = RollGesture::None;
+                        roll.sel_bend = None;
+                        roll.sel_nb_pt = None;
+                        self.status = format!(
+                            "roll {} \u{b7} {} step(s) left",
+                            if redo { "redo" } else { "undo" },
+                            roll.hist.undo_len()
+                        );
+                    }
+                    None => {
+                        self.status =
+                            format!("roll: nothing to {}", if redo { "redo" } else { "undo" })
+                    }
+                }
+            }
             if c {
                 // v64: ONE copy implementation shared with the RMB menu row.
                 if roll.sel_notes.is_empty() {
@@ -19603,6 +19819,7 @@ impl App {
             nb_pts: Vec::new(),
                     menu_anchor: None,
                     start_tick: 0,
+                    hist: Default::default(),
                 }));
                 self.roll_keep_focus = true;
                 return;
@@ -19679,6 +19896,7 @@ impl App {
         let mut pat = (**self.assets[id as usize].pattern.as_ref().unwrap()).clone();
         pat.bpm = self.bpm().clamp(20, 999) as u16;
         rb.pat = pat;
+        rb.hist.reset(); // v377: a retargeted buffer starts a fresh history
         rb.edit_asset = Some(id);
         rb.changed = false;
         rb.sel_notes.clear();
@@ -23456,6 +23674,9 @@ impl App {
             return;
         }
         self.cancel_grid_gestures(); // its arr.remove_asset drops clips
+        // v377: asset ids ARE table indices — every stored snapshot's clip
+        // ids would dangle / re-point after this removal (docs/UNDO-DESIGN.md).
+        self.hist.reset();
         self.arr.remove_asset(k as u32);
         for tr in self.arr.tracks.iter_mut() {
             for lane in tr.lanes.iter_mut() {
@@ -24110,6 +24331,7 @@ impl App {
         // v50 R1: re-apply this project's per-sample edit settings.
         self.restore_sample_edits(&pr.sample_edits);
         self.arr = arr;
+        self.hist.reset(); // v377: a loaded project starts a fresh history
         // The saved project carries its own configured track count.
         self.n_tracks = pr.n_tracks.unwrap_or(16).clamp(1, MAX_LOOPS);
         // v94: a loaded project starts a fresh selection — the OLD set
@@ -24963,6 +25185,10 @@ impl App {
             MidiAction::NudgeRight => self.nudge_selection(1, 0, false, None),
             MidiAction::NudgeUp => self.nudge_selection(0, 1, false, None),
             MidiAction::NudgeDown => self.nudge_selection(0, -1, false, None),
+            // v377: MIDI-bound history (a pedal / pad); the keyboard path is
+            // the Ctrl combo, which never reaches this slot loop.
+            MidiAction::Undo => self.undo_project(),
+            MidiAction::Redo => self.redo_project(),
             MidiAction::Reserved => {}
         }
     }
@@ -44325,7 +44551,7 @@ const SETTINGS_GLOBAL_ROWS: [MidiAction; 12] = [
 /// here, app-global like the rest of this menu. Their fixed Ctrl/Shift/F9
 /// shortcuts KEEP working (documented convention keys); the row adds the
 /// rebindable second trigger, never replaces the canonical one.
-const SETTINGS_EDITING_ROWS: [MidiAction; 16] = [
+const SETTINGS_EDITING_ROWS: [MidiAction; 18] = [
     MidiAction::SplitSelection,
     MidiAction::DuplicateSelection,
     MidiAction::MergeSelection,
@@ -44343,6 +44569,9 @@ const SETTINGS_EDITING_ROWS: [MidiAction; 16] = [
     MidiAction::NudgeRight,
     MidiAction::NudgeUp,
     MidiAction::NudgeDown,
+    // v377 (card t_ab112cd0): the history pair (Ctrl/Cmd + the bound key).
+    MidiAction::Undo,
+    MidiAction::Redo,
 ];
 
 /// v210: the per-track combobox family of the same menu — `Select(i)`,
@@ -44978,7 +45207,8 @@ mod tests {
         // knob actions (card t_56670810; action tables are appended-only:
         // save files address slots by index, legacy widths migrate).
         // v363 (card t_07fb45bd): +4 appended arrow-nudge slots (104..=107).
-        assert_eq!(N_ACTIONS, 108);
+        assert_eq!(N_ACTIONS, 110);
+        // v377: +Undo/Redo appended at 108/109 after the nudge quartet.
         // Space is the global transport toggle; knob slots are never keyed.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
@@ -44994,8 +45224,8 @@ mod tests {
             .collect();
         assert_eq!(
             keyed,
-            vec![90, 91, 92, 104, 105, 106, 107],
-            "only GotoStart/GotoEnd/SplitSelection + the v363 nudge arrows are keyed at/beyond 73"
+            vec![90, 91, 92, 104, 105, 106, 107, 108, 109],
+            "only GotoStart/GotoEnd/SplitSelection + the v363 nudge arrows + the v377 Undo/Redo pair are keyed at/beyond 73"
         );
         // Every default key is unique (learn mode enforces the same).
         let mut seen: Vec<egui::Key> = SHORTCUT_DEFAULTS.iter().flatten().copied().collect();
@@ -53412,6 +53642,7 @@ mod tests {
             nb_pts: Vec::new(),
             menu_anchor: None,
             start_tick: 0,
+            hist: Default::default(),
         }));
         frame(&mut app, &ctx, vec![]);
         assert_eq!(win_count(&app), 6, "roll slot registered");
@@ -53682,6 +53913,7 @@ mod tests {
             nb_pts: Vec::new(),
             menu_anchor: None,
             start_tick: 0,
+            hist: Default::default(),
         }));
         frame(&mut app, &ctx, vec![]);
         app.remove_asset_at(0);
@@ -87540,6 +87772,7 @@ mod tests {
             nb_pts: Vec::new(),
             menu_anchor: None,
             start_tick: 0,
+            hist: Default::default(),
         }
     }
 
@@ -102944,7 +103177,7 @@ mod tests {
         }
         assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::SplitSelection)], Some(egui::Key::S));
         let n = SHORTCUT_DEFAULTS.iter().filter(|s| s.is_some()).count();
-        assert_eq!(n, 16, "exactly the 11 + S + 4 v363 arrow defaults, no orphan entries");
+        assert_eq!(n, 18, "exactly the 11 + S + 4 v363 arrow defaults + v377 Undo/Redo, no orphan entries");
         // The relocated tail numbers ARE 90/91/92 — pin them so a silent
         // re-shuffle (not via a documented migration) goes red.
         assert_eq!(MidiAction::idx(MidiAction::GotoStart), 90);
@@ -110973,5 +111206,242 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
         v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
         assert_eq!(node(&app).t, t, "off-canvas arrows never move the curve");
+    }
+
+    // ═════════════════ v377 (card t_ab112cd0): project undo / redo ═════════════════
+
+    fn v377_cmd(shift: bool) -> egui::Modifiers {
+        egui::Modifiers { command: true, ctrl: true, shift, ..Default::default() }
+    }
+
+    /// One Ctrl/Cmd(+Shift)+key press: key frame, release frame, idle frame.
+    fn v377_combo(app: &mut App, ctx: &egui::Context, key: egui::Key, shift: bool) {
+        frame_keys(app, ctx, vec![key_ev(key, v377_cmd(shift))]);
+        frame_keys(app, ctx, vec![key_up(key, v377_cmd(shift))]);
+        frame_keys(app, ctx, vec![]);
+    }
+
+    fn v377_press(app: &mut App, ctx: &egui::Context, key: egui::Key) {
+        frame_keys(app, ctx, vec![key_ev(key, Default::default())]);
+        frame_keys(app, ctx, vec![key_up(key, Default::default())]);
+        frame_keys(app, ctx, vec![]);
+    }
+
+    /// App with ONE kick clip at 48 000 on track 0, selected, history seeded.
+    fn v377_rig(tag: &str) -> (App, egui::Context, Clip) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        let mut c = Clip::new(a, 48_000);
+        c.gain = 0.5;
+        app.arr.insert(0, 0, c);
+        frame_keys(&mut app, &ctx, vec![]); // seeds the history base
+        frame_keys(&mut app, &ctx, vec![]);
+        (app, ctx, c)
+    }
+
+    #[test]
+    fn v377_undo_slots_appended_with_combo_defaults() {
+        assert_eq!(N_ACTIONS, 110);
+        // the v363 nudge quartet keeps 104..=107; the history pair APPENDS after it
+        assert_eq!(MidiAction::ALL[107], MidiAction::NudgeDown, "nothing moved");
+        assert_eq!(MidiAction::ALL[108], MidiAction::Undo);
+        assert_eq!(MidiAction::ALL[109], MidiAction::Redo);
+        assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap, "nothing moved");
+        assert_eq!(SHORTCUT_DEFAULTS[108], Some(egui::Key::Z));
+        assert_eq!(SHORTCUT_DEFAULTS[109], Some(egui::Key::Y));
+        // persisted tables of EVERY earlier width (104 = v255..v362, 108 = v363)
+        // migrate 1:1 and the new pair fills from the defaults on load —
+        // NON-default keys so a defaults-fill cannot fake the carry-over
+        for width in [104usize, 108] {
+            let mut old: Vec<Option<egui::Key>> = vec![None; width];
+            old[0] = Some(egui::Key::Q);
+            old[92] = Some(egui::Key::W);
+            old[103] = Some(egui::Key::G);
+            if width == 108 {
+                old[104] = Some(egui::Key::H); // a rebound nudge-left survives
+            }
+            let k = load_short_keys(
+                &old.iter().map(|k: &Option<egui::Key>| k.map(key_debug)).collect::<Vec<_>>(),
+            );
+            assert_eq!(k[0], Some(egui::Key::Q), "width {width}");
+            assert_eq!(k[92], Some(egui::Key::W), "width {width}");
+            assert_eq!(k[103], Some(egui::Key::G), "width {width}");
+            if width == 108 {
+                assert_eq!(k[104], Some(egui::Key::H), "the v363 nudge rebind survives");
+            }
+            assert_eq!(k[108], Some(egui::Key::Z), "new slots default on an old table (w{width})");
+            assert_eq!(k[109], Some(egui::Key::Y), "w{width}");
+        }
+        // both rows are in the Settings editing group (one binding home)
+        assert!(SETTINGS_EDITING_ROWS.contains(&MidiAction::Undo));
+        assert!(SETTINGS_EDITING_ROWS.contains(&MidiAction::Redo));
+    }
+
+    #[test]
+    fn v377_undo_clip_delete_restores_same_clip_and_redo_removes_again() {
+        let (mut app, ctx, c) = v377_rig("v377clipdel");
+        app.select_one((0, 0, 0));
+        v377_press(&mut app, &ctx, egui::Key::Delete);
+        assert_eq!(n_clips(&app), 0, "Delete removed it: {}", app.status);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(n_clips(&app), 1, "Ctrl+Z brings the clip back: {}", app.status);
+        assert_eq!(app.arr.tracks[0].lanes[0].clips[0], c, "same position/length/gain");
+        v377_combo(&mut app, &ctx, egui::Key::Z, true); // Ctrl+Shift+Z
+        assert_eq!(n_clips(&app), 0, "Ctrl+Shift+Z redoes the delete");
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(n_clips(&app), 1);
+        v377_combo(&mut app, &ctx, egui::Key::Y, false); // the Redo slot key
+        assert_eq!(n_clips(&app), 0, "Ctrl+Y redoes too");
+    }
+
+    #[test]
+    fn v377_undo_clear_track_restores_every_clip() {
+        let (mut app, ctx, _c) = v377_rig("v377clear");
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.arr.insert(0, 0, Clip::new(a, 200_000));
+        frame_keys(&mut app, &ctx, vec![]);
+        assert_eq!(n_clips(&app), 2);
+        app.selected = 0;
+        v377_press(&mut app, &ctx, egui::Key::C); // bare C = clear selected track
+        assert_eq!(n_clips(&app), 0, "bare C wiped the track: {}", app.status);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(n_clips(&app), 2, "the whole track is back");
+    }
+
+    #[test]
+    fn v377_undo_binding_clear_restores_midi_bind() {
+        let (mut app, ctx, _c) = v377_rig("v377bind");
+        let slot = MidiAction::idx(MidiAction::Metronome);
+        app.midi_binds[slot] = Some(MidiBind { ty: 1, ch: 0, d1: 7 });
+        frame_keys(&mut app, &ctx, vec![]);
+        frame_keys(&mut app, &ctx, vec![]);
+        app.clear_midi_bind(slot);
+        frame_keys(&mut app, &ctx, vec![]);
+        assert!(app.midi_binds[slot].is_none());
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert!(app.midi_binds[slot].is_some(), "binding clear is undoable: {}", app.status);
+    }
+
+    #[test]
+    fn v377_drag_is_one_history_step() {
+        let (mut app, ctx, c) = v377_rig("v377drag");
+        let down = btn(egui::pos2(700.0, 300.0), egui::PointerButton::Primary, true);
+        frame_keys(&mut app, &ctx, vec![moved(egui::pos2(700.0, 300.0)), down]);
+        for dx in [10u64, 20, 30, 40] {
+            app.arr.tracks[0].lanes[0].clips[0].pos = c.pos + dx * 100; // mid-drag frames
+            frame_keys(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.hist.undo_len(), 0, "no entry while the button is held");
+        frame_keys(&mut app, &ctx, vec![btn(egui::pos2(700.0, 300.0), egui::PointerButton::Primary, false)]);
+        frame_keys(&mut app, &ctx, vec![]);
+        assert_eq!(app.hist.undo_len(), 1, "the finished drag is exactly ONE step");
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(app.arr.tracks[0].lanes[0].clips[0].pos, c.pos, "one Ctrl+Z undoes the whole drag");
+    }
+
+    #[test]
+    fn v377_bare_z_and_confirm_dialog_never_step_history() {
+        let (mut app, ctx, _c) = v377_rig("v377guards");
+        app.select_one((0, 0, 0));
+        v377_press(&mut app, &ctx, egui::Key::Delete);
+        assert_eq!(n_clips(&app), 0);
+        v377_press(&mut app, &ctx, egui::Key::Z); // bare Z: v210 modifier guard
+        assert_eq!(n_clips(&app), 0, "a bare Z is never undo: {}", app.status);
+        assert_eq!(app.hist.undo_len(), 1, "bare Z left the stack alone");
+        v377_combo(&mut app, &ctx, egui::Key::Z, false); // positive control
+        assert_eq!(n_clips(&app), 1);
+        v377_press(&mut app, &ctx, egui::Key::Y); // bare Y: same guard
+        assert_eq!(n_clips(&app), 1, "a bare Y is never redo: {}", app.status);
+        assert_eq!(app.hist.redo_len(), 1, "bare Y left the redo stack alone");
+        v377_combo(&mut app, &ctx, egui::Key::Y, false);
+        assert_eq!(n_clips(&app), 0);
+        // an open standard confirm swallows the combo (v356 law)
+        v170_lane_with_clip(&mut app);
+        frame_keys(&mut app, &ctx, vec![]);
+        app.request_lane_removal(0);
+        assert!(app.pending_confirm.is_some(), "confirm open");
+        let (u, r) = (app.hist.undo_len(), app.hist.redo_len());
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!((app.hist.undo_len(), app.hist.redo_len()), (u, r), "Ctrl+Z behind the confirm did nothing");
+    }
+
+    #[test]
+    fn v377_undo_slot_is_rebindable() {
+        let (mut app, ctx, _c) = v377_rig("v377rebind");
+        // a key rebind is itself an undoable edit (it lives in the snapshot);
+        // land it first so the Delete below is the newest step
+        app.short_keys[MidiAction::idx(MidiAction::Undo)] = Some(egui::Key::U);
+        frame_keys(&mut app, &ctx, vec![]);
+        frame_keys(&mut app, &ctx, vec![]);
+        app.select_one((0, 0, 0));
+        v377_press(&mut app, &ctx, egui::Key::Delete);
+        assert_eq!(n_clips(&app), 0);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(n_clips(&app), 0, "the old default key no longer undoes");
+        v377_combo(&mut app, &ctx, egui::Key::U, false);
+        assert_eq!(n_clips(&app), 1, "Ctrl+<rebound key> undoes");
+    }
+
+    #[test]
+    fn v377_asset_removal_clears_history() {
+        let (mut app, ctx, _c) = v377_rig("v377assetrm");
+        app.select_one((0, 0, 0));
+        v377_press(&mut app, &ctx, egui::Key::Delete);
+        assert_eq!(app.hist.undo_len(), 1);
+        app.remove_asset_at(0);
+        assert_eq!(app.hist.undo_len(), 0, "asset ids are table indices: stale snapshots die");
+        assert_eq!(app.hist.redo_len(), 0);
+        frame_keys(&mut app, &ctx, vec![]);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(n_clips(&app), 0, "nothing to undo after the remap");
+    }
+
+    #[test]
+    fn v377_roll_note_delete_undo_uses_the_roll_stack() {
+        let (mut app, ctx) = v166_open_roll("v377roll");
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0, note: 60, vel: 100, press: 0, start: 0, len: 240, bend: None,
+            });
+            r.sel_notes = vec![0];
+            r.focused = true;
+        }
+        frame_keys(&mut app, &ctx, vec![]);
+        frame_keys(&mut app, &ctx, vec![]); // note edit committed to the roll stack
+        app.piano_roll.as_mut().unwrap().focused = true;
+        v377_press(&mut app, &ctx, egui::Key::Delete);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 0, "note deleted: {}", app.status);
+        app.piano_roll.as_mut().unwrap().focused = true;
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 1, "Ctrl+Z in the roll restores the note: {}", app.status);
+        assert_eq!(app.hist.undo_len(), 0, "the PROJECT stack was not touched by the roll's undo");
+        app.piano_roll.as_mut().unwrap().focused = true;
+        v377_combo(&mut app, &ctx, egui::Key::Z, true);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 0, "Ctrl+Shift+Z redoes the delete: {} redo_len={}", app.status, app.piano_roll.as_ref().unwrap().hist.redo_len());
+    }
+
+    /// Source pins (unique call sites, active lines only): the load seam and
+    /// the per-seam resets must stay wired.
+    #[test]
+    fn v377_history_reset_sites_are_wired() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests at col 0")];
+        let active = |needle: &str| {
+            prod.lines().filter(|l| { let t = l.trim_start(); !t.starts_with("//") && t.contains(needle) }).count()
+        };
+        assert_eq!(active(concat!("self.hist.", "reset(); // v377: a loaded project")), 1, "apply_load resets history");
+        assert_eq!(active(concat!("self.hist.", "reset();")), 2, "load + asset removal");
+        assert_eq!(active(concat!("rb.hist.", "reset();")), 1, "roll retarget resets its stack");
+        // history_apply must republish the project to the engine (the NULL
+        // engine is unobservable headless, so this is a source pin): the
+        // push is a unique active line inside the apply body.
+        let body = &prod[prod.find(concat!("fn history_", "apply(")).unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let push = concat!("self.push_", "project();");
+        assert_eq!(body.lines().filter(|l| { let t = l.trim_start(); !t.starts_with("//") && t.contains(push) }).count(), 1, "undo/redo must push the arrangement to the engine");
     }
 }
