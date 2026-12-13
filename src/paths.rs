@@ -665,6 +665,30 @@ mod tests {
         assert!(n.contains(r#"Delete "$INSTDIR\THIRD-PARTY-NOTICES.md""#), "uninstall must remove the notice");
     }
 
+    // v372 (t_b68218be): the installer WIZARD surfaces the GPL text, not just
+    // the payload. Active-line scan (a commented-out call must not satisfy it);
+    // needles split with concat! so this file never matches itself.
+    #[test]
+    fn v372_nsis_wizard_shows_gpl_license_page_after_mit() {
+        let n = w11_repo_file("packaging/slooper.nsi");
+        let active: Vec<&str> = n.lines().map(str::trim).filter(|l| !l.starts_with(';')).collect();
+        let pages: Vec<&str> = active.iter().copied().filter(|l| l.starts_with("!insertmacro MUI_PAGE_LICENSE")).collect();
+        assert_eq!(pages.len(), 2, "wizard must carry exactly two license pages: {pages:?}");
+        assert!(pages[0].ends_with(concat!(r"\LICENSE", "\"")), "first page = MIT LICENSE: {}", pages[0]);
+        assert!(pages[1].ends_with(concat!(r"\LICENSE-GPL-", "2.0.txt\"")), "second page = GPL text: {}", pages[1]);
+        let pos = |needle: &str| active.iter().position(|l| l.starts_with(needle)).unwrap();
+        assert!(
+            pos("!insertmacro MUI_PAGE_LICENSE") < pos("!insertmacro MUI_PAGE_DIRECTORY"),
+            "license pages must precede the directory page"
+        );
+        // page-scoped header defines must sit directly before the GPL page
+        let gpl_at = active.iter().rposition(|l| l.starts_with("!insertmacro MUI_PAGE_LICENSE")).unwrap();
+        assert!(
+            active[..gpl_at].iter().rev().take(3).any(|l| l.starts_with("!define MUI_PAGE_HEADER_TEXT")),
+            "GPL page must carry its own header text"
+        );
+    }
+
     #[test]
     fn gpl2_notice_points_at_the_on_media_text_file() {
         let n = w11_repo_file("synths/THIRD-PARTY-NOTICES.md");
