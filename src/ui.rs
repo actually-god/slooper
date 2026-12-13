@@ -88200,6 +88200,7 @@ mod tests {
         for key in [egui::Key::Space, egui::Key::Delete, egui::Key::Backspace] {
             frame_keys(&mut app, &ctx, vec![key_ev(key, Default::default())]);
             assert!(app.pending_confirm.is_some(), "{key:?} must not answer the dialog");
+            frame_keys(&mut app, &ctx, vec![key_up(key, Default::default())]);
         }
         assert_eq!(
             app.backend.engine.transport_on(),
@@ -88213,9 +88214,49 @@ mod tests {
         assert!(app.pending_confirm.is_none(), "Esc still cancels");
         assert_eq!(app.arr.tracks[0].lanes.len(), 2, "Esc keeps the lane");
         // Positive control: the dialog is gone, Delete deletes again.
+        frame_keys(&mut app, &ctx, vec![key_up(egui::Key::Escape, Default::default())]);
         app.select_one((0, 1, 0));
         frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::Delete, Default::default())]);
-        assert_eq!(n_clips(&app), clips_before - 1, "Delete works again once the dialog closes");
+        assert_eq!(n_clips(&app), clips_before - 1, "Delete works again once the dialog closes: status={} sel={:?}", app.status, app.sel_clips);
+    }
+
+    #[test]
+    fn v356_confirm_dialog_swallows_focused_roll_keys() {
+        // card t_e816e1c2 sibling path: the piano roll has its OWN key block
+        // (Delete / Space / Ctrl+A) that `handle_shortcuts`' early return does
+        // not cover — a focused roll must not delete notes or start a preview
+        // behind an open confirm either.
+        let (mut app, ctx) = v166_open_roll("v356rollkeys");
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0, note: 60, vel: 100, press: 0, start: 0, len: 240, bend: None,
+            });
+            r.sel_notes = vec![0];
+            r.focused = true;
+        }
+        v170_lane_with_clip(&mut app);
+        app.request_lane_removal(0);
+        assert!(app.pending_confirm.is_some(), "dialog open");
+        for key in [egui::Key::Delete, egui::Key::Backspace, egui::Key::Space] {
+            frame_keys(&mut app, &ctx, vec![key_ev(key, Default::default())]);
+            frame_keys(&mut app, &ctx, vec![key_up(key, Default::default())]);
+            let r = app.piano_roll.as_ref().unwrap();
+            assert_eq!(r.pat.notes.len(), 1, "{key:?} must not delete the note behind the dialog");
+            assert!(!app.preview_running(), "{key:?} must not start a preview behind the dialog");
+        }
+        // Positive control: dialog answered, the focused roll owns Delete again.
+        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::Escape, Default::default())]);
+        frame_keys(&mut app, &ctx, vec![key_up(egui::Key::Escape, Default::default())]);
+        assert!(app.pending_confirm.is_none(), "Esc cancels");
+        app.piano_roll.as_mut().unwrap().focused = true;
+        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::Delete, Default::default())]);
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().pat.notes.len(),
+            0,
+            "roll Delete works again once the dialog closes: {}",
+            app.status
+        );
     }
 
     #[test]
