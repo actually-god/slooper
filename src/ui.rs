@@ -99,6 +99,7 @@ pub(crate) mod mcp_bindings;
 /// in no binary. NO `#[cfg(test)]` attr HERE — a top-level `\n#[cfg(test)]`
 /// line ahead of the tests seam truncates the seam tests' `code_lines()`
 /// view of this file's production region (v173 CI lesson).
+mod cable_drag;
 mod coverage_audit;
 mod design_audit;
 
@@ -2667,6 +2668,11 @@ pub struct App {
     /// v204 (MIX-SC-2): per-slot Shift-run anchor for the per-instance SC
     /// popup: `(track, slot, source)`. View state, never persisted.
     sc_slot_anchor: Option<(usize, usize, usize)>,
+    /// v387 (card t_b470fb82): the patch-cable drag in flight and the
+    /// Route/Sidechain chooser its drop opened. View state, never
+    /// persisted; both stay None unless a theme draws jack plates.
+    cable_drag: Option<cable_drag::Drag>,
+    cable_choose: Option<cable_drag::Choose>,
     /// v97 (sc-4): sidechain RECEIVE level per route, target-major index
     /// `t * MAX_LOOPS + s` (linear amplitude). Mirrors the engine `sc_recv`
     /// atomics; only non-unity entries persist (sparse config save).
@@ -3954,6 +3960,8 @@ impl App {
             route_anchor: None,
             sc_anchor: None,
             sc_slot_anchor: None,
+            cable_drag: None,
+            cable_choose: None,
             sc_recv_gain,
             sel_sent: usize::MAX,
             levels_dirty: false,
@@ -26864,6 +26872,8 @@ impl App {
         // per frame, so a surface that is not painted leaves NOTHING
         // behind and its anchors drop (the hidden-surface rule, § 11.6).
         self.mix_geom = MixGeom::default();
+        // v387: a cable drag / chooser whose mixer stopped painting dies.
+        cable_drag::cable_drag_stale_guard(self, ui.ctx());
         // v249 (card t_0ebc1af5): paint-pass reset of the meter-pump
         // visibility flag — surfaces that need the expensive pump
         // re-arm it as they paint (master_out_body).
@@ -36665,6 +36675,8 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     // Absolute-layout pass: nothing advanced the flow cursor, so claim
     // the full area (pointer hit-testing + the wheel handler agree).
     let _ = ui.allocate_exact_size(base.size(), Sense::hover());
+    // v387: the cable-drag zones allocate LAST (they win the hit-test).
+    cable_drag::cable_drag_pass(ui, app, true);
 }
 
 /// One channel column of the mix page. All rows FIXED size and
@@ -37350,6 +37362,8 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         y += th + TRACK_SEP_HIT;
     }
     let _ = ui.allocate_exact_size(base.size(), Sense::hover());
+    // v387: the cable-drag zones allocate LAST (they win the hit-test).
+    cable_drag::cable_drag_pass(ui, app, false);
         },
     );
     // v277 (card t_e780ec9c): the link toggle's body scope is GONE — the
@@ -37642,38 +37656,52 @@ fn route_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if d == t {
             continue; // a track never routes to itself (§ 6.1)
         }
-        let on = app.trk_route[t] & (1u128 << d) != 0;
-        let cyc = route_closes_cycle(app, t, d);
-        let hover = if cyc {
-            format!(
-                "disabled: would create a cycle with track {} \u{b7} \
-                 track {} already feeds this one (directly or through \
-                 another bus)",
-                d + 1,
-                d + 1
-            )
-        } else if on {
-            format!(
-                "destination: Track {} \u{b7} currently ON \u{b7} click \
-                 toggles \u{b7} Shift+click turns a run on",
-                d + 1
-            )
-        } else {
-            format!(
-                "destination: Track {} \u{b7} click toggles \u{b7} \
-                 Shift+click turns a run on",
-                d + 1
-            )
-        };
-        let inner = ui.add_enabled_ui(!cyc, |ui| {
-            ui.selectable_label(on, format!("Track {}", d + 1))
-                .on_hover_text(hover)
-                .clicked()
-        });
-        if inner.inner {
-            let sh = ui.input(|i| i.modifiers.shift);
-            app.route_apply_toggle(t, (d + 1) as u8, sh);
-        }
+        route_track_row(ui, app, t, d, &format!("Track {}", d + 1));
+    }
+}
+
+/// v387 (card t_b470fb82, law 6): the ONE destination row — shared by the
+/// Route popup (`route_items`) and the cable-drag chooser, so the cycle
+/// refusal, hover copy, Shift-run and echo can never drift. Returns true
+/// when the click was accepted (the chooser closes on a pick).
+fn route_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, d: usize, label: &str) -> bool {
+    if t >= MAX_LOOPS || d >= MAX_LOOPS || d == t {
+        return false; // a track never routes to itself (§ 6.1)
+    }
+    let on = app.trk_route[t] & (1u128 << d) != 0;
+    let cyc = route_closes_cycle(app, t, d);
+    let hover = if cyc {
+        format!(
+            "disabled: would create a cycle with track {} \u{b7} \
+             track {} already feeds this one (directly or through \
+             another bus)",
+            d + 1,
+            d + 1
+        )
+    } else if on {
+        format!(
+            "destination: Track {} \u{b7} currently ON \u{b7} click \
+             toggles \u{b7} Shift+click turns a run on",
+            d + 1
+        )
+    } else {
+        format!(
+            "destination: Track {} \u{b7} click toggles \u{b7} \
+             Shift+click turns a run on",
+            d + 1
+        )
+    };
+    let inner = ui.add_enabled_ui(!cyc, |ui| {
+        ui.selectable_label(on, label.to_string())
+            .on_hover_text(hover)
+            .clicked()
+    });
+    if inner.inner {
+        let sh = ui.input(|i| i.modifiers.shift);
+        app.route_apply_toggle(t, (d + 1) as u8, sh);
+        true
+    } else {
+        false
     }
 }
 
@@ -37814,74 +37842,7 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if s == t {
             continue; // a track cannot key itself
         }
-        let on = m & (1u128 << s) != 0;
-        let hover = if on {
-            format!(
-                "sidechain: T{} keys T{} \u{b7} click to remove the route",
-                s + 1,
-                t + 1
-            )
-        } else {
-            format!(
-                "click to route T{}'s audio as a sidechain key for T{}",
-                s + 1,
-                t + 1
-            )
-        };
-        let mut r = None;
-        ui.horizontal(|ui| {
-            let resp = ui
-                .add_sized([86.0, 18.0], egui::Button::selectable(on, format!("Track {}", s + 1)))
-                .on_hover_text(hover);
-            if resp.clicked() {
-                let sh = ui.input(|i| i.modifiers.shift);
-                r = Some(sh);
-            }
-            // v97 (sc-4): a routed source carries a per-send RECEIVE slider
-            // — this chain's mix of the incoming key (multiple sources sum).
-            // Independent of the sender's own volume/gain (v95 tap law).
-            if on {
-                let gi = t * MAX_LOOPS + s;
-                let mut g = app.sc_recv_gain[gi];
-                let sresp = ui
-                    .push_id(("screcv", t, s), |ui| {
-                        ui.add_sized(
-                            [96.0, 20.0],
-                            egui::Slider::new(&mut g, 0.0..=2.0)
-                                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(format!(
-                        "level of track {}'s key in this chain's sidechain row \u{2014} {:.0} %\ndrag or use arrow keys; independent of the sender's own fader",
-                        s + 1,
-                        g * 100.0
-                    ));
-                let mut echo_now = false;
-                if sresp.changed() {
-                    app.sc_recv_gain[gi] = g;
-                    app.backend.engine.set_sc_recv_gain(t, s, g);
-                    app.fx_save_pending = true;
-                    // A keyboard step echoes live; a mouse drag waits for
-                    // release so the status line doesn't spam mid-drag.
-                    echo_now = !sresp.dragged();
-                }
-                if sresp.drag_stopped() {
-                    echo_now = true;
-                }
-                if echo_now {
-                    app.status = format!(
-                        "sidechain send T{} into T{}: {:.0} %",
-                        s + 1,
-                        t + 1,
-                        g * 100.0
-                    );
-                }
-            }
-        });
-        if let Some(sh) = r {
-            app.sc_apply_toggle(t, s, sh);
-        }
+        sc_track_row(ui, app, t, s, &format!("Track {}", s + 1), 86.0);
     }
     if m != 0 {
         ui.separator();
@@ -37907,6 +37868,87 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
             ui.label(RichText::new(format!("keyed by {}", names.join(", "))).weak().small());
         });
     }
+}
+
+
+/// v387 (card t_b470fb82, law 6): the ONE track-level key row (receiver
+/// `t` listens to source `s`) — shared by the SC popup (`sc_items`) and the
+/// cable-drag chooser. `w` = the label button's width. Returns true when a
+/// click was applied.
+fn sc_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, s: usize, label: &str, w: f32) -> bool {
+    if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
+        return false; // a track cannot key itself
+    }
+    let on = app.sc_send[t] & (1u128 << s) != 0;
+    let hover = if on {
+        format!(
+            "sidechain: T{} keys T{} \u{b7} click to remove the route",
+            s + 1,
+            t + 1
+        )
+    } else {
+        format!(
+            "click to route T{}'s audio as a sidechain key for T{}",
+            s + 1,
+            t + 1
+        )
+    };
+    let mut r = None;
+    ui.horizontal(|ui| {
+        let resp = ui
+            .add_sized([w, 18.0], egui::Button::selectable(on, label.to_string()))
+            .on_hover_text(hover);
+        if resp.clicked() {
+            let sh = ui.input(|i| i.modifiers.shift);
+            r = Some(sh);
+        }
+        // v97 (sc-4): a routed source carries a per-send RECEIVE slider
+        // — this chain's mix of the incoming key (multiple sources sum).
+        // Independent of the sender's own volume/gain (v95 tap law).
+        if on {
+            let gi = t * MAX_LOOPS + s;
+            let mut g = app.sc_recv_gain[gi];
+            let sresp = ui
+                .push_id(("screcv", t, s), |ui| {
+                    ui.add_sized(
+                        [96.0, 20.0],
+                        egui::Slider::new(&mut g, 0.0..=2.0)
+                            .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+                    )
+                })
+                .inner
+                .on_hover_text(format!(
+                    "level of track {}'s key in this chain's sidechain row \u{2014} {:.0} %\ndrag or use arrow keys; independent of the sender's own fader",
+                    s + 1,
+                    g * 100.0
+                ));
+            let mut echo_now = false;
+            if sresp.changed() {
+                app.sc_recv_gain[gi] = g;
+                app.backend.engine.set_sc_recv_gain(t, s, g);
+                app.fx_save_pending = true;
+                // A keyboard step echoes live; a mouse drag waits for
+                // release so the status line doesn't spam mid-drag.
+                echo_now = !sresp.dragged();
+            }
+            if sresp.drag_stopped() {
+                echo_now = true;
+            }
+            if echo_now {
+                app.status = format!(
+                    "sidechain send T{} into T{}: {:.0} %",
+                    s + 1,
+                    t + 1,
+                    g * 100.0
+                );
+            }
+        }
+    });
+    if let Some(sh) = r {
+        app.sc_apply_toggle(t, s, sh);
+        return true;
+    }
+    false
 }
 
 /// v204: the popup wrapper (mirrors `route_popup` — CloseOnClickOutside so
@@ -37969,26 +38011,7 @@ fn sc_slot_items(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize) {
         if s == t {
             continue; // a track cannot key itself
         }
-        let on = cur & (1u128 << s) != 0;
-        let hover = if on {
-            format!(
-                "sidechain listen: Track {} \u{b7} currently ON \u{b7} click toggles",
-                s + 1
-            )
-        } else {
-            format!(
-                "sidechain listen: Track {} \u{b7} click toggles \u{b7} Shift+click turns a run on",
-                s + 1
-            )
-        };
-        if ui
-            .selectable_label(on, format!("Track {}", s + 1))
-            .on_hover_text(hover)
-            .clicked()
-        {
-            let sh = ui.input(|i| i.modifiers.shift);
-            app.sc_slot_apply_toggle(t, k, s, sh);
-        }
+        sc_slot_row(ui, app, t, k, s, &format!("Track {}", s + 1));
     }
     if cur != 0 {
         ui.separator();
@@ -38004,6 +38027,42 @@ fn sc_slot_items(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize) {
             ui.close(); // v47 self-close (see the `none` button)
         }
     }
+}
+
+/// v387 (card t_b470fb82, law 6): the ONE per-effect key row (slot `k` of
+/// track `t` listens to source track `s`) — shared by the per-slot SC
+/// popup (`sc_slot_items`) and the cable-drag chooser. Returns true when a
+/// click was applied.
+fn sc_slot_row(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize, s: usize, label: &str) -> bool {
+    if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
+        return false; // a track cannot key itself
+    }
+    let cur = match app.fx_rows.get(t).and_then(|v| v.get(k)) {
+        Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
+        _ => return false,
+    };
+    let on = cur & (1u128 << s) != 0;
+    let hover = if on {
+        format!(
+            "sidechain listen: Track {} \u{b7} currently ON \u{b7} click toggles",
+            s + 1
+        )
+    } else {
+        format!(
+            "sidechain listen: Track {} \u{b7} click toggles \u{b7} Shift+click turns a run on",
+            s + 1
+        )
+    };
+    if ui
+        .selectable_label(on, label.to_string())
+        .on_hover_text(hover)
+        .clicked()
+    {
+        let sh = ui.input(|i| i.modifiers.shift);
+        app.sc_slot_apply_toggle(t, k, s, sh);
+        return true;
+    }
+    false
 }
 
 /// v204: the per-slot popup wrapper (same close behavior as `sc_popup`).
@@ -43092,6 +43151,18 @@ fn chain_row_ident(ui: &egui::Ui, resp: &egui::Response, row: &ChainRow, label: 
     format!("{label}\n{path}\n")
 }
 
+/// v387 (card t_b470fb82, law 6): the ONE "this chain row can HEAR a
+/// sidechain key" predicate — the chain window's per-slot SC button and
+/// the cable-drag chooser's per-effect list both read it, so a deaf slot
+/// is never advertised by either (v80 honesty doctrine: scripted slots
+/// with the ABI-v2 sidechain flag only; plugin rows have no SC bus yet).
+fn fx_row_sc_capable(app: &App, row: &ChainRow) -> bool {
+    match row {
+        ChainRow::Script { stem, .. } => app.fx_registry.desc(stem).is_some_and(|d| d.sidechain),
+        ChainRow::Vst { .. } => false,
+    }
+}
+
 /// v35 R5: MIXER CHAIN body — ONE body shared by the floating window and
 /// the docked panel, so the two can never drift apart.
 fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
@@ -43225,16 +43296,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                     // its slots hear silence, so the picker never shows
                     // (v80 honesty doctrine: no live-looking control on
                     // a deaf slot).
-                    let sc_cap = if loop_i == FX_MASTER {
-                        false
-                    } else {
-                        match row {
-                            ChainRow::Script { stem, .. } => {
-                                loaded && app.fx_registry.desc(stem).is_some_and(|d| d.sidechain)
-                            }
-                            ChainRow::Vst { .. } => false,
-                        }
-                    };
+                    let sc_cap = loop_i != FX_MASTER && loaded && fx_row_sc_capable(app, row);
                     if sc_cap {
                         let cur = match row {
                             ChainRow::Script { sc_srcs, .. } => *sc_srcs,
@@ -91479,7 +91541,7 @@ mod tests {
     fn v174_surface_hover_source_scan() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        const REGIONS: [&str; 16] = [
+        const REGIONS: [&str; 18] = [
             "fn mixer_strip(",
             "fn mix_column(",
             "fn level_row(",
@@ -91491,6 +91553,9 @@ mod tests {
             "fn route_row_in(",
             "fn route_popup(",
             "fn route_items(",
+            // v387: the shared per-row renderers (route popup + cable chooser).
+            "fn route_track_row(",
+            "fn sc_track_row(",
             "fn track_head_menu(",
             "fn track_color_submenu(",
             "fn master_out_body(",
@@ -91658,7 +91723,7 @@ mod tests {
     fn v174_surface_kit_only_scan() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        const REGIONS: [&str; 16] = [
+        const REGIONS: [&str; 18] = [
             "fn mixer_strip(",
             "fn mix_column(",
             "fn mixer_body(",
@@ -91671,6 +91736,9 @@ mod tests {
             "fn route_row_in(",
             "fn route_popup(",
             "fn route_items(",
+            // v387: the shared per-row renderers (route popup + cable chooser).
+            "fn route_track_row(",
+            "fn sc_track_row(",
             "fn master_out_body(",
             "fn spec_trace_row(",
             "fn lufs_row(",
@@ -95759,7 +95827,10 @@ mod tests {
         // audit already forces the attachment on every item):
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        let rp = v86_fn_region(prod, "fn route_items(");
+        // v387: the per-destination row (cycle refusal + hover copy) moved
+        // into the shared `route_track_row` — the ONE renderer for the Route
+        // popup AND the cable-drag chooser (law 6); the contract is unchanged.
+        let rp = v86_fn_region(prod, "fn route_track_row(");
         assert!(
             rp.contains("would create a cycle with track {}"),
             "the disabled entry must explain itself (§ 6.2 tooltip law)"
@@ -114778,5 +114849,315 @@ mod tests {
         let src = include_str!("ui.rs");
         let prod = &src[..src.find(concat!("#[cfg(", "test)]\n", "mod tests")).unwrap_or(src.len())];
         assert!(prod.contains(concat!("Z+drag in the velocity lane ", "= curve")), "roll hint string");
+    }
+
+    // ---- v387 (card t_b470fb82): cable drag-patch pins ----
+
+    /// One full press-drag-release gesture, frame by frame. `release=false`
+    /// leaves the button held (mid-drag observation).
+    fn drag(app: &mut App, ctx: &egui::Context, from: egui::Pos2, to: egui::Pos2, release: bool) {
+        frame(app, ctx, vec![moved(from)]);
+        frame(app, ctx, vec![btn(from, egui::PointerButton::Primary, true)]);
+        let mid = from + (to - from) * 0.5;
+        frame(app, ctx, vec![moved(mid)]);
+        frame(app, ctx, vec![moved(to)]);
+        frame(app, ctx, vec![moved(to)]);
+        if release {
+            frame(app, ctx, vec![btn(to, egui::PointerButton::Primary, false)]);
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// (OUT-half center, IN-half center) of track `t`'s plate.
+    fn halves(app: &App, columns: bool, t: usize) -> (egui::Pos2, egui::Pos2) {
+        let r = if columns { app.mix_geom.column_jack[t] } else { app.mix_geom.strip_jack[t] };
+        let (o, i) = super::cable_drag::plate_halves_for_pins(r, columns);
+        (o.center(), i.center())
+    }
+
+    fn rig(tag: &str, columns: bool) -> (App, egui::Context) {
+        let (mut app, ctx) = v358_rig(tag, columns);
+        // a clean routing slate: the rig seeds one sc + one route
+        app.set_sc_send_mask(1, 0);
+        app.set_track_route(2, 0, true);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        app.status.clear();
+        (app, ctx)
+    }
+
+    fn vis(app: &App, columns: bool) -> Vec<usize> {
+        let v = app.mix_geom.mixer_view;
+        let j = if columns { &app.mix_geom.column_jack } else { &app.mix_geom.strip_jack };
+        (0..app.n_tracks.min(j.len())).filter(|&t| v.contains(j[t].center())).collect()
+    }
+
+    fn done() {
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    #[test]
+    fn v387_drag_out_to_other_track_creates_a_route() {
+        for columns in [false, true] {
+            let (mut app, ctx) = rig(if columns { "v387rc" } else { "v387rs" }, columns);
+            let v = vis(&app, columns);
+            assert!(v.len() >= 2, "two visible plates: {v:?}");
+            let (a, b) = (v[0], v[1]);
+            let (out_a, _) = halves(&app, columns, a);
+            let (_, in_b) = halves(&app, columns, b);
+            drag(&mut app, &ctx, out_a, in_b, true);
+            assert!(app.cable_choose.is_some(), "columns={columns}: the drop opened the chooser");
+            assert_eq!(app.trk_route[a], 0, "nothing is written by the drop alone");
+            for _ in 0..2 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let it = galley_at_last(&mut app, &ctx, "Route (audio)").expect("chooser lists Route");
+            click_pt(&mut app, &ctx, it.center());
+            assert_eq!(app.trk_route[a], 1u128 << b, "columns={columns}: sender {a} routes to {b}");
+            assert_eq!(app.status, format!("route {} > track {} on", a + 1, b + 1), "ONE echo from the seam");
+            assert!(app.fx_save_pending, "the edit is persisted like a popup edit");
+            assert!(app.cable_choose.is_none(), "a pick closes the chooser");
+            done();
+        }
+    }
+
+    #[test]
+    fn v387_drag_creates_a_track_sidechain() {
+        let (mut app, ctx) = rig("v387sc", false);
+        let v = vis(&app, false);
+        let (a, b) = (v[0], v[1]);
+        // drag from a's OUT onto b's body: a is the SENDER, b the receiver
+        let (out_a, _) = halves(&app, false, a);
+        let body_b = app.mix_geom.strip[b].center();
+        drag(&mut app, &ctx, out_a, body_b, true);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let it = galley_at_last(&mut app, &ctx, "whole track").expect("chooser lists whole track");
+        click_pt(&mut app, &ctx, it.center());
+        assert_eq!(app.sc_send[b], 1u128 << a, "receiver {b} is keyed by sender {a}");
+        assert_eq!(app.trk_route[a], 0, "routing untouched (a sidechain is not a route)");
+        assert_eq!(app.status, format!("sidechain: T{} now keys T{}", a + 1, b + 1));
+        done();
+    }
+
+    #[test]
+    fn v387_drag_plus_effect_pick_sets_exactly_that_slot_mask() {
+        let (mut app, ctx) = rig("v387slot", false);
+        let v = vis(&app, false);
+        let (a, b) = (v[0], v[1]);
+        for stem in ["sidechain_comp", "overdrive", "compressor"] {
+            app.fx_rows[b].push(ChainRow::Script {
+                stem: stem.to_string(),
+                params: Vec::new(),
+                bypass: false,
+                sc_srcs: 0,
+            });
+        }
+        app.rebuild_fx(b);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (out_a, _) = halves(&app, false, a);
+        let (_, in_b) = halves(&app, false, b);
+        drag(&mut app, &ctx, out_a, in_b, true);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // the deaf slot (overdrive) is never offered; both capable ones are
+        assert!(galley_at_last(&mut app, &ctx, "effect 2 \u{b7} Overdrive").is_none(), "deaf slot hidden");
+        let it = galley_at_last(&mut app, &ctx, "effect 3").expect("the capable slot 3 is offered");
+        click_pt(&mut app, &ctx, it.center());
+        let masks: Vec<u128> = app.fx_rows[b]
+            .iter()
+            .map(|r| match r {
+                ChainRow::Script { sc_srcs, .. } => *sc_srcs,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(masks, vec![0, 0, 1u128 << a], "exactly slot 3 listens to the sender");
+        assert_eq!(app.sc_send[b], 0, "the track-level key row is untouched");
+        assert!(app.status.starts_with("sc \""), "per-effect echo from the seam: {}", app.status);
+        done();
+    }
+
+    #[test]
+    fn v387_both_drag_directions_normalize_identically() {
+        let mut got = Vec::new();
+        for from_out in [true, false] {
+            let (mut app, ctx) = rig(if from_out { "v387da" } else { "v387db" }, false);
+            let v = vis(&app, false);
+            let (a, b) = (v[0], v[1]);
+            // OUT-press on a -> drop on b   == IN-press on b -> drop on a
+            let (press_t, drop_t) = if from_out { (a, b) } else { (b, a) };
+            let (o, i) = halves(&app, false, press_t);
+            let from = if from_out { o } else { i };
+            let to = app.mix_geom.strip[drop_t].center();
+            drag(&mut app, &ctx, from, to, true);
+            let c = app.cable_choose.expect("chooser open");
+            assert_eq!((c.snd, c.rcv), (a, b), "from_out={from_out}: sender a={a}, receiver b={b}");
+            for _ in 0..2 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let it = galley_at_last(&mut app, &ctx, "Route (audio)").unwrap();
+            click_pt(&mut app, &ctx, it.center());
+            got.push((app.trk_route[a], app.trk_route[b], app.status.clone()));
+            done();
+        }
+        assert_eq!(got[0], got[1], "both directions write the identical edge");
+        assert_ne!(got[0].0, 0);
+    }
+
+    #[test]
+    fn v387_self_drop_empty_drop_and_esc_are_clean_no_ops() {
+        let (mut app, ctx) = rig("v387cancel", false);
+        let v = vis(&app, false);
+        let (a, b) = (v[0], v[1]);
+        let snap = |app: &App| (app.sc_send, app.trk_route, app.trk_route_master);
+        let s0 = snap(&app);
+        let (out_a, _) = halves(&app, false, a);
+        // (1) drop on its OWN strip
+        let own = app.mix_geom.strip[a].center();
+        // mid-drag over its OWN strip the status must NOT promise a drop
+        drag(&mut app, &ctx, out_a, own, false);
+        assert!(
+            !app.status.contains("release to choose"),
+            "own track is not a valid target: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![btn(own, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.cable_drag.is_none() && app.cable_choose.is_none(), "self-drop leaves nothing");
+        // (2) drop on empty space (outside the mixer viewport)
+        drag(&mut app, &ctx, out_a, egui::pos2(5.0, 5.0), true);
+        assert!(app.cable_drag.is_none() && app.cable_choose.is_none(), "empty drop leaves nothing");
+        // (3) Esc mid-drag
+        let (_, in_b) = halves(&app, false, b);
+        drag(&mut app, &ctx, out_a, in_b, false);
+        assert!(app.cable_drag.is_some(), "the drag is live");
+        frame(&mut app, &ctx, vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        assert!(app.cable_drag.is_none(), "Esc kills the rubber band");
+        frame(&mut app, &ctx, vec![btn(in_b, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.cable_choose.is_none(), "a release after Esc opens nothing");
+        assert_eq!(snap(&app), s0, "no routing state moved on any cancel path");
+        // (4) chooser dismissed by Esc = no change either
+        drag(&mut app, &ctx, out_a, in_b, true);
+        assert!(app.cable_choose.is_some());
+        frame(&mut app, &ctx, vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.cable_choose.is_none(), "Esc closes the chooser");
+        assert_eq!(snap(&app), s0, "still nothing moved");
+        done();
+    }
+
+    #[test]
+    fn v387_existing_edge_shows_checked_and_removes_from_the_chooser() {
+        let (mut app, ctx) = rig("v387rm", false);
+        let v = vis(&app, false);
+        let (a, b) = (v[0], v[1]);
+        app.set_track_route(a, 1u128 << b, false);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (out_a, _) = halves(&app, false, a);
+        let (_, in_b) = halves(&app, false, b);
+        drag(&mut app, &ctx, out_a, in_b, true);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let it = galley_at_last(&mut app, &ctx, "Route (audio)").expect("row");
+        click_pt(&mut app, &ctx, it.center());
+        assert_eq!(app.trk_route[a], 0, "clicking the checked row removes the edge");
+        assert_eq!(app.status, format!("route {} > track {} off", a + 1, b + 1));
+        done();
+    }
+
+    #[test]
+    fn v387_gesture_exists_only_where_jack_plates_are_drawn() {
+        let (mut app, ctx) = rig("v387bi", false);
+        let v = vis(&app, false);
+        let (a, b) = (v[0], v[1]);
+        let (out_a, _) = halves(&app, false, a);
+        let (_, in_b) = halves(&app, false, b);
+        app.ui_theme = "built-in".to_string();
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        drag(&mut app, &ctx, out_a, in_b, true);
+        assert!(app.cable_drag.is_none() && app.cable_choose.is_none(), "built-in: no gesture, no state");
+        assert!(!crate::theme::active_overlay().is_some_and(|d| d.draws_jacks()));
+        app.ui_theme = "analog".to_string();
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(crate::theme::active_overlay().is_some_and(|d| d.draws_jacks()), "analog draws plates");
+        done();
+    }
+
+    #[test]
+    fn v387_rubber_band_paints_while_dragging_and_dies_after() {
+        let (mut app, ctx) = rig("v387band", false);
+        let v = vis(&app, false);
+        let (a, b) = (v[0], v[1]);
+        let (out_a, _) = halves(&app, false, a);
+        let (_, in_b) = halves(&app, false, b);
+        drag(&mut app, &ctx, out_a, in_b, false);
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let band = |o: &egui::FullOutput| {
+            o.shapes.iter().filter(|cs| cs.shape.visual_bounding_rect().is_finite()
+                && matches!(&cs.shape, egui::epaint::Shape::Path(p) if p.stroke.width >= 3.4 && p.stroke.width <= 3.6
+                    && p.stroke.color == egui::epaint::ColorMode::Solid(crate::kit::active_palette().accent))).count()
+        };
+        assert!(band(&out) >= 1, "the rubber band paints in the kit accent while dragging");
+        assert!(app.status.contains("release to choose Route or Sidechain"), "status names the drop: {}", app.status);
+        frame(&mut app, &ctx, vec![btn(in_b, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert_eq!(band(&out), 0, "no stale band after the gesture ends");
+        done();
+    }
+
+    /// Source legs: the overlay engine allocates no widget (the retargeted
+    /// v358 contract), the chooser reuses the shared rows, and every write
+    /// goes through the existing seams.
+    #[test]
+    fn v387_source_seams_and_doc_overruling() {
+        let ov = include_str!("theme/overlay.rs");
+        let prod = &ov[..ov.find(concat!("#[cfg(", "test)]")).unwrap_or(ov.len())];
+        for needle in [concat!("ui.", "interact("), concat!("Sense", "::click"), concat!("Sense", "::drag")] {
+            assert!(!prod.contains(needle), "overlay engine stays input-free: {needle}");
+        }
+        let cd = include_str!("ui/cable_drag.rs");
+        let cdp = &cd[..cd.find(concat!("#[cfg(", "test)]")).unwrap_or(cd.len())];
+        for needle in ["route_track_row(", "sc_track_row(", "sc_slot_row(", "fx_row_sc_capable("] {
+            assert!(cdp.contains(needle), "chooser reuses the shared renderer {needle}");
+        }
+        for needle in [concat!("set_track_", "route("), concat!("set_sc_send_", "mask("), concat!("set_slot_sc_", "src(")] {
+            assert!(!cdp.contains(needle), "no second write path in the gesture module: {needle}");
+        }
+        let doc = include_str!("../docs/themes/analog.md");
+        assert!(doc.contains("2026-12-13") && doc.contains("OVERRULES"), "analog.md records the overruling");
+        let des = include_str!("../docs/THEMING-DESIGN.md");
+        assert!(des.contains("v387 amendment (2026-12-13"), "THEMING-DESIGN § 11.13 records the overruling");
     }
 }

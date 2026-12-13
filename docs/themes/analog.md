@@ -56,12 +56,25 @@ Every routing edge the mixer holds is drawn as a sagging patch wire between
 two **jack plates** (one per track: OUT jack + IN jack). The cables are a
 **VIEW over the real routing table** (sidechain sends, per-effect SC picks,
 track→track routes — `docs/MIXER-ROUTING.md` / `docs/SIDECHAIN.md`); they
-never create, change or hide a route. **Interactivity: NONE** — the T4 design
-(§ 11.2) ships overlays non-interactive and defers the `on: { click }`
-contract, so cables are decoration: the **Route** and **SC** buttons/popups
-stay the one edit path. (A cable never intercepts a click: the layer paints
-through a layer painter that allocates no widget; pinned by
-`v358_cables_never_intercept_input`.)
+never create, change or hide a route on their own. **Interactivity (amended
+v387, 2026-12-13 — the user's request OVERRULES the v358 "NONE" decision):**
+the cable *layer* is still decoration — the T4 design (§ 11.2) still ships
+overlays non-interactive, the theme engine still has no `on: { click }`, and
+the layer paints through a layer painter that allocates no widget (pinned by
+`v358_cables_never_intercept_input_and_yield_to_popups`, retargeted by
+v387). The *gesture* lives in the App, not in the theme engine: while a
+theme that draws jack plates is active, the user **drags a patch cable
+between track jacks** — press a jack plate (OUT or IN), drag to another
+track (its jack plate, strip or column body is the target), and a chooser
+opens at the drop point offering **Route** (audio) or **Sidechain** (the
+whole track, or each sidechain-capable effect on the target track). The
+sender is always the OUT side, the receiver the IN side, whichever way the
+cable was dragged. Seam: App-side `ui.interact` zones over the RECORDED
+jack-plate rects (`MixGeom::strip_jack` / `column_jack`), the rubber band
+painted on a Foreground layer painter; every write rides the existing
+Route / SC seams (`route_apply_toggle`, `sc_apply_toggle`,
+`sc_slot_apply_toggle`) so the popups and the drag can never drift. The
+normalled track→master route stays on the Route popup. Pins: `v387_*`.
 
 | what | how it reads |
 | --- | --- |
@@ -165,4 +178,5 @@ future opt-in `on: { click }` card, by decision not capability).
 | strip-slider tick scales | the dock-strip's level sliders carry no recorded anchor rects (the registry records the mix-page faders); cap + rail land via the skin, ticks need a registry extension | a future `mixer.strip_fader`-family anchor |
 | PNG textures (brushed metal, wood grain images) for the BUNDLED theme | assets load from the DISK theme folder only (design § 11.5); the bundled theme ships vector primitives per the § 11.1 sufficiency verdict | copy the theme to your own id + add a `themes/<your-id>/` PNG folder |
 | skinned-control hover FILL | the chrome covers the base hover fill (v331 skin-schema contract); tooltip, cursor and value feedback all stay | an additive hover-variant chrome key |
-| animated cables / rotary drag / dragging a plug | the grammar has no time (static sag per edge); rotary drag and plug drags are new gesture classes (design § 11.2 deferred interactive contract, § 11.4 knob decision) | future cards, by decision not capability |
+| animated cables / rotary drag | the grammar has no time (static sag per edge); rotary drag is a new gesture class (design § 11.4 knob decision) | future cards, by decision not capability |
+| dragging a plug | SHIPPED v387 (App-side, see § Patch cables — Interactivity) | - |
