@@ -8,6 +8,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **A theme file that trips a bug in the theme resolver no longer aborts the app.**
+  The resolver's panic guard was unreachable in the shipped build (the process
+  panic hook aborted first); it now stands down for the guard, so a hostile or
+  malformed theme degrades to the built-in look with a stated error.
 - **Pressing a tab or header control no longer flashes the dock ghost.**
   A header press is now a pending tap: the blue dock preview appears only
   once the pointer travels a few pixels or the press is held briefly.

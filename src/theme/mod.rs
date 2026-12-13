@@ -498,6 +498,9 @@ fn stamp_of(path: &Path) -> (u64, u64) {
 /// Resolve one theme file's bytes. PURE + total: any failure is a `Diag`; a
 /// panic inside becomes one `Diag` too (design failure row 12).
 pub fn resolve(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>> {
+    // v379: main's panic hook aborts at panic START, before unwinding — the
+    // depth marker makes it stand down so the catch below is reachable.
+    let _depth = GuardDepth::enter();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resolve_inner(file, id, src)));
     match caught {
         Ok(r) => r,
@@ -506,6 +509,37 @@ pub fn resolve(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>> {
             Err(vec![Diag::err(file, jsonc::Pos { line: 1, col: 1 }, "internal error resolving theme")])
         }
     }
+}
+
+thread_local! {
+    /// v355/v379: how many theme `catch_unwind` guards (the overlay paint
+    /// pass, row 22; the resolver, row 12) this thread is inside.
+    static GUARD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII depth marker for a guarded theme pass — decremented on drop, so the
+/// unwind path balances.
+pub(crate) struct GuardDepth;
+
+impl GuardDepth {
+    pub(crate) fn enter() -> Self {
+        GUARD_DEPTH.with(|d| d.set(d.get() + 1));
+        GuardDepth
+    }
+}
+
+impl Drop for GuardDepth {
+    fn drop(&mut self) {
+        GUARD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// True while THIS thread is inside a guarded theme pass (resolver or
+/// overlay paint). The process panic hook (main.rs) stands down — prints,
+/// but does not abort — exactly then, so the unwind reaches the
+/// `catch_unwind`; every other panic keeps the v42 print-and-abort contract.
+pub fn guarded() -> bool {
+    GUARD_DEPTH.with(|d| d.get() > 0)
 }
 
 /// Marker prefix: a cycle error is FATAL (design § 3.3 row 8).
