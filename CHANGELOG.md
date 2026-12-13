@@ -6,6 +6,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows installer shows the GPL-2.0 license page.** The setup wizard
+  now follows the MIT license page with the GPL-2.0 text covering the
+  bundled piano samples (TimGM6mb-derived), matching the notice + full
+  license text the deb, rpm and zip already carry.
+
 ### Changed
 
 - **Sidechain Compressor folded into Compressor.** The stock Compressor
