@@ -349,10 +349,19 @@ examples/       live dev probes run via `cargo run --example <name>`.
                   examples/mcp_tool_dump   live MCP table -> docs/MCP.md
                   examples/v165_bend_probe v165 bend-audibility audio arbiter
                   examples/v165_diag       v165 IMidiMapping param-route diag
+                  examples/latency_probe   v281 latency audit rig (two-client
+                                  impulse loopback; methodology of docs/LATENCY.md)
 tests/e2e.rs    end-to-end tests that drive a LIVE JACK server
 tests/packaging.sh  packaging regression test (needs a PKGBUILD; see below)
 assets/icon.png 256x256 app icon (artist-made — see the README
                 human header)
+assets/edo-fonts/24edo-standard/  v336 bundled 24-EDO notation pack:
+                pack.toml + OFL.txt + edo-accidentals.otf (Bravura subset,
+                renamed per OFL §3). Embedded in the binary (src/tune.rs
+                BUNDLED_*), boot-seeded into <data_dir>/edo-fonts (stamped =
+                ours, refreshed on content diff; unstamped = user's, never
+                touched) and bound to 24-EDO by default. Shipping it = packaging
+                obligation: OFL.txt must travel with the font.
 slooper.desktop  freedesktop menu entry
 docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 SIDECHAIN.md, SAMPLER-PITCH.md, MCP.md (human docs),
