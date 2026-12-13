@@ -3143,7 +3143,7 @@ impl Engine {
         for t in targets {
             let (pgl, pgr) = pan_gains(self.loop_pan(t));
             let pdown = (pgl + pgr) * F1S2;
-            let mut trk = match dry_hold.get_mut(t).and_then(|o| o.take()) {
+            let trk = match dry_hold.get_mut(t).and_then(|o| o.take()) {
                 Some(b) => b,
                 None => match track_dry(t) {
                     Some(b) => b,
@@ -3159,18 +3159,16 @@ impl Engine {
             };
             // One fresh full-chain pass over the whole span (fresh private
             // copies: the live chain is never advanced by an export).
-            run_chain_over(
+            any |= chain_fold_into(
                 &chains[t],
                 sr,
-                &mut trk,
+                trk,
                 &offline_sync(self, sr, 0),
                 &sc_vec,
                 &slot_sc_rows(t),
+                pdown,
+                &mut out,
             );
-            for (k, s) in trk.into_iter().enumerate() {
-                any = true;
-                out[k] += s * pdown;
-            }
         }
         } else {
             // ---- v186 (MIX-RT-1) routing mirror, v253 pre-chain law ------
@@ -3249,21 +3247,18 @@ impl Engine {
                     } else {
                         Vec::new()
                     };
-                    run_chain_over(
+                    // `c` is non-empty here (empty-continue above), so the
+                    // fold always reports contribution.
+                    any |= chain_fold_into(
                         &chains[t],
                         sr,
-                        &mut c,
+                        c,
                         &offline_sync(self, sr, 0),
                         &sc_vec,
                         &slot_sc_rows(t),
+                        pdown,
+                        &mut out,
                     );
-                    for x in c.iter_mut() {
-                        *x *= pdown;
-                    }
-                    for (o, x) in out.iter_mut().zip(c.iter()) {
-                        *o += *x;
-                    }
-                    any = true;
                 }
             }
             // Master-only tracks (never touched by a route): the historical
@@ -3282,7 +3277,7 @@ impl Engine {
                 }
                 let (pgl, pgr) = pan_gains(self.loop_pan(t));
                 let pdown = (pgl + pgr) * F1S2;
-                let mut trk = match dry_hold.get_mut(t).and_then(|o| o.take()) {
+                let trk = match dry_hold.get_mut(t).and_then(|o| o.take()) {
                     Some(b) => b,
                     None => match track_dry(t) {
                         Some(b) => b,
@@ -3294,18 +3289,16 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                run_chain_over(
+                any |= chain_fold_into(
                     &chains[t],
                     sr,
-                    &mut trk,
+                    trk,
                     &offline_sync(self, sr, 0),
                     &sc_vec,
                     &slot_sc_rows(t),
+                    pdown,
+                    &mut out,
                 );
-                for (k, s) in trk.into_iter().enumerate() {
-                    any = true;
-                    out[k] += s * pdown;
-                }
             }
         }
         // v272 (card t_caf1b643): the master channel processes the FULL
@@ -3474,17 +3467,16 @@ impl Engine {
                     trk[o] += v;
                 }
             }
-            run_chain_over(
+            chain_fold_into(
                 &chains[t],
                 sr,
-                &mut trk,
+                trk,
                 &offline_sync(self, sr, from as i64),
                 &[],
                 &[],
+                pdown,
+                &mut out,
             );
-            for (o, s) in trk.into_iter().enumerate() {
-                out[o] += s * pdown;
-            }
         }
         Some((from, out))
     }
@@ -4133,6 +4125,30 @@ fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
 /// (mid, mid) pair and the sidechain row `sc` (empty = no send routed).
 /// v48: ONE pass over the whole render span is the export-identity rule —
 /// the same chain the live bus runs continuously.
+/// v361 (REF-FIND t_af6231d4): SINGLE SOURCE for the export-leg tail every
+/// offline bounce shares — one fresh full-chain pass over the span, then
+/// the pan-fold `out[k] += s * pdown` (v186/v253 routing laws: the chain
+/// runs on the folding path only, pan applies once on the master path).
+/// Returns whether the track contributed (`trk` non-empty) so callers
+/// keep their `any` accounting.
+#[allow(clippy::too_many_arguments)]
+fn chain_fold_into(
+    chain: &TrackFx,
+    sr: u32,
+    mut trk: Vec<f32>,
+    sync: &crate::fx::SyncInfoV1,
+    sc: &[f32],
+    slot_sc: &[Vec<f32>],
+    pdown: f32,
+    out: &mut [f32],
+) -> bool {
+    run_chain_over(chain, sr, &mut trk, sync, sc, slot_sc);
+    for (o, s) in out.iter_mut().zip(trk.iter()) {
+        *o += *s * pdown;
+    }
+    !trk.is_empty()
+}
+
 fn run_chain_over(
     chain: &TrackFx,
     sr: u32,
@@ -4604,9 +4620,8 @@ pub(crate) fn pattern_curve_events(
 /// still dispatch (in order) but contribute no gap audio — and the loop
 /// always consumes them (old per-site forms could spin on such an event;
 /// unreachable for today's callers, which all pre-clamp).
-/// Callers prime the instance (`process_into(&mut [], p)`) before the
-/// first event when staging matters (sampler asset sync) — that stays at
-/// the call sites. RT-safe: no alloc, no lock, no IO.
+/// Live/audition callers prime via `prime_drive_script` (v361) before the
+/// first event when staging matters (sampler asset sync). RT-safe: no alloc, no lock, no IO.
 fn drive_script_events(
     inst: &crate::synth::Instance,
     ev: &[(usize, u8, u8, u8, u8)],
@@ -4632,6 +4647,51 @@ fn drive_script_events(
     }
     if cur < lim {
         unsafe { inst.process_into(&mut out[cur..], p) };
+    }
+}
+
+/// v361 (REF-FIND t_af6231d4): SINGLE SOURCE for the "prime, then drive"
+/// pair every scripted-instrument render leg shares (live MIDI pass, poly
+/// pass, per-track audition, default-slot audition). `prime` = the block
+/// carries events: a zero-length `process_into` BEFORE the first event
+/// lets a sampler sync its asset buffer + root param (a note staged at
+/// sample 0 would otherwise find an empty buffer and vanish — the
+/// "sampler needs a synth re-selection" bug). One call, no audio, exact
+/// params. RT-safe: no alloc, no lock, no IO.
+#[inline]
+fn prime_drive_script(
+    inst: &crate::synth::Instance,
+    ev: &[(usize, u8, u8, u8, u8)],
+    p: &[f32; crate::synth::MAX_PARAMS],
+    prime: bool,
+    out: &mut [f32],
+) {
+    if prime {
+        // SAFETY: single-threaded here; one instance, one call.
+        unsafe { inst.process_into(&mut [], p) };
+    }
+    drive_script_events(inst, ev, p, out);
+}
+
+/// v361: scripted-instrument arm that ADDS its block into a shared track
+/// row (live MIDI pass + poly pass). `scratch` is the caller's reusable
+/// mono block — cleared + resized to `block_n` here (capacity persists, so
+/// no steady-state allocation). `row.len() >= block_n` (caller-seeded).
+#[inline]
+fn render_script_arm(
+    inst: &crate::synth::Instance,
+    ev: &[(usize, u8, u8, u8, u8)],
+    p: &[f32; crate::synth::MAX_PARAMS],
+    prime: bool,
+    scratch: &mut Vec<f32>,
+    block_n: usize,
+    row: &mut [f32],
+) {
+    scratch.clear();
+    scratch.resize(block_n, 0.0);
+    prime_drive_script(inst, ev, p, prime, &mut scratch[..block_n]);
+    for (r, m) in row[..block_n].iter_mut().zip(scratch[..block_n].iter()) {
+        *r += *m;
     }
 }
 
@@ -4686,7 +4746,7 @@ pub(crate) fn midi3_raw(kind: u8, ch: u8, d1: u8, d2: u8) -> [u8; 3] {
 /// roll-space pitch bend (midipat ±12 st law) is injected immediately
 /// before the remapped note-on. The v103 `queue()` choke point rescales it
 /// into the track's announced bend range and fires the RPN0 burst on its
-/// own; the v164 spike (`examples/edo_bend_spike.rs`, ADLplug) proved
+/// own; the v164 spike (since retired; live arbiter `examples/v165_bend_probe.rs`, ADLplug) proved
 /// plugins LATCH that pre-note bend from the note's first sample. Lane
 /// bends (kind 5) compose with the track's last-note residual kept in
 /// `res[ch]`, so a glide moves RELATIVE to the EDO offset instead of
@@ -5356,15 +5416,7 @@ impl Proc {
                     // sample 0 delivered FIRST would find an empty buffer
                     // and vanish — the sampler "needs a synth re-selection
                     // to work" bug. One call, no audio, exact params.
-                    if has_ev {
-                        unsafe { inst.process_into(&mut [], synth_p) };
-                    }
-                    mono.clear();
-                    mono.resize(block_n, 0.0);
-                    drive_script_events(inst, midi_ev, synth_p, &mut mono[..block_n]);
-                    for (r, m) in row[..block_n].iter_mut().zip(mono[..block_n].iter()) {
-                        *r += *m;
-                    }
+                    render_script_arm(inst, midi_ev, synth_p, has_ev, mono, block_n, row);
                 }
                 SynthHandle::Vst(e) => {
                     // v33: ONE block call carrying every event at its
@@ -5550,15 +5602,7 @@ impl Proc {
                             inst.read_params(synth_p);
                             synth_pg[t] = gen;
                         }
-                        if cp_ev {
-                            unsafe { inst.process_into(&mut [], synth_p) };
-                        }
-                        mono.clear();
-                        mono.resize(block_n, 0.0);
-                        drive_script_events(inst, midi_ev, synth_p, &mut mono[..block_n]);
-                        for (r, m) in row[..block_n].iter_mut().zip(mono[..block_n].iter()) {
-                            *r += *m;
-                        }
+                        render_script_arm(inst, midi_ev, synth_p, cp_ev, mono, block_n, row);
                     }
                     SynthHandle::Vst(e) => {
                         sil.clear();
@@ -5635,11 +5679,8 @@ impl Proc {
             match handle.as_ref() {
                 SynthHandle::Script(inst) => {
                     inst.read_params(synth_p);
-                    if has_ev {
-                        // Prime like the live pass (sampler asset sync).
-                        unsafe { inst.process_into(&mut [], synth_p) };
-                    }
-                    drive_script_events(inst, &ev, synth_p, &mut mono[..block_n]);
+                    // Prime like the live pass (sampler asset sync).
+                    prime_drive_script(inst, &ev, synth_p, has_ev, &mut mono[..block_n]);
                 }
                 SynthHandle::Vst(e) => {
                     sil.clear();
@@ -5700,10 +5741,7 @@ impl Proc {
                     match handle.as_ref() {
                         SynthHandle::Script(inst) => {
                             inst.read_params(synth_p);
-                            if has_ev {
-                                unsafe { inst.process_into(&mut [], synth_p) };
-                            }
-                            drive_script_events(inst, &ev, synth_p, &mut aud_pv_row[..block_n]);
+                            prime_drive_script(inst, &ev, synth_p, has_ev, &mut aud_pv_row[..block_n]);
                         }
                         SynthHandle::Vst(e) => {
                             sil.clear();
@@ -13789,6 +13827,74 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert!(inp.iter().any(|v| *v != 0.0), "bench material is silent");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// v361 (REF-FIND t_af6231d4): `chain_fold_into` is the single export-leg
+    /// tail — chain pass, then `out[k] += s * pdown`, reporting contribution.
+    /// Behavior: an empty chain is the identity pass, so the fold must equal
+    /// `out + trk * pdown` exactly, accumulate onto prior content, tolerate
+    /// `trk` shorter than `out` (selection/short rows), and report `false`
+    /// for an empty row (the `any` accounting contract).
+    #[test]
+    fn v361_chain_fold_into_folds_pan_and_reports_contribution() {
+        let e = Engine::new();
+        let sr = 48000u32;
+        let chain = TrackFx {
+            slots: Arc::new(Vec::new()),
+        };
+        let trk: Vec<f32> = (0..8).map(|i| i as f32 * 0.25 - 1.0).collect();
+        let mut out = vec![0.5f32; 10];
+        let any = chain_fold_into(&chain, sr, trk.clone(), &offline_sync(&e, sr, 0), &[], &[], 0.5, &mut out);
+        assert!(any, "a non-empty row must report contribution");
+        for k in 0..8 {
+            assert_eq!(out[k], 0.5 + trk[k] * 0.5, "fold math at {k}");
+        }
+        assert_eq!(&out[8..], &[0.5, 0.5], "samples past the row stay untouched");
+        let mut out2 = vec![0.25f32; 4];
+        let any2 = chain_fold_into(&chain, sr, Vec::new(), &offline_sync(&e, sr, 0), &[], &[], 1.0, &mut out2);
+        assert!(!any2, "an empty row contributes nothing");
+        assert_eq!(out2, vec![0.25f32; 4]);
+    }
+
+    /// v361 source pin: every scripted-instrument leg goes through the shared
+    /// prime/drive helpers, and every export leg through `chain_fold_into`.
+    /// Needles are concat-split so this pin's own text never matches itself;
+    /// the helper definitions are the ONLY allowed raw sites.
+    #[test]
+    fn v361_render_legs_use_shared_helpers() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let prod = &src[..src.find(concat!("#[cfg(", "test)]\nmod tests {")).unwrap()];
+        let active = |needle: &str| {
+            prod.lines()
+                .filter(|l| {
+                    let t = l.trim_start();
+                    !t.starts_with("//")
+                })
+                .filter(|l| l.contains(needle))
+                .count()
+        };
+        // Raw zero-length prime: exactly ONE active site (inside prime_drive_script).
+        assert_eq!(
+            active(concat!("process_into(&mut [], ", "p)")),
+            1,
+            "the zero-length prime must live only in prime_drive_script"
+        );
+        assert_eq!(
+            active(concat!("process_into(&mut [], ", "synth_p)")),
+            0,
+            "no render leg may re-implement the prime inline"
+        );
+        // drive_script_events: its definition + the single helper call.
+        assert_eq!(
+            active(concat!("drive_script_events", "(")),
+            3,
+            "drive_script_events: def + prime_drive_script + the offline render_midi_events bounce"
+        );
+        assert_eq!(active(concat!("prime_drive_script", "(")), 4, "def + render_script_arm + 2 audition legs");
+        assert_eq!(active(concat!("render_script_arm", "(")), 3, "def + live + poly legs");
+        // Export legs: raw run_chain_over remains only for master/bus (&[] rows)
+        // and the helper itself; the four track legs fold via chain_fold_into.
+        assert_eq!(active(concat!("chain_fold_into", "(")), 5, "def + 4 export legs");
+    }
 }
 
 /// WINDOWS-PORT W4 contract pins: the RT core (`Proc::process_block`) must
@@ -15253,8 +15359,10 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         );
         assert_eq!(
             src.matches(concat!("drive_", "script_events(inst")).count(),
-            5,
-            "all five MIDI drains must call the shared driver"
+            2,
+            "v361: the offline bounce + prime_drive_script (the single wrapper the \
+             four live/audition drains route through — v361_render_legs_use_shared_helpers \
+             pins those four call sites) are the only direct driver calls"
         );
         assert_eq!(
             src.matches(concat!("ev[i].0 == ", "raw")).count(),

@@ -689,7 +689,7 @@ solo/pair locally. Reading: the content-stamp dlopen layout SHIFTED heap
 layout and surfaced the KNOWN OPEN v20_fx script-FX heap-corruption bug
 (its abort was previously monolith-only) — the corruption is
 pre-existing, not introduced. NEXT (dedicated session, per skill plan):
-nightly ASan (`--profile asandbg`) root-cause on the v20_fx pair;
+nightly ASan (historical `asandbg` profile, since removed) root-cause on the v20_fx pair;
 meanwhile the step flips warning-only with this note if it reddens
 main again. CLOSED same session: f658ac5 windows-native = **589 pass /
 0 fail**; ci.yml flipped the step BLOCKING (continue-on-error removed)
@@ -1770,7 +1770,7 @@ distro's image and memcheck, not with ASan on a different host.
   metadata is untouched; pair-in-one-process / W14's content-stamp
   dlopen shift / the runner's glibc 2.39 turn it into
   "corrupted size vs. prev_size" SIGABRTs. Detection lore: nightly ASan
-  (--profile asandbg, build-std) was GREEN 21/21 — ASan's allocator
+  (historical `asandbg` profile, build-std; profile removed) was GREEN 21/21 — ASan's allocator
   erases the layout the bug needs AND cannot instrument the script .so
   that hosts the writing frame. VALGRIND on docker ubuntu-24.04
   (matching the runners; image = CI apt deps + stable + nightly; repo
