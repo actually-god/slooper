@@ -163,6 +163,13 @@ pub struct Anchor {
 /// v383: the clamp of an anchor's `k` factor (a hostile / degenerate rect
 /// can never blow a plug up past 4x or collapse it below a quarter).
 pub const ANCHOR_K_RANGE: (f32, f32) = (0.25, 4.0);
+/// v383: the cap `$a[i].kc` applies to `k` — the CROSS-size factor (plug
+/// radii, halo ring, plate thickness): a 2x-tall plate grows the loop's
+/// reach fully but never turns a 4.5 pt plug into a 9 pt cartoon. A
+/// precomputed binding (not `min($a[i].k, 1.5)` in the theme): the frame
+/// budget pin priced the extra expression nodes at +37 % on the Windows
+/// runner's dense-128 frame.
+pub const ANCHOR_KC_CAP: f32 = 1.5;
 
 // ---------------------------------------------------------------------------
 // Primitives — the CLOSED set (§ 11.10 item 1). Every geometric parameter
@@ -1474,6 +1481,8 @@ pub struct BindCtx<'a> {
     /// v383: each anchor's live scale factor (`$a[i].k`; 1.0 when the
     /// anchor declares no `scale_to`).
     pub anchor_k: [f32; 2],
+    /// v383: `$a[i].kc` — `anchor_k` capped at [`ANCHOR_KC_CAP`].
+    pub anchor_kc: [f32; 2],
     /// The FIRST anchor's resolved track (the `source: "anchor"` text
     /// label copy rides it; None = no track surface this iteration).
     pub anchor_track: Option<u16>,
@@ -1800,6 +1809,7 @@ pub fn vm_lookup(name: &str, ctx: &BindCtx) -> Result<expr::Value, String> {
             "x" => expr::Value::Num(p.x as f64),
             "y" => expr::Value::Num(p.y as f64),
             "k" => expr::Value::Num(ctx.anchor_k.get(idx).copied().unwrap_or(1.0) as f64),
+            "kc" => expr::Value::Num(ctx.anchor_kc.get(idx).copied().unwrap_or(1.0) as f64),
             _ => return Err(format!("unknown anchor field \"{}\"", tail)),
         });
     }
@@ -2013,6 +2023,10 @@ pub struct PaintStats {
     /// v383: the Foreground popup areas open this frame (the geometric
     /// yield's input; computed once per pass).
     popups: Vec<Rect>,
+    /// v383: the dense-frame label gate, computed once per pass (see
+    /// [`DENSE_LABEL_MAX_HOT`]); false = edge labels are counted dropped
+    /// without composing or laying out a single string.
+    labels_open: bool,
     /// v383: edge labels queued by the cable elements; the declutter pass
     /// at the end of `paint` sorts them hot-first and paints the survivors.
     pending: Vec<PendingLabel>,
@@ -2093,6 +2107,14 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
     // back; every other cable — and the pick that was just made — paints
     // on the very next frame.
     stats.popups = open_popup_rects(frame.ctx);
+    stats.labels_open = !frame.vm.dense
+        || frame
+            .vm
+            .edges
+            .iter()
+            .filter(|e| e.kind != EDGE_KIND_MASTER && edge_is_hot(frame.vm, e.src, e.dst))
+            .count()
+            <= DENSE_LABEL_MAX_HOT;
     for el in &frame.doc.elements {
         if el.layer != Layer::Canvas {
             continue;
@@ -2173,8 +2195,27 @@ fn flush_edge_labels(frame: &OverlayFrame, stats: &mut PaintStats) {
     let mut pending = std::mem::take(&mut stats.pending);
     pending.sort_by_key(|l| !l.hot); // stable: hot first, then paint order
     let mut placed: Vec<Rect> = Vec::with_capacity(pending.len());
+    let mut attempts = 0usize;
     let lid = LayerId::new(Order::Foreground, Id::new("slooper-theme-l2"));
     for l in pending {
+        // Pre-layout rejection: the label's own anchor point lies ON its
+        // plate (centre / left-middle / top-left corner), so a point inside
+        // an already-placed plate (+ gap) PROVES the overlap — drop without
+        // paying a text layout (the piled-cable worst case is all drops).
+        if placed.iter().any(|q| q.expand(LABEL_GAP).contains(l.pos)) {
+            stats.labels_dropped += 1;
+            continue;
+        }
+        // The per-frame label-WORK cap: text layout is the one per-label
+        // cost, so only the first LABEL_ATTEMPT_CAP (hot-first) labels are
+        // laid out; the rest are dropped like any other overlap (counted).
+        // A patch bay past two dozen labels is noise, and the cap keeps the
+        // 64-track dense frame inside the budget on the slowest runner.
+        if attempts >= LABEL_ATTEMPT_CAP {
+            stats.labels_dropped += 1;
+            continue;
+        }
+        attempts += 1;
         let mut p = frame.ctx.layer_painter(lid);
         p.set_clip_rect(l.clip);
         let galley = p.layout_no_wrap(l.content.clone(), egui::FontId::proportional(l.size), l.color);
@@ -2216,6 +2257,14 @@ fn flush_edge_labels(frame: &OverlayFrame, stats: &mut PaintStats) {
 const LABEL_PAD_X: f32 = 4.0;
 const LABEL_PAD_Y: f32 = 1.0;
 const LABEL_GAP: f32 = 2.0;
+/// v383: in a DENSE frame (past `CABLE_DENSE_CAP`: hot cables only) labels
+/// are drawn only while the hot set is small enough to read — more than
+/// this many hot cables is the hairball the fallback exists to avoid, and
+/// a label per wire would re-create it (and, priced by the 64-track
+/// frame-budget pin, cost the slow Windows runner its headroom).
+const DENSE_LABEL_MAX_HOT: usize = 12;
+/// v383: labels LAID OUT per frame (hot-first; see `flush_edge_labels`).
+const LABEL_ATTEMPT_CAP: usize = 24;
 
 /// v383: is either end of the edge hot (selected / under the pointer)?
 /// The ONE definition `$hot` and the label declutter share.
@@ -2306,6 +2355,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             track_idx,
             anchors: [None, None],
             anchor_k: [1.0, 1.0],
+            anchor_kc: [1.0, 1.0],
             anchor_track: None,
             seam: None,
         };
@@ -2369,6 +2419,9 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             }
             if let Some(kk) = ctx.anchor_k.get_mut(i) {
                 *kk = k;
+            }
+            if let Some(kk) = ctx.anchor_kc.get_mut(i) {
+                *kk = k.min(ANCHOR_KC_CAP);
             }
             if i == 0 {
                 ctx.anchor_track = track;
@@ -2604,6 +2657,12 @@ fn paint_prim(
             true
         }
         Prim::Text { x, y, source, text, size, color, align, plate, plate_stroke } => {
+            // v383: the dense-frame label gate runs BEFORE any expression is
+            // evaluated (the x/y midpoint math is the label's whole cost).
+            if *source == TextSource::Edge && ctx.iter.is_some() && !stats.labels_open {
+                stats.labels_dropped += 1;
+                return false;
+            }
             let (Ok(px), Ok(py), Ok(col)) = (n(x), n(y), c(color)) else { return false };
             if !px.is_finite() || !py.is_finite() {
                 return false;
@@ -2919,6 +2978,7 @@ pub fn skin_paint(
         track_idx: None,
         anchors: [None, None],
         anchor_k: [1.0, 1.0],
+        anchor_kc: [1.0, 1.0],
         anchor_track: None,
         seam: Some(*vars),
     };
