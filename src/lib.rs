@@ -30,6 +30,8 @@ pub mod ffiguard;
 pub mod fx;
 pub mod fxgui;
 pub mod frametime;
+/// v357 (card t_ab112cd0): the undo / redo snapshot stack (docs/UNDO-DESIGN.md).
+pub mod history;
 /// v298 (IGRAPH-1): inter-instance routing graph — frozen model + pure
 /// snapshot builder (docs/INTER-INSTANCE.md § 6).
 pub mod igraph;
