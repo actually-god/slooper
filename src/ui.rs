@@ -37642,38 +37642,52 @@ fn route_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if d == t {
             continue; // a track never routes to itself (§ 6.1)
         }
-        let on = app.trk_route[t] & (1u128 << d) != 0;
-        let cyc = route_closes_cycle(app, t, d);
-        let hover = if cyc {
-            format!(
-                "disabled: would create a cycle with track {} \u{b7} \
-                 track {} already feeds this one (directly or through \
-                 another bus)",
-                d + 1,
-                d + 1
-            )
-        } else if on {
-            format!(
-                "destination: Track {} \u{b7} currently ON \u{b7} click \
-                 toggles \u{b7} Shift+click turns a run on",
-                d + 1
-            )
-        } else {
-            format!(
-                "destination: Track {} \u{b7} click toggles \u{b7} \
-                 Shift+click turns a run on",
-                d + 1
-            )
-        };
-        let inner = ui.add_enabled_ui(!cyc, |ui| {
-            ui.selectable_label(on, format!("Track {}", d + 1))
-                .on_hover_text(hover)
-                .clicked()
-        });
-        if inner.inner {
-            let sh = ui.input(|i| i.modifiers.shift);
-            app.route_apply_toggle(t, (d + 1) as u8, sh);
-        }
+        route_track_row(ui, app, t, d, &format!("Track {}", d + 1));
+    }
+}
+
+/// v387 (card t_b470fb82, law 6): the ONE destination row — shared by the
+/// Route popup (`route_items`) and the cable-drag chooser, so the cycle
+/// refusal, hover copy, Shift-run and echo can never drift. Returns true
+/// when the click was accepted (the chooser closes on a pick).
+fn route_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, d: usize, label: &str) -> bool {
+    if t >= MAX_LOOPS || d >= MAX_LOOPS || d == t {
+        return false; // a track never routes to itself (§ 6.1)
+    }
+    let on = app.trk_route[t] & (1u128 << d) != 0;
+    let cyc = route_closes_cycle(app, t, d);
+    let hover = if cyc {
+        format!(
+            "disabled: would create a cycle with track {} \u{b7} \
+             track {} already feeds this one (directly or through \
+             another bus)",
+            d + 1,
+            d + 1
+        )
+    } else if on {
+        format!(
+            "destination: Track {} \u{b7} currently ON \u{b7} click \
+             toggles \u{b7} Shift+click turns a run on",
+            d + 1
+        )
+    } else {
+        format!(
+            "destination: Track {} \u{b7} click toggles \u{b7} \
+             Shift+click turns a run on",
+            d + 1
+        )
+    };
+    let inner = ui.add_enabled_ui(!cyc, |ui| {
+        ui.selectable_label(on, label.to_string())
+            .on_hover_text(hover)
+            .clicked()
+    });
+    if inner.inner {
+        let sh = ui.input(|i| i.modifiers.shift);
+        app.route_apply_toggle(t, (d + 1) as u8, sh);
+        true
+    } else {
+        false
     }
 }
 
@@ -37814,74 +37828,7 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if s == t {
             continue; // a track cannot key itself
         }
-        let on = m & (1u128 << s) != 0;
-        let hover = if on {
-            format!(
-                "sidechain: T{} keys T{} \u{b7} click to remove the route",
-                s + 1,
-                t + 1
-            )
-        } else {
-            format!(
-                "click to route T{}'s audio as a sidechain key for T{}",
-                s + 1,
-                t + 1
-            )
-        };
-        let mut r = None;
-        ui.horizontal(|ui| {
-            let resp = ui
-                .add_sized([86.0, 18.0], egui::Button::selectable(on, format!("Track {}", s + 1)))
-                .on_hover_text(hover);
-            if resp.clicked() {
-                let sh = ui.input(|i| i.modifiers.shift);
-                r = Some(sh);
-            }
-            // v97 (sc-4): a routed source carries a per-send RECEIVE slider
-            // — this chain's mix of the incoming key (multiple sources sum).
-            // Independent of the sender's own volume/gain (v95 tap law).
-            if on {
-                let gi = t * MAX_LOOPS + s;
-                let mut g = app.sc_recv_gain[gi];
-                let sresp = ui
-                    .push_id(("screcv", t, s), |ui| {
-                        ui.add_sized(
-                            [96.0, 20.0],
-                            egui::Slider::new(&mut g, 0.0..=2.0)
-                                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(format!(
-                        "level of track {}'s key in this chain's sidechain row \u{2014} {:.0} %\ndrag or use arrow keys; independent of the sender's own fader",
-                        s + 1,
-                        g * 100.0
-                    ));
-                let mut echo_now = false;
-                if sresp.changed() {
-                    app.sc_recv_gain[gi] = g;
-                    app.backend.engine.set_sc_recv_gain(t, s, g);
-                    app.fx_save_pending = true;
-                    // A keyboard step echoes live; a mouse drag waits for
-                    // release so the status line doesn't spam mid-drag.
-                    echo_now = !sresp.dragged();
-                }
-                if sresp.drag_stopped() {
-                    echo_now = true;
-                }
-                if echo_now {
-                    app.status = format!(
-                        "sidechain send T{} into T{}: {:.0} %",
-                        s + 1,
-                        t + 1,
-                        g * 100.0
-                    );
-                }
-            }
-        });
-        if let Some(sh) = r {
-            app.sc_apply_toggle(t, s, sh);
-        }
+        sc_track_row(ui, app, t, s, &format!("Track {}", s + 1), 86.0);
     }
     if m != 0 {
         ui.separator();
@@ -37907,6 +37854,87 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
             ui.label(RichText::new(format!("keyed by {}", names.join(", "))).weak().small());
         });
     }
+}
+
+
+/// v387 (card t_b470fb82, law 6): the ONE track-level key row (receiver
+/// `t` listens to source `s`) — shared by the SC popup (`sc_items`) and the
+/// cable-drag chooser. `w` = the label button's width. Returns true when a
+/// click was applied.
+fn sc_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, s: usize, label: &str, w: f32) -> bool {
+    if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
+        return false; // a track cannot key itself
+    }
+    let on = app.sc_send[t] & (1u128 << s) != 0;
+    let hover = if on {
+        format!(
+            "sidechain: T{} keys T{} \u{b7} click to remove the route",
+            s + 1,
+            t + 1
+        )
+    } else {
+        format!(
+            "click to route T{}'s audio as a sidechain key for T{}",
+            s + 1,
+            t + 1
+        )
+    };
+    let mut r = None;
+    ui.horizontal(|ui| {
+        let resp = ui
+            .add_sized([w, 18.0], egui::Button::selectable(on, label.to_string()))
+            .on_hover_text(hover);
+        if resp.clicked() {
+            let sh = ui.input(|i| i.modifiers.shift);
+            r = Some(sh);
+        }
+        // v97 (sc-4): a routed source carries a per-send RECEIVE slider
+        // — this chain's mix of the incoming key (multiple sources sum).
+        // Independent of the sender's own volume/gain (v95 tap law).
+        if on {
+            let gi = t * MAX_LOOPS + s;
+            let mut g = app.sc_recv_gain[gi];
+            let sresp = ui
+                .push_id(("screcv", t, s), |ui| {
+                    ui.add_sized(
+                        [96.0, 20.0],
+                        egui::Slider::new(&mut g, 0.0..=2.0)
+                            .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+                    )
+                })
+                .inner
+                .on_hover_text(format!(
+                    "level of track {}'s key in this chain's sidechain row \u{2014} {:.0} %\ndrag or use arrow keys; independent of the sender's own fader",
+                    s + 1,
+                    g * 100.0
+                ));
+            let mut echo_now = false;
+            if sresp.changed() {
+                app.sc_recv_gain[gi] = g;
+                app.backend.engine.set_sc_recv_gain(t, s, g);
+                app.fx_save_pending = true;
+                // A keyboard step echoes live; a mouse drag waits for
+                // release so the status line doesn't spam mid-drag.
+                echo_now = !sresp.dragged();
+            }
+            if sresp.drag_stopped() {
+                echo_now = true;
+            }
+            if echo_now {
+                app.status = format!(
+                    "sidechain send T{} into T{}: {:.0} %",
+                    s + 1,
+                    t + 1,
+                    g * 100.0
+                );
+            }
+        }
+    });
+    if let Some(sh) = r {
+        app.sc_apply_toggle(t, s, sh);
+        return true;
+    }
+    false
 }
 
 /// v204: the popup wrapper (mirrors `route_popup` — CloseOnClickOutside so
@@ -37969,26 +37997,7 @@ fn sc_slot_items(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize) {
         if s == t {
             continue; // a track cannot key itself
         }
-        let on = cur & (1u128 << s) != 0;
-        let hover = if on {
-            format!(
-                "sidechain listen: Track {} \u{b7} currently ON \u{b7} click toggles",
-                s + 1
-            )
-        } else {
-            format!(
-                "sidechain listen: Track {} \u{b7} click toggles \u{b7} Shift+click turns a run on",
-                s + 1
-            )
-        };
-        if ui
-            .selectable_label(on, format!("Track {}", s + 1))
-            .on_hover_text(hover)
-            .clicked()
-        {
-            let sh = ui.input(|i| i.modifiers.shift);
-            app.sc_slot_apply_toggle(t, k, s, sh);
-        }
+        sc_slot_row(ui, app, t, k, s, &format!("Track {}", s + 1));
     }
     if cur != 0 {
         ui.separator();
@@ -38004,6 +38013,42 @@ fn sc_slot_items(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize) {
             ui.close(); // v47 self-close (see the `none` button)
         }
     }
+}
+
+/// v387 (card t_b470fb82, law 6): the ONE per-effect key row (slot `k` of
+/// track `t` listens to source track `s`) — shared by the per-slot SC
+/// popup (`sc_slot_items`) and the cable-drag chooser. Returns true when a
+/// click was applied.
+fn sc_slot_row(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize, s: usize, label: &str) -> bool {
+    if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
+        return false; // a track cannot key itself
+    }
+    let cur = match app.fx_rows.get(t).and_then(|v| v.get(k)) {
+        Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
+        _ => return false,
+    };
+    let on = cur & (1u128 << s) != 0;
+    let hover = if on {
+        format!(
+            "sidechain listen: Track {} \u{b7} currently ON \u{b7} click toggles",
+            s + 1
+        )
+    } else {
+        format!(
+            "sidechain listen: Track {} \u{b7} click toggles \u{b7} Shift+click turns a run on",
+            s + 1
+        )
+    };
+    if ui
+        .selectable_label(on, label.to_string())
+        .on_hover_text(hover)
+        .clicked()
+    {
+        let sh = ui.input(|i| i.modifiers.shift);
+        app.sc_slot_apply_toggle(t, k, s, sh);
+        return true;
+    }
+    false
 }
 
 /// v204: the per-slot popup wrapper (same close behavior as `sc_popup`).
@@ -43092,6 +43137,18 @@ fn chain_row_ident(ui: &egui::Ui, resp: &egui::Response, row: &ChainRow, label: 
     format!("{label}\n{path}\n")
 }
 
+/// v387 (card t_b470fb82, law 6): the ONE "this chain row can HEAR a
+/// sidechain key" predicate — the chain window's per-slot SC button and
+/// the cable-drag chooser's per-effect list both read it, so a deaf slot
+/// is never advertised by either (v80 honesty doctrine: scripted slots
+/// with the ABI-v2 sidechain flag only; plugin rows have no SC bus yet).
+fn fx_row_sc_capable(app: &App, row: &ChainRow) -> bool {
+    match row {
+        ChainRow::Script { stem, .. } => app.fx_registry.desc(stem).is_some_and(|d| d.sidechain),
+        ChainRow::Vst { .. } => false,
+    }
+}
+
 /// v35 R5: MIXER CHAIN body — ONE body shared by the floating window and
 /// the docked panel, so the two can never drift apart.
 fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
@@ -43225,16 +43282,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                     // its slots hear silence, so the picker never shows
                     // (v80 honesty doctrine: no live-looking control on
                     // a deaf slot).
-                    let sc_cap = if loop_i == FX_MASTER {
-                        false
-                    } else {
-                        match row {
-                            ChainRow::Script { stem, .. } => {
-                                loaded && app.fx_registry.desc(stem).is_some_and(|d| d.sidechain)
-                            }
-                            ChainRow::Vst { .. } => false,
-                        }
-                    };
+                    let sc_cap = loop_i != FX_MASTER && loaded && fx_row_sc_capable(app, row);
                     if sc_cap {
                         let cur = match row {
                             ChainRow::Script { sc_srcs, .. } => *sc_srcs,
