@@ -110330,7 +110330,7 @@ mod tests {
         );
         // Every production load still goes through the v181 options seam.
         assert!(
-            prod.contains(concat!("self.apply_load(&dir, &pr, &sel)")),
+            prod.contains("self.apply_load(&dir, &pr, &sel)"),
             "the interactive load must still apply via the options window"
         );
     }
