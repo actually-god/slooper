@@ -105,6 +105,38 @@
   },
 
   // ---------------------------------------------------------------------
+  // DATA TOKENS (v390, ABI-minor additive) — the MASTER OUT spectrum + meter
+  // TONES (kit::Palette). Tones only: the equal-width bar geometry, the
+  // dB/frequency mapping and the meter band edges (-12 / -3 dB) stay
+  // engine-owned. Absent = the built-in tone, byte for byte.
+  // Floors (law 8): every tone that carries meaning is checked >= 3:1 against
+  // its bed (data.spec_bed / data.meter_bed) AND visuals.panel_fill; a failing
+  // tone is REJECTED and inherits the built-in value. Structural rules: the
+  // spectrum ramp stops must be strictly luminance-monotone
+  // (spec_lo < spec_mid < spec_hi — a theme cannot make loud look quiet) and
+  // data.spec_trace must differ from data.spec_hold. Violations reject the
+  // supplied stops/tone with a warning, never silently.
+  // ---------------------------------------------------------------------
+  "data": {
+    // data.spec_bed    — spectrum panel bed.                 default (24,24,29)    — (the surface the floors measure against)
+    // data.spec_grid   — decade / dB hairlines.              default (58,58,66)    — (decorative, exempt)
+    // data.spec_txt    — axis labels + "no audio".           default (120,120,128) floor: spec_bed, panel
+    // data.spec_lo     — level ramp, quietest stop.          default (46,130,120)  floor: spec_bed, panel
+    // data.spec_mid    — level ramp, middle stop.            default (70,220,200)  floor: spec_bed, panel
+    // data.spec_hi     — level ramp, loudest stop.           default (240,235,170) floor: spec_bed, panel
+    // data.spec_trace  — peak caps, LINE peak, cursor line.  default (220,220,220) floor: spec_bed, panel
+    // data.spec_hold   — "keep peaks" hold trace + readout.  default (255,190,80)  floor: spec_bed, panel
+    // data.meter_bed   — meter well.                         default (30,30,34)    — (surface, exempt)
+    // data.meter_track — L/R letters over the bars.          default (20,20,24)    — (exempt)
+    // data.meter_ok    — band below -12 dB.                  default (60,200,90)   floor: meter_bed, panel
+    // data.meter_warn  — band -12..-3 dB.                    default (224,204,70)  floor: meter_bed, panel
+    // data.meter_hot   — band above -3 dB.                   default (232,84,60)   floor: meter_bed, panel
+    // data.meter_hold  — dB scale ticks + numbers.           default (130,130,138) floor: meter_bed, panel
+    // data.meter_peak  — peak-hold line.                     default white         floor: meter_bed, panel
+    // example: "spec_mid": "#d9a45f"
+  },
+
+  // ---------------------------------------------------------------------
   // VISUALS TOKENS — egui surface colors, rounding, strokes, flags.
   // ---------------------------------------------------------------------
   "visuals": {

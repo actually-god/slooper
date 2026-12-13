@@ -2487,3 +2487,184 @@ fn v384_analog_overhaul_doc_is_complete_and_linked() {
         assert!(p.is_file(), "missing evidence screenshot {p:?}");
     }
 }
+
+// ── v390 (card t_3300c7c1, analog-overhaul S6): the `data.*` palette group —
+// MASTER OUT spectrum + meter tones. Resolver pins live here; the paint pins
+// (bar rects unchanged, amber/cream on the bed) live in ui.rs. ──────────────
+
+/// Every `kit::Palette` data field has a `data.*` token documented in the
+/// schema file AND THEMING.md (a new tone cannot ship undocumented), and
+/// `BUILTIN` carries the pre-v390 consts verbatim — the compiled-in look is
+/// byte-identical with no theme (zero new literals: the values are the frozen
+/// kit consts; the ramp stops are the old `spec_color` literals).
+#[test]
+fn v390_data_tokens_builtin_identical() {
+    let b = kit::Palette::BUILTIN;
+    assert_eq!(b.spec_bed, kit::SPEC_BG);
+    assert_eq!(b.spec_grid, kit::SPEC_GRID);
+    assert_eq!(b.spec_txt, kit::SPEC_TXT);
+    assert_eq!(b.spec_trace, kit::SPEC_TRACE);
+    assert_eq!(b.spec_hold, kit::SPEC_PK_HOLD);
+    assert_eq!(b.meter_bed, kit::METER_BG);
+    assert_eq!(b.meter_track, kit::METER_TRACK);
+    assert_eq!(b.meter_ok, kit::METER_GREEN);
+    assert_eq!(b.meter_warn, kit::METER_YELLOW);
+    assert_eq!(b.meter_hot, kit::METER_HOT);
+    assert_eq!(b.meter_hold, kit::METER_HOLD);
+    // The ramp stops are the pre-v390 `spec_color` literals, frozen here.
+    assert_eq!(b.spec_lo, c32([46, 130, 120, 255]));
+    assert_eq!(b.spec_mid, c32([70, 220, 200, 255]));
+    assert_eq!(b.spec_hi, c32([240, 235, 170, 255]));
+    assert_eq!(b.meter_peak, egui::Color32::WHITE);
+    // No theme / no data block -> the active palette IS BUILTIN.
+    kit::set_active_palette(None);
+    assert_eq!(kit::active_palette(), b);
+    let r = ok(r##"{"slooper-theme":1,"chrome":{"accent":"#8fb8ff"}}"##);
+    assert_eq!(kit::palette_from_chrome(&r.chrome).spec_mid, b.spec_mid, "a chrome-only theme keeps the stock data tones");
+    // Every data field <-> a documented token.
+    let doc = include_str!("../../docs/THEMING.md");
+    for f in [
+        "spec_bed", "spec_grid", "spec_txt", "spec_lo", "spec_mid", "spec_hi", "spec_trace",
+        "spec_hold", "meter_bed", "meter_track", "meter_ok", "meter_warn", "meter_hot",
+        "meter_hold", "meter_peak",
+    ] {
+        let key = format!("data.{f}");
+        assert!(schema::token(&key).is_some(), "Palette field {f} has no data token");
+        assert!(SCHEMA_SRC.contains(&key), "{key} missing from theme_schema.jsonc");
+        assert!(doc.contains(&key), "{key} missing from THEMING.md");
+    }
+    // The block is a known top-level key (an older build warns + loads).
+    assert!(schema::TOP_KEYS.contains(&"data") && schema::TOKEN_BLOCKS.contains(&"data"));
+}
+
+/// § 3.2 rule 2: the spectrum ramp must be STRICTLY luminance-monotone — a
+/// theme cannot make loud look quiet. Any violating supplied stop group is
+/// rejected (warning names the rule) and the built-in ramp returns.
+#[test]
+fn v390_data_ramp_monotone_rejected() {
+    // lo brighter than mid: not monotone -> every supplied stop dropped.
+    let r = ok(r##"{"slooper-theme":1,"data":{"spec_lo":"#f6e3b4","spec_mid":"#a6702f","spec_hi":"#fff1cc"}}"##);
+    let w = warns(&r);
+    assert!(w.iter().any(|m| m.contains("luminance-monotone")), "{w:?}");
+    for k in ["data.spec_lo", "data.spec_mid", "data.spec_hi"] {
+        assert!(!r.chrome.contains_key(k), "{k} must be dropped");
+    }
+    let pal = kit::palette_from_chrome(&r.chrome);
+    assert_eq!(pal.spec_lo, kit::Palette::BUILTIN.spec_lo);
+    // equal luminance is NOT strictly monotone either.
+    let r = ok(r##"{"slooper-theme":1,"data":{"spec_lo":"#d9a45f","spec_mid":"#d9a45f","spec_hi":"#f6e3b4"}}"##);
+    assert!(warns(&r).iter().any(|m| m.contains("luminance-monotone")), "{:?}", warns(&r));
+    // a ramp that IS monotone survives intact.
+    let r = ok(r##"{"slooper-theme":1,"data":{"spec_lo":"#a6702f","spec_mid":"#d9a45f","spec_hi":"#f6e3b4"}}"##);
+    assert!(warns(&r).is_empty(), "{:?}", warns(&r));
+    assert_eq!(r.chrome.len(), 3);
+    // a partial theme ramp is judged against the built-in stops it inherits:
+    // a bright lo over the built-in mid is non-monotone -> dropped.
+    let r = ok(r##"{"slooper-theme":1,"data":{"spec_lo":"#fff1cc"}}"##);
+    assert!(warns(&r).iter().any(|m| m.contains("luminance-monotone")), "{:?}", warns(&r));
+    // trace must differ from hold.
+    let r = ok(r##"{"slooper-theme":1,"data":{"spec_trace":"#fff1cc","spec_hold":"#fff1cc"}}"##);
+    assert!(warns(&r).iter().any(|m| m.contains("trace must differ from hold")), "{:?}", warns(&r));
+    assert!(!(r.chrome.contains_key("data.spec_trace") && r.chrome.contains_key("data.spec_hold")));
+}
+
+/// § 3.2 rule 3 (law 8): each tone that carries meaning is >= 3:1 vs its bed
+/// AND vs the panel; a violating tone is rejected with the measured ratio and
+/// inherits the built-in value, the theme still loads.
+#[test]
+fn v390_data_floor_rejected() {
+    // vs the spectrum bed: a near-bed trace.
+    let r = ok(r##"{"slooper-theme":1,"data":{"spec_bed":"#16120e","spec_trace":"#201c17"}}"##);
+    let w = warns(&r);
+    assert!(
+        w.iter().any(|m| m.contains("data.spec_trace") && m.contains("ratio") && m.contains("3.00")),
+        "{w:?}"
+    );
+    assert!(!r.chrome.contains_key("data.spec_trace"));
+    assert_eq!(kit::palette_from_chrome(&r.chrome).spec_trace, kit::Palette::BUILTIN.spec_trace);
+    // vs the PANEL: a black bed passes the BED floor for a mid-gray hold
+    // (3.3:1) but a same-gray panel swallows it (1.3:1) — the SECOND pair of
+    // every data tone, named in the warning.
+    let r = ok(r##"{"slooper-theme":1,"visuals":{"panel_fill":"#707070"},"data":{"spec_bed":"#000000","spec_hold":"#606060"}}"##);
+    assert!(
+        warns(&r).iter().any(|m| m.contains("data.spec_hold") && m.contains("panel_fill")),
+        "{:?}",
+        warns(&r)
+    );
+    assert!(!r.chrome.contains_key("data.spec_hold"));
+    // ...and a bed that clashes with a BUILT-IN tone it inherits is the one
+    // rejected (the supplied value is always the victim).
+    let r = ok(r##"{"slooper-theme":1,"data":{"spec_bed":"#e8e8e8"}}"##);
+    assert!(warns(&r).iter().any(|m| m.contains("data.spec_bed")), "{:?}", warns(&r));
+    assert!(!r.chrome.contains_key("data.spec_bed"));
+    // meter bands vs the meter bed.
+    let r = ok(r##"{"slooper-theme":1,"data":{"meter_bed":"#000000","meter_hot":"#101010"}}"##);
+    assert!(warns(&r).iter().any(|m| m.contains("data.meter_hot") && m.contains("ratio")), "{:?}", warns(&r));
+    assert!(!r.chrome.contains_key("data.meter_hot"));
+    // decorative / surface tones are exempt (grid, track, bed never reject).
+    let r = ok(r##"{"slooper-theme":1,"data":{"spec_grid":"#16120e","spec_bed":"#16120e","meter_track":"#16120e","meter_bed":"#16120e"}}"##);
+    assert!(warns(&r).is_empty(), "{:?}", warns(&r));
+    // The floor TABLE names every meaning-carrying tone against BOTH its bed
+    // and the panel (a behavior case cannot isolate one pair: a bed that
+    // clears the built-in tones also sits near the dark panel, so both
+    // reject — the pair list itself is pinned, sabotage-provable by deleting
+    // any one row from `pairs`).
+    let src = include_str!("mod.rs");
+    for (bed, tones) in [
+        ("data.spec_bed", &["lo", "mid", "hi", "trace", "hold", "txt"][..]),
+        ("data.meter_bed", &["ok", "warn", "hot", "hold", "peak"][..]),
+    ] {
+        let fam = if bed.contains("spec") { "spec" } else { "meter" };
+        for t in tones {
+            for bg in [bed, "visuals.panel_fill"] {
+                let row = format!("(\"data.{fam}_{t}\", \"{bg}\"),");
+                assert_eq!(src.matches(&row).count(), 1, "floor pair row {row} missing/duplicated in theme/mod.rs");
+            }
+        }
+    }
+    // a theme that only re-surfaces the PANEL never rejects a stock data tone.
+    let r = ok(r##"{"slooper-theme":1,"visuals":{"panel_fill":"#d0d0d0"}}"##);
+    assert!(!warns(&r).iter().any(|m| m.contains("data.")), "{:?}", warns(&r));
+    kit::set_active_palette(None);
+}
+
+/// The bundled `analog` theme supplies every data tone, with NO resolver
+/// warning (its documented ratios clear the floors) and a monotone ramp.
+#[test]
+fn v390_analog_supplies_the_data_palette() {
+    let e = bundled_entries().into_iter().find(|e| e.id == "analog").expect("analog bundled");
+    assert!(e.valid, "analog rejected: {:?}", e.first_error());
+    let t = e.theme.as_ref().unwrap();
+    assert!(
+        !t.warnings.iter().any(|d| d.msg.contains("data.") || d.msg.contains("luminance")),
+        "analog data block warned: {:?}",
+        t.warnings.iter().map(|d| d.msg.clone()).collect::<Vec<_>>()
+    );
+    let pal = kit::palette_from_chrome(&t.chrome);
+    assert_ne!(pal.spec_bed, kit::SPEC_BG, "analog must retone the spectrum bed");
+    assert_eq!(pal.spec_bed, c32([0x16, 0x12, 0x0e, 0xff]));
+    assert_eq!(pal.spec_mid, c32([0xd9, 0xa4, 0x5f, 0xff]), "= the analog accent");
+    let (a, b, c) = (
+        kit::rel_luminance(pal.spec_lo),
+        kit::rel_luminance(pal.spec_mid),
+        kit::rel_luminance(pal.spec_hi),
+    );
+    assert!(a < b && b < c, "ramp luminance {a} {b} {c}");
+    // measured >= 3:1 vs the bed AND the console panel for every meaning tone.
+    let panel = c32([0x20, 0x1c, 0x17, 0xff]);
+    for (n, col) in [
+        ("lo", pal.spec_lo), ("mid", pal.spec_mid), ("hi", pal.spec_hi), ("trace", pal.spec_trace),
+        ("hold", pal.spec_hold), ("txt", pal.spec_txt),
+    ] {
+        assert!(kit::contrast_ratio(col, pal.spec_bed) >= 3.0, "{n} vs bed");
+        assert!(kit::contrast_ratio(col, panel) >= 3.0, "{n} vs panel");
+    }
+    for (n, col) in [
+        ("ok", pal.meter_ok), ("warn", pal.meter_warn), ("hot", pal.meter_hot),
+        ("hold", pal.meter_hold), ("peak", pal.meter_peak),
+    ] {
+        assert!(kit::contrast_ratio(col, pal.meter_bed) >= 3.0, "{n} vs meter bed");
+        assert!(kit::contrast_ratio(col, panel) >= 3.0, "{n} vs panel");
+    }
+    assert_ne!(pal.spec_trace, pal.spec_hold);
+}
