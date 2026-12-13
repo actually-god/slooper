@@ -111708,20 +111708,37 @@ mod tests {
         // Pointer on the new node: Delete removes it.
         frame(&mut app, &ctx, vec![moved(p)]);
         frame(&mut app, &ctx, vec![moved(p)]);
-        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
-        assert_eq!(
-            app.auto_edit.as_ref().unwrap().nodes.len(),
-            n0,
-            "Delete removed the node under the pointer: DIAG p={p:?} rect={:?} pts={:?} \
-             hover={:?} del_hover={:?} text_focus={} status={:?} sel={}",
+        let pre = format!(
+            "pre: rect={:?} hover={:?} focus={} confirm={} knob={} learn={} vlearn={} mlearn={} roll={} sel_clips={}",
             app.auto_canvas_rect,
-            app.auto_edit_pts,
             ctx.pointer_hover_pos(),
-            app.del_hover,
             ctx.text_edit_focused(),
-            app.status,
-            app.auto_edit.as_ref().unwrap().sel
+            app.pending_confirm.is_some(),
+            app.knob_learn.is_some(),
+            app.learning_slot.is_some(),
+            app.value_learning.is_some(),
+            app.midi_learning_slot.is_some(),
+            app.piano_roll.as_ref().is_some_and(|r| r.focused),
+            app.sel_clips.len()
         );
+        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
+        if app.auto_edit.as_ref().unwrap().nodes.len() != n0 {
+            // Windows-only red (CI 49072458009): split dispatch from body —
+            // call the body directly and report whether IT removes the node.
+            let direct = app.delete_key_auto_node(p);
+            panic!(
+                "Delete removed the node under the pointer: DIAG {pre} p={p:?} rect={:?} pts={:?} \
+                 hover={:?} del_hover={:?} text_focus={} status={:?} sel={} direct_body_claimed={direct} nodes_after_direct={}",
+                app.auto_canvas_rect,
+                app.auto_edit_pts,
+                ctx.pointer_hover_pos(),
+                app.del_hover,
+                ctx.text_edit_focused(),
+                app.status,
+                app.auto_edit.as_ref().unwrap().sel,
+                app.auto_edit.as_ref().unwrap().nodes.len()
+            );
+        }
         assert!(app.status.contains("deleted"), "RMB voice: {}", app.status);
         // Pointer off the canvas: inert.
         frame(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
