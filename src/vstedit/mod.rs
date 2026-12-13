@@ -40,6 +40,158 @@ mod win32;
 #[cfg(windows)]
 pub use win32::*;
 
+// ------------------------------------------------ v364 shared twin scaffolds
+//
+// OS-neutral editor bookkeeping hoisted out of the x11/win32 twins (card
+// t_71119dc7): each helper had a byte-identical body in both files, so a
+// contract fix needed 2-6 edits. Only FFI leaf calls remain per twin.
+
+/// Teardown hand-off of the shadow's model parameter values:
+/// `(param id, normalized)`, harvested alongside the state chunk (see
+/// `EditorWindow::take_patch`).
+pub(crate) type SharedPatch = std::sync::Arc<std::sync::Mutex<Option<Vec<(u32, f32)>>>>;
+
+/// v85 identity-title contract: every editor window (VST2/VST3/CLAP, both
+/// OSes) is titled `slooper — <identity>`.
+pub(crate) fn identity_title(title: &str) -> String {
+    format!("slooper \u{2014} {title}")
+}
+
+/// v23 `take_patch`: the harvested chunk FIRST (None when nothing was
+/// harvested), then the shadow's parameter values.
+pub(crate) fn assemble_patch(
+    state: &std::sync::Mutex<Option<Vec<u8>>>,
+    params: &SharedPatch,
+) -> Option<crate::vsthost::VstPatch> {
+    let chunk = state.lock().ok().and_then(|mut c| c.take())?;
+    let params = params
+        .lock()
+        .ok()
+        .and_then(|mut p| p.take())
+        .unwrap_or_default();
+    Some(crate::vsthost::VstPatch {
+        chunk,
+        params,
+        program: None,
+    })
+}
+
+/// Shared `EditorWindow::close` body: raise `stop`, wake the pump, wait
+/// (bounded 5 s) for `closed`. Idempotent.
+pub(crate) fn close_handshake(
+    stop: &std::sync::atomic::AtomicBool,
+    closed: &std::sync::atomic::AtomicBool,
+    path: &str,
+) {
+    use std::sync::atomic::Ordering;
+    stop.store(true, Ordering::SeqCst);
+    // v16: wake the pump thread immediately instead of waiting a full idle
+    // tick.
+    crate::vsthost::post(move || ());
+    for _ in 0..500 {
+        if closed.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Only reachable if the GUI thread is wedged inside plugin code.
+    eprintln!("[vstedit] {path} close did not settle in 5 s");
+}
+
+/// v24 harvest commit: publish the shadow's chunk and — when the
+/// parameter read succeeded — ONLY the params the shadow saw edited (the
+/// v23 whole-model snapshot replanted resting MIDI-CC / bender values and
+/// silenced the synth). `all` = `None` on a failed `get_parameters`
+/// (chunk-only commit).
+pub(crate) fn commit_harvest(
+    state: &std::sync::Mutex<Option<Vec<u8>>>,
+    params: &SharedPatch,
+    bytes: Vec<u8>,
+    all: Option<impl Iterator<Item = (u32, f64)>>,
+    edited: &std::collections::HashSet<u32>,
+) {
+    match all {
+        Some(all) => {
+            let psnap: Vec<(u32, f32)> = all
+                .filter(|(id, _)| edited.contains(id))
+                .map(|(id, v)| (id, v as f32))
+                .collect();
+            if let (Ok(mut cell), Ok(mut pcell)) = (state.lock(), params.lock()) {
+                *cell = Some(bytes);
+                *pcell = Some(psnap);
+            }
+        }
+        None => {
+            if let Ok(mut cell) = state.lock() {
+                *cell = Some(bytes);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod v364_scaffold_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn v364_identity_title_is_em_dash_contract() {
+        assert_eq!(identity_title("Foo \u{2014} track 2"), "slooper \u{2014} Foo \u{2014} track 2");
+    }
+
+    #[test]
+    fn v364_assemble_patch_chunk_first_then_params() {
+        let state = Mutex::new(None);
+        let params: SharedPatch = Arc::new(Mutex::new(Some(vec![(7, 0.5)])));
+        assert!(assemble_patch(&state, &params).is_none(), "no chunk => None");
+        assert!(params.lock().unwrap().is_some(), "params untouched when no chunk");
+        *state.lock().unwrap() = Some(vec![1, 2, 3]);
+        let p = assemble_patch(&state, &params).unwrap();
+        assert_eq!(p.chunk, vec![1, 2, 3]);
+        assert_eq!(p.params, vec![(7, 0.5)]);
+        assert!(p.program.is_none());
+        assert!(state.lock().unwrap().is_none() && params.lock().unwrap().is_none(), "taken");
+    }
+
+    #[test]
+    fn v364_commit_harvest_keeps_only_edited_params() {
+        let state = Mutex::new(None);
+        let params: SharedPatch = Arc::new(Mutex::new(None));
+        let edited: std::collections::HashSet<u32> = [2u32].into_iter().collect();
+        let all = vec![(1u32, 0.25f64), (2, 0.75)];
+        commit_harvest(&state, &params, vec![9], Some(all.into_iter()), &edited);
+        assert_eq!(state.lock().unwrap().clone(), Some(vec![9]));
+        assert_eq!(params.lock().unwrap().clone(), Some(vec![(2, 0.75)]));
+        // failed get_parameters: chunk-only, params cell untouched
+        let state2 = Mutex::new(None);
+        let params2: SharedPatch = Arc::new(Mutex::new(None));
+        commit_harvest(&state2, &params2, vec![4], None::<std::vec::IntoIter<(u32, f64)>>, &edited);
+        assert_eq!(state2.lock().unwrap().clone(), Some(vec![4]));
+        assert!(params2.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn v364_close_handshake_settles_and_twins_use_shared_scaffolds() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = AtomicBool::new(false);
+        let closed = AtomicBool::new(true);
+        close_handshake(&stop, &closed, "x");
+        assert!(stop.load(Ordering::SeqCst));
+        for os in ["x11", "win32"] {
+            let path = format!("{}/src/vstedit/{}.rs", env!("CARGO_MANIFEST_DIR"), os);
+            let src = std::fs::read_to_string(&path).unwrap();
+            let body = src.split("\n#[cfg(test)]").next().unwrap();
+            let code: String = body.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+            assert_eq!(code.matches("super::identity_title(&self.title)").count(), 3, "{os}: decorate x3");
+            assert_eq!(code.matches("super::assemble_patch(").count(), 1, "{os}: take_patch");
+            assert_eq!(code.matches("super::close_handshake(").count(), 1, "{os}: close");
+            assert_eq!(code.matches("super::commit_harvest(").count(), 1, "{os}: harvest3");
+            assert!(!code.contains("u{2014} {}\", self.title"), "{os}: inline title format regressed");
+            assert!(!code.contains("close did not settle"), "{os}: close body re-inlined");
+        }
+    }
+}
+
 // ================================================================ clap (v259)
 
 /// One CLAP editor hand-off (card t_de9809a4, v259). Built by
