@@ -17020,7 +17020,7 @@ impl App {
         if let Some(n) = placed {
             // v386: a paint stroke's own echo ("paint: drag along a row…" /
             // "painting C4 · 5 note(s)") must survive the audition line.
-            let paint_echo = self.status.starts_with("paint").then(|| self.status.clone());
+            let paint_echo = self.status.starts_with("paint").then(|| self.status.to_string());
             self.audition_note(n);
             if let Some(e) = paint_echo {
                 self.status = e;
