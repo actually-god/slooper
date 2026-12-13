@@ -554,6 +554,61 @@ mod tests {
         );
     }
 
+    /// v376 (t_2895d794): the v84 doctrine — "every lib-suite run is wrapped
+    /// by scripts/ci-suite-guard.sh" — must be TRUE in ci.yml, not
+    /// aspirational. A bare `cargo test` step false-greens a dead pin when
+    /// the v35/v73 vendor exit-hush forces rc 0 after libtest printed
+    /// `test result: FAILED` (v79). The Doctests + both isolated-pair steps
+    /// were bare until v376. Two deliberate exceptions stay unwrapped, each
+    /// with a stated premise (mirrored in the ci.yml comment): `--no-run`
+    /// (compile-only — no `test result:` line can exist, so the guard's
+    /// missing-summary rule would FALSE-FAIL it) and the v259 CLAP-evidence
+    /// step (win job, continue-on-error; its evidence-line verdict rules out
+    /// skip-paths AND filtered-out vacuity, which a 0-passed/filtered-out
+    /// summary line would pass).
+    #[test]
+    fn v376_every_ci_suite_run_is_guard_wrapped() {
+        let wf = w11_repo_file(".github/workflows/ci.yml");
+        // Active lines only: the doctrine comment and the W7 staging prose
+        // discuss `cargo test` without running it.
+        let mut bare: Vec<&str> = Vec::new();
+        for l in wf.lines() {
+            let l = l.trim_start();
+            if l.starts_with('#') {
+                continue;
+            }
+            if !l.contains("cargo test") || l.contains("ci-suite-guard.sh") {
+                continue;
+            }
+            // The two named exceptions (premise above + ci.yml comment).
+            if l.contains("--no-run") || l.contains("v259_real_clap_editor_paints_any_os") {
+                continue;
+            }
+            bare.push(l);
+        }
+        assert!(
+            bare.is_empty(),
+            "bare `cargo test` step(s) bypass ci-suite-guard.sh (v84 doctrine) \
+             — wrap them, or justify an exception in the ci.yml comment: {bare:#?}"
+        );
+        // Positive leg: the six v376 wraps are live. The labels are the log
+        // file names + SUMMARY-GUARD markers; a rename must retarget this
+        // pin in the same commit (house mirror rule).
+        for label in [
+            "linux-doctests",
+            "linux-pair-editor-docks",
+            "linux-pair-editor-resizes",
+            "linux-pair-fx-auto-slider",
+            "linux-pair-fx-bridge-slider",
+            "linux-pair-fx-teardown",
+        ] {
+            assert!(
+                wf.contains(&format!("ci-suite-guard.sh {label} ")),
+                "guard label `{label}` missing — the v376 wrap was removed or renamed"
+            );
+        }
+    }
+
     // ---- GPL-2 sample-blob compliance (t_2d1da517): the embedded piano
     // blob derives from the GPL-2 TimGM6mb soundfont, so EVERY release
     // medium must carry the notice + full license text on-media — the
