@@ -1903,7 +1903,7 @@ fn v355_paint_guarded_catches_injected_panic() {
 /// v355 hook cooperation: main.rs's process panic hook aborts on every
 /// panic at panic START — before any unwind — so a `catch_unwind` guard
 /// is unreachable unless the hook stands down for it. The hook consults
-/// `overlay::pass_is_guarded()`. Behavior leg: a recording hook with the
+/// `crate::theme::guarded()`. Behavior leg: a recording hook with the
 /// SAME policy sees `true` inside the guarded pass and `false` outside,
 /// and the depth is balanced after the unwind. Source leg: main.rs's
 /// active hook consults the policy BEFORE its abort.
@@ -1940,11 +1940,11 @@ fn v355_hook_policy_stands_down_only_inside_the_guard() {
         protected: &[],
     };
 
-    assert!(!overlay::pass_is_guarded(), "outside the pass: not guarded");
+    assert!(!crate::theme::guarded(), "outside the pass: not guarded");
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {
         // The policy main.rs applies: abort unless guarded. Record it.
-        if overlay::pass_is_guarded() {
+        if crate::theme::guarded() {
             SEEN_GUARDED.fetch_add(1, Ordering::SeqCst);
         } else {
             SEEN_BARE.fetch_add(1, Ordering::SeqCst);
@@ -1965,7 +1965,7 @@ fn v355_hook_policy_stands_down_only_inside_the_guard() {
     );
     assert_eq!(SEEN_GUARDED.load(Ordering::SeqCst), 1, "hook stood down inside the guard");
     assert_eq!(SEEN_BARE.load(Ordering::SeqCst), 1, "hook keeps aborting outside the guard");
-    assert!(!overlay::pass_is_guarded(), "depth balanced after the unwind");
+    assert!(!crate::theme::guarded(), "depth balanced after the unwind");
 
     // Source leg: main.rs's ACTIVE hook consults the policy before abort.
     let m = include_str!("../main.rs");
@@ -1980,7 +1980,68 @@ fn v355_hook_policy_stands_down_only_inside_the_guard() {
         }
         None
     };
-    let i_policy = active(concat!("overlay::pass_is_", "guarded()")).expect("main hook consults the guard policy");
+    let i_policy = active(concat!("theme::gua", "rded()")).expect("main hook consults the guard policy");
     let i_abort = active(concat!("std::process::", "abort();")).expect("hook still aborts (v42 rule)");
     assert!(i_policy < i_abort, "the policy check precedes the abort");
+}
+
+/// v379 (card t_e18d39a3, row 12): the resolver's `catch_unwind` was
+/// unreachable in the shipped binary for the same reason as the overlay
+/// pass (v355) — main's hook aborts at panic START. `resolve()` now holds
+/// the shared guard depth, so the hook's `theme::guarded()` policy stands
+/// down inside it. Behavior leg: a recording hook with main.rs's policy sees
+/// guarded=true for a panic inside `resolve()` and guarded=false for the
+/// same panic through the bare `resolve_inner`; depth is balanced after.
+/// Source leg: `resolve` enters the depth BEFORE its catch.
+#[test]
+fn v379_resolver_hook_policy_stands_down_only_inside_the_guard() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEEN_GUARDED: AtomicU32 = AtomicU32::new(0);
+    static SEEN_BARE: AtomicU32 = AtomicU32::new(0);
+    SEEN_GUARDED.store(0, Ordering::SeqCst);
+    SEEN_BARE.store(0, Ordering::SeqCst);
+
+    assert!(!crate::theme::guarded(), "outside the resolver: not guarded");
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {
+        if crate::theme::guarded() {
+            SEEN_GUARDED.fetch_add(1, Ordering::SeqCst);
+        } else {
+            SEEN_BARE.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    // (1) a panic INSIDE resolve(): hook sees guarded=true, Err(Diag) out.
+    inject_panic();
+    let r = resolve("p.theme.jsonc", "p", r##"{"slooper-theme":1}"##);
+    // (2) the same panic through the bare inner resolver: guarded=false.
+    inject_panic();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        resolve_inner("p.theme.jsonc", "p", r##"{"slooper-theme":1}"##)
+    }));
+    std::panic::set_hook(prev);
+
+    let diags = r.expect_err("the injected panic surfaces as Err");
+    assert!(diags[0].msg.contains("internal error"), "row 12: stated");
+    assert_eq!(SEEN_GUARDED.load(Ordering::SeqCst), 1, "hook stood down inside resolve()");
+    assert_eq!(SEEN_BARE.load(Ordering::SeqCst), 1, "hook keeps aborting outside the guard");
+    assert!(!crate::theme::guarded(), "depth balanced after the unwind");
+    assert!(resolve("p.theme.jsonc", "p", r##"{"slooper-theme":1}"##).is_ok(), "one-shot");
+
+    // Source leg: inside `resolve`, the depth is entered before the catch.
+    let m = include_str!("mod.rs");
+    let f = m.find("pub fn resolve(file: &str, id: &str, src: &str)").expect("resolve fn");
+    let body = &m[f..f + 900];
+    let active = |needle: &str| -> Option<usize> {
+        let mut off = 0usize;
+        for line in body.lines() {
+            if line.contains(needle) && !line.trim_start().starts_with("//") {
+                return Some(off);
+            }
+            off += line.len() + 1;
+        }
+        None
+    };
+    let i_depth = active(concat!("GuardDepth::", "enter()")).expect("resolve enters the depth");
+    let i_catch = active(concat!("std::panic::catch_", "unwind(")).expect("resolve catches");
+    assert!(i_depth < i_catch, "depth entered before the catch");
 }
