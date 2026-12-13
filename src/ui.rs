@@ -14567,7 +14567,7 @@ impl App {
                 idx,
                 true,
                 "Automation",
-                egui::Id::new("dynwin-auto"),
+                egui::Id::new(AUTO_WIN_ID),
                 // v44: explicit natural size (HEAD auto-expanded from
                 // content to ~685x459; a clipped body needs the defaults —
                 // 620 was too narrow and truncated the length DragValue).
@@ -16686,9 +16686,14 @@ impl App {
         // v305: bind the hover once — the zoom anchors below need the
         // same pointer reading the over_canvas gate used.
         let hover = ui.ctx().pointer_hover_pos();
-        let over_canvas = roll
-            .canvas_rect
-            .is_some_and(|r| hover.is_some_and(|p| r.contains(p)));
+        // v385: layer-aware — the roll claims the wheel only while IT is
+        // the topmost layer under the pointer: a window stacked on top
+        // of the roll wins the wheel wherever the cursor is over THAT
+        // window (the reported "roll under the synth selector" bug).
+        // Docked: the dock paints the body in the panel tree = egui's
+        // background layer.
+        let owner = dyn_wheel_layer(self, DynKind::Roll, egui::Id::new(ROLL_WIN_ID));
+        let over_canvas = roll.canvas_rect.is_some_and(|r| wheel_over(ui.ctx(), owner, r, hover));
         let mut wheel_dx = 0.0f32;
         let mut wheel_dy = 0.0f32;
         if over_canvas {
@@ -16922,7 +16927,7 @@ impl App {
                 idx,
                 true,
                 "\u{266b} Piano roll",
-                egui::Id::new("piano_roll_win"),
+                egui::Id::new(ROLL_WIN_ID),
                 // Fill the GUI: open near-fullscreen so composing gets room.
                 |w| {
                     w.default_pos(egui::pos2(36.0, 70.0)).default_size([
@@ -26846,7 +26851,15 @@ impl App {
         // hover over a node, or HOLD one mid-drag, wheel = amount.
         // Checked FIRST — the window floats over the arranger.
         let edit_pts = std::mem::take(&mut self.auto_edit_pts);
-        if !edit_pts.is_empty() {
+        // v385: the bend fires only while the manager OWNS the wheel at
+        // the pointer — a window stacked on top of it (or the roll
+        // raised over it) wins the gesture instead.
+        let edit_owned = wheel_layer_owns(
+            ui.ctx(),
+            dyn_wheel_layer(self, DynKind::Auto, egui::Id::new(AUTO_WIN_ID)),
+            ui.ctx().pointer_hover_pos(),
+        );
+        if edit_owned && !edit_pts.is_empty() {
             if let Some(hp) = ui.ctx().pointer_hover_pos() {
                 let hit = if let Some(ed) = self.auto_edit.as_ref() {
                     let held = ed.drag;
@@ -26888,7 +26901,16 @@ impl App {
             }
         }
         let npoints = std::mem::take(&mut self.auto_node_pts);
-        if !npoints.is_empty() {
+        // v385: the node dots paint on the grid's automation lane — a
+        // BACKGROUND-layer surface: a floating window covering the
+        // pointer takes the wheel instead, so the bend must not fire
+        // through it.
+        let nodes_owned = wheel_layer_owns(
+            ui.ctx(),
+            egui::LayerId::background(),
+            ui.ctx().pointer_hover_pos(),
+        );
+        if nodes_owned && !npoints.is_empty() {
             let hp = ui.ctx().input(|i| i.pointer.hover_pos());
             if let Some(hp) = hp {
                 if let Some((asset, idx, _)) = npoints
@@ -26940,11 +26962,28 @@ impl App {
         // While the pointer sits over an open piano-roll canvas its
         // ctrl/alt-wheel gestures belong to the ROLL (time / row zoom) —
         // leave those events for `piano_roll_window`'s own router.
+        // v385: layer-aware, mirroring the roll router's own gate
+        // exactly — the carve-out may only yield to the roll while the
+        // roll IS the topmost layer under the pointer.
+        let roll_hover = ui.ctx().pointer_hover_pos();
         let over_roll = self
             .piano_roll
             .as_ref()
             .and_then(|r| r.canvas_rect)
-            .is_some_and(|r| ui.ctx().pointer_hover_pos().is_some_and(|p| r.contains(p)));
+            .is_some_and(|r| {
+                wheel_over(
+                    ui.ctx(),
+                    dyn_wheel_layer(self, DynKind::Roll, egui::Id::new(ROLL_WIN_ID)),
+                    r,
+                    roll_hover,
+                )
+            });
+        // v385: a floating window topmost at the pointer OWNS the wheel —
+        // the timeline must not zoom or pan through it (the reported
+        // "some subwindows always win" class, inverted: the main grid
+        // must not win either). Docked panel surfaces keep the wheel
+        // (background layer = not covered).
+        let covered = !wheel_uncovered(ui.ctx());
         ui.ctx().input_mut(|i| {
             i.events.retain(|e| match e {
                 egui::Event::PointerButton {
@@ -26969,14 +27008,17 @@ impl App {
                     modifiers,
                     ..
                 } => {
-                    if (modifiers.command || modifiers.ctrl) && !(over_roll && !modifiers.shift) {
+                    if (modifiers.command || modifiers.ctrl)
+                        && !(over_roll && !modifiers.shift)
+                        && !covered
+                    {
                         let s = match unit {
                             egui::MouseWheelUnit::Line => ZOOM_WHEEL_LINE,
                             _ => ZOOM_WHEEL_PX,
                         };
                         zoom_ln += (delta.y * s).clamp(-1.5, 1.5);
                         false
-                    } else if modifiers.shift && !over_mix {
+                    } else if modifiers.shift && !over_mix && !covered {
                         // Line-unit notches carry ~3 units per click; scale
                         // them so one notch pans a real chunk of the view
                         // (the old unscaled `delta * 2.0` moved ~6 px and
@@ -29887,6 +29929,74 @@ pub(crate) fn win_id_hints(app: &App) -> String {
     }
     v.join(" ")
 }
+/// v385 (card t_c3d6ff65): the piano roll's floating-window id — ONE
+/// home shared by its builder (the `dyn_window` call in `roll_pass`)
+/// and its wheel-ownership lookups (the roll's own router + the global
+/// pre-pass). Drift here = the gate checks a layer nobody paints on =
+/// the roll silently yields the wheel forever.
+const ROLL_WIN_ID: &str = "piano_roll_win";
+/// v385: the automation manager's floating-window id (same law).
+const AUTO_WIN_ID: &str = "dynwin-auto";
+
+/// v385: the wheel-ownership layer of a floating slooper window —
+/// egui gives every `Area`/`Window` an `Order::Middle` layer keyed by
+/// the builder's id (`Window::id`), so the layer is reconstructible
+/// from the SAME id the builder passes.
+fn float_wheel_layer(id: egui::Id) -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, id)
+}
+
+/// v385: the wheel-ownership layer of a dynamic window RIGHT NOW:
+/// floating = its window layer; docked = the dock paints the body
+/// inside the panel tree, i.e. on egui's background layer. An
+/// unregistered kind falls back to the floating layer (the window
+/// cannot paint at all then, so the gate simply yields).
+fn dyn_wheel_layer(app: &App, kind: DynKind, float_id: egui::Id) -> egui::LayerId {
+    match app.dyn_wins.iter().position(|w| w.kind == kind) {
+        Some(n) if is_docked(app, 4 + n) => egui::LayerId::background(),
+        _ => float_wheel_layer(float_id),
+    }
+}
+
+/// v385: does `owner` own the wheel at `hover`? THE single gate every
+/// custom wheel consumer must run before it consumes or zeroes wheel
+/// events: the topmost layer at the pointer must BE the owner. A
+/// floating window stacked on top of the owner wins the wheel wherever
+/// the cursor is over THAT window — the covered surface must neither
+/// consume nor zero the wheel (the reported "piano roll steals the
+/// wheel from a synth window stacked on top of it" class).
+///
+/// Deliberately NOT `Context::rect_contains_pointer`: that one keys on
+/// `interact_pos` (press-aware) while slooper's wheel gates have always
+/// read `hover_pos`, and the headless harness only ever reports plain
+/// hovers (the v240 measurement). Same layer semantics otherwise.
+fn wheel_layer_owns(ctx: &egui::Context, owner: egui::LayerId, hover: Option<egui::Pos2>) -> bool {
+    hover.is_some_and(|p| ctx.layer_id_at(p) == Some(owner))
+}
+
+/// [`wheel_layer_owns`] + the surface's own rect gate, in one call.
+fn wheel_over(
+    ctx: &egui::Context,
+    owner: egui::LayerId,
+    rect: egui::Rect,
+    hover: Option<egui::Pos2>,
+) -> bool {
+    hover.is_some_and(|p| rect.contains(p)) && wheel_layer_owns(ctx, owner, hover)
+}
+
+/// v385: no floating window is topmost at the pointer — the panel
+/// tree's own surfaces (main grid, docked panels) keep the wheel; a
+/// `Order::Middle` layer at the pointer = a floating window covering
+/// it takes the gesture instead. (egui registers the background layer
+/// as a full-viewport fallback area, so `layer_id_at` returns exactly
+/// that layer when no window covers the pointer.)
+fn wheel_uncovered(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.hover_pos()).is_none_or(|p| {
+        ctx.layer_id_at(p)
+            .is_none_or(|l| l.order != egui::Order::Middle)
+    })
+}
+
 fn is_docked(app: &App, idx: usize) -> bool {
     if idx < 4 {
         app.side_wins.dock[idx][0] == 1
@@ -60724,6 +60834,529 @@ mod tests {
         assert!(
             (app.auto_edit.as_ref().unwrap().nodes[1].c - before).abs() < 1e-6,
             "wheel off a node leaves curvature alone"
+        );
+    }
+
+    // ---- v385 (card t_c3d6ff65): the wheel follows the cursor's layer ----
+
+    /// A wheel event for the v385 pins (one Line notch up/down with the
+    /// given modifiers — the roll router and the pre-pass both read the
+    /// raw event list, exactly like the v264/v305 wheel pins).
+    fn v385_wheel(dy: f32, m: egui::Modifiers) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: m,
+        }
+    }
+
+    /// The roll + timeline state the wheel pins watch: row scroll, time
+    /// zoom, row zoom, the timeline's own zoom and pan.
+    fn v385_snap(app: &App) -> (f32, f32, f32, f32, f32) {
+        let r = app.piano_roll.as_ref().unwrap();
+        (
+            r.vscroll_px,
+            r.px_per_beat,
+            r.row_h,
+            app.px_per_sec,
+            app.hscroll,
+        )
+    }
+
+    /// v385 (card t_c3d6ff65) AC1: THE reported bug — a floating window
+    /// stacked on top of the piano roll (here the SYNTHS picker, the
+    /// "synth selector" of the report) used to lose the wheel to the
+    /// roll wherever the roll's canvas RECT contained the pointer, so
+    /// the roll moved and the window on top never saw the gesture. The
+    /// pin drives the real router through real frames: over the COVERED
+    /// region the roll and the timeline must stay put for plain, ctrl
+    /// and alt wheel; over the EXPOSED region the roll scrolls / zooms
+    /// exactly as before (the positive control proves the gesture
+    /// machinery itself works — the pin cannot pass vacuously).
+    #[test]
+    fn v385_wheel_follows_cursor_roll_under_synth_picker() {
+        let mut app = headless_app("v385rollunder");
+        let ctx = egui::Context::default();
+        v52_roll_rig(&mut app, &ctx);
+        // Empty pattern (the rig clears the notes): the wheel over the
+        // canvas can only SCROLL — a note under the pointer would trim
+        // velocity instead and blur the assertion.
+        app.piano_roll.as_mut().unwrap().vscroll_px = 100.0;
+        frame(&mut app, &ctx, vec![]);
+        let canvas = app
+            .piano_roll
+            .as_ref()
+            .unwrap()
+            .canvas_rect
+            .expect("roll canvas rect");
+        // The picker opens floating and is drawn AFTER the roll in the
+        // frame, so egui's layer stack puts it on top where they overlap.
+        app.synth_pick = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        let pidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Synths(0))
+            .map(|n| 4 + n)
+            .expect("picker slot registered");
+        // Park the picker deep inside the canvas (store + forced frame —
+        // the v305 geometry-writer pattern `undock_to` ends with).
+        let pr = [
+            canvas.min.x + canvas.width() * 0.15,
+            canvas.min.y + canvas.height() * 0.15,
+            canvas.width() * 0.30,
+            canvas.height() * 0.40,
+        ];
+        *win_rect_mut(&mut app, pidx) = pr;
+        app.request_float_rect(pidx, pr);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let picker = egui::Rect::from_min_size(
+            egui::pos2(win_rect(&app, pidx)[0], win_rect(&app, pidx)[1]),
+            egui::vec2(win_rect(&app, pidx)[2], win_rect(&app, pidx)[3]),
+        );
+        let covered = egui::pos2(picker.center().x, picker.center().y);
+        let exposed = egui::pos2(canvas.max.x - 90.0, canvas.max.y - 60.0);
+        // Geometry sanity: both points on the canvas, only the covered
+        // one under the picker window.
+        assert!(canvas.contains(covered) && canvas.contains(exposed), "pin geometry");
+        assert!(picker.contains(covered), "covered point under the picker");
+        assert!(!picker.contains(exposed), "exposed point clear of the picker");
+
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+        let alt = egui::Modifiers {
+            alt: true,
+            ..egui::Modifiers::NONE
+        };
+
+        // --- COVERED: the picker is the topmost layer — nothing moves ---
+        let s0 = v385_snap(&app);
+        for (dy, m, what) in [
+            (1.0, egui::Modifiers::NONE, "plain"),
+            (1.0, ctrl, "ctrl (time zoom)"),
+            (1.0, alt, "alt (row zoom)"),
+        ] {
+            frame(&mut app, &ctx, vec![moved(covered)]);
+            frame(&mut app, &ctx, vec![v385_wheel(dy, m)]);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(
+                v385_snap(&app),
+                s0,
+                "the {what} wheel over the COVERED region must not touch \
+                 the roll or the timeline (the picker on top owns it)"
+            );
+        }
+
+        // --- EXPOSED: the roll is the topmost layer — it acts ---
+        frame(&mut app, &ctx, vec![moved(exposed)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        let s1 = v385_snap(&app);
+        assert!(
+            s1.0 > s0.0,
+            "the plain wheel over the EXPOSED region scrolls the roll ({} -> {})",
+            s0.0,
+            s1.0
+        );
+        assert_eq!(s1.1, s0.1, "plain wheel does not zoom");
+        // ctrl+wheel: the roll's time zoom fires; the timeline does NOT.
+        frame(&mut app, &ctx, vec![moved(exposed)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, ctrl)]);
+        frame(&mut app, &ctx, vec![]);
+        let s2 = v385_snap(&app);
+        assert_ne!(
+            s2.1, s1.1,
+            "ctrl+wheel over the EXPOSED region zooms the roll's time axis"
+        );
+        assert_eq!(
+            s2.3, s1.3,
+            "the timeline must not zoom through the roll's canvas"
+        );
+        // alt+wheel: the roll's row zoom fires.
+        frame(&mut app, &ctx, vec![moved(exposed)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, alt)]);
+        frame(&mut app, &ctx, vec![]);
+        let s3 = v385_snap(&app);
+        assert_ne!(
+            s3.2, s2.2,
+            "alt+wheel over the EXPOSED region zooms the roll's rows"
+        );
+    }
+
+    /// v385 AC1 variant: the SAME contract with the roll DOCKED (the
+    /// v30-batch-2 default layout) — a docked panel body lives on
+    /// egui's background layer, so a floating window stacked on it must
+    /// win the wheel over its covered region; the exposed part of the
+    /// docked canvas keeps scrolling the roll.
+    #[test]
+    fn v385_wheel_docked_roll_yields_to_covering_window() {
+        let mut app = headless_app("v385dockedroll");
+        let ctx = egui::Context::default();
+        let _canvas = open_roll_headless(&mut app, &ctx);
+        let ridx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Roll)
+            .map(|n| 4 + n)
+            .expect("roll slot registered");
+        app.piano_roll.as_mut().unwrap().vscroll_px = 100.0;
+        // Dock the roll, then let the dock path paint its canvas.
+        dock_at(&mut app, ridx, 0, egui::pos2(60.0, 200.0));
+        for _ in 0..6 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(is_docked(&app, ridx), "roll docked");
+        let canvas = app
+            .piano_roll
+            .as_ref()
+            .unwrap()
+            .canvas_rect
+            .expect("docked roll canvas rect");
+        app.synth_pick = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        let pidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Synths(0))
+            .map(|n| 4 + n)
+            .expect("picker slot registered");
+        // Cover the LEFT part of the docked canvas (relative sizing —
+        // robust to whatever width the dock gives the panel).
+        let pr = [
+            canvas.min.x,
+            canvas.min.y,
+            canvas.width() * 0.45,
+            canvas.height(),
+        ];
+        *win_rect_mut(&mut app, pidx) = pr;
+        app.request_float_rect(pidx, pr);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let picker = egui::Rect::from_min_size(
+            egui::pos2(win_rect(&app, pidx)[0], win_rect(&app, pidx)[1]),
+            egui::vec2(win_rect(&app, pidx)[2], win_rect(&app, pidx)[3]),
+        );
+        let covered = egui::pos2(
+            (canvas.min.x + picker.min.x).max(canvas.min.x) + 20.0,
+            canvas.center().y,
+        );
+        let exposed = egui::pos2(canvas.max.x - 60.0, canvas.center().y);
+        assert!(canvas.contains(covered) && canvas.contains(exposed), "pin geometry");
+        assert!(picker.contains(covered), "covered point under the picker");
+        assert!(!picker.contains(exposed), "exposed point clear of the picker");
+
+        let s0 = v385_snap(&app);
+        frame(&mut app, &ctx, vec![moved(covered)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            v385_snap(&app),
+            s0,
+            "the docked roll must not eat the wheel under a floating window"
+        );
+        frame(&mut app, &ctx, vec![moved(exposed)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.piano_roll.as_ref().unwrap().vscroll_px > s0.0,
+            "the exposed part of the docked canvas still scrolls ({} -> {})",
+            s0.0,
+            app.piano_roll.as_ref().unwrap().vscroll_px
+        );
+    }
+
+    /// v385 AC2/AC3: "raising a window changes the owner on the next
+    /// frame" + the POSITIVE leg of the contract — the topmost window's
+    /// OWN wheel consumer fires. The automation manager (drawn after the
+    /// roll, so topmost over it) bends the node under the pointer; then
+    /// the roll is raised with a real title-bar click and the SAME wheel
+    /// over the SAME dot must no longer bend — the raised roll takes the
+    /// gesture at that pixel instead.
+    #[test]
+    fn v385_wheel_topmost_window_acts_over_roll() {
+        use crate::automation::Node;
+        let mut app = headless_app("v385bend");
+        let ctx = egui::Context::default();
+        v52_roll_rig(&mut app, &ctx);
+        app.piano_roll.as_mut().unwrap().vscroll_px = 100.0;
+        frame(&mut app, &ctx, vec![]);
+        let canvas = app
+            .piano_roll
+            .as_ref()
+            .unwrap()
+            .canvas_rect
+            .expect("roll canvas rect");
+        v26_manager_open(&mut app, &ctx);
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        app.auto_edit.as_mut().unwrap().nodes = vec![
+            Node { t: 0, v: 1.0, c: 0.0 },
+            Node { t: len / 2, v: 1.0, c: 0.0 },
+            Node { t: len, v: 1.0, c: 0.0 },
+        ];
+        let aidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Auto)
+            .map(|n| 4 + n)
+            .expect("auto slot registered");
+        // Park the manager deep inside the roll's canvas.
+        let ar = [
+            canvas.min.x + canvas.width() * 0.25,
+            canvas.min.y + canvas.height() * 0.20,
+            canvas.width() * 0.35,
+            canvas.height() * 0.45,
+        ];
+        *win_rect_mut(&mut app, aidx) = ar;
+        app.request_float_rect(aidx, ar);
+        v26_settle(&mut app, &ctx);
+        let node_pt = app
+            .auto_edit_pts
+            .iter()
+            .find(|(i, _)| *i == 1)
+            .map(|(_, p)| *p)
+            .expect("node 1's dot registered");
+        assert!(
+            canvas.contains(node_pt),
+            "the node dot must sit over the roll's canvas for the overlap"
+        );
+
+        // --- manager topmost: the wheel over its node BENDS (its own
+        // consumer fires — the positive leg) ---
+        frame(&mut app, &ctx, vec![moved(node_pt)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            (app.auto_edit.as_ref().unwrap().nodes[1].c - 0.1).abs() < 1e-6,
+            "the topmost manager bends its node (got {})",
+            app.auto_edit.as_ref().unwrap().nodes[1].c
+        );
+        assert!(
+            app.status.contains("bent (wheel)"),
+            "the bend echoes: {}",
+            app.status
+        );
+
+        // --- raise the roll with a real title-bar click (clear of the
+        // manager so the press lands on the roll's own layer) ---
+        let wr = win_rect(&app, {
+            let n = app
+                .dyn_wins
+                .iter()
+                .position(|w| w.kind == DynKind::Roll)
+                .expect("roll slot");
+            4 + n
+        });
+        let title = egui::pos2(wr[0] + 40.0, wr[1] + 10.0);
+        let mgr = egui::Rect::from_min_size(
+            egui::pos2(win_rect(&app, aidx)[0], win_rect(&app, aidx)[1]),
+            egui::vec2(win_rect(&app, aidx)[2], win_rect(&app, aidx)[3]),
+        );
+        assert!(!mgr.contains(title), "the title point must be clear of the manager");
+        click_pt(&mut app, &ctx, title);
+        frame(&mut app, &ctx, vec![]); // the raise lands at the END of that frame
+
+        // --- roll topmost: the same wheel over the same dot must NOT
+        // bend through it — the raised roll takes the gesture there ---
+        let c0 = app.auto_edit.as_ref().unwrap().nodes[1].c;
+        let v0 = app.piano_roll.as_ref().unwrap().vscroll_px;
+        frame(&mut app, &ctx, vec![moved(node_pt)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            (app.auto_edit.as_ref().unwrap().nodes[1].c - c0).abs() < 1e-6,
+            "a covered manager must not bend through the raised roll (got {})",
+            app.auto_edit.as_ref().unwrap().nodes[1].c
+        );
+        assert!(
+            app.piano_roll.as_ref().unwrap().vscroll_px != v0,
+            "the raised roll takes the wheel at that pixel ({} -> {})",
+            v0,
+            app.piano_roll.as_ref().unwrap().vscroll_px
+        );
+    }
+
+    /// v385 AC3: the MAIN GRID (the background layer) must not pan or
+    /// zoom while a floating window covers the pointer — and the SAME
+    /// gestures still work once the window is moved away (the positive
+    /// control; without it the pin could pass by never delivering a
+    /// wheel at all).
+    #[test]
+    fn v385_wheel_grid_keeps_its_wheel_unless_covered() {
+        let mut app = headless_app("v385gridcover");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let gp = app
+            .lane_rects
+            .first()
+            .map(|(_, r)| r.center())
+            .expect("a lane rect to stand on");
+        app.synth_pick = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        let pidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Synths(0))
+            .map(|n| 4 + n)
+            .expect("picker slot registered");
+        let pr = [gp.x - 160.0, gp.y - 110.0, 320.0, 220.0];
+        *win_rect_mut(&mut app, pidx) = pr;
+        app.request_float_rect(pidx, pr);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let covered = egui::pos2(
+            win_rect(&app, pidx)[0] + win_rect(&app, pidx)[2] / 2.0,
+            win_rect(&app, pidx)[1] + win_rect(&app, pidx)[3] / 2.0,
+        );
+        let shift = egui::Modifiers {
+            shift: true,
+            ..egui::Modifiers::NONE
+        };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+
+        // --- covered: the grid keeps its wheel (nothing happens) ---
+        let (z0, h0) = (app.px_per_sec, app.hscroll);
+        frame(&mut app, &ctx, vec![moved(covered)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, ctrl)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.px_per_sec, z0,
+            "the grid must not time-zoom through a floating window"
+        );
+        // dy = -1: the pan law clamps hscroll at 0, so a +1 notch could
+        // mask a stolen gesture behind the clamp.
+        frame(&mut app, &ctx, vec![moved(covered)]);
+        frame(&mut app, &ctx, vec![v385_wheel(-1.0, shift)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.hscroll, h0,
+            "the grid must not pan through a floating window"
+        );
+
+        // --- positive control: window moved away — same gestures work ---
+        let away = [1240.0f32, 720.0, 180.0, 110.0];
+        *win_rect_mut(&mut app, pidx) = away;
+        app.request_float_rect(pidx, away);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let z1 = app.px_per_sec;
+        frame(&mut app, &ctx, vec![moved(gp)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, ctrl)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_ne!(
+            app.px_per_sec, z1,
+            "uncovered, the ctrl+wheel zooms the timeline (control)"
+        );
+        let h1 = app.hscroll;
+        frame(&mut app, &ctx, vec![moved(gp)]);
+        frame(&mut app, &ctx, vec![v385_wheel(-1.0, shift)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_ne!(
+            app.hscroll, h1,
+            "uncovered, the shift+wheel pans the timeline (control)"
+        );
+    }
+
+    /// v385 AC: the wheel-ownership gate has ONE home and every custom
+    /// wheel consumer routes through it — a raw-rect wheel gate must not
+    /// come back (the card's class law: "a window that is not topmost
+    /// under the cursor must neither consume nor zero the wheel"). Every
+    /// needle is concat-split so this pin's OWN source — which lives in
+    /// the very file it scans — cannot satisfy an assertion vacuously
+    /// (the repo's source-pin trap, both polarities).
+    #[test]
+    fn v385_wheel_gate_single_home() {
+        let ui_src = include_str!("ui.rs");
+        let usage = include_str!("../docs/USAGE.md");
+        // THE one home: each helper is defined exactly once.
+        for (needle, n) in [
+            (concat!("fn float_wheel_layer", "("), 1),
+            (concat!("fn dyn_wheel_layer", "("), 1),
+            (concat!("fn wheel_layer_owns", "("), 1),
+            (concat!("fn wheel_over", "("), 1),
+            (concat!("fn wheel_uncovered", "("), 1),
+        ] {
+            assert_eq!(
+                ui_src.matches(needle).count(),
+                n,
+                "{needle} must have exactly {n} definition(s) — ONE home"
+            );
+        }
+        // The consumers route through it: the roll router AND the global
+        // pre-pass both ask the home for the roll's layer (2 sites); the
+        // manager bend asks for its own (1 site); the roll router's rect
+        // gate is the home's one-call form.
+        assert_eq!(
+            ui_src.matches(concat!("dyn_wheel_layer", "(self, DynKind::Roll")).count(),
+            2,
+            "the roll's layer is looked up at exactly the router + the pre-pass"
+        );
+        assert_eq!(
+            ui_src.matches(concat!("dyn_wheel_layer", "(self, DynKind::Auto")).count(),
+            1,
+            "the manager bend gate looks up its own layer"
+        );
+        assert!(
+            ui_src.contains(concat!("wheel_over", "(ui.ctx(), owner, r, hover)")),
+            "the roll router's canvas gate goes through the home"
+        );
+        // The timeline claims carry the covered test (ctrl zoom + shift
+        // pan — both legs of the pre-pass).
+        assert_eq!(
+            ui_src.matches(concat!("&& ", "!covered")).count(),
+            2,
+            "both timeline wheel claims test 'covered'"
+        );
+        // The old raw gates are RETIRED: neither wheel site may read a
+        // bare containment of the hover point any more. (Negative
+        // needles split across TWO literals: a single literal would sit
+        // in this pin's own source — the same file the scan reads — and
+        // the assertion would fail on the pin itself.)
+        assert!(
+            !ui_src.contains(concat!(
+                ".is_some_and(|r| hover.is_some_and(|p| ",
+                "r.contains(p)))"
+            )),
+            "the roll's raw-rect wheel gate is retired"
+        );
+        assert!(
+            !ui_src.contains(concat!(
+                "pointer_hover_pos().is_some_and(|p| ",
+                "r.contains(p))"
+            )),
+            "the pre-pass's raw over_roll gate is retired"
+        );
+        // The window ids have ONE home too: the literals live only in
+        // the consts, the builders reference the consts.
+        assert_eq!(
+            ui_src.matches("\"piano_roll_win\"").count(),
+            1,
+            "the roll window id literal exists only at its const"
+        );
+        assert_eq!(
+            ui_src.matches("\"dynwin-auto\"").count(),
+            1,
+            "the auto window id literal exists only at its const"
+        );
+        // USAGE states the rule (criterion 5).
+        assert!(
+            usage.contains(concat!(
+                "The wheel goes to the window ",
+                "under the cursor"
+            )),
+            "USAGE.md states the wheel-follows-cursor rule"
         );
     }
 
