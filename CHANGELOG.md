@@ -8,6 +8,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Pressing a tab or header control no longer flashes the dock ghost.**
+  A header press is now a pending tap: the blue dock preview appears only
+  once the pointer travels a few pixels or the press is held briefly.
+  Dragging a docked panel still carries it as before.
+- **Disabled sound cards are announced, not silently hidden.** When the
+  only visible audio device is the dummy sink, the I/O panel says so and
+  lists each disabled card with an **Enable** button (Linux, PipeWire).
 - **Windows installer shows the GPL-2.0 license page.** The setup wizard
   now follows the MIT license page with the GPL-2.0 text covering the
   bundled piano samples (TimGM6mb-derived), matching the notice + full
@@ -27,6 +34,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Modifier cursors.** While a held Shift, Ctrl/Cmd or Alt changes what
+  the window under the pointer does, the cursor changes to match: Ctrl or
+  Cmd over the timeline or piano roll shows a zoom cursor, Shift over the
+  timeline, mixer or mix page shows a sideways-pan cursor, and Alt over the
+  automation curve shows a precision crosshair. Releasing the key restores
+  the previous cursor at once; a resize bar or roll hover mode keeps its own
+  cursor. Table: [docs/USAGE.md](docs/USAGE.md#modifier-cursors).
+- **Track color covers the whole track.** A track with a color set now
+  tints its lane rows, mixer strip or mix-page column, and header plate, not
+  only its clips. Opacity is set per theme (`tint.track_alpha`).
 - **Analog theme: patch cables.** With the bundled `analog` theme every
   routing edge in the mixer — track→track routes, sidechain keys and
   per-effect sidechain picks — is drawn as a sagging patch wire between
@@ -69,6 +86,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   2 ms overlay budget. Two additive engine features ride along: a
   `sel(cond, a, b)` conditional and per-track element iteration
   (`for: "tracks"` with `$track` bindings). See `docs/themes/analog.md`.
+- **Fixed interactables.** Mixer controls (strip and column faders, chips,
+  buttons, slider widths) keep a constant size and position when you resize a
+  track or the mixer; only the blank space below or after them grows. A theme
+  can opt back into proportional scaling with `layout.scale_interactables`.
+  The bundled `minimal` theme follows the fixed rule; the built-in look does too.
 - **Bundled 24-EDO notation pack.** A half-sharp / half-flat font pack
   ships in the app: `24edo-standard`, a two-glyph subset of the Bravura
   SMuFL music font (SIL OFL 1.1, renamed per its Reserved Font Name

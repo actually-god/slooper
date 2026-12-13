@@ -43,6 +43,58 @@ the machine-readable contract that seeds itself into your themes folder is
 
 That is the whole loop. Everything below is reference.
 
+## Author tour (one page)
+
+What a theme can touch, in the order you will meet it:
+
+1. **Tokens** — named colors, spacing, rounding, text scale (`chrome.*`,
+   `visuals.*`, `spacing.*`, `text.*`). Set a value, or derive it from `vars`
+   with an expression. Every text tone is checked against the 3:1 floor on the
+   surfaces it sits on. Full list: [Token reference](#token-reference-t1).
+2. **Surfaces** — `surfaces` folds secondary chrome away (never deletes it).
+   Protected surfaces refuse `false`. See [Surface flags](#surface-flags-t2--fold-never-delete).
+3. **Layout behavior** — `layout.scale_interactables` (default `false`) keeps
+   mixer controls a fixed size while a track or the mixer resizes. Set `true`
+   only to restore proportional scaling. See [layout flags](#layout--behavior-flags-v327).
+4. **Custom elements** — `overlay` draws shapes anchored to a named surface
+   (a mixer fader, a strip, the master meter); `skins` re-paints the fader, knob,
+   toggle and LED without changing hit-tests or values. Both are data, not
+   code. See [Custom elements](#custom-elements-t4--overlay-and-skins).
+
+**Add a decoration (minimal example).** Put this in your theme file. It draws a
+small orange bar on top of track 0's fader, and nothing else changes:
+
+```jsonc
+{
+  "slooper-theme": 1,
+  "name": "Fader marker",
+  "overlay": {
+    "elements": [
+      {
+        "id": "fader-marker",
+        "layer": "surface",
+        "anchors": [ { "surface": "mixer.fader", "track": 0, "point": "center" } ],
+        "primitives": [
+          { "kind": "rect", "x": "=$a[0].x - 9.0", "y": "=$a[0].y - 2.0",
+            "w": 18.0, "h": 4.0, "fill": "#ff6a3d", "radius": 2.0 }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Anchor and primitive names come from the [overlay section](#overlay--anchored-primitives);
+`$a[0].x` / `$a[0].y` are the resolved anchor point. An element whose anchor is
+hidden or scrolled out this frame is dropped, never drawn in a stale spot.
+
+**Worked example: `analog`.** The bundled hardware-console theme uses every
+layer above: the palette and `ensure_contrast` for chrome, `skins.fader` /
+`skins.toggle` / `skins.led` for the console controls, `for: "tracks"` for the
+per-track tape bands, and `for: "cables"` for the patch cables over the mixer
+routing. Read [themes/analog.md](themes/analog.md) for what each piece does and
+how to turn it off.
+
 ## File anatomy
 
 ```jsonc
