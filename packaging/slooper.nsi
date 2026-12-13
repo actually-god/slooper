@@ -1,5 +1,5 @@
 ; slooper Windows installer (NSIS) — built by release.yml on
-; windows-latest (NSIS ships with the runner image).
+; windows-latest (NSIS installed on the runner by release.yml if the image lacks it).
 ;
 ;   makensis -DSLOOPER_VER=<ver> -DSLOOPER_SRC=<staged-dir> packaging\slooper.nsi
 ;
