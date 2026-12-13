@@ -23,3 +23,10 @@ tests/fixtures/gnull-home/
 # nested logs (target/test-logs/ and friends) are untouched.
 /*.log
 /logs/
+
+# Patch droppings: `patch`/`git am` and cargo-vendor leave `*.orig` (and
+# `*.rej`) copies beside edited files. A vendored crate re-commits them on
+# every drop (v165 re-created the R1 class), and they invite edits to a shadow
+# copy. The authoritative vendor diff lives in vendor/vst3-host/SLOOPER-PATCH.md.
+*.orig
+*.rej
