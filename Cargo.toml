@@ -35,7 +35,10 @@ egui = "0.36"
 skrifa = "0.44"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Only used to decode the bundled application icon (assets/icon.png).
+# Decodes two PNG surfaces: the bundled application icon (assets/icon.png,
+# src/main.rs) and custom-theme overlay assets (src/theme/overlay.rs
+# decode_asset: guessed-format reader + PNG-only gate + dimension cap).
+# Do not narrow this to the icon-only path.
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Recording import: decode the formats in audio_io::IMPORT_EXTENSIONS into
 # engine-rate mono f32. Explicit features: symphonia's defaults omit the
