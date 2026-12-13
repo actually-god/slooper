@@ -53,6 +53,25 @@ pub const TOKENS: &[Token] = &[
     Token { key: "chrome.knob_fill_hover", kind: Kind::Color, maps: "Kit.knob_fill_hover" },
     Token { key: "chrome.knob_ring", kind: Kind::Color, maps: "Kit.ring" },
     Token { key: "chrome.knob_ring_hover", kind: Kind::Color, maps: "Kit.ring_hover" },
+    // —— data.* (kit::Palette — v390, analog-overhaul S6) ——————————————
+    // The MASTER OUT spectrum + meter TONES. Geometry / mappings / band
+    // thresholds stay engine-owned; the resolver enforces § 3.2 (3:1 floors,
+    // luminance-monotone ramp, trace != hold).
+    Token { key: "data.spec_bed", kind: Kind::Color, maps: "kit::SPEC_BG (spectrum bed)" },
+    Token { key: "data.spec_grid", kind: Kind::Color, maps: "kit::SPEC_GRID (decorative, exempt)" },
+    Token { key: "data.spec_txt", kind: Kind::Color, maps: "kit::SPEC_TXT (axis text)" },
+    Token { key: "data.spec_lo", kind: Kind::Color, maps: "kit::SPEC_RAMP_LO (ramp, quiet)" },
+    Token { key: "data.spec_mid", kind: Kind::Color, maps: "kit::SPEC_RAMP_MID (ramp)" },
+    Token { key: "data.spec_hi", kind: Kind::Color, maps: "kit::SPEC_RAMP_HI (ramp, loud)" },
+    Token { key: "data.spec_trace", kind: Kind::Color, maps: "kit::SPEC_TRACE (peak caps / cursor)" },
+    Token { key: "data.spec_hold", kind: Kind::Color, maps: "kit::SPEC_PK_HOLD (keep-peaks hold trace)" },
+    Token { key: "data.meter_bed", kind: Kind::Color, maps: "kit::METER_BG (decorative, exempt)" },
+    Token { key: "data.meter_track", kind: Kind::Color, maps: "kit::METER_TRACK (L/R letters + track, exempt)" },
+    Token { key: "data.meter_ok", kind: Kind::Color, maps: "kit::METER_GREEN (band below -12 dB)" },
+    Token { key: "data.meter_warn", kind: Kind::Color, maps: "kit::METER_YELLOW (band -12..-3 dB)" },
+    Token { key: "data.meter_hot", kind: Kind::Color, maps: "kit::METER_HOT (band above -3 dB)" },
+    Token { key: "data.meter_hold", kind: Kind::Color, maps: "kit::METER_HOLD (dB scale ticks + numbers)" },
+    Token { key: "data.meter_peak", kind: Kind::Color, maps: "kit::METER_PEAK (peak-hold line)" },
     // —— visuals.* (egui Visuals) ——————————————————————————————
     Token { key: "visuals.panel_fill", kind: Kind::Color, maps: "Visuals.panel_fill" },
     Token { key: "visuals.window_fill", kind: Kind::Color, maps: "Visuals.window_fill" },
@@ -227,10 +246,13 @@ pub const TOP_KEYS: &[&str] = &[
     // v330 (card t_61687f01, ABI-minor additive): the track-tint block (one
     // scalar token today: tint.track_alpha — the explicit whole-track wash).
     "tint",
+    // v390 (card t_3300c7c1, ABI-minor additive): the data-palette block —
+    // the MASTER OUT spectrum + meter tones (`data.*`).
+    "data",
 ];
 
 /// The value blocks whose members are looked up in [`TOKENS`].
-pub const TOKEN_BLOCKS: &[&str] = &["chrome", "visuals", "spacing", "text", "layout", "tint"];
+pub const TOKEN_BLOCKS: &[&str] = &["chrome", "visuals", "spacing", "text", "layout", "tint", "data"];
 
 /// `suggest.windows` keys that may be set (the MCP LIVE window toggles).
 pub const WINDOW_KEYS: &[&str] = &[

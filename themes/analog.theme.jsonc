@@ -117,6 +117,38 @@
     "edge": "#2c2620"
   },
 
+  // v390 (S6, docs/themes/analog-overhaul.md § 3.2): the MASTER OUT spectrum +
+  // meter TONES in the console palette — amber/cream on the console groove.
+  // Tones only: the bar geometry (3 px pitch), the dB/frequency mapping and
+  // the -12/-3 dB band edges stay engine-owned. WCAG vs bed #16120e / panel
+  // #201c17 (resolver floors, law 8): spec_lo #a6702f 4.42/4.02 < spec_mid
+  // #d9a45f 8.36/7.60 < spec_hi #f6e3b4 14.70/13.36 (strictly luminance-
+  // monotone: a level reads without hue) · trace #fff1cc 16.60/15.09 (peak
+  // caps) vs hold #f07f66 7.04/6.40 (keep-peaks: distinct hue AND luminance)
+  // · txt #a2967f 6.39/5.81 · meter ok #94c391 9.29/8.45, warn #d9a45f
+  // 8.36/7.60, hot #e0553f 4.92/4.47 (bands are also coded by position + the
+  // dB scale + the numeric readout) · scale #a2967f 6.39/5.81 · peak line
+  // #ece4d4 14.74/13.40. Decorative / non-meaning tones (exempt like the sep
+  // family): spec_grid #4c4133 (1.87 on bed), meter_bed + meter_track
+  // #16120e (the L/R letters sit dark on the lit bars).
+  "data": {
+    "spec_bed": "#16120e",
+    "spec_grid": "#4c4133",
+    "spec_txt": "#a2967f",
+    "spec_lo": "#a6702f",
+    "spec_mid": "#d9a45f",
+    "spec_hi": "#f6e3b4",
+    "spec_trace": "#fff1cc",
+    "spec_hold": "#f07f66",
+    "meter_bed": "#16120e",
+    "meter_track": "#16120e",
+    "meter_ok": "#94c391",
+    "meter_warn": "#d9a45f",
+    "meter_hot": "#e0553f",
+    "meter_hold": "#a2967f",
+    "meter_peak": "#ece4d4"
+  },
+
   "visuals": {
     "panel_fill": "$bg",
     "window_fill": "$bg2",
