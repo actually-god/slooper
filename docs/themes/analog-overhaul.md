@@ -276,6 +276,7 @@ contract). Every slice: `cargo test design_audit` before pixel changes, both-OS 
   clip), `v<NN>_skin_z_order_follows_host_layer`, retarget `v338_seams_no_repaint_wake`'s source
   anchors and the v331 AC4 `skin_seam`/`skin_paint` source pins (ui.rs:58872-58880).
 - **Cost:** none. **Seam:** existing, argument change.
+- **SHIPPED v388 (2026-12-13):** `skin_paint`/`skin_text` take a `SkinHost { layer, clip }` built by `App::skin_host(ui)` (the calling Ui's own layer + clip rect); clip = `rect ∩ host.clip`; the global skin layer ids are gone. Pins `v388_skin_clips_to_host_clip_rect`, `v388_skin_z_order_follows_host_layer`.
 
 ### S2 — skin state vars + scale values *(MUST)*
 - **Change:** `SeamVars` (overlay.rs:1357) gains `hover`, `active` (pressed/dragging; from the

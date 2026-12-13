@@ -104,6 +104,28 @@ scaling with `layout.scale_interactables`). **Right-click a track's lane area** 
 track's clips (assets stay in the rack; same as `C`), whether you press on
 empty grid or on a clip.
 
+### Scrolling & panning the timeline
+
+The plain wheel over the grid scrolls the tracks up and down (the ruler
+stays pinned above them). Moving sideways has three controls — and all
+of them drive ONE scroll position, so the bar and the wheel never
+disagree about where you are (v340):
+
+- **Shift + wheel** pans left and right — the gesture for a mouse
+  without a tilt wheel.
+- A **trackpad's sideways swipe** pans the same way (the wheel's
+  horizontal axis).
+- A **horizontal scrollbar** along the bottom edge of the grid — shown
+  only while the project is wider than the window. It stays invisible
+  until the pointer is over the grid (then a faint line), and grows to a
+  full bar while you hover or drag the bar itself. Dragging pans the
+  timeline; the ruler and tracks follow. The grid's bottom edge is a
+  drag target even while the bar is invisible.
+
+A project that fits the window shows no bar at all — nothing dead to
+grab. **Ctrl/Cmd + wheel** zooms time instead of panning; the full
+gesture table is under [Modifier cursors](#modifier-cursors).
+
 ### The mixer layouts (F9)
 
 The mixer **window** has two layouts — the docked **strip** view (one
@@ -325,7 +347,15 @@ on the clip). Three buttons then act on the selected asset:
   and resampled to the engine rate on first use — plus **SMF format-0
   `.mid`** files; listed alphabetically.
 - Below the folders, **project assets** lists audio that belongs to the
-  current project but was edited/derived since loading; both lists drag.
+  current project: every take, bounce, merge, and piano-roll save the
+  project committed (kept until you remove it), plus unsaved edits and files
+  whose rack folder was removed. The count shows in the header; with nothing
+  to list it reads "no project assets yet". Folder scans never remove an
+  entry. The toolbar **Remove** drops an asset from the project (its clips go
+  with it) and leaves the file on disk; deleting the file is a separate action
+  that asks first. Both lists drag. (`src/assets.rs:50` `Asset.project`, set
+  by `mark_project`; filter at `src/ui.rs:34492`; PR #182 (v200) pinned the
+  section, PR #337 (v339) made membership a permanent flag.)
 
 ## Clips & lanes
 
