@@ -206,6 +206,9 @@ either **docked** into a screen edge or a **free-floating** window:
   squeezed apart. Float/reset/dock-all dissolve groups cleanly.
 - Resize a docked strip by dragging its inner divider (along the edge) or
   its outer edge (thickness); collapse with `–`, close with `x`.
+  A docked **MIDI bindings** window grows to any size you drag it to, even
+  with few or no bindings: the empty space below the list is part of the
+  window (v342). The size you leave is remembered for that dock spot.
 - **Every spot remembers the size it last had there.** Give a docked
   window the size you want in a place, move it somewhere else, and come
   back later — even days later — and that size comes back: every window
@@ -788,7 +791,9 @@ plugin/effect parameters, grid tempo, …):
   GUI), pick a target with **bind to →** (searchable), and **learn** —
   knobs read the raw 0–127, switches toggle. Each bound row carries
   **relearn** and an **✕** to unbind. These bindings save with the
-  project, separately from the global action bindings above.
+  project, separately from the global action bindings above. The window
+  can be dragged to any height; with a short list the space below the
+  rows stays empty (v342).
 
 ## Transport & playhead
 
