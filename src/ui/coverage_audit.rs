@@ -963,7 +963,6 @@ Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, w
     Ex { kind: "blk", site: "ui.rs\track_file_row\tapp.sample_edit_win = Some(fp_disp.clone());", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.rack_rename =", n: 1, why: "skip:dialog-prompt — opens a confirm/rename editor that IS the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.sample_edit_win = Some(apdisp.clone());", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\troll_rmb_menu\troll.pat.bend_segs.remove(i);", n: 1, why: "skip:same-view — removal/clear repaints visibly; echo would repeat the widget (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\troll_rmb_menu\troll.pat.notes.remove(ix);", n: 1, why: "skip:same-view — removal/clear repaints visibly; echo would repeat the widget (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\t{", n: 1, why: "skip:window-open — the Routing Graph button toggles a window through the ONE set_igraph_open seam (which status-echoes opened/closed, pinned by v301_igraph_open_close_seam_echoes); the window appearing is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.mcp_token_shown = !shown;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
