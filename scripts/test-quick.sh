@@ -39,6 +39,13 @@ bash scripts/ci-suite-guard.sh quick-lib "$LOGDIR/quick-lib.log" cargo test --pr
 if [ "${SLOOPER_SKIP_WIN:-0}" != 1 ]; then
   step "[2/3] gnullvm compile check (Windows parity — compile only)"
   cargo check --target x86_64-pc-windows-gnullvm --all-targets --locked || rc_all=1
+  # v375: lint the cfg(windows) surface too (native clippy never compiles it)
+  cargo clippy --target x86_64-pc-windows-gnullvm --all-targets --locked > "$LOGDIR/quick-clippy-win.log" 2>&1 || true
+  if grep -qE '^warning: |^error' "$LOGDIR/quick-clippy-win.log"; then
+    echo "WIN CLIPPY NOT ZERO — $LOGDIR/quick-clippy-win.log"
+    grep -E '^warning: |^error' "$LOGDIR/quick-clippy-win.log" | head -5
+    rc_all=1
+  fi
 else
   step "[2/3] gnullvm compile check — SKIPPED (SLOOPER_SKIP_WIN=1)"
 fi
