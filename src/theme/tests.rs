@@ -1771,6 +1771,63 @@ fn v358_cables_density_fallback_and_budget() {
     let _ = worst;
 }
 
+/// v358 AC: the NORMALLED master route draws NO cable and costs NOTHING —
+/// 64 master-bound edges (the default for every track) leave the cable
+/// elements with zero iterations, so the pass reports zero drops (a
+/// master edge would otherwise anchor to track 65535 and drop 2 elements
+/// per edge with a diag). Paints through the real bundled doc.
+#[test]
+fn v358_normalled_master_routes_draw_no_cable_and_drop_nothing() {
+    use crate::theme::overlay::*;
+    let e = bundled_entries().into_iter().find(|e| e.id == "analog").expect("analog");
+    let doc = e.theme.expect("valid").overlay.expect("overlay");
+    let n = 64usize;
+    let r = |t: usize| egui::Rect::from_min_size(egui::pos2(8.0 + t as f32 * 12.0, 100.0), egui::vec2(14.0, 30.0));
+    let jacks: Vec<egui::Rect> = (0..n).map(r).collect();
+    let empty: Vec<egui::Rect> = vec![egui::Rect::NOTHING; n];
+    let tracks: Vec<VmTrack> = (0..n).map(|t| VmTrack { idx: t as u16, ..Default::default() }).collect();
+    let edges: Vec<VmEdge> = (0..n)
+        .map(|t| VmEdge { src: t as u16, dst: EDGE_MASTER, kind: EDGE_KIND_MASTER })
+        .collect();
+    let vm = OverlayVm { tracks, edges, dense: false, params: Vec::new(), master: VmMaster::default(), gen: 0 };
+    let ctx = egui::Context::default();
+    let geom = AnchorGeom {
+        column: &empty, head: &empty, fader: &empty, gain: &empty, pan: &empty, strip: &empty,
+        strip_jack: &jacks, column_jack: &jacks,
+        mixer_view: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1200.0, 700.0)),
+        master_meter: egui::Rect::NOTHING, master_fader: egui::Rect::NOTHING, params: &[],
+    };
+    let labels: Vec<String> = Vec::new();
+    let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[] };
+    let with_master = paint(&frame);
+    // Control: the SAME frame with NO edges at all. The bare rig leaves
+    // most per-track anchors (tapes, cheeks...) empty, so both runs carry
+    // the same baseline drops — the master edges must add NONE and draw
+    // NOTHING extra (a master edge anchored to track 65535 would drop both
+    // cable elements once per edge).
+    let vm_none = OverlayVm { edges: Vec::new(), ..vm.clone() };
+    let frame_none = OverlayFrame {
+        ctx: &ctx,
+        doc: &doc,
+        vm: &vm_none,
+        geom: AnchorGeom {
+            column: &empty, head: &empty, fader: &empty, gain: &empty, pan: &empty, strip: &empty,
+            strip_jack: &jacks, column_jack: &jacks,
+            mixer_view: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1200.0, 700.0)),
+            master_meter: egui::Rect::NOTHING, master_fader: egui::Rect::NOTHING, params: &[],
+        },
+        labels: Some(&labels),
+        protected: &[],
+    };
+    let none = paint(&frame_none);
+    assert_eq!(cable_count(&vm.edges), 0, "master-bound edges are not cables");
+    assert_eq!(
+        (with_master.drawn, with_master.dropped),
+        (none.drawn, none.dropped),
+        "64 normalled master edges change nothing: no cable drawn, no element dropped"
+    );
+}
+
 // ── v355 (card t_f92e1cc9): row 22's guard is the wired contract — the
 // app's overlay pass rides `paint_guarded`, so a panic inside the pass
 // degrades the frame instead of aborting it. This pin proves the
