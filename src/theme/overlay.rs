@@ -53,8 +53,6 @@ pub const MAX_BIND_NODES: usize = 256;
 pub const MAX_PRIMS_TOTAL: usize = 1024;
 /// View-model edge cap — truncation is a warning, never silent (§ 11.3).
 pub const MAX_EDGES: usize = 512;
-/// View-model param-row cap (§ 11.3).
-pub const MAX_PARAMS: usize = 512;
 /// v358 (ANALOG-2): cables drawn at full density. Above it `$dense` is
 /// true and the bundled analog theme falls back to hot-only cables. 32 =
 /// the legibility limit (a 64-track rack with every track keyed from two
@@ -1640,29 +1638,6 @@ pub fn cable_count(edges: &[VmEdge]) -> usize {
         .count()
 }
 
-// --- the frame's param-row recorder (fxgui::param_row feeds params[]) ------
-
-thread_local! {
-    static PARAM_ROWS: std::cell::RefCell<Vec<VmParam>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Record one painted param row (called by `fxgui::param_row` ONLY while
-/// an overlay/skin theme is active — zero cost otherwise).
-pub fn record_param_row(p: VmParam) {
-    PARAM_ROWS.with(|r| {
-        let mut rows = r.borrow_mut();
-        if rows.len() < MAX_PARAMS {
-            rows.push(p);
-        }
-    });
-}
-
-/// Drain the recorder (the VM build takes the frame's rows).
-pub fn take_param_rows() -> Vec<VmParam> {
-    PARAM_ROWS.with(|r| std::mem::take(&mut *r.borrow_mut()))
-}
-
 // ---------------------------------------------------------------------------
 // Binding evaluation — the EXISTING expression language + the `$vm.*` path
 // resolver (the parser's additive dotted/bracketed paths, v331).
@@ -2589,12 +2564,6 @@ fn asset_size(name: &str) -> Option<(u32, u32)> {
 // paint seam. Paint-only: the seam allocates NO response; the base widget
 // keeps hit-test, ranges, hover text, keyboard and value computation.
 // ---------------------------------------------------------------------------
-
-/// True when the active theme has a skin for `kind` (the renderer uses it
-/// to decide whether its own in-rect text needs the re-paint path).
-pub fn skin_active(kind: &str) -> bool {
-    crate::theme::active_skins().map(|d| d.get(kind).is_some()).unwrap_or(false)
-}
 
 /// Paint the active skin for `kind` over `rect` (clipped to it). `vars`
 /// carries the seam context ($norm / $mute / …); `vertical` orients the

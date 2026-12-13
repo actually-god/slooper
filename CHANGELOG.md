@@ -30,6 +30,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   cables draw. Cables are decoration — they never intercept a click, hide
   while the Route/SC menus are open, and the Route/SC buttons stay the
   way to edit routing. See docs/themes/analog.md.
+- **Undo / redo.** `Ctrl+Z` undoes and `Ctrl+Shift+Z` (or `Ctrl+Y`) redoes
+  — clip delete / cut / paste / split / merge / move and trims, the bare-`C`
+  clear-track, lane add/remove, and MIDI / key binding clears. A whole drag
+  is one step; history holds the last 100 steps and resets when you load a
+  project or remove an asset from the rack. The piano roll keeps its own
+  note-edit history while it has the keyboard. Both are rebindable rows
+  (Settings ▸ editing); rack file removal stays confirm-gated and is not
+  undoable. Design: `docs/UNDO-DESIGN.md`.
 - **Timeline horizontal scrollbar.** The arrangement grid gets a visible
   horizontal scrollbar along its bottom edge: it appears only when the
   project is wider than the view, and dragging it pans the timeline —
