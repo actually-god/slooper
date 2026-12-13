@@ -33,11 +33,11 @@ fn main() -> eframe::Result {
         #[cfg(windows)]
         slooper::crash::note_panic(info);
         eprintln!("[slooper] panic: {info}");
-        // v355 (row 22): the ONE stand-down — the theme overlay pass runs
-        // under catch_unwind, and a hook that aborts at panic START would
-        // pre-empt that guard. Only while the pass is guarded; any other
-        // panic still aborts below.
-        if slooper::theme::overlay::pass_is_guarded() {
+        // v355 (row 22) + v379 (row 12): the ONE stand-down — the theme
+        // overlay pass and the theme resolver run under catch_unwind, and a
+        // hook that aborts at panic START would pre-empt those guards. Only
+        // while one is active; any other panic still aborts below.
+        if slooper::theme::guarded() {
             return;
         }
         std::process::abort();

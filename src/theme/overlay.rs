@@ -1900,35 +1900,6 @@ pub struct PaintStats {
     pub first_diag: Option<String>,
 }
 
-thread_local! {
-    /// v355: how many `paint_guarded` frames this thread is inside.
-    static GUARD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// RAII depth marker — decremented on drop, so the unwind path balances.
-struct GuardDepth;
-
-impl GuardDepth {
-    fn enter() -> Self {
-        GUARD_DEPTH.with(|d| d.set(d.get() + 1));
-        GuardDepth
-    }
-}
-
-impl Drop for GuardDepth {
-    fn drop(&mut self) {
-        GUARD_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    }
-}
-
-/// v355: true while THIS thread is inside the guarded overlay pass. The
-/// process panic hook (main.rs) stands down — prints, but does not
-/// abort — exactly then, so the unwind reaches `catch_unwind`; every
-/// other panic keeps the v42 print-and-abort contract.
-pub fn pass_is_guarded() -> bool {
-    GUARD_DEPTH.with(|d| d.get() > 0)
-}
-
 /// Row 22: the whole pass under `catch_unwind` — a panic skips the pass
 /// for this frame, the app continues, the error is stated.
 ///
@@ -1938,8 +1909,8 @@ pub fn pass_is_guarded() -> bool {
 pub fn paint_guarded(frame: &OverlayFrame) -> PaintStats {
     // v355: main's panic hook aborts on every panic BEFORE unwinding
     // starts — without this depth marker the catch below could never
-    // run in the shipped binary. The hook consults `pass_is_guarded`.
-    let _depth = GuardDepth::enter();
+    // run in the shipped binary. The hook consults `theme::guarded`.
+    let _depth = super::GuardDepth::enter();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| paint(frame)));
     match caught {
         Ok(s) => s,
