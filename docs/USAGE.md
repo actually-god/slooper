@@ -923,6 +923,8 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Ctrl+S` | save project (name prompt on first save) |
 | `Ctrl+Shift+S` | save under a new name |
 | `Delete` | remove all selected clips |
+| `Ctrl` + `Z` | undo — clip edits, clear-track, lane add/remove, binding clears (a drag is one step; last 100 steps; cleared by project load / asset removal) |
+| `Ctrl` + `Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips |
 | `Ctrl+C` | copy the selection (or the selected rack asset) |
 | `Ctrl+V` | paste at the playhead, on the track nearest your last click |
@@ -935,7 +937,7 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `ArrowUp` / `ArrowDown` | piano roll: selected notes one semitone up / down (**Shift** = an octave; `PageUp`/`PageDown` still jump an octave); automation: the selected node's value 1 % of the range (**Shift** = 10 %); inert on the grid |
 
 While the **piano roll has focus**, `Ctrl + A/C/V` and `Delete` edit notes
-instead, and transport keys stay quiet until focus leaves the roll.
+instead — `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note edits (the roll keeps its own history, separate from the project's) — and transport keys stay quiet until focus leaves the roll.
 
 ## MIDI control
 
@@ -963,7 +965,7 @@ a slot row; the convention keys stay exactly as advertised below, the
 rows add a second trigger). The per-track volume / gain / pan KNOBS bind
 in the **MIDI bindings** window (below) — those bindings travel with the
 project; master volume is the one standard knob that binds HERE, in the
-app-global group. Overdub, per-track import, dependent-mode, and undo/redo
+app-global group. Overdub, per-track import and dependent-mode
 actions are gone with the DAW model — old positional bindings are migrated
 forward automatically (removed slots dropped).
 
