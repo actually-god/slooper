@@ -84,7 +84,7 @@ numbers drift).
 | arrangement + topbar | 22 / 4 | 15 / 4 |
 | mixer | 105 / 103 | 99 / 93 |
 | plugin editor | 24 / 4 | 19 / 4 |
-| piano roll (config rows) | 35 / 72 | 32 / 70 |
+| piano roll (config rows) | 36 / 72 | 33 / 70 |
 
 ## Writing your own
 

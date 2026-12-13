@@ -1058,6 +1058,13 @@ pub struct Config {
     /// stored curves.
     #[serde(default)]
     pub nb_draw_mode: u8,
+    /// v382 (card t_5acd5b6c): piano-roll VELOCITY-LANE edit mode — 0 =
+    /// bars (the per-bar drag, the pre-v382 behaviour), 1 = curve (one
+    /// freehand stroke sets every bar under it). A tool preference like
+    /// `nb_draw_mode`: it lives here, never in the Pattern; old configs
+    /// load bars.
+    #[serde(default)]
+    pub vel_edit_mode: u8,
     /// False only in configs written before 0.3.0, where volume was
     /// MIDI-linear (127 = 0 dB). `load` converts the stored faders once.
     #[serde(default)]
@@ -1406,6 +1413,7 @@ impl Default for Config {
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
             nb_draw_mode: 0,
+            vel_edit_mode: 0,
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
             dir_memo: Default::default(),
