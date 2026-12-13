@@ -1362,20 +1362,6 @@ pub fn active_skins() -> Option<Arc<overlay::SkinsDoc>> {
     ACTIVE_THEME.with(|a| a.borrow().as_ref().and_then(|t| t.skins.clone()))
 }
 
-/// v331 T4: true when the active theme declares overlay elements or skins
-/// — the paint pass and the param-row recorder run; the once-per-frame
-/// view-model snapshot is built only when a binding actually reads `$vm.*`
-/// (the docs' `needs_vm` flags). False for the built-in look and for every
-/// theme without the new blocks (card AC2: zero cost).
-pub fn overlay_active() -> bool {
-    ACTIVE_THEME.with(|a| {
-        a.borrow().as_ref().is_some_and(|t| {
-            t.overlay.as_ref().is_some_and(|d| !d.elements.is_empty())
-                || t.skins.as_ref().is_some_and(|d| !d.is_empty())
-        })
-    })
-}
-
 /// v330 (card t_61687f01): the active theme's `tint.track_alpha` explicit
 /// whole-track wash. `None` — the built-in base pair AND every pre-v330
 /// theme — lets the built-in per-(base, surface) constants in ui.rs rule;
@@ -1417,12 +1403,6 @@ impl ThemeState {
     /// Boot constructor honouring the `SLOOPER_NO_THEME` kill-switch.
     pub fn with_no_theme(v: bool) -> Self {
         ThemeState { no_theme: v, ..Default::default() }
-    }
-
-    /// `SLOOPER_NO_THEME=1` forces the built-in (design failure row 15).
-    pub fn set_no_theme(&mut self, v: bool) {
-        self.no_theme = v;
-        self.key = None;
     }
 
     /// Apply (or restore) iff the key changed. Returns the status echo the
