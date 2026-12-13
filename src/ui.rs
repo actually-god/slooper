@@ -91541,7 +91541,7 @@ mod tests {
     fn v174_surface_hover_source_scan() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        const REGIONS: [&str; 16] = [
+        const REGIONS: [&str; 18] = [
             "fn mixer_strip(",
             "fn mix_column(",
             "fn level_row(",
@@ -91553,6 +91553,9 @@ mod tests {
             "fn route_row_in(",
             "fn route_popup(",
             "fn route_items(",
+            // v387: the shared per-row renderers (route popup + cable chooser).
+            "fn route_track_row(",
+            "fn sc_track_row(",
             "fn track_head_menu(",
             "fn track_color_submenu(",
             "fn master_out_body(",
@@ -91720,7 +91723,7 @@ mod tests {
     fn v174_surface_kit_only_scan() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        const REGIONS: [&str; 16] = [
+        const REGIONS: [&str; 18] = [
             "fn mixer_strip(",
             "fn mix_column(",
             "fn mixer_body(",
@@ -91733,6 +91736,9 @@ mod tests {
             "fn route_row_in(",
             "fn route_popup(",
             "fn route_items(",
+            // v387: the shared per-row renderers (route popup + cable chooser).
+            "fn route_track_row(",
+            "fn sc_track_row(",
             "fn master_out_body(",
             "fn spec_trace_row(",
             "fn lufs_row(",
@@ -95821,7 +95827,10 @@ mod tests {
         // audit already forces the attachment on every item):
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        let rp = v86_fn_region(prod, "fn route_items(");
+        // v387: the per-destination row (cycle refusal + hover copy) moved
+        // into the shared `route_track_row` — the ONE renderer for the Route
+        // popup AND the cable-drag chooser (law 6); the contract is unchanged.
+        let rp = v86_fn_region(prod, "fn route_track_row(");
         assert!(
             rp.contains("would create a cycle with track {}"),
             "the disabled entry must explain itself (§ 6.2 tooltip law)"
