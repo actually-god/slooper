@@ -110737,4 +110737,47 @@ mod tests {
             "the master kind's NO-cable decision is documented"
         );
     }
+
+    /// v358 AC (strip horizontal scroll): in a NARROW strip mixer (panel
+    /// narrower than the 296 pt content floor) the shared horizontal
+    /// scroll slides the strips AND their jack plates together; the cable
+    /// endpoint lands on the scrolled plate the SAME frame.
+    #[test]
+    fn v358_strip_jacks_follow_the_horizontal_scroll() {
+        let mut app = headless_app("v358hs");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "analog".to_string();
+        // A FLOATING strip window 240 pt wide: content (296) overflows.
+        app.show_mixer = true;
+        app.side_wins.dock[3] = [0, 1, 0];
+        app.side_wins.mixer = [600.0, 80.0, 240.0, 600.0];
+        app.mixer_view.float = MixerView::Strip;
+        app.mixer_view.side = MixerView::Strip;
+        app.mixer_view.top_bottom = MixerView::Strip;
+        app.mixer_scroll_linked = true;
+        app.set_sc_send_mask(1, 1u128 << 0);
+        for _ in 0..4 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(!app.mix_geom.strip_jack.is_empty(), "a strip mixer records jack plates");
+        let panel = app.mix_panel_rect;
+        assert!(panel.width() < 296.0, "the rig must overflow the content floor: {panel:?}");
+        let j0 = app.mix_geom.strip_jack[0];
+        let c0 = v358_cables(&out);
+        assert!(c0.iter().any(|c| v358_near(c.pts[0], j0.center() + egui::vec2(0.0, -8.0))));
+        app.mix_scroll_x = 30.0;
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let j1 = app.mix_geom.strip_jack[0];
+        assert!((j0.center().x - j1.center().x - 30.0).abs() < 1.5, "the plate rides the scroll: {j0:?} -> {j1:?}");
+        let c1 = v358_cables(&out);
+        assert!(
+            c1.iter().any(|c| v358_near(c.pts[0], j1.center() + egui::vec2(0.0, -8.0))),
+            "the cable endpoint tracks the scrolled plate the SAME frame"
+        );
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
 }
