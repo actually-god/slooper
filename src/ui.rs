@@ -115011,7 +115011,15 @@ mod tests {
         let (out_a, _) = halves(&app, false, a);
         // (1) drop on its OWN strip
         let own = app.mix_geom.strip[a].center();
-        drag(&mut app, &ctx, out_a, own, true);
+        // mid-drag over its OWN strip the status must NOT promise a drop
+        drag(&mut app, &ctx, out_a, own, false);
+        assert!(
+            !app.status.contains("release to choose"),
+            "own track is not a valid target: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![btn(own, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
         assert!(app.cable_drag.is_none() && app.cable_choose.is_none(), "self-drop leaves nothing");
         // (2) drop on empty space (outside the mixer viewport)
         drag(&mut app, &ctx, out_a, egui::pos2(5.0, 5.0), true);
