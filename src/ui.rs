@@ -17296,7 +17296,10 @@ impl App {
                         .on_hover_text("Snap every note onto the quantize grid")
                         .clicked()
                     {
-                        let step = quantize::denom_ticks(PPQ as u32, self.q_denom());
+                        // Byte-identical to the pre-v389 `PPQ*4/steps` for the
+                        // built-ins (= denom_ticks at 4*PPQ); see the card
+                        // finding: that is 4x a true 1/N step at PPQ=480.
+                        let step = quantize::denom_ticks(PPQ as u32 * 4, self.q_denom());
                         let n = roll.pat.notes.len();
                         roll.pat.quantize_grid(step, true);
                         roll.changed = true;
@@ -115306,7 +115309,7 @@ mod tests {
         };
         assert_eq!(hits(concat!("sec_per_beat * quantize::BEATS_PER_WHOLE as f64 / self.", "snap_denom() as f64")), 1, "roll step_sec");
         assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "snap_denom())")), 1, "roll_nudge");
-        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "q_denom())")), 1, "roll quantize button");
+        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32 * 4, self.", "q_denom())")), 1, "roll quantize button");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "snap_denom())")), 1, "snap_unit");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "q_denom())")), 1, "q_unit");
     }
