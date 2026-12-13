@@ -505,6 +505,21 @@ mod tests {
         assert!(wf.contains(r#"draft: ${{ github.event_name == 'workflow_dispatch' }}"#));
     }
 
+    /// v375 (t_e5ca355c): the windows-cross job and the quick gate's win leg
+    /// must LINT (clippy) the gnullvm target, not just `cargo check` it —
+    /// native clippy never compiles cfg(windows) items.
+    #[test]
+    fn v375_windows_leg_runs_clippy() {
+        let needle = concat!("cargo clippy --target x86_64-pc-windows", "-gnullvm --all-targets --locked");
+        let active = |t: &str| t.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(needle));
+        let wf = w11_repo_file(".github/workflows/ci.yml");
+        let start = wf.find("  windows-cross:").expect("windows-cross anchor");
+        let end = wf.find("  windows-native:").expect("windows-native anchor");
+        assert!(active(&wf[start..end]), "windows-cross must run gnullvm clippy");
+        let q = w11_repo_file("scripts/test-quick.sh");
+        assert!(active(&q), "quick gate win leg must run gnullvm clippy");
+    }
+
     /// v246 (OPT-R2 sweep #4, t_c80efae0): the Linux CI job must carry NO
     /// shipping-profile (`--release`) build — it ran fat-LTO minutes per
     /// push/PR while NOTHING downstream consumed target/release/ (the slow
