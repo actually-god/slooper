@@ -1259,3 +1259,39 @@ in v1), transport tape (no transport anchor), strip-slider tick scales
 (the strip's level sliders carry no anchor rects), bundled PNG textures,
 skinned-control hover fill (the chrome covers it; tooltip + cursor +
 value feedback stay).
+
+### 11.13 Patch-cable amendments (v358, card `t_4fd7b076` — SHIPPED)
+
+ANALOG-2 draws the routing table as patch cables with the bundled analog
+theme. **Interactivity decision (the card's gate): NONE** — § 11.2 ships
+overlays non-interactive and DEFERS the `on: { click }` contract, so cables
+are decoration; the Route/SC popups remain the one edit path. Engine deltas
+(all additive — a theme without them behaves exactly as before):
+
+1. **`for: "cables"`** — one iteration per routing edge EXCEPT the
+   normalled master routes (every track reaches the master by default; a
+   wire per track is noise). Binds `$src/$dst/$kind` plus the cable family
+   `$is_sc/$is_slot/$is_route`, `$hot` (either end's track selected or
+   under the pointer), `$dense`, `$show` (= not dense or hot).
+2. **Edge kinds** — `EDGE_KIND_ROUTE = 3` splits track→track routes off
+   the master kind (v331 filed both under Master); `EDGE_KIND_SLOT` is now
+   emitted from the per-effect SC picks (`sc_slot_listeners`, the same read
+   the SC badge uses).
+3. **Jack anchors** — `mixer.strip_jack` / `mixer.column_jack`, recorded by
+   the mixer at paint time for EVERY track incl. scrolled-away ones (the
+   virtual layout position), so a cable to an off-screen end still runs to
+   the viewport edge. Paint-only plates; no widget lives there.
+4. **`clip: "mixer.view"`** — an element clip key (the mixer viewport,
+   recorded per frame) replacing the anchor-union clip: a sag loop bulges
+   outside its two jack rects.
+5. **Bezier `width` is a binding**; `and()/or()/not()` bool combinators
+   (the language still has no bool literals / comparisons); VM flag bit 4 =
+   hover; `OverlayVm.dense` + `CABLE_DENSE_CAP = 32`.
+6. **L2 yields to popups** — the Foreground canvas shares an order with
+   egui popups, so the pass skips L2 while any popup is open (the Route/SC
+   menus are the authoritative editor; a cable must not sit on top).
+
+Density fallback: above 32 cables only HOT cables draw (selected/hovered).
+Measured 0.29 ms (32 cables, all hot) / 0.68 ms (128 edges, all hot) per
+pass at 64 tracks vs the 2 ms budget (`v358_cables_density_fallback_and_budget`).
+

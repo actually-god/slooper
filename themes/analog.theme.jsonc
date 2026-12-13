@@ -19,6 +19,24 @@
 //     and the label all stay authoritative), with screw-head rivets;
 //   - wood-grain end cheeks on the mix-page columns;
 //   - tick scales on the mix-page vol/gain faders;
+//   - PATCH CABLES (v358, ANALOG-2): every routing edge the mixer holds is
+//     drawn as a sagging patch wire between the strips' jack plates — a
+//     VIEW over the real routing table (the Route/SC popups stay the
+//     authoritative editor; cables are decoration, never interactive,
+//     never a second source of truth). Kinds are told apart by PLUG SHAPE
+//     as well as color: ROUTE = filled disc (cream), SIDECHAIN = ring
+//     (coral), per-effect SC slot = square (green). A cable touching the
+//     SELECTED or HOVERED track is emphasized by thickness (2 -> 3.5 px),
+//     an accent halo and an accent ring on both plugs — readable without
+//     color. The default master route (every track normally reaches the
+//     master) draws NO cable; only track->track routes and sidechain keys
+//     do. DENSITY CAP = 32 cables (engine const CABLE_DENSE_CAP): above
+//     it the theme falls back to HOT-ONLY cables (selected/hovered track
+//     only; rationale: 32 is the legibility limit of a patch bay — a
+//     64-track rack with every track keyed from two others is 128 wires,
+//     a hairball; the v358 pin also measures the full-density frame far
+//     inside the 2 ms engine budget). Cables clip to the mixer viewport
+//     and yield while a popup (the Route/SC menus) is open.
 //   - a VU needle on MASTER OUT (STRETCH): it decorates the meter face and
 //     reads the SAME published master level the numeric readouts use —
 //     one source, no hidden smoothing; the METER_* bars keep their fixed
@@ -44,6 +62,11 @@
 //   rest #262119  12.64 · mute #3d4148  8.11 · solo #6e5a2a  5.26
 //   rec glow #6e2f2a  7.90   — all >= 3:1; the plate lightness steps are
 //   the state cue and survive color-blind reading (no hue-only state).
+// Cable tones (law 8; WCAG vs the cheek #4a3524 / panel #201c17 / window
+// #27221a): route #ece0bf 8.75 / 12.89 / 12.02 · sidechain #f07f66 4.34 /
+// 6.40 / 5.96 (WORST 4.34) · slot #8fcf9a 6.33 / 9.32 / 8.69 · hot halo +
+// plug ring = accent #d9a45f 5.16 / 7.60 / 7.09. Pinned by
+// v358_analog_cable_contrast over the real bundled doc.
 // Decorative tones (hairline family, exempt like the built-in sep family —
 // they never carry state alone): groove #16120e, rail #4c4133 (1.87 on
 // groove), wood #4a3524 (1.47 on panel), grain #5d4530 (1.29 on wood),
@@ -153,6 +176,119 @@
   // --- T4 overlays (decoration FOLLOWS the live recorded rects) --------
   "overlay": {
     "elements": [
+      // --- PATCH CABLES (v358, ANALOG-2) --------------------------------
+      // The jack plates: one small console plate per track — OUT jack on
+      // top / IN jack below (docked strips: a vertical plate in the right
+      // margin, right of every control) or OUT left / IN right (mixer
+      // columns: a horizontal plate in the blank band under the control
+      // stack). The plate rects are RECORDED by the mixer at paint time
+      // (anchors mixer.strip_jack / mixer.column_jack); nothing but paint
+      // lives there. Whichever rendering is not on screen simply drops.
+      { "id": "jacks_strip", "layer": "surface", "for": "tracks",
+        "anchors": [ { "surface": "mixer.strip_jack", "track": "=$track", "point": "center" } ],
+        "primitives": [
+          { "kind": "rect", "x": "=$a[0].x - 7.0", "y": "=$a[0].y - 15.0",
+            "w": 14.0, "h": 30.0, "fill": "#1a1510", "radius": 3.0,
+            "stroke": "#4c4133", "stroke_width": 1.0 },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y - 8.0", "r": 3.5,
+            "fill": "#0e0b08", "stroke": "#8a7d68", "stroke_width": 1.5 },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y + 8.0", "r": 3.5,
+            "fill": "#0e0b08", "stroke": "#8a7d68", "stroke_width": 1.5 }
+        ] },
+      { "id": "jacks_column", "layer": "surface", "for": "tracks",
+        "anchors": [ { "surface": "mixer.column_jack", "track": "=$track", "point": "center" } ],
+        "primitives": [
+          { "kind": "rect", "x": "=$a[0].x - 15.0", "y": "=$a[0].y - 7.0",
+            "w": 30.0, "h": 14.0, "fill": "#1a1510", "radius": 3.0,
+            "stroke": "#4c4133", "stroke_width": 1.0 },
+          { "kind": "circle", "cx": "=$a[0].x - 7.0", "cy": "=$a[0].y", "r": 3.5,
+            "fill": "#0e0b08", "stroke": "#8a7d68", "stroke_width": 1.5 },
+          { "kind": "circle", "cx": "=$a[0].x + 7.0", "cy": "=$a[0].y", "r": 3.5,
+            "fill": "#0e0b08", "stroke": "#8a7d68", "stroke_width": 1.5 }
+        ] },
+      // The cables themselves — ONE element per mixer rendering, one
+      // iteration per ROUTING EDGE (for: "cables" = every edge but the
+      // normalled master route). Anchor 0 = the SOURCE track's OUT jack,
+      // anchor 1 = the DESTINATION's IN jack. Sag: the two bezier control
+      // points hang below (columns: a drooping loop; strips: a loop out
+      // to the right margin that sags), the bulge grows with the span and
+      // is staggered per kind so a route and a sidechain between the same
+      // two tracks never overlap. `when: $show` = the density fallback
+      // (hot-only once past the cap). Clip: the mixer viewport.
+      { "id": "cables_strip", "layer": "canvas", "for": "cables", "clip": "mixer.view",
+        "when": "=$show",
+        "anchors": [
+          { "surface": "mixer.strip_jack", "track": "=$src", "point": "center", "offset": [0, -8] },
+          { "surface": "mixer.strip_jack", "track": "=$dst", "point": "center", "offset": [0, 8] } ],
+        "primitives": [
+          { "kind": "bezier", "x0": "=$a[0].x", "y0": "=$a[0].y",
+            "cx0": "=$a[0].x + (30.0 + 8.0 * $kind + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y))", "cy0": "=$a[0].y + 12.0",
+            "cx1": "=$a[1].x + (30.0 + 8.0 * $kind + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y))", "cy1": "=$a[1].y + 12.0",
+            "x1": "=$a[1].x", "y1": "=$a[1].y",
+            "width": "=sel($hot, 8.0, 0.0)", "color": "=rgba(217, 164, 95, 0.35)" },
+          { "kind": "bezier", "x0": "=$a[0].x", "y0": "=$a[0].y",
+            "cx0": "=$a[0].x + (30.0 + 8.0 * $kind + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y))", "cy0": "=$a[0].y + 12.0",
+            "cx1": "=$a[1].x + (30.0 + 8.0 * $kind + 0.12 * max($a[1].y - $a[0].y, $a[0].y - $a[1].y))", "cy1": "=$a[1].y + 12.0",
+            "x1": "=$a[1].x", "y1": "=$a[1].y",
+            "width": "=sel($hot, 3.5, 2.0)", "color": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
+            "r": "=sel($is_route, 4.5, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
+            "r": "=sel($is_sc, 5.0, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
+            "r": "=sel($is_sc, 2.4, 0.0)", "fill": "#16120e" },
+          { "kind": "rect", "x": "=$a[0].x - 4.0", "y": "=$a[0].y - 4.0",
+            "w": "=sel($is_slot, 8.0, 0.0)", "h": 8.0, "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
+            "r": "=sel($hot, 8.0, 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 },
+          { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
+            "r": "=sel($is_route, 4.5, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
+            "r": "=sel($is_sc, 5.0, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
+            "r": "=sel($is_sc, 2.4, 0.0)", "fill": "#16120e" },
+          { "kind": "rect", "x": "=$a[1].x - 4.0", "y": "=$a[1].y - 4.0",
+            "w": "=sel($is_slot, 8.0, 0.0)", "h": 8.0, "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
+            "r": "=sel($hot, 8.0, 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 }
+        ] },
+      { "id": "cables_column", "layer": "canvas", "for": "cables", "clip": "mixer.view",
+        "when": "=$show",
+        "anchors": [
+          { "surface": "mixer.column_jack", "track": "=$src", "point": "center", "offset": [-7, 0] },
+          { "surface": "mixer.column_jack", "track": "=$dst", "point": "center", "offset": [7, 0] } ],
+        "primitives": [
+          { "kind": "bezier", "x0": "=$a[0].x", "y0": "=$a[0].y",
+            "cx0": "=$a[0].x", "cy0": "=$a[0].y + (18.0 + 6.0 * $kind + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x))",
+            "cx1": "=$a[1].x", "cy1": "=$a[1].y + (18.0 + 6.0 * $kind + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x))",
+            "x1": "=$a[1].x", "y1": "=$a[1].y",
+            "width": "=sel($hot, 8.0, 0.0)", "color": "=rgba(217, 164, 95, 0.35)" },
+          { "kind": "bezier", "x0": "=$a[0].x", "y0": "=$a[0].y",
+            "cx0": "=$a[0].x", "cy0": "=$a[0].y + (18.0 + 6.0 * $kind + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x))",
+            "cx1": "=$a[1].x", "cy1": "=$a[1].y + (18.0 + 6.0 * $kind + 0.1 * max($a[1].x - $a[0].x, $a[0].x - $a[1].x))",
+            "x1": "=$a[1].x", "y1": "=$a[1].y",
+            "width": "=sel($hot, 3.5, 2.0)", "color": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
+            "r": "=sel($is_route, 4.5, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
+            "r": "=sel($is_sc, 5.0, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
+            "r": "=sel($is_sc, 2.4, 0.0)", "fill": "#16120e" },
+          { "kind": "rect", "x": "=$a[0].x - 4.0", "y": "=$a[0].y - 4.0",
+            "w": "=sel($is_slot, 8.0, 0.0)", "h": 8.0, "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
+            "r": "=sel($hot, 8.0, 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 },
+          { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
+            "r": "=sel($is_route, 4.5, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
+            "r": "=sel($is_sc, 5.0, 0.0)", "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
+            "r": "=sel($is_sc, 2.4, 0.0)", "fill": "#16120e" },
+          { "kind": "rect", "x": "=$a[1].x - 4.0", "y": "=$a[1].y - 4.0",
+            "w": "=sel($is_slot, 8.0, 0.0)", "h": 8.0, "fill": "=sel($is_sc, #f07f66, sel($is_slot, #8fcf9a, #ece0bf))" },
+          { "kind": "circle", "cx": "=$a[1].x", "cy": "=$a[1].y",
+            "r": "=sel($hot, 8.0, 0.0)", "stroke": "#d9a45f", "stroke_width": 2.0 }
+        ] },
       // The scribble tape — the strip's colored identity band (MUST 4):
       // the track's OWN painted color as a read (the VM color IS the
       // chip/tint source), 3 px at the strip's top edge — the base label

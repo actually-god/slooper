@@ -1,5 +1,5 @@
 ; slooper Windows installer (NSIS) — built by release.yml on
-; windows-latest (NSIS ships with the runner image).
+; windows-latest (NSIS installed on the runner by release.yml if the image lacks it).
 ;
 ;   makensis -DSLOOPER_VER=<ver> -DSLOOPER_SRC=<staged-dir> packaging\slooper.nsi
 ;
@@ -38,6 +38,14 @@ SetCompressor /SOLID lzma
 !define MUI_UNICON "..\assets\icon.ico"
 
 !insertmacro MUI_PAGE_LICENSE "${SLOOPER_SRC}\LICENSE"
+; Second license page (t_b68218be): the piano sample blob derives from the
+; GPL-2 TimGM6mb soundfont, so the wizard surfaces the GPL text next to the
+; MIT one — same notice + full-text standard as the deb/rpm/zip media.
+; (MUI_PAGE_* page-scoped defines reset after each insertmacro.)
+!define MUI_PAGE_HEADER_TEXT "Third-party license: GPL-2.0"
+!define MUI_PAGE_HEADER_SUBTEXT "The bundled piano samples derive from the GPL-2.0 TimGM6mb soundfont."
+!define MUI_LICENSEPAGE_TEXT_TOP "Bundled piano samples (see THIRD-PARTY-NOTICES.md):"
+!insertmacro MUI_PAGE_LICENSE "${SLOOPER_SRC}\LICENSE-GPL-2.0.txt"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\slooper.exe"
