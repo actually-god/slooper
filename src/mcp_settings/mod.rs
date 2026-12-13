@@ -93,6 +93,9 @@ pub const LIVE: &[&str] = &[
     // 1=simple) — pure UI gate read at the next stroke commit, live is
     // correct.
     "nb_draw_mode",
+    // v382 (card t_5acd5b6c): velocity-lane edit mode (0=bars, 1=curve) —
+    // pure UI gate read at the next lane press, live is correct.
+    "vel_edit_mode",
     "project_dir",
     "dir_memo",
     "rack_collapsed",
@@ -232,6 +235,8 @@ fn meta(name: &str) -> Value {
         // v268: pitch-curve draw mode — u8 enum (0=continuous, 1=simple);
         // the int bounds ARE the domain (docs/SAMPLER-PITCH.md § 4).
         "nb_draw_mode" => meta(Some("draw mode 0=cont 1=simple"), Some(0), Some(1), None),
+        // v382: velocity-lane edit mode — u8 enum (0=bars, 1=curve).
+        "vel_edit_mode" => meta(Some("vel lane 0=bars 1=curve"), Some(0), Some(1), None),
         "n_tracks" => meta(Some("tracks"), Some(1), Some(16), None), // Config doc
         "q_sub" | "snap_sub" | "auto_snap_sub" | "metro_sub" => {
             meta(Some("steps/beat"), None, None, Some(json!(subs)))

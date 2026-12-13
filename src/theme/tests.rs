@@ -2423,4 +2423,67 @@ fn v383_dense_frames_label_only_a_small_hot_set() {
     assert!(label_texts(&p).is_empty(), "dense frame, 40 hot cables: no labels (the hairball)");
     assert_eq!(p.stats.labels_drawn, 0);
     assert_eq!(p.stats.labels_dropped, 40, "every dropped label is accounted");
+    }
+
+/// v384 (design card t_45ba6e0c): the analog-overhaul audit doc is the
+/// contract the implementation card executes — pin its shape so it cannot
+/// rot silently: the five required sections, every § 1 inventory row cites a
+/// `file:line`-style number, the slice plan names S1..S7 as MUST, the
+/// THEMING.md "Not themable" amendment cites the 2026-12-13 request, and
+/// analog.md + the themes README link the doc.
+#[test]
+fn v384_analog_overhaul_doc_is_complete_and_linked() {
+    let doc = include_str!("../../docs/themes/analog-overhaul.md");
+    for h in [
+        "## 1. Inventory",
+        "## 2. Target per surface",
+        "## 3. The master-out spectrum analyzer",
+        "## 4. Slice plan",
+        "## 5. The functional half",
+    ] {
+        assert!(doc.contains(h), "analog-overhaul.md lost section {h:?}");
+    }
+    // Inventory rows: `| <n> | ...` lines under § 1 must each carry a
+    // 4-5 digit line number or a named overlay/code read (the row's evidence).
+    let inv = &doc[doc.find("## 1. Inventory").unwrap()..doc.find("## 2. Target per surface").unwrap()];
+    let rows: Vec<&str> = inv
+        .lines()
+        .filter(|l| l.starts_with("| ") && l.as_bytes().get(2).is_some_and(|b| b.is_ascii_digit()))
+        .collect();
+    assert!(rows.len() >= 33, "inventory shrank: {} rows", rows.len());
+    for r in &rows {
+        let has_line = r.split(|c: char| !c.is_ascii_digit()).any(|n| (4..=5).contains(&n.len()));
+        assert!(has_line || r.contains("overlay"), "inventory row cites no code seam: {r}");
+    }
+    // The slice plan: S1..S7 are MUST, S8..S11 STRETCH.
+    for s in ["S1", "S2", "S3", "S4", "S5", "S6", "S7"] {
+        assert!(doc.contains(&format!("| {s} | MUST |")), "{s} must be tagged MUST");
+    }
+    for s in ["S8", "S9", "S10", "S11"] {
+        assert!(doc.contains(&format!("| {s} | STRETCH |")), "{s} must be tagged STRETCH");
+    }
+    // The law-2 guard stays quoted.
+    assert!(doc.contains("SPEC_BAR_PITCH_PX") && doc.contains("equal-width"));
+    // THEMING.md amendment + links.
+    let guide = include_str!("../../docs/THEMING.md");
+    assert!(guide.contains("Amended 2026-12-13") && guide.contains("analog-overhaul.md"));
+    assert!(include_str!("../../docs/themes/analog.md").contains("analog-overhaul.md"));
+    assert!(include_str!("../../docs/themes/README.md").contains("analog-overhaul.md"));
+    // Every screenshot the doc embeds exists next to it.
+    for png in [
+        "strip-faders.png",
+        "mix-columns.png",
+        "master-out.png",
+        "skin-bleed.png",
+        "fx-editor.png",
+        "chain-window.png",
+    ] {
+        assert!(doc.contains(&format!("analog-overhaul/{png}")), "doc must cite {png}");
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs")
+            .join("themes")
+            .join("analog-overhaul")
+            .join(png);
+        assert!(p.is_file(), "missing evidence screenshot {p:?}");
+    }
 }
