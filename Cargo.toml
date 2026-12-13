@@ -152,15 +152,3 @@ codegen-units = 32
 inherits = "release"
 strip = false
 debug = 1
-
-# tier-5 forensics (2026-11-06 v2): release codegen + debuginfo for ASAN runs
-[profile.asanrel]
-inherits = "release"
-debug = 2
-strip = false
-
-# tier-5 forensics (2026-11-06 v3): DEBUG codegen + ASAN (crash reproduces only in debug)
-[profile.asandbg]
-inherits = "dev"
-debug = 2
-strip = false
