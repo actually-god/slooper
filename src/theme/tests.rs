@@ -598,6 +598,7 @@ fn v331_vm_edges_follow_engine() {
         sc: &sc,
         routes: &routes,
         route_master: &route_master,
+        slot_sc: &[],
         master: VmMaster::default(),
     };
     let (edges, truncated) = build_edges(&input, n);
@@ -637,6 +638,7 @@ fn v331_vm_edges_follow_engine() {
         sc: &sc_big,
         routes: &routes_big,
         route_master: &rm_big,
+        slot_sc: &[],
         master: VmMaster::default(),
     };
     let (edges, truncated) = build_edges(&input, big_n);
@@ -697,6 +699,7 @@ fn v331_overlay_frame_budget() {
             layer: Layer::Canvas,
             per: Per::Once,
             when: None,
+            clip: None,
             anchors: vec![Anchor {
                 surface: "mixer.head",
                 track: Some(AnchorTrack::Lit(t)),
@@ -734,6 +737,7 @@ fn v331_overlay_frame_budget() {
     let vm = OverlayVm {
         tracks: vec![VmTrack::default(); n],
         edges: Vec::new(),
+        dense: false,
         params: Vec::new(),
         master: VmMaster::default(),
         gen: 0,
@@ -746,6 +750,9 @@ fn v331_overlay_frame_budget() {
         gain: &empty,
         pan: &empty,
         strip: &empty,
+        strip_jack: &[],
+        column_jack: &[],
+        mixer_view: egui::Rect::NOTHING,
         master_meter: egui::Rect::NOTHING,
         master_fader: egui::Rect::NOTHING,
         params: &[],
@@ -1424,6 +1431,11 @@ fn v315_theming_guide_documents_every_hook() {
         // v338 (ANALOG-1): the bool-consuming selector the analog lamp
         // plates bind with — documented in the guide's function table.
         "sel",
+        // v358 (ANALOG-2): the boolean combinators the cable gates bind
+        // with (`sel(or($is_sc, $is_slot), …)`) — documented beside `sel`.
+        "and",
+        "or",
+        "not",
     ];
     for f in expected {
         assert!(
@@ -1512,13 +1524,25 @@ fn v338_analog_bundled_resolves_clean() {
     let t = e.theme.expect("valid entry has a theme");
     assert!(t.warnings.is_empty(), "analog warnings: {:?}", warns(&t));
     let doc = t.overlay.expect("analog overlay block");
-    assert_eq!(doc.elements.len(), 5);
+    // v358 (ANALOG-2) retarget: 5 -> 9 elements — the two jack-plate
+    // elements (per-track) and the two patch-cable elements (per-cable)
+    // joined the analog theme.
+    assert_eq!(doc.elements.len(), 9);
     let per_tracks = doc
         .elements
         .iter()
         .filter(|el| el.per == overlay::Per::Tracks)
         .count();
-    assert_eq!(per_tracks, 4, "tape_strip/tape_head/cheeks/ticks are per-track");
+    assert_eq!(
+        per_tracks, 6,
+        "tape_strip/tape_head/cheeks/ticks + jacks_strip/jacks_column are per-track"
+    );
+    let per_cables = doc
+        .elements
+        .iter()
+        .filter(|el| el.per == overlay::Per::Cables)
+        .count();
+    assert_eq!(per_cables, 2, "cables_strip/cables_column iterate the routing edges");
     assert!(doc.needs_vm, "the $track bindings gate the snapshot build");
     let skins = t.skins.expect("analog skins block");
     for kind in overlay::SKIN_KINDS {
@@ -1555,7 +1579,7 @@ fn v338_tracks_iteration_resolve() {
     assert!(
         r.warnings
             .iter()
-            .any(|d| d.msg.contains("\"for\" must be \"edges\" or \"tracks\"")),
+            .any(|d| d.msg.contains("\"for\" must be \"edges\", \"cables\" or \"tracks\"")),
         "the updated diag rides: {:?}",
         warns(&r)
     );
@@ -1605,6 +1629,7 @@ fn v338_analog_frame_budget() {
     let vm = OverlayVm {
         tracks,
         edges: Vec::new(),
+        dense: false,
         params: Vec::new(),
         master: VmMaster {
             level: 0.5,
@@ -1621,6 +1646,9 @@ fn v338_analog_frame_budget() {
         gain: &gains,
         pan: &empty,
         strip: &strips,
+        strip_jack: &[],
+        column_jack: &[],
+        mixer_view: egui::Rect::NOTHING,
         master_meter: rect(0, 58.0, 120.0),
         master_fader: rect(1, 44.0, 18.0),
         params: &[],
@@ -1649,6 +1677,100 @@ fn v338_analog_frame_budget() {
     );
 }
 
+/// v358 AC3: the analog CABLE pass at its worst cases stays under the
+/// engine's stated budget (FRAME_BUDGET_MS) at 64 tracks — the REAL bundled
+/// doc, both mixer renderings' jack rects recorded, and two dense fixtures:
+/// (a) FULL density = exactly CABLE_DENSE_CAP cables drawn (the most the
+/// theme ever paints un-dense), every one HOT (thick + halo + rings =
+/// the costliest per-cable shape set); (b) the 128-edge dense table with
+/// every track selected (everything hot -> everything shows).
+#[test]
+fn v358_cables_density_fallback_and_budget() {
+    use crate::theme::overlay::*;
+    let e = bundled_entries().into_iter().find(|e| e.id == "analog").expect("analog");
+    let doc = e.theme.expect("valid").overlay.expect("overlay");
+    let n = crate::audio::MAX_LOOPS.min(64);
+    let rect = |t: usize, w: f32, h: f32| {
+        egui::Rect::from_min_size(egui::pos2(8.0 + (t % 16) as f32 * 40.0, 100.0 + (t / 16) as f32 * 40.0), egui::vec2(w, h))
+    };
+    let cols: Vec<egui::Rect> = (0..n).map(|t| rect(t, 130.0, 300.0)).collect();
+    let strips: Vec<egui::Rect> = (0..n).map(|t| rect(t, 296.0, 96.0)).collect();
+    let heads: Vec<egui::Rect> = (0..n).map(|t| rect(t, 126.0, 18.0)).collect();
+    let faders: Vec<egui::Rect> = (0..n).map(|t| rect(t, 52.0, 90.0)).collect();
+    let jacks_s: Vec<egui::Rect> = (0..n).map(|t| rect(t, 14.0, 30.0)).collect();
+    let jacks_c: Vec<egui::Rect> = (0..n).map(|t| rect(t, 30.0, 14.0)).collect();
+    let empty: Vec<egui::Rect> = vec![egui::Rect::NOTHING; n];
+    let view = egui::Rect::from_min_max(egui::pos2(0.0, 60.0), egui::pos2(1500.0, 800.0));
+    let tracks: Vec<VmTrack> = (0..n)
+        .map(|t| VmTrack {
+            idx: t as u16,
+            color: [t as u8, 100, 60, 255],
+            flags: VmTrack::F_SELECTED,
+            fader: 0.5,
+            gain: 0.5,
+            pan: 0.5,
+            column: cols[t],
+            head: heads[t],
+            fader_r: faders[t],
+            gain_r: faders[t],
+            pan_r: empty[t],
+            strip_r: strips[t],
+        })
+        .collect();
+    let mut worst = 0.0f32;
+    for (label, n_edges, dense) in [("full-density cap", CABLE_DENSE_CAP, false), ("dense 128", 128, true)] {
+        let edges: Vec<VmEdge> = (0..n_edges)
+            .map(|k| VmEdge { src: (k % n) as u16, dst: ((k * 7 + 1) % n) as u16, kind: [EDGE_KIND_SC, EDGE_KIND_ROUTE, EDGE_KIND_SLOT][k % 3] })
+            .collect();
+        assert_eq!(cable_count(&edges), n_edges, "{label}: every fixture edge is a cable");
+        assert_eq!(cable_count(&edges) > CABLE_DENSE_CAP, dense, "{label}: dense flag matches the cap");
+        let vm = OverlayVm {
+            tracks: tracks.clone(),
+            edges,
+            dense,
+            params: Vec::new(),
+            master: VmMaster::default(),
+            gen: 0,
+        };
+        let ctx = egui::Context::default();
+        let geom = AnchorGeom {
+            column: &cols,
+            head: &heads,
+            fader: &faders,
+            gain: &faders,
+            pan: &empty,
+            strip: &strips,
+            strip_jack: &jacks_s,
+            column_jack: &jacks_c,
+            mixer_view: view,
+            master_meter: rect(0, 58.0, 120.0),
+            master_fader: rect(1, 44.0, 18.0),
+            params: &[],
+        };
+        let labels: Vec<String> = Vec::new();
+        let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[] };
+        let _ = paint(&frame); // warm
+        let t0 = std::time::Instant::now();
+        let mut stats = PaintStats::default();
+        for _ in 0..20 {
+            stats = paint(&frame);
+        }
+        let ms = t0.elapsed().as_secs_f32() * 1000.0 / 20.0;
+        worst = worst.max(ms);
+        eprintln!("DIAG v358 budget [{label}]: {ms:.3} ms/frame (drawn {}) vs {FRAME_BUDGET_MS} ms", stats.drawn);
+        assert!(
+            ms < FRAME_BUDGET_MS,
+            "{label}: analog overlay pass {ms:.3} ms/frame exceeds the {FRAME_BUDGET_MS} ms budget at 64 tracks"
+        );
+    }
+    // The doc states the cap + the fallback.
+    let ledger = include_str!("../../docs/themes/analog.md");
+    assert!(ledger.contains("CABLE_DENSE_CAP = 32") && ledger.contains("hot cables only"));
+    let theme = include_str!("../../themes/analog.theme.jsonc");
+    assert!(theme.contains("DENSITY CAP = 32") && theme.contains("HOT-ONLY"));
+    let _ = worst;
+}
+
 // ── v355 (card t_f92e1cc9): row 22's guard is the wired contract — the
 // app's overlay pass rides `paint_guarded`, so a panic inside the pass
 // degrades the frame instead of aborting it. This pin proves the
@@ -1675,6 +1797,9 @@ fn v355_paint_guarded_catches_injected_panic() {
         gain: &[],
         pan: &[],
         strip: &[],
+        strip_jack: &[],
+        column_jack: &[],
+        mixer_view: egui::Rect::NOTHING,
         master_meter: egui::Rect::NOTHING,
         master_fader: egui::Rect::NOTHING,
         params: &[],
@@ -1747,6 +1872,9 @@ fn v355_hook_policy_stands_down_only_inside_the_guard() {
             gain: &[],
             pan: &[],
             strip: &[],
+            strip_jack: &[],
+            column_jack: &[],
+            mixer_view: egui::Rect::NOTHING,
             master_meter: egui::Rect::NOTHING,
             master_fader: egui::Rect::NOTHING,
             params: &[],

@@ -25533,7 +25533,14 @@ impl App {
     /// active theme declares overlays/skins that bind `$vm.*` (the
     /// needs_vm flags gate it: zero cost for the built-in look and for
     /// themes without overlays — the AC2 pin owns that).
+    #[cfg(test)]
     fn overlay_vm(&self) -> crate::theme::overlay::OverlayVm {
+        self.overlay_vm_at(None)
+    }
+
+    /// v358 (ANALOG-2): the snapshot builder with the frame's pointer
+    /// position (the hover bit of the cable emphasis).
+    fn overlay_vm_at(&self, pointer: Option<egui::Pos2>) -> crate::theme::overlay::OverlayVm {
         use crate::theme::overlay::*;
         let n = self.n_tracks.min(crate::audio::MAX_LOOPS);
         let mut colors = Vec::with_capacity(n);
@@ -25543,7 +25550,11 @@ impl App {
         let mut sc = Vec::with_capacity(n);
         let mut routes = Vec::with_capacity(n);
         let mut route_master = Vec::with_capacity(n);
+        let mut slot_sc = Vec::with_capacity(n);
         let eng = &self.backend.engine;
+        // v358: the pointer's mixer hit — a track is HOT (cable emphasis)
+        // while the pointer is over its strip/column INSIDE the viewport.
+        let hover = pointer.filter(|p| self.mix_geom.mixer_view.contains(*p));
         let gain_max = gain_amp(127);
         for t in 0..n {
             let c = self
@@ -25571,6 +25582,12 @@ impl App {
             if self.midi_rec.get(t).is_some_and(|s| s.armed) {
                 f |= 8;
             }
+            if hover.is_some_and(|p| {
+                self.mix_geom.strip.get(t).is_some_and(|r| r.contains(p))
+                    || self.mix_geom.column.get(t).is_some_and(|r| r.contains(p))
+            }) {
+                f |= VmTrack::F_HOVER;
+            }
             flags.push(f);
             let vol = vol_amp(self.trk_vol[t]);
             let gn = (gain_amp(self.trk_gain[t]) / gain_max).clamp(0.0, 1.0);
@@ -25585,6 +25602,7 @@ impl App {
                 pan: rr(&self.mix_geom.pan),
                 strip: rr(&self.mix_geom.strip),
             });
+            slot_sc.push(sc_slot_listeners(self, t).iter().fold(0u128, |a, (_, m)| a | m));
             sc.push(eng.sc_send(t));
             routes.push(eng.track_route(t));
             route_master.push(eng.track_route_master(t));
@@ -25623,10 +25641,13 @@ impl App {
                 sc: &sc,
                 routes: &routes,
                 route_master: &route_master,
+                slot_sc: &slot_sc,
                 master,
             },
             n,
         );
+        // v358: the density fallback's one count (see CABLE_DENSE_CAP).
+        let dense = cable_count(&edges) > CABLE_DENSE_CAP;
         let tracks = (0..n)
             .map(|t| VmTrack {
                 idx: t as u16,
@@ -25646,6 +25667,7 @@ impl App {
         OverlayVm {
             tracks,
             edges,
+            dense,
             params,
             master,
             gen: self.theme_vm_gen,
@@ -26865,7 +26887,7 @@ impl App {
             let built = if doc.needs_vm || skins_need {
                 self.theme_vm_builds += 1;
                 self.theme_vm_gen += 1;
-                Some(self.overlay_vm())
+                Some(self.overlay_vm_at(ui.ctx().pointer_hover_pos()))
             } else {
                 None
             };
@@ -26885,6 +26907,9 @@ impl App {
                     gain: &self.mix_geom.gain,
                     pan: &self.mix_geom.pan,
                     strip: &self.mix_geom.strip,
+                    strip_jack: &self.mix_geom.strip_jack,
+                    column_jack: &self.mix_geom.column_jack,
+                    mixer_view: self.mix_geom.mixer_view,
                     master_meter: self.mix_geom.master_meter,
                     master_fader: self.mix_geom.master_fader,
                     params: &vm.params,
@@ -34786,6 +34811,20 @@ fn bezier_curve(
 /// column lays out the same fixed-size rows, so headers, fader tops
 /// and pan rows share one line across the page (goal 4: alignment).
 const MIX_COL_W: f32 = 130.0;
+/// v358 (ANALOG-2): the patch-cable jack plate — a small 14 x 30 pt rect
+/// (strip: vertical, out jack on top / in jack below; column: the same
+/// plate turned 90 deg). Recorded for the theme overlay only; no widget
+/// lives on it (paint-only anchors, law 1).
+const MIX_JACK_PLATE_W: f32 = 14.0;
+const MIX_JACK_PLATE_H: f32 = 30.0;
+/// v358: the strip plate's x offset from the strip's LEFT edge — right of
+/// the controls' 272 pt worst-case extent and inside the 296 pt content
+/// floor (MIX_STRIP_CONTENT_W), so it never sits on a control and a
+/// narrow dock still shows it (scroll-stable: rides the strip rect).
+const MIX_STRIP_JACK_X: f32 = 278.0;
+/// v358: the column plate's y offset from the column TOP — below the
+/// control stack (Route/SC row ends ~305 pt) and inside MIX_COL_MIN_H.
+const MIX_COL_JACK_Y: f32 = 328.0;
 const MIX_COL_GAP: f32 = 8.0;
 /// v184 (MIX-SCR-1): probe-measured natural width of a mixer strip's
 /// widest row (361.6 pt un-chipped + the 11 pt color-chip row) — strips
@@ -34882,6 +34921,16 @@ struct MixGeom {
     // entries carry `Rect::NOTHING` so callers index by track.
     column: Vec<egui::Rect>,
     strip: Vec<egui::Rect>,
+    /// v358 (ANALOG-2): the patch-cable jack plates, one per track in
+    /// BOTH mixer renderings. Unlike every rect above they are recorded
+    /// for OFF-SCREEN tracks too (the virtual layout position): a cable
+    /// whose far end is scrolled away still runs to the viewport edge
+    /// instead of vanishing. Paint-only anchors — no widget lives there.
+    strip_jack: Vec<egui::Rect>,
+    column_jack: Vec<egui::Rect>,
+    /// v358: the mixer's VIEWPORT this frame (strips: panel below the
+    /// header band; columns: the rows box) — the cable clip.
+    mixer_view: egui::Rect,
     /// v331: fx-chain param-row rects, recorded by params_body.
     param_rows: Vec<egui::Rect>,
     /// v331: master-section rects. Schema surfaces for now — recording
@@ -34900,6 +34949,9 @@ impl Default for MixGeom {
             pan: Vec::new(),
             column: Vec::new(),
             strip: Vec::new(),
+            strip_jack: Vec::new(),
+            column_jack: Vec::new(),
+            mixer_view: egui::Rect::NOTHING,
             param_rows: Vec::new(),
             master_meter: egui::Rect::NOTHING,
             master_fader: egui::Rect::NOTHING,
@@ -35147,6 +35199,8 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     // v184: a column scrolled DOWN runs its header above the viewport —
     // clip the flow to the rows box so nothing paints into the hint row.
     ui.shrink_clip_rect(rows);
+    // v358: the cable viewport (the rows box the columns paint inside).
+    app.mix_geom.mixer_view = rows;
     for t in 0..app.n_tracks {
         let xoff =
             if app.mixer_scroll_linked { app.mix_hscroll } else { app.mix_col_x[t] };
@@ -35160,6 +35214,13 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
             egui::pos2(x, rows.min.y - yoff),
             egui::vec2(MIX_COL_W, row_h + yoff),
         );
+        // v358: the cable jack plate rides the column's VIRTUAL rect, so
+        // an off-screen column still anchors its cables (they run to the
+        // viewport edge — see MixGeom::column_jack).
+        app.mix_geom.column_jack.push(egui::Rect::from_center_size(
+            egui::pos2(col.center().x, col.min.y + MIX_COL_JACK_Y),
+            egui::vec2(MIX_JACK_PLATE_H, MIX_JACK_PLATE_W),
+        ));
         if col.max.x < base.min.x || col.min.x > base.max.x {
             // Scrolled out: geometry stays index-addressable for pins.
             app.mix_geom.head.push(egui::Rect::NOTHING);
@@ -35785,6 +35846,11 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         base.max,
     ));
     app.mix_strip_rects.clear();
+    // v358: the cable viewport (the strips' clip: panel below the band).
+    app.mix_geom.mixer_view = egui::Rect::from_min_max(
+        egui::pos2(base.min.x, band_bottom.max(base.min.y)),
+        base.max,
+    );
     for t in 0..app.n_tracks {
         // v52 R5: on the independent path the strips keep a UNIFORM
         // mixer-owned height — the main GUI's track heights (which follow
@@ -35795,6 +35861,22 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         } else {
             LANE_H.max(TRACK_MIN_H)
         };
+        // v358 (ANALOG-2): the cable jack plate rides the strip's VIRTUAL
+        // rect (recorded for off-screen strips too — see
+        // MixGeom::strip_jack); same xoff law as the strip below.
+        {
+            let jx = base.min.x
+                - if app.mixer_scroll_linked {
+                    app.mix_scroll_x
+                } else {
+                    app.mix_strip_off[t]
+                }
+                + MIX_STRIP_JACK_X;
+            app.mix_geom.strip_jack.push(egui::Rect::from_center_size(
+                egui::pos2(jx + MIX_JACK_PLATE_W * 0.5, y + th * 0.5),
+                egui::vec2(MIX_JACK_PLATE_W, MIX_JACK_PLATE_H),
+            ));
+        }
         if y + th >= base.min.y && y <= base.max.y {
             // v184: the strip lays out at content_w and slides under the
             // panel's fixed clip by its mode's offset (0 while the panel
@@ -110115,6 +110197,522 @@ mod tests {
             app.sc_send[0],
             (1u128 << 1) | (1u128 << 2) | (1u128 << 3),
             "a no-op run never writes"
+        );
+    }
+    // =========================================================================
+    // v358 (ANALOG-2, card t_4fd7b076): the analog theme's PATCH CABLES — the
+    // routing table (sidechain sends + track routes) drawn as sagging wires
+    // between per-track jack plates. A VIEW over the real table: decoration
+    // only (T4 § 11.2 input policy), the Route/SC popups stay the editor.
+    // Every pin drives REAL frames; endpoints are asserted against the jack
+    // rects the mixer recorded the SAME frame.
+    // =========================================================================
+
+    /// v358 rig: analog active, a SIDECHAIN edge A->B (track 0 keys track
+    /// 1) and a ROUTE edge C->D (track 2 -> track 3, master off) through
+    /// the REAL setters; track 9 selected (so no involved track is hot).
+    /// `columns` floats the mixer window in the COLUMN view, else the
+    /// default docked STRIP view.
+    fn v358_rig(tag: &str, columns: bool) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "analog".to_string();
+        if columns {
+            v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
+        } else {
+            app.show_mixer = true;
+        }
+        app.set_sc_send_mask(1, 1u128 << 0);
+        app.set_track_route(2, 1u128 << 3, false);
+        app.track_sel = vec![9];
+        app.selected = 9;
+        for _ in 0..4 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        (app, ctx)
+    }
+
+    /// One painted cable: the bezier's sampled points + color + width +
+    /// the clip it rode.
+    struct V358Cable {
+        pts: Vec<egui::Pos2>,
+        color: egui::Color32,
+        width: f32,
+        clip: egui::Rect,
+    }
+
+    const V358_ROUTE: egui::Color32 = egui::Color32::from_rgb(0xec, 0xe0, 0xbf);
+    const V358_SC: egui::Color32 = egui::Color32::from_rgb(0xf0, 0x7f, 0x66);
+    const V358_SLOT: egui::Color32 = egui::Color32::from_rgb(0x8f, 0xcf, 0x9a);
+
+    /// Every cable BODY in a frame (the colored line — the halo and plug
+    /// shapes are other primitives): Path shapes stroked in a cable color.
+    fn v358_cables(out: &egui::FullOutput) -> Vec<V358Cable> {
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Path(p) = &cs.shape {
+                if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                    if [V358_ROUTE, V358_SC, V358_SLOT].contains(&c) && !p.closed {
+                        v.push(V358Cable {
+                            pts: p.points.clone(),
+                            color: c,
+                            width: p.stroke.width,
+                            clip: cs.clip_rect,
+                        });
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    /// The jack-anchor point the theme resolves for `t` (rect center + the
+    /// element's own offset): strips OUT at -8 / IN at +8 (y); columns OUT
+    /// at -7 / IN at +7 (x).
+    fn v358_end(app: &App, columns: bool, t: usize, out_end: bool) -> egui::Pos2 {
+        if columns {
+            let r = app.mix_geom.column_jack[t];
+            r.center() + egui::vec2(if out_end { -7.0 } else { 7.0 }, 0.0)
+        } else {
+            let r = app.mix_geom.strip_jack[t];
+            r.center() + egui::vec2(0.0, if out_end { -8.0 } else { 8.0 })
+        }
+    }
+
+    fn v358_near(a: egui::Pos2, b: egui::Pos2) -> bool {
+        (a.x - b.x).abs() < 0.6 && (a.y - b.y).abs() < 0.6
+    }
+
+    /// AC1: with analog active the overlay emits EXACTLY one cable per
+    /// routing edge (the sidechain A->B in coral, the route C->D in
+    /// cream; the normalled master routes draw none) with endpoints at the
+    /// jack anchors (rect-derived) — in BOTH mixer renderings — and NONE
+    /// with the built-in theme.
+    #[test]
+    fn v358_cables_one_per_edge_at_jack_anchors() {
+        for columns in [false, true] {
+            let (mut app, ctx) = v358_rig(if columns { "v358a1" } else { "v358a0" }, columns);
+            let out = v338_frame(&mut app, &ctx, vec![]);
+            let cables = v358_cables(&out);
+            assert_eq!(
+                cables.len(),
+                2,
+                "columns={columns}: one cable per edge (sc 0->1, route 2->3): {:?}",
+                cables.iter().map(|c| (c.color, c.width)).collect::<Vec<_>>()
+            );
+            let sc = cables.iter().find(|c| c.color == V358_SC).expect("the SC cable");
+            let rt = cables.iter().find(|c| c.color == V358_ROUTE).expect("the route cable");
+            assert!(
+                v358_near(sc.pts[0], v358_end(&app, columns, 0, true))
+                    && v358_near(*sc.pts.last().unwrap(), v358_end(&app, columns, 1, false)),
+                "columns={columns}: SC cable runs track0 OUT -> track1 IN: {:?} .. {:?}",
+                sc.pts[0],
+                sc.pts.last()
+            );
+            assert!(
+                v358_near(rt.pts[0], v358_end(&app, columns, 2, true))
+                    && v358_near(*rt.pts.last().unwrap(), v358_end(&app, columns, 3, false)),
+                "columns={columns}: route cable runs track2 OUT -> track3 IN"
+            );
+            // The wire SAGS (not a straight chord): the bezier's middle
+            // sample leaves the chord between its ends.
+            let mid = sc.pts[sc.pts.len() / 2];
+            let (a, b) = (sc.pts[0], *sc.pts.last().unwrap());
+            let chord_mid = egui::pos2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+            assert!(
+                (mid.x - chord_mid.x).abs() + (mid.y - chord_mid.y).abs() > 8.0,
+                "columns={columns}: the cable must sag off the straight chord ({mid:?} vs {chord_mid:?})"
+            );
+            // A resting (not hot) cable is the thin 2 px wire.
+            assert!(cables.iter().all(|c| c.width == 2.0), "resting cables are 2 px");
+
+            // The built-in theme: NO cables, and the snapshot is never built.
+            app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+            let builds0 = app.theme_vm_builds;
+            let out_b = v338_frame(&mut app, &ctx, vec![]);
+            assert!(v358_cables(&out_b).is_empty(), "built-in paints no cables");
+            assert_eq!(app.theme_vm_builds, builds0, "built-in builds no snapshot");
+            crate::kit::set_active_palette(None);
+            crate::theme::set_active_theme(None);
+        }
+    }
+
+    /// AC2: scroll the mixer / resize a track / flip the dock edge -> the
+    /// cable endpoints track the NEW jack rects the SAME frame (never a
+    /// stale rect), and the rects really moved.
+    #[test]
+    fn v358_cables_follow_scroll_resize_and_dock_flip() {
+        // Columns: the shared horizontal scroll.
+        let (mut app, ctx) = v358_rig("v358f1", true);
+        let before = v358_end(&app, true, 0, true);
+        let c0 = v358_cables(&v338_frame(&mut app, &ctx, vec![]));
+        assert!(v358_near(c0.iter().find(|c| c.color == V358_SC).unwrap().pts[0], before));
+        app.mix_hscroll += 60.0;
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let after = v358_end(&app, true, 0, true);
+        assert!((before.x - after.x - 60.0).abs() < 1.5, "the jack plate rides the scroll");
+        let c1 = v358_cables(&out);
+        let sc = c1.iter().find(|c| c.color == V358_SC).expect("cable survives the scroll");
+        assert!(v358_near(sc.pts[0], after), "endpoint tracks the scrolled jack the SAME frame");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+
+        // Strips: resize a track (LINKED: strips mirror main GUI heights).
+        let (mut app, ctx) = v358_rig("v358f2", false);
+        app.mixer_scroll_linked = true;
+        // LEFT-docked = the Side class: strips mirror the main GUI heights.
+        app.side_wins.dock[3] = [1, 0, 0];
+        let hov = egui::pos2(150.0, 90.0);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![moved(hov)]);
+        }
+        let out0 = v338_frame(&mut app, &ctx, vec![moved(hov)]);
+        let e0 = v358_end(&app, false, 2, true);
+        let c = v358_cables(&out0);
+        assert!(v358_near(c.iter().find(|c| c.color == V358_ROUTE).unwrap().pts[0], e0));
+        let h0 = app.track_h(0);
+        app.set_track_h(0, h0 + 40.0); // track 0 grows: every strip below shifts
+        let _ = v338_frame(&mut app, &ctx, vec![moved(hov)]);
+        let out1 = v338_frame(&mut app, &ctx, vec![moved(hov)]);
+        let e1 = v358_end(&app, false, 2, true);
+        assert!((e1.y - e0.y - 40.0).abs() < 1.5, "the jack moved with the resize: {e0:?} -> {e1:?}");
+        let c = v358_cables(&out1);
+        assert!(
+            v358_near(c.iter().find(|c| c.color == V358_ROUTE).unwrap().pts[0], e1),
+            "route cable endpoint tracks the resized strip"
+        );
+
+        // Dock-edge flips: LEFT (side class, linked) -> BOTTOM (columns
+        // default) -> RIGHT again — the cable ends follow whichever
+        // rendering the edge class selects.
+        app.side_wins.dock[3] = [1, 0, 0];
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![moved(egui::pos2(150.0, 90.0))]);
+        }
+        let out_l = v338_frame(&mut app, &ctx, vec![moved(egui::pos2(150.0, 90.0))]);
+        let cl = v358_cables(&out_l);
+        assert!(!cl.is_empty(), "left-docked mixer paints cables");
+        let any_end = |cs: &[V358Cable], p: egui::Pos2| cs.iter().any(|c| v358_near(c.pts[0], p));
+        assert!(
+            any_end(&cl, v358_end(&app, false, 0, true)),
+            "left-dock cable ends sit on the (moved) strip jack"
+        );
+        app.side_wins.dock[3] = [1, 2, 0]; // bottom edge class
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let hp = app.dock_rects[3];
+        let hover = egui::pos2(hp[0] + hp[2] * 0.5, hp[1] + hp[3] * 0.5);
+        let out_b = v338_frame(&mut app, &ctx, vec![moved(hover)]);
+        let cb = v358_cables(&out_b);
+        assert!(!cb.is_empty(), "bottom-docked mixer paints cables");
+        let columns_now = !app.mix_geom.column_jack.is_empty();
+        let probe = if columns_now { v358_end(&app, true, 0, true) } else { v358_end(&app, false, 0, true) };
+        assert!(any_end(&cb, probe), "bottom-dock cable ends sit on the live jack ({columns_now})");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// Shapes at an endpoint: (filled-disc radii, square sizes, ring radii)
+    /// painted near `at` in `color` / the accent — the PLUG vocabulary.
+    fn v358_plug_census(
+        out: &egui::FullOutput,
+        at: egui::Pos2,
+        color: egui::Color32,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let accent = egui::Color32::from_rgb(0xd9, 0xa4, 0x5f);
+        let (mut discs, mut squares, mut rings) = (Vec::new(), Vec::new(), Vec::new());
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Circle(c) if v358_near(c.center, at) => {
+                    if c.fill == color {
+                        discs.push(c.radius);
+                    }
+                    if c.stroke.width > 0.0 && c.stroke.color == accent && c.fill == egui::Color32::TRANSPARENT
+                    {
+                        rings.push(c.radius);
+                    }
+                }
+                egui::epaint::Shape::Rect(r)
+                    if r.fill == color && v358_near(r.rect.center(), at) && r.rect.width() == 8.0 =>
+                {
+                    squares.push(r.rect.width());
+                }
+                _ => {}
+            }
+        }
+        (discs, squares, rings)
+    }
+
+    /// AC (kinds): a route is a cream DISC plug, a sidechain a coral RING
+    /// plug, a per-effect SC pick a green SQUARE plug — the kind reads
+    /// from SHAPE as well as color (a11y) — and the per-effect edge comes
+    /// from the same `sc_slot_listeners` read the SC badge uses.
+    #[test]
+    fn v358_cable_kinds_read_by_plug_shape() {
+        let (mut app, ctx) = v358_rig("v358kinds", true);
+        // Per-effect SC: track 4's chain slot is keyed by track 5.
+        app.fx_rows[4] = vec![ChainRow::Script {
+            stem: "compressor".to_string(),
+            params: Vec::new(),
+            bypass: false,
+            sc_srcs: 1u128 << 5,
+        }];
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let cables = v358_cables(&out);
+        assert_eq!(cables.len(), 3, "sc + route + slot: {:?}", cables.iter().map(|c| c.color).collect::<Vec<_>>());
+        let slot = cables.iter().find(|c| c.color == V358_SLOT).expect("green slot cable");
+        assert!(v358_near(slot.pts[0], v358_end(&app, true, 5, true)), "slot cable: OUT = keying track 5");
+        assert!(
+            v358_near(*slot.pts.last().unwrap(), v358_end(&app, true, 4, false)),
+            "slot cable: IN = the keyed track 4"
+        );
+        let e = |t, o| v358_end(&app, true, t, o);
+        // route: disc r 4.5, no square, no ring (not hot)
+        let (d, sq, rg) = v358_plug_census(&out, e(2, true), V358_ROUTE);
+        assert!(d.contains(&4.5) && sq.is_empty() && rg.is_empty(), "route plug = disc: {d:?} {sq:?} {rg:?}");
+        // sidechain: ring = big disc r 5.0 + dark center r 2.4, no 4.5 disc
+        let (d, sq, _) = v358_plug_census(&out, e(0, true), V358_SC);
+        assert!(d.contains(&5.0) && !d.contains(&4.5) && sq.is_empty(), "sc plug = ring: {d:?} {sq:?}");
+        // slot: square 8x8, no disc
+        let (d, sq, _) = v358_plug_census(&out, e(5, true), V358_SLOT);
+        assert!(sq.contains(&8.0) && d.is_empty(), "slot plug = square: {d:?} {sq:?}");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (emphasis): the SELECTED track's cables are thicker (3.5 vs 2.0)
+    /// with an accent halo + an accent ring on both plugs; HOVER
+    /// (the pointer over a track's strip/column) does the same; a cable
+    /// touching neither stays resting. Readable without color: width + ring.
+    #[test]
+    fn v358_hot_cables_selected_and_hovered_are_emphasized() {
+        let (mut app, ctx) = v358_rig("v358hot", true);
+        // Selected: track 1 (the SC cable 0->1's IN end).
+        app.track_sel = vec![1];
+        app.selected = 1;
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let cables = v358_cables(&out);
+        let sc = cables.iter().find(|c| c.color == V358_SC).unwrap();
+        let rt = cables.iter().find(|c| c.color == V358_ROUTE).unwrap();
+        assert_eq!(sc.width, 3.5, "the selected track's cable is thick");
+        assert_eq!(rt.width, 2.0, "an unrelated cable stays resting");
+        let accent = egui::Color32::from_rgb(0xd9, 0xa4, 0x5f);
+        // The halo is the 8 px translucent-accent stroke under the wire
+        // (alpha-premultiplied by egui, so it is matched by WIDTH).
+        let halo = out.shapes.iter().any(|cs| matches!(&cs.shape,
+            egui::epaint::Shape::Path(p) if !p.closed && p.stroke.width == 8.0));
+        assert!(halo, "the hot cable carries the accent halo");
+        let (_, _, rings_in) = v358_plug_census(&out, v358_end(&app, true, 1, false), V358_SC);
+        let (_, _, rings_out) = v358_plug_census(&out, v358_end(&app, true, 0, true), V358_SC);
+        assert!(rings_in.contains(&8.0) && rings_out.contains(&8.0), "both plugs ringed: {rings_in:?} {rings_out:?}");
+        let (_, _, rings_rt) = v358_plug_census(&out, v358_end(&app, true, 2, true), V358_ROUTE);
+        assert!(rings_rt.is_empty(), "the resting route's plugs are un-ringed");
+        let _ = accent;
+
+        // Hover: park the pointer over track 3's column (the route's IN end).
+        app.track_sel = vec![9];
+        app.selected = 9;
+        let col3 = app.mix_geom.column[3];
+        let hov = egui::pos2(col3.center().x, col3.min.y + 40.0);
+        let _ = v338_frame(&mut app, &ctx, vec![moved(hov)]);
+        let out = v338_frame(&mut app, &ctx, vec![moved(hov)]);
+        let cables = v358_cables(&out);
+        let sc = cables.iter().find(|c| c.color == V358_SC).unwrap();
+        let rt = cables.iter().find(|c| c.color == V358_ROUTE).unwrap();
+        assert_eq!(rt.width, 3.5, "the hovered track's cable is emphasized");
+        assert_eq!(sc.width, 2.0, "the other cable stays resting");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (click-through + yield): a cable NEVER intercepts input — its
+    /// layer is no area (egui's hit-test never answers it), a click at a
+    /// cable's midpoint changes NO routing state, the Route button under
+    /// the overlay still opens its popup, and while ANY popup is open the
+    /// cable layer yields (the popup is the authoritative editor).
+    #[test]
+    fn v358_cables_never_intercept_input_and_yield_to_popups() {
+        let (mut app, ctx) = v358_rig("v358click", true);
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let cables = v358_cables(&out);
+        assert_eq!(cables.len(), 2);
+        let l2 = egui::Id::new("slooper-theme-l2");
+        // (1) hit-test never answers the cable layer, anywhere along it.
+        for c in &cables {
+            for p in &c.pts {
+                let hit = ctx.layer_id_at(*p);
+                assert!(hit.map(|l| l.id) != Some(l2), "the cable layer is hit-test invisible at {p:?}");
+            }
+        }
+        // (2) a click ON the cable midpoint mutates nothing.
+        let (sc0, rt0, rm0) = (app.sc_send.clone(), app.trk_route.clone(), app.trk_route_master.clone());
+        let status0 = app.status.clone();
+        let mid = cables[0].pts[cables[0].pts.len() / 2];
+        frame(&mut app, &ctx, vec![moved(mid)]);
+        frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, false)]);
+        assert_eq!((sc0, rt0, rm0), (app.sc_send.clone(), app.trk_route.clone(), app.trk_route_master.clone()),
+            "clicking a cable changes NO routing state (decoration, not an editor)");
+        assert_eq!(status0, app.status, "and echoes nothing");
+
+        // (3) the Route button under the overlay still opens its popup via
+        // the REAL widget; the cable layer then yields for that frame set.
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let mut route_btn = None;
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &cs.shape {
+                if t.galley.job.text == "Route" {
+                    route_btn = Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center());
+                }
+            }
+        }
+        let rb = route_btn.expect("a Route button paints");
+        frame(&mut app, &ctx, vec![moved(rb)]);
+        frame(&mut app, &ctx, vec![btn(rb, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(rb, egui::PointerButton::Primary, false)]);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        assert!(egui::Popup::is_any_open(&ctx), "the Route popup opened THROUGH the overlay");
+        let out_open = v338_frame(&mut app, &ctx, vec![]);
+        assert!(v358_cables(&out_open).is_empty(), "cables yield while a popup is open");
+        egui::Popup::close_all(&ctx);
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let out_closed = v338_frame(&mut app, &ctx, vec![]);
+        assert_eq!(v358_cables(&out_closed).len(), 2, "cables return the frame the popup closes");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (density): past CABLE_DENSE_CAP the snapshot flags `$dense` and
+    /// the theme falls back to HOT-ONLY cables — at 64 tracks with 128
+    /// real sidechain edges the painted cable set is exactly the selected
+    /// track's cables; at/below the cap every cable draws. Real setters.
+    #[test]
+    fn v358_cables_density_fallback_hot_only_above_the_cap() {
+        let (mut app, ctx) = v358_rig("v358dense", true);
+        let cap = crate::theme::overlay::CABLE_DENSE_CAP;
+        app.n_tracks = 64;
+        // 64 tracks, each keyed by the next TWO tracks -> 128 SC edges.
+        for t in 0..64usize {
+            app.set_sc_send_mask(t, (1u128 << ((t + 1) % 64)) | (1u128 << ((t + 2) % 64)));
+            app.set_track_route(t, 0, true); // no extra track routes
+        }
+        app.track_sel = vec![10];
+        app.selected = 10;
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let vm = app.overlay_vm();
+        let n_cables = crate::theme::overlay::cable_count(&vm.edges);
+        assert_eq!(n_cables, 128);
+        assert!(n_cables > cap && vm.dense, "128 > the {cap}-cable cap -> dense");
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let drawn = v358_cables(&out);
+        // Track 10 keys 11,12 and is keyed by 8,9: 4 hot edges at most;
+        // the count is bounded by the clip (off-screen ends still draw to
+        // the edge, so exactly the hot set).
+        assert!(!drawn.is_empty(), "the hot cables still draw");
+        assert!(drawn.len() <= 4, "dense = hot-only (<= 4 of 128): {}", drawn.len());
+        assert!(drawn.iter().all(|c| c.width == 3.5), "every surviving cable is a HOT one");
+
+        // At/below the cap: everything draws. 16 edges (8 tracks x 2).
+        for t in 0..64usize {
+            app.set_sc_send_mask(t, if t < 8 { (1u128 << (t + 1)) | (1u128 << (t + 2)) } else { 0 });
+        }
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let vm = app.overlay_vm();
+        assert!(!vm.dense && crate::theme::overlay::cable_count(&vm.edges) == 16);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (contrast, law 8): the cable colors the theme PAINTS (read back
+    /// from real frames, so a retoned theme literal cannot drift past this
+    /// pin) clear 3:1 against the console cheek, panel, window and the
+    /// selection surface; the accent halo/ring too. Worst pair stated.
+    #[test]
+    fn v358_analog_cable_contrast() {
+        let (mut app, ctx) = v358_rig("v358contrast", true);
+        app.fx_rows[4] = vec![ChainRow::Script {
+            stem: "compressor".to_string(),
+            params: Vec::new(),
+            bypass: false,
+            sc_srcs: 1u128 << 5,
+        }];
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let painted: Vec<egui::Color32> =
+            v358_cables(&v338_frame(&mut app, &ctx, vec![])).iter().map(|c| c.color).collect();
+        for want in [V358_ROUTE, V358_SC, V358_SLOT] {
+            assert!(painted.contains(&want), "the theme paints {want:?}");
+        }
+        let e = crate::theme::bundled_entries().into_iter().find(|e| e.id == "analog").unwrap();
+        let t = e.theme.unwrap();
+        let tok = |k: &str| match t.tokens.get(k) {
+            Some(crate::theme::TokenValue::Color(c)) => egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
+            _ => panic!("token {k}"),
+        };
+        let cheek = egui::Color32::from_rgb(0x4a, 0x35, 0x24);
+        let surfaces = [
+            ("cheek", cheek),
+            ("panel", tok("visuals.panel_fill")),
+            ("window", tok("visuals.window_fill")),
+            ("selection", tok("visuals.selection_bg")),
+        ];
+        let accent = egui::Color32::from_rgb(0xd9, 0xa4, 0x5f);
+        let mut worst = (f32::MAX, String::new());
+        for (cn, c) in [("route", V358_ROUTE), ("sc", V358_SC), ("slot", V358_SLOT), ("accent", accent)] {
+            for (sn, s) in surfaces {
+                let r = crate::kit::contrast_ratio(c, s);
+                if r < worst.0 {
+                    worst = (r, format!("{cn} on {sn}"));
+                }
+                assert!(r >= 3.0, "{cn} cable on {sn}: {r:.2} < 3.00");
+            }
+        }
+        eprintln!("DIAG v358 cable contrast: worst {:.2} ({})", worst.0, worst.1);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (completeness audit — the v54/v72 inventory idiom): EVERY edge
+    /// kind the engine can emit has a stated cable treatment in the analog
+    /// theme, and no kind is added without one. Source scan over
+    /// overlay.rs's `EDGE_KIND_*` roster: each non-master kind needs a
+    /// `$is_<kind>` predicate in the binding resolver AND a use in the
+    /// bundled theme; the master kind is the documented NO-cable one.
+    /// (concat-split needles: this pin's own text must not satisfy them.)
+    #[test]
+    fn v358_cable_kind_inventory_is_complete() {
+        let src = include_str!("theme/overlay.rs");
+        let theme = include_str!("../themes/analog.theme.jsonc");
+        let doc = include_str!("../docs/themes/analog.md");
+        let mut kinds: Vec<String> = Vec::new();
+        for l in src.lines() {
+            if let Some(rest) = l.trim().strip_prefix(concat!("pub const EDGE_KIND", "_")) {
+                if let Some((name, _)) = rest.split_once(':') {
+                    kinds.push(name.to_lowercase());
+                }
+            }
+        }
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            vec!["master", "route", "sc", "slot"],
+            "a NEW edge kind needs a cable treatment (predicate + theme use + doc row) — extend this roster WITH it"
+        );
+        for k in kinds.iter().filter(|k| *k != "master") {
+            let pred = format!("{}{k}{}", "\"is_", "\" =>");
+            assert!(src.contains(&pred), "binding predicate $is_{k} missing in vm_lookup");
+            let use_ = format!("$is_{k}");
+            assert!(theme.contains(&use_), "the analog theme never uses {use_}");
+        }
+        assert!(
+            doc.contains("the normalled master route") && doc.contains("no cable"),
+            "the master kind's NO-cable decision is documented"
         );
     }
 }
