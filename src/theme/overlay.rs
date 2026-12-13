@@ -53,6 +53,12 @@ pub const MAX_BIND_NODES: usize = 256;
 pub const MAX_PRIMS_TOTAL: usize = 1024;
 /// View-model edge cap — truncation is a warning, never silent (§ 11.3).
 pub const MAX_EDGES: usize = 512;
+/// v358 (ANALOG-2): cables drawn at full density. Above it `$dense` is
+/// true and the bundled analog theme falls back to hot-only cables. 32 =
+/// the legibility limit (a 64-track rack with every track keyed from two
+/// others is 128 cables — a hairball, not a patch bay) and sits ~2 orders
+/// below the frame budget (the v358 pin measures the full-density frame).
+pub const CABLE_DENSE_CAP: usize = 32;
 /// One image asset's size cap (§ 11.5).
 pub const MAX_IMAGE_BYTES: u64 = 512 * 1024;
 /// One image's pixel-dimension cap (§ 11.5).
@@ -85,6 +91,11 @@ pub const ANCHOR_SURFACES: &[&str] = &[
     "mixer.gain",
     "mixer.pan",
     "mixer.strip",
+    // v358 (ANALOG-2): the patch-cable jack plates — per-track rects the
+    // mixer RECORDS at paint time (dock-strip rail / column-gap socket).
+    // Theme geometry never computes them; cables follow the live rects.
+    "mixer.strip_jack",
+    "mixer.column_jack",
     "master.meter",
     "master.fader",
     "param.row",
@@ -200,7 +211,9 @@ pub enum Prim {
         cy1: expr::Ex,
         x1: expr::Ex,
         y1: expr::Ex,
-        width: f32,
+        /// v358 (ANALOG-2): a BINDING (was a literal) — cable thickness
+        /// follows the edge's hot/kind state (`sel($hot, 4.0, 2.0)`).
+        width: expr::Ex,
         color: expr::Ex,
     },
     /// Polyline — the tessellated paint form as first-class data.
@@ -264,6 +277,13 @@ pub enum Per {
     /// Draw the element once per VM edge; the iteration answers `$src`,
     /// `$dst`, `$kind` to every binding of the element.
     Edges,
+    /// v358 (ANALOG-2): draw the element once per CABLE — every VM edge
+    /// EXCEPT the master-bound ones (the normalled default: every track
+    /// reaches the master unless routed away, so a cable per track would
+    /// be pure noise). Same `$src`/`$dst`/`$kind` bindings as `Edges`,
+    /// plus the cable family: `$hot`, `$show`, `$dense`, `$is_sc` /
+    /// `$is_slot` / `$is_route` (derived from the SAME snapshot).
+    Cables,
     /// v338 (ANALOG-1): draw the element once per VM track; the iteration
     /// answers `$track` (the index — anchor track bindings ride it) and
     /// `$track.<field>` (any VmTrack field, the same table `$vm.track[i]`
@@ -282,6 +302,19 @@ pub struct Element {
     pub when: Option<expr::Ex>,
     pub anchors: Vec<Anchor>,
     pub prims: Vec<Prim>,
+    /// v358 (ANALOG-2): `"clip": "mixer.view"` — clip the element to the
+    /// mixer's VIEWPORT (the rect the strips / columns paint inside)
+    /// instead of the anchor union: a cable's slack loop bulges OUTSIDE
+    /// the two jack rects it joins, and an endpoint scrolled out of view
+    /// must still run to the viewport edge. The rect is recorded each
+    /// frame; absent → the element drops (row 18).
+    pub clip: Option<ClipTo>,
+}
+
+/// v358: the closed set of element clip surfaces (one entry in v1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipTo {
+    MixerView,
 }
 
 /// The resolved `overlay` block. `None` on `Resolved` = the block was
@@ -485,6 +518,11 @@ fn resolve_overlay_block(
 /// Does any binding of this element reference `$vm.*`? (The snapshot is
 /// built only when something reads it.)
 fn element_needs_vm(e: &Element) -> bool {
+    // v358: an iteration element (edges / cables / tracks) walks the VM's
+    // own tables — it needs the snapshot even when no binding names `$vm`.
+    if e.per != Per::Once {
+        return true;
+    }
     if let Some(w) = &e.when {
         if ex_needs_vm(w) {
             return true;
@@ -528,8 +566,8 @@ fn prim_needs_vm(p: &Prim) -> bool {
                 || stroke.as_ref().is_some_and(ex_needs_vm)
         }
         Prim::Arc { cx, cy, r, color, .. } => [cx, cy, r, color].iter().any(|e| ex_needs_vm(e)),
-        Prim::Bezier { x0, y0, cx0, cy0, cx1, cy1, x1, y1, color, .. } => {
-            [x0, y0, cx0, cy0, cx1, cy1, x1, y1, color].iter().any(|e| ex_needs_vm(e))
+        Prim::Bezier { x0, y0, cx0, cy0, cx1, cy1, x1, y1, width, color } => {
+            [x0, y0, cx0, cy0, cx1, cy1, x1, y1, width, color].iter().any(|e| ex_needs_vm(e))
         }
         Prim::Polyline { pts, color, .. } => {
             pts.iter().any(|(a, b)| ex_needs_vm(a) || ex_needs_vm(b)) || ex_needs_vm(color)
@@ -576,11 +614,19 @@ fn resolve_element(
         None => Per::Once,
         Some(n) => match &n.val {
             jsonc::Val::Str(s) if s == "edges" => Per::Edges,
+            // v358 (ANALOG-2): the cable view of the routing table.
+            jsonc::Val::Str(s) if s == "cables" => Per::Cables,
             // v338 (ANALOG-1): the per-track iteration (tapes, cheeks,
             // tick scales — the design's per-track decoration family).
             jsonc::Val::Str(s) if s == "tracks" => Per::Tracks,
             _ => {
-                elem_diag(file, n.pos, diags, &id, "\"for\" must be \"edges\" or \"tracks\"");
+                elem_diag(
+                    file,
+                    n.pos,
+                    diags,
+                    &id,
+                    "\"for\" must be \"edges\", \"cables\" or \"tracks\"",
+                );
                 return Ok(None);
             }
         },
@@ -643,7 +689,19 @@ fn resolve_element(
             Err(()) => return Err(()),
         }
     }
-    Ok(Some(Element { id, layer, per, when, anchors, prims: ps }))
+    // clip (optional; v358) — a closed name set, anything else drops the
+    // element with a stated diag (never a silent no-clip).
+    let clip = match get("clip") {
+        None => None,
+        Some(n) => match &n.val {
+            jsonc::Val::Str(s) if s == "mixer.view" => Some(ClipTo::MixerView),
+            _ => {
+                elem_diag(file, n.pos, diags, &id, "clip must be \"mixer.view\"");
+                return Ok(None);
+            }
+        },
+    };
+    Ok(Some(Element { id, layer, per, when, anchors, prims: ps, clip }))
 }
 
 fn resolve_anchor(file: &str, a: &jsonc::Node, id: &str, diags: &mut Vec<Diag>) -> Result<Option<Anchor>, ()> {
@@ -915,7 +973,7 @@ fn resolve_prim(
             cy1: req_num!("cy1", 0.0)?,
             x1: req_num!("x1", 0.0)?,
             y1: req_num!("y1", 0.0)?,
-            width: opt_num!("width", 2.0)?,
+            width: req_num!("width", 2.0)?,
             color: req_col!("color", [255, 255, 255, 255])?,
         })),
         "polyline" => {
@@ -1372,7 +1430,13 @@ impl VmTrack {
     pub const F_MUTE: u8 = 2;
     pub const F_SOLO: u8 = 4;
     pub const F_REC: u8 = 8;
+    /// v358 (ANALOG-2): the pointer is over this track's strip/column —
+    /// the cable emphasis reads it beside `F_SELECTED`.
+    pub const F_HOVER: u8 = 16;
 
+    pub fn hover(self) -> bool {
+        self.flags & Self::F_HOVER != 0
+    }
     pub fn selected(self) -> bool {
         self.flags & Self::F_SELECTED != 0
     }
@@ -1392,6 +1456,13 @@ impl VmTrack {
 /// v1; recorded as a § 11.3 amendment).
 pub const EDGE_KIND_MASTER: u8 = 0;
 pub const EDGE_KIND_SC: u8 = 1;
+pub const EDGE_KIND_SLOT: u8 = 2;
+/// v358 (ANALOG-2): a track→track ROUTE edge (the v186 destination mask).
+/// v331 filed these under `EDGE_KIND_MASTER` with a real `dst`; the cable
+/// theme needs to tell a route from a master-bound edge, so they get
+/// their own kind. `EDGE_KIND_MASTER` now means ONLY master-bound edges
+/// (`dst == EDGE_MASTER`).
+pub const EDGE_KIND_ROUTE: u8 = 3;
 
 /// One topology edge — INDICES ONLY, never names (§ 11.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1429,6 +1500,10 @@ pub struct VmMaster {
 pub struct OverlayVm {
     pub tracks: Vec<VmTrack>,
     pub edges: Vec<VmEdge>,
+    /// v358: the cable count exceeds [`CABLE_DENSE_CAP`] — the density
+    /// fallback (`$dense`): a theme draws hot (selected/hovered) cables
+    /// only. Engine-owned so every theme falls back at the SAME cap.
+    pub dense: bool,
     pub params: Vec<VmParam>,
     pub master: VmMaster,
     /// Bumped once per build — the "built once per frame" pin asserts it.
@@ -1477,6 +1552,9 @@ pub struct VmInput<'a> {
     /// track_route / track_route_master — the v186 getters).
     pub routes: &'a [u128],
     pub route_master: &'a [bool],
+    /// v358: per-track OR of the per-effect SC pick masks (the slot-level
+    /// sidechain listeners — what `sc_slot_listeners` reads).
+    pub slot_sc: &'a [u128],
     pub master: VmMaster,
 }
 
@@ -1505,6 +1583,22 @@ pub fn build_edges(input: &VmInput, n: usize) -> (Vec<VmEdge>, bool) {
         if truncated {
             break;
         }
+        // v358: per-effect (slot) SC listeners — kind Slot, src → dst.
+        let mut sl = input.slot_sc.get(t).copied().unwrap_or(0);
+        while sl != 0 {
+            let b = sl.trailing_zeros() as usize;
+            sl &= sl - 1;
+            if b < n {
+                if out.len() >= MAX_EDGES {
+                    truncated = true;
+                    break;
+                }
+                out.push(VmEdge { src: b as u16, dst: t as u16, kind: EDGE_KIND_SLOT });
+            }
+        }
+        if truncated {
+            break;
+        }
         // Master-bound routes.
         if input.route_master.get(t).copied().unwrap_or(false) {
             if out.len() >= MAX_EDGES {
@@ -1513,8 +1607,9 @@ pub fn build_edges(input: &VmInput, n: usize) -> (Vec<VmEdge>, bool) {
             }
             out.push(VmEdge { src: t as u16, dst: EDGE_MASTER, kind: EDGE_KIND_MASTER });
         }
-        // Track→track route edges ride the SC kind family in v1 (the
-        // design's kind set has no Track kind; recorded as an amendment).
+        // Track→track route edges: v358 gives them their own kind
+        // (EDGE_KIND_ROUTE) — v331 filed them under Master, which made a
+        // route and a master-bound edge indistinguishable to a theme.
         let mut r = input.routes.get(t).copied().unwrap_or(0);
         while r != 0 {
             let b = r.trailing_zeros() as usize;
@@ -1524,7 +1619,7 @@ pub fn build_edges(input: &VmInput, n: usize) -> (Vec<VmEdge>, bool) {
                     truncated = true;
                     break;
                 }
-                out.push(VmEdge { src: t as u16, dst: b as u16, kind: EDGE_KIND_MASTER });
+                out.push(VmEdge { src: t as u16, dst: b as u16, kind: EDGE_KIND_ROUTE });
             }
         }
         if truncated {
@@ -1532,6 +1627,15 @@ pub fn build_edges(input: &VmInput, n: usize) -> (Vec<VmEdge>, bool) {
         }
     }
     (out, truncated)
+}
+
+/// v358 (ANALOG-2): how many CABLES the edge list holds (every edge but
+/// the master-bound ones). The density fallback's single count.
+pub fn cable_count(edges: &[VmEdge]) -> usize {
+    edges
+        .iter()
+        .filter(|e| e.kind != EDGE_KIND_MASTER || e.dst != EDGE_MASTER)
+        .count()
 }
 
 // ---------------------------------------------------------------------------
@@ -1606,6 +1710,28 @@ pub fn vm_lookup(name: &str, ctx: &BindCtx) -> Result<expr::Value, String> {
             "src" => return Ok(expr::Value::Num(src as f64)),
             "dst" => return Ok(expr::Value::Num(dst as f64)),
             "kind" => return Ok(expr::Value::Num(kind as f64)),
+            // v358 (ANALOG-2): the cable family — kind predicates + the
+            // emphasis/density gates, all derived from the SAME snapshot
+            // (never new state): hot = either end's track is selected or
+            // under the pointer; dense = past CABLE_DENSE_CAP; show =
+            // the density fallback (hot-only once dense).
+            "is_sc" => return Ok(expr::Value::Bool(kind == EDGE_KIND_SC)),
+            "is_slot" => return Ok(expr::Value::Bool(kind == EDGE_KIND_SLOT)),
+            "is_route" => return Ok(expr::Value::Bool(kind == EDGE_KIND_ROUTE)),
+            "hot" | "show" | "dense" => {
+                let end_hot = |i: u16| {
+                    ctx.vm
+                        .tracks
+                        .get(i as usize)
+                        .is_some_and(|t| t.selected() || t.hover())
+                };
+                let hot = end_hot(src) || end_hot(dst);
+                return Ok(expr::Value::Bool(match name {
+                    "hot" => hot,
+                    "dense" => ctx.vm.dense,
+                    _ => !ctx.vm.dense || hot,
+                }));
+            }
             _ => {}
         }
     }
@@ -1663,6 +1789,7 @@ fn track_field(t: &VmTrack, tail: &str) -> Result<expr::Value, String> {
         "mute" => Ok(expr::Value::Bool(t.mute())),
         "solo" => Ok(expr::Value::Bool(t.solo())),
         "rec_arm" => Ok(expr::Value::Bool(t.rec_arm())),
+        "hover" => Ok(expr::Value::Bool(t.hover())),
         "fader" => Ok(expr::Value::Num(t.fader as f64)),
         "gain" => Ok(expr::Value::Num(t.gain as f64)),
         "pan" => Ok(expr::Value::Num(t.pan as f64)),
@@ -1738,6 +1865,12 @@ pub struct AnchorGeom<'a> {
     pub gain: &'a [Rect],
     pub pan: &'a [Rect],
     pub strip: &'a [Rect],
+    /// v358: the patch-cable jack plates (dock-strip rail / column gap).
+    pub strip_jack: &'a [Rect],
+    pub column_jack: &'a [Rect],
+    /// v358: the mixer panel/page rect recorded this frame (the
+    /// `clip: "mixer.view"` surface; `Rect::NOTHING` = no mixer painted).
+    pub mixer_view: Rect,
     pub master_meter: Rect,
     pub master_fader: Rect,
     pub params: &'a [VmParam],
@@ -1855,7 +1988,16 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
         paint_element(frame, el, &mut stats);
     }
     // --- L2: canvas elements (Foreground layer; clip = anchor union) -----
+    // v358 (ANALOG-2): L2 YIELDS to an open popup/menu — the Foreground
+    // canvas paints above popups (the same order), and the Route/SC
+    // popups are the authoritative routing editor: a cable must never
+    // sit on top of the menu being read. Cables return the frame the
+    // popup closes (paint-only; nothing is cached or stale).
+    let yield_l2 = egui::Popup::is_any_open(frame.ctx);
     for el in &frame.doc.elements {
+        if yield_l2 {
+            break;
+        }
         if el.layer != Layer::Canvas {
             continue;
         }
@@ -1880,9 +2022,33 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             .iter()
             .map(|e| (Some((e.src, e.dst, e.kind)), None))
             .collect(),
+        Per::Cables => frame
+            .vm
+            .edges
+            .iter()
+            .filter(|e| e.kind != EDGE_KIND_MASTER || e.dst != EDGE_MASTER)
+            .map(|e| (Some((e.src, e.dst, e.kind)), None))
+            .collect(),
         Per::Tracks => (0..frame.vm.tracks.len())
             .map(|t| (None, Some(t as u16)))
             .collect(),
+    };
+    // v358: `clip: "mixer.view"` swaps the clip for the recorded mixer
+    // panel rect (a slack loop bulges outside its jack rects).
+    let panel_clip = match el.clip {
+        None => None,
+        Some(ClipTo::MixerView) => {
+            let r = frame.geom.mixer_view;
+            if r.is_finite() && r.width() > 1.0 && r.height() > 1.0 {
+                Some(r)
+            } else {
+                note_drop(
+                    stats,
+                    format!("overlay element \"{}\": clip \"mixer.view\" is hidden", el.id),
+                );
+                return;
+            }
+        }
     };
     for (iter, track_idx) in iterations {
         let mut ctx = BindCtx {
@@ -1953,7 +2119,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
         // an element whose union overlaps a protected rect is DROPPED
         // (conservative v1 form of "minus every protected rect").
         let clip = if el.layer == Layer::Surface {
-            rects[0]
+            panel_clip.unwrap_or(rects[0])
         } else {
             let mut u = rects[0];
             for r in &rects[1..] {
@@ -1969,7 +2135,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
                 );
                 continue;
             }
-            u
+            panel_clip.unwrap_or(u)
         };
         // The layer painter: L1 rides the surface's own layer (panel
         // surfaces on Background, window surfaces on Middle — the § 11.2
@@ -1978,7 +2144,12 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             Layer::Surface => {
                 let window_side = matches!(
                     el.anchors[0].surface,
-                    "mixer.strip" | "master.meter" | "master.fader" | "param.row"
+                    "mixer.strip"
+                    | "mixer.strip_jack"
+                    | "mixer.column_jack"
+                    | "master.meter"
+                    | "master.fader"
+                    | "param.row"
                 );
                 if window_side {
                     LayerId::new(Order::Middle, Id::new("slooper-theme-l1"))
@@ -2012,6 +2183,8 @@ fn anchor_rect(g: &AnchorGeom, a: &Anchor, track: Option<u16>) -> Option<Rect> {
         "mixer.gain" => g.gain.get(track? as usize).filter(|r| ok(r)).copied(),
         "mixer.pan" => g.pan.get(track? as usize).filter(|r| ok(r)).copied(),
         "mixer.strip" => g.strip.get(track? as usize).filter(|r| ok(r)).copied(),
+        "mixer.strip_jack" => g.strip_jack.get(track? as usize).filter(|r| ok(r)).copied(),
+        "mixer.column_jack" => g.column_jack.get(track? as usize).filter(|r| ok(r)).copied(),
         "master.meter" => ok(&g.master_meter).then_some(g.master_meter),
         "master.fader" => ok(&g.master_fader).then_some(g.master_fader),
         "param.row" => {
@@ -2115,13 +2288,27 @@ fn paint_prim(
             else {
                 return false;
             };
+            // v358: the width is a binding — a failed/non-finite eval
+            // drops THIS prim (the finite guard family), the stroke clamps
+            // to a sane 0.25..=16 px band.
+            let Ok(wv) = n(width) else { return false };
+            if !wv.is_finite()
+                || ![a, b, cx0v, cy0v, cx1v, cy1v, d, e].iter().all(|v| v.is_finite())
+            {
+                return false;
+            }
+            if wv <= 0.0 {
+                // A width of 0 = "not drawn" (the hot-only halo idiom).
+                return false;
+            }
+            let wv = wv.clamp(0.25, 16.0) as f32;
             let pts = cubic_points(
                 Pos2::new(a as f32, b as f32),
                 Pos2::new(cx0v as f32, cy0v as f32),
                 Pos2::new(cx1v as f32, cy1v as f32),
                 Pos2::new(d as f32, e as f32),
             );
-            p.add(Shape::line(pts, Stroke::new(*width, col)));
+            p.add(Shape::line(pts, Stroke::new(wv, col)));
             true
         }
         Prim::Polyline { pts, width, color, closed } => {

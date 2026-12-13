@@ -99,6 +99,7 @@ expr := number | #hex | $name | fn(expr,…) | expr (+|-|*|/) expr | (expr)
 | `contrast` | WCAG contrast ratio of two colors (a number) |
 | `ensure_contrast` | nudge `fg` toward white/black until the ratio holds — the one-call fix for the contrast floor |
 | `sel` | pick `a` when `cond` (a bool) holds, else `b` — the state-driven lamp/plate idiom (v338) |
+| `and` / `or` / `not` | boolean combinators over bool bindings (`sel(or($is_sc, $is_slot), …)`) — the cable-gate idiom (v358); the language still has no bool literals or comparison operators |
 
 Example — a derived muted text tone that always clears 3:1 on the panel:
 
@@ -421,16 +422,25 @@ theme stays data by design).
 
 - `id` (unique string), `layer`: `"surface"` (L1 — clipped to the anchor's
   rect) or `"canvas"` (L2 — above the panels, clip = the anchor union),
-  an optional `when` bool-expression gate (RESERVED in v1: the expression
-  language cannot yet produce a bool in an overlay context — a follow-up
-  adds comparison functions; a non-bool gate skips the element with a
-  diagnostic), optional `for: "edges"` (one iteration per routing edge —
+  an optional `when` bool-expression gate (v358: a gate is a BOOL binding
+  — `$show`, `$hot`, `$track.mute`, `and(…)`/`or(…)`/`not(…)` over them;
+  the language has no comparison operators or bool literals, so a number
+  or color gate skips the element with a diagnostic), optional `for: "edges"` (one iteration per routing edge —
   the patch-cable pattern) or `for: "tracks"` (v338 — one iteration per
   VM track: `$track` binds the index, anchor track bindings ride it, and
   `$track.<field>` reads the SAME view-model table `$vm.track[i]` does —
-  the per-track decoration family: tapes, cheeks, tick scales).
+  the per-track decoration family: tapes, cheeks, tick scales) or
+  `for: "cables"` (v358 — one iteration per routing edge EXCEPT the
+  normalled master routes: the patch-cable view; see below), and an
+  optional `clip: "mixer.view"` (v358 — clip the element to the mixer's
+  viewport instead of the anchor union, so a slack loop that bulges
+  outside its two jack rects still draws, and a cable to a scrolled-away
+  strip runs to the viewport edge; the element drops when no mixer is
+  painted).
 - `anchors[]`: `{ "surface": <name>, "track": <int or "=expr"> }` — a
   surface is one of `mixer.column|head|fader|gain|pan|strip`,
+  `mixer.strip_jack|column_jack` (v358 — the patch-cable jack plates, one
+  per track, recorded for EVERY track incl. scrolled-away ones),
   `master.meter|fader`, `param.row` or `topbar.status` (protected —
   anchoring to it is rejected). An anchor that is hidden, scrolled out or
   absent this frame DROPS the element — never a stale rect. `$a[0]`,
@@ -452,11 +462,22 @@ when some binding actually reads it (a theme without `$vm` bindings pays
 nothing; the built-in look pays nothing):
 
 - `$vm.track[i]` — `.color`, `.flags` bits (selected / mute / solo /
-  rec-arm), `.fader`, `.gain`, `.pan` (0..1 through the SAME helpers the
+  rec-arm / hover — v358: the pointer is over the track's strip/column), `.fader`, `.gain`, `.pan` (0..1 through the SAME helpers the
   dB readouts use), and the recorded surface rects
   (`.column/.head/.fader/.gain/.pan/.strip` each with `.x/.y/.w/.h/.cx/.cy`).
 - `$vm.edges[k]` — `.src`, `.dst`, `.kind`: the REAL routing topology
-  (sidechain sends + master-bound routes).
+  (sidechain sends, per-effect sidechain picks, track→track routes,
+  master-bound routes). `.kind`: 0 master-bound (`dst` = 65535), 1
+  sidechain, 2 per-effect sidechain slot, 3 track→track route (v358 split
+  the routes off the master kind).
+- Inside a `for: "edges"` / `for: "cables"` iteration: `$src`, `$dst`,
+  `$kind` plus (v358) the cable family — `$is_sc` / `$is_slot` /
+  `$is_route` (kind predicates), `$hot` (either end's track is selected or
+  under the pointer — the emphasis state), `$dense` (more than
+  `CABLE_DENSE_CAP` = 32 cables) and `$show` (`not($dense) or $hot` — the
+  density fallback gate: past the cap only hot cables draw). A cable
+  element's `bezier` `width` is a binding like every other parameter
+  (`sel($hot, 3.5, 2.0)`; 0 = not drawn — the halo idiom).
 - `$vm.master` — `.level`, `.peak`, `.fader`.
 - Inside a `for: "tracks"` iteration (v338): `$track` (the index) and
   `$track.<field>` — the same table as `$vm.track[i]`, so a per-track

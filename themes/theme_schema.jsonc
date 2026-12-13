@@ -48,6 +48,8 @@
 //                       ratio holds — the one-call fix for law 8
 //   sel(cond,a,b)       v338: pick `a` when `cond` (a bool) holds, else
 //                       `b` — the state-driven lamp/plate idiom
+//   and(a,b)/or(a,b)/not(a)   v358: boolean combinators over bool
+//                       bindings (the cable gates; no bool literals)
 //   Budgets (work limits, deterministic): ≤ 4096 expression nodes per
 //   theme, nesting ≤ 16, ≤ 512 vars, file ≤ 256 KiB.
 //
@@ -241,14 +243,24 @@
   //       "id": "cap",                   // unique string
   //       "layer": "surface"|"canvas",   // L1 clipped to the anchor rect /
   //                                      // L2 foreground canvas (cables)
-  //       "when": "=expr",               // optional bool gate — RESERVED:
-  //                                      //   the expression language cannot
-  //                                      //   yet produce a bool in an overlay
-  //                                      //   context (follow-up: comparison
-  //                                      //   functions); a non-bool gate
-  //                                      //   skips the element + diagnoses
+  //       "when": "=expr",               // optional bool gate (v358): a BOOL
+  //                                      //   binding ($show, $hot,
+  //                                      //   $track.mute, and()/or()/not()
+  //                                      //   over them — no comparison
+  //                                      //   operators or bool literals); a
+  //                                      //   non-bool gate skips the element
+  //                                      //   + diagnoses
   //       "for": "edges",                // optional: iterate per routing
   //                                      // edge ($src/$dst/$kind bind) —
+  //                                      // or "cables" (v358): per edge
+  //                                      // EXCEPT the normalled master
+  //                                      // routes; also binds $is_sc/
+  //                                      // $is_slot/$is_route, $hot
+  //                                      // (selected/hovered end), $dense,
+  //                                      // $show (= not($dense) or $hot) —
+  //                                      // plus optional "clip":
+  //                                      // "mixer.view" (clip to the
+  //                                      // mixer viewport, not the union)
   //                                      // or "tracks" (v338): one
   //                                      // iteration per VM track; $track
   //                                      // binds the index (anchor track
@@ -259,7 +271,9 @@
   //                                      // flags, fader/gain/pan, rect.*)
   //       "anchors": [                   // 1-2 anchors; $a[0]/$a[1] bind
   //         { "surface": "mixer.fader",  // mixer.column|head|fader|gain|
-  //                                      //   pan|strip, master.meter|fader,
+  //                                      //   pan|strip|strip_jack|
+  //                                      //   column_jack (v358 jack
+  //                                      //   plates), master.meter|fader,
   //                                      //   param.row, topbar.status
   //                                      //   (protected — refused)
   //           "track": 0,                // int or "=expr" (0..=63)
