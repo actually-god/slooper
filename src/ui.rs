@@ -10308,21 +10308,38 @@ impl App {
                 return;
             }
         }
-        if let Some(a) = self.assets.iter_mut().find(|a| a.path == oldp) {
-            a.path = np.clone();
-            a.name = new_stem.clone();
-        }
-        // v122: the edits + pristine source are keyed by the path string —
-        // they must follow the file or they detach silently: the save rides
-        // a dead key and the next load drops the rendered edit.
-        {
-            let old_k = old.to_string();
-            let new_k = np.to_string_lossy().into_owned();
-            self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
-        }
-        self.rack_rename_row(&oldp, &np);
-        self.rack_reindex_after_write(None);
+        self.apply_rack_file_move(&oldp, &np, Some(&new_stem));
         self.status = format!("renamed to \u{201c}{new_stem}\u{201d}");
+    }
+
+    /// v360 (card t_8613a4c0): the ONE post-move tail for a single rack
+    /// FILE whose bytes already moved on disk (`rack_rename`, `rack_move`
+    /// — validation, copy naming and the status echo stay with the verb).
+    /// Owns: the asset-table path rewrite (+ `a.name` when `new_name` is
+    /// Some = an in-place rename), the v122 path-keyed-state re-key (edits
+    /// + pristine source + open editor + deferred commit follow the file —
+    /// else they detach silently and the next load drops the edit), the
+    /// rack-listing follow (rename = rewrite the row in place; move = prune
+    /// the old row), the async re-index and `push_project`. A future rack
+    /// FILE verb routes here; `rack_dir_move` is the SUBTREE sibling (prefix
+    /// remap + folder bookkeeping) and shares the re-key via
+    /// `rekey_path_state`, not this tail.
+    fn apply_rack_file_move(&mut self, oldp: &Path, np: &Path, new_name: Option<&str>) {
+        if let Some(a) = self.assets.iter_mut().find(|a| a.path == oldp) {
+            a.path = np.to_path_buf();
+            if let Some(n) = new_name {
+                a.name = n.to_string();
+            }
+        }
+        let old_k = oldp.to_string_lossy().into_owned();
+        let new_k = np.to_string_lossy().into_owned();
+        self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
+        if new_name.is_some() {
+            self.rack_rename_row(oldp, np);
+        } else {
+            self.rack_prune_under(oldp);
+        }
+        self.rack_reindex_after_write(None);
         self.push_project();
     }
 
@@ -10446,22 +10463,11 @@ impl App {
                 return;
             }
         }
-        if let Some(a) = self.assets.iter_mut().find(|a| a.path == oldp) {
-            a.path = np.clone();
-        }
-        // v122: same path-keyed state follows the moved file (v122 class).
-        {
-            let old_k = old.to_string();
-            let new_k = np.to_string_lossy().into_owned();
-            self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
-        }
-        self.rack_prune_under(&oldp);
-        self.rack_reindex_after_write(None);
+        self.apply_rack_file_move(&oldp, &np, None);
         self.status = format!(
             "moved \u{201c}{}\u{201d}",
             oldp.file_stem().unwrap_or_default().to_string_lossy()
         );
-        self.push_project();
     }
 
     /// v29: delete an asset: its clips are removed (ids remap through
@@ -83855,12 +83861,24 @@ mod tests {
         };
         let rekey = concat!("self.", "rekey_path_state(");
         let forget = concat!("self.", "forget_path_state(");
-        for sig in ["fn rack_rename(", "fn rack_move(", "fn rack_dir_move("] {
+        // v360: the two single-FILE verbs reach the re-key through the ONE
+        // tail home (apply_rack_file_move); the subtree verb keeps its own
+        // prefix-remap call. Either way the re-key must be reachable.
+        let home = concat!("self.", "apply_rack_file_move(");
+        for sig in ["fn rack_rename(", "fn rack_move("] {
             assert!(
-                body(sig).contains(rekey),
-                "{sig} must re-key sample_edits/se_source under the moved path"
+                body(sig).contains(home),
+                "{sig} must route its post-move tail through apply_rack_file_move"
             );
         }
+        assert!(
+            body("fn apply_rack_file_move(").contains(rekey),
+            "the file-move tail home must re-key sample_edits/se_source"
+        );
+        assert!(
+            body("fn rack_dir_move(").contains(rekey),
+            "fn rack_dir_move( must re-key sample_edits/se_source under the moved path"
+        );
         assert!(
             body("fn rack_del(").contains(forget),
             "rack_del must forget the deleted file's path state"
@@ -100160,8 +100178,7 @@ mod tests {
             "fn save_piano_roll(",
             "fn create_auto_asset_named(",
             "fn merge_assets(",
-            "fn rack_rename(",
-            "fn rack_move(",
+            "fn apply_rack_file_move(",
             "fn rack_del(",
             "fn rack_sub_add(",
             "fn rack_sub_del(",
@@ -110116,5 +110133,100 @@ mod tests {
             (1u128 << 1) | (1u128 << 2) | (1u128 << 3),
             "a no-op run never writes"
         );
+    }
+
+    // ================= v360 (card t_8613a4c0) =================
+    // rack_rename / rack_move shared ONE hand-copied post-move tail (asset
+    // path rewrite + v122 rekey block + listing follow + async reindex +
+    // push_project). apply_rack_file_move is its single home.
+
+    fn v360_prod() -> &'static str {
+        let srcs = include_str!("ui.rs");
+        &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")]
+    }
+
+    fn v360_body(prod: &str, sig: &str) -> String {
+        let at = prod.find(sig).unwrap_or_else(|| panic!("{sig} missing"));
+        let rest = &prod[at + sig.len()..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len());
+        rest[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn v360_rack_file_move_tail_single_home() {
+        let prod = v360_prod();
+        let rekey = concat!("self.", "rekey_path_state(");
+        let reidx = concat!("self.rack_reindex_after", "_write(");
+        let push = concat!("self.push_", "project(");
+        let home_call = concat!("self.", "apply_rack_file_move(");
+        assert_eq!(
+            prod.matches(concat!("fn apply_rack_file", "_move(")).count(),
+            1,
+            "exactly one home"
+        );
+        assert_eq!(
+            prod.matches(home_call).count(),
+            2,
+            "exactly the two file verbs call the tail home"
+        );
+        let home = v360_body(prod, "fn apply_rack_file_move(");
+        for (n, needle) in [("rekey", rekey), ("reindex", reidx), ("push_project", push)] {
+            assert_eq!(home.matches(needle).count(), 1, "home owns {n} exactly once");
+        }
+        for sig in ["fn rack_rename(", "fn rack_move("] {
+            let b = v360_body(prod, sig);
+            assert!(b.contains(home_call), "{sig} calls the home");
+            for needle in [rekey, reidx, push, "a.path = "] {
+                assert!(!b.contains(needle), "{sig} must not hand-roll the tail ({needle})");
+            }
+        }
+        // subtree sibling keeps its own prefix remap but shares the re-key
+        // primitive and the async lane (audit: not forced into the file tail).
+        let dm = v360_body(prod, "fn rack_dir_move(");
+        assert!(dm.contains(rekey) && dm.contains(reidx), "dir_move shares the primitives");
+    }
+
+    #[test]
+    fn v360_rename_and_move_follow_asset_listing_and_edits() {
+        let mut app = headless_app("v360rm");
+        let samples = std::env::temp_dir().join("sp-uity-v360rm").join("samples");
+        let _ = std::fs::remove_dir_all(&samples);
+        v28_wav(&samples, "kit-a/one.wav");
+        let wav = samples.join("kit-a").join("one.wav");
+        app.rack[0].path = samples.display().to_string();
+        app.rack_rescan(0);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let _ = app.ensure_asset(&wav);
+        frame(&mut app, &ctx, vec![]);
+        let k0 = wav.to_string_lossy().into_owned();
+        app.sample_edits.insert(k0.clone(), SampleEdit { reverse: true, ..Default::default() });
+        app.rack_rename(&k0, "two");
+        let w2 = samples.join("kit-a").join("two.wav");
+        let k1 = w2.to_string_lossy().into_owned();
+        assert_eq!(app.assets[0].path, w2, "asset path follows the rename");
+        assert_eq!(app.assets[0].name, "two", "asset name follows the rename");
+        assert!(app.sample_edits.contains_key(&k1) && !app.sample_edits.contains_key(&k0));
+        assert!(
+            app.rack[0].files.iter().any(|f| f.path == w2 && f.name == "two")
+                && !app.rack[0].files.iter().any(|f| f.path == wav),
+            "rename rewrites the listed row in place"
+        );
+        assert!(app.status.starts_with("renamed to"), "rename echo kept: {}", app.status);
+        app.rack_move(&k1, &samples.join("kit-b"));
+        let w3 = samples.join("kit-b").join("two.wav");
+        let k2 = w3.to_string_lossy().into_owned();
+        assert_eq!(app.assets[0].path, w3, "asset path follows the move");
+        assert_eq!(app.assets[0].name, "two", "a move never renames the asset");
+        assert!(app.sample_edits.contains_key(&k2) && !app.sample_edits.contains_key(&k1));
+        assert!(
+            !app.rack[0].files.iter().any(|f| f.path == w2),
+            "move prunes the old listed row"
+        );
+        assert!(app.status.starts_with("moved"), "move echo kept: {}", app.status);
     }
 }
