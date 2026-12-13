@@ -121,6 +121,13 @@ jobs:
         run: rustup target add x86_64-pc-windows-gnullvm
       - name: cargo check --all-targets
         run: cargo check --target x86_64-pc-windows-gnullvm --all-targets --locked
+      # v375: the Windows leg of the BOTH-OS clippy-zero law — cfg(windows)
+      # items are never compiled by the native clippy gate.
+      - name: Clippy zero (gnullvm)
+        run: |
+          set -o pipefail
+          cargo clippy --target x86_64-pc-windows-gnullvm --all-targets --locked 2>&1 | tee clippy-win.log
+          ! grep -qE '^warning: |^error' clippy-win.log
 
   windows-native:
     name: Windows (MSVC build + port pins)
