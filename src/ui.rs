@@ -99198,8 +99198,8 @@ mod tests {
         assert_eq!(prod.matches(concat!("self.rack_resca", "n(")).count(), 1);
         assert_eq!(
             prod.matches(concat!("rack_reindex_after_writ", "e(")).count(),
-            14,
-            "definition + the 13 write-site callers"
+            13,
+            "definition + the 12 write-site callers (v360: rack_rename + rack_move share ONE caller, apply_rack_file_move)"
         );
         // v286: rack_body's add/refresh/swap sites ALL ride the async
         // lane now — zero inline `app.rack_rescan` left in production.
