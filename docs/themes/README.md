@@ -11,6 +11,8 @@ and the path that restores the un-themed look.
 
 Choosing **built-in** restores the compiled-in look exactly.
 
+The analog theme's overhaul plan (audit + slices): [analog-overhaul.md](analog-overhaul.md).
+
 ## Writing your own
 
 - The author tour (tokens, surfaces, `layout.scale_interactables`, the
