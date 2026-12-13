@@ -111691,13 +111691,25 @@ mod tests {
         app.open_auto_editor(None);
         frame(&mut app, &ctx, vec![]);
         let n0 = app.auto_edit.as_ref().unwrap().nodes.len();
-        // Add a node with the proven v18 canvas scan.
+        // Add a node by clicking EMPTY canvas — scan strictly INSIDE the
+        // registered canvas rect (a blind whole-window scan clicked chrome
+        // above the canvas on the Windows layout and opened a confirm
+        // dialog, whose gate correctly swallowed the Delete: CI
+        // 49074426358 DIAG confirm=true).
+        let rect = app.auto_canvas_rect.expect("canvas registered");
         let mut cp = None;
-        'outer: for y in (380i32..=560).step_by(6) {
-            for x in (260i32..=700).step_by(40) {
-                let p = egui::pos2(x as f32, y as f32);
+        'outer: for yi in 1..8 {
+            for xi in 1..12 {
+                let p = egui::pos2(
+                    rect.min.x + rect.width() * xi as f32 / 12.0 + 3.0,
+                    rect.min.y + rect.height() * yi as f32 / 8.0 + 3.0,
+                );
                 frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
                 frame(&mut app, &ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
+                assert!(
+                    app.pending_confirm.is_none(),
+                    "scan click at {p:?} must not open a dialog"
+                );
                 if app.auto_edit.as_ref().unwrap().nodes.len() == n0 + 1 {
                     cp = Some(p);
                     break 'outer;
