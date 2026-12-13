@@ -256,12 +256,17 @@ under modifiers.
 | Arrangement timeline | Shift | wheel | horizontal pan |
 | Piano roll canvas | Ctrl/Cmd | wheel | time zoom |
 | Piano roll canvas | Alt | wheel | row zoom |
+| Piano roll canvas | Shift | drag | paint a line of notes — pencil cell cursor |
+| Piano roll canvas | Shift + right button | drag | sweep-delete notes — delete (not-allowed) cursor |
 | Mixer strip | Shift | wheel | horizontal scroll |
 | Mix page | Shift | wheel | horizontal scroll |
 | Automation curve canvas | Alt | place a node | snap bypass (fine placement) |
 
 Notes: the piano roll's grid keeps its own cursors even under modifiers
-(crosshair = place, hand = move, side-arrows = trim). egui ships no
+(crosshair = place, hand = move, side-arrows = trim) — except the two Shift
+tools above, which take over the whole grid the moment Shift is held (and
+keep their cursor through the stroke): the pencil cell means "a press
+paints", the not-allowed cursor means "dragging deletes". egui ships no
 axis-specific zoom glyph, so time and row zoom share one zoom cursor. Clip
 multi-select (Ctrl/Shift+click) and the routing popups' Shift+click
 "turn a run on" carry their affordance in the hover text, not the cursor.
@@ -581,10 +586,27 @@ using it updates. Otherwise it starts a fresh pattern you can save as a
 new asset:
 
 - **Draw** notes on the snap grid (click), drag bodies to move, **drag the
-  note edges** to resize (arm-on-press, like grid clips), marquee-box to
-  select, Ctrl/Shift-click for groups, **Ctrl + A / C / V**, Delete removes.
-  Note placement follows the grid-toolbar **snap** setting (off = any
-  sample).
+  note edges** to resize (arm-on-press, like grid clips), **Ctrl/Cmd**-drag a
+  marquee box to select, **Ctrl/Cmd**-click for groups, **Ctrl + A / C / V**,
+  Delete removes. Note placement follows the grid-toolbar **snap** setting
+  (off = any sample).
+- **Paint a line of notes** — hold **Shift** and drag with the left button:
+  the row is locked to the one you pressed on, and one note lands on every
+  snap step the pointer travels across (each note is one step long, at the
+  roll's **vel** setting; with snap off the step is a sixteenth). Steps that
+  already hold a same-pitch note are skipped, and dragging back over your own
+  stroke adds nothing. Each new note sounds as it lands, and the whole stroke
+  is **one undo step**. The cursor turns into a pencil cell while Shift is
+  held. This replaces the old Shift-click range select — **Ctrl/Cmd** is the
+  only select modifier now.
+- **Sweep-delete** — hold **Shift** and drag with the **right** button: every
+  note the pointer crosses is deleted (the stroke is checked along the whole
+  path, so a fast flick cannot skip a note), as one undo step; the cursor
+  shows a not-allowed sign and the status line counts what went. A plain
+  Shift + right-**click** (no drag) still removes just the note under the
+  pointer — or just its pitch curve first, if it has one. In the legacy glide
+  strip the same sweep deletes glides. A plain right-click still opens the
+  note menu.
 - **Velocity lane** — along the bottom of the note grid every note is
   mirrored as a bar (height = velocity): drag a bar to set that note's
   velocity; selected notes highlight gold. The bars always map the FULL

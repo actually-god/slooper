@@ -8,6 +8,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Piano roll: Shift+drag paints a line of notes, Shift+right-drag sweep-deletes.**
+  Hold **Shift** and drag with the left button to paint one note per snap step
+  along the row you pressed on (FL paint-tool style; occupied steps are
+  skipped, each new note sounds, one Ctrl+Z undoes the stroke). Hold Shift and
+  drag with the **right** button to delete every note the pointer crosses —
+  checked along the whole stroke, so fast flicks skip nothing — also one undo
+  step. The cursor changes (pencil cell / not-allowed) the moment Shift is
+  held, and the roll's hint line, hover text, note menu and the docs' Modifier
+  cursors table all say so. Shift+click no longer range-selects: Ctrl/Cmd is
+  the one select modifier in the roll.
 - **Piano roll velocity lane: draw one curve, every bar snaps to it.** A new
   **vel curve** toggle in the roll's top row (or hold **Z** while
   dragging in the lane) turns the lane drag into a freehand curve stroke; on
