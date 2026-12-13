@@ -23854,11 +23854,13 @@ impl App {
         self.save_config();
     }
 
-    /// Full import (every slice) — the one-call entry used by tests and
-    /// any future headless path; the interactive picker drives
-    /// `apply_load` through `load_opts_window` instead.
-    #[allow(dead_code)]
-    fn do_load(&mut self, path: &Path) {
+    /// Full import (every slice) — TEST-ONLY shortcut. Production loads
+    /// never take the no-opts path: the picker stages through
+    /// `start_project_load` and applies via `load_opts_window` →
+    /// `apply_load`, so this stays `#[cfg(test)]` and cannot be reached
+    /// from a shipped build.
+    #[cfg(test)]
+    fn test_load_all(&mut self, path: &Path) {
         match project::load(path) {
             Ok(pr) => {
                 let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -45080,7 +45082,7 @@ mod tests {
         .unwrap();
         std::env::set_var("XDG_CONFIG_HOME", &dir);
         // W12d: on Windows `config_dir()` is %APPDATA% and XDG is inert —
-        // without this override every do_save/do_load in the suite would
+        // without this override every do_save/test_load_all in the suite would
         // contaminate the real user config (proven on the CI windows lane:
         // dir_memo bled from one test's save into the next test's app).
         // Same path XDG would resolve on Linux, so Linux behavior is
@@ -47253,7 +47255,7 @@ mod tests {
         app.do_save("rt");
         app.n_tracks = 12;
         let path = crate::project::project_path(&app.projects_dir(), "rt");
-        app.do_load(&path);
+        app.test_load_all(&path);
         assert_eq!(app.n_tracks, 6, "saved project restores its track count");
 
         // Selection cycling stops at the configured count, not MAX_LOOPS.
@@ -47285,7 +47287,7 @@ mod tests {
         crate::project::save(&path, &pr).unwrap();
         app.dir_memo.remove("export");
         app.dir_memo.remove("rack");
-        app.do_load(&path);
+        app.test_load_all(&path);
         assert_eq!(app.proj_name, "w12d", "finish_load actually ran");
         assert_eq!(app.dir_memo.get("rack").map(String::as_str), Some(local));
         assert!(
@@ -51841,7 +51843,7 @@ mod tests {
         app.do_save("v10cap");
         app.n_tracks = 4;
         let path = crate::project::project_path(&app.projects_dir(), "v10cap");
-        app.do_load(&path);
+        app.test_load_all(&path);
         assert_eq!(app.n_tracks, 128, "saved capacity must restore");
 
         // Above capacity clamps down to MAX_LOOPS, not to the old 16.
@@ -51850,7 +51852,7 @@ mod tests {
         app.n_tracks = 3;
         let p2 = crate::project::project_path(&app.projects_dir(), "v10over");
         crate::project::save(&p2, &pr).expect("save over");
-        app.do_load(&p2);
+        app.test_load_all(&p2);
         assert_eq!(app.n_tracks, MAX_LOOPS, "4096 must clamp to capacity");
     }
 
@@ -62496,7 +62498,7 @@ mod tests {
         app.drum.grid[1][7] = 0;
         app.drum.steps = 16;
         app.drum.playing = true;
-        app.do_load(&path);
+        app.test_load_all(&path);
         assert_eq!(app.drum.grid[1][7], 111, "pattern restored");
         assert_eq!(app.drum.steps, 8);
         assert!(!app.drum.playing, "transport state never travels");
@@ -81277,7 +81279,7 @@ mod tests {
         app.do_save("v94rt");
         app.select_track_click(0, false, false);
         let path = crate::project::project_path(&app.projects_dir(), "v94rt");
-        app.do_load(&path);
+        app.test_load_all(&path);
         v94_assert_sel_inv(&app);
         assert_eq!(
             app.track_sel,
@@ -98270,7 +98272,7 @@ mod tests {
             "the file carries the solo state"
         );
         app.backend.engine.set_track_solo(2, false);
-        app.do_load(&p);
+        app.test_load_all(&p);
         assert!(
             app.backend.engine.track_solo(2),
             "reload restores the solo (engine-side)"
@@ -98336,7 +98338,7 @@ mod tests {
     /// v219 AC2 (GUI half): a named crossfade preset from the track's
     /// sampler-map store lists in the submenu; picking it publishes
     /// custom id 255 + the RESOLVED node table to the engine and persists
-    /// through a real save/load (`do_save` → `do_load`).
+    /// through a real save/load (`do_save` → `test_load_all`).
     #[test]
     fn v219_clip_xf_custom_preset_pick_and_roundtrip() {
         let mut app = headless_app("v219cust");
@@ -98392,7 +98394,7 @@ mod tests {
         assert!(p.exists(), "save wrote the project file: {p:?}");
         app.track_xf[1] = (0, String::new());
         app.publish_clip_xf(1);
-        app.do_load(&p);
+        app.test_load_all(&p);
         assert_eq!(app.track_xf[1], (255, "soft hold".to_string()), "load restores pick");
         let cfg = app.backend.engine.clip_xf_at(1);
         assert_eq!(cfg.id, crate::xfcurve::XF_CUSTOM_ID);
@@ -110712,6 +110714,44 @@ mod tests {
         assert!(src.contains(concat!("self.status = echo_smap", "_full()")));
         assert_eq!(echo_smap_full(), format!("sampler map: full ({} slots)", crate::synth::MAX_MAP_SLOTS));
         assert_eq!(ECHO_PREVIEW_NO_SYNTH, "preview: no synth available");
+    }
+
+    /// v367 (card t_378020d2): the no-opts load shortcut is TEST-ONLY.
+    /// Production loads stage through `start_project_load` and apply via
+    /// `load_opts_window` → `apply_load`; the old `do_load` (full import,
+    /// bypassing the v181 options seam) must not exist in the prod half.
+    /// Source-scan with concat! needles (the v353/v351 idiom) — the
+    /// pin's own needles live after `mod tests`, so they never self-match.
+    #[test]
+    fn v367_no_opts_load_is_test_only() {
+        let whole = include_str!("ui.rs");
+        let prod = whole
+            .split("\nmod tests {")
+            .next()
+            .expect("ui.rs has the test module");
+        let old_needle = concat!("fn do_", "load(");
+        let old_call = concat!(".do_", "load(");
+        assert_eq!(
+            prod.matches(old_needle).count(),
+            0,
+            "the no-opts do_load must be gone from production code"
+        );
+        assert_eq!(
+            prod.matches(old_call).count(),
+            0,
+            "no production caller may take the no-opts load path"
+        );
+        let gate_needle = concat!("#[cfg(test)]\n    fn test_load_", "all(");
+        assert_eq!(
+            prod.matches(gate_needle).count(),
+            1,
+            "the shortcut must be #[cfg(test)]-gated under its new name"
+        );
+        // Every production load still goes through the v181 options seam.
+        assert!(
+            prod.contains("self.apply_load(&dir, &pr, &sel)"),
+            "the interactive load must still apply via the options window"
+        );
     }
 
     // ═════════ v363 (card t_07fb45bd): arrow-key nudge ═════════
