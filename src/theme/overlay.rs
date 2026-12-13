@@ -1467,9 +1467,18 @@ fn resolve_skin(file: &str, km: &jsonc::Member, kind: &str, diags: &mut Vec<Diag
 // The read-only view-model (§ 11.3) — POD, capped, no names/paths/handles.
 // ---------------------------------------------------------------------------
 
+/// Seam `$kind` values (v390): which control the skin paints. 0..=2 match
+/// the mixer's `KIND_VOL/GAIN/PAN`; 3 = the master fader; 4 = anything else
+/// (toggle / led / fx param row — `$unity` reads 0 there).
+pub const SEAM_KIND_VOL: u8 = 0;
+pub const SEAM_KIND_GAIN: u8 = 1;
+pub const SEAM_KIND_PAN: u8 = 2;
+pub const SEAM_KIND_MASTER: u8 = 3;
+pub const SEAM_KIND_OTHER: u8 = 4;
+
 /// Seam context for a skin paint: the widget's own normalized value and
 /// (toggle/led seams) the track state the lamp may bind.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SeamVars {
     pub norm: f32,
     pub mute: bool,
@@ -1478,6 +1487,47 @@ pub struct SeamVars {
     pub selected: bool,
     /// The track color as already painted (unmultiplied RGBA).
     pub color: [u8; 4],
+    /// v390 (`$hover`): the base widget's own `Response::hovered()`.
+    pub hover: bool,
+    /// v390 (`$active`): pressed / being dragged (from the base Response).
+    pub active: bool,
+    /// v390 (`$kind`): one of the `SEAM_KIND_*` values.
+    pub kind: u8,
+    /// v390 (`$unity`): the slider-travel fraction (0..1) of the control's
+    /// unity / centre notch — read from the same helpers the readouts use;
+    /// 0 for kinds with no scale.
+    pub unity: f32,
+    /// v390 (`$rect.x/.y/.w/.h`): the skin's own widget rect, filled in by
+    /// `skin_paint` (callers leave it default).
+    pub rect: [f32; 4],
+}
+
+impl Default for SeamVars {
+    fn default() -> Self {
+        SeamVars {
+            norm: 0.0,
+            mute: false,
+            solo: false,
+            rec: false,
+            selected: false,
+            color: [0; 4],
+            hover: false,
+            active: false,
+            kind: SEAM_KIND_OTHER,
+            unity: 0.0,
+            rect: [0.0; 4],
+        }
+    }
+}
+
+impl SeamVars {
+    /// v390: read `$hover` / `$active` off the base widget's Response
+    /// (read-only — registers no interaction).
+    pub fn with_response(mut self, r: &egui::Response) -> Self {
+        self.hover = r.hovered();
+        self.active = r.dragged() || r.is_pointer_button_down_on();
+        self
+    }
 }
 
 /// The binding context one element iteration (or skin seam) evaluates
@@ -1768,7 +1818,8 @@ pub fn cable_count(edges: &[VmEdge]) -> usize {
 /// `vm.track[i].<field>`, `vm.edges[k].{src,dst,kind}`,
 /// `vm.master.{level,peak,fader}`, `vm.params[j].{norm,track}`,
 /// `a[i].{x,y}` (resolved anchor points), `src`/`dst`/`kind` (iteration),
-/// `norm`/`mute`/`solo`/`rec`/`selected`/`color` (seam). Anything else is
+/// `norm`/`mute`/`solo`/`rec`/`selected`/`color`/`hover`/`active`/`kind`/
+/// `unity`/`rect.{x,y,w,h}` (seam). Anything else is
 /// an error (the element/seam degrades with a diag — never a panic).
 pub fn vm_lookup(name: &str, ctx: &BindCtx) -> Result<expr::Value, String> {
     let vm = ctx.vm;
@@ -1874,6 +1925,14 @@ pub fn vm_lookup(name: &str, ctx: &BindCtx) -> Result<expr::Value, String> {
             "rec" => Ok(expr::Value::Bool(s.rec)),
             "selected" => Ok(expr::Value::Bool(s.selected)),
             "color" => Ok(expr::Value::Color(s.color)),
+            "hover" => Ok(expr::Value::Bool(s.hover)),
+            "active" => Ok(expr::Value::Bool(s.active)),
+            "kind" => Ok(expr::Value::Num(s.kind as f64)),
+            "unity" => Ok(expr::Value::Num(s.unity as f64)),
+            "rect.x" => Ok(expr::Value::Num(s.rect[0] as f64)),
+            "rect.y" => Ok(expr::Value::Num(s.rect[1] as f64)),
+            "rect.w" => Ok(expr::Value::Num(s.rect[2] as f64)),
+            "rect.h" => Ok(expr::Value::Num(s.rect[3] as f64)),
             _ => Err(format!("unknown binding \"${name}\"")),
         };
     }
@@ -2997,6 +3056,9 @@ pub fn skin_paint(
     let Some(doc) = crate::theme::active_skins() else { return false };
     let Some(skin) = doc.get(kind) else { return false };
     let empty = OverlayVm::default();
+    // v390: `$rect.*` is the skin's own widget rect (pre-clip, absolute).
+    let mut sv = *vars;
+    sv.rect = [rect.min.x, rect.min.y, rect.width(), rect.height()];
     let ctxb = BindCtx {
         vm: &empty,
         iter: None,
@@ -3005,7 +3067,7 @@ pub fn skin_paint(
         anchor_k: [1.0, 1.0],
         anchor_kc: [1.0, 1.0],
         anchor_track: None,
-        seam: Some(*vars),
+        seam: Some(sv),
     };
     let mut p = ctx.layer_painter(host.layer);
     p.set_clip_rect(rect.intersect(host.clip));
