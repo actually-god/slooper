@@ -345,4 +345,32 @@ mod hygiene_tests {
         );
     }
 
+    /// v369: the package manifest must carry the clip-based DAW positioning
+    /// (matching slooper.desktop and the deb/rpm text), not the retired
+    /// 2023 looper line that cargo-metadata consumers republish.
+    #[test]
+    fn v369_cargo_manifest_describes_daw_not_looper() {
+        let manifest = include_str!("../Cargo.toml");
+        let desc_line = manifest
+            .lines()
+            .find(|l| l.starts_with("description = "))
+            .expect("Cargo.toml has a description");
+        assert!(
+            desc_line.to_ascii_lowercase().contains("daw"),
+            "Cargo.toml description lost DAW positioning: {desc_line}"
+        );
+        assert!(
+            !desc_line.to_ascii_lowercase().contains("looper"),
+            "Cargo.toml description regressed to looper-era branding: {desc_line}"
+        );
+        let kw_line = manifest
+            .lines()
+            .find(|l| l.starts_with("keywords = "))
+            .expect("Cargo.toml has keywords");
+        assert!(
+            !kw_line.contains("looper") && kw_line.contains("daw"),
+            "Cargo.toml keywords must carry daw and drop looper: {kw_line}"
+        );
+    }
+
 }
