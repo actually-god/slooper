@@ -45,8 +45,4 @@ int fg_try_call(fg_fn fn, void *ctx, char *err, int errlen) {
     return 2;
   }
 }
-
-// ---- test fixtures: throw THROUGH the Rust thunk into fg_try_call --------
-void fg_raise_std(void *) { throw std::runtime_error("ffiguard test throw"); }
-void fg_raise_other(void *) { throw 42; }
 }
