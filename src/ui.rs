@@ -3485,6 +3485,13 @@ pub(crate) fn preview_set_from_cfg(cfg: &Config) -> Vec<usize> {
 /// literal at exactly 1x in prod — all three echo sites (double-click
 /// cycle, type-strip pick, wheel bend) format through it, so the pin,
 /// the strips and the status line can never drift apart in wording.
+/// v362 (t_ffb2b350): status-echo copy lives here once, not hand-written per surface.
+const ECHO_PREVIEW_STOPPED: &str = "preview stopped";
+const ECHO_PREVIEW_NO_SYNTH: &str = "preview: no synth available";
+/// Map-full echo interpolates the REAL slot capacity (synth::MAX_MAP_SLOTS).
+fn echo_smap_full() -> String {
+    format!("sampler map: full ({} slots)", crate::synth::MAX_MAP_SLOTS)
+}
 const AUTO_SEG_ECHO: &str = "automation: segment into node #";
 
 impl App {
@@ -7279,7 +7286,7 @@ impl App {
             // v0.10 parallel preview: stop ONLY this asset's voices;
             // previews of other assets keep playing.
             self.backend.cmd(Cmd::PreviewStop { id: Some(k as u32) });
-            self.status = "preview stopped".into();
+            self.status = ECHO_PREVIEW_STOPPED.into();
             return;
         }
         if self.sample_rate == 0 {
@@ -11926,7 +11933,7 @@ impl App {
             }
             let m = self.sampler_maps[t].as_mut().expect("seeded");
             if m.slots.len() >= crate::synth::MAX_MAP_SLOTS {
-                self.status = "sampler map: full (64 slots)".into();
+                self.status = echo_smap_full();
                 break;
             }
             let root = m
@@ -12015,7 +12022,7 @@ impl App {
                 }
                 if hit == 0 {
                     if full {
-                        self.status = "sampler map: full (64 slots)".into();
+                        self.status = echo_smap_full();
                         return;
                     }
                     m.slots.push(crate::config::SamplerSlotSave {
@@ -12035,7 +12042,7 @@ impl App {
             }
             SmapDrop::Empty => {
                 if full {
-                    self.status = "sampler map: full (64 slots)".into();
+                    self.status = echo_smap_full();
                     return;
                 }
                 m.slots.push(crate::config::SamplerSlotSave {
@@ -15640,7 +15647,7 @@ impl App {
         let key = self.assets[id].path.to_string_lossy().into_owned();
         if self.preview_playing.as_deref() == Some(key.as_str()) {
             self.stop_previews();
-            self.status = "preview stopped".into();
+            self.status = ECHO_PREVIEW_STOPPED.into();
             return;
         }
         let Some(pat) = self.assets[id].pattern.clone() else {
@@ -15665,7 +15672,7 @@ impl App {
             // v46: through private COPIES of the tracks' instruments — an
             // asset preview can never leave MIDI in a live synth.
             if self.audition_tracks(&route, ev) == 0 {
-                self.status = "preview: no synth available".into();
+                self.status = ECHO_PREVIEW_NO_SYNTH.into();
                 return;
             }
             if self.metro_on {
@@ -15684,7 +15691,7 @@ impl App {
                 self.preview_playing = Some(key);
                 self.status = "preview playing \u{b7} default (piano)".into();
             }
-            None => self.status = "preview: no synth available".into(),
+            None => self.status = ECHO_PREVIEW_NO_SYNTH.into(),
         }
     }
 
@@ -15746,7 +15753,7 @@ impl App {
                     // metronome transient too, or the clicks stack.
                     self.backend.cmd(Cmd::PreviewStop { id: None });
                     if self.audition_tracks(&route, ev) == 0 {
-                        self.status = "preview: no synth available".into();
+                        self.status = ECHO_PREVIEW_NO_SYNTH.into();
                     } else {
                         if self.metro_on {
                             self.preview_metro_only(pat, from_tick);
@@ -15770,7 +15777,7 @@ impl App {
                     "preview playing \u{b7} default (piano) \u{b7} space or STOP ends it"
                         .into();
             } else {
-                self.status = "preview: no synth available".into();
+                self.status = ECHO_PREVIEW_NO_SYNTH.into();
             }
         }
         if from_tick > 0 && self.preview_playing.is_some() {
@@ -15863,10 +15870,15 @@ impl App {
             // v22: same real-event path as `handle_shortcuts` — egui-winit
             // delivers Ctrl+C/V as Event::Copy / Event::Paste and swallows
             // the key; accept both signals here too.
-            let (c, v, a, d) = ui.ctx().input(|i| {
+            let (c, x, v, a, d) = ui.ctx().input(|i| {
                 (
                     (i.modifiers.command && i.key_pressed(egui::Key::C))
                         || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                    // v359: Ctrl+X — the roll's cut (was silently swallowed:
+                    // `handle_shortcuts` skips clips for a focused roll and
+                    // this block had no X branch). Same dual signal as C/V.
+                    (i.modifiers.command && i.key_pressed(egui::Key::X))
+                        || i.events.iter().any(|e| matches!(e, egui::Event::Cut)),
                     (i.modifiers.command && i.key_pressed(egui::Key::V))
                         || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
                     i.modifiers.command && i.key_pressed(egui::Key::A),
@@ -15886,6 +15898,10 @@ impl App {
                     self.roll_copy_notes(&mut roll);
                 }
             }
+            if x {
+                // v359: ONE cut implementation shared with the RMB menu row.
+                self.roll_cut_notes(&mut roll);
+            }
             if v {
                 // Anchor the group's left edge at the playhead (the
                 // same rule as the clip clipboard).
@@ -15903,30 +15919,7 @@ impl App {
                 self.status = format!("selected all {} note(s)", roll.sel_notes.len());
             }
             if d && !roll.sel_notes.is_empty() {
-                let mut ids = roll.sel_notes.clone();
-                ids.sort_unstable();
-                ids.dedup();
-                let k = ids.len();
-                for i in ids.into_iter().rev() {
-                    if i < roll.pat.notes.len() {
-                        roll.pat.notes.remove(i);
-                        // Indices after the hole shift down one.
-                        for s in roll.sel_notes.iter_mut() {
-                            if *s > i {
-                                *s -= 1;
-                            }
-                        }
-                    }
-                }
-                roll.sel_notes.clear();
-                roll.changed = true;
-                // v101 (pb-2): a deleted note's pitch curve must leave the
-                // audible lane too — re-bake it (curves merge with orphan
-                // segs) and compact the unowned table entries away.
-                // v105: unconditional bake — the last curve's owner dying
-                // must silence the lane (bake clears the empty case).
-                roll.pat.bake_bends();
-                roll.pat.compact_note_bends();
+                let k = Self::roll_delete_selected(&mut roll);
                 // v38 R6: the delete key answers (was silent — "did my
                 // keypress even do anything?").
                 self.status = format!("deleted {k} note(s)");
@@ -15978,7 +15971,7 @@ impl App {
             if space {
                 if self.preview_running() {
                     self.stop_previews();
-                    self.status = "preview stopped".into();
+                    self.status = ECHO_PREVIEW_STOPPED.into();
                 } else {
                     preview = true;
                 }
@@ -16383,7 +16376,7 @@ impl App {
         // the roll closing all land here, and the status line confirms.
         if stop_preview {
             self.stop_previews();
-            self.status = "preview stopped".into();
+            self.status = ECHO_PREVIEW_STOPPED.into();
         }
         if save {
             match roll.edit_asset {
@@ -19007,6 +19000,7 @@ impl App {
         // App) — run it now that the closure dropped its borrows.
         match defer_clip {
             1 => self.roll_copy_notes(roll),
+            4 => self.roll_cut_notes(roll),
             2 => {
                 let ph = (playhead as f64 / sr.max(1) as f64
                     * (roll.pat.bpm.max(20) as f64 / 60.0)
@@ -19154,6 +19148,51 @@ impl App {
         if !fixed.is_empty() {
             self.status.push_str(&format!(" \u{b7} {fixed}"));
         }
+    }
+
+    /// v359: the roll's note-delete body (v38 R6 Delete key), shared with
+    /// Ctrl+X so cut and delete cannot drift. Returns how many notes died.
+    fn roll_delete_selected(roll: &mut PianoRoll) -> usize {
+        let mut ids = roll.sel_notes.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        let k = ids.len();
+        for i in ids.into_iter().rev() {
+            if i < roll.pat.notes.len() {
+                roll.pat.notes.remove(i);
+                // Indices after the hole shift down one.
+                for s in roll.sel_notes.iter_mut() {
+                    if *s > i {
+                        *s -= 1;
+                    }
+                }
+            }
+        }
+        roll.sel_notes.clear();
+        roll.changed = true;
+        // v101 (pb-2): a deleted note's pitch curve must leave the
+        // audible lane too — re-bake it (curves merge with orphan
+        // segs) and compact the unowned table entries away.
+        // v105: unconditional bake — the last curve's owner dying
+        // must silence the lane (bake clears the empty case).
+        roll.pat.bake_bends();
+        roll.pat.compact_note_bends();
+        k
+    }
+
+    /// v359: ONE source for the roll's Ctrl+X (keyboard path, Event::Cut and
+    /// the RMB menu row): copy through the v64 seam, then delete. An empty
+    /// selection answers loudly (the v21 rule — never a silent swallow).
+    fn roll_cut_notes(&mut self, roll: &mut PianoRoll) {
+        if roll.sel_notes.is_empty() {
+            self.status = "piano roll has the keyboard \u{b7} select notes to cut \
+                           (click outside the roll for clip cut)"
+                .into();
+            return;
+        }
+        self.roll_copy_notes(roll);
+        let k = Self::roll_delete_selected(roll);
+        self.status = format!("cut {k} note(s) \u{b7} Ctrl+V pastes at the playhead");
     }
 
     /// v64 (S10): ONE source for the roll's Ctrl+C (keyboard path and the
@@ -20477,7 +20516,7 @@ impl App {
                         let sp = self.assets[k].path.to_string_lossy().into_owned();
                         if let Some(Some(m)) = self.sampler_maps.get_mut(t) {
                             if m.slots.len() >= crate::synth::MAX_MAP_SLOTS {
-                                self.status = "sampler map: full (64 slots)".into();
+                                self.status = echo_smap_full();
                             } else {
                                 let root = m
                                     .slots
@@ -39885,6 +39924,21 @@ const ROLL_LEN_TRIP: [(&str, u32); 5] = [
 fn roll_clipboard_rows(ui: &mut egui::Ui, clip_n: usize, has_sel: bool, defer: &mut u8) {
     // egui 0.36: Button has no `.enabled()` — gate with add_enabled_ui,
     // whose disabled widgets still surface `on_disabled_hover_text`.
+    let mut ct = 0u8;
+    ui.add_enabled_ui(has_sel, |ui| {
+        if ui
+            .button("Cut notes  (Ctrl+X)")
+            .on_hover_text(
+                "Cut the selected note(s) \u{b7} copies them to the GLOBAL note \
+                 clipboard, then removes them",
+            )
+            .on_disabled_hover_text("no notes selected \u{b7} click a note or ctrl+drag a box first")
+            .clicked()
+        {
+            ct = 4;
+            ui.close();
+        }
+    });
     let mut cp = 0u8;
     ui.add_enabled_ui(has_sel, |ui| {
         if ui
@@ -39912,7 +39966,7 @@ fn roll_clipboard_rows(ui: &mut egui::Ui, clip_n: usize, has_sel: bool, defer: &
             ui.close();
         }
     });
-    *defer = cp | ps;
+    *defer = ct | cp | ps;
 }
 
 /// v55 (S2): the piano-roll right-click menu. Exact musical note lengths
@@ -88277,6 +88331,114 @@ mod tests {
         );
     }
 
+    /// v359 (card t_d6c53d5c): a focused roll's Ctrl+X cuts. Both real
+    /// signals (raw key AND egui-winit's Event::Cut) copy through the v64
+    /// seam, delete the notes, and Ctrl+V pastes them back.
+    #[test]
+    fn v359_roll_ctrl_x_cuts_selected_notes() {
+        let (mut app, ctx) = v166_open_roll("v359cut");
+        let note = |n: u8, st: u32| crate::midipat::Note {
+            ch: 0, note: n, vel: 100, press: 0, start: st, len: 240, bend: None,
+        };
+        for via_event in [false, true] {
+            {
+                let r = app.piano_roll.as_mut().unwrap();
+                r.pat.notes.clear();
+                r.pat.notes.push(note(60, 0));
+                r.pat.notes.push(note(64, 480));
+                r.pat.notes.push(note(67, 960));
+                r.sel_notes = vec![0, 1];
+                r.focused = true;
+            }
+            app.roll_clip = None;
+            if via_event {
+                frame_keys(&mut app, &ctx, vec![egui::Event::Cut]);
+            } else {
+                frame_keys(
+                    &mut app,
+                    &ctx,
+                    vec![
+                        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                        key_ev(egui::Key::X, egui::Modifiers::COMMAND),
+                    ],
+                );
+                frame_keys(
+                    &mut app,
+                    &ctx,
+                    vec![
+                        key_up(egui::Key::X, egui::Modifiers::COMMAND),
+                        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                    ],
+                );
+            }
+            let r = app.piano_roll.as_ref().unwrap();
+            assert_eq!(r.pat.notes.len(), 1, "cut removed the 2 selected notes (event={via_event}): {}", app.status);
+            assert_eq!(r.pat.notes[0].note, 67, "the unselected note survives");
+            assert!(r.sel_notes.is_empty(), "selection cleared after cut");
+            assert_eq!(app.roll_clip.as_ref().map(|v| v.len()), Some(2), "cut filled the note clipboard");
+            assert!(app.status.contains("cut 2 note(s)"), "cut answers: {}", app.status);
+            // Ctrl+V brings them back.
+            app.piano_roll.as_mut().unwrap().focused = true;
+            frame_keys(&mut app, &ctx, vec![egui::Event::Paste(String::new())]);
+            assert_eq!(
+                app.piano_roll.as_ref().unwrap().pat.notes.len(),
+                3,
+                "paste restores the cut notes (event={via_event}): {}",
+                app.status
+            );
+        }
+    }
+
+    /// v359: Ctrl+X with nothing selected answers loudly (v21 rule), keeps
+    /// the notes and does not clobber the note clipboard.
+    #[test]
+    fn v359_roll_ctrl_x_empty_is_loud() {
+        let (mut app, ctx) = v166_open_roll("v359empty");
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0, note: 60, vel: 100, press: 0, start: 0, len: 240, bend: None,
+            });
+            r.sel_notes.clear();
+            r.focused = true;
+        }
+        app.status.clear();
+        frame_keys(&mut app, &ctx, vec![egui::Event::Cut]);
+        assert!(app.status.contains("select notes to cut"), "loud empty cut: {:?}", app.status);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 1, "nothing deleted");
+        assert!(app.roll_clip.is_none(), "clipboard untouched");
+    }
+
+    /// v359: the RMB menu carries the Cut row next to Copy/Paste and it
+    /// runs the same shared cut body.
+    #[test]
+    fn v359_roll_menu_cut_row() {
+        let mut app = headless_app("v359menu");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let (_a1, _a2) = v64_two_midi(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        app.select_one((0, 0, 0));
+        frame(&mut app, &ctx, vec![]);
+        v64_click_roll_button(&mut app, &ctx);
+        for _ in 0..24 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let c = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("roll canvas");
+        let note_p = egui::pos2(c.min.x + 58.0 + 20.0, c.max.y - 10.0 + 396.0 - 11.0 * 60.5);
+        click_pt(&mut app, &ctx, note_p);
+        assert_eq!(app.piano_roll.as_ref().unwrap().sel_notes.len(), 1, "note selected");
+        let before = app.piano_roll.as_ref().unwrap().pat.notes.len();
+        let empty = egui::pos2(c.min.x + 300.0, c.min.y + 30.0);
+        rmb(&mut app, &ctx, empty);
+        assert!(galley_at_last(&mut app, &ctx, "Cut notes").is_some(), "menu carries the Cut row");
+        click_last(&mut app, &ctx, "Cut notes");
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.pat.notes.len(), before - 1, "menu Cut removed the selection");
+        assert_eq!(app.roll_clip.as_ref().map(|v| v.len()), Some(1), "menu Cut filled the clipboard");
+    }
+
     #[test]
     fn v170_lane_rm_confirm_removes() {
         // AC: Confirm (checkbox left OFF) removes the lane, keeps the
@@ -110228,5 +110390,20 @@ mod tests {
             "move prunes the old listed row"
         );
         assert!(app.status.starts_with("moved"), "move echo kept: {}", app.status);
+    }
+
+    /// v362 (t_ffb2b350): echo copy has ONE const home; map-full interpolates the real capacity.
+    #[test]
+    fn v362_echo_literals_have_one_home() {
+        let src = include_str!("ui.rs");
+        let assign = concat!("self.status = ", "\"");
+        for lit in ["preview stopped", "preview: no synth available", "sampler map: full ("] {
+            let needle = format!("{}{}", assign, lit);
+            assert_eq!(src.matches(needle.as_str()).count(), 0, "inline echo literal {lit:?} must use its const/fn");
+        }
+        assert!(src.contains(concat!("self.status = ECHO_PREVIEW", "_STOPPED.into()")));
+        assert!(src.contains(concat!("self.status = echo_smap", "_full()")));
+        assert_eq!(echo_smap_full(), format!("sampler map: full ({} slots)", crate::synth::MAX_MAP_SLOTS));
+        assert_eq!(ECHO_PREVIEW_NO_SYNTH, "preview: no synth available");
     }
 }
