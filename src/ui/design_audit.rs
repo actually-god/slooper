@@ -399,6 +399,8 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_SE_WAVE: egui::Color32 = egui::Color32::from_rgb(120, 205, 255);", 1), // named palette home const (kit.rs module doc)
     ("ui.rs", "const COL_SKIP_FG: Color32 = Color32::from_rgb(205, 210, 226);", 1), // arrangement data-palette single home (v175 ts-021; values pinned by v175_arrangement_tints_single_home)
     ("ui.rs", "const COL_SKIP_FG_HOVER: Color32 = Color32::from_rgb(240, 244, 255);", 1), // arrangement data-palette single home (v175 ts-021; values pinned by v175_arrangement_tints_single_home)
+    ("ui.rs", "const COL_SKIP_WASH_HOVER: Color32 = Color32::from_rgba_premultiplied(16, 16, 16, 16);", 1), // v378 t_9cd01ec2: skip-button hover wash, was an inline computed literal (values unchanged)
+    ("ui.rs", "const COL_SKIP_WASH_PRESS: Color32 = Color32::from_rgba_premultiplied(40, 40, 40, 40);", 1), // v378 t_9cd01ec2: skip-button press wash
     ("ui.rs", "const COL_SNAP_LINE: Color32 = Color32::from_gray(44);", 1), // named palette home const (kit.rs module doc)
     ("ui.rs", "egui::Color32::from_rgb(110, 190, 120),", 1), // drift filed to ts-023 follow-up (t_2076e182 audit)
     ("ui.rs", "egui::Color32::from_rgb(160, 110, 200),", 1), // drift filed to ts-023 follow-up (t_2076e182 audit)
@@ -731,4 +733,50 @@ fn v176_geometry_const_tripwire() {
         new_sites.join("\n"),
         stale.join("\n")
     );
+}
+#[test]
+fn v378_computed_alpha_wash_blind_spot_closed() {
+    // v378 (card t_9cd01ec2): numeric_args() only sees purely-numeric
+    // Color32::from_* sites, so chrome written as
+    // `from_white_alpha(if hot { 40 } else { 16 })` bypassed the v176
+    // tripwire. Product code may no longer build a white/black alpha wash
+    // from a COMPUTED argument: wash tones are named consts (kit / palette
+    // home) so v176 rosters them. Data conversions use other constructors.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    let mut hits = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(&root).unwrap().display().to_string().replace('\\', "/");
+        if rel == "kit.rs" {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        if text.lines().filter(|l| !l.trim().is_empty()).take(3).any(|l| l.trim() == "#![cfg(test)]") {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let ex = exclusions(&lines);
+        for (i, l) in lines.iter().enumerate() {
+            if ex[i] {
+                continue;
+            }
+            let s = strip_line(l);
+            for ctor in ["Color32::from_white_alpha(", "Color32::from_black_alpha("] {
+                if let Some(at) = s.find(ctor) {
+                    let from = s[..at].len();
+                    if numeric_args(&s, from).is_none() {
+                        hits.push(format!("{rel}:{}: {}", i + 1, s.trim()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(hits.is_empty(), "computed from_white/black_alpha chrome wash outside a named const:\n{}", hits.join("\n"));
+    // the skip wash reads its tokens
+    let ui = fs::read_to_string(root.join("ui.rs")).unwrap();
+    let r = ui.find("fn skip_button(").unwrap();
+    let body = &ui[r..r + 700];
+    assert!(body.contains("COL_SKIP_WASH_PRESS") && body.contains("COL_SKIP_WASH_HOVER"));
+    assert!(!body.contains("from_white_alpha"));
 }
