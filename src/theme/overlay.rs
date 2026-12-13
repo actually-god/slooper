@@ -385,6 +385,20 @@ pub struct OverlayDoc {
     pub needs_vm: bool,
 }
 
+impl OverlayDoc {
+    /// v387 (card t_b470fb82): does this theme draw jack plates at all
+    /// (any element anchored on `mixer.strip_jack` / `mixer.column_jack`)?
+    /// The App-side cable-drag gesture exists exactly while this holds —
+    /// built-in and every theme without plates stay gesture-free.
+    pub fn draws_jacks(&self) -> bool {
+        self.elements.iter().any(|e| {
+            e.anchors
+                .iter()
+                .any(|a| a.surface == "mixer.strip_jack" || a.surface == "mixer.column_jack")
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Skins (§ 11.4) — kind-level paint recipes for the law-6 shared renderers.
 // ---------------------------------------------------------------------------
@@ -2822,7 +2836,7 @@ fn cubic_steps(a: Pos2, c0: Pos2, c1: Pos2, b: Pos2) -> usize {
 
 /// The cubic's tessellated polyline (v383: [`cubic_steps`] adaptive steps,
 /// was a flat [`CURVE_SUBDIV`] — the spike's cable path, § 11.9).
-fn cubic_points(a: Pos2, c0: Pos2, c1: Pos2, b: Pos2) -> Vec<Pos2> {
+pub(crate) fn cubic_points(a: Pos2, c0: Pos2, c1: Pos2, b: Pos2) -> Vec<Pos2> {
     let steps = cubic_steps(a, c0, c1, b);
     (0..=steps)
         .map(|i| {
