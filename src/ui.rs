@@ -59617,6 +59617,14 @@ mod tests {
                     egui::epaint::Shape::Rect(r) if r.fill == groove && r.rect.height() > 8.0)
             })
             .collect();
+        // v390 (S6): the docked MASTER OUT meter/spectrum beds (`data.meter_bed`
+        // / `data.spec_bed`) now wear the console-groove tone too — they are
+        // plain beds, not skins, and sit right of the mixer window. This pin
+        // is about SKINS inside the mixer window: scope to its x-span.
+        let grooves: Vec<&egui::epaint::ClippedShape> = grooves
+            .into_iter()
+            .filter(|cs| matches!(&cs.shape, egui::epaint::Shape::Rect(r) if r.rect.min.x < panel.max.x))
+            .collect();
         assert!(!grooves.is_empty(), "the analog fader skin must paint");
         // The VISIBLE part of every skin groove (its rect ∩ the shape clip)
         // is empty, inside the scroll viewport, or in the header band above
