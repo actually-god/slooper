@@ -10,12 +10,18 @@
 # never the stored job log.
 #
 #   usage: ci-suite-guard.sh <label> <logpath> <cargo-test command...>
+#          ci-suite-guard.sh --verify-log <label> <logpath>
 #
-# Streams output live (tee), keeps the hush (rc deliberately ignored), then
-# fails the step unless EVERY `test result:` line reports `; 0 failed`,
-# there is no `... FAILED` test line, and there is AT LEAST ONE summary line
-# (a run truncated by a mid-suite vendor death must not pass vacuously —
-# same doctrine as scripts/test-quick.sh gate_log). Always prints a final
+# ONE doctrine, ONE implementation (v371): scripts/test-quick.sh (run mode)
+# and scripts/test-full.sh (--verify-log mode: the step already ran under its
+# own `timeout`, only the verdict is wanted) call this script instead of
+# carrying private copies of the log check.
+#
+# Run mode streams output live (tee) and keeps the hush (rc deliberately
+# ignored). Both modes then fail the step unless EVERY `test result:` line
+# reports `; 0 failed`, there is no `... FAILED` test line, and there is AT
+# LEAST ONE summary line (a run truncated by a mid-suite vendor death must
+# not pass vacuously). Always prints a final
 # `SUMMARY-GUARD ok|FAILED` marker (step log + GITHUB_STEP_SUMMARY, which
 # uploads over a different channel and survives stream truncation), and on
 # failure echoes the FAILED lines + the libtest `---- <test> stdout ----`
@@ -23,14 +29,22 @@
 # stripped into <log>.clean before matching; the raw log stays byte-true.
 set -u
 
-label="$1"; log="$2"; shift 2
-if [ "$#" -eq 0 ]; then echo "SUMMARY-GUARD FAILED ($label): no command given"; exit 2; fi
-mkdir -p "$(dirname "$log")"
-
-# Live stream + local copy; cargo's rc is the known liar — the grep decides.
-# `|| true` is load-bearing: CI bash steps run with `-e -o pipefail`, and an
-# honestly-nonzero cargo rc must not abort the wrapper before the verdict.
-"$@" 2>&1 | tee "$log" || true
+verify_only=0
+if [ "${1:-}" = "--verify-log" ]; then verify_only=1; shift; fi
+label="${1:-}"; log="${2:-}"
+if [ -z "$label" ] || [ -z "$log" ]; then echo "SUMMARY-GUARD FAILED (${label:-?}): usage: ci-suite-guard.sh [--verify-log] <label> <logpath> [command...]"; exit 2; fi
+shift 2
+if [ "$verify_only" = 1 ]; then
+  if [ "$#" -ne 0 ]; then echo "SUMMARY-GUARD FAILED ($label): --verify-log takes no command"; exit 2; fi
+  if [ ! -f "$log" ]; then echo "SUMMARY-GUARD FAILED ($label): log $log missing"; exit 1; fi
+else
+  if [ "$#" -eq 0 ]; then echo "SUMMARY-GUARD FAILED ($label): no command given"; exit 2; fi
+  mkdir -p "$(dirname "$log")"
+  # Live stream + local copy; cargo's rc is the known liar — the grep decides.
+  # `|| true` is load-bearing: CI bash steps run with `-e -o pipefail`, and an
+  # honestly-nonzero cargo rc must not abort the wrapper before the verdict.
+  "$@" 2>&1 | tee "$log" || true
+fi
 
 clean="$log.clean"
 sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log" >"$clean" 2>/dev/null || clean="$log"
