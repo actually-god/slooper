@@ -59,7 +59,7 @@ anchored in its strip/column) while a track, the mixer dock or the mix
 page resizes; only the blank space below/after the controls flexes. A
 theme that wants the pre-v327 proportional scaling (controls grow and
 shift with their container) opts back in with one token
-([reference](../THEMING.md#layout-behavior-flags-v327)):
+([reference](../THEMING.md#layout--behavior-flags-v327)):
 
 ```jsonc
 {
