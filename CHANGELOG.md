@@ -20,6 +20,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Analog theme: patch cables.** With the bundled `analog` theme every
+  routing edge in the mixer — track→track routes, sidechain keys and
+  per-effect sidechain picks — is drawn as a sagging patch wire between
+  per-track jack plates, in both the docked strips and the column page.
+  Kinds read by plug shape as well as color (route = disc, sidechain =
+  ring, per-effect = square); the selected or hovered track's cables go
+  thicker with a halo. Past 32 cables only the selected/hovered track's
+  cables draw. Cables are decoration — they never intercept a click, hide
+  while the Route/SC menus are open, and the Route/SC buttons stay the
+  way to edit routing. See docs/themes/analog.md.
 - **Timeline horizontal scrollbar.** The arrangement grid gets a visible
   horizontal scrollbar along its bottom edge: it appears only when the
   project is wider than the view, and dragging it pans the timeline —

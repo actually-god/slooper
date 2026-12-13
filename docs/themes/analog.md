@@ -13,8 +13,8 @@
 > amendments): look and decoration of EXISTING controls and surfaces. No
 > audio capability added or removed, no panel moved, no data palette
 > recolored (meters/spectrum/clip colors stay — THEMING.md "Not themable").
-> Patch cables are the sibling card `user-feat-20261210-analog-theme-patch-wires`
-> (the L2 canvas overlay family this theme's engine extensions enable).
+> Patch cables (v358, ANALOG-2, card `user-feat-20261210-analog-theme-patch-wires`)
+> are documented in [§ Patch cables](#patch-cables-v358-analog-2) below.
 
 ## The look, piece by piece (each → its alternate path)
 
@@ -43,6 +43,53 @@ from the real `Engine::track_on` state (§ 11.11.3 gap, closed), the
 `master.meter` / `master.fader` anchor recording (§ 11.11.2 follow-up),
 and the toggle/led seam sites + the completed fader homes (design § 11.4).
 
+## Patch cables (v358, ANALOG-2)
+
+Every routing edge the mixer holds is drawn as a sagging patch wire between
+two **jack plates** (one per track: OUT jack + IN jack). The cables are a
+**VIEW over the real routing table** (sidechain sends, per-effect SC picks,
+track→track routes — `docs/MIXER-ROUTING.md` / `docs/SIDECHAIN.md`); they
+never create, change or hide a route. **Interactivity: NONE** — the T4 design
+(§ 11.2) ships overlays non-interactive and defers the `on: { click }`
+contract, so cables are decoration: the **Route** and **SC** buttons/popups
+stay the one edit path. (A cable never intercepts a click: the layer paints
+through a layer painter that allocates no widget; pinned by
+`v358_cables_never_intercept_input`.)
+
+| what | how it reads |
+| --- | --- |
+| jack plate | a dark console plate with two sockets (strips: a vertical plate in the right margin, OUT on top / IN below; mixer columns: a horizontal plate in the blank band under the control stack, OUT left / IN right). The plate is paint-only and recorded for every track |
+| route cable (track → track) | **cream** `#ece0bf`, **filled disc** plugs |
+| sidechain cable (track keys track) | **coral** `#f07f66`, **ring** plugs |
+| per-effect SC cable (one slot's pick) | **green** `#8fcf9a`, **square** plugs |
+| the normalled master route | **no cable** — every track reaches the master unless routed away; a wire per track would be pure noise (the Route button's badge + hover stay the authority) |
+| emphasis (selected / hovered track) | the cable is **thicker** (2 → 3.5 px) with an accent **halo** and an accent **ring** on both plugs — readable without color (plug SHAPE tells the kind; thickness + ring tell the emphasis) |
+| sag | the two bezier control points hang below the jacks; the bulge grows with the span and is staggered per kind so a route and a sidechain between the same two tracks never overlap |
+
+**Where they paint / clip.** The cables ride the Foreground canvas layer
+clipped to the **mixer viewport** (the rect the strips / columns paint
+inside) — they follow scroll, track resize, dock moves and edge-class flips
+because the jack plates are recorded from the same frame's live layout (never
+cached). An endpoint scrolled out of view still anchors (its plate is
+recorded at the virtual position), so the cable runs to the viewport edge
+instead of vanishing. Both renderings (docked strips and the column page) and
+both edge classes are covered. While a popup is open (the Route / SC menus)
+the cable layer **yields** — it never sits on top of the editor.
+
+**Density fallback.** `CABLE_DENSE_CAP = 32` cables. Above it the engine sets
+`$dense` and the theme draws **hot cables only** (selected/hovered track). 32
+is the legibility limit of a patch bay — a 64-track rack with every track
+keyed from two others is 128 wires, a hairball, not a view. The full-density
+frame is measured far inside the engine's 2 ms budget
+(`v358_cables_density_fallback_and_budget`). Hard cap: 512 edges
+(`MAX_EDGES`, truncation is a diagnostic).
+
+**Limits (stated).** Static curves (no time in the grammar → no cable
+motion/swing); cables never block, reorder or hit-test; no cable for the
+master-bound route; no cable for plugin-internal sidechain pins (only the
+edges the routing table holds); dragging a plug is **not** possible (a
+future opt-in `on: { click }` card, by decision not capability).
+
 ## Accessibility (law 8)
 
 - State is never color-alone: mute carries the base's "on"↔"mute" label
@@ -64,4 +111,4 @@ and the toggle/led seam sites + the completed fader homes (design § 11.4).
 | strip-slider tick scales | the dock-strip's level sliders carry no recorded anchor rects (the registry records the mix-page faders); cap + rail land via the skin, ticks need a registry extension | a future `mixer.strip_fader`-family anchor |
 | PNG textures (brushed metal, wood grain images) for the BUNDLED theme | assets load from the DISK theme folder only (design § 11.5); the bundled theme ships vector primitives per the § 11.1 sufficiency verdict | copy the theme to your own id + add a `themes/<your-id>/` PNG folder |
 | skinned-control hover FILL | the chrome covers the base hover fill (v331 skin-schema contract); tooltip, cursor and value feedback all stay | an additive hover-variant chrome key |
-| animated cables / rotary drag | the grammar has no time (static sag per edge); rotary drag is a new gesture class (design § 11.4 knob decision) | future cards, by decision not capability |
+| animated cables / rotary drag / dragging a plug | the grammar has no time (static sag per edge); rotary drag and plug drags are new gesture classes (design § 11.2 deferred interactive contract, § 11.4 knob decision) | future cards, by decision not capability |
