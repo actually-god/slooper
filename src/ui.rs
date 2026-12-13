@@ -2756,7 +2756,7 @@ pub struct App {
     /// folder push/remove/clear through `App::rack_mark_changed`).
     rack_files_gen: u64,
     /// v373: memoised audio-asset picker snapshot (smap_body +
-    /// synth_sliders_body) keyed `(assets_gen, assets.len())`.
+    /// synth_sliders_body) keyed `(assets_gen + rack_files_gen, assets.len())`.
     assets_gen: u64,
     audio_assets_memo: Option<(u64, usize, std::sync::Arc<Vec<(usize, String)>>)>,
     /// v225: the `rack_files_gen` value baked into `rack_path_set`.
@@ -10633,7 +10633,6 @@ impl App {
             a.path = np.to_path_buf();
             if let Some(n) = new_name {
                 a.name = n.to_string();
-                self.assets_gen = self.assets_gen.wrapping_add(1);
             }
         }
         let old_k = oldp.to_string_lossy().into_owned();
@@ -20731,11 +20730,11 @@ impl App {
     }
 
     /// v373: the audio-asset picker snapshot, memoised behind
-    /// `(assets_gen, assets.len())` (v225/v240 gen discipline): renames,
-    /// removals and whole-table replacement bump `assets_gen`; pushes are
+    /// `(assets_gen + rack_files_gen, assets.len())` (v225/v240 gen
+    /// discipline): renames (rack_rescan bumps rack_files_gen), removals and whole-table replacement bump `assets_gen`; pushes are
     /// caught by the length half of the key.
     fn audio_assets_snapshot(&mut self) -> std::sync::Arc<Vec<(usize, String)>> {
-        let key = (self.assets_gen, self.assets.len());
+        let key = (self.assets_gen.wrapping_add(self.rack_files_gen), self.assets.len());
         if let Some((g, n, v)) = &self.audio_assets_memo {
             if (*g, *n) == key {
                 return v.clone();
@@ -111024,6 +111023,7 @@ mod tests {
         let oldp = std::path::PathBuf::from("/tmp").join("v373").join("v373a.wav");
         let newp = std::path::PathBuf::from("/tmp").join("v373").join("v373z.wav");
         app.apply_rack_file_move(&oldp, &newp, Some("v373z"));
+        app.rack_files_gen = app.rack_files_gen.wrapping_add(1); // rack_rescan's bump in the real tail
         let s4 = app.audio_assets_snapshot();
         assert!(s4.iter().any(|(_, n)| n == "v373z"), "rename visible");
         assert!(!s4.iter().any(|(_, n)| n == "v373a"));
