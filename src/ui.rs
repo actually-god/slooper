@@ -2755,6 +2755,10 @@ pub struct App {
     /// table/content change (all rescans go through `App::rack_rescan`,
     /// folder push/remove/clear through `App::rack_mark_changed`).
     rack_files_gen: u64,
+    /// v373: memoised audio-asset picker snapshot (smap_body +
+    /// synth_sliders_body) keyed `(assets_gen, assets.len())`.
+    assets_gen: u64,
+    audio_assets_memo: Option<(u64, usize, std::sync::Arc<Vec<(usize, String)>>)>,
     /// v225: the `rack_files_gen` value baked into `rack_path_set`.
     rack_path_gen: u64,
     /// v225: cached union of all rack file paths — rack_body's pinned-assets
@@ -3864,6 +3868,8 @@ impl App {
             // struct existed, so start mismatched — the first painted frame
             // builds the path set from the loaded folders.
             rack_files_gen: 1,
+            assets_gen: 0,
+            audio_assets_memo: None,
             rack_path_gen: 0,
             rack_path_set: std::collections::HashSet::new(),
             // v286: no index jobs at boot (the boot scan is the LOCAL Vec's,
@@ -10627,6 +10633,7 @@ impl App {
             a.path = np.to_path_buf();
             if let Some(n) = new_name {
                 a.name = n.to_string();
+                self.assets_gen = self.assets_gen.wrapping_add(1);
             }
         }
         let old_k = oldp.to_string_lossy().into_owned();
@@ -20723,6 +20730,29 @@ impl App {
         ui.spacing_mut().scroll = old_scroll_style;
     }
 
+    /// v373: the audio-asset picker snapshot, memoised behind
+    /// `(assets_gen, assets.len())` (v225/v240 gen discipline): renames,
+    /// removals and whole-table replacement bump `assets_gen`; pushes are
+    /// caught by the length half of the key.
+    fn audio_assets_snapshot(&mut self) -> std::sync::Arc<Vec<(usize, String)>> {
+        let key = (self.assets_gen, self.assets.len());
+        if let Some((g, n, v)) = &self.audio_assets_memo {
+            if (*g, *n) == key {
+                return v.clone();
+            }
+        }
+        let v: std::sync::Arc<Vec<(usize, String)>> = std::sync::Arc::new(
+            self.assets
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.pattern.is_none())
+                .map(|(k, a)| (k, a.name.clone()))
+                .collect(),
+        );
+        self.audio_assets_memo = Some((key.0, key.1, v.clone()));
+        v
+    }
+
     /// The key-map window's body: header (mode/add/presets) + one lane
     /// row per slot + the piano keyboard strip. v56: the strip spans the
     /// full MIDI range (same limits as the main piano roll) and lays out
@@ -20760,13 +20790,7 @@ impl App {
         const COL_SMAP_KEY_LBL: egui::Color32 = egui::Color32::from_gray(60);
         const COL_SMAP_SEL_TXT: egui::Color32 = egui::Color32::from_gray(150);
         // Snapshot the rack's audio assets (picker source) + slot info.
-        let audio_assets: Vec<(usize, String)> = self
-            .assets
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.pattern.is_none())
-            .map(|(k, a)| (k, a.name.clone()))
-            .collect();
+        let audio_assets = self.audio_assets_snapshot();
         // ---- header: mode + add + presets ----
         let mode = self.sampler_maps[t].as_ref().map(|m| m.mode).unwrap_or(0);
         ui.horizontal(|ui| {
@@ -21072,7 +21096,7 @@ impl App {
                         .width(SMAP_HDR_W - 100.0)
                         .selected_text(RichText::new(cur).small())
                         .show_ui(&mut ch, |ui| {
-                            for (k, nm) in &audio_assets {
+                            for (k, nm) in audio_assets.iter() {
                                 if ui.selectable_label(false, format!("#{k} {nm}")).on_hover_text("use this sample as the new layer").clicked() {
                                     new_asset = Some(
                                         self.assets[*k].path.to_string_lossy().into_owned(),
@@ -21592,13 +21616,7 @@ impl App {
         // Snapshot of the AUDIO assets a sampler can play (MIDI assets are
         // patterns, never samples). Taken outside the window closure — the
         // closure already borrows the synth instance, not the App.
-        let audio_assets: Vec<(usize, String)> = self
-            .assets
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.pattern.is_none())
-            .map(|(k, a)| (k, a.name.clone()))
-            .collect();
+        let audio_assets = self.audio_assets_snapshot();
         let mut dirty = false;
         if let Some(d) = &desc.description {
             ui.label(RichText::new(d).weak().small());
@@ -21696,7 +21714,7 @@ impl App {
                             .small(),
                         );
                     }
-                    for (k, name) in &audio_assets {
+                    for (k, name) in audio_assets.iter() {
                         // ComboBox's button response never marks
                         // `changed` on a pick — watch the popup rows.
                         if ui
@@ -23467,6 +23485,7 @@ impl App {
             }
         }
         self.assets.remove(k);
+        self.assets_gen = self.assets_gen.wrapping_add(1);
         // v51: asset ids ARE table indices — every live key map's packed
         // ids shift with this removal. Re-push all maps (paths are the
         // durable identity; the instance holds ids).
@@ -24107,6 +24126,7 @@ impl App {
             self.rebuild_master_fx();
         }
         self.assets = assets;
+        self.assets_gen = self.assets_gen.wrapping_add(1);
         // v50 R1: re-apply this project's per-sample edit settings.
         self.restore_sample_edits(&pr.sample_edits);
         self.arr = arr;
@@ -110973,5 +110993,57 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
         v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
         assert_eq!(node(&app).t, t, "off-canvas arrows never move the curve");
+    }
+
+    // ---- v373 (card t_e05332b0): audio-asset snapshot memo ----
+    #[test]
+    fn v373_audio_snapshot_is_memoised_and_invalidates() {
+        let mut app = headless_app("v373_memo");
+        let mk = |id: u32, n: &str| {
+            crate::assets::Asset::audio(
+                id,
+                n.into(),
+                std::path::PathBuf::from("/tmp").join("v373").join(format!("{n}.wav")),
+                vec![0.1f32; 64].into(),
+                false,
+            )
+        };
+        let base = app.assets.len();
+        app.assets.push(mk(base as u32, "v373a"));
+        app.assets.push(mk(base as u32 + 1, "v373b"));
+        let s1 = app.audio_assets_snapshot();
+        let s2 = app.audio_assets_snapshot();
+        assert!(std::sync::Arc::ptr_eq(&s1, &s2), "unchanged rack reuses the Vec");
+        assert!(s1.iter().any(|(_, n)| n == "v373b"));
+        // push (length half of the key)
+        app.assets.push(mk(base as u32 + 2, "v373c"));
+        let s3 = app.audio_assets_snapshot();
+        assert!(!std::sync::Arc::ptr_eq(&s2, &s3));
+        assert!(s3.iter().any(|(_, n)| n == "v373c"));
+        // rename (gen half)
+        let oldp = std::path::PathBuf::from("/tmp").join("v373").join("v373a.wav");
+        let newp = std::path::PathBuf::from("/tmp").join("v373").join("v373z.wav");
+        app.apply_rack_file_move(&oldp, &newp, Some("v373z"));
+        let s4 = app.audio_assets_snapshot();
+        assert!(s4.iter().any(|(_, n)| n == "v373z"), "rename visible");
+        assert!(!s4.iter().any(|(_, n)| n == "v373a"));
+        // remove
+        let k = app.assets.iter().position(|a| a.name == "v373b").unwrap();
+        app.remove_asset_at(k);
+        let s5 = app.audio_assets_snapshot();
+        assert!(!s5.iter().any(|(_, n)| n == "v373b"), "removal visible");
+    }
+
+    #[test]
+    fn v373_window_bodies_use_the_memo_not_a_per_frame_scan() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find(concat!("#[cfg(", "test)]\n", "mod tests")).unwrap_or(src.len())];
+        let scan = concat!("(k, a.", "name.clone())");
+        for anchor in ["fn smap_body(", "fn synth_sliders_body("] {
+            let region = v86_fn_region(prod, anchor);
+            assert_eq!(region.matches(scan).count(), 0, "{anchor}: no per-frame name scan");
+            assert_eq!(region.matches("self.audio_assets_snapshot()").count(), 1, "{anchor}: memo call");
+        }
+        assert_eq!(prod.matches(scan).count(), 1, "one scan home: the memo builder");
     }
 }
