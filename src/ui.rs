@@ -108,7 +108,7 @@ mod design_audit;
 /// meant `key_from_name` dropped them on EVERY load: a config carried
 /// Home/End bindings silently lost them at the next restart (exposed by the
 /// v108 settings round-trip pin). Delete stays out deliberately (see below).
-const KEY_CANDIDATES: [egui::Key; 53] = [
+const KEY_CANDIDATES: [egui::Key; 57] = [
     egui::Key::Num0,
     egui::Key::Num1,
     egui::Key::Num2,
@@ -166,6 +166,12 @@ const KEY_CANDIDATES: [egui::Key; 53] = [
     egui::Key::F12,
     egui::Key::Home,
     egui::Key::End,
+    // v363 (card t_07fb45bd): the arrow-key nudge defaults must survive a
+    // config round-trip (key_from_name resolves ONLY candidates).
+    egui::Key::ArrowLeft,
+    egui::Key::ArrowRight,
+    egui::Key::ArrowUp,
+    egui::Key::ArrowDown,
 ];
 
 /// One row in the MIDI monitor log.
@@ -763,6 +769,10 @@ struct KnobLearn {
     locked: bool,
 }
 
+/// v363 (card t_07fb45bd): the nudge quartet's slots (Left, Right, Up,
+/// Down) — appended after the v210 edit family, never moves.
+const NUDGE_SLOTS: [usize; 4] = [104, 105, 106, 107];
+
 /// Number of bindable actions — one keyboard slot per entry of
 /// [`MidiAction::ALL`].
 pub const N_ACTIONS: usize = MidiAction::ALL.len();
@@ -792,6 +802,11 @@ const SHORTCUT_DEFAULTS: [Option<egui::Key>; N_ACTIONS] = {
     // it moves from a hardcoded branch into this table so the key is
     // honestly rebindable.
     a[92] = Some(egui::Key::S); // split clips at playhead
+    // v363 (card t_07fb45bd): the nudge quartet — the arrow keys.
+    a[104] = Some(egui::Key::ArrowLeft);
+    a[105] = Some(egui::Key::ArrowRight);
+    a[106] = Some(egui::Key::ArrowUp);
+    a[107] = Some(egui::Key::ArrowDown);
     a
 };
 
@@ -4763,12 +4778,288 @@ impl App {
         // slots (learn mode rejects duplicates), so at most one slot matches a
         // physical key.
         for i in 0..N_ACTIONS {
+            // v363: the nudge quartet fires from its own scan below (it
+            // needs Shift = coarse and auto-repeat, which this
+            // press-edge list drops by design).
+            if NUDGE_SLOTS.contains(&i) {
+                continue;
+            }
             if let Some(k) = self.short_keys[i] {
                 if pressed_keys.contains(&k) {
                     self.fire_midi_action(MidiAction::ALL[i]);
                 }
             }
         }
+        // v363 (card t_07fb45bd): arrow-key nudge. A focused roll never
+        // reaches here (it returned above and nudges inside its window).
+        let hover = ctx.pointer_hover_pos();
+        for (dx, dy, coarse) in self.nudge_presses(ctx) {
+            self.nudge_selection(dx, dy, coarse, hover);
+        }
+    }
+
+    /// v363 (card t_07fb45bd): this frame's nudge key presses as
+    /// `(dx, dy, coarse)` — slot order Left/Right/Up/Down, Shift = coarse.
+    /// Unlike the bare-binding list this KEEPS auto-repeat (hold an arrow
+    /// to keep nudging) and Shift, but shares the v210 modifier guard
+    /// (Ctrl/Cmd/Alt = control traffic) and every modal swallow: a
+    /// TextEdit, the command palette (it owns ArrowUp/Down), a confirm
+    /// dialog and all learn modes. Callers: `handle_shortcuts` (grid /
+    /// automation) and the piano-roll key block.
+    fn nudge_presses(&self, ctx: &egui::Context) -> Vec<(i32, i32, bool)> {
+        if self.palette.is_some()
+            || self.pending_confirm.is_some()
+            || self.learning_slot.is_some()
+            || self.midi_learning_slot.is_some()
+            || self.knob_learn.is_some()
+            || self.value_learning.is_some()
+            || ctx.text_edit_focused()
+        {
+            return Vec::new();
+        }
+        const DIRS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, 1), (0, -1)];
+        ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.command && !modifiers.ctrl && !modifiers.alt => {
+                        let d = NUDGE_SLOTS
+                            .iter()
+                            .position(|s| self.short_keys[*s] == Some(*key))?;
+                        Some((DIRS[d].0, DIRS[d].1, modifiers.shift))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// v363: ONE nudge router for the keyboard path and the MIDI-bound
+    /// slots (`fire_midi_action`). Priority = the surface the user is on:
+    /// the automation canvas under the pointer, else the focused piano
+    /// roll, else the grid's selected clips (Left/Right only — Up/Down
+    /// have no grid meaning and stay inert).
+    fn nudge_selection(&mut self, dx: i32, dy: i32, coarse: bool, hover: Option<egui::Pos2>) {
+        if self.auto_edit.is_some()
+            && hover
+                .zip(self.auto_canvas_rect)
+                .is_some_and(|(h, r)| r.contains(h))
+        {
+            self.auto_nudge(dx, dy, coarse);
+        } else if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
+            if let Some(mut r) = self.piano_roll.take() {
+                self.roll_nudge(&mut r, dx, dy, coarse);
+                self.piano_roll = Some(r);
+            }
+        } else if dx != 0 {
+            self.nudge_clips(dx, coarse);
+        }
+    }
+
+    /// v363: grid clip nudge — every selected clip moves one snap unit
+    /// (Shift = one bar) earlier/later; snap OFF = one sample. The group
+    /// keeps its spacing: a move that would push the earliest clip before
+    /// the timeline start is clamped for ALL members.
+    fn nudge_clips(&mut self, dir: i32, coarse: bool) {
+        if self.sel_clips.is_empty() || self.drag_clip.is_some() || self.clip_resize.is_some() {
+            if self.sel_clips.is_empty() {
+                self.status = "nudge: select clips first \u{b7} arrows move them by the snap unit".into();
+            }
+            return;
+        }
+        let (unit, name) = if coarse {
+            (self.bar_samples() as f64, "1 bar".to_string())
+        } else if self.snap_on {
+            (
+                self.snap_unit(),
+                SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].1.to_string(),
+            )
+        } else {
+            (1.0, "1 sample".to_string())
+        };
+        let step = unit.round().max(1.0) as i64;
+        let ids: Vec<ClipId> = self.sel_clips.clone();
+        let min_pos = ids
+            .iter()
+            .filter_map(|&(t, k, c)| self.arr.tracks.get(t)?.lanes.get(k)?.clips.get(c))
+            .map(|cl| cl.pos)
+            .min();
+        let Some(min_pos) = min_pos else { return };
+        let mut d = dir as i64 * step;
+        if d < 0 {
+            d = -(step.min(min_pos as i64));
+        }
+        if d == 0 {
+            self.status = "nudge: already at the timeline start".into();
+            return;
+        }
+        let mut n = 0usize;
+        for (t, k, c) in ids {
+            let pos = self
+                .arr
+                .tracks
+                .get(t)
+                .and_then(|tr| tr.lanes.get(k))
+                .and_then(|l| l.clips.get(c))
+                .map(|cl| cl.pos);
+            if let Some(pos) = pos {
+                self.arr.move_clip(t, k, c, (pos as i64 + d).max(0) as u64);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.push_project();
+            self.status = format!(
+                "nudged {n} clip(s) {} \u{b7} {name}",
+                if d < 0 { "earlier" } else { "later" }
+            );
+        }
+    }
+
+    /// v363: piano-roll nudge — Left/Right move the selected notes one
+    /// snap step (Shift = a beat) earlier/later, Up/Down one semitone
+    /// (Shift = an octave, the PageUp/Down amount). The group clamps AS A
+    /// GROUP at tick 0 and at the keybed, so chords keep their shape, and
+    /// the v308 same-pitch overlap seam runs afterwards (a nudged note
+    /// can land on a neighbour exactly like a drop).
+    fn roll_nudge(&mut self, roll: &mut PianoRoll, dx: i32, dy: i32, coarse: bool) {
+        if !matches!(roll.gesture, RollGesture::None) {
+            return;
+        }
+        let ids: Vec<usize> = roll
+            .sel_notes
+            .iter()
+            .copied()
+            .filter(|i| *i < roll.pat.notes.len())
+            .collect();
+        if ids.is_empty() {
+            self.status = "nudge: select notes first \u{b7} arrows move them (Shift = coarse)".into();
+            return;
+        }
+        let step_ticks: i64 = if self.snap_on {
+            ((PPQ as u32) / SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].0.max(1)).max(1) as i64
+        } else {
+            1
+        };
+        let (mut dt, mut dn) = (0i64, 0i64);
+        if dx != 0 {
+            let step = if coarse { PPQ as i64 } else { step_ticks };
+            let min_start = ids.iter().map(|i| roll.pat.notes[*i].start as i64).min().unwrap_or(0);
+            dt = (dx as i64 * step).max(-min_start);
+        }
+        if dy != 0 {
+            let step = if coarse { 12 } else { 1 };
+            let lo = ids.iter().map(|i| roll.pat.notes[*i].note as i64).min().unwrap_or(0);
+            let hi = ids.iter().map(|i| roll.pat.notes[*i].note as i64).max().unwrap_or(0);
+            dn = (dy as i64 * step).clamp(-lo, 127 - hi);
+        }
+        if dt == 0 && dn == 0 {
+            self.status = if dx != 0 {
+                "nudge: already at the pattern start".into()
+            } else {
+                "nudge: clamped at the keybed".into()
+            };
+            return;
+        }
+        for i in &ids {
+            let n = &mut roll.pat.notes[*i];
+            n.start = (n.start as i64 + dt).max(0) as u32;
+            n.note = (n.note as i64 + dn).clamp(0, 127) as u8;
+        }
+        roll.changed = true;
+        let newest = roll.sel_notes.clone();
+        let adj = roll_fix_overlaps(
+            &mut roll.pat,
+            &mut roll.sel_notes,
+            &mut roll.sel_anchor,
+            &mut roll.drag_notes,
+            &mut roll.changed,
+            &newest,
+        );
+        self.status = if dn != 0 {
+            format!(
+                "nudged {} note(s) {} {} semitone(s)",
+                ids.len(),
+                if dn > 0 { "up" } else { "down" },
+                dn.abs()
+            )
+        } else {
+            format!(
+                "nudged {} note(s) {} \u{b7} {} tick(s)",
+                ids.len(),
+                if dt < 0 { "earlier" } else { "later" },
+                dt.abs()
+            )
+        };
+        if !adj.is_empty() {
+            self.status.push_str(&format!(" \u{b7} {adj}"));
+        }
+    }
+
+    /// v363: automation-manager nudge — the SELECTED curve node. Left/Right
+    /// move its time one snap unit of the manager's own selector (snap off:
+    /// a beat in bars mode, 10 ms in seconds mode; Shift = a bar), Up/Down
+    /// its value 1 % of the target range (Shift = 10 %). Clamped between the
+    /// neighbouring nodes and the target range exactly like a drag.
+    fn auto_nudge(&mut self, dx: i32, dy: i32, coarse: bool) {
+        let sr = self.sample_rate.max(1);
+        let bpm = self.bpm();
+        let bar_s = self.bar_samples() as f64;
+        let beat_s = quantize::beat_samples(sr, bpm);
+        let Some(ed) = self.auto_edit.as_mut() else {
+            return;
+        };
+        if ed.drag.is_some() || ed.sel >= ed.nodes.len() {
+            return;
+        }
+        let (rmin, rmax) = crate::automation::target_range(&ed.target);
+        let len = ed.len_samples.max(1);
+        let idx = ed.sel;
+        let lo = if idx > 0 { ed.nodes[idx - 1].t + 1 } else { 0 };
+        let hi = ed.nodes.get(idx + 1).map(|q| q.t - 1).unwrap_or(len);
+        let msg = if dx != 0 {
+            let unit = if coarse {
+                bar_s
+            } else if ed.snap_on {
+                quantize::unit_samples(sr, bpm, SUBDIVISIONS[ed.snap_sub.min(SUBDIVISIONS.len() - 1)].0)
+            } else if ed.len_bars {
+                beat_s
+            } else {
+                sr as f64 / 100.0
+            };
+            let step = unit.round().max(1.0) as i64;
+            let old = ed.nodes[idx].t;
+            let new = (old + dx as i64 * step).clamp(lo.min(hi), hi.max(lo));
+            if new == old {
+                self.status = "nudge: node is against its neighbour / the curve end".into();
+                return;
+            }
+            ed.nodes[idx].t = new;
+            format!(
+                "automation: node #{} nudged {} \u{b7} {:.3}s",
+                idx + 1,
+                if dx < 0 { "earlier" } else { "later" },
+                new as f64 / sr as f64
+            )
+        } else {
+            let frac = if coarse { 0.10 } else { 0.01 };
+            let step = (rmax - rmin).abs().max(1e-9) * frac;
+            let old = ed.nodes[idx].v;
+            let new = (old + dy as f32 * step).clamp(rmin, rmax);
+            if new == old {
+                self.status = "nudge: node value is at the range limit".into();
+                return;
+            }
+            ed.nodes[idx].v = new;
+            format!("automation: node #{} nudged to {:.3} \u{b7} {}", idx + 1, new, ed.target)
+        };
+        ed.changed = true;
+        self.status = msg;
     }
 
     /// v335 (card t_a4c0609e): THE flip seam — F9, the rebindable
@@ -10315,21 +10606,38 @@ impl App {
                 return;
             }
         }
-        if let Some(a) = self.assets.iter_mut().find(|a| a.path == oldp) {
-            a.path = np.clone();
-            a.name = new_stem.clone();
-        }
-        // v122: the edits + pristine source are keyed by the path string —
-        // they must follow the file or they detach silently: the save rides
-        // a dead key and the next load drops the rendered edit.
-        {
-            let old_k = old.to_string();
-            let new_k = np.to_string_lossy().into_owned();
-            self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
-        }
-        self.rack_rename_row(&oldp, &np);
-        self.rack_reindex_after_write(None);
+        self.apply_rack_file_move(&oldp, &np, Some(&new_stem));
         self.status = format!("renamed to \u{201c}{new_stem}\u{201d}");
+    }
+
+    /// v360 (card t_8613a4c0): the ONE post-move tail for a single rack
+    /// FILE whose bytes already moved on disk (`rack_rename`, `rack_move`
+    /// — validation, copy naming and the status echo stay with the verb).
+    /// Owns: the asset-table path rewrite (+ `a.name` when `new_name` is
+    /// Some = an in-place rename), the v122 path-keyed-state re-key (edits
+    /// and the pristine source plus open editor plus deferred commit follow the file —
+    /// else they detach silently and the next load drops the edit), the
+    /// rack-listing follow (rename = rewrite the row in place; move = prune
+    /// the old row), the async re-index and `push_project`. A future rack
+    /// FILE verb routes here; `rack_dir_move` is the SUBTREE sibling (prefix
+    /// remap + folder bookkeeping) and shares the re-key via
+    /// `rekey_path_state`, not this tail.
+    fn apply_rack_file_move(&mut self, oldp: &Path, np: &Path, new_name: Option<&str>) {
+        if let Some(a) = self.assets.iter_mut().find(|a| a.path == oldp) {
+            a.path = np.to_path_buf();
+            if let Some(n) = new_name {
+                a.name = n.to_string();
+            }
+        }
+        let old_k = oldp.to_string_lossy().into_owned();
+        let new_k = np.to_string_lossy().into_owned();
+        self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
+        if new_name.is_some() {
+            self.rack_rename_row(oldp, np);
+        } else {
+            self.rack_prune_under(oldp);
+        }
+        self.rack_reindex_after_write(None);
         self.push_project();
     }
 
@@ -10453,22 +10761,11 @@ impl App {
                 return;
             }
         }
-        if let Some(a) = self.assets.iter_mut().find(|a| a.path == oldp) {
-            a.path = np.clone();
-        }
-        // v122: same path-keyed state follows the moved file (v122 class).
-        {
-            let old_k = old.to_string();
-            let new_k = np.to_string_lossy().into_owned();
-            self.rekey_path_state(|p| (p == old_k).then(|| new_k.clone()));
-        }
-        self.rack_prune_under(&oldp);
-        self.rack_reindex_after_write(None);
+        self.apply_rack_file_move(&oldp, &np, None);
         self.status = format!(
             "moved \u{201c}{}\u{201d}",
             oldp.file_stem().unwrap_or_default().to_string_lossy()
         );
-        self.push_project();
     }
 
     /// v29: delete an asset: its clips are removed (ids remap through
@@ -15956,6 +16253,10 @@ impl App {
                 if !adj.is_empty() {
                     self.status.push_str(&format!(" \u{b7} {adj}"));
                 }
+            }
+            // v363 (card t_07fb45bd): arrow nudge on the selected notes.
+            for (dx, dy, coarse) in self.nudge_presses(ui.ctx()) {
+                self.roll_nudge(&mut roll, dx, dy, coarse);
             }
             // v37 R3: while the roll owns the keyboard, SPACE is the
             // PREVIEW transport — start/stop the roll's own playback,
@@ -24656,6 +24957,12 @@ impl App {
             MidiAction::ToggleMixPage => self.toggle_mixer_view(),
             MidiAction::ToggleLoop => self.toggle_loop_tl(),
             MidiAction::ToggleSnap => self.toggle_snap(),
+            // v363: MIDI-bound nudges (no hover knowledge here: automation
+            // nudges ride the keyboard path only).
+            MidiAction::NudgeLeft => self.nudge_selection(-1, 0, false, None),
+            MidiAction::NudgeRight => self.nudge_selection(1, 0, false, None),
+            MidiAction::NudgeUp => self.nudge_selection(0, 1, false, None),
+            MidiAction::NudgeDown => self.nudge_selection(0, -1, false, None),
             MidiAction::Reserved => {}
         }
     }
@@ -44018,7 +44325,7 @@ const SETTINGS_GLOBAL_ROWS: [MidiAction; 12] = [
 /// here, app-global like the rest of this menu. Their fixed Ctrl/Shift/F9
 /// shortcuts KEEP working (documented convention keys); the row adds the
 /// rebindable second trigger, never replaces the canonical one.
-const SETTINGS_EDITING_ROWS: [MidiAction; 12] = [
+const SETTINGS_EDITING_ROWS: [MidiAction; 16] = [
     MidiAction::SplitSelection,
     MidiAction::DuplicateSelection,
     MidiAction::MergeSelection,
@@ -44031,6 +44338,11 @@ const SETTINGS_EDITING_ROWS: [MidiAction; 12] = [
     MidiAction::ToggleMixPage,
     MidiAction::ToggleLoop,
     MidiAction::ToggleSnap,
+    // v363: the arrow-key nudge quartet.
+    MidiAction::NudgeLeft,
+    MidiAction::NudgeRight,
+    MidiAction::NudgeUp,
+    MidiAction::NudgeDown,
 ];
 
 /// v210: the per-track combobox family of the same menu — `Select(i)`,
@@ -44665,7 +44977,8 @@ mod tests {
         // + 14 appended v210 edit-command slots − 48 v255-retired per-track
         // knob actions (card t_56670810; action tables are appended-only:
         // save files address slots by index, legacy widths migrate).
-        assert_eq!(N_ACTIONS, 104);
+        // v363 (card t_07fb45bd): +4 appended arrow-nudge slots (104..=107).
+        assert_eq!(N_ACTIONS, 108);
         // Space is the global transport toggle; knob slots are never keyed.
         assert_eq!(
             SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::PlayAll)],
@@ -44681,8 +44994,8 @@ mod tests {
             .collect();
         assert_eq!(
             keyed,
-            vec![90, 91, 92],
-            "only GotoStart/GotoEnd/SplitSelection are keyed at/beyond 73"
+            vec![90, 91, 92, 104, 105, 106, 107],
+            "only GotoStart/GotoEnd/SplitSelection + the v363 nudge arrows are keyed at/beyond 73"
         );
         // Every default key is unique (learn mode enforces the same).
         let mut seen: Vec<egui::Key> = SHORTCUT_DEFAULTS.iter().flatten().copied().collect();
@@ -83911,12 +84224,24 @@ mod tests {
         };
         let rekey = concat!("self.", "rekey_path_state(");
         let forget = concat!("self.", "forget_path_state(");
-        for sig in ["fn rack_rename(", "fn rack_move(", "fn rack_dir_move("] {
+        // v360: the two single-FILE verbs reach the re-key through the ONE
+        // tail home (apply_rack_file_move); the subtree verb keeps its own
+        // prefix-remap call. Either way the re-key must be reachable.
+        let home = concat!("self.", "apply_rack_file_move(");
+        for sig in ["fn rack_rename(", "fn rack_move("] {
             assert!(
-                body(sig).contains(rekey),
-                "{sig} must re-key sample_edits/se_source under the moved path"
+                body(sig).contains(home),
+                "{sig} must route its post-move tail through apply_rack_file_move"
             );
         }
+        assert!(
+            body("fn apply_rack_file_move(").contains(rekey),
+            "the file-move tail home must re-key sample_edits/se_source"
+        );
+        assert!(
+            body("fn rack_dir_move(").contains(rekey),
+            "fn rack_dir_move( must re-key sample_edits/se_source under the moved path"
+        );
         assert!(
             body("fn rack_del(").contains(forget),
             "rack_del must forget the deleted file's path state"
@@ -99344,8 +99669,8 @@ mod tests {
         assert_eq!(prod.matches(concat!("self.rack_resca", "n(")).count(), 1);
         assert_eq!(
             prod.matches(concat!("rack_reindex_after_writ", "e(")).count(),
-            14,
-            "definition + the 13 write-site callers"
+            13,
+            "definition + the 12 write-site callers (v360: rack_rename + rack_move share ONE caller, apply_rack_file_move)"
         );
         // v286: rack_body's add/refresh/swap sites ALL ride the async
         // lane now — zero inline `app.rack_rescan` left in production.
@@ -100324,8 +100649,7 @@ mod tests {
             "fn save_piano_roll(",
             "fn create_auto_asset_named(",
             "fn merge_assets(",
-            "fn rack_rename(",
-            "fn rack_move(",
+            "fn apply_rack_file_move(",
             "fn rack_del(",
             "fn rack_sub_add(",
             "fn rack_sub_del(",
@@ -102620,7 +102944,7 @@ mod tests {
         }
         assert_eq!(SHORTCUT_DEFAULTS[MidiAction::idx(MidiAction::SplitSelection)], Some(egui::Key::S));
         let n = SHORTCUT_DEFAULTS.iter().filter(|s| s.is_some()).count();
-        assert_eq!(n, 12, "exactly the 11 + S defaults, no orphan entries");
+        assert_eq!(n, 16, "exactly the 11 + S + 4 v363 arrow defaults, no orphan entries");
         // The relocated tail numbers ARE 90/91/92 — pin them so a silent
         // re-shuffle (not via a documented migration) goes red.
         assert_eq!(MidiAction::idx(MidiAction::GotoStart), 90);
@@ -110282,6 +110606,101 @@ mod tests {
         );
     }
 
+    // ================= v360 (card t_8613a4c0) =================
+    // rack_rename / rack_move shared ONE hand-copied post-move tail (asset
+    // path rewrite + v122 rekey block + listing follow + async reindex +
+    // push_project). apply_rack_file_move is its single home.
+
+    fn v360_prod() -> &'static str {
+        let srcs = include_str!("ui.rs");
+        &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")]
+    }
+
+    fn v360_body(prod: &str, sig: &str) -> String {
+        let at = prod.find(sig).unwrap_or_else(|| panic!("{sig} missing"));
+        let rest = &prod[at + sig.len()..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len());
+        rest[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn v360_rack_file_move_tail_single_home() {
+        let prod = v360_prod();
+        let rekey = concat!("self.", "rekey_path_state(");
+        let reidx = concat!("self.rack_reindex_after", "_write(");
+        let push = concat!("self.push_", "project(");
+        let home_call = concat!("self.", "apply_rack_file_move(");
+        assert_eq!(
+            prod.matches(concat!("fn apply_rack_file", "_move(")).count(),
+            1,
+            "exactly one home"
+        );
+        assert_eq!(
+            prod.matches(home_call).count(),
+            2,
+            "exactly the two file verbs call the tail home"
+        );
+        let home = v360_body(prod, "fn apply_rack_file_move(");
+        for (n, needle) in [("rekey", rekey), ("reindex", reidx), ("push_project", push)] {
+            assert_eq!(home.matches(needle).count(), 1, "home owns {n} exactly once");
+        }
+        for sig in ["fn rack_rename(", "fn rack_move("] {
+            let b = v360_body(prod, sig);
+            assert!(b.contains(home_call), "{sig} calls the home");
+            for needle in [rekey, reidx, push, "a.path = "] {
+                assert!(!b.contains(needle), "{sig} must not hand-roll the tail ({needle})");
+            }
+        }
+        // subtree sibling keeps its own prefix remap but shares the re-key
+        // primitive and the async lane (audit: not forced into the file tail).
+        let dm = v360_body(prod, "fn rack_dir_move(");
+        assert!(dm.contains(rekey) && dm.contains(reidx), "dir_move shares the primitives");
+    }
+
+    #[test]
+    fn v360_rename_and_move_follow_asset_listing_and_edits() {
+        let mut app = headless_app("v360rm");
+        let samples = std::env::temp_dir().join("sp-uity-v360rm").join("samples");
+        let _ = std::fs::remove_dir_all(&samples);
+        v28_wav(&samples, "kit-a/one.wav");
+        let wav = samples.join("kit-a").join("one.wav");
+        app.rack[0].path = samples.display().to_string();
+        app.rack_rescan(0);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let _ = app.ensure_asset(&wav);
+        frame(&mut app, &ctx, vec![]);
+        let k0 = wav.to_string_lossy().into_owned();
+        app.sample_edits.insert(k0.clone(), SampleEdit { reverse: true, ..Default::default() });
+        app.rack_rename(&k0, "two");
+        let w2 = samples.join("kit-a").join("two.wav");
+        let k1 = w2.to_string_lossy().into_owned();
+        assert_eq!(app.assets[0].path, w2, "asset path follows the rename");
+        assert_eq!(app.assets[0].name, "two", "asset name follows the rename");
+        assert!(app.sample_edits.contains_key(&k1) && !app.sample_edits.contains_key(&k0));
+        assert!(
+            app.rack[0].files.iter().any(|f| f.path == w2 && f.name == "two")
+                && !app.rack[0].files.iter().any(|f| f.path == wav),
+            "rename rewrites the listed row in place"
+        );
+        assert!(app.status.starts_with("renamed to"), "rename echo kept: {}", app.status);
+        app.rack_move(&k1, &samples.join("kit-b"));
+        let w3 = samples.join("kit-b").join("two.wav");
+        let k2 = w3.to_string_lossy().into_owned();
+        assert_eq!(app.assets[0].path, w3, "asset path follows the move");
+        assert_eq!(app.assets[0].name, "two", "a move never renames the asset");
+        assert!(app.sample_edits.contains_key(&k2) && !app.sample_edits.contains_key(&k1));
+        assert!(
+            !app.rack[0].files.iter().any(|f| f.path == w2),
+            "move prunes the old listed row"
+        );
+        assert!(app.status.starts_with("moved"), "move echo kept: {}", app.status);
+    }
+
     /// v362 (t_ffb2b350): echo copy has ONE const home; map-full interpolates the real capacity.
     #[test]
     fn v362_echo_literals_have_one_home() {
@@ -110333,5 +110752,226 @@ mod tests {
             prod.contains("self.apply_load(&dir, &pr, &sel)"),
             "the interactive load must still apply via the options window"
         );
+    }
+
+    // ═════════ v363 (card t_07fb45bd): arrow-key nudge ═════════
+
+    fn v363_grid_app(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.snap_on = true;
+        app.snap_sub = 0; // quarter note = 24_000 samples at 120 bpm / 48k
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.arr.insert(0, 0, Clip::new(a, 96_000));
+        frame_keys(&mut app, &ctx, vec![]);
+        app.sel_clips = vec![(0, 0, 0)];
+        (app, ctx)
+    }
+
+    fn v363_pos(app: &App) -> u64 {
+        app.arr.tracks[0].lanes[0].clips[0].pos
+    }
+
+    fn v363_key(app: &mut App, ctx: &egui::Context, k: egui::Key, m: egui::Modifiers) {
+        frame_keys(app, ctx, vec![key_ev(k, m), key_up(k, m)]);
+    }
+
+    /// AC1: Left/Right nudge the selected clips by the snap unit, Shift =
+    /// one bar, snap off = one sample; Up/Down are inert on the grid.
+    #[test]
+    fn v363_arrow_nudge_grid_steps_by_snap_unit() {
+        let (mut app, ctx) = v363_grid_app("v363grid");
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(v363_pos(&app), 96_000 + 24_000, "one quarter later");
+        assert!(app.status.contains("nudged 1 clip"), "echo: {}", app.status);
+        v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(v363_pos(&app), 96_000, "and back");
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::SHIFT);
+        assert_eq!(v363_pos(&app), 96_000 + app.bar_samples(), "Shift = one bar");
+        let held = v363_pos(&app);
+        v363_key(&mut app, &ctx, egui::Key::ArrowUp, egui::Modifiers::NONE);
+        v363_key(&mut app, &ctx, egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(v363_pos(&app), held, "Up/Down inert on the grid");
+        app.snap_on = false;
+        v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(v363_pos(&app), held - 1, "snap off = the 1-sample precision edit");
+    }
+
+    /// The group keeps its spacing and clamps AS A GROUP at the timeline
+    /// start (no member is squashed against 0 while the others slide on).
+    #[test]
+    fn v363_arrow_nudge_grid_group_clamps_together() {
+        let (mut app, ctx) = v363_grid_app("v363grp");
+        let a = app.arr.tracks[0].lanes[0].clips[0].asset;
+        app.arr.insert(1, 0, Clip::new(a, 100_000));
+        app.arr.tracks[0].lanes[0].clips[0].pos = 10_000;
+        app.sel_clips = vec![(0, 0, 0), (1, 0, 0)];
+        v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(v363_pos(&app), 0, "earliest clip stops at 0");
+        assert_eq!(
+            app.arr.tracks[1].lanes[0].clips[0].pos,
+            90_000,
+            "the other member moved by the SAME clamped amount"
+        );
+        v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(app.arr.tracks[1].lanes[0].clips[0].pos, 90_000, "no drift at the wall");
+    }
+
+    /// AC2: stay inert under a TextEdit, the palette (which owns Up/Down)
+    /// and with Ctrl/Alt held (v210 guard); an empty selection echoes
+    /// instead of silently doing nothing.
+    #[test]
+    fn v363_arrow_nudge_inert_under_modals_and_modifiers() {
+        let (mut app, ctx) = v363_grid_app("v363inert");
+        app.palette = Some((String::new(), 0));
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(v363_pos(&app), 96_000, "palette owns the arrows");
+        app.palette = None;
+        for m in [egui::Modifiers::CTRL, egui::Modifiers::ALT, egui::Modifiers::COMMAND] {
+            v363_key(&mut app, &ctx, egui::Key::ArrowRight, m);
+            assert_eq!(v363_pos(&app), 96_000, "{m:?} is control traffic, never a nudge");
+        }
+        app.value_dialog = Some((
+            0,
+            crate::automation::TARGET_TRACK_VOL.to_string(),
+            "0".to_string(),
+        ));
+        app.value_dialog_focus = true;
+        frame_keys(&mut app, &ctx, vec![]);
+        assert!(ctx.text_edit_focused(), "rig: a TextEdit holds focus");
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(v363_pos(&app), 96_000, "typing owns the arrows");
+        app.value_dialog = None;
+        frame_keys(&mut app, &ctx, vec![]);
+        app.sel_clips.clear();
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert!(app.status.contains("nudge: select clips first"), "echo: {}", app.status);
+    }
+
+    /// AC3: the quartet is rebindable (append-only slots 104..=107): an
+    /// unbind kills the arrow, a rebound key nudges, Ctrl+<rebound> never.
+    #[test]
+    fn v363_arrow_nudge_slots_are_rebindable_and_appended() {
+        assert_eq!(MidiAction::idx(MidiAction::NudgeLeft), 104);
+        assert_eq!(MidiAction::idx(MidiAction::NudgeDown), 107);
+        assert_eq!(SHORTCUT_DEFAULTS[105], Some(egui::Key::ArrowRight));
+        for a in [MidiAction::NudgeLeft, MidiAction::NudgeRight, MidiAction::NudgeUp, MidiAction::NudgeDown] {
+            assert!(SETTINGS_EDITING_ROWS.contains(&a), "{a:?} has a Settings row");
+        }
+        // The default keys survive a config round-trip (KEY_CANDIDATES).
+        for k in [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown] {
+            assert_eq!(key_from_name(&format!("{k:?}")), Some(k));
+        }
+        let (mut app, ctx) = v363_grid_app("v363bind");
+        let r = MidiAction::idx(MidiAction::NudgeRight);
+        app.short_keys[r] = None;
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(v363_pos(&app), 96_000, "an explicit unbind kills the arrow");
+        app.short_keys[r] = Some(egui::Key::J);
+        v363_key(&mut app, &ctx, egui::Key::J, egui::Modifiers::NONE);
+        assert_eq!(v363_pos(&app), 120_000, "the rebound key nudges");
+        v363_key(&mut app, &ctx, egui::Key::J, egui::Modifiers::CTRL);
+        assert_eq!(v363_pos(&app), 120_000, "Ctrl+J is control traffic");
+    }
+
+    /// AC1 (roll): Left/Right = one snap step of note starts, Up/Down =
+    /// one semitone, Shift = beat / octave; PageUp/Down octave unchanged;
+    /// the group clamps at tick 0 and the keybed; unfocused roll = inert.
+    #[test]
+    fn v363_arrow_nudge_roll_notes() {
+        let mut app = headless_app("v363roll");
+        let ctx = egui::Context::default();
+        app.snap_on = true;
+        app.snap_sub = 3; // sixteenth = 120 ticks
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            for (note, start) in [(60u8, 240u32), (64, 480)] {
+                r.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note,
+                    vel: 100,
+                    press: 0,
+                    start,
+                    len: 120,
+                    bend: None,
+                });
+            }
+            r.sel_notes = vec![0, 1];
+            r.focused = true;
+        }
+        frame(&mut app, &ctx, vec![]);
+        let k = |app: &mut App, ctx: &egui::Context, key, m| {
+            frame(app, ctx, vec![key_ev(key, m), key_up(key, m)]);
+            frame(app, ctx, vec![]);
+        };
+        let notes = |app: &App| -> Vec<(u8, u32)> {
+            app.piano_roll.as_ref().unwrap().pat.notes.iter().map(|n| (n.note, n.start)).collect()
+        };
+        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(notes(&app), vec![(60, 360), (64, 600)], "one sixteenth later");
+        k(&mut app, &ctx, egui::Key::ArrowUp, egui::Modifiers::NONE);
+        assert_eq!(notes(&app), vec![(61, 360), (65, 600)], "one semitone up");
+        k(&mut app, &ctx, egui::Key::ArrowDown, egui::Modifiers::SHIFT);
+        assert_eq!(notes(&app), vec![(49, 360), (53, 600)], "Shift+Down = an octave");
+        k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::SHIFT);
+        assert_eq!(notes(&app), vec![(49, 0), (53, 240)], "Shift = a beat, clamped as a GROUP at tick 0");
+        k(&mut app, &ctx, egui::Key::PageUp, egui::Modifiers::NONE);
+        assert_eq!(notes(&app), vec![(61, 0), (65, 240)], "PageUp octave unchanged");
+        app.piano_roll.as_mut().unwrap().focused = false;
+        let before = notes(&app);
+        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(notes(&app), before, "an unfocused roll never nudges its notes");
+    }
+
+    /// AC1 (automation): with the pointer over the curve canvas the arrows
+    /// nudge the SELECTED node — time by the manager's snap unit, value by
+    /// 1 % of the target range (Shift = 10 %); clamped between neighbours.
+    #[test]
+    fn v363_arrow_nudge_automation_node() {
+        let mut app = headless_app("v363auto");
+        let ctx = egui::Context::default();
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        let n = |t: i64, v: f32| crate::automation::Node { t, v, c: 0.0 };
+        app.auto_edit = Some(Box::new(AutoEdit {
+            snap_on: true,
+            snap_sub: 3, // sixteenth = 6_000 samples
+            asset: None,
+            host: None,
+            name: "automation".into(),
+            target: "volume".into(),
+            len_samples: 48_000,
+            nodes: vec![n(0, 0.2), n(24_000, 0.5), n(36_000, 0.8)],
+            sel: 1,
+            drag: None,
+            changed: false,
+            rec: false,
+            rec_start: 0,
+            len_bars: false,
+        }));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let c = app.auto_canvas_rect.expect("canvas registered").center();
+        frame_keys(&mut app, &ctx, vec![moved(c)]);
+        let node = |app: &App| app.auto_edit.as_ref().unwrap().nodes[1];
+        let (rmin, rmax) = crate::automation::target_range("volume");
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(node(&app).t, 30_000, "one sixteenth later");
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::SHIFT);
+        assert_eq!(node(&app).t, 35_999, "clamped one sample short of the next node");
+        v363_key(&mut app, &ctx, egui::Key::ArrowUp, egui::Modifiers::NONE);
+        let want = (0.5 + (rmax - rmin) * 0.01).clamp(rmin, rmax);
+        assert!((node(&app).v - want).abs() < 1e-4, "1% up: {} vs {want}", node(&app).v);
+        assert!(app.auto_edit.as_ref().unwrap().changed, "the edit marks the curve unsaved");
+        // Pointer OFF the canvas: the same key must not touch the node.
+        let t = node(&app).t;
+        frame_keys(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
+        v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(node(&app).t, t, "off-canvas arrows never move the curve");
     }
 }
