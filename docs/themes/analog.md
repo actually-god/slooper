@@ -65,6 +65,42 @@ through a layer painter that allocates no widget; pinned by
 | the normalled master route | **no cable** — every track reaches the master unless routed away; a wire per track would be pure noise (the Route button's badge + hover stay the authority) |
 | emphasis (selected / hovered track) | the cable is **thicker** (2 → 3.5 px) with an accent **halo** and an accent **ring** on both plugs — readable without color (plug SHAPE tells the kind; thickness + ring tell the emphasis) |
 | sag | the two bezier control points hang below the jacks; the bulge grows with the span and is staggered per kind so a route and a sidechain between the same two tracks never overlap |
+| label (v383) | every cable carries a small **plate** at its curve midpoint naming kind + endpoints, 1-based like the Route/SC popups: `SC T3 -> T5` (sidechain), `T2 -> T4` (route), `<effect> T3 -> T5` (per-effect pick: the effect's name, 14 chars, `+n` when several slots listen). Dark plate `#16120e`, cream text `#ece0bf`, 1 px outline in the cable's kind color; the three kinds are staggered 18 pt along the midpoint so cables between the SAME two tracks keep separate plates |
+
+**Curve (v383).** A cable is ONE cubic bezier tessellated by its OWN control
+polygon, not a flat step count: `cubic_steps` holds the chord error under
+`CURVE_FLAT_TOL_PX = 0.1` px, floored at `CURVE_SUBDIV = 8` and capped at
+`CURVE_SUBDIV_MAX = 160` (the worst real cable — 20+ rows across a tall
+strip stack, ~2900 px — measures 150 steps, max chord-to-chord turn 5.6 deg;
+the old flat 8 measured > 30 deg on the same curve:
+`v383_long_cable_has_no_facets`, bound 7 deg). A short cable costs a
+fraction of that; the 64-track frame budget (`FRAME_BUDGET_MS = 2.0`,
+`v358_cables_density_fallback_and_budget`) holds in the CI profile with the
+labels on.
+
+**Scaling with track height (v383).** The jack plate GROWS with its track:
+strip plate long side = 30 pt x `clamp(track_h / 96, 1, 2)`, column plate =
+30 pt x `clamp(page_h / 362, 1, 2)` (`MIX_JACK_GROW_MAX`; 1.0 at the minimum
+height = the v358 plate exactly). A new anchor key `scale_to: [w, h]` (a 0
+axis is ignored) gives the theme the live factor `$a[i].k = min(rect.w / w,
+rect.h / h)` (clamped 0.25..4) and scales the anchor's own `offset` by it;
+the analog cables multiply their sag, the plug radii and the plate paint by
+it (plug/cross-size terms use `min(k, 1.5)` so a 2x plate never makes a
+cartoon plug). Pin: `v383_cables_scale_with_track_height` (a real track
+height sweep) + `v383_cable_sag_and_plug_scale_with_the_jack_plate`.
+
+**Labels (v383) — declutter rule.** The label text is composed at PAINT time
+(`text` source `"edge"`: kind from the edge, `T<n>` from its endpoints,
+effect names from the same `sc_slot_listeners` read the SC badge uses —
+names never enter the view-model). Labels are queued and placed **hot-first**
+(a cable of the selected/hovered track claims its spot first), then in paint
+order; a label is **dropped** (never moved, never shrunk) when its plate
+overlaps an already-placed plate (2 pt gap), touches an open popup, or does
+not fit wholly inside the mixer viewport. A dropped label leaves the bare
+cable (still readable by color + plug shape). Law 8, measured from the live
+tokens by `v383_cable_label_contrast_floor`: text on plate 14.18:1, text on
+panel 12.89:1 / window 12.02:1, outline vs panel 6.40 (sc) / 12.89 (route) / 9.32 (slot).
+Past `CABLE_DENSE_CAP` only the hot cables (and so their labels) draw.
 
 **Where they paint / clip.** The cables ride the Foreground canvas layer
 clipped to the **mixer viewport** (the rect the strips / columns paint
@@ -73,8 +109,15 @@ because the jack plates are recorded from the same frame's live layout (never
 cached). An endpoint scrolled out of view still anchors (its plate is
 recorded at the virtual position), so the cable runs to the viewport edge
 instead of vanishing. Both renderings (docked strips and the column page) and
-both edge classes are covered. While a popup is open (the Route / SC menus)
-the cable layer **yields** — it never sits on top of the editor.
+both edge classes are covered. **Popup yield (v383: geometric).** A cable
+never sits on top of an open menu: the cables whose curve (or plug) touches
+an open popup's area are held back until it closes — and ONLY those. (v358
+yielded the WHOLE layer while ANY popup was open; the Route / SC menus stay
+open for multi-toggle, so a pick made in one — or in any unrelated menu —
+hid every cable, the new one included, until the user dismissed it: "cables
+don't render until I close the subwindow". `v383_cable_appears_while_the_
+settings_window_is_still_open` reproduces it; `v383_unrelated_popup_does_
+not_hide_cables` pins the fix.)
 
 **Density fallback.** `CABLE_DENSE_CAP = 32` cables. Above it the engine sets
 `$dense` and the theme draws **hot cables only** (selected/hovered track). 32
@@ -85,7 +128,7 @@ frame is measured far inside the engine's 2 ms budget
 (`MAX_EDGES`, truncation is a diagnostic).
 
 **Limits (stated).** Static curves (no time in the grammar → no cable
-motion/swing); cables never block, reorder or hit-test; no cable for the
+motion/swing; the curve itself is smooth — see Curve); cables never block, reorder or hit-test; no cable for the
 master-bound route; no cable for plugin-internal sidechain pins (only the
 edges the routing table holds); dragging a plug is **not** possible (a
 future opt-in `on: { click }` card, by decision not capability).
