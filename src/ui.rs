@@ -61144,16 +61144,21 @@ mod tests {
             "both timeline wheel claims test 'covered'"
         );
         // The old raw gates are RETIRED: neither wheel site may read a
-        // bare containment of the hover point any more.
+        // bare containment of the hover point any more. (Negative
+        // needles split across TWO literals: a single literal would sit
+        // in this pin's own source — the same file the scan reads — and
+        // the assertion would fail on the pin itself.)
         assert!(
             !ui_src.contains(concat!(
-                ".is_some_and(|r| hover.is_some_and(|p| r.contains(p)))"
+                ".is_some_and(|r| hover.is_some_and(|p| ",
+                "r.contains(p)))"
             )),
             "the roll's raw-rect wheel gate is retired"
         );
         assert!(
             !ui_src.contains(concat!(
-                "pointer_hover_pos().is_some_and(|p| r.contains(p))"
+                "pointer_hover_pos().is_some_and(|p| ",
+                "r.contains(p))"
             )),
             "the pre-pass's raw over_roll gate is retired"
         );
