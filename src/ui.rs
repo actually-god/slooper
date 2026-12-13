@@ -112968,12 +112968,12 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
             let lane_top = bot - h.clamp(VEL_LANE_MIN_H, VEL_LANE_MAX_H);
             let lane = egui::Rect::from_min_max(egui::pos2(grid_x0, lane_top - TRACK_SEP_HIT), egui::pos2(c.max.x - 10.0, bot));
-            for needle in ["vel curve"] {
-                let r = v382_exact(&mut app, &ctx, needle)
+            {
+                let r = v382_exact(&mut app, &ctx, "vel curve")
                     .map(|p| egui::Rect::from_center_size(p, egui::vec2(6.0, 10.0)))
-                    .unwrap_or_else(|| panic!("{needle} painted at lane height {h}"));
-                assert!(r.max.y <= c.min.y + 0.5, "'{needle}' {r:?} sits in the TOP row (canvas top {})", c.min.y);
-                assert!(!r.intersects(lane), "'{needle}' overlaps the lane/seam at {h}");
+                    .unwrap_or_else(|| panic!("vel curve painted at lane height {h}"));
+                assert!(r.max.y <= c.min.y + 0.5, "'vel curve' {r:?} sits in the TOP row (canvas top {})", c.min.y);
+                assert!(!r.intersects(lane), "'vel curve' overlaps the lane/seam at {h}");
             }
         }
         app.vel_lane_h = 30.0;
