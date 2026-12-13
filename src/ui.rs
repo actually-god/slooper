@@ -110211,6 +110211,7 @@ mod tests {
     /// v358 rig: analog active, a SIDECHAIN edge A->B (track 0 keys track
     /// 1) and a ROUTE edge C->D (track 2 -> track 3, master off) through
     /// the REAL setters; track 9 selected (so no involved track is hot).
+    ///
     /// `columns` floats the mixer window in the COLUMN view, else the
     /// default docked STRIP view.
     fn v358_rig(tag: &str, columns: bool) -> (App, egui::Context) {
@@ -110327,6 +110328,15 @@ mod tests {
             );
             // A resting (not hot) cable is the thin 2 px wire.
             assert!(cables.iter().all(|c| c.width == 2.0), "resting cables are 2 px");
+            // Every cable is CLIPPED to the recorded mixer viewport (the
+            // clip: "mixer.view" contract — never the anchor union).
+            let view = app.mix_geom.mixer_view;
+            assert!(view.width() > 50.0, "the mixer viewport is recorded");
+            assert!(
+                cables.iter().all(|c| c.clip == view),
+                "columns={columns}: cables clip to the mixer viewport {view:?}: {:?}",
+                cables.iter().map(|c| c.clip).collect::<Vec<_>>()
+            );
 
             // The built-in theme: NO cables, and the snapshot is never built.
             app.ui_theme = crate::theme::BUILTIN_ID.to_string();
@@ -110357,6 +110367,18 @@ mod tests {
         let c1 = v358_cables(&out);
         let sc = c1.iter().find(|c| c.color == V358_SC).expect("cable survives the scroll");
         assert!(v358_near(sc.pts[0], after), "endpoint tracks the scrolled jack the SAME frame");
+        // Scroll track 0's column fully OUT of view: its jack plate is
+        // still recorded (virtual position) so the cable to the visible
+        // track 1 keeps drawing, its far end OUTSIDE the viewport and the
+        // clip holding it at the viewport edge (never a vanished cable).
+        app.mix_hscroll += 200.0;
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let view = app.mix_geom.mixer_view;
+        assert!(app.mix_geom.column[0] == egui::Rect::NOTHING, "column 0 scrolled out");
+        let c2 = v358_cables(&out);
+        let sc = c2.iter().find(|c| c.color == V358_SC).expect("the cable to an off-screen end still draws");
+        assert!(!view.contains(sc.pts[0]), "its far end lies outside the viewport: {:?}", sc.pts[0]);
+        assert_eq!(sc.clip, view, "and the viewport clip holds it at the edge");
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
 
@@ -110550,13 +110572,13 @@ mod tests {
             }
         }
         // (2) a click ON the cable midpoint mutates nothing.
-        let (sc0, rt0, rm0) = (app.sc_send.clone(), app.trk_route.clone(), app.trk_route_master.clone());
+        let (sc0, rt0, rm0) = (app.sc_send, app.trk_route, app.trk_route_master);
         let status0 = app.status.clone();
         let mid = cables[0].pts[cables[0].pts.len() / 2];
         frame(&mut app, &ctx, vec![moved(mid)]);
         frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, true)]);
         frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, false)]);
-        assert_eq!((sc0, rt0, rm0), (app.sc_send.clone(), app.trk_route.clone(), app.trk_route_master.clone()),
+        assert_eq!((sc0, rt0, rm0), (app.sc_send, app.trk_route, app.trk_route_master),
             "clicking a cable changes NO routing state (decoration, not an editor)");
         assert_eq!(status0, app.status, "and echoes nothing");
 
