@@ -2029,7 +2029,7 @@ fn v379_resolver_hook_policy_stands_down_only_inside_the_guard() {
 
     // Source leg: inside `resolve`, the depth is entered before the catch.
     let m = include_str!("mod.rs");
-    let f = m.find(concat!("pub fn resolve(file: &str, id: &str, src: &str)")).expect("resolve fn");
+    let f = m.find("pub fn resolve(file: &str, id: &str, src: &str)").expect("resolve fn");
     let body = &m[f..f + 900];
     let active = |needle: &str| -> Option<usize> {
         let mut off = 0usize;
