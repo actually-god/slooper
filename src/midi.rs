@@ -472,6 +472,20 @@ pub enum MidiAction {
     ToggleLoop,
     /// v210: toggle the snap-to-grid master switch.
     ToggleSnap,
+    /// v363 (card t_07fb45bd): arrow-key nudge family — one slot per
+    /// direction, default key = the matching arrow. Context-sensitive like
+    /// every edit key: a focused piano roll nudges its selected notes
+    /// (Left/Right = one snap step, Up/Down = one semitone), else the
+    /// open automation canvas nudges its selected node (time / value),
+    /// else Left/Right nudge the selected grid clips by one snap unit.
+    /// Shift = the coarse step (bar / beat / octave / 10 %).
+    NudgeLeft,
+    /// v363: nudge later (see [`MidiAction::NudgeLeft`]).
+    NudgeRight,
+    /// v363: nudge up — roll pitch +1 semitone / automation value up.
+    NudgeUp,
+    /// v363: nudge down — roll pitch −1 semitone / automation value down.
+    NudgeDown,
     /// Catch-all for action names this build no longer knows (see the enum
     /// doc); never bindable, never fired.
     #[serde(other)]
@@ -499,9 +513,9 @@ impl MidiAction {
     /// (`migrate_shortcuts` widths 152/140/138/137 → drop 73..=120, shift
     /// ≥121 by −48). The append law holds for everything still in the table:
     /// new actions APPEND at the end; nothing in 0..104 ever moves again.
-    pub const ALL: [MidiAction; 104] = {
+    pub const ALL: [MidiAction; 108] = {
         // const-friendly construction: the layout is fully arithmetic.
-        let mut a = [MidiAction::Reserved; 104];
+        let mut a = [MidiAction::Reserved; 108];
         a[0] = MidiAction::RecSelected;
         a[1] = MidiAction::ClearSelected;
         a[2] = MidiAction::PlaySelected;
@@ -538,6 +552,11 @@ impl MidiAction {
         a[101] = MidiAction::ToggleMixPage;
         a[102] = MidiAction::ToggleLoop;
         a[103] = MidiAction::ToggleSnap;
+        // v363 (card t_07fb45bd): the nudge quartet APPENDS (position law).
+        a[104] = MidiAction::NudgeLeft;
+        a[105] = MidiAction::NudgeRight;
+        a[106] = MidiAction::NudgeUp;
+        a[107] = MidiAction::NudgeDown;
         a
     };
 
@@ -578,6 +597,10 @@ impl MidiAction {
             MidiAction::ToggleMixPage => "mixer layout flip".into(),
             MidiAction::ToggleLoop => "loop on / off".into(),
             MidiAction::ToggleSnap => "snap on / off".into(),
+            MidiAction::NudgeLeft => "nudge selection earlier / left".into(),
+            MidiAction::NudgeRight => "nudge selection later / right".into(),
+            MidiAction::NudgeUp => "nudge selection up (pitch / value)".into(),
+            MidiAction::NudgeDown => "nudge selection down (pitch / value)".into(),
             MidiAction::Reserved => String::new(),
         }
     }
@@ -644,6 +667,10 @@ pub fn migrate_shortcuts(old: &[Option<egui::Key>]) -> Vec<Option<egui::Key>> {
     let mut out = vec![None; N_ACTIONS];
     match old.len() {
         n if n == N_ACTIONS => return old.to_vec(),
+        // v363: width 104 = the v255..v362 layout — every slot is the SAME
+        // action in the 108-slot table (the nudge quartet appends at
+        // 104..=107 and starts unbound-then-defaulted by the loader).
+        104 => out[..104].clone_from_slice(old),
         137 | 138 | 140 | 152 => {
             // The only difference between these widths is how far the tail
             // reaches; below the knob region every slot is the SAME action
@@ -947,7 +974,7 @@ mod tests {
         old[139] = Some(egui::Key::End);
         let m = migrate_shortcuts(&old);
         assert_eq!(m.len(), N_ACTIONS);
-        assert_eq!(m.len(), 104);
+        assert_eq!(m.len(), 108);
         // v255 retarget of this pin: the width-140 trust law (no dead
         // remap; live region byte-identity) survives the shrink ON the new
         // slots — below 73 positions are UNCHANGED, the tail shifts −48.
@@ -972,19 +999,19 @@ mod tests {
             .map(|i| if i == 3 { Some(egui::Key::E) } else { None })
             .collect();
         let m = migrate_shortcuts(&w137);
-        assert_eq!(m.len(), 104);
+        assert_eq!(m.len(), 108);
         assert_eq!(m[3], Some(egui::Key::E));
         let w138: Vec<Option<egui::Key>> = (0..138)
             .map(|i| if i == 71 { Some(egui::Key::Space) } else { None })
             .collect();
         let m = migrate_shortcuts(&w138);
-        assert_eq!(m.len(), 104);
+        assert_eq!(m.len(), 108);
         assert_eq!(m[71], Some(egui::Key::Space));
         assert!(m[89..].iter().all(|k| k.is_none()));
         let cur = migrate_shortcuts(&[Some(egui::Key::T); N_ACTIONS]);
         assert!(cur.iter().all(|k| *k == Some(egui::Key::T)), "current width trusted");
         let junk = migrate_shortcuts(&[Some(egui::Key::R); 141]);
-        assert_eq!(junk.len(), 104, "unknown width defaults at the NEW width");
+        assert_eq!(junk.len(), 108, "unknown width defaults at the NEW width");
         assert!(junk.iter().all(|k| k.is_none()));
     }
 
@@ -998,9 +1025,9 @@ mod tests {
         assert_eq!(MidiAction::ALL[92], MidiAction::SplitSelection);
         assert_eq!(MidiAction::ALL[100], MidiAction::CommandPalette);
         assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap);
-        assert_eq!(MidiAction::ALL.len(), 104);
+        assert_eq!(MidiAction::ALL.len(), 108);
         // None of the new actions is value-driven (keys can fire them all).
-        for a in MidiAction::ALL[92..104].iter() {
+        for a in MidiAction::ALL[92..108].iter() {
             assert!(!a.is_continuous(), "{a:?} must be a discrete action");
             assert!(!a.label().is_empty(), "{a:?} needs a settings label");
         }
@@ -1015,7 +1042,7 @@ mod tests {
     /// master-volume knob is the ONLY continuous action left.
     #[test]
     fn v255_knob_slots_retired_from_table() {
-        assert_eq!(MidiAction::ALL.len(), 104);
+        assert_eq!(MidiAction::ALL.len(), 108);
         // Spot positions across every relocated block.
         assert_eq!(MidiAction::ALL[72], MidiAction::StopAll);
         assert_eq!(MidiAction::ALL[73], MidiAction::MidiRec(0));
@@ -1068,7 +1095,7 @@ mod tests {
         old[137] = Some(egui::Key::V); // VolMaster's rebound key
         old[151] = Some(egui::Key::Z); // last
         let m = migrate_shortcuts(&old);
-        assert_eq!(m.len(), 104);
+        assert_eq!(m.len(), 108);
         assert_eq!(&m[..73], &old[..73], "live region byte-identical");
         assert!(m[73..89].iter().all(|k| *k == Some(egui::Key::K) || k.is_none()));
         assert_eq!(m[73], Some(egui::Key::K), "old 121 lands on 73");
