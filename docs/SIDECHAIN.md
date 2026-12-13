@@ -245,7 +245,7 @@ plugins without a SC input behave exactly as before (no bus, no key).
 ## Mixer integration
 
 * v204 (MIX-SC-2) moved sidechain INTO the mixer: the mixer strip /
-  column-layout channel (F9) carries an **`SC`** row under `Route` opening a popup
+  column-layout channel (the mixer window's column view, flipped with F9) carries an **`SC`** row under `Route` opening a popup
   in the shared click-toggle language (plain click toggles a source
   track, Shift+click extends a run, `none` clears; self excluded). The
   badge reads `SC<n>` (n track-level keys) or `SC+` (only per-effect

@@ -94,9 +94,11 @@ and a Linux tarball.
 - **Custom themes** — the built-in UI stays compiled in; a one-file
   `<id>.theme.jsonc` in your themes folder restyles it (colors, spacing,
   rounding, text scale) and folds secondary chrome away — flat buttons, one
-  accent, quieter hairlines. Pick one in Settings ▸ GUI ▸ ui theme (a bundled
-  `minimal` theme ships with it); invalid files are rejected with a stated
-  reason and the built-in look stays — [docs/THEMING.md](docs/THEMING.md).
+  accent, quieter hairlines. Pick one in Settings ▸ GUI ▸ ui theme (bundled
+  `minimal` and `analog` themes ship with it; `analog` is a warm
+  hardware-console look with textured faders, switch plates, a VU needle and
+  patch cables drawn over the real mixer routing); invalid files are rejected
+  with a stated reason and the built-in look stays — [docs/THEMING.md](docs/THEMING.md).
 - **Bundled TR-808 pack** — 24 one-shots plus an 808-Kit preset, so a drum
   track makes sound on first launch.
 
