@@ -4386,6 +4386,15 @@ impl App {
     /// auto-repeat doesn't re-fire an action, and the keys are ignored while
     /// ANY text box has focus.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // v356 (card t_e816e1c2): an open STANDARD confirm dialog
+        // (kit::confirm) is modal for the KEYBOARD — Space / Delete / Ctrl+S
+        // etc. must not act on the tree behind a destructive question the
+        // user is still deciding. Same swallow-everything idiom as the
+        // knob wizard / learn modes below; the dialog's own Escape is read
+        // inside kit::confirm, so nothing here needs to let it through.
+        if self.pending_confirm.is_some() {
+            return;
+        }
 
         // Ignore keys while a text box anywhere in the program has focus —
         // the egui focus registry, so it covers every TextEdit (quantize
@@ -15841,7 +15850,10 @@ impl App {
         // ---- roll keyboard (only while the roll owns the keyboard;
         // `handle_shortcuts` returns early for a focused roll, so these
         // keys cannot double-fire on clips) ----
-        if roll.focused && !ui.ctx().text_edit_focused() {
+        // v356: the roll's own key block honours the same confirm-modal
+        // swallow (a focused roll owns Delete/Space/Ctrl+C even though
+        // `handle_shortcuts` returned early for it).
+        if roll.focused && !ui.ctx().text_edit_focused() && self.pending_confirm.is_none() {
             // v22: same real-event path as `handle_shortcuts` — egui-winit
             // delivers Ctrl+C/V as Event::Copy / Event::Paste and swallows
             // the key; accept both signals here too.
@@ -88167,6 +88179,43 @@ mod tests {
         assert!(app.pending_confirm.is_none(), "Esc closes the modal");
         assert_eq!(app.arr.tracks[0].lanes.len(), 2, "Esc keeps the lane");
         assert!(!app.lane_rm_never_warn, "Esc persists nothing");
+    }
+
+    #[test]
+    fn v356_confirm_dialog_swallows_global_shortcuts() {
+        // card t_e816e1c2: with the standard confirm up, Space / Delete /
+        // Backspace must not reach the tree behind it (transport started,
+        // grid selection wiped). Escape still answers No; once the dialog
+        // is gone the same keys work again (positive control).
+        let mut app = headless_app("v356confirmkeys");
+        let ctx = egui::Context::default();
+        v170_lane_with_clip(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        let minus = v170_click_target(&mut app, &ctx, "-");
+        click_pt(&mut app, &ctx, minus);
+        assert!(app.pending_confirm.is_some(), "dialog open");
+        let clips_before = n_clips(&app);
+        app.select_one((0, 1, 0));
+        let transport_before = app.backend.engine.transport_on();
+        for key in [egui::Key::Space, egui::Key::Delete, egui::Key::Backspace] {
+            frame_keys(&mut app, &ctx, vec![key_ev(key, Default::default())]);
+            assert!(app.pending_confirm.is_some(), "{key:?} must not answer the dialog");
+        }
+        assert_eq!(
+            app.backend.engine.transport_on(),
+            transport_before,
+            "Space must not toggle the transport behind the dialog"
+        );
+        assert_eq!(app.sel_clips, vec![(0, 1, 0)], "selection untouched behind the dialog");
+        assert_eq!(n_clips(&app), clips_before, "Delete must not remove clips behind the dialog");
+        // Escape is still the dialog's own No.
+        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::Escape, Default::default())]);
+        assert!(app.pending_confirm.is_none(), "Esc still cancels");
+        assert_eq!(app.arr.tracks[0].lanes.len(), 2, "Esc keeps the lane");
+        // Positive control: the dialog is gone, Delete deletes again.
+        app.select_one((0, 1, 0));
+        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::Delete, Default::default())]);
+        assert_eq!(n_clips(&app), clips_before - 1, "Delete works again once the dialog closes");
     }
 
     #[test]
