@@ -6,6 +6,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows installer shows the GPL-2.0 license page.** The setup wizard
+  now follows the MIT license page with the GPL-2.0 text covering the
+  bundled piano samples (TimGM6mb-derived), matching the notice + full
+  license text the deb, rpm and zip already carry.
+
 ### Changed
 
 - **Sidechain Compressor folded into Compressor.** The stock Compressor
@@ -20,6 +27,24 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Analog theme: patch cables.** With the bundled `analog` theme every
+  routing edge in the mixer — track→track routes, sidechain keys and
+  per-effect sidechain picks — is drawn as a sagging patch wire between
+  per-track jack plates, in both the docked strips and the column page.
+  Kinds read by plug shape as well as color (route = disc, sidechain =
+  ring, per-effect = square); the selected or hovered track's cables go
+  thicker with a halo. Past 32 cables only the selected/hovered track's
+  cables draw. Cables are decoration — they never intercept a click, hide
+  while the Route/SC menus are open, and the Route/SC buttons stay the
+  way to edit routing. See docs/themes/analog.md.
+- **Undo / redo.** `Ctrl+Z` undoes and `Ctrl+Shift+Z` (or `Ctrl+Y`) redoes
+  — clip delete / cut / paste / split / merge / move and trims, the bare-`C`
+  clear-track, lane add/remove, and MIDI / key binding clears. A whole drag
+  is one step; history holds the last 100 steps and resets when you load a
+  project or remove an asset from the rack. The piano roll keeps its own
+  note-edit history while it has the keyboard. Both are rebindable rows
+  (Settings ▸ editing); rack file removal stays confirm-gated and is not
+  undoable. Design: `docs/UNDO-DESIGN.md`.
 - **Timeline horizontal scrollbar.** The arrangement grid gets a visible
   horizontal scrollbar along its bottom edge: it appears only when the
   project is wider than the view, and dragging it pans the timeline —

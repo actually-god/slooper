@@ -427,6 +427,26 @@ fn call(name: &str, v: &[Value]) -> Result<Value, String> {
                 o => Err(format!("sel() needs a boolean condition, got {}", o.type_name())),
             }
         }
+        // v358 (ANALOG-2): the boolean combinators the cable gates need
+        // (`when: =and($show, $is_sc)`). The language has no bool
+        // literals and no comparison operators; these are the minimal
+        // additive set — `sel` consumes the result.
+        "and" | "or" => {
+            arity(name, v, 2)?;
+            match (&v[0], &v[1]) {
+                (Value::Bool(a), Value::Bool(b)) => {
+                    Ok(Value::Bool(if name == "and" { *a && *b } else { *a || *b }))
+                }
+                _ => Err(format!("{name}() needs two booleans")),
+            }
+        }
+        "not" => {
+            arity(name, v, 1)?;
+            match &v[0] {
+                Value::Bool(a) => Ok(Value::Bool(!*a)),
+                o => Err(format!("not() needs a boolean, got {}", o.type_name())),
+            }
+        }
         _ => Err(format!("unknown function `{name}()`")),
     }
 }
