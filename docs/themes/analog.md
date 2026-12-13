@@ -85,8 +85,9 @@ height = the v358 plate exactly). A new anchor key `scale_to: [w, h]` (a 0
 axis is ignored) gives the theme the live factor `$a[i].k = min(rect.w / w,
 rect.h / h)` (clamped 0.25..4) and scales the anchor's own `offset` by it;
 the analog cables multiply their sag, the plug radii and the plate paint by
-it (plug/cross-size terms use `min(k, 1.5)` so a 2x plate never makes a
-cartoon plug). Pin: `v383_cables_scale_with_track_height` (a real track
+it (plug/cross-size terms use the precomputed `$a[i].kc` = `min(k, 1.5)` so a
+2x plate never makes a cartoon plug — precomputed because the frame-budget
+pin prices every expression node). Pin: `v383_cables_scale_with_track_height` (a real track
 height sweep) + `v383_cable_sag_and_plug_scale_with_the_jack_plate`.
 
 **Labels (v383) — declutter rule.** The label text is composed at PAINT time
@@ -100,7 +101,10 @@ not fit wholly inside the mixer viewport. A dropped label leaves the bare
 cable (still readable by color + plug shape). Law 8, measured from the live
 tokens by `v383_cable_label_contrast_floor`: text on plate 14.18:1, text on
 panel 12.89:1 / window 12.02:1, outline vs panel 6.40 (sc) / 12.89 (route) / 9.32 (slot).
-Past `CABLE_DENSE_CAP` only the hot cables (and so their labels) draw.
+Past `CABLE_DENSE_CAP` only the hot cables draw, and their labels only while
+the hot set is <= 12 (`DENSE_LABEL_MAX_HOT`: more is the hairball the
+fallback removes); at most 24 labels are laid out per frame
+(`LABEL_ATTEMPT_CAP`, hot-first; the rest drop and are counted).
 
 **Where they paint / clip.** The cables ride the Foreground canvas layer
 clipped to the **mixer viewport** (the rect the strips / columns paint
