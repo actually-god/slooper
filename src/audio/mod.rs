@@ -4125,7 +4125,7 @@ fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
 /// (mid, mid) pair and the sidechain row `sc` (empty = no send routed).
 /// v48: ONE pass over the whole render span is the export-identity rule —
 /// the same chain the live bus runs continuously.
-/// v359 (REF-FIND t_af6231d4): SINGLE SOURCE for the export-leg tail every
+/// v361 (REF-FIND t_af6231d4): SINGLE SOURCE for the export-leg tail every
 /// offline bounce shares — one fresh full-chain pass over the span, then
 /// the pan-fold `out[k] += s * pdown` (v186/v253 routing laws: the chain
 /// runs on the folding path only, pan applies once on the master path).
@@ -4620,7 +4620,7 @@ pub(crate) fn pattern_curve_events(
 /// still dispatch (in order) but contribute no gap audio — and the loop
 /// always consumes them (old per-site forms could spin on such an event;
 /// unreachable for today's callers, which all pre-clamp).
-/// Live/audition callers prime via `prime_drive_script` (v359) before the
+/// Live/audition callers prime via `prime_drive_script` (v361) before the
 /// first event when staging matters (sampler asset sync). RT-safe: no alloc, no lock, no IO.
 fn drive_script_events(
     inst: &crate::synth::Instance,
@@ -4650,7 +4650,7 @@ fn drive_script_events(
     }
 }
 
-/// v359 (REF-FIND t_af6231d4): SINGLE SOURCE for the "prime, then drive"
+/// v361 (REF-FIND t_af6231d4): SINGLE SOURCE for the "prime, then drive"
 /// pair every scripted-instrument render leg shares (live MIDI pass, poly
 /// pass, per-track audition, default-slot audition). `prime` = the block
 /// carries events: a zero-length `process_into` BEFORE the first event
@@ -4673,7 +4673,7 @@ fn prime_drive_script(
     drive_script_events(inst, ev, p, out);
 }
 
-/// v359: scripted-instrument arm that ADDS its block into a shared track
+/// v361: scripted-instrument arm that ADDS its block into a shared track
 /// row (live MIDI pass + poly pass). `scratch` is the caller's reusable
 /// mono block — cleared + resized to `block_n` here (capacity persists, so
 /// no steady-state allocation). `row.len() >= block_n` (caller-seeded).
@@ -13828,14 +13828,14 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// v359 (REF-FIND t_af6231d4): `chain_fold_into` is the single export-leg
+    /// v361 (REF-FIND t_af6231d4): `chain_fold_into` is the single export-leg
     /// tail — chain pass, then `out[k] += s * pdown`, reporting contribution.
     /// Behavior: an empty chain is the identity pass, so the fold must equal
     /// `out + trk * pdown` exactly, accumulate onto prior content, tolerate
     /// `trk` shorter than `out` (selection/short rows), and report `false`
     /// for an empty row (the `any` accounting contract).
     #[test]
-    fn v359_chain_fold_into_folds_pan_and_reports_contribution() {
+    fn v361_chain_fold_into_folds_pan_and_reports_contribution() {
         let e = Engine::new();
         let sr = 48000u32;
         let chain = TrackFx {
@@ -13855,12 +13855,12 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert_eq!(out2, vec![0.25f32; 4]);
     }
 
-    /// v359 source pin: every scripted-instrument leg goes through the shared
+    /// v361 source pin: every scripted-instrument leg goes through the shared
     /// prime/drive helpers, and every export leg through `chain_fold_into`.
     /// Needles are concat-split so this pin's own text never matches itself;
     /// the helper definitions are the ONLY allowed raw sites.
     #[test]
-    fn v359_render_legs_use_shared_helpers() {
+    fn v361_render_legs_use_shared_helpers() {
         let src = include_str!("mod.rs").replace("\r\n", "\n");
         let prod = &src[..src.find(concat!("#[cfg(", "test)]\nmod tests {")).unwrap()];
         let active = |needle: &str| {
@@ -15359,8 +15359,10 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         );
         assert_eq!(
             src.matches(concat!("drive_", "script_events(inst")).count(),
-            5,
-            "all five MIDI drains must call the shared driver"
+            2,
+            "v361: the offline bounce + prime_drive_script (the single wrapper the \
+             four live/audition drains route through — v361_render_legs_use_shared_helpers \
+             pins those four call sites) are the only direct driver calls"
         );
         assert_eq!(
             src.matches(concat!("ev[i].0 == ", "raw")).count(),
