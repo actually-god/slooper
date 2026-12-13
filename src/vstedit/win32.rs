@@ -1042,8 +1042,7 @@ struct Shared {
     params: SharedPatch,
 }
 
-/// Teardown hand-off of the shadow's model parameter values.
-type SharedPatch = Arc<Mutex<Option<Vec<(u32, f32)>>>>;
+use super::SharedPatch;
 
 impl Shared {
     fn new() -> Self {
@@ -1097,18 +1096,7 @@ impl EditorWindow {
     /// v23: take the FULL harvest — state chunk plus the shadow's own
     /// parameter values at teardown.
     pub fn take_patch(&mut self) -> Option<crate::vsthost::VstPatch> {
-        let chunk = self.take_state()?;
-        let params = self
-            .params
-            .lock()
-            .ok()
-            .and_then(|mut p| p.take())
-            .unwrap_or_default();
-        Some(crate::vsthost::VstPatch {
-            chunk,
-            params,
-            program: None,
-        })
+        super::assemble_patch(&self.state, &self.params)
     }
 
     /// v22: non-destructive peek at the harvested chunk (see `take_state`).
@@ -1166,18 +1154,7 @@ impl EditorWindow {
     /// Retire the editor: ask the GUI thread to close it and wait (with a
     /// bound) for the `effEditClose` + window teardown to finish.
     pub fn close(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // v16: wake the pump thread immediately (same hand-off trick as
-        // the X twin — post a no-op job so the next tick comes early).
-        crate::vsthost::post(move || ());
-        for _ in 0..500 {
-            if self.closed.load(Ordering::SeqCst) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // Only reachable if the GUI thread is wedged inside plugin code.
-        eprintln!("[vstedit] {} close did not settle in 5 s", self.path);
+        super::close_handshake(&self.stop, &self.closed, &self.path);
     }
 }
 
@@ -1546,7 +1523,7 @@ impl Editor {
     /// X twin's decorate beat (there is no WM handshake to wait for on
     /// Win32, so this is purely cosmetic symmetry).
     unsafe fn decorate(&mut self) {
-        let t = utf16(&format!("slooper \u{2014} {}", self.title));
+        let t = utf16(&super::identity_title(&self.title));
         let _ = SetWindowTextW(self.win, PCWSTR(t.as_ptr()));
         // v85: front-on-open parity with the X twin's XRaiseWindow (see
         // its decorate note). HWND(0) insert-after = HWND_TOP; NOMOVE +
@@ -2136,7 +2113,7 @@ impl Editor3 {
     /// Name — only after the view proved itself (mirrors the X twin's
     /// decorate beat; no Win32 handshake depends on it).
     unsafe fn decorate(&mut self) {
-        let t = utf16(&format!("slooper \u{2014} {}", self.title));
+        let t = utf16(&super::identity_title(&self.title));
         let _ = SetWindowTextW(self.win, PCWSTR(t.as_ptr()));
         // v85: front-on-open parity (see the VST2 `decorate` note).
         let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -2174,28 +2151,11 @@ impl Editor3 {
         }
         match p.save_state() {
             Ok(bytes) => {
-                match p.get_parameters() {
-                    Ok(all) => {
-                        // v24: ride-along parameter snapshot — ONLY the
-                        // params this shadow actually saw move.
-                        let psnap: Vec<(u32, f32)> = all
-                            .into_iter()
-                            .filter(|x| edited.contains(&x.id))
-                            .map(|x| (x.id, x.value as f32))
-                            .collect();
-                        if let (Ok(mut cell), Ok(mut pcell)) =
-                            (shared.state.lock(), shared.params.lock())
-                        {
-                            *cell = Some(bytes);
-                            *pcell = Some(psnap);
-                        }
-                    }
-                    Err(_) => {
-                        if let Ok(mut cell) = shared.state.lock() {
-                            *cell = Some(bytes);
-                        }
-                    }
-                }
+                let all = p
+                    .get_parameters()
+                    .ok()
+                    .map(|v| v.into_iter().map(|x| (x.id, x.value)));
+                super::commit_harvest(&shared.state, &shared.params, bytes, all, edited);
             }
             Err(e) => {
                 if dbg {
@@ -2607,7 +2567,7 @@ impl EditorClap {
     }
 
     unsafe fn decorate(&mut self) {
-        let t = utf16(&format!("slooper \u{2014} {}", self.title));
+        let t = utf16(&super::identity_title(&self.title));
         let _ = SetWindowTextW(self.win, PCWSTR(t.as_ptr()));
         let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     }

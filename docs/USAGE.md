@@ -908,7 +908,7 @@ changes the file extension at save automatically.
 ## Keyboard shortcuts
 
 Defaults (every one rebindable in settings; keys are ignored while you type
-in **any** text box, and auto-repeat never re-fires):
+in **any** text box; auto-repeat never re-fires an action, except the arrow nudges, which repeat while held):
 
 | Key | Action |
 | --- | --- |
@@ -931,6 +931,8 @@ in **any** text box, and auto-repeat never re-fires):
 | `Ctrl+K` | command palette — one box for every window, layout, settings category and command |
 | `S` | split the selected clip(s) at the playhead (a rebindable slot row now — this is its default) |
 | `F9` | flip the mixer window between its strip and column layouts ([mixer layouts](#the-mixer-layouts-f9)) — the grid is never touched (fixed alias; the flip also has a rebindable binding row) |
+| `ArrowLeft` / `ArrowRight` | nudge the selection one snap unit earlier / later — selected grid clips (snap off = one sample), the focused piano roll's notes, or the automation curve's selected node while the pointer is over the canvas; **Shift** = one bar (a beat in the roll). Holding the key repeats; the group clamps together at the start (rebindable: *nudge …* rows under editing) |
+| `ArrowUp` / `ArrowDown` | piano roll: selected notes one semitone up / down (**Shift** = an octave; `PageUp`/`PageDown` still jump an octave); automation: the selected node's value 1 % of the range (**Shift** = 10 %); inert on the grid |
 
 While the **piano roll has focus**, `Ctrl + A/C/V` and `Delete` edit notes
 instead, and transport keys stay quiet until focus leaves the roll.
