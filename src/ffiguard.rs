@@ -93,6 +93,7 @@ mod tests {
     use super::*;
 
     #[cfg(not(windows))]
+    #[link(name = "slooper_ffiguard_test", kind = "static")]
     extern "C" {
         fn fg_raise_std(ctx: *mut std::ffi::c_void);
         fn fg_raise_other(ctx: *mut std::ffi::c_void);
