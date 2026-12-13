@@ -583,16 +583,16 @@ new asset:
   configuration. The lane's height is user geometry: drag the seam at its
   top edge (the resize handle) to give the velocity bars more — or less —
   room; the height persists with your settings.
-- **Velocity curve draw** — the roll's top row carries a **velocity: bars | curve**
-  selector (saved with your settings; hover names the other entry). In **curve**
-  mode, drag across the lane to draw ONE freehand curve (a gold polyline while
+- **Velocity curve draw** — the roll's top row carries a **vel curve**
+  toggle (lit = curve mode, unlit = bars; saved with your settings; hover names
+  the other entry). In **curve** mode, drag across the lane to draw ONE freehand curve (a gold polyline while
   you drag); on release every bar under the stroke snaps to it — each bar's
   value is the curve's height at the bar's horizontal **midpoint**
   (start + length/2), interpolated between your drawn samples, rounded and
   kept within 1–127. Bars outside the stroke's horizontal extent are left
   alone; with notes selected, only the selected notes are set. The whole
   stroke is **one undo step** (Ctrl+Z). Hold **Z** while dragging in the lane
-  to draw a curve without switching the selector (the crosshair cursor tells
+  to draw a curve without switching the toggle (the crosshair cursor tells
   you the lane is in curve mode). In **bars** mode the lane works exactly as
   before.
 - **Preview** routes through a picked **track** — its synth *and* its
