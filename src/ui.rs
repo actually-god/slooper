@@ -58478,6 +58478,7 @@ mod tests {
                 track_idx: None,
                 anchors: [None, None],
                 anchor_k: [1.0, 1.0],
+                anchor_kc: [1.0, 1.0],
                 anchor_track: None,
                 seam: Some(sv),
             };

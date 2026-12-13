@@ -2379,3 +2379,48 @@ fn v383_new_theme_keys_are_validated() {
     let r = ok(src);
     assert_eq!(r.overlay.expect("valid edge text").elements.len(), 1, "scale_to [w,0] + edge text resolve");
 }
+
+/// v383: the per-frame label work is CAPPED and accounted: 64 hot cables
+/// all want a label, at most `LABEL_ATTEMPT_CAP` (24) are even laid out,
+/// every cable's label is drawn-or-dropped (never silently lost), and the
+/// hot-first order means the survivors are the earliest-painted hot cables.
+#[test]
+fn v383_label_work_is_capped_and_accounted() {
+    use v383::*;
+    let mut rig = strip_rig(64, 400.0, 1.0);
+    for t in rig.tracks.iter_mut() {
+        t.flags |= VmTrack::F_SELECTED;
+    }
+    let edges: Vec<VmEdge> = (0..40)
+        .map(|k| VmEdge { src: k as u16, dst: (k + 1) as u16, kind: EDGE_KIND_ROUTE })
+        .collect();
+    let p = paint_edges(&rig, edges, &[], false);
+    assert_eq!(p.stats.labels_drawn + p.stats.labels_dropped, 40, "every label accounted for");
+    assert!(p.stats.labels_drawn <= 24, "at most the attempt cap is laid out: {}", p.stats.labels_drawn);
+    assert!(p.stats.labels_dropped >= 16, "the rest drop: {}", p.stats.labels_dropped);
+}
+
+/// v383: DENSE frames (past CABLE_DENSE_CAP) label only a small hot set —
+/// 3 hot cables among 40 edges keep their labels (the useful case: the
+/// selected track's wires), 40 hot cables get none (the hairball case) and
+/// every dropped label is accounted.
+#[test]
+fn v383_dense_frames_label_only_a_small_hot_set() {
+    use v383::*;
+    let mut rig = strip_rig(64, 400.0, 1.0);
+    let edges: Vec<VmEdge> = (0..40)
+        .map(|k| VmEdge { src: (k + 10) as u16, dst: (k + 11) as u16, kind: EDGE_KIND_ROUTE })
+        .collect();
+    // Track 12 selected: edges 11->12 and 12->13 are hot (and 10-11, 12... no: only those touching 12).
+    rig.tracks[12].flags |= VmTrack::F_SELECTED;
+    let p = paint_edges(&rig, edges.clone(), &[], false);
+    let hot = label_texts(&p);
+    assert_eq!(hot.len(), 2, "dense frame, small hot set: the hot cables keep their labels: {hot:?}");
+    for t in rig.tracks.iter_mut() {
+        t.flags |= VmTrack::F_SELECTED;
+    }
+    let p = paint_edges(&rig, edges, &[], false);
+    assert!(label_texts(&p).is_empty(), "dense frame, 40 hot cables: no labels (the hairball)");
+    assert_eq!(p.stats.labels_drawn, 0);
+    assert_eq!(p.stats.labels_dropped, 40, "every dropped label is accounted");
+}
