@@ -12,9 +12,16 @@
 > ([THEMING-DESIGN.md](../THEMING-DESIGN.md) § 11 + § 11.11/§ 11.12
 > amendments): look and decoration of EXISTING controls and surfaces. No
 > audio capability added or removed, no panel moved, no data palette
-> recolored (meters/spectrum/clip colors stay — THEMING.md "Not themable").
+> recolored (meters/spectrum/clip colors stay — THEMING.md "Not themable", which the
+> 2026-12-13 overhaul request amends for the MASTER OUT meter + spectrum only).
 > Patch cables (v358, ANALOG-2, card `user-feat-20261210-analog-theme-patch-wires`)
 > are documented in [§ Patch cables](#patch-cables-v358-analog-2) below.
+>
+> **Overhaul in progress (2026-12-13):** the table below describes the CURRENT
+> overlay-on-top look. The surface-by-surface audit of what is merely overlaid vs.
+> replaced vs. untouched (incl. the master spectrum), the target per surface and the
+> slice plan live in [analog-overhaul.md](analog-overhaul.md) — each slice rewrites
+> this table's "alternate path" column as it ships.
 
 ## The look, piece by piece (each → its alternate path)
 
