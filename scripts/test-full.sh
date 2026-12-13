@@ -15,7 +15,11 @@
 #  4. doctests
 #  5. clippy zero (native, --all-targets)
 #  6. gnullvm cross: cargo check --all-targets (Windows parity gate)
-#  7. CHANGELOG/lock/version drift check (--locked already; informational)
+#  7. version drift report      (informational — never fails the gate: Cargo.toml
+#                                version vs the newest local v* tag vs the
+#                                CHANGELOG top section; the lock half of the
+#                                promise is the --locked flag the cargo steps
+#                                above already carry)
 #
 # Read the VERDICT from the `test result:` lines in the summary table below
 # — the tail of a plugin-heavy log is sfizz leak-detector shutdown noise.
@@ -63,6 +67,32 @@ else
   NAMES+=(clippy-zero); STEPS+=("grep clippy-zero"); RCS+=(0); LOGS+=("$LOGDIR/clippy-native.log")
 fi
 run_step gnullvm-check 900 cargo check --target x86_64-pc-windows-gnullvm --all-targets --locked || fail=1
+
+# Step 7 — version drift report (informational; never touches $fail, never in
+# the verdict table). REL-3 (release-build.md §1.5) is what puts these three in
+# sync AT a tag: Cargo.toml version == tag (minus v) == CHANGELOG top section.
+# Between releases the normal state is Cargo.toml == newest tag with
+# [Unreleased] on top. Local git only — no network, no gh.
+echo
+echo "== version-drift (informational) =="
+ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+tag=$(git tag -l 'v[0-9]*' 2>/dev/null | sort -V | tail -1)
+top=$(grep -m1 '^## \[' CHANGELOG.md | sed -E 's/^## \[([^]]*)\].*/\1/')
+echo "   Cargo.toml=$ver  CHANGELOG-top=${top:-<none>}  newest-tag=${tag:-<none>}"
+if [ -z "$tag" ]; then
+  echo "   no local v* tags — tag leg skipped (a shallow clone has none)"
+elif [ "$top" != "Unreleased" ] && [ "$top" != "$ver" ]; then
+  echo "   DRIFT: CHANGELOG top (${top:-<missing>}) disagrees with Cargo.toml ($ver)"
+elif [ "$ver" = "${tag#v}" ]; then
+  echo "   at the last-release state ($ver == ${tag#v}); a new tag needs the"
+  echo "   REL-3 bump + CHANGELOG finalization first (release-build.md §1.5)"
+elif [ "$top" = "Unreleased" ]; then
+  echo "   DRIFT: Cargo.toml bumped to $ver but CHANGELOG top is still"
+  echo "   [Unreleased] — REL-3 finalization pending; a tag now ships it raw"
+else
+  echo "   REL-3 window: Cargo.toml ($ver) and CHANGELOG top agree; the"
+  echo "   v$ver tag is not on this tree yet (newest local: $tag)"
+fi
 
 echo
 echo "================= FULL SUITE SUMMARY ($(( $(date +%s) - t0 ))s) ================="
