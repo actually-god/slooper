@@ -267,6 +267,15 @@ multi-select (Ctrl/Shift+click) and the routing popups' Shift+click
 "turn a run on" carry their affordance in the hover text, not the cursor.
 Hosted plugin GUIs (VST3/CLAP editors) are outside this.
 
+**The wheel goes to the window under the cursor.** Where windows overlap,
+the wheel gesture acts on the TOPMOST surface at the pointer — never on a
+window stacked underneath: with a synth window over the piano roll, the
+wheel over the synth acts on the synth and the roll stays put, while the
+wheel over the roll's exposed part scrolls the roll. The same rule guards
+the main timeline (a floating window covering the pointer blocks its
+Ctrl/Shift+wheel gestures), and raising a window (clicking its title)
+hands the wheel over to it on the next frame.
+
 ## The asset rack
 
 A fresh install ships a **bundled TR-808 pack** — 24 one-shots sampled
@@ -583,6 +592,18 @@ new asset:
   configuration. The lane's height is user geometry: drag the seam at its
   top edge (the resize handle) to give the velocity bars more — or less —
   room; the height persists with your settings.
+- **Velocity curve draw** — the roll's top row carries a **vel curve**
+  toggle (lit = curve mode, unlit = bars; saved with your settings; hover names
+  the other entry). In **curve** mode, drag across the lane to draw ONE freehand curve (a gold polyline while
+  you drag); on release every bar under the stroke snaps to it — each bar's
+  value is the curve's height at the bar's horizontal **midpoint**
+  (start + length/2), interpolated between your drawn samples, rounded and
+  kept within 1–127. Bars outside the stroke's horizontal extent are left
+  alone; with notes selected, only the selected notes are set. The whole
+  stroke is **one undo step** (Ctrl+Z). Hold **Z** while dragging in the lane
+  to draw a curve without switching the toggle (the crosshair cursor tells
+  you the lane is in curve mode). In **bars** mode the lane works exactly as
+  before.
 - **Preview** routes through a picked **track** — its synth *and* its
   effects chain — and fires as soon as a new note lands. Hold the note
   (mouse down) for as long as you want: the preview is an independent

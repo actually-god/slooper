@@ -668,6 +668,11 @@ struct PianoRoll {
     /// (NbDraw): `(t, cents)` points in draw order, t normalized to the
     /// note body (spec docs/SAMPLER-PITCH.md § 4).
     nb_live: Vec<(f32, f32)>,
+    /// v382 (card t_5acd5b6c): the velocity-lane CURVE stroke in flight
+    /// (VelCurve): `(seconds, velocity 0..127 unrounded)` in draw order.
+    /// Stored in the time/value domain (not pixels) so a scroll or zoom
+    /// mid-stroke cannot detach it from the bars.
+    vel_live: Vec<(f64, f32)>,
     /// v105: curve snapshot at the grab of an Alt+Z magnitude warp
     /// (NbWarp) — the warp scales from these bases every frame, never
     /// compounds on itself.
@@ -745,6 +750,11 @@ enum RollGesture {
     BendCurve { idx: usize },
     /// v52 R6: drag a bar in the velocity lane (absolute from pointer y).
     VelDrag { idx: usize },
+    /// v382 (card t_5acd5b6c): freehand CURVE stroke across the velocity
+    /// lane (curve mode, or Z held in the lane). The in-flight polyline
+    /// rides `PianoRoll::vel_live`; release samples it at every affected
+    /// bar and commits all of them as ONE history entry.
+    VelCurve,
     /// v271 (t_e1e33b3c): drag the velocity-lane seam to resize the
     /// view window's height (the track-separator idiom). `h0`/`y0` =
     /// height + pointer y at grab; the lane grows with the signed delta
@@ -828,6 +838,60 @@ fn undo_combo(ctx: &egui::Context, keys: &[Option<egui::Key>; N_ACTIONS]) -> Opt
             _ => None,
         })
     })
+}
+
+/// v382 (card t_5acd5b6c): the curve's height (velocity, unrounded) at
+/// `sec`, linearly interpolated between the drawn samples. The stroke is
+/// read as a FUNCTION of time: samples are ordered by x first, so a
+/// right-to-left stroke or a wobble that doubles back reads the same as
+/// a left-to-right one. `None` outside the stroke's x-extent (or with
+/// fewer than two samples).
+fn vel_curve_at(pts: &[(f64, f32)], sec: f64) -> Option<f32> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut p: Vec<(f64, f32)> = pts.to_vec();
+    p.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (lo, hi) = (p[0].0, p[p.len() - 1].0);
+    if hi <= lo || sec < lo - 1e-9 || sec > hi + 1e-9 {
+        return None;
+    }
+    let i = p.partition_point(|q| q.0 < sec);
+    if i == 0 {
+        return Some(p[0].1);
+    }
+    let (a, b) = (p[i - 1], p[i.min(p.len() - 1)]);
+    if b.0 - a.0 <= 1e-12 {
+        return Some(b.1);
+    }
+    let f = ((sec - a.0) / (b.0 - a.0)).clamp(0.0, 1.0) as f32;
+    Some(a.1 + (b.1 - a.1) * f)
+}
+
+/// v382: commit a finished velocity-curve stroke. Every note whose bar
+/// MIDPOINT (start + len/2) lies inside the stroke's x-extent gets its
+/// velocity set to the curve's height there (rounded, clamped 1..=127 —
+/// the `vel_at_y` floor). With a selection only the selected notes are
+/// eligible. Returns how many notes were set.
+fn apply_vel_curve(
+    pat: &mut Pattern,
+    sel: &[usize],
+    pts: &[(f64, f32)],
+    sec_per_beat: f64,
+) -> usize {
+    let mut n_set = 0;
+    for (i, n) in pat.notes.iter_mut().enumerate() {
+        if !sel.is_empty() && !sel.contains(&i) {
+            continue;
+        }
+        let mid_tick = n.start as f64 + n.len.max(1) as f64 / 2.0;
+        let sec = mid_tick * sec_per_beat / PPQ as f64;
+        if let Some(v) = vel_curve_at(pts, sec) {
+            n.vel = (v.round() as i32).clamp(1, 127) as u8;
+            n_set += 1;
+        }
+    }
+    n_set
 }
 
 /// v377: roll-buffer twin of `App::history_observe` — the per-roll stack
@@ -2657,6 +2721,9 @@ pub struct App {
     /// v268 (t_91a42416): pitch-curve draw mode (Config mirror;
     /// 0 = continuous smart-fit multi-point, 1 = simple single segment).
     nb_draw_mode: u8,
+    /// v382 (card t_5acd5b6c): velocity-lane edit mode (Config mirror;
+    /// 0 = bars, 1 = curve).
+    vel_edit_mode: u8,
     /// v34 R1: automation manager snap selector (its own, persisted).
     auto_snap_on: bool,
     auto_snap_sub: usize,
@@ -3902,6 +3969,7 @@ impl App {
             // v271: raw storage — the frame read clamps to the lane bounds.
             vel_lane_h: cfg.vel_lane_h,
             nb_draw_mode: cfg.nb_draw_mode,
+            vel_edit_mode: cfg.vel_edit_mode,
             auto_snap_on: cfg.auto_snap_on,
             auto_snap_sub: sub_idx(cfg.auto_snap_sub),
             last_auto_asset: None,
@@ -9508,6 +9576,7 @@ impl App {
             // v271: exact user geometry survives reload (t_66272336 lesson).
             vel_lane_h: self.vel_lane_h,
             nb_draw_mode: self.nb_draw_mode,
+            vel_edit_mode: self.vel_edit_mode,
             dir_memo: self.dir_memo.clone(),
             vol_scale_v2: true,
             project_dir: self.project_dir.clone(),
@@ -9708,6 +9777,8 @@ impl App {
             "vel_lane_h" => self.vel_lane_h = cfg.vel_lane_h,
             // v268: pitch-curve draw mode (0 continuous / 1 simple).
             "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
+            // v382: velocity-lane edit mode (0 bars / 1 curve).
+            "vel_edit_mode" => self.vel_edit_mode = cfg.vel_edit_mode.min(1),
             "project_dir" => self.project_dir = cfg.project_dir.clone(),
             "dir_memo" => self.dir_memo = cfg.dir_memo.clone(),
             "rack_collapsed" => {
@@ -14496,7 +14567,7 @@ impl App {
                 idx,
                 true,
                 "Automation",
-                egui::Id::new("dynwin-auto"),
+                egui::Id::new(AUTO_WIN_ID),
                 // v44: explicit natural size (HEAD auto-expanded from
                 // content to ~685x459; a clipped body needs the defaults —
                 // 620 was too narrow and truncated the length DragValue).
@@ -16615,9 +16686,14 @@ impl App {
         // v305: bind the hover once — the zoom anchors below need the
         // same pointer reading the over_canvas gate used.
         let hover = ui.ctx().pointer_hover_pos();
-        let over_canvas = roll
-            .canvas_rect
-            .is_some_and(|r| hover.is_some_and(|p| r.contains(p)));
+        // v385: layer-aware — the roll claims the wheel only while IT is
+        // the topmost layer under the pointer: a window stacked on top
+        // of the roll wins the wheel wherever the cursor is over THAT
+        // window (the reported "roll under the synth selector" bug).
+        // Docked: the dock paints the body in the panel tree = egui's
+        // background layer.
+        let owner = dyn_wheel_layer(self, DynKind::Roll, egui::Id::new(ROLL_WIN_ID));
+        let over_canvas = roll.canvas_rect.is_some_and(|r| wheel_over(ui.ctx(), owner, r, hover));
         let mut wheel_dx = 0.0f32;
         let mut wheel_dy = 0.0f32;
         if over_canvas {
@@ -16851,7 +16927,7 @@ impl App {
                 idx,
                 true,
                 "\u{266b} Piano roll",
-                egui::Id::new("piano_roll_win"),
+                egui::Id::new(ROLL_WIN_ID),
                 // Fill the GUI: open near-fullscreen so composing gets room.
                 |w| {
                     w.default_pos(egui::pos2(36.0, 70.0)).default_size([
@@ -17079,7 +17155,13 @@ impl App {
                     let mut to_default = false;
                     egui::ComboBox::from_id_salt("roll_track_pick")
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .width(190.0)
+                        // v382: 190 -> 122 px pays for the new `vel curve`
+                        // toggle further along this row (the row WAS the
+                        // window-width setter: any added widget widened the
+                        // window and shifted every roll layout pin). The
+                        // popup rows stay full-width; only the collapsed
+                        // label ellipsizes.
+                        .width(122.0)
                         .selected_text(RichText::new(cur_label).small())
                         .show_ui(ui, |ui| {
                             if ui
@@ -17266,6 +17348,34 @@ impl App {
                                 "pitch-curve draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
                             } else {
                                 "pitch-curve draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
+                            };
+                        }
+                    }
+
+                    // v382 (card t_5acd5b6c): the velocity-lane EDIT-MODE
+                    // toggle — same top config row + selectable family as
+                    // the draw-mode pair above (law 3: flow layout, never a
+                    // canvas band, so it cannot overlap the lane at any
+                    // height). ONE widget, not a labelled pair: the toolbar
+                    // already fills the default window width, and a
+                    // 3-widget pair widened the window past the screen
+                    // (scrollbar off-screen, census pins red). Lit = curve;
+                    // the hover names the other entry. Persisted in Config
+                    // `vel_edit_mode`.
+                    {
+                        let active = self.vel_edit_mode == 1;
+                        let tip = if active {
+                            "velocity lane: CURVE mode \u{2014} drag across the lane to draw ONE freehand curve; on release every bar under the stroke snaps to it (each bar's top = the curve's height at the bar's horizontal MIDPOINT; only the selected notes when a selection exists). One undo step per stroke. Click to switch back to bars (drag one bar at a time)."
+                        } else {
+                            "velocity lane: BARS mode \u{2014} drag a bar to set its velocity. Click for curve mode (draw one freehand curve and every bar under it snaps to it); or hold Z while dragging in the lane."
+                        };
+                        if ui.selectable_label(active, "vel curve").on_hover_text(tip).clicked() {
+                            self.vel_edit_mode = u8::from(!active);
+                            self.save_config();
+                            self.status = if self.vel_edit_mode == 1 {
+                                "velocity lane: curve \u{b7} drag across the lane \u{b7} every bar under the stroke snaps to it".to_string()
+                            } else {
+                                "velocity lane: bars \u{b7} drag a bar to set its velocity".to_string()
                             };
                         }
                     }
@@ -18048,6 +18158,17 @@ impl App {
                 .round()
                 .max(1.0) as u8
         };
+        // v382: the UNROUNDED twin of `vel_at_y` (same geometry, same 1.0
+        // floor) — the curve stroke keeps sub-integer height so the
+        // interpolated samples round once, at commit.
+        let vel_f = |y: f32| {
+            (((vel_lane.max.y - VEL_PAD - y) / vel_travel).clamp(0.0, 1.0) * 127.0).max(1.0)
+        };
+        // v382: curve entry — the Config mode OR a bare Z held (Ctrl+Z is
+        // undo, v377; bare Z over a GRID note is the pitch curve, which
+        // never reaches this branch because the lane is below the grid).
+        let vel_curve_now = self.vel_edit_mode == 1
+            || ui.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command);
 
         // v=0 floor the bars stand on (== the fill rect's bottom:
         // the law's anchor, now visible).
@@ -18195,6 +18316,19 @@ impl App {
                         },
                     ),
                 );
+            }
+            // v382 (card t_5acd5b6c): the in-flight curve stroke — the
+            // selected-edge token (law 7: no new colour), drawn over the
+            // bars and under the baseline rail. Mapped through the lane's
+            // ONE geometry (`vel_bar_top`), so it sits exactly where the
+            // bar tops will land.
+            if matches!(roll.gesture, RollGesture::VelCurve) && roll.vel_live.len() >= 2 {
+                let pts: Vec<egui::Pos2> = roll
+                    .vel_live
+                    .iter()
+                    .map(|(sec, v)| egui::pos2(x_of(*sec), vel_bar_top(*v)))
+                    .collect();
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0, COL_VEL_EDGE_SEL)));
             }
             // Baseline rail — bars stand on a visible floor; drawn LAST
             // so it reads as the lane, never as part of a bar.
@@ -18417,6 +18551,9 @@ impl App {
             // (the track-separator idiom) — before the grid's own cursors.
             if in_vel_handle(hp) {
                 Some(egui::CursorIcon::ResizeVertical)
+            } else if in_vel(hp) && vel_curve_now {
+                // v382: curve mode reads on the pointer itself.
+                Some(egui::CursorIcon::Crosshair)
             } else if in_ruler(hp) || matches!(roll.gesture, RollGesture::Seek) {
                 // v296: the main ruler's pointing hand (click/drag to seek).
                 Some(egui::CursorIcon::PointingHand)
@@ -18717,6 +18854,16 @@ impl App {
                             roll.gesture = RollGesture::Marquee { from: pt, add: false };
                         }
                     }
+                } else if in_vel(pt) && vel_curve_now {
+                    // v382 (card t_5acd5b6c): curve mode (Config) or Z held
+                    // in the lane — the press starts ONE freehand stroke
+                    // anywhere in the lane (a miss is fine: the curve
+                    // reaches bars it never touched). Nothing mutates
+                    // until release, so the whole stroke is one history
+                    // entry.
+                    roll.gesture = RollGesture::VelCurve;
+                    roll.vel_live = vec![(sec_at(pt.x), vel_f(pt.y))];
+                    self.status = "velocity curve \u{b7} drag across the lane \u{b7} release to set every bar under it".into();
                 } else if in_vel(pt) {
                     if let Some(i) = vel_hit_at(&roll.pat.notes, pt) {
                         if !roll.sel_notes.contains(&i) {
@@ -19202,6 +19349,22 @@ impl App {
                             roll.changed = true;
                         }
                     }
+                    RollGesture::VelCurve => {
+                        // v382: sample the pointer in the time/value
+                        // domain; a same-x move only updates the last
+                        // sample's height (the NbDraw rule).
+                        let sec = sec_at(pt.x.clamp(grid_x0, rect.max.x - SB));
+                        let v = vel_f(pt.y);
+                        let live = &mut roll.vel_live;
+                        match live.last_mut() {
+                            Some(lp) if (sec - lp.0).abs() < 1e-6 => lp.1 = v,
+                            _ => live.push((sec, v)),
+                        }
+                        self.status = format!(
+                            "velocity curve \u{b7} {} \u{b7} release to set every bar under it",
+                            v.round() as u8
+                        );
+                    }
                     RollGesture::VelDrag { idx } => {
                         let v = vel_at_y(pt.y);
                         if roll.sel_notes.contains(&idx) {
@@ -19287,6 +19450,20 @@ impl App {
                     }
                     roll.sel_anchor = roll.sel_notes.first().copied();
                     self.status = format!("selected {} note(s) by box", roll.sel_notes.len());
+                } else if matches!(roll.gesture, RollGesture::VelCurve) {
+                    // v382: commit the stroke — every eligible bar's value
+                    // := the curve at its MIDPOINT, in ONE mutation (the
+                    // history observer commits one entry once the button
+                    // is up).
+                    let live = std::mem::take(&mut roll.vel_live);
+                    let sel = roll.sel_notes.clone();
+                    let n = apply_vel_curve(&mut roll.pat, &sel, &live, sec_per_beat);
+                    if n > 0 {
+                        roll.changed = true;
+                        self.status = format!("velocity curve: {n} note(s) set");
+                    } else {
+                        self.status = "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set".into();
+                    }
                 } else if let RollGesture::NbDraw { idx } = roll.gesture {
                     // v105 (pb-3): commit the freehand stroke. RDP-simplify
                     // (ε = 4 ¢, spec § 4), land-on-target sugar preserved
@@ -19593,7 +19770,7 @@ impl App {
                     let _ = p_changed(&rr, br0, &mut roll.row_h);
                     ui.label(
                         RichText::new(
-                            "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} ctrl/shift+drag = box select \u{b7} right-click = menu \u{b7} Shift+RMB = delete",
+                            "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} ctrl/shift+drag = box select \u{b7} right-click = menu \u{b7} Shift+RMB = delete \u{b7} Z+drag in the velocity lane = curve",
                         )
                         .weak()
                         .small(),
@@ -19919,6 +20096,7 @@ impl App {
                     edit_asset: edit,
                     sel_bend: None,
                     nb_live: Vec::new(),
+                    vel_live: Vec::new(),
             nb_base: Vec::new(),
             sel_nb_pt: None,
             nb_pts: Vec::new(),
@@ -26673,7 +26851,15 @@ impl App {
         // hover over a node, or HOLD one mid-drag, wheel = amount.
         // Checked FIRST — the window floats over the arranger.
         let edit_pts = std::mem::take(&mut self.auto_edit_pts);
-        if !edit_pts.is_empty() {
+        // v385: the bend fires only while the manager OWNS the wheel at
+        // the pointer — a window stacked on top of it (or the roll
+        // raised over it) wins the gesture instead.
+        let edit_owned = wheel_layer_owns(
+            ui.ctx(),
+            dyn_wheel_layer(self, DynKind::Auto, egui::Id::new(AUTO_WIN_ID)),
+            ui.ctx().pointer_hover_pos(),
+        );
+        if edit_owned && !edit_pts.is_empty() {
             if let Some(hp) = ui.ctx().pointer_hover_pos() {
                 let hit = if let Some(ed) = self.auto_edit.as_ref() {
                     let held = ed.drag;
@@ -26715,7 +26901,16 @@ impl App {
             }
         }
         let npoints = std::mem::take(&mut self.auto_node_pts);
-        if !npoints.is_empty() {
+        // v385: the node dots paint on the grid's automation lane — a
+        // BACKGROUND-layer surface: a floating window covering the
+        // pointer takes the wheel instead, so the bend must not fire
+        // through it.
+        let nodes_owned = wheel_layer_owns(
+            ui.ctx(),
+            egui::LayerId::background(),
+            ui.ctx().pointer_hover_pos(),
+        );
+        if nodes_owned && !npoints.is_empty() {
             let hp = ui.ctx().input(|i| i.pointer.hover_pos());
             if let Some(hp) = hp {
                 if let Some((asset, idx, _)) = npoints
@@ -26767,11 +26962,28 @@ impl App {
         // While the pointer sits over an open piano-roll canvas its
         // ctrl/alt-wheel gestures belong to the ROLL (time / row zoom) —
         // leave those events for `piano_roll_window`'s own router.
+        // v385: layer-aware, mirroring the roll router's own gate
+        // exactly — the carve-out may only yield to the roll while the
+        // roll IS the topmost layer under the pointer.
+        let roll_hover = ui.ctx().pointer_hover_pos();
         let over_roll = self
             .piano_roll
             .as_ref()
             .and_then(|r| r.canvas_rect)
-            .is_some_and(|r| ui.ctx().pointer_hover_pos().is_some_and(|p| r.contains(p)));
+            .is_some_and(|r| {
+                wheel_over(
+                    ui.ctx(),
+                    dyn_wheel_layer(self, DynKind::Roll, egui::Id::new(ROLL_WIN_ID)),
+                    r,
+                    roll_hover,
+                )
+            });
+        // v385: a floating window topmost at the pointer OWNS the wheel —
+        // the timeline must not zoom or pan through it (the reported
+        // "some subwindows always win" class, inverted: the main grid
+        // must not win either). Docked panel surfaces keep the wheel
+        // (background layer = not covered).
+        let covered = !wheel_uncovered(ui.ctx());
         ui.ctx().input_mut(|i| {
             i.events.retain(|e| match e {
                 egui::Event::PointerButton {
@@ -26796,14 +27008,17 @@ impl App {
                     modifiers,
                     ..
                 } => {
-                    if (modifiers.command || modifiers.ctrl) && !(over_roll && !modifiers.shift) {
+                    if (modifiers.command || modifiers.ctrl)
+                        && !(over_roll && !modifiers.shift)
+                        && !covered
+                    {
                         let s = match unit {
                             egui::MouseWheelUnit::Line => ZOOM_WHEEL_LINE,
                             _ => ZOOM_WHEEL_PX,
                         };
                         zoom_ln += (delta.y * s).clamp(-1.5, 1.5);
                         false
-                    } else if modifiers.shift && !over_mix {
+                    } else if modifiers.shift && !over_mix && !covered {
                         // Line-unit notches carry ~3 units per click; scale
                         // them so one notch pans a real chunk of the view
                         // (the old unscaled `delta * 2.0` moved ~6 px and
@@ -29732,6 +29947,74 @@ pub(crate) fn win_id_hints(app: &App) -> String {
     }
     v.join(" ")
 }
+/// v385 (card t_c3d6ff65): the piano roll's floating-window id — ONE
+/// home shared by its builder (the `dyn_window` call in `roll_pass`)
+/// and its wheel-ownership lookups (the roll's own router + the global
+/// pre-pass). Drift here = the gate checks a layer nobody paints on =
+/// the roll silently yields the wheel forever.
+const ROLL_WIN_ID: &str = "piano_roll_win";
+/// v385: the automation manager's floating-window id (same law).
+const AUTO_WIN_ID: &str = "dynwin-auto";
+
+/// v385: the wheel-ownership layer of a floating slooper window —
+/// egui gives every `Area`/`Window` an `Order::Middle` layer keyed by
+/// the builder's id (`Window::id`), so the layer is reconstructible
+/// from the SAME id the builder passes.
+fn float_wheel_layer(id: egui::Id) -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, id)
+}
+
+/// v385: the wheel-ownership layer of a dynamic window RIGHT NOW:
+/// floating = its window layer; docked = the dock paints the body
+/// inside the panel tree, i.e. on egui's background layer. An
+/// unregistered kind falls back to the floating layer (the window
+/// cannot paint at all then, so the gate simply yields).
+fn dyn_wheel_layer(app: &App, kind: DynKind, float_id: egui::Id) -> egui::LayerId {
+    match app.dyn_wins.iter().position(|w| w.kind == kind) {
+        Some(n) if is_docked(app, 4 + n) => egui::LayerId::background(),
+        _ => float_wheel_layer(float_id),
+    }
+}
+
+/// v385: does `owner` own the wheel at `hover`? THE single gate every
+/// custom wheel consumer must run before it consumes or zeroes wheel
+/// events: the topmost layer at the pointer must BE the owner. A
+/// floating window stacked on top of the owner wins the wheel wherever
+/// the cursor is over THAT window — the covered surface must neither
+/// consume nor zero the wheel (the reported "piano roll steals the
+/// wheel from a synth window stacked on top of it" class).
+///
+/// Deliberately NOT `Context::rect_contains_pointer`: that one keys on
+/// `interact_pos` (press-aware) while slooper's wheel gates have always
+/// read `hover_pos`, and the headless harness only ever reports plain
+/// hovers (the v240 measurement). Same layer semantics otherwise.
+fn wheel_layer_owns(ctx: &egui::Context, owner: egui::LayerId, hover: Option<egui::Pos2>) -> bool {
+    hover.is_some_and(|p| ctx.layer_id_at(p) == Some(owner))
+}
+
+/// [`wheel_layer_owns`] + the surface's own rect gate, in one call.
+fn wheel_over(
+    ctx: &egui::Context,
+    owner: egui::LayerId,
+    rect: egui::Rect,
+    hover: Option<egui::Pos2>,
+) -> bool {
+    hover.is_some_and(|p| rect.contains(p)) && wheel_layer_owns(ctx, owner, hover)
+}
+
+/// v385: no floating window is topmost at the pointer — the panel
+/// tree's own surfaces (main grid, docked panels) keep the wheel; a
+/// `Order::Middle` layer at the pointer = a floating window covering
+/// it takes the gesture instead. (egui registers the background layer
+/// as a full-viewport fallback area, so `layer_id_at` returns exactly
+/// that layer when no window covers the pointer.)
+fn wheel_uncovered(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.hover_pos()).is_none_or(|p| {
+        ctx.layer_id_at(p)
+            .is_none_or(|l| l.order != egui::Order::Middle)
+    })
+}
+
 fn is_docked(app: &App, idx: usize) -> bool {
     if idx < 4 {
         app.side_wins.dock[idx][0] == 1
@@ -51067,6 +51350,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let c = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("canvas");
         click_pt(&mut app, &ctx, egui::pos2(c.max.x - 5.0, c.min.y + 12.0));
+        eprintln!("DIAG canvas {c:?} note {:?} vel {:?} flat {:?}", galley_at(&mut app,&ctx,"Z+drag a note"), galley_at(&mut app,&ctx,"vel curve"), galley_at(&mut app,&ctx,"simple"));
         assert!(
             app.piano_roll.as_ref().unwrap().vscroll_px > 0.0,
             "vertical scrollbar click scrolls the pitch view"
@@ -53926,6 +54210,7 @@ mod tests {
             edit_asset: None,
             sel_bend: None,
             nb_live: Vec::new(),
+            vel_live: Vec::new(),
             nb_base: Vec::new(),
             sel_nb_pt: None,
             nb_pts: Vec::new(),
@@ -54197,6 +54482,7 @@ mod tests {
             edit_asset: Some(a3),
             sel_bend: None,
             nb_live: Vec::new(),
+            vel_live: Vec::new(),
             nb_base: Vec::new(),
             sel_nb_pt: None,
             nb_pts: Vec::new(),
@@ -60578,6 +60864,529 @@ mod tests {
         assert!(
             (app.auto_edit.as_ref().unwrap().nodes[1].c - before).abs() < 1e-6,
             "wheel off a node leaves curvature alone"
+        );
+    }
+
+    // ---- v385 (card t_c3d6ff65): the wheel follows the cursor's layer ----
+
+    /// A wheel event for the v385 pins (one Line notch up/down with the
+    /// given modifiers — the roll router and the pre-pass both read the
+    /// raw event list, exactly like the v264/v305 wheel pins).
+    fn v385_wheel(dy: f32, m: egui::Modifiers) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: m,
+        }
+    }
+
+    /// The roll + timeline state the wheel pins watch: row scroll, time
+    /// zoom, row zoom, the timeline's own zoom and pan.
+    fn v385_snap(app: &App) -> (f32, f32, f32, f32, f32) {
+        let r = app.piano_roll.as_ref().unwrap();
+        (
+            r.vscroll_px,
+            r.px_per_beat,
+            r.row_h,
+            app.px_per_sec,
+            app.hscroll,
+        )
+    }
+
+    /// v385 (card t_c3d6ff65) AC1: THE reported bug — a floating window
+    /// stacked on top of the piano roll (here the SYNTHS picker, the
+    /// "synth selector" of the report) used to lose the wheel to the
+    /// roll wherever the roll's canvas RECT contained the pointer, so
+    /// the roll moved and the window on top never saw the gesture. The
+    /// pin drives the real router through real frames: over the COVERED
+    /// region the roll and the timeline must stay put for plain, ctrl
+    /// and alt wheel; over the EXPOSED region the roll scrolls / zooms
+    /// exactly as before (the positive control proves the gesture
+    /// machinery itself works — the pin cannot pass vacuously).
+    #[test]
+    fn v385_wheel_follows_cursor_roll_under_synth_picker() {
+        let mut app = headless_app("v385rollunder");
+        let ctx = egui::Context::default();
+        v52_roll_rig(&mut app, &ctx);
+        // Empty pattern (the rig clears the notes): the wheel over the
+        // canvas can only SCROLL — a note under the pointer would trim
+        // velocity instead and blur the assertion.
+        app.piano_roll.as_mut().unwrap().vscroll_px = 100.0;
+        frame(&mut app, &ctx, vec![]);
+        let canvas = app
+            .piano_roll
+            .as_ref()
+            .unwrap()
+            .canvas_rect
+            .expect("roll canvas rect");
+        // The picker opens floating and is drawn AFTER the roll in the
+        // frame, so egui's layer stack puts it on top where they overlap.
+        app.synth_pick = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        let pidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Synths(0))
+            .map(|n| 4 + n)
+            .expect("picker slot registered");
+        // Park the picker deep inside the canvas (store + forced frame —
+        // the v305 geometry-writer pattern `undock_to` ends with).
+        let pr = [
+            canvas.min.x + canvas.width() * 0.15,
+            canvas.min.y + canvas.height() * 0.15,
+            canvas.width() * 0.30,
+            canvas.height() * 0.40,
+        ];
+        *win_rect_mut(&mut app, pidx) = pr;
+        app.request_float_rect(pidx, pr);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let picker = egui::Rect::from_min_size(
+            egui::pos2(win_rect(&app, pidx)[0], win_rect(&app, pidx)[1]),
+            egui::vec2(win_rect(&app, pidx)[2], win_rect(&app, pidx)[3]),
+        );
+        let covered = egui::pos2(picker.center().x, picker.center().y);
+        let exposed = egui::pos2(canvas.max.x - 90.0, canvas.max.y - 60.0);
+        // Geometry sanity: both points on the canvas, only the covered
+        // one under the picker window.
+        assert!(canvas.contains(covered) && canvas.contains(exposed), "pin geometry");
+        assert!(picker.contains(covered), "covered point under the picker");
+        assert!(!picker.contains(exposed), "exposed point clear of the picker");
+
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+        let alt = egui::Modifiers {
+            alt: true,
+            ..egui::Modifiers::NONE
+        };
+
+        // --- COVERED: the picker is the topmost layer — nothing moves ---
+        let s0 = v385_snap(&app);
+        for (dy, m, what) in [
+            (1.0, egui::Modifiers::NONE, "plain"),
+            (1.0, ctrl, "ctrl (time zoom)"),
+            (1.0, alt, "alt (row zoom)"),
+        ] {
+            frame(&mut app, &ctx, vec![moved(covered)]);
+            frame(&mut app, &ctx, vec![v385_wheel(dy, m)]);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(
+                v385_snap(&app),
+                s0,
+                "the {what} wheel over the COVERED region must not touch \
+                 the roll or the timeline (the picker on top owns it)"
+            );
+        }
+
+        // --- EXPOSED: the roll is the topmost layer — it acts ---
+        frame(&mut app, &ctx, vec![moved(exposed)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        let s1 = v385_snap(&app);
+        assert!(
+            s1.0 > s0.0,
+            "the plain wheel over the EXPOSED region scrolls the roll ({} -> {})",
+            s0.0,
+            s1.0
+        );
+        assert_eq!(s1.1, s0.1, "plain wheel does not zoom");
+        // ctrl+wheel: the roll's time zoom fires; the timeline does NOT.
+        frame(&mut app, &ctx, vec![moved(exposed)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, ctrl)]);
+        frame(&mut app, &ctx, vec![]);
+        let s2 = v385_snap(&app);
+        assert_ne!(
+            s2.1, s1.1,
+            "ctrl+wheel over the EXPOSED region zooms the roll's time axis"
+        );
+        assert_eq!(
+            s2.3, s1.3,
+            "the timeline must not zoom through the roll's canvas"
+        );
+        // alt+wheel: the roll's row zoom fires.
+        frame(&mut app, &ctx, vec![moved(exposed)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, alt)]);
+        frame(&mut app, &ctx, vec![]);
+        let s3 = v385_snap(&app);
+        assert_ne!(
+            s3.2, s2.2,
+            "alt+wheel over the EXPOSED region zooms the roll's rows"
+        );
+    }
+
+    /// v385 AC1 variant: the SAME contract with the roll DOCKED (the
+    /// v30-batch-2 default layout) — a docked panel body lives on
+    /// egui's background layer, so a floating window stacked on it must
+    /// win the wheel over its covered region; the exposed part of the
+    /// docked canvas keeps scrolling the roll.
+    #[test]
+    fn v385_wheel_docked_roll_yields_to_covering_window() {
+        let mut app = headless_app("v385dockedroll");
+        let ctx = egui::Context::default();
+        let _canvas = open_roll_headless(&mut app, &ctx);
+        let ridx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Roll)
+            .map(|n| 4 + n)
+            .expect("roll slot registered");
+        app.piano_roll.as_mut().unwrap().vscroll_px = 100.0;
+        // Dock the roll, then let the dock path paint its canvas.
+        dock_at(&mut app, ridx, 0, egui::pos2(60.0, 200.0));
+        for _ in 0..6 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(is_docked(&app, ridx), "roll docked");
+        let canvas = app
+            .piano_roll
+            .as_ref()
+            .unwrap()
+            .canvas_rect
+            .expect("docked roll canvas rect");
+        app.synth_pick = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        let pidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Synths(0))
+            .map(|n| 4 + n)
+            .expect("picker slot registered");
+        // Cover the LEFT part of the docked canvas (relative sizing —
+        // robust to whatever width the dock gives the panel).
+        let pr = [
+            canvas.min.x,
+            canvas.min.y,
+            canvas.width() * 0.45,
+            canvas.height(),
+        ];
+        *win_rect_mut(&mut app, pidx) = pr;
+        app.request_float_rect(pidx, pr);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let picker = egui::Rect::from_min_size(
+            egui::pos2(win_rect(&app, pidx)[0], win_rect(&app, pidx)[1]),
+            egui::vec2(win_rect(&app, pidx)[2], win_rect(&app, pidx)[3]),
+        );
+        let covered = egui::pos2(
+            (canvas.min.x + picker.min.x).max(canvas.min.x) + 20.0,
+            canvas.center().y,
+        );
+        let exposed = egui::pos2(canvas.max.x - 60.0, canvas.center().y);
+        assert!(canvas.contains(covered) && canvas.contains(exposed), "pin geometry");
+        assert!(picker.contains(covered), "covered point under the picker");
+        assert!(!picker.contains(exposed), "exposed point clear of the picker");
+
+        let s0 = v385_snap(&app);
+        frame(&mut app, &ctx, vec![moved(covered)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            v385_snap(&app),
+            s0,
+            "the docked roll must not eat the wheel under a floating window"
+        );
+        frame(&mut app, &ctx, vec![moved(exposed)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.piano_roll.as_ref().unwrap().vscroll_px > s0.0,
+            "the exposed part of the docked canvas still scrolls ({} -> {})",
+            s0.0,
+            app.piano_roll.as_ref().unwrap().vscroll_px
+        );
+    }
+
+    /// v385 AC2/AC3: "raising a window changes the owner on the next
+    /// frame" + the POSITIVE leg of the contract — the topmost window's
+    /// OWN wheel consumer fires. The automation manager (drawn after the
+    /// roll, so topmost over it) bends the node under the pointer; then
+    /// the roll is raised with a real title-bar click and the SAME wheel
+    /// over the SAME dot must no longer bend — the raised roll takes the
+    /// gesture at that pixel instead.
+    #[test]
+    fn v385_wheel_topmost_window_acts_over_roll() {
+        use crate::automation::Node;
+        let mut app = headless_app("v385bend");
+        let ctx = egui::Context::default();
+        v52_roll_rig(&mut app, &ctx);
+        app.piano_roll.as_mut().unwrap().vscroll_px = 100.0;
+        frame(&mut app, &ctx, vec![]);
+        let canvas = app
+            .piano_roll
+            .as_ref()
+            .unwrap()
+            .canvas_rect
+            .expect("roll canvas rect");
+        v26_manager_open(&mut app, &ctx);
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        app.auto_edit.as_mut().unwrap().nodes = vec![
+            Node { t: 0, v: 1.0, c: 0.0 },
+            Node { t: len / 2, v: 1.0, c: 0.0 },
+            Node { t: len, v: 1.0, c: 0.0 },
+        ];
+        let aidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Auto)
+            .map(|n| 4 + n)
+            .expect("auto slot registered");
+        // Park the manager deep inside the roll's canvas.
+        let ar = [
+            canvas.min.x + canvas.width() * 0.25,
+            canvas.min.y + canvas.height() * 0.20,
+            canvas.width() * 0.35,
+            canvas.height() * 0.45,
+        ];
+        *win_rect_mut(&mut app, aidx) = ar;
+        app.request_float_rect(aidx, ar);
+        v26_settle(&mut app, &ctx);
+        let node_pt = app
+            .auto_edit_pts
+            .iter()
+            .find(|(i, _)| *i == 1)
+            .map(|(_, p)| *p)
+            .expect("node 1's dot registered");
+        assert!(
+            canvas.contains(node_pt),
+            "the node dot must sit over the roll's canvas for the overlap"
+        );
+
+        // --- manager topmost: the wheel over its node BENDS (its own
+        // consumer fires — the positive leg) ---
+        frame(&mut app, &ctx, vec![moved(node_pt)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            (app.auto_edit.as_ref().unwrap().nodes[1].c - 0.1).abs() < 1e-6,
+            "the topmost manager bends its node (got {})",
+            app.auto_edit.as_ref().unwrap().nodes[1].c
+        );
+        assert!(
+            app.status.contains("bent (wheel)"),
+            "the bend echoes: {}",
+            app.status
+        );
+
+        // --- raise the roll with a real title-bar click (clear of the
+        // manager so the press lands on the roll's own layer) ---
+        let wr = win_rect(&app, {
+            let n = app
+                .dyn_wins
+                .iter()
+                .position(|w| w.kind == DynKind::Roll)
+                .expect("roll slot");
+            4 + n
+        });
+        let title = egui::pos2(wr[0] + 40.0, wr[1] + 10.0);
+        let mgr = egui::Rect::from_min_size(
+            egui::pos2(win_rect(&app, aidx)[0], win_rect(&app, aidx)[1]),
+            egui::vec2(win_rect(&app, aidx)[2], win_rect(&app, aidx)[3]),
+        );
+        assert!(!mgr.contains(title), "the title point must be clear of the manager");
+        click_pt(&mut app, &ctx, title);
+        frame(&mut app, &ctx, vec![]); // the raise lands at the END of that frame
+
+        // --- roll topmost: the same wheel over the same dot must NOT
+        // bend through it — the raised roll takes the gesture there ---
+        let c0 = app.auto_edit.as_ref().unwrap().nodes[1].c;
+        let v0 = app.piano_roll.as_ref().unwrap().vscroll_px;
+        frame(&mut app, &ctx, vec![moved(node_pt)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            (app.auto_edit.as_ref().unwrap().nodes[1].c - c0).abs() < 1e-6,
+            "a covered manager must not bend through the raised roll (got {})",
+            app.auto_edit.as_ref().unwrap().nodes[1].c
+        );
+        assert!(
+            app.piano_roll.as_ref().unwrap().vscroll_px != v0,
+            "the raised roll takes the wheel at that pixel ({} -> {})",
+            v0,
+            app.piano_roll.as_ref().unwrap().vscroll_px
+        );
+    }
+
+    /// v385 AC3: the MAIN GRID (the background layer) must not pan or
+    /// zoom while a floating window covers the pointer — and the SAME
+    /// gestures still work once the window is moved away (the positive
+    /// control; without it the pin could pass by never delivering a
+    /// wheel at all).
+    #[test]
+    fn v385_wheel_grid_keeps_its_wheel_unless_covered() {
+        let mut app = headless_app("v385gridcover");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let gp = app
+            .lane_rects
+            .first()
+            .map(|(_, r)| r.center())
+            .expect("a lane rect to stand on");
+        app.synth_pick = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        let pidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Synths(0))
+            .map(|n| 4 + n)
+            .expect("picker slot registered");
+        let pr = [gp.x - 160.0, gp.y - 110.0, 320.0, 220.0];
+        *win_rect_mut(&mut app, pidx) = pr;
+        app.request_float_rect(pidx, pr);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let covered = egui::pos2(
+            win_rect(&app, pidx)[0] + win_rect(&app, pidx)[2] / 2.0,
+            win_rect(&app, pidx)[1] + win_rect(&app, pidx)[3] / 2.0,
+        );
+        let shift = egui::Modifiers {
+            shift: true,
+            ..egui::Modifiers::NONE
+        };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+
+        // --- covered: the grid keeps its wheel (nothing happens) ---
+        let (z0, h0) = (app.px_per_sec, app.hscroll);
+        frame(&mut app, &ctx, vec![moved(covered)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, ctrl)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.px_per_sec, z0,
+            "the grid must not time-zoom through a floating window"
+        );
+        // dy = -1: the pan law clamps hscroll at 0, so a +1 notch could
+        // mask a stolen gesture behind the clamp.
+        frame(&mut app, &ctx, vec![moved(covered)]);
+        frame(&mut app, &ctx, vec![v385_wheel(-1.0, shift)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.hscroll, h0,
+            "the grid must not pan through a floating window"
+        );
+
+        // --- positive control: window moved away — same gestures work ---
+        let away = [1240.0f32, 720.0, 180.0, 110.0];
+        *win_rect_mut(&mut app, pidx) = away;
+        app.request_float_rect(pidx, away);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let z1 = app.px_per_sec;
+        frame(&mut app, &ctx, vec![moved(gp)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, ctrl)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_ne!(
+            app.px_per_sec, z1,
+            "uncovered, the ctrl+wheel zooms the timeline (control)"
+        );
+        let h1 = app.hscroll;
+        frame(&mut app, &ctx, vec![moved(gp)]);
+        frame(&mut app, &ctx, vec![v385_wheel(-1.0, shift)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_ne!(
+            app.hscroll, h1,
+            "uncovered, the shift+wheel pans the timeline (control)"
+        );
+    }
+
+    /// v385 AC: the wheel-ownership gate has ONE home and every custom
+    /// wheel consumer routes through it — a raw-rect wheel gate must not
+    /// come back (the card's class law: "a window that is not topmost
+    /// under the cursor must neither consume nor zero the wheel"). Every
+    /// needle is concat-split so this pin's OWN source — which lives in
+    /// the very file it scans — cannot satisfy an assertion vacuously
+    /// (the repo's source-pin trap, both polarities).
+    #[test]
+    fn v385_wheel_gate_single_home() {
+        let ui_src = include_str!("ui.rs");
+        let usage = include_str!("../docs/USAGE.md");
+        // THE one home: each helper is defined exactly once.
+        for (needle, n) in [
+            (concat!("fn float_wheel_layer", "("), 1),
+            (concat!("fn dyn_wheel_layer", "("), 1),
+            (concat!("fn wheel_layer_owns", "("), 1),
+            (concat!("fn wheel_over", "("), 1),
+            (concat!("fn wheel_uncovered", "("), 1),
+        ] {
+            assert_eq!(
+                ui_src.matches(needle).count(),
+                n,
+                "{needle} must have exactly {n} definition(s) — ONE home"
+            );
+        }
+        // The consumers route through it: the roll router AND the global
+        // pre-pass both ask the home for the roll's layer (2 sites); the
+        // manager bend asks for its own (1 site); the roll router's rect
+        // gate is the home's one-call form.
+        assert_eq!(
+            ui_src.matches(concat!("dyn_wheel_layer", "(self, DynKind::Roll")).count(),
+            2,
+            "the roll's layer is looked up at exactly the router + the pre-pass"
+        );
+        assert_eq!(
+            ui_src.matches(concat!("dyn_wheel_layer", "(self, DynKind::Auto")).count(),
+            1,
+            "the manager bend gate looks up its own layer"
+        );
+        assert!(
+            ui_src.contains(concat!("wheel_over", "(ui.ctx(), owner, r, hover)")),
+            "the roll router's canvas gate goes through the home"
+        );
+        // The timeline claims carry the covered test (ctrl zoom + shift
+        // pan — both legs of the pre-pass).
+        assert_eq!(
+            ui_src.matches(concat!("&& ", "!covered")).count(),
+            2,
+            "both timeline wheel claims test 'covered'"
+        );
+        // The old raw gates are RETIRED: neither wheel site may read a
+        // bare containment of the hover point any more. (Negative
+        // needles split across TWO literals: a single literal would sit
+        // in this pin's own source — the same file the scan reads — and
+        // the assertion would fail on the pin itself.)
+        assert!(
+            !ui_src.contains(concat!(
+                ".is_some_and(|r| hover.is_some_and(|p| ",
+                "r.contains(p)))"
+            )),
+            "the roll's raw-rect wheel gate is retired"
+        );
+        assert!(
+            !ui_src.contains(concat!(
+                "pointer_hover_pos().is_some_and(|p| ",
+                "r.contains(p))"
+            )),
+            "the pre-pass's raw over_roll gate is retired"
+        );
+        // The window ids have ONE home too: the literals live only in
+        // the consts, the builders reference the consts.
+        assert_eq!(
+            ui_src.matches("\"piano_roll_win\"").count(),
+            1,
+            "the roll window id literal exists only at its const"
+        );
+        assert_eq!(
+            ui_src.matches("\"dynwin-auto\"").count(),
+            1,
+            "the auto window id literal exists only at its const"
+        );
+        // USAGE states the rule (criterion 5).
+        assert!(
+            usage.contains(concat!(
+                "The wheel goes to the window ",
+                "under the cursor"
+            )),
+            "USAGE.md states the wheel-follows-cursor rule"
         );
     }
 
@@ -87984,6 +88793,7 @@ mod tests {
             edit_asset: None,
             sel_bend: None,
             nb_live: Vec::new(),
+            vel_live: Vec::new(),
             nb_base: Vec::new(),
             sel_nb_pt: None,
             nb_pts: Vec::new(),
@@ -112872,5 +113682,367 @@ mod tests {
         assert_eq!(n_clips(&app), 1);
         frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
         assert_eq!(n_clips(&app), 0, "clip Delete still works");
+    }
+
+    // ═══════ v382 (card t_5acd5b6c): velocity-lane CURVE-draw mode ═══════
+    // Requirements: ~/.hermes/cache/scratch/slooper-v382/REQUIREMENTS.md
+
+    /// Rig: roll with `n` notes, bar MIDPOINTS at grid_x0 + 80k + 20 (160
+    /// px/beat halved to 80 so six fit), lane at 240 px (0.54 vel/px so the
+    /// +-1 line tolerance is measurable). Returns (grid_x0, lane bottom y).
+    fn v382_rig(app: &mut App, ctx: &egui::Context, n: usize) -> (f32, f32) {
+        let c = v52_roll_rig(app, ctx);
+        app.vel_lane_h = 240.0;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.px_per_beat = 80.0;
+            for k in 0..n {
+                r.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note: 60 + k as u8,
+                    vel: 64,
+                    press: 0,
+                    start: 480 * k as u32,
+                    len: 240,
+                    bend: None,
+                });
+            }
+        }
+        frame(app, ctx, vec![]);
+        (c.min.x + 58.0, c.max.y - 10.0)
+    }
+
+    /// Velocity under lane-y `y` by the lane's ONE geometry (VEL_PAD 2,
+    /// travel = H - 4) — the pin's independent copy of `vel_f`.
+    fn v382_vel_at(bot: f32, y: f32) -> f32 {
+        ((bot - 2.0 - y) / (240.0 - 4.0)).clamp(0.0, 1.0) * 127.0
+    }
+
+    /// Press at the polyline's head, move through the rest, release.
+    fn v382_stroke(app: &mut App, ctx: &egui::Context, pts: &[egui::Pos2]) {
+        let p0 = pts[0];
+        frame(app, ctx, vec![moved(p0), btn(p0, egui::PointerButton::Primary, true)]);
+        for p in &pts[1..] {
+            frame(app, ctx, vec![moved(*p)]);
+        }
+        let last = *pts.last().unwrap();
+        frame(app, ctx, vec![moved(last), btn(last, egui::PointerButton::Primary, false)]);
+        frame(app, ctx, vec![]);
+    }
+
+    /// Center of the LAST painted galley whose text is EXACTLY `needle`
+    /// ("curve" substring-matches 'clear curve' and the hint line).
+    fn v382_exact(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Pos2> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let hit = out.shapes.iter().rev().find_map(|cs| match &cs.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                let l = t.galley.rect;
+                Some(t.pos + (l.center() - l.min))
+            }
+            _ => None,
+        });
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        hit
+    }
+
+    fn v382_vels(app: &App) -> Vec<u8> {
+        app.piano_roll.as_ref().unwrap().pat.notes.iter().map(|n| n.vel).collect()
+    }
+
+    #[test]
+    fn v382_curve_stroke_diagonal_sets_every_bar_to_the_line() {
+        let mut app = headless_app("v382diag");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        // Straight diagonal, left-bottom -> right-top, x 5..450 (every
+        // bar midpoint 20..420 inside), y bot-20 .. bot-200.
+        let (xa, ya, xb, yb) = (gx + 5.0, bot - 20.0, gx + 450.0, bot - 200.0);
+        let pts: Vec<egui::Pos2> = (0..=9)
+            .map(|i| {
+                let f = i as f32 / 9.0;
+                egui::pos2(xa + (xb - xa) * f, ya + (yb - ya) * f)
+            })
+            .collect();
+        v382_stroke(&mut app, &ctx, &pts);
+        let got = v382_vels(&app);
+        for (k, v) in got.iter().enumerate() {
+            let x = gx + 80.0 * k as f32 + 20.0;
+            let y = ya + (yb - ya) * (x - xa) / (xb - xa);
+            let want = v382_vel_at(bot, y);
+            assert!(
+                (*v as f32 - want).abs() <= 1.0,
+                "bar {k}: vel {v}, line says {want:.2} (status {})",
+                app.status
+            );
+        }
+        assert!(got[5] > got[0] + 40, "rising line: {got:?}");
+        assert!(app.status.contains("6 note(s) set"), "status echo: {}", app.status);
+    }
+
+    #[test]
+    fn v382_curve_stroke_non_monotonic_follows_the_wobble() {
+        let mut app = headless_app("v382wob");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        // Up to x+210, down to x+330, up again to x+450 — a W/M shape.
+        let knots = [(5.0f32, 30.0f32), (210.0, 190.0), (330.0, 40.0), (450.0, 150.0)];
+        let mut pts = vec![];
+        for w in knots.windows(2) {
+            for i in 0..6 {
+                let f = i as f32 / 6.0;
+                pts.push(egui::pos2(
+                    gx + w[0].0 + (w[1].0 - w[0].0) * f,
+                    bot - (w[0].1 + (w[1].1 - w[0].1) * f),
+                ));
+            }
+        }
+        pts.push(egui::pos2(gx + 450.0, bot - 150.0));
+        v382_stroke(&mut app, &ctx, &pts);
+        let got = v382_vels(&app);
+        for (k, v) in got.iter().enumerate() {
+            let x = 80.0 * k as f32 + 20.0;
+            let h = knots
+                .windows(2)
+                .find(|w| x >= w[0].0 && x <= w[1].0)
+                .map(|w| w[0].1 + (w[1].1 - w[0].1) * (x - w[0].0) / (w[1].0 - w[0].0))
+                .unwrap();
+            let want = v382_vel_at(bot, bot - h);
+            assert!((*v as f32 - want).abs() <= 1.5, "bar {k}: vel {v}, curve says {want:.2}");
+        }
+        // The peak bar (x 260 ~ near the 210 knot) beats both valley bars.
+        assert!(got[2] > got[4] + 30 && got[2] > got[0] + 30, "non-monotonic: {got:?}");
+    }
+
+    #[test]
+    fn v382_curve_stroke_only_touches_bars_inside_its_extent() {
+        let mut app = headless_app("v382ext");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        // x 150..290 covers midpoints 180 and 260 -> bars 2 and 3 only.
+        let y = bot - 200.0;
+        v382_stroke(
+            &mut app,
+            &ctx,
+            &[egui::pos2(gx + 150.0, y), egui::pos2(gx + 220.0, y), egui::pos2(gx + 290.0, y)],
+        );
+        let got = v382_vels(&app);
+        assert_eq!(&got[..2], &[64, 64], "left of the stroke untouched: {got:?}");
+        assert_eq!(&got[4..], &[64, 64], "right of the stroke untouched: {got:?}");
+        assert!(got[2] > 100 && got[3] > 100, "bars under it set: {got:?}");
+        assert!(app.status.contains("2 note(s) set"), "{}", app.status);
+        // Right-to-left reads the same as left-to-right.
+        let mut app2 = headless_app("v382rtl");
+        let ctx2 = egui::Context::default();
+        let (gx2, bot2) = v382_rig(&mut app2, &ctx2, 6);
+        app2.vel_edit_mode = 1;
+        let y2 = bot2 - 200.0;
+        v382_stroke(
+            &mut app2,
+            &ctx2,
+            &[egui::pos2(gx2 + 290.0, y2), egui::pos2(gx2 + 220.0, y2), egui::pos2(gx2 + 150.0, y2)],
+        );
+        assert_eq!(v382_vels(&app2), got, "stroke direction does not matter");
+    }
+
+    #[test]
+    fn v382_curve_stroke_honours_selection_and_clamps() {
+        let mut app = headless_app("v382sel");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        app.piano_roll.as_mut().unwrap().sel_notes = vec![1, 3];
+        // A stroke across the whole lane at the very top, then the very
+        // bottom: clamp to 127 / floor 1, never 0.
+        let top = bot - 239.0; // lane top row -> clamped to 127
+        v382_stroke(&mut app, &ctx, &[egui::pos2(gx + 5.0, top), egui::pos2(gx + 450.0, top)]);
+        let got = v382_vels(&app);
+        assert_eq!(got, vec![64, 127, 64, 127, 64, 64], "selected only, clamped 127");
+        // The lane's floor row gives vel 1, never 0.
+        let floor = bot - 2.0;
+        v382_stroke(&mut app, &ctx, &[egui::pos2(gx + 5.0, floor), egui::pos2(gx + 450.0, floor)]);
+        assert_eq!(v382_vels(&app), vec![64, 1, 64, 1, 64, 64], "floor is 1: {}", app.status);
+    }
+
+    #[test]
+    fn v382_curve_stroke_is_one_undo_step() {
+        let mut app = headless_app("v382undo");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        frame_keys(&mut app, &ctx, vec![]);
+        frame_keys(&mut app, &ctx, vec![]); // history base seeded
+        let before = v382_vels(&app);
+        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let pts: Vec<egui::Pos2> = (0..8)
+            .map(|i| egui::pos2(gx + 5.0 + 60.0 * i as f32, bot - 20.0 - 20.0 * i as f32))
+            .collect();
+        v382_stroke(&mut app, &ctx, &pts);
+        frame_keys(&mut app, &ctx, vec![]);
+        let after = v382_vels(&app);
+        assert_ne!(after, before, "the stroke changed velocities");
+        assert_eq!(
+            app.piano_roll.as_ref().unwrap().hist.undo_len(),
+            undo0 + 1,
+            "exactly ONE history entry for the whole stroke"
+        );
+        app.piano_roll.as_mut().unwrap().focused = true;
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(v382_vels(&app), before, "ONE Ctrl+Z restores every velocity: {}", app.status);
+        app.piano_roll.as_mut().unwrap().focused = true;
+        v377_combo(&mut app, &ctx, egui::Key::Z, true);
+        assert_eq!(v382_vels(&app), after, "Ctrl+Shift+Z redoes the stroke");
+    }
+
+    #[test]
+    fn v382_bars_mode_unchanged_and_z_held_is_a_momentary_curve() {
+        let mut app = headless_app("v382bars");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        assert_eq!(app.vel_edit_mode, 0, "default = bars");
+        // Bars mode: a press+drag on ONE bar sets only that bar.
+        let p = egui::pos2(gx + 80.0 * 2.0 + 20.0, bot - 120.0);
+        drag_pt(&mut app, &ctx, p, p + egui::vec2(0.0, -20.0));
+        frame(&mut app, &ctx, vec![]);
+        let v = v382_vels(&app);
+        assert_ne!(v[2], 64, "bar under the pointer moved: {v:?}");
+        assert!(v.iter().enumerate().all(|(i, x)| i == 2 || *x == 64), "bars mode = per-bar only: {v:?}");
+        // Z held (bars mode still configured): the same lane drag is a curve.
+        // (the bar drag selected note 2 — clear it so the stroke targets all)
+        app.piano_roll.as_mut().unwrap().sel_notes.clear();
+        let zdown = egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let y = bot - 200.0;
+        let (a, b) = (egui::pos2(gx + 5.0, y), egui::pos2(gx + 450.0, y));
+        frame(&mut app, &ctx, vec![zdown.clone(), moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        for i in 1..=8 {
+            frame(&mut app, &ctx, vec![moved(a + egui::vec2(55.0 * i as f32, 0.0))]);
+        }
+        frame(&mut app, &ctx, vec![moved(b)]);
+        frame(&mut app, &ctx, vec![moved(b), btn(b, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let v = v382_vels(&app);
+        assert!(v.iter().all(|x| *x > 100), "Z-held stroke set ALL bars: {v:?} ({})", app.status);
+        assert_eq!(app.vel_edit_mode, 0, "Z is momentary — the stored mode is untouched");
+    }
+
+    #[test]
+    fn v382_curve_stroke_paints_while_in_flight() {
+        let mut app = headless_app("v382paint");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1;
+        let a = egui::pos2(gx + 5.0, bot - 20.0);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        for i in 1..6 {
+            frame(&mut app, &ctx, vec![moved(a + egui::vec2(70.0 * i as f32, -25.0 * i as f32))]);
+        }
+        assert!(
+            matches!(app.piano_roll.as_ref().unwrap().gesture, RollGesture::VelCurve),
+            "stroke armed: {}",
+            app.status
+        );
+        assert!(app.piano_roll.as_ref().unwrap().vel_live.len() >= 5, "samples recorded");
+        // The polyline paints (a 2 px COL_VEL_EDGE_SEL Shape::Path).
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let painted = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::epaint::Shape::LineSegment { .. } => false,
+            egui::epaint::Shape::Path(l) => {
+                l.points.len() >= 5
+                    && l.stroke.width == 2.0
+                    && l.stroke.color == egui::epaint::ColorMode::Solid(COL_VEL_EDGE_SEL)
+            }
+            _ => false,
+        });
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        assert!(painted, "the in-flight curve paints as a visible polyline");
+        // Release commits and clears the in-flight buffer.
+        let e = a + egui::vec2(350.0, -125.0);
+        frame(&mut app, &ctx, vec![moved(e), btn(e, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.piano_roll.as_ref().unwrap().vel_live.is_empty(), "buffer cleared on commit");
+    }
+
+    #[test]
+    fn v382_mode_toggle_lives_in_top_row_persists_and_never_overlaps_lane() {
+        let mut app = headless_app("v382toggle");
+        let ctx = egui::Context::default();
+        let c = v52_roll_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let bot = c.max.y - 10.0;
+        for h in [12.0f32, 30.0, 60.0, 240.0] {
+            app.vel_lane_h = h;
+            frame(&mut app, &ctx, vec![]);
+            let lane_top = bot - h.clamp(VEL_LANE_MIN_H, VEL_LANE_MAX_H);
+            let lane = egui::Rect::from_min_max(egui::pos2(grid_x0, lane_top - TRACK_SEP_HIT), egui::pos2(c.max.x - 10.0, bot));
+            {
+                let r = v382_exact(&mut app, &ctx, "vel curve")
+                    .map(|p| egui::Rect::from_center_size(p, egui::vec2(6.0, 10.0)))
+                    .unwrap_or_else(|| panic!("vel curve painted at lane height {h}"));
+                assert!(r.max.y <= c.min.y + 0.5, "'vel curve' {r:?} sits in the TOP row (canvas top {})", c.min.y);
+                assert!(!r.intersects(lane), "'vel curve' overlaps the lane/seam at {h}");
+            }
+        }
+        app.vel_lane_h = 30.0;
+        frame(&mut app, &ctx, vec![]);
+        let cr = v382_exact(&mut app, &ctx, "vel curve").expect("curve toggle");
+        click_pt(&mut app, &ctx, cr);
+        assert_eq!(app.vel_edit_mode, 1, "click selects curve (status {})", app.status);
+        assert!(app.status.contains("velocity lane: curve"), "echo: {}", app.status);
+        let snap = app.config_snapshot();
+        assert_eq!(snap.vel_edit_mode, 1, "mode rides the Config snapshot");
+        let br = v382_exact(&mut app, &ctx, "vel curve").expect("toggle again");
+        click_pt(&mut app, &ctx, br);
+        assert_eq!(app.vel_edit_mode, 0, "toggle back (status {})", app.status);
+    }
+
+    #[test]
+    fn v382_vel_curve_at_math_and_config_default() {
+        let pts = [(0.0f64, 10.0f32), (1.0, 110.0), (2.0, 10.0)];
+        assert_eq!(vel_curve_at(&pts, 0.5), Some(60.0));
+        assert_eq!(vel_curve_at(&pts, 1.0), Some(110.0));
+        assert_eq!(vel_curve_at(&pts, 1.5), Some(60.0));
+        assert_eq!(vel_curve_at(&pts, 2.1), None, "outside the extent");
+        assert_eq!(vel_curve_at(&pts[..1], 0.0), None, "one sample is no curve");
+        let rev = [(2.0f64, 10.0f32), (1.0, 110.0), (0.0, 10.0)];
+        assert_eq!(vel_curve_at(&rev, 0.5), Some(60.0), "draw order does not matter");
+        let c: crate::config::Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.vel_edit_mode, 0, "old configs load bars");
+        let c2: crate::config::Config = serde_json::from_str(r#"{"vel_edit_mode":1}"#).unwrap();
+        assert_eq!(c2.vel_edit_mode, 1, "curve round-trips");
+    }
+
+    #[test]
+    fn v382_docs_hint_and_changelog_name_the_mode() {
+        let usage = include_str!("../docs/USAGE.md");
+        assert!(usage.contains("**vel curve**"), "USAGE roll section names the selector");
+        let log = include_str!("../CHANGELOG.md");
+        let unrel = &log[log.find("## [Unreleased]").unwrap()..];
+        let unrel = &unrel[..unrel[3..].find("\n## [").map(|i| i + 3).unwrap_or(unrel.len())];
+        assert!(unrel.contains("velocity") && unrel.contains("curve"), "CHANGELOG Unreleased entry");
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find(concat!("#[cfg(", "test)]\n", "mod tests")).unwrap_or(src.len())];
+        assert!(prod.contains(concat!("Z+drag in the velocity lane ", "= curve")), "roll hint string");
     }
 }

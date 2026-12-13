@@ -570,10 +570,21 @@ pass is paint-tier: it never requests a repaint (v251/v269 law).
 
 ## Not themable (v1)
 
-- **Data palettes** — clip/note/lane colors, grid, meters, spectrum, the clip
-  LED and the script-canvas fill. They encode meaning, not decoration, and stay
-  fixed exactly like the built-in light theme. Settings ▸ GUI says the same:
-  "the canvas and piano roll keep their fixed studio palette".
+- **Data palettes** — clip/note/lane colors, the arrangement grid and lane bed,
+  the clip LED and the script-canvas fill. They encode meaning, not decoration,
+  and stay fixed exactly like the built-in light theme. Settings ▸ GUI says the
+  same: "the canvas and piano roll keep their fixed studio palette".
+  **Amended 2026-12-13 (user request, verbatim: "some things don't even change
+  at all (like the master out spectrum analyzer)" — design card `t_45ba6e0c`,
+  [themes/analog-overhaul.md](themes/analog-overhaul.md) § 3.3):** the MASTER OUT
+  **meter bars and spectrum analyzer** are no longer in this list. A theme may
+  restyle their *tones* and housing — the equal-width bar geometry
+  (`SPEC_BAR_PITCH_PX`, law 2), the dB/frequency mapping and the 3:1 readability
+  floor stay engine-owned, and a level scale must stay readable without hue
+  (ramp stops strictly luminance-monotone). The seams (`data.*` tokens,
+  `skins.spectrum` / `skins.meter`) land in the analog-overhaul slices S6/S7; until
+  they ship the meter and spectrum behave exactly as before. Everything else in
+  this bullet stays fixed.
 - **Fonts** — only `text.scale` / `text.mono_scale` (0.9–1.05 ×).
 - **Layout** — panel arrangement, dock order and window templates are user
   data a theme must never own; `suggest.windows` covers "start with fewer
