@@ -88332,9 +88332,19 @@ mod tests {
                 frame_keys(
                     &mut app,
                     &ctx,
-                    vec![key_ev(egui::Key::X, egui::Modifiers::COMMAND)],
+                    vec![
+                        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                        key_ev(egui::Key::X, egui::Modifiers::COMMAND),
+                    ],
                 );
-                frame_keys(&mut app, &ctx, vec![key_up(egui::Key::X, egui::Modifiers::COMMAND)]);
+                frame_keys(
+                    &mut app,
+                    &ctx,
+                    vec![
+                        key_up(egui::Key::X, egui::Modifiers::COMMAND),
+                        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                    ],
+                );
             }
             let r = app.piano_roll.as_ref().unwrap();
             assert_eq!(r.pat.notes.len(), 1, "cut removed the 2 selected notes (event={via_event}): {}", app.status);
