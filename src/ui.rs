@@ -1186,6 +1186,8 @@ struct Clipboard {
 /// v291: what [`App::split_clips_at`] returns: `done` = (old id, right-half
 /// id) per clip really split, `remapped` = every input id on the post-insert
 /// table.
+/// v373: shared (index, name) list of the audio assets — the memoised picker snapshot.
+type AudioAssets = std::sync::Arc<Vec<(usize, String)>>;
 type SplitOutcome = (Vec<(ClipId, ClipId)>, Vec<ClipId>);
 
 /// An in-progress clip edge drag (trim/extend). `edge` 0 = left (moves the
@@ -2835,7 +2837,7 @@ pub struct App {
     /// v373: memoised audio-asset picker snapshot (smap_body +
     /// synth_sliders_body) keyed `(assets_gen + rack_files_gen, assets.len())`.
     assets_gen: u64,
-    audio_assets_memo: Option<(u64, usize, std::sync::Arc<Vec<(usize, String)>>)>,
+    audio_assets_memo: Option<(u64, usize, AudioAssets)>,
     /// v225: the `rack_files_gen` value baked into `rack_path_set`.
     rack_path_gen: u64,
     /// v225: cached union of all rack file paths — rack_body's pinned-assets
