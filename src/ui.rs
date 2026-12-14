@@ -2935,6 +2935,10 @@ pub struct App {
     loop_area: (u64, u64),
     /// Which area-handle is being dragged on the ruler (0 = start, 1 = end).
     drag_loop_handle: Option<u8>,
+    /// v411: the ONE global loop-record toggle (top bar). While on, every
+    /// REC start that records audio feeds `set_rec_loop(i, true)` — the
+    /// per-track `loop_rec` chip stays an additional per-track opt-in.
+    loop_rec_all: bool,
     metro_on: bool,
     metro_bpm: String,
     metro_num: String,
@@ -4222,6 +4226,7 @@ impl App {
             loop_mode: cfg.loop_mode.min(2),
             loop_area: (cfg.loop_area_start, cfg.loop_area_end),
             drag_loop_handle: None,
+            loop_rec_all: cfg.rec_loop_all,
             metro_on: false,
             metro_bpm: cfg.metro_bpm.to_string(),
             metro_num: cfg.metro_num.clamp(1, 16).to_string(),
@@ -9706,6 +9711,22 @@ impl App {
             .clamp(1, 16)
     }
 
+    /// v411: the ONE global loop-record toggle home (top-bar button + MCP
+    /// settings land here). Takes effect at the next REC start.
+    fn set_loop_rec_all(&mut self, on: bool) {
+        self.loop_rec_all = on;
+        self.status = if on {
+            if self.loop_tl {
+                "loop record: on \u{b7} every armed track commits one take per loop pass".into()
+            } else {
+                "loop record: on \u{b7} needs the LOOP button on to wrap into takes".into()
+            }
+        } else {
+            "loop record: off \u{b7} armed tracks record one continuous take".into()
+        };
+        self.save_config();
+    }
+
     /// v182 (TS-026): the ONE metronome toggle for BOTH entry points — the
     /// top-bar button and the M shortcut (v68 mix-page idiom: one status
     /// voice, and the strip is the single source of truth whichever way the
@@ -9928,6 +9949,7 @@ impl App {
             q_sub: SUBDIVISIONS[self.q_sub].0,
             snap_sub: SUBDIVISIONS[self.snap_sub].0,
             auto_quantize: self.auto_quantize,
+            rec_loop_all: self.loop_rec_all,
             loop_tl: self.loop_tl,
             loop_mode: self.loop_mode,
             loop_area_start: self.loop_area.0,
@@ -10130,6 +10152,7 @@ impl App {
             "auto_snap_sub" => self.auto_snap_sub = sub_idx(cfg.auto_snap_sub),
             "auto_quantize" => self.auto_quantize = cfg.auto_quantize,
             "loop_tl" => self.loop_tl = cfg.loop_tl,
+            "rec_loop_all" => self.loop_rec_all = cfg.rec_loop_all,
             "loop_mode" => self.loop_mode = cfg.loop_mode,
             "loop_area_start" => self.loop_area.0 = cfg.loop_area_start,
             "loop_area_end" => self.loop_area.1 = cfg.loop_area_end,
@@ -24379,15 +24402,18 @@ impl App {
         if src.preview && src.audio {
             self.status = format!("track {}: 'a' wins over 'p' — untick 'a' to preview", i + 1);
         }
-        if src.preview && !src.audio && !src.loop_rec {
+        // v411: the global top-bar toggle OR-s into the per-track tick, but only
+        // for tracks that record audio (a MIDI/auto-only arm stays untouched).
+        let want_loop = src.loop_rec || (self.loop_rec_all && src.audio);
+        if src.preview && !src.audio && !want_loop {
             self.backend.engine.set_rec_preview(i, true);
             self.toggle_record(i);
-        } else if src.audio || src.loop_rec {
+        } else if src.audio || want_loop {
             // v42 "l": a loop take IS an audio take + the loop flag; the
             // RT commits one take per pass while the timeline wraps.
-            self.backend.engine.set_rec_loop(i, src.loop_rec);
+            self.backend.engine.set_rec_loop(i, want_loop);
             self.toggle_record(i);
-            if src.loop_rec && !self.backend.engine.loop_tl() {
+            if want_loop && !self.backend.engine.loop_tl() {
                 self.status = format!("track {}: loop record needs the LOOP button on", i + 1);
             }
         }
@@ -28801,7 +28827,7 @@ const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
 const TOPBAR_FOLD_AVAIL: f32 = 1138.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
-const TOPBAR_TAIL_FULL: f32 = 850.0;
+const TOPBAR_TAIL_FULL: f32 = 920.0;
 const TOPBAR_TAIL_FOLD: f32 = 600.0;
 const TOPBAR_TAIL_COMPACT: f32 = 346.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
@@ -29084,6 +29110,13 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // the single source of truth whichever way it changed.
                     app.toggle_metro();
                 }
+                // v411: the ONE global loop-record toggle, right beside METRO
+                // (rides the same selectable-button family; at the fold tier
+                // it moves into the More… hub with the other grid-zone
+                // controls, so the fold/compact tail budgets stay frozen).
+                if !fold {
+                    loop_rec_button(ui, app);
+                }
                 if !fold {
                     grid_boxes(ui, app);
                 } else {
@@ -29322,7 +29355,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // survive focus (v47 trap).
                     if fold {
                         let mresp = ui.button("More\u{2026}").on_hover_text(format!(
-                            "folded controls: grid tempo / beats / REC group{} \
+                            "folded controls: grid tempo / beats / REC group / LOOP REC{} \
                              \u{b7} widen the window to show them inline",
                             if compact {
                                 ", Export / master out / drum machine"
@@ -29343,6 +29376,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 }
                                 rec_group_button(ui, app);
                                 ui.label(RichText::new(pos_label(app)).monospace());
+                                loop_rec_button(ui, app);
                                 grid_boxes(ui, app);
                             });
                     }
@@ -29359,6 +29393,28 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 });
             });
         });
+}
+
+/// v411: the global LOOP REC toggle (top bar). One button, one setter
+/// (`set_loop_rec_all`); lit while on. Hover names the contract.
+fn loop_rec_button(ui: &mut egui::Ui, app: &mut App) {
+    let btn = ui
+        .add_sized(
+            [58.0, 20.0],
+            egui::Button::selectable(
+                app.loop_rec_all,
+                RichText::new("LOOP REC").strong().small(),
+            ),
+        )
+        .on_hover_text(
+            "Loop record (all tracks): while on, every record-armed audio track \
+             commits one take per loop pass when you hit REC with the LOOP \
+             button on. Off: one continuous take.",
+        );
+    if btn.clicked() {
+        let on = !app.loop_rec_all;
+        app.set_loop_rec_all(on);
+    }
 }
 
 /// v182 (TS-026): the top bar's file row (Load / Save as) — ONE seam at the
@@ -64634,6 +64690,67 @@ mod tests {
         assert!(
             !app.backend.engine.rec_loop_armed(0),
             "STOP clears the loop"
+        );
+    }
+
+    /// v411: the ONE global LOOP REC toggle (top bar, beside METRO). The
+    /// click drives the real button; REC on every armed audio track then
+    /// feeds `set_rec_loop(i, true)` without any per-track tick; a MIDI-only
+    /// track is untouched; hover + status echo + config persistence hold.
+    #[test]
+    fn v411_global_loop_rec_toggle() {
+        let mut app = headless_app("v411glr");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        app.backend.engine.set_loop_tl(true);
+        let src = |audio: bool, midi: bool| RecSrc {
+            audio,
+            preview: false,
+            loop_rec: false,
+            midi,
+            auto: false,
+        };
+        app.rec_src[0] = src(true, false);
+        app.rec_src[1] = src(true, false);
+        app.rec_src[2] = src(false, true);
+        assert!(!app.loop_rec_all, "default off");
+        let p = label_center(&mut app, &ctx, "LOOP REC").expect("LOOP REC painted");
+        click_pt(&mut app, &ctx, p);
+        assert!(app.loop_rec_all, "click turns the global toggle on");
+        assert!(
+            app.status.contains("loop record: on"),
+            "echo through the strip: {:?}",
+            app.status
+        );
+        assert!(
+            app.config_snapshot().rec_loop_all,
+            "persisted in the config snapshot"
+        );
+        app.toggle_record_all(0);
+        app.toggle_record_all(1);
+        app.toggle_record_all(2);
+        assert!(app.backend.engine.rec_loop_armed(0), "armed track 0 loops");
+        assert!(app.backend.engine.rec_loop_armed(1), "armed track 1 loops");
+        assert!(
+            !app.backend.engine.rec_loop_armed(2),
+            "MIDI-only arm stays out of loop mode"
+        );
+        assert!(
+            !app.rec_src[0].loop_rec && !app.rec_src[1].loop_rec,
+            "per-track ticks are not rewritten by the global toggle"
+        );
+        // (null engine never reaches TR_REC, so clear the flags directly.)
+        app.backend.engine.set_rec_loop(0, false);
+        app.backend.engine.set_rec_loop(1, false);
+        let p = label_center(&mut app, &ctx, "LOOP REC").expect("LOOP REC painted");
+        click_pt(&mut app, &ctx, p);
+        assert!(!app.loop_rec_all, "second click turns it off");
+        assert!(app.status.contains("loop record: off"), "{:?}", app.status);
+        app.toggle_record_all(0);
+        assert!(
+            !app.backend.engine.rec_loop_armed(0),
+            "off: one continuous take"
         );
     }
 
