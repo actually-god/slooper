@@ -572,7 +572,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOPBAR_STATUS_MIN_W: f32 = 96.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOPBAR_TAIL_COMPACT: f32 = 346.0;", 1), // v182 ts-026: topbar fold-tier single home
     ("ui.rs", "const TOPBAR_TAIL_FOLD: f32 = 600.0;", 1), // v182 ts-026: topbar fold-tier single home
-    ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 920.0;", 1), // v182 ts-026: topbar fold-tier single home; v411: 850->920 = +the 58px LOOP REC button + gap in the full-tier row
+    ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 972.0;", 1), // v182 ts-026: topbar fold-tier single home; v411: 850->920 = +the 58px LOOP REC button + gap in the full-tier row; v424: 920->972 = +the '+ time' add-time-section button + gap
     ("ui.rs", "const TOPBAR_TITLE_H: f32 = 25.75;", 1), // v182 ts-026: topbar title block home (probe-measured)
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("claphost.rs", "const OUT_RING: usize = 256;", 1), // non-UI file claphost.rs: ABI/plumbing const
