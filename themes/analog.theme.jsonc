@@ -7,7 +7,9 @@
 //   - warm charcoal panels with an amber accent (chrome tokens below);
 //   - fader grooves + caps on every level control (mix-page vol/gain/pan,
 //     dock-strip vol/gain/pan, master fader) via `skins.fader`;
-//   - knob faces on the fx-chain param rows via `skins.knob`;
+//   - knob faces on every fx param row (stock + hosted, via the shared
+//     `fxgui::param_row` seam) and the script-FX knobs, via `skins.knob`
+//     + `chrome.knob_*` (v396);
 //   - mute/solo as hardware switch plates (`skins.toggle`), REC/STOP as a
 //     hardware lamp (`skins.led`) — both state-driven off the seam's OWN
 //     state, and the base labels ("on"↔"mute", "REC"↔"STOP", "solo")
@@ -106,6 +108,13 @@
     "muted": "=ensure_contrast(#b0a48e, $bg, 3.0)",
     "caption": "=ensure_contrast(#a2967f, $bg, 3.0)",
     "readout": "=ensure_contrast($fg, $bg, 3.0)",
+    // v396 (S5): the script-FX `tr_knob` face in the console palette (no
+    // engine change; decorative faces — exempt from the floor like the sep
+    // family; the needle reads `accent`, already 8.36:1).
+    "knob_fill": "#16120e",
+    "knob_fill_hover": "#201c17",
+    "knob_ring": "#4c4133",
+    "knob_ring_hover": "#8a7d68",
     "danger": "=ensure_contrast(#e0938c, $bg, 3.0)",
     "destroy": "=ensure_contrast(#e8a49d, $bg, 3.0)",
     "warn": "=ensure_contrast(#d3b877, $bg, 3.0)",
@@ -178,11 +187,27 @@
       "chrome": { "fill": "#16120e", "stroke": "#4c4133", "stroke_width": 1.0, "radius": 2.0 },
       "indicator": "cap"
     },
-    // The knob family (fx-chain param rows): a dark face, the pointer at
-    // angle(value) — the 270° console sweep the engine paints.
+    // The knob family (v396, ANALOG-S5): drawn through the ONE shared knob
+    // seam in `fxgui::param_row` (+ the script `tr_slider`), at a SQUARE
+    // zone at the left of the row's slider rect — a dark face, a 270° ring
+    // (the console sweep: gap at the bottom) and the pointer in the accent. `replace` removes the slider's own rail/handle: the
+    // row reads knob + a thin track + the value box. Ring #4c4133 is the
+    // decorative groove tone (exempt, like the sep family); the pointer (the accent #d9a45f) is 8.36:1 on the face #16120e (law 8);
+    // the hover ring #8a7d68 is 4.63:1.
     "knob": {
-      "chrome": { "fill": "#16120e", "stroke": "#4c4133", "stroke_width": 1.0, "radius": 6.0 },
-      "indicator": "pointer"
+      "chrome": {
+        "fill": "=sel($hover, #201c17, #16120e)",
+        "stroke": "#4c4133",
+        "stroke_width": 1.0,
+        "radius": 16.0
+      },
+      "paint": [
+        { "kind": "arc", "cx": "=$rect.x + $rect.w / 2.0", "cy": "=$rect.y + $rect.h / 2.0",
+          "r": "=$rect.w / 2.0 - 2.0", "a0": 135.0, "a1": 405.0, "width": 1.5,
+          "color": "=sel($hover, #8a7d68, #4c4133)" }
+      ],
+      "indicator": "pointer",
+      "replace": true
     },
     // Hardware switch plates. The seam answers ONLY the control's own
     // state (the call sites zero what the control does not own), so the
