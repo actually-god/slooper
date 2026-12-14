@@ -28,13 +28,13 @@ struct St {
     tone_cache: f64,
     ct: f64,
     cp: f64,
-    // v492: the ~35 Hz DC-block pole depends only on the sample rate —
+    // v502: the ~35 Hz DC-block pole depends only on the sample rate —
     // computed once here instead of one exp() per sample.
     c_dc: f64,
 }
 
 /// One-pole lowpass coefficient for a TRUE cutoff frequency (exp(-2πfc/sr)):
-/// the shared `dsp::one_pole_hz` law (v492: the local copy's clamp(-30, 0)
+/// the shared `dsp::one_pole_hz` law (v502: the local copy's clamp(-30, 0)
 /// was inert — every call site keeps fc/sr <= 0.45, exponent >= -2.83).
 fn one_c(fc: f64, sr: f64) -> f64 {
     dsp::one_pole_hz(fc, sr)

@@ -390,7 +390,7 @@ extern "C" fn destroy(state: *mut core::ffi::c_void) {
 
 #[inline]
 fn one_c(fc_hz: f64, sr: f64) -> f64 {
-    // one-pole lowpass coefficient (v492: shared dsp law; the 20 Hz floor
+    // one-pole lowpass coefficient (v502: shared dsp law; the 20 Hz floor
     // stays here — it is this script's voice, not math)
     dsp::one_pole_hz(fc_hz.max(20.0), sr)
 }
