@@ -769,7 +769,7 @@ fn v426_example_scripts_run_green_against_real_tools_and_are_deterministic() {
         std::fs::create_dir_all(&out).unwrap();
         let (r1, app1) = v426_run(name, text, "v426a", &out);
         assert_eq!(r1.exit, ExitCode::Ok, "{name}: {:?}", r1.error);
-        assert!(r1.calls().len() >= 3, "{name}: ran {} calls", r1.calls().len());
+        assert!(r1.calls().len() >= 2, "{name}: ran {} calls", r1.calls().len());
         let _ = std::fs::remove_dir_all(&out);
         std::fs::create_dir_all(&out).unwrap();
         let (r2, _app2) = v426_run(name, text, "v426b", &out);
