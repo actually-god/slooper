@@ -599,8 +599,10 @@ echo are untouched; a skin without `replace` (or no skin) runs the widget
 with no scope at all — byte-identical to before. `replace` needs something
 to draw (a chrome, a `paint` list or an indicator), else the skin is
 rejected. Bound sites: the fader slider sites (strip/column/master), the
-strip + column mute/solo buttons, the REC lamp; the knob row joins with the
-FX param-row seam (S5). The bundled `analog` theme has used `replace` + `paint`
+strip + column mute/solo buttons, the REC lamp, and (v396, S5) the FX param
+rows — the knob skin's `$rect.*` is the square knob zone at the left end of the
+row's slider rect, and `replace` strips only the slider's rail/handle (the value
+box + label stay). The bundled `analog` theme has used `replace` + `paint`
 on `fader`, `toggle` and `led` since v398 (its `ticks` overlay is gone — the
 printed scale lives in the fader skin). Orientation recipe: the language has no
 comparison operator, so ONE `paint` list serves a vertical and a horizontal
@@ -611,7 +613,7 @@ same formula sits under the cap at unity.
 
 Seam homes (v338 completes the design § 11.4 list): **fader** = the
 mix-page vol/gain/pan faders + the dock-strip vol/gain/pan sliders + the
-master fader; **knob** = the fx-chain param rows; **toggle** = the strip +
+master fader; **knob** = every slider param row through the shared `fxgui::param_row` (stock FX editor, hosted PARAMETERS window, script `tr_slider`); **toggle** = the strip +
 column mute/solo buttons; **led** = the strip + column REC/STOP lamp. A
 toggle/led seam answers ONLY its own control's state (`$mute` on the mute
 switch, `$solo` on the solo switch, `$rec` on the REC lamp — the others

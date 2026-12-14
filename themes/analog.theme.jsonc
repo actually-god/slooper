@@ -14,7 +14,9 @@
 //     (hover / press lighten it); mute/solo are lever switches (bat UP at
 //     rest, DOWN engaged + a lit legend underline); REC is a lamp with a
 //     bezel ring, lens specular and a glow ring only while armed;
-//   - knob faces on the fx-chain param rows via `skins.knob`;
+//   - knob faces on every fx param row (stock + hosted, via the shared
+//     `fxgui::param_row` seam) and the script-FX knobs, via `skins.knob`
+//     + `chrome.knob_*` (v396);
 //   - mute/solo plates (`skins.toggle`) and the REC/STOP lamp (`skins.led`)
 //     are state-driven off the seam's OWN state, and the base labels ("on"↔"mute", "REC"↔"STOP", "solo")
 //     re-paint over the plates, so state stays readable without color
@@ -119,6 +121,13 @@
     "muted": "=ensure_contrast(#b0a48e, $bg, 3.0)",
     "caption": "=ensure_contrast(#a2967f, $bg, 3.0)",
     "readout": "=ensure_contrast($fg, $bg, 3.0)",
+    // v396 (S5): the script-FX `tr_knob` face in the console palette (no
+    // engine change; decorative faces — exempt from the floor like the sep
+    // family; the needle reads `accent`, already 8.36:1).
+    "knob_fill": "#16120e",
+    "knob_fill_hover": "#201c17",
+    "knob_ring": "#4c4133",
+    "knob_ring_hover": "#8a7d68",
     "danger": "=ensure_contrast(#e0938c, $bg, 3.0)",
     "destroy": "=ensure_contrast(#e8a49d, $bg, 3.0)",
     "warn": "=ensure_contrast(#d3b877, $bg, 3.0)",
@@ -230,11 +239,27 @@
                   "w": "=clamp($rect.h - $rect.w, 0.0, 1.0) * (0.62 * min($rect.w, $rect.h) - 2.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 1.5", "h": "=clamp($rect.h - $rect.w, 0.0, 1.0) * 1.5 + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (0.62 * min($rect.w, $rect.h) - 2.0)", "fill": "#16120e" }
       ]
     },
-    // The knob family (fx-chain param rows) keeps its S1 cover recipe until
-    // the S5 slice moves the seam into the shared param row.
+    // The knob family (v396, ANALOG-S5): drawn through the ONE shared knob
+    // seam in `fxgui::param_row` (+ the script `tr_slider`), at a SQUARE
+    // zone at the left of the row's slider rect — a dark face, a 270° ring
+    // (the console sweep: gap at the bottom) and the pointer in the accent. `replace` removes the slider's own rail/handle: the
+    // row reads knob + a thin track + the value box. Ring #4c4133 is the
+    // decorative groove tone (exempt, like the sep family); the pointer (the accent #d9a45f) is 8.36:1 on the face #16120e (law 8);
+    // the hover ring #8a7d68 is 4.63:1.
     "knob": {
-      "chrome": { "fill": "#16120e", "stroke": "#4c4133", "stroke_width": 1.0, "radius": 6.0 },
-      "indicator": "pointer"
+      "chrome": {
+        "fill": "=sel($hover, #201c17, #16120e)",
+        "stroke": "#4c4133",
+        "stroke_width": 1.0,
+        "radius": 16.0
+      },
+      "paint": [
+        { "kind": "arc", "cx": "=$rect.x + $rect.w / 2.0", "cy": "=$rect.y + $rect.h / 2.0",
+          "r": "=$rect.w / 2.0 - 2.0", "a0": 135.0, "a1": 405.0, "width": 1.5,
+          "color": "=sel($hover, #8a7d68, #4c4133)" }
+      ],
+      "indicator": "pointer",
+      "replace": true
     },
     // Mute / solo switch plates with a LEVER: a slot in the left gutter and a
     // bat that sits UP at rest and DOWN while engaged (mute / solo — the seam

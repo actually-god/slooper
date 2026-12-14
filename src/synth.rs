@@ -2644,6 +2644,270 @@ mod tests {
         assert!(p0 > 25.0 * p1, "under all layers -> lowest only: {p0} {p1}");
     }
 
+    // ---- v396 (card t_377c8451): the EDO sampler contract ----
+    //
+    // User report 2026-12-14: the sampler "doesn't play nicely with non-12
+    // EDO at all, and plays incorrect pitches, samples, or both." These pins
+    // pin the contract at 24- and 19-EDO through the REAL bundled script:
+    //   * the ROOT key sounds its own sample natively (rate 1.0, any EDO);
+    //   * one EDO octave (N steps) closes at exactly +12 st (2x);
+    //   * a one-step offset fans by 12/N semitones — the 12-EDO answer is
+    //     an OFF frequency the pin rejects;
+    //   * zone law is the 12-EDO law: nearest root wins, the exact midpoint
+    //     plays the LOWER sample (affine-invariant: the physical midpoint
+    //     IS the pitch midpoint under any EDO).
+    // 12-EDO bit-identity stays owned by v164_tune_n12_bitexact + the
+    // v51/v52 pins above (they run at the default tuning).
+
+    /// 1-second 200/800 Hz tones — the long buffer keeps the Goertzel
+    /// window narrow enough to resolve one 19-EDO step (~7.4 Hz at 200 Hz).
+    fn v396_tones() {
+        let mk = |f: f64| -> Arc<[f32]> {
+            (0..96_000)
+                .map(|i| (i as f64 * std::f64::consts::TAU * f / 48_000.0).sin() as f32 * 0.5)
+                .collect()
+        };
+        set_host_assets(Arc::new(vec![mk(200.0), mk(800.0)]), 48_000);
+    }
+
+    /// One held note (vel 110) over 48k samples; the measure window
+    /// [512, 40_000) sits inside the sustain, before the release ramp.
+    fn v396_render(inst: &Arc<Instance>, note: u8) -> Vec<f32> {
+        let mut ev = vec![(0u64, 3u8, 0u8, note, 110u8), (40_000, 0, 0, note, 0)];
+        let mut out = vec![0f32; 48_000];
+        crate::audio::render_midi_events(inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    /// The render must be DOMINATED by `want` Hz: an absolute floor (a
+    /// silent render can never pass vacuously) plus a 25x power margin
+    /// against every off frequency (the v51 law, wide window).
+    fn v396_dom(x: &[f32], want: f64, offs: &[f64], ctx: &str) {
+        let a = tone_power(x, want, 48000.0, 512, 40_000);
+        assert!(a > 1e4, "{ctx}: {want:.2} Hz must SOUND (p {a:.3e})");
+        for &off in offs {
+            let b = tone_power(x, off, 48000.0, 512, 40_000);
+            assert!(
+                a > 25.0 * b,
+                "{ctx}: wanted {want:.2} Hz (p {a:.3e}), off {off:.2} leaked (p {b:.3e})"
+            );
+        }
+    }
+
+    #[test]
+    fn v396_edo_sampler_24edo_root_native_and_zone_laws() {
+        let back = crate::tune::get();
+        crate::tune::set(24, 60);
+        if !crate::fx::rustc_available() {
+            crate::tune::set(back.0, back.1);
+            return;
+        }
+        let reg = v51_registry();
+        v396_tones();
+        let inst = v51_sampler(&reg);
+        // The v51 map: roots 48 (200 Hz) and 54 (800 Hz), hard cutoff.
+        inst.set_map(&[(0, 48, 127), (1, 54, 127)], 0);
+        // LAW 1 — the root key sounds its OWN sample natively, any EDO.
+        v396_dom(&v396_render(&inst, 48), 200.0, &[800.0], "24-EDO note 48 = root");
+        v396_dom(&v396_render(&inst, 54), 800.0, &[200.0], "24-EDO note 54 = root");
+        // LAW 2 — one step = half a semitone at 24-EDO (2 steps = 1 st):
+        // key 46 (2 below root 48) plays the 200 Hz sample at -1 st.
+        // The 12-EDO answer (-2 st = 178.17) and the wrong slot (599.03)
+        // are both rejected.
+        v396_dom(
+            &v396_render(&inst, 46),
+            200.0 * 2.0f64.powf(-1.0 / 12.0),
+            &[178.1746, 599.0333],
+            "24-EDO note 46 = -1 st, lower root",
+        );
+        // Key 56 (2 above root 54): 847.70; 12-EDO answer 898.09.
+        v396_dom(
+            &v396_render(&inst, 56),
+            800.0 * 2.0f64.powf(1.0 / 12.0),
+            &[898.0895, 251.9809],
+            "24-EDO note 56 = +1 st, upper root",
+        );
+        // LAW 3 — the exact midpoint (51) plays the LOWER sample at
+        // +1.5 st (3 steps): 218.10. The 12-EDO midpoint answer (3 st =
+        // 237.84) and the wrong slot (733.60) are both rejected.
+        v396_dom(
+            &v396_render(&inst, 51),
+            200.0 * 2.0f64.powf(1.5 / 12.0),
+            &[237.8414, 733.6034],
+            "24-EDO midpoint -> lower",
+        );
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v396_edo_sampler_24edo_octave_closes_and_steps_fan() {
+        let back = crate::tune::get();
+        crate::tune::set(24, 60);
+        if !crate::fx::rustc_available() {
+            crate::tune::set(back.0, back.1);
+            return;
+        }
+        let reg = v51_registry();
+        v396_tones();
+        let inst = v51_sampler(&reg);
+        // Single slot at root 60: the fan is unambiguous.
+        inst.set_map(&[(0, 60, 127)], 0);
+        v396_dom(&v396_render(&inst, 60), 200.0, &[400.0], "24-EDO root native");
+        // One EDO octave (24 steps) = exactly +12 st = 2x — the octave
+        // closes where the 12-EDO keyboard would still be a 9th below.
+        v396_dom(&v396_render(&inst, 84), 400.0, &[800.0], "24-EDO EDO octave = 2x");
+        // One step above the root: +50c = 205.95. The 12-EDO answer
+        // (+100c = 211.86) and native (200) are both rejected.
+        v396_dom(
+            &v396_render(&inst, 61),
+            200.0 * 2.0f64.powf(0.5 / 12.0),
+            &[211.8649, 200.0],
+            "24-EDO one step = +50c",
+        );
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v396_edo_sampler_19edo_steps_fan_and_zones() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        if !crate::fx::rustc_available() {
+            crate::tune::set(back.0, back.1);
+            return;
+        }
+        let reg = v51_registry();
+        v396_tones();
+        let inst = v51_sampler(&reg);
+        // Single slot at root 60: 19 steps = one EDO octave = exactly 2x
+        // (the 12-EDO answer would be 19 st = 599.32).
+        inst.set_map(&[(0, 60, 127)], 0);
+        v396_dom(&v396_render(&inst, 60), 200.0, &[400.0], "19-EDO root native");
+        v396_dom(&v396_render(&inst, 79), 400.0, &[599.3241], "19-EDO EDO octave = 2x");
+        // One step: +63.16c = 207.43. The 12-EDO answer (211.86) and
+        // native (200) are both rejected — the tightest discrimination
+        // the pin makes (4.4 Hz / 7.4 Hz at a 39.5k-sample window).
+        v396_dom(
+            &v396_render(&inst, 61),
+            200.0 * 2.0f64.powf((12.0 / 19.0) / 12.0),
+            &[211.8649, 200.0],
+            "19-EDO one step = +63c",
+        );
+        // Two-slot zone law: roots 60 (200) / 72 (800). The physical
+        // midpoint 66 IS the pitch midpoint (affine) -> LOWER sample at
+        // +3.79 st = 248.94; wrong slot 642.73 and the 12-EDO answer
+        // (6 st = 282.84) are both rejected.
+        let inst2 = v51_sampler(&reg);
+        inst2.set_map(&[(0, 60, 127), (1, 72, 127)], 0);
+        v396_dom(&v396_render(&inst2, 60), 200.0, &[800.0], "19-EDO low root native");
+        v396_dom(&v396_render(&inst2, 72), 800.0, &[200.0], "19-EDO high root native");
+        v396_dom(
+            &v396_render(&inst2, 66),
+            200.0 * 2.0f64.powf((6.0 * 12.0 / 19.0) / 12.0),
+            &[642.7289, 282.8427],
+            "19-EDO midpoint -> lower",
+        );
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v396_edo_sampler_crossfade_weights_are_affine_invariant() {
+        // Crossfade under 24-EDO: roots 45 (200) / 52 (800), note 48
+        // sits at physical fraction 3/7 — the SAME fraction in pitch space
+        // (vnote is affine), so the v51 mix law (4/7 : 3/7 amplitude,
+        // power 16:9) must hold with the EDO pitches: lo at +1.5 st
+        // (218.10), hi at -2 st (712.72).
+        let back = crate::tune::get();
+        crate::tune::set(24, 60);
+        if !crate::fx::rustc_available() {
+            crate::tune::set(back.0, back.1);
+            return;
+        }
+        let reg = v51_registry();
+        v396_tones();
+        let inst = v51_sampler(&reg);
+        inst.set_map(&[(0, 45, 127), (1, 52, 127)], 1);
+        let x = v396_render(&inst, 48);
+        let f_lo = 200.0 * 2.0f64.powf(1.5 / 12.0);
+        let f_hi = 800.0 * 2.0f64.powf(-2.0 / 12.0);
+        // The 2-second tone buffers outlast the whole render, so the
+        // WIDE window is valid here (the v51 pin's 3800 cap exists only
+        // for its 100 ms buffers) — and the wide window is what makes
+        // the 12-EDO discrimination below resolvable: the lo EDO pitch
+        // (218.10) sits 19.7 Hz from the 12-EDO answer (237.84), which
+        // is 1.35 Goertzel bins at 3288 samples but 16 bins here.
+        let plo = tone_power(&x, f_lo, 48000.0, 512, 40_000);
+        let phi = tone_power(&x, f_hi, 48000.0, 512, 40_000);
+        assert!(plo > 5e4 && phi > 5e4, "both samples must sound: {plo} {phi}");
+        let r = plo / phi;
+        assert!(
+            (r - 16.0 / 9.0).abs() < 0.5,
+            "24-EDO crossfade mix must equal the 12-EDO law: power ratio {r}, wanted ~1.78"
+        );
+        // The 12-EDO pitches must NOT be what sounds: a sampler that
+        // ignored EDO would put the energy there (lo: +3 st = 237.84;
+        // hi: -4 st = 634.96 — both far from the EDO answers).
+        let p_lo_12 = tone_power(&x, 237.8414, 48000.0, 512, 40_000);
+        let p_hi_12 = tone_power(&x, 634.9632, 48000.0, 512, 40_000);
+        assert!(plo > 25.0 * p_lo_12, "lo must be the EDO pitch: {plo} vs {p_lo_12}");
+        assert!(phi > 25.0 * p_hi_12, "hi must be the EDO pitch: {phi} vs {p_hi_12}");
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v396_edo_sampler_velocity_layers_at_a_non_default_edo_root() {
+        // The card's explicit ask: EDO ROOT != 60 (here A4 = 69) AND
+        // velocity layers. The EDO root CANCELS in the sampler's pitch
+        // law — semis = vnote(note) - vnote(slot_root) = (note -
+        // slot_root)·12/N — so the root only re-anchors the LABELS,
+        // never the sample pitch; the layer law (velocity axis) is
+        // tuning-free by construction. Both halves pinned together:
+        // 24-EDO root 69, layers vel 40 (200 Hz) / 100 (800 Hz) on root
+        // 60, hard cutoff.
+        let back = crate::tune::get();
+        crate::tune::set(24, 69);
+        if !crate::fx::rustc_available() {
+            crate::tune::set(back.0, back.1);
+            return;
+        }
+        let reg = v51_registry();
+        v396_tones();
+        let inst = v51_sampler(&reg);
+        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 0);
+        // Layer choice on the velocity axis (the 12-EDO law, untouched):
+        // cutoff picks the HIGHEST layer at/below the note velocity —
+        // vel 30 is under every layer -> the lowest (40); vel 110 -> the
+        // 100 layer (the v52 cutoff law, verbatim).
+        let ev = |note: u8, vel: u8| {
+            let mut e = vec![(0u64, 3u8, 0u8, note, vel), (40_000, 0, 0, note, 0)];
+            let mut o = vec![0f32; 48_000];
+            crate::audio::render_midi_events(&inst, &mut e, 0, o.len(), &mut o);
+            o
+        };
+        // Root key at vel 30: the 200 Hz layer, NATIVE (rate 1.0 — the
+        // root always sounds its sample natively, any EDO, any root).
+        v396_dom(&ev(60, 30), 200.0, &[800.0, 211.8649], "root69 vel30 = 200 native");
+        // Root key at vel 110: the 800 Hz layer, native.
+        v396_dom(&ev(60, 110), 800.0, &[200.0, 898.0895], "root69 vel110 = 800 native");
+        // One step above the root at vel 30: +50c on the 200 layer
+        // (205.95); the 12-EDO answer (211.86) and the other layer are
+        // both rejected.
+        v396_dom(
+            &ev(61, 30),
+            200.0 * 2.0f64.powf(0.5 / 12.0),
+            &[211.8649, 800.0],
+            "root69 one step = +50c on the soft layer",
+        );
+        // Two steps above at vel 110: +1 st on the 800 layer (847.70);
+        // the 12-EDO answer (+2 st = 898.09) rejected.
+        v396_dom(
+            &ev(62, 110),
+            800.0 * 2.0f64.powf(1.0 / 12.0),
+            &[898.0895, 200.0],
+            "root69 two steps = +1 st on the loud layer",
+        );
+        crate::tune::set(back.0, back.1);
+    }
+
     // ---- v100 (card t_52aa65b1): scripted synths must HEAR glide bends ----
     // The glide lane bakes 14-bit pitch bends (kind 5, lsb/msb) that the
     // engine used to drop at both scripted dispatch arms. These pins drive
@@ -3937,6 +4201,78 @@ pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 { &DESC }
         assert!(
             API_SRC.contains(concat!("delay-loop ", "models")),
             "the bend contract lost its Karplus-Strong qualifier"
+        );
+    }
+
+    // ---- v399 (card t_c0136f03): granular keys follow the EDO tuning ----
+    // The bundled granular maps each held key to a playhead position in
+    // the clip; it used the raw MIDI number, so at non-12 EDO the keys
+    // landed on the wrong pitch slots. Now `slooper_vnote(note)`.
+
+    /// Granular render of ONE held key at the live tuning: ramp asset
+    /// (value = position in the clip, so the cloud's level IS the
+    /// playhead), scan 0 / spray 0 / scatter 0 so nothing but the key
+    /// moves the read position. FRESH instance => same RNG stream.
+    fn v399_render(reg: &Registry, note: u8) -> Vec<f32> {
+        let ramp: Arc<[f32]> = (0..120_000).map(|i| 0.05 + 0.9 * i as f32 / 120_000.0).collect();
+        set_host_assets(Arc::new(vec![ramp]), 48_000);
+        // asset, gain, grain ms, density, spray, pitch, scatter, scan, shape
+        let params = [0.0, 0.8, 40.0, 30.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let inst = reg.create_instance("granular", 48_000.0, &params).expect("granular instance");
+        let mut ev: Vec<(u64, u8, u8, u8, u8)> =
+            vec![(0u64, 3u8, 0u8, note, 110u8), (47_000, 0, 0, note, 0)];
+        let mut out = vec![0f32; 48_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    #[test]
+    fn v399_granular_playhead_follows_edo_tuning() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let n79_12 = v399_render(&reg, 79);
+        let n72_12 = v399_render(&reg, 72);
+        crate::tune::set(19, 60);
+        // 19-EDO, root C4: 19 steps = one octave = +12 st over the root,
+        // so key 79 sits on 12-EDO slot 72.
+        let n79_19 = v399_render(&reg, 79);
+        crate::tune::set(back.0, back.1);
+        let pw = |x: &[f32]| v134_power(x, 14_400, 48_000);
+        let (p72, p79, p79e) = (pw(&n72_12), pw(&n79_12), pw(&n79_19));
+        eprintln!("v399 granular power: 12edo@72 {p72:.6} 12edo@79 {p79:.6} 19edo@79 {p79e:.6}");
+        assert!(p72 > 1e-4 && p79 > 1e-4, "ramp control renders must sound");
+        // negative control: the ramp makes the two 12-EDO playheads differ.
+        assert!(
+            (p79 / p72 - 1.0).abs() > 0.05,
+            "control: keys 72 and 79 must sit at distinguishable clip positions"
+        );
+        let dmax = n79_19
+            .iter()
+            .zip(&n72_12)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            dmax < 1e-4,
+            "19-EDO key 79 must read the clip where 12-EDO key 72 does (max diff {dmax})"
+        );
+        assert!(
+            (p79e / p79 - 1.0).abs() > 0.05,
+            "19-EDO key 79 must NOT read the raw-note position (p {p79e} vs raw {p79})"
+        );
+    }
+
+    #[test]
+    fn v399_granular_header_states_edo_behavior() {
+        let src = include_str!("../synths/granular.rs");
+        assert!(src.contains("EDO (v399)"), "header lost the EDO behavior paragraph");
+        assert!(
+            src.lines()
+                .any(|l| !l.trim_start().starts_with("//") && l.contains("slooper_vnote(v.note)")),
+            "the playhead map must call slooper_vnote on an active line"
         );
     }
 
