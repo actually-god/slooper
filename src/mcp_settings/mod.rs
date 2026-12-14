@@ -108,7 +108,6 @@ pub const LIVE: &[&str] = &[
     "rack_group_by_dir",
     "rec_src",
     "rec_prev",
-    "rec_loop",
     "rec_loop_all",
     "value_binds",
     "drum",
