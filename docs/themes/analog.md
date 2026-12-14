@@ -18,29 +18,34 @@
 > Patch cables (v358, ANALOG-2, card `user-feat-20261210-analog-theme-patch-wires`)
 > are documented in [§ Patch cables](#patch-cables-v358-analog-2) below.
 >
-> **Overhaul in progress (2026-12-13):** the table below describes the CURRENT
-> overlay-on-top look. The surface-by-surface audit of what is merely overlaid vs.
-> replaced vs. untouched (incl. the master spectrum), the target per surface and the
-> slice plan live in [analog-overhaul.md](analog-overhaul.md) — each slice rewrites
-> this table's "alternate path" column as it ships.
+> **Overhaul in progress (2026-12-13):** the surface-by-surface audit of what is merely
+> overlaid vs. replaced vs. untouched (incl. the master spectrum), the target per surface
+> and the slice plan live in [analog-overhaul.md](analog-overhaul.md) — each slice rewrites
+> this table's "alternate path" column as it ships. **v398 (S4):** the fader / pan / master
+> sliders, the mute / solo switches and the REC lamp are now REPLACING skins (the skin is the
+> whole paint, the base rail / handle / frame are suppressed — not covered) and carry their
+> own printed scale; the `ticks` overlay is retired. The knob row (S5) and the MASTER spectrum
+> skins (S7) are still to come.
 
 ## The look, piece by piece (each → its alternate path)
 
 Every line below is PAINT-ONLY: the control keeps its hit-test, drag,
 ranges, hover text, label and status echo; selecting **built-in** (or any
 theme without the block) restores the exact pre-theme shapes (pinned:
-`v338_analog_live_restyle` walks both directions).
+`v338_analog_live_restyle` walks both directions). The "alternate path" of a
+replacing skin is the base widget itself — none of it is painted while the skin
+is active (the v392 `replace` scope: transparent widget fills and strokes, no
+trailing fill, no handle growth; Sense, hit-test and ranges untouched).
 
 | skin / element | what it paints | alternate path (un-skinned look) |
 | --- | --- | --- |
 | warm palette (chrome + visuals tokens) | warm charcoal panels, amber accent, warm state tones; every text-family token runs through `ensure_contrast($t, $bg, 3.0)` | select **built-in** — the cool gray palette returns byte-identically |
-| `skins.fader` | near-black groove + warm rail on every level control: mix-page vol/gain/pan faders, dock-strip vol/gain/pan sliders, master fader; the cap rides the base slider's OWN normalized value in the accent | remove the `skins.fader` block (or built-in) — the base slider returns |
+| `skins.fader` (`replace`, v398) | the WHOLE paint of every level control — mix-page vol/gain/pan faders, dock-strip vol/gain/pan sliders, master fader: a printed **scale** on the slider's own travel line (−∞ and +6 end marks + a bright **unity** notch; on pan the same notch is the **centre** mark), a recessed slot whose rim brightens on hover / press, and a **knurled cap** (two grip lines + an index line) riding the base slider's OWN normalized value — the cap lightens on hover and again while dragged. ONE recipe serves both orientations (columns vertical; strips, pan and master horizontal — `$rect` picks the axis) and every size: the marks track the slider's travel at any track height (pin `v398_analog_scale_marks_at_unity`). The base rail, handle and fill are suppressed — none is visible | remove the `skins.fader` block (or built-in) — the base slider returns |
 | `skins.knob` | dark knob face + 270° pointer on the fx-chain param rows | remove the `skins.knob` block — the base slider row returns |
-| `skins.toggle` | hardware switch plates on the strip + column **mute** and **solo** buttons; the plate answers ONLY the button's own state; the base labels ("on"↔"mute", "solo") re-paint over the plate | remove the `skins.toggle` block — the base buttons return |
-| `skins.led` | the REC/STOP **lamp**: a dark bezel that glows warm red while armed; the STOP label swap re-paints over it | remove the `skins.led` block — the base button returns |
+| `skins.toggle` (`replace`, v398) | the strip + column **mute** and **solo** buttons as lever switches: a slot in the left gutter, a **bat that sits UP at rest and DOWN while engaged**, and a **legend underline that exists only while engaged** — state by SHAPE as well as by the plate's tone step (rest → mute → solo); the plate answers ONLY the button's own state; the rim brightens on hover / press; the base labels ("on"↔"mute", "solo") re-paint over the plate | remove the `skins.toggle` block — the base buttons return |
+| `skins.led` (`replace`, v398) | the REC/STOP **lamp**: a bezel ring (brightens on hover), a lens specular, the lens tone that glows warm red while armed, and a **glow ring that exists only while armed / recording** — lamp state by shape, not tone alone; the STOP label swap re-paints over it | remove the `skins.led` block — the base button returns |
 | `tape_strip` / `tape_head` overlay | the scribble tape: a 3 px band at the strip / column-header top edge in each track's OWN painted color (a read of the palette — the chip, the v330 wash and the label all stay authoritative), screw-head rivets on the strip tape | remove the `overlay` block — no band |
 | `cheeks` overlay | wood-grain end cheeks: 3 px walnut bands + grain lines at the mix-page column edges, clipped to the column | remove the `overlay` block |
-| `ticks` overlay | two warm ticks per mix-page vol/gain fader (four total) at the 25%/75% travel marks — the count is calibrated to the engine's 2 ms frame budget (every `$track` reference is priced per instance; the v338 budget pin tripwires it) | remove the `overlay` block |
 | `data` tokens (v390, S6) | the MASTER OUT **spectrum + meter tones**: amber/cream level ramp (`#a6702f` → `#d9a45f` → `#f6e3b4`, strictly luminance-monotone) on the console groove `#16120e`, cream peak caps, coral keep-peaks hold, amber hairline grid + axis text, sage/amber/vermilion meter bands, cream peak line. TONES ONLY: bar rects (3 px pitch), the dB/frequency mapping and the −12/−3 dB band edges are the engine's and unchanged (pin `v390_spectrum_bars_unchanged_under_analog`); every tone is ≥ 3:1 vs its bed AND the panel (`v390_analog_supplies_the_data_palette`) | remove the `data` block (or built-in) — the cool gray-blue analyzer and green/yellow/red meter return byte-identically |
 | `vu_needle` overlay (STRETCH) | needle + hub + scale dome on the MASTER meter face, anchored at its bottom center; reads `$vm.master.level` — the SAME published meter state the bars and numeric readouts use (one source, § 11.8 honesty); the meter bars underneath wear the `data` tones above; the readouts are never replaced | remove the `overlay` block |
 
@@ -162,9 +167,12 @@ future opt-in `on: { click }` card, by decision not capability).
 ## Accessibility (law 8)
 
 - State is never color-alone: mute carries the base's "on"↔"mute" label
-  swap (re-painted over the plate), REC carries "REC"↔"STOP", and the
+  swap (re-painted over the plate), REC carries "REC"↔"STOP", and (v398) the
+  switch's lever-bat position + legend underline and the REC lamp's glow ring
+  are SHAPE cues that exist only in their state (pin
+  `v398_analog_state_by_shape` — colors masked, the paint still differs); the
   plates' lightness steps (rest #262119 → mute #3d4148 → solo #6e5a2a →
-  rec glow #6e2f2a) read in grayscale. The measured matrix (worst pair
+  rec glow #6e2f2a) read in grayscale as the redundant tone cue. The measured matrix (worst pair
   5.07:1 muted-on-selection; plate labels worst 5.26:1) is in the theme
   file's header comment and pinned by `v338_analog_contrast_matrix`.
 - Every control stays reachable and labelled exactly as before: no
@@ -177,8 +185,7 @@ future opt-in `on: { click }` card, by decision not capability).
 | --- | --- | --- |
 | rack-ear WINDOW frames | window-frame anchoring is not in T4 v1 (design § 11.2 — windows move/resize as user data; decorating their frames brushes the deferred T3) | a future additive anchor key |
 | transport "tape" styling | no transport surface in the anchor registry | same |
-| strip-slider tick scales | the dock-strip's level sliders carry no recorded anchor rects (the registry records the mix-page faders); cap + rail land via the skin, ticks need a registry extension | a future `mixer.strip_fader`-family anchor |
 | PNG textures (brushed metal, wood grain images) for the BUNDLED theme | assets load from the DISK theme folder only (design § 11.5); the bundled theme ships vector primitives per the § 11.1 sufficiency verdict | copy the theme to your own id + add a `themes/<your-id>/` PNG folder |
-| skinned-control hover FILL | the chrome covers the base hover fill (v331 skin-schema contract); tooltip, cursor and value feedback all stay | an additive hover-variant chrome key |
+| skinned-control hover FILL | CLOSED (v390 `$hover` / `$active` + v398): the fader cap, slot rim, switch rim and lamp bezel brighten under the pointer and while pressed | — |
 | animated cables / rotary drag | the grammar has no time (static sag per edge); rotary drag is a new gesture class (design § 11.4 knob decision) | future cards, by decision not capability |
 | dragging a plug | SHIPPED v387 (App-side, see § Patch cables — Interactivity) | - |
