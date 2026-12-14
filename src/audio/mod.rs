@@ -1393,6 +1393,11 @@ pub struct Engine {
     /// hold `None`); pushed together with the project by the GUI.
     midi: std::sync::Mutex<Arc<Vec<Option<Arc<crate::midipat::Pattern>>>>>,
     midi_gen: AtomicU64,
+    /// v420 (tm-engine-timeline): the published compiled tempo map. `None`
+    /// (or one section) = legacy single-tempo maths everywhere; the RT
+    /// snapshots it on a gen change with `try_lock` (the `midi` precedent).
+    tempo: std::sync::Mutex<Option<Arc<crate::tempo::CompiledMap>>>,
+    tempo_gen: AtomicU64,
     /// v0.11 R5: automation asset table (parallel to `assets`) + gen.
     auto: std::sync::Mutex<Arc<Vec<Option<Arc<crate::automation::Automation>>>>>,
     auto_gen: AtomicU64,
@@ -1621,6 +1626,8 @@ impl Engine {
             clip_xf_gen: AtomicU64::new(0),
             midi: std::sync::Mutex::new(Arc::new(Vec::new())),
             midi_gen: AtomicU64::new(0),
+            tempo: std::sync::Mutex::new(None),
+            tempo_gen: AtomicU64::new(0),
             auto: std::sync::Mutex::new(Arc::new(Vec::new())),
             auto_gen: AtomicU64::new(0),
             auto_miss: Arc::new(AtomicBool::new(false)),
@@ -2521,6 +2528,19 @@ impl Engine {
     pub fn midi(&self) -> Arc<Vec<Option<Arc<crate::midipat::Pattern>>>> {
         self.midi.lock().unwrap().clone()
     }
+    /// v420: publish the compiled tempo map (compile it for THIS engine's
+    /// sample rate; a rate mismatch degrades to the legacy maths). GUI-rate
+    /// only. `None` clears it.
+    pub fn set_tempo_map(&self, map: Option<Arc<crate::tempo::CompiledMap>>) {
+        *self.tempo.lock().unwrap() = map;
+        self.tempo_gen.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn tempo_map(&self) -> Option<Arc<crate::tempo::CompiledMap>> {
+        self.tempo.lock().unwrap().clone()
+    }
+    pub fn tempo_gen(&self) -> u64 {
+        self.tempo_gen.load(Ordering::Relaxed)
+    }
     pub fn midi_gen(&self) -> u64 {
         self.midi_gen.load(Ordering::Relaxed)
     }
@@ -2883,6 +2903,8 @@ impl Engine {
             return None;
         }
         let sr = self.sample_rate().max(1);
+        let tmap = self.tempo_map();
+        let tc = crate::tempo::TickCtx::new(tmap.as_deref(), sr);
         let chains = self.fx.lock().unwrap().clone();
         let mut out = vec![0.0f32; len.max(1)];
         let mut any = false;
@@ -2994,7 +3016,7 @@ impl Engine {
                         let mut lev: Vec<(u64, u8, u8, u8, u8)> = Vec::new();
                         for cl in &lane.clips {
                             if let Some(Some(pat)) = midi.get(cl.asset as usize) {
-                                stage_midi_events(pat, cl, sr, &mut lev);
+                                stage_midi_events(pat, cl, sr, tc, &mut lev);
                             }
                         }
                         if lev.is_empty() {
@@ -3011,7 +3033,7 @@ impl Engine {
                     for lane in &arr.tracks[t].lanes {
                         for cl in &lane.clips {
                             if let Some(Some(pat)) = midi.get(cl.asset as usize) {
-                                stage_midi_events(pat, cl, sr, &mut ev);
+                                stage_midi_events(pat, cl, sr, tc, &mut ev);
                             }
                         }
                     }
@@ -3404,6 +3426,8 @@ impl Engine {
         let assets = self.assets();
         let midi = self.midi();
         let sr = self.sample_rate().max(1);
+        let tmap = self.tempo_map();
+        let tc = crate::tempo::TickCtx::new(tmap.as_deref(), sr);
         let clips: Vec<(usize, u32, crate::arrange::Clip)> = items
             .iter()
             .filter_map(|(t, k, c)| {
@@ -3420,7 +3444,7 @@ impl Engine {
             .collect();
         let alen = |c: &crate::arrange::Clip| -> u64 {
             match midi.get(c.asset as usize) {
-                Some(Some(pat)) => pat.len_samples(sr),
+                Some(Some(pat)) => tc.alen(pat, c, sr),
                 _ => assets
                     .get(c.asset as usize)
                     .map(|d| d.len() as u64)
@@ -3459,7 +3483,7 @@ impl Engine {
             for (_, cl) in &tclips {
                 if let Some(Some(pat)) = midi.get(cl.asset as usize) {
                     has_midi = true;
-                    stage_midi_events(pat, cl, sr, &mut ev);
+                    stage_midi_events(pat, cl, sr, tc, &mut ev);
                 }
             }
             if has_midi {
@@ -4154,6 +4178,10 @@ pub fn spawn_synth_copy(h: &SynthHandle, sr: u32) -> Option<Arc<SynthHandle>> {
 /// (per-clip passes are fed the clip's own start, whole-project renders 0).
 /// Scripts self-advance between pushes, so one push covers the whole pass.
 fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
+    if let Some(m) = engine.tempo_map().filter(|m| m.len() > 1 && m.sample_rate() == sr) {
+        let (mb, bq, pq) = m.sync_at(pos0.max(0) as u64);
+        return crate::fx::SyncInfoV1::block_at(pos0, true, mb, bq, sr.max(1) as f64, pq);
+    }
     crate::fx::SyncInfoV1::block(
         pos0,
         true,
@@ -4348,13 +4376,14 @@ fn stage_midi_events(
     pat: &crate::midipat::Pattern,
     cl: &crate::arrange::Clip,
     sr: u32,
+    tc: crate::tempo::TickCtx,
     ev: &mut Vec<(u64, u8, u8, u8, u8)>,
 ) {
-    let avail = pat.len_samples(sr);
+    let avail = tc.alen(pat, cl, sr);
     let span = cl.span(avail);
     let base = cl.pos.saturating_sub(cl.cut);
     for note in pat.notes.iter() {
-        let s0 = pat.ticks_to_samples(note.start, sr);
+        let s0 = tc.at(pat, cl, note.start, sr);
         if s0 < cl.cut || s0 - cl.cut >= span {
             continue;
         }
@@ -4366,18 +4395,18 @@ fn stage_midi_events(
             continue;
         }
         ev.push((on, 3, note.ch, note.note, vel));
-        let len_s = pat.ticks_to_samples(note.len, sr).max(1);
+        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
         ev.push((on + len_s, 0, note.ch, note.note, 0));
     }
     for m in pat.ccs.iter() {
-        let s = pat.ticks_to_samples(m.at, sr);
+        let s = tc.at(pat, cl, m.at, sr);
         if s < cl.cut || s - cl.cut >= span {
             continue;
         }
         ev.push((base + s, 1, m.ch, m.num, m.val));
     }
     for m in pat.press.iter() {
-        let s = pat.ticks_to_samples(m.at, sr);
+        let s = tc.at(pat, cl, m.at, sr);
         if s < cl.cut || s - cl.cut >= span {
             continue;
         }
@@ -4394,7 +4423,7 @@ fn stage_midi_events(
         if crate::midipat::Pattern::in_curve_region(&regs, m.at) {
             continue;
         }
-        let s = pat.ticks_to_samples(m.at, sr);
+        let s = tc.at(pat, cl, m.at, sr);
         if s < cl.cut || s - cl.cut >= span {
             continue;
         }
@@ -4407,12 +4436,12 @@ fn stage_midi_events(
         ));
     }
     if pat.has_note_bends() {
-        materialize_curves(pat, cl, sr, cl.pos, cl.pos + span, |s, ch, lo, hi| {
+        materialize_curves(pat, cl, sr, cl.pos, cl.pos + span, tc, |s, ch, lo, hi| {
             ev.push((s, KIND_CURVE, ch, lo, hi))
         });
     }
     for m in pat.polys.iter() {
-        let s = pat.ticks_to_samples(m.at, sr);
+        let s = tc.at(pat, cl, m.at, sr);
         if s < cl.cut || s - cl.cut >= span {
             continue;
         }
@@ -4518,9 +4547,10 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
     sr: u32,
     w0: u64,
     w1: u64,
+    tc: crate::tempo::TickCtx,
     mut push: F,
 ) {
-    let avail = pat.len_samples(sr);
+    let avail = tc.alen(pat, cl, sr);
     let span = cl.span(avail);
     let base = cl.pos.saturating_sub(cl.cut);
     // v214: notes this pass actually renders (same trim law as below), so
@@ -4532,11 +4562,11 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
         if !nb.active() {
             continue;
         }
-        let s0 = pat.ticks_to_samples(note.start, sr);
+        let s0 = tc.at(pat, cl, note.start, sr);
         if s0 < cl.cut || s0 - cl.cut >= span {
             continue;
         }
-        let len_s = pat.ticks_to_samples(note.len, sr).max(1);
+        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
         owned.push((note.ch, base + s0, base + s0 + len_s));
     }
     for note in pat.notes.iter() {
@@ -4545,12 +4575,12 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
         if !nb.active() {
             continue;
         }
-        let s0 = pat.ticks_to_samples(note.start, sr);
+        let s0 = tc.at(pat, cl, note.start, sr);
         if s0 < cl.cut || s0 - cl.cut >= span {
             continue; // same trim law as the note staging above
         }
         let on = base + s0;
-        let len_s = pat.ticks_to_samples(note.len, sr).max(1);
+        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
         let allow = !curve_owner_at(&owned, note.ch, on + len_s);
         note_curve_events(nb, note.ch, on, len_s, w0, w1, allow, &mut push);
     }
@@ -5178,6 +5208,7 @@ fn stage_track_events(
     span_end: u64,
     block_n: usize,
     sr: u32,
+    tc: crate::tempo::TickCtx,
     ev: &mut Vec<(usize, u8, u8, u8, u8)>,
     ring: &mut u64,
     only_lane: Option<usize>,
@@ -5193,7 +5224,7 @@ fn stage_track_events(
             let Some(Some(pat)) = midi_cache.get(cl.asset as usize) else {
                 continue;
             };
-            let avail = pat.len_samples(sr);
+            let avail = tc.alen(pat, cl, sr);
             let span = cl.span(avail);
             // Clip timeline window vs this block.
             if cl.end(avail) <= p0 || cl.pos >= span_end {
@@ -5201,12 +5232,12 @@ fn stage_track_events(
             }
             let base = cl.pos.saturating_sub(cl.cut);
             for note in pat.notes.iter() {
-                let s0 = pat.ticks_to_samples(note.start, sr);
+                let s0 = tc.at(pat, cl, note.start, sr);
                 if s0 < cl.cut || s0 - cl.cut >= span {
                     continue; // head trimmed away or past clip end
                 }
                 let on = base + s0;
-                let len_s = pat.ticks_to_samples(note.len, sr).max(1);
+                let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
                 if on >= p0 && on < span_end {
                     let vel = (note.vel as f32 * cl.gain * cl.fade_at(on, avail))
                         .clamp(0.0, 127.0)
@@ -5226,7 +5257,7 @@ fn stage_track_events(
                 }
             }
             for m in pat.ccs.iter() {
-                let s = pat.ticks_to_samples(m.at, sr);
+                let s = tc.at(pat, cl, m.at, sr);
                 if s < cl.cut || s - cl.cut >= span {
                     continue;
                 }
@@ -5236,7 +5267,7 @@ fn stage_track_events(
                 }
             }
             for m in pat.press.iter() {
-                let s = pat.ticks_to_samples(m.at, sr);
+                let s = tc.at(pat, cl, m.at, sr);
                 if s < cl.cut || s - cl.cut >= span {
                     continue;
                 }
@@ -5257,7 +5288,7 @@ fn stage_track_events(
                 if crate::midipat::Pattern::in_curve_region(regs, m.at) {
                     continue;
                 }
-                let s = pat.ticks_to_samples(m.at, sr);
+                let s = tc.at(pat, cl, m.at, sr);
                 if s < cl.cut || s - cl.cut >= span {
                     continue;
                 }
@@ -5273,12 +5304,12 @@ fn stage_track_events(
                 }
             }
             if pat.has_note_bends() {
-                materialize_curves(pat, cl, sr, p0, span_end, |s, ch, lo, hi| {
+                materialize_curves(pat, cl, sr, p0, span_end, tc, |s, ch, lo, hi| {
                     ev.push(((s - p0) as usize, KIND_CURVE, ch, lo, hi))
                 });
             }
             for m in pat.polys.iter() {
-                let s = pat.ticks_to_samples(m.at, sr);
+                let s = tc.at(pat, cl, m.at, sr);
                 if s < cl.cut || s - cl.cut >= span {
                     continue;
                 }
@@ -5501,6 +5532,7 @@ impl Proc {
             synth_pg,
             synths_cache,
             midi_cache,
+            tempo_cache,
             curve_regions,
             sil,
             evq,
@@ -5638,6 +5670,7 @@ impl Proc {
                     span_end,
                     block_n,
                     sr,
+                    crate::tempo::TickCtx::new(tempo_cache.as_deref(), sr),
                     midi_ev,
                     &mut ring,
                     None,
@@ -5837,6 +5870,7 @@ impl Proc {
                             span_end,
                             block_n,
                             sr,
+                            crate::tempo::TickCtx::new(tempo_cache.as_deref(), sr),
                             midi_ev,
                             &mut cring,
                             Some(li),
@@ -5847,7 +5881,9 @@ impl Proc {
                     if live_t {
                         stage_track_events(
                             t, &arr, midi_cache, curve_regions, live_ev, true, false, p0,
-                            span_end, block_n, sr, midi_ev, &mut cring, None,
+                            span_end, block_n, sr,
+                            crate::tempo::TickCtx::new(tempo_cache.as_deref(), sr),
+                            midi_ev, &mut cring, None,
                         );
                     }
                     if !aud_block[t].is_empty() {
@@ -6320,6 +6356,9 @@ struct Proc {
     /// MIDI pattern table (parallel to `assets`; refreshed on `midi_gen`).
     midi_cache: Arc<Vec<Option<Arc<crate::midipat::Pattern>>>>,
     midi_cache_gen: u64,
+    /// v420: RT snapshot of the published tempo map (`tempo_gen` swap).
+    tempo_cache: Option<Arc<crate::tempo::CompiledMap>>,
+    tempo_cache_gen: u64,
     /// v167 (pbc-1): per-asset-index owned-curve tick windows (derived
     /// from `Pattern::curve_regions`, rebuilt on the same `midi_gen`
     /// swap) — playback staging skips baked-lane bends inside them.
@@ -6566,6 +6605,8 @@ fn new_proc(
         dflt_synth: engine.default_synth(),
         midi_cache: engine.midi(),
         midi_cache_gen: engine.midi_gen(),
+        tempo_cache: engine.tempo_map(),
+        tempo_cache_gen: engine.tempo_gen(),
         // v167: derived windows must match the constructor's midi() snapshot
         // (the gen check below only refreshes on CHANGE).
         curve_regions: engine
@@ -6784,8 +6825,18 @@ impl Proc {
     fn refresh_sync(&mut self, p0: u64, playing: bool) {
         let bpm = self.engine.metro_bpm.load(Ordering::Relaxed) as f64;
         let bpb = self.engine.metro_num.load(Ordering::Relaxed).max(1) as f64;
-        self.sync =
-            crate::fx::SyncInfoV1::block(p0 as i64, playing, bpm, bpb, self.sr.max(1) as f64);
+        self.sync = match self.tempo_cache.as_deref().filter(|m| m.len() > 1) {
+            // v420: multi-section map — playing section's tempo + bar
+            // length, CONTINUOUS quarter position (a single-section map
+            // keeps the legacy derivation byte-for-byte).
+            Some(m) => {
+                let (mb, bq, pq) = m.sync_at(p0);
+                crate::fx::SyncInfoV1::block_at(p0 as i64, playing, mb, bq, self.sr.max(1) as f64, pq)
+            }
+            None => {
+                crate::fx::SyncInfoV1::block(p0 as i64, playing, bpm, bpb, self.sr.max(1) as f64)
+            }
+        };
         self.sync_gen = self.sync_gen.wrapping_add(1);
     }
 
@@ -7314,6 +7365,13 @@ impl Proc {
             if let Ok(p) = self.engine.poly_voices.try_lock() {
                 self.poly_cache = p.clone();
                 self.poly_cache_gen = pg;
+            }
+        }
+        let tg = self.engine.tempo_gen();
+        if tg != self.tempo_cache_gen {
+            if let Ok(m) = self.engine.tempo.try_lock() {
+                self.tempo_cache = m.clone();
+                self.tempo_cache_gen = tg;
             }
         }
         let mg = self.engine.midi_gen();
@@ -10266,7 +10324,7 @@ mod tests {
         let mut cl = Clip::new(0, 0);
         cl.fade_in = 4800; // 100 ms
         let mut ev = Vec::new();
-        stage_midi_events(&pat, &cl, 48_000, &mut ev);
+        stage_midi_events(&pat, &cl, 48_000, crate::tempo::TickCtx::legacy(), &mut ev);
         let ons: Vec<_> = ev.iter().filter(|e| e.1 == 3).cloned().collect();
         assert_eq!(ons.len(), 1, "note inside the silent fade start drops");
         assert_eq!(ons[0].0, 24000);
@@ -10275,14 +10333,14 @@ mod tests {
         let mut cl2 = Clip::new(0, 0);
         cl2.gain = 0.5;
         ev.clear();
-        stage_midi_events(&pat, &cl2, 48_000, &mut ev);
+        stage_midi_events(&pat, &cl2, 48_000, crate::tempo::TickCtx::legacy(), &mut ev);
         let ons: Vec<_> = ev.iter().filter(|e| e.1 == 3).cloned().collect();
         assert_eq!(ons.len(), 2);
         assert!(ons.iter().all(|e| e.4 == 50), "gain 0.5: {ons:?}");
         let mut cl3 = Clip::new(0, 0);
         cl3.gain = 4.0;
         ev.clear();
-        stage_midi_events(&pat, &cl3, 48_000, &mut ev);
+        stage_midi_events(&pat, &cl3, 48_000, crate::tempo::TickCtx::legacy(), &mut ev);
         let ons: Vec<_> = ev.iter().filter(|e| e.1 == 3).cloned().collect();
         assert!(ons.iter().all(|e| e.4 == 127), "gain clamps: {ons:?}");
     }
@@ -10363,6 +10421,7 @@ mod tests {
                 span_end,
                 BLOCK,
                 48_000,
+                crate::tempo::TickCtx::legacy(),
                 &mut ev,
                 &mut ring,
                 None,
@@ -10871,11 +10930,11 @@ mod tests {
         let mut ev = Vec::new();
         let mut ring = 0u64;
         stage_track_events(
-            0, &arr, &cache, &[], &live_ev, true, true, 0, 512, 512, 48_000, &mut ev, &mut ring,
+            0, &arr, &cache, &[], &live_ev, true, true, 0, 512, 512, 48_000, crate::tempo::TickCtx::legacy(), &mut ev, &mut ring,
             None,
         );
         stage_track_events(
-            1, &arr, &cache, &[], &live_ev, true, false, 0, 512, 512, 48_000, &mut ev, &mut ring,
+            1, &arr, &cache, &[], &live_ev, true, false, 0, 512, 512, 48_000, crate::tempo::TickCtx::legacy(), &mut ev, &mut ring,
             None,
         );
         ev.sort_unstable();
@@ -10894,7 +10953,7 @@ mod tests {
         let held = vec![(9usize, 3u8, 2u8, 70u8, 90u8)];
         let mut ev = Vec::new();
         stage_track_events(
-            4, &arr, &cache, &[], &held, true, false, 0, 512, 512, 48_000, &mut ev, &mut ring,
+            4, &arr, &cache, &[], &held, true, false, 0, 512, 512, 48_000, crate::tempo::TickCtx::legacy(), &mut ev, &mut ring,
             None,
         );
         assert_eq!(ev, vec![(9, 3, 2, 70, 90)]);
@@ -17530,5 +17589,224 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             !src.contains(concat!("Gate on the RT thread ", "via")),
             "the false monitor_on doc claim must stay retired (v345)"
         );
+    }
+}
+
+
+/// v420 (card t_a5702a9a, docs/TEMPO-MAP-DESIGN.md § 6.2/§ 8): the engine's
+/// MIDI staging follows the published tempo map.
+#[cfg(test)]
+mod v420_tests {
+    use super::*;
+    use crate::arrange::{Arrangement, Clip};
+    use crate::midipat::{Note, Pattern, PPQ};
+    use crate::tempo::{TempoMap, TickCtx};
+
+    const SR: u32 = 48_000;
+
+    /// 120 bpm 4/4 for 2 bars, then 90 bpm 3/4 onward.
+    fn two_sections() -> TempoMap {
+        let mut m = TempoMap::single(120, 4, 1);
+        let b = m.insert(2).unwrap();
+        m.set(b, 90, 3, 4, 1).unwrap();
+        m
+    }
+
+    fn note(start: u32, len: u32) -> Note {
+        Note { ch: 0, note: 60, vel: 100, press: 0, start, len, bend: None }
+    }
+
+    /// Notes at every quarter of a 12-quarter pattern (bar 0-1 = 8 quarters
+    /// at 120, then 4 quarters at 90).
+    fn pat12() -> Pattern {
+        let mut p = Pattern::new(120);
+        p.len_ticks = 12 * PPQ as u32;
+        for q in 0..12u32 {
+            p.notes.push(note(q * PPQ as u32, PPQ as u32 / 2));
+        }
+        p
+    }
+
+    fn ons(ev: &[(u64, u8, u8, u8, u8)]) -> Vec<u64> {
+        let mut v: Vec<u64> = ev.iter().filter(|e| e.1 == 3).map(|e| e.0).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// ACCEPTANCE 1: a 2-section map (120 bpm 4/4 then 90 bpm 3/4) renders
+    /// note-on sample positions EXACTLY per the conversion seam — pinned
+    /// against both the seam's walk and hand-computed constants.
+    #[test]
+    fn v420_two_section_note_ons_follow_the_seam() {
+        let c = two_sections().compile(SR);
+        let (b1, _) = c.section_bounds(1);
+        assert_eq!(b1, 192_000, "2 bars x 4 q x 24000 spq");
+        let pat = pat12();
+        let cl = Clip::new(0, 0);
+        let mut ev = Vec::new();
+        stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
+        let got = ons(&ev);
+        let want: Vec<u64> = (0..12u64)
+            .map(|q| {
+                if q < 8 {
+                    q * 24_000
+                } else {
+                    192_000 + (q - 8) * 32_000 // 90 bpm = 32000 samples/quarter
+                }
+            })
+            .collect();
+        assert_eq!(got, want, "hand constants");
+        for (q, g) in got.iter().enumerate() {
+            assert_eq!(*g, c.walk_ticks(0, q as u32 * PPQ as u32), "seam walk q={q}");
+        }
+        // A legacy (no map) stage of the same clip must DIFFER after the
+        // boundary — the pin really exercises the map.
+        let mut lev = Vec::new();
+        stage_midi_events(&pat, &cl, SR, TickCtx::legacy(), &mut lev);
+        assert_ne!(ons(&lev), got);
+        assert_eq!(ons(&lev)[..8], got[..8], "section 0 is untouched");
+    }
+
+    /// A note straddling the boundary: its note-off lands where the SEAM
+    /// says (the tail of the note runs at the new tempo).
+    #[test]
+    fn v420_note_straddling_a_boundary_spans_both_tempos() {
+        let c = two_sections().compile(SR);
+        let mut pat = Pattern::new(120);
+        pat.len_ticks = 12 * PPQ as u32;
+        // starts 1 quarter before the boundary, 3 quarters long
+        pat.notes.push(note(7 * PPQ as u32, 3 * PPQ as u32));
+        let mut ev = Vec::new();
+        stage_midi_events(&pat, &Clip::new(0, 0), SR, TickCtx::new(Some(&c), SR), &mut ev);
+        let on = ev.iter().find(|e| e.1 == 3).unwrap().0;
+        let off = ev.iter().find(|e| e.1 == 0).unwrap().0;
+        assert_eq!(on, 7 * 24_000);
+        // 1 quarter at 120 (to 192000) + 2 quarters at 90 (64000)
+        assert_eq!(off, 192_000 + 64_000);
+    }
+
+    /// A clip placed INSIDE section 1 plays at that section's tempo (the
+    /// walk starts at the clip, not at bar 0).
+    #[test]
+    fn v420_clip_inside_a_later_section_uses_its_tempo() {
+        let c = two_sections().compile(SR);
+        let mut pat = Pattern::new(120); // authored at 120, plays at 90
+        pat.notes.push(note(PPQ as u32, 120));
+        let cl = Clip::new(0, 200_000);
+        let mut ev = Vec::new();
+        stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
+        assert_eq!(ons(&ev), vec![200_000 + 32_000]);
+    }
+
+    /// `Clip.cut` (head trim) stays pattern-relative: the surviving notes
+    /// keep their walked positions measured from the clip start.
+    #[test]
+    fn v420_cut_head_walks_from_the_clip_start() {
+        let c = two_sections().compile(SR);
+        let pat = pat12();
+        let mut cl = Clip::new(0, 100_000);
+        cl.cut = 48_000; // 2 quarters of pattern time at 120 bpm
+        let mut ev = Vec::new();
+        stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
+        let got = ons(&ev);
+        assert_eq!(got.len(), 10, "quarters 0,1 trimmed away");
+        // quarter 2 sits at the clip start; quarter q at walk((q-2)*PPQ).
+        for (i, g) in got.iter().enumerate() {
+            let q = i as u32 + 2;
+            assert_eq!(*g, 100_000 + c.walk_len(100_000, (q - 2) * PPQ as u32), "q={q}");
+        }
+    }
+
+    /// ACCEPTANCE 2: a single-section map (or none, or a wrong-rate one) is
+    /// BYTE-IDENTICAL to the legacy path for every staged lane, over the
+    /// bpm x clip-offset x cut sweep.
+    #[test]
+    fn v420_single_section_is_byte_identical_to_legacy() {
+        let mut base = pat12();
+        base.ccs.push(crate::midipat::Cc { at: 100, ch: 0, num: 1, val: 5 });
+        for bpm in [20u32, 77, 90, 120, 133, 300] {
+            let one = TempoMap::single(bpm, 4, 1).compile(SR);
+            let other_rate = TempoMap::single(bpm, 4, 1).compile(44_100);
+            let mut p = base.clone();
+            p.bpm = bpm as u16;
+            for (pos, cut) in [(0u64, 0u64), (12_345, 0), (7, 4_321)] {
+                let mut cl = Clip::new(0, pos);
+                cl.cut = cut;
+                let mut a = Vec::new();
+                stage_midi_events(&p, &cl, SR, TickCtx::legacy(), &mut a);
+                for ctx in [
+                    TickCtx::new(Some(&one), SR),
+                    TickCtx::new(None, SR),
+                    TickCtx::new(Some(&other_rate), SR),
+                ] {
+                    assert!(!ctx.follows_map());
+                    let mut b = Vec::new();
+                    stage_midi_events(&p, &cl, SR, ctx, &mut b);
+                    assert_eq!(a, b, "bpm {bpm} pos {pos} cut {cut}");
+                }
+            }
+        }
+    }
+
+    /// The RT stager (`stage_track_events`) follows the map block by block:
+    /// every note-on lands at the seam sample, offsets are block-relative.
+    #[test]
+    fn v420_rt_stager_follows_the_map_across_blocks() {
+        let c = two_sections().compile(SR);
+        let pat = pat12();
+        let mut arr = Arrangement::default();
+        arr.insert(0, 0, Clip::new(0, 0));
+        let cache: Vec<Option<Arc<Pattern>>> = vec![Some(Arc::new(pat))];
+        const BLOCK: usize = 512;
+        let mut abs = Vec::new();
+        let mut ring = 0u64;
+        for p0 in (0..300_000usize).step_by(BLOCK) {
+            let mut ev = Vec::new();
+            stage_track_events(
+                0, &arr, &cache, &[], &[], false, true, p0 as u64, (p0 + BLOCK) as u64, BLOCK,
+                SR, TickCtx::new(Some(&c), SR), &mut ev, &mut ring, None,
+            );
+            for e in ev.iter().filter(|e| e.1 == 3) {
+                abs.push(p0 as u64 + e.0 as u64);
+            }
+        }
+        let want: Vec<u64> = (0..12u32).map(|q| c.walk_ticks(0, q * PPQ as u32)).collect();
+        assert_eq!(abs, want);
+    }
+
+    /// Engine publish seam: `set_tempo_map` bumps the gen, round-trips the
+    /// Arc, and clears with `None`.
+    #[test]
+    fn v420_engine_publishes_the_tempo_map() {
+        let e = Engine::new();
+        assert!(e.tempo_map().is_none());
+        let g0 = e.tempo_gen();
+        let m = Arc::new(two_sections().compile(SR));
+        e.set_tempo_map(Some(m.clone()));
+        assert_eq!(e.tempo_gen(), g0 + 1);
+        assert_eq!(e.tempo_map().unwrap().len(), 2);
+        e.set_tempo_map(None);
+        assert!(e.tempo_map().is_none());
+        assert_eq!(e.tempo_gen(), g0 + 2);
+    }
+
+    /// Offline sync push: a multi-section map reports the playing section's
+    /// tempo, its bar length in quarters and the CONTINUOUS quarter
+    /// position; a single-section map (or none) keeps the legacy numbers.
+    #[test]
+    fn v420_sync_push_follows_the_map() {
+        let e = Engine::new();
+        let legacy = offline_sync(&e, SR, 96_000);
+        e.set_tempo_map(Some(Arc::new(TempoMap::single(120, 4, 1).compile(SR))));
+        let one = offline_sync(&e, SR, 96_000);
+        assert_eq!(legacy.bpm.to_bits(), one.bpm.to_bits());
+        assert_eq!(legacy.pos_beats.to_bits(), one.pos_beats.to_bits());
+        let c = Arc::new(two_sections().compile(SR));
+        e.set_tempo_map(Some(c.clone()));
+        let s0 = offline_sync(&e, SR, 96_000); // 4 quarters in, section 0
+        assert_eq!((s0.bpm, s0.beats_per_bar, s0.pos_beats), (120.0, 4.0, 4.0));
+        let s1 = offline_sync(&e, SR, 192_000 + 32_000); // 1 quarter into 3/4 @ 90
+        assert_eq!((s1.bpm, s1.beats_per_bar), (90.0, 3.0));
+        assert!((s1.pos_beats - 9.0).abs() < 1e-9, "pos_beats {}", s1.pos_beats);
     }
 }
