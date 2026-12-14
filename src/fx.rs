@@ -8060,6 +8060,126 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert!(v266.contains("v266_remove_midopen"), "v266: cargo-run line not renamed");
     }
 
+    /// v492 (t_92cdb109 plugin debt sweep): FNV-1a over the raw f32 bits of
+    /// a driven output; pins that the create-time / k_*-guarded hoists are
+    /// BIT-identical to the per-sample originals.
+    fn v492_bits_hash(out: &[[f32; 2]]) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for f in out {
+            for v in f {
+                h = (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+
+    /// Goldens captured from the PRE-v492 scripts (origin/staging 20a66af):
+    /// overdrive's ~35 Hz DC pole moved from a per-sample exp() to create(),
+    /// pitchshft's tone powf/exp and shift-ratio powf moved behind k_*
+    /// guards. All pure functions of unchanged inputs => output bits equal.
+    /// Measured (taskset -c 2, 9 interleaved runs, bench dlopen rig):
+    /// overdrive 26.2 -> 20.3 ns/sample, pitchshft 215 -> 204 (mode 0) and
+    /// 222 -> 205 (mode 1) ns/sample.
+    #[test]
+    fn v492_hoisted_coefficients_are_bit_identical() {
+        if !rustc_available() {
+            return;
+        }
+        let capture = std::env::var("SLOOPER_V492_CAPTURE").is_ok();
+        let dir = temp_dir("v492hoist");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let mut report = String::new();
+        let cases: [(&str, Option<f32>); 4] = [
+            ("overdrive", None),
+            ("pitchshft", Some(0.0)),
+            ("pitchshft", Some(1.0)),
+            ("pitchshft", Some(2.0)),
+        ];
+        for (stem, mode) in cases {
+            let inst = reg
+                .create_instance(stem, 48000.0, &[])
+                .unwrap_or_else(|| panic!("{stem}: instance"));
+            let d = reg.desc(stem).expect("desc");
+            let mut out = Vec::with_capacity(14400);
+            let mut prev = 0.0f32;
+            let mut sd = 0x5DEECE66u64;
+            for i in 0..14400usize {
+                let ns = {
+                    sd = sd
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((sd >> 40) as f32) / 8388608.0 - 1.0
+                };
+                let x = 0.35 * (2.0 * std::f32::consts::PI * 233.0 * i as f32 / 48000.0).sin()
+                    + if i / 1200 % 2 == 0 { 0.3 * ns } else { 0.0 };
+                let mut p = v230_program(d, i);
+                if let Some(m) = mode {
+                    p[0] = m;
+                }
+                let (l, r) = unsafe { inst.process_raw((x, 0.9 * x), prev, &p) };
+                prev = x;
+                out.push([l, r]);
+            }
+            let h = v492_bits_hash(&out);
+            if capture {
+                report.push_str(&format!("        (\"{stem}\", {mode:?}, 0x{h:016x}),\n"));
+                continue;
+            }
+            let want = V492_GOLDS
+                .iter()
+                .find(|(n, m, _)| *n == stem && *m == mode)
+                .unwrap_or_else(|| panic!("no v492 golden for {stem} {mode:?}"))
+                .2;
+            assert_eq!(h, want, "{stem} mode {mode:?}: output bits drifted from the pre-v492 golden");
+        }
+        if capture {
+            println!("=== V492_GOLDS paste ===\n{report}=== END ===");
+        }
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const V492_GOLDS: &[(&str, Option<f32>, u64)] = &[
+        ("overdrive", None, 0xabe6263ea37dbd33),
+        ("pitchshft", Some(0.0), 0x7099a69dc9c056ba),
+        ("pitchshft", Some(1.0), 0x83ead25c1aaa541d),
+        ("pitchshft", Some(2.0), 0x07aad7b0ad0ee265),
+    ];
+
+    /// v492 source law: dead state / redundant `unsafe` stay gone, the
+    /// hoists stay hoisted. Needles are concat!-split so this literal does
+    /// not match its own text.
+    #[test]
+    fn v492_plugin_debt_stays_retired() {
+        let enh = include_str!("../effects/enhancer.rs");
+        assert!(!enh.contains(concat!("    pre", ": f64,")), "enhancer: dead `pre` field back");
+        assert!(!enh.contains(concat!("struct St {\n    sr", ": f64,")), "enhancer: dead `sr` field back");
+        let od = include_str!("../effects/overdrive.rs");
+        assert!(od.contains(concat!("let a = s.c", "_dc;")), "overdrive: DC pole not read from state");
+        assert!(!od.contains(concat!("one_c(35.0, s", ".sr)")), "overdrive: per-sample DC exp() back");
+        assert!(od.contains(concat!("c_dc: one_c(35.0, ", "sr),")), "overdrive: create-time DC pole missing");
+        let ps = include_str!("../effects/pitchshft.rs");
+        assert!(ps.contains(concat!("if tone != s.k", "_tone")), "pitchshft: tone guard missing");
+        assert!(ps.contains(concat!("if cents != s.k", "_cents")), "pitchshft: ratio guard missing");
+        for (name, src) in [
+            ("waveshaper", include_str!("../effects/waveshaper.rs")),
+            ("space_echo", include_str!("../effects/space_echo.rs")),
+            ("parametric_eq", include_str!("../effects/parametric_eq.rs")),
+        ] {
+            // The GuiApiV1 fn-pointers are safe to call, so wrapping them in
+            // `unsafe` was dead (rustc -W unused-unsafe: 3 + 3 + 11 sites
+            // pre-v492).
+            for needle in [
+                concat!("unsafe { (api.get_param", ")"),
+                concat!("unsafe { (api.set_param", ")"),
+                concat!("unsafe { (api.text_width", ")"),
+            ] {
+                assert!(!src.contains(needle), "{name}: redundant unsafe around {needle}");
+            }
+        }
+    }
+
     #[test]
     fn v349_sidechain_duck_preset_matches_old_defaults() {
         let ps = builtin_presets("compressor");
