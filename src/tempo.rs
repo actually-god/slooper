@@ -335,6 +335,26 @@ pub struct BarBeat {
     pub section: usize,
 }
 
+/// Which tier a grid line belongs to (the painter's brightness law:
+/// bar > beat > snap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridKind {
+    Bar,
+    Beat,
+    Snap,
+}
+
+/// One vertical grid line: exact (unrounded) timeline sample, its tier, the
+/// 0-based bar it belongs to and that bar's length in samples (the ruler
+/// number gate reads it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridLine {
+    pub s: f64,
+    pub kind: GridKind,
+    pub bar: u32,
+    pub bar_span: f64,
+}
+
 /// A [`TempoMap`] compiled for one sample rate: immutable, binary-searched
 /// (<= 64 entries), allocation-free on every lookup (RT-safe to read).
 #[derive(Clone, Debug, PartialEq)]
@@ -379,6 +399,74 @@ impl CompiledMap {
     pub fn section_bounds(&self, k: usize) -> (u64, Option<u64>) {
         let k = k.min(self.secs.len() - 1);
         (self.secs[k].start_s, self.secs.get(k + 1).map(|c| c.start_s))
+    }
+
+    // ---- grid lines (the painters' one source) --------------------------
+
+    /// v422 (tm-grid-ui): the vertical grid lines of every section that
+    /// intersects the sample window `[lo, hi]` — the ONE enumeration the
+    /// main-grid painter reads. A section's lines restart at ITS downbeat
+    /// (`start_s_f`), step by ITS beat length (`spq_grid * beat_q`) and
+    /// group into bars of ITS numerator; nothing is emitted at or past the
+    /// next section's downbeat (that line is the next section's bar line).
+    /// `pps` = pixels per sample (zoom): beat/bar lines need > 3 px per
+    /// beat (the legacy painter's gate), snap lines > 4 px per step.
+    /// `snap_denom` = the snap grid as a 1/N whole-note denominator (`None`
+    /// = no sub-beat tier). Snap steps that land on a beat line are skipped
+    /// (the beat line owns that x). Lines come out snap-first so a caller
+    /// painting in order leaves bar over beat over snap, section by section.
+    pub fn grid_lines(&self, lo: f64, hi: f64, pps: f64, snap_denom: Option<u32>) -> Vec<GridLine> {
+        let mut out = Vec::new();
+        for (k, c) in self.secs.iter().enumerate() {
+            let end = self.secs.get(k + 1).map_or(f64::INFINITY, |n| n.start_s_f);
+            if end <= lo || c.start_s_f > hi {
+                continue;
+            }
+            let spb = c.spq_grid * c.beat_q;
+            if spb * pps <= 3.0 {
+                continue;
+            }
+            let num = c.num.max(1) as u64;
+            let bar_span = spb * num as f64;
+            let w0 = lo.max(c.start_s_f);
+            let w1 = hi.min(end);
+            if let Some(d) = snap_denom {
+                let unit = c.spq_grid * crate::quantize::BEATS_PER_WHOLE as f64 / d.max(1) as f64;
+                if unit * pps > 4.0 {
+                    let j0 = (((w0 - c.start_s_f) / unit) as u64).saturating_sub(1);
+                    let j1 = (((w1 - c.start_s_f) / unit) as u64) + 2;
+                    for j in j0..j1.min(j0 + 8192) {
+                        let s = c.start_s_f + j as f64 * unit;
+                        if s >= end - 1e-6 {
+                            break;
+                        }
+                        let on_beat = s - c.start_s_f;
+                        let nb = (on_beat / spb).round();
+                        if (on_beat - nb * spb).abs() < 1e-6 * spb.max(1.0) {
+                            continue;
+                        }
+                        let bar = c.start_bar + ((on_beat / bar_span).floor().max(0.0) as u32);
+                        out.push(GridLine { s, kind: GridKind::Snap, bar, bar_span });
+                    }
+                }
+            }
+            let b0 = (((w0 - c.start_s_f) / spb) as u64).saturating_sub(1);
+            let b1 = (((w1 - c.start_s_f) / spb) as u64) + 2;
+            for b in b0..b1.min(b0 + 4096) {
+                let s = c.start_s_f + b as f64 * spb;
+                if s >= end - 1e-6 {
+                    break;
+                }
+                let is_bar = b % num == 0;
+                out.push(GridLine {
+                    s,
+                    kind: if is_bar { GridKind::Bar } else { GridKind::Beat },
+                    bar: c.start_bar + (b / num) as u32,
+                    bar_span,
+                });
+            }
+        }
+        out
     }
 
     // ---- sample <-> quarter <-> tick (float-beat law, continuous) -------
