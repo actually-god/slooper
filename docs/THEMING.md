@@ -603,7 +603,14 @@ rejected. Bound sites: the fader slider sites (strip/column/master), the
 strip + column mute/solo buttons, the REC lamp, and (v396, S5) the FX param
 rows — the knob skin's `$rect.*` is the square knob zone at the left end of the
 row's slider rect, and `replace` strips only the slider's rail/handle (the value
-box + label stay).
+box + label stay). The bundled `analog` theme has used `replace` + `paint`
+on `fader`, `toggle` and `led` since v398 (its `ticks` overlay is gone — the
+printed scale lives in the fader skin). Orientation recipe: the language has no
+comparison operator, so ONE `paint` list serves a vertical and a horizontal
+slider by blending on `clamp($rect.h - $rect.w, 0.0, 1.0)`; a slider's handle
+centre rides `n * L + (0.3 - 0.6 * n) * T` from its low end (`T` =
+`min($rect.w, $rect.h)`, `L` = `max(...)`) — a mark placed at `$unity` with the
+same formula sits under the cap at unity.
 
 Seam homes (v338 completes the design § 11.4 list): **fader** = the
 mix-page vol/gain/pan faders + the dock-strip vol/gain/pan sliders + the

@@ -336,6 +336,7 @@ contract). Every slice: `cargo test design_audit` before pixel changes, both-OS 
   at two track heights), `v<NN>_analog_state_by_shape` (mute/solo/rec differ with colors masked).
 - **Docs:** `analog.md` "alternate path" table rewritten per control (the skin is now the whole
   paint; the un-themed path = built-in).
+- **SHIPPED v398 (2026-12-14):** `themes/analog.theme.jsonc` `fader` / `toggle` / `led` are replacing skins (8 / 3 / 3 `paint[]` primitives); the `ticks` overlay element is gone (8 overlay elements remain). ONE fader recipe serves both orientations by blending on `clamp($rect.h - $rect.w, 0, 1)` and mirrors egui's slider travel maths, so the printed unity notch sits exactly under the cap at unity. Pins `v398_analog_scale_marks_at_unity`, `v398_analog_state_by_shape`, `v398_analog_replaces_base_paint_everywhere`; retargeted `v338_analog_paint_only` / `_contrast_matrix` / `_ledger_doc` / `_fader_seam_strip` / `_toggle_led_seams` / `v338_analog_bundled_resolves_clean`.
 
 ### S5 — FX param rows themed through the SHARED renderer *(MUST)*
 - **Change:** move the `knob` seam INTO `fxgui::param_row` (370; slider branch 415-426) and add the
