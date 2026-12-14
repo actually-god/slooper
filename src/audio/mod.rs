@@ -7561,15 +7561,15 @@ impl Proc {
         if bars == 0 {
             return;
         }
-        let grid = crate::tempo::metro::MetroGrid::new(
+        let lead = crate::tempo::metro::MetroGrid::lead_in_for(
             self.tempo_cache.as_deref(),
             self.sr,
             self.engine.metro_bpm.load(Ordering::Relaxed),
-            None,
             self.engine.metro_sub.load(Ordering::Relaxed),
             self.engine.metro_num.load(Ordering::Relaxed),
+            self.engine.pos(),
+            bars,
         );
-        let lead = grid.lead_in(self.engine.pos(), bars);
         self.cin_lead = lead;
         self.cin_total = lead.len_samples();
         self.cin_left = self.cin_total;
