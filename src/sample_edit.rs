@@ -166,6 +166,30 @@ pub struct SampleEdit {
     /// dangling ⇒ linear. Persisted now so the selection survives.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub loop_xf_name: String,
+    /// v442 (card t_64880107, sampler envelope series): per-recording
+    /// amplitude envelope of a sampler VOICE (declick). `None` = UNSET /
+    /// AUTO — the engine/default cards substitute the shipped value; a
+    /// set value is an explicit user choice. NAMING: `attack_offset_ms`
+    /// above SKIPS leading audio; these are amplitude-shape fields, hence
+    /// the `env_` prefix. Runtime fields like the loop/trim set: `render`
+    /// never reads them, the host clamps everything (`synth::env_params`)
+    /// and serves them via `SynthHostV1::load_env`. Attack ramp length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_attack_ms: Option<f32>,
+    /// v442: decay time from the attack peak down to `env_sustain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_decay_ms: Option<f32>,
+    /// v442: sustain level 0..=1 (1 = no decay stage audible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_sustain: Option<f32>,
+    /// v442: release ramp length on note-off / tail cut / buffer end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_release_ms: Option<f32>,
+    /// v442: shape id of the env ramps — the `XfCurve` id space (0 linear,
+    /// 1 sine, 2 cosine, 3 exp in, 4 exp out, 5 log, 255 custom), reused,
+    /// NOT a new enum. Unknown ids fold to linear in the host clamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_curve: Option<u8>,
 }
 
 /// v195 § 7 verbatim: the seam default is `sine` (id 1, equal-power) —
@@ -195,6 +219,11 @@ impl Default for SampleEdit {
             tail_cut_ms: 0.0,
             loop_xf_curve: default_loop_xf(),
             loop_xf_name: String::new(),
+            env_attack_ms: None,
+            env_decay_ms: None,
+            env_sustain: None,
+            env_release_ms: None,
+            env_curve: None,
         }
     }
 }
@@ -244,7 +273,7 @@ fn resample_to(x: &[f32], out_len: usize) -> Vec<f32> {
 
 /// Classic WSOLA: Hann-windowed overlap-add with best-continuity segment
 /// search (no FFT). `factor` = output length / input length.
-fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
+pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
     let n = x.len();
     // v63: the window must fit several times into the buffer — a 2048-px
     // window on a 100 ms one-shot left barely two frames, the analysis
@@ -326,6 +355,108 @@ fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
     out.truncate(end);
     if out.is_empty() {
         return vec![0.0];
+    }
+    out
+}
+
+/// v431 (tm-toggle-audio, docs/TEMPO-MAP-DESIGN.md § 7): piecewise
+/// time-stretch for PRESERVE RHYTHM. `segs` = `(in_len, out_len)` pairs that
+/// consume `src` front to back; segment `j` is stretched by
+/// `out_len / in_len` (pitch preserved, ~1.0 copies verbatim) and laid at
+/// the running output offset, so the result is EXACTLY `sum(out_len)`
+/// samples. Seams: each stretched piece is rendered with pre/post-roll
+/// (WSOLA's own Hann ramp lands in discarded audio), its start lag is
+/// searched (+-`D`) against the previous piece's overhang so the two are in
+/// phase, then the overlap crossfades with complementary raised-cosine
+/// weights (the pieces are coherent, so amplitudes — not powers — sum to
+/// unity: no dip, no click). Deterministic.
+pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
+    let xf_len: usize = 512; // seam crossfade length
+    let search_d: usize = 384; // lag search radius
+    let roll: usize = 2048; // pre/post-roll fed to WSOLA
+    let total: usize = segs.iter().map(|s| s.1 as usize).sum();
+    let mut out = vec![0.0f32; total];
+    let fade_in = |k: usize, n: usize| 0.5 - 0.5 * (std::f32::consts::PI * (k as f32 + 0.5) / n as f32).cos();
+    let (mut ai, mut oi) = (0usize, 0usize);
+    let mut prev_tail: Vec<f32> = Vec::new();
+    for (j, &(il, ol)) in segs.iter().enumerate() {
+        let (il, ol) = (il as usize, ol as usize);
+        let last = j + 1 == segs.len();
+        let ident = il == 0 || il.abs_diff(ol) <= 1;
+        let next_ident = segs.get(j + 1).is_none_or(|n| n.0.abs_diff(n.1) <= 1);
+        // Two verbatim neighbours are already continuous: no seam at all.
+        let xf = if last || (ident && next_ident) { 0 } else { xf_len.min(ol / 2).min(il / 2) };
+        let factor = ol as f64 / il.max(1) as f64;
+        let ext_src = if ident { xf } else { (xf as f64 / factor).ceil() as usize };
+        let a = ai.min(src.len());
+        let pre = a.min(roll);
+        let b_end = (ai + il + ext_src).min(src.len()).max(a);
+        let post = (src.len() - b_end).min(roll);
+        let piece = &src[a - pre..b_end + post];
+        let (y, pre_out) = if ident || piece.is_empty() {
+            (piece.to_vec(), pre)
+        } else {
+            // WSOLA's Hann ramps (clip head/tail) land in ZERO padding so
+            // the clip's own first/last samples are not attenuated.
+            let zp = if a == 0 { roll } else { 0 };
+            let zq = if post < roll && b_end == src.len() { roll } else { 0 };
+            let mut padded = Vec::with_capacity(zp + piece.len() + zq);
+            padded.resize(zp, 0.0);
+            padded.extend_from_slice(piece);
+            padded.resize(zp + piece.len() + zq, 0.0);
+            // WSOLA lands SHORT on strongly periodic material (the analysis
+            // cursor outruns the target hop). A short render would leave a
+            // silent tail, so re-run with the factor corrected by the
+            // measured shortfall (<= 3 passes; the bake is off-RT).
+            let need = ol + xf + (zp + pre) * 3 / 2 + 8;
+            let mut f_try = factor;
+            let mut y = wsola(&padded, f_try);
+            for _ in 0..3 {
+                let eff = y.len() as f64 / padded.len() as f64;
+                if y.len() as f64 >= need as f64 * 0.999 || eff <= 0.0 {
+                    break;
+                }
+                f_try *= need as f64 / y.len() as f64;
+                y = wsola(&padded, f_try);
+            }
+            let eff = y.len() as f64 / padded.len() as f64;
+            (y, ((zp + pre) as f64 * eff).round() as usize)
+        };
+        let mut start = pre_out;
+        let head = prev_tail.len();
+        if head > 0 {
+            let lo = pre_out.saturating_sub(search_d);
+            let hi = (pre_out + search_d).min(y.len().saturating_sub(head));
+            let mut best = f64::MAX;
+            let mut cand = lo;
+            while cand <= hi {
+                let mut err = 0.0f64;
+                for (k, &pt) in prev_tail.iter().enumerate() {
+                    let d = pt as f64 - y.get(cand + k).copied().unwrap_or(0.0) as f64;
+                    err += d * d;
+                }
+                let score = err + (cand.abs_diff(pre_out) as f64).powi(2) * 1e-9;
+                if score < best {
+                    best = score;
+                    start = cand;
+                }
+                cand += 1;
+            }
+        }
+        for k in 0..ol {
+            let v = y.get(start + k).copied().unwrap_or(0.0);
+            let w = if k < head { fade_in(k, head) } else { 1.0 };
+            let mut v = v * w;
+            if k < head {
+                v += prev_tail[k] * (1.0 - fade_in(k, head));
+            }
+            out[oi + k] = v;
+        }
+        prev_tail = (0..xf)
+            .map(|k| y.get(start + ol + k).copied().unwrap_or(0.0))
+            .collect();
+        ai += il;
+        oi += ol;
     }
     out
 }
@@ -578,6 +709,30 @@ mod tests {
         );
         assert!((o.len() as f32 / s.len() as f32 - 2.0).abs() < 0.02);
         assert!((zc_freq(&o, 48000) - 150.0).abs() < 6.0, "pitch halves");
+    }
+
+    /// v431: piecewise warp lays EXACT output lengths, passes ratio-1
+    /// segments through verbatim and joins stretched pieces without a step.
+    #[test]
+    fn v431_warp_exact_lengths_identity_and_seam() {
+        let x = sine(96_000, 440.0, 48_000);
+        // all-identity: byte-for-byte the source.
+        let same = warp(&x, &[(48_000, 48_000), (48_000, 48_000)]);
+        assert_eq!(same.len(), x.len());
+        assert!(same.iter().zip(&x).all(|(a, b)| a.to_bits() == b.to_bits()), "identity warp copies");
+        // identity then 4/3 stretch: exact total, bounded seam step.
+        let y = warp(&x, &[(48_000, 48_000), (48_000, 64_000)]);
+        assert_eq!(y.len(), 112_000);
+        let slope = 2.0 * std::f32::consts::PI * 440.0 / 48_000.0;
+        let worst = y[47_000..49_000].windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(worst < 2.0 * slope, "seam step {worst} vs slope {slope}");
+        let pk = y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(pk < 1.05, "no amplitude pile-up at the seam: {pk}");
+        // pitch kept in the stretched half (zero crossings per second).
+        let f = zc_freq(&y[60_000..104_000], 48_000);
+        assert!((f - 440.0).abs() < 0.08 * 440.0, "pitch {f}");
+        // compress too (3/4): exact length.
+        assert_eq!(warp(&x, &[(48_000, 48_000), (48_000, 36_000)]).len(), 84_000);
     }
 
     #[test]
@@ -843,6 +998,80 @@ mod tests {
         let base = SampleEdit { reverse: true, fade_in_ms: 5.0, ..Default::default() };
         let both = SampleEdit { reverse: true, fade_in_ms: 5.0, attack_offset_ms: 8.0, tail_cut_ms: 4.0, ..Default::default() };
         assert_eq!(render(&s, 48000, &both), render(&s, 48000, &base), "trim fields perturbed render");
+    }
+
+    // ===================== v442 acceptance pins (sampler env model) =====================
+
+    #[test]
+    fn v442_env_fields_default_unset_and_old_json_loads() {
+        let d = SampleEdit::default();
+        assert!(
+            d.env_attack_ms.is_none()
+                && d.env_decay_ms.is_none()
+                && d.env_sustain.is_none()
+                && d.env_release_ms.is_none()
+                && d.env_curve.is_none(),
+            "default = every env field UNSET/auto"
+        );
+        // A pre-v442 project (carries even v195 loop fields) loads clean.
+        let old = r#"{"reverse":false,"pingpong":false,"pitch_cents":0.0,
+            "bend_start_cents":0.0,"bend_end_cents":0.0,"stretch":1.0,
+            "preserve_pitch":true,"fade_in_ms":0.0,"fade_in":"Sin",
+            "fade_out_ms":0.0,"fade_out":"Sin","loop_on":true,"tail_cut_ms":4.0}"#;
+        let e: SampleEdit = serde_json::from_str(old).expect("old JSON must load");
+        assert!(e.loop_on && e.tail_cut_ms == 4.0, "old fields kept");
+        assert_eq!(e.env_attack_ms, None);
+        assert_eq!(e.env_curve, None);
+        assert!(!e.is_identity(), "loop edit stays non-identity");
+        // Explicit null also reads as unset.
+        let e2: SampleEdit = serde_json::from_str(
+            &old.replace("\"loop_on\":true", "\"loop_on\":true,\"env_sustain\":null"),
+        )
+        .unwrap();
+        assert_eq!(e2.env_sustain, None);
+    }
+
+    #[test]
+    fn v442_env_fields_serde_round_trip_and_unset_not_serialized() {
+        let d = serde_json::to_string(&SampleEdit::default()).unwrap();
+        assert!(!d.contains("env_"), "unset env fields must not serialize: {d}");
+        let e = SampleEdit {
+            env_attack_ms: Some(1.5),
+            env_decay_ms: Some(20.0),
+            env_sustain: Some(0.75),
+            env_release_ms: Some(8.25),
+            env_curve: Some(1),
+            ..Default::default()
+        };
+        assert!(!e.is_identity(), "an env-only edit is NOT identity (must persist)");
+        let j = serde_json::to_string(&e).unwrap();
+        for needle in ["\"env_attack_ms\":1.5", "\"env_decay_ms\":20.0", "\"env_sustain\":0.75", "\"env_release_ms\":8.25", "\"env_curve\":1"] {
+            assert!(j.contains(needle), "missing {needle} in {j}");
+        }
+        let back: SampleEdit = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, e, "round trip");
+        // A partially set record keeps unset fields unset.
+        let part = SampleEdit { env_release_ms: Some(3.0), ..Default::default() };
+        let back: SampleEdit = serde_json::from_str(&serde_json::to_string(&part).unwrap()).unwrap();
+        assert_eq!(back, part);
+        assert_eq!(back.env_attack_ms, None);
+    }
+
+    #[test]
+    fn v442_render_ignores_env_fields() {
+        let s: Vec<f32> = (0..640).map(|i| (i as f32 * 0.13).sin()).collect();
+        let env = SampleEdit {
+            env_attack_ms: Some(5.0),
+            env_decay_ms: Some(9.0),
+            env_sustain: Some(0.5),
+            env_release_ms: Some(7.0),
+            env_curve: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(render(&s, 48000, &env), s, "env-only edit must render untouched");
+        let base = SampleEdit { reverse: true, fade_in_ms: 5.0, ..Default::default() };
+        let both = SampleEdit { env_attack_ms: Some(5.0), env_curve: Some(4), ..base.clone() };
+        assert_eq!(render(&s, 48000, &both), render(&s, 48000, &base), "env fields perturbed render");
     }
 
     // ===================== v195 acceptance pins (SAMP-LP-3) =====================

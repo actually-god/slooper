@@ -393,7 +393,9 @@ pub enum ChainSave {
         bypass: bool,
         /// v189 (MIX-SC-1): per-consumer sidechain sources for this slot
         /// (see `ChainSave::Fx::sc_srcs`). Plugin slots STORE the pick;
-        /// the audible plugin SC bus is future work (docs/SIDECHAIN.md).
+        /// it feeds the plugin's SC input bus when the open entry exposes
+        /// one (v261) and the mixer's SC scope lists such rows (v435;
+        /// docs/SIDECHAIN.md).
         #[serde(default)]
         sc_srcs: Vec<u8>,
     },
@@ -1092,6 +1094,14 @@ pub struct Config {
     /// load bars.
     #[serde(default)]
     pub vel_edit_mode: u8,
+    /// v408 (card t_63650ba8): automation-manager freehand DRAW mode —
+    /// 0 = continuous (the smart-fit multi-point curve, the v406 behaviour),
+    /// 1 = simple (every Z+drag stroke commits as ONE curve point: a
+    /// single segment start -> end with the best-fit curvature). The same
+    /// meaning as `nb_draw_mode`, its own switch; a tool preference that
+    /// lives here, never in the saved curve asset.
+    #[serde(default)]
+    pub auto_draw_mode: u8,
     /// False only in configs written before 0.3.0, where volume was
     /// MIDI-linear (127 = 0 dB). `load` converts the stored faders once.
     #[serde(default)]
@@ -1136,9 +1146,10 @@ pub struct Config {
     /// separate field so older configs deserialize untouched).
     #[serde(default)]
     pub rec_prev: Vec<bool>,
-    /// v42: per-track LOOP-record ticks (parallel to rec_src, same trick).
+    /// v411: the ONE global loop-record toggle (top bar) — while on, every
+    /// record-armed audio track records in loop mode at REC start.
     #[serde(default)]
-    pub rec_loop: Vec<bool>,
+    pub rec_loop_all: bool,
     /// v29 R7: session copy of the project's MIDI-value bindings (the
     /// project file is authoritative on load; this keeps a bare session).
     #[serde(default)]
@@ -1364,6 +1375,11 @@ pub struct Config {
     /// rigs keep byte-identical behavior.
     #[serde(default)]
     pub mpe: bool,
+    /// v439: count-in before a recording starts - bars of metronome clicks
+    /// (0 = off, 1, 2 or 4) the transport plays before REC begins capturing
+    /// on the downbeat. The click sounds even when the metronome is off.
+    #[serde(default, deserialize_with = "de_count_in")]
+    pub count_in_bars: u32,
     /// W8b (Windows): open plugin editors INSIDE the main window (child
     /// HWND under the winit window, slooper-drawn chrome) instead of as
     /// free top-level windows. Ignored on Linux — editors there are always
@@ -1441,6 +1457,7 @@ impl Default for Config {
             vel_lane_h: default_vel_lane_h(),
             nb_draw_mode: 0,
             vel_edit_mode: 0,
+            auto_draw_mode: 0,
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
             snap_custom_presets: Vec::new(),
@@ -1470,7 +1487,7 @@ impl Default for Config {
             rack_group_by_dir: false,
             rec_src: vec![[true, false, false]; 8],
             rec_prev: Vec::new(),
-            rec_loop: Vec::new(),
+            rec_loop_all: false,
             value_binds: Vec::new(),
             drum: None,
             drum_kits: Vec::new(),
@@ -1512,6 +1529,7 @@ impl Default for Config {
             theme: default_theme(),
             ui_theme: String::new(),
             mpe: false,
+            count_in_bars: 0,
             win_editor_embed: false,
             win_midi_inputs: Vec::new(),
             win_audio_backend: default_audio_backend(),
@@ -1598,6 +1616,23 @@ fn default_metro_bpm() -> u32 {
 
 fn default_metro_sub() -> u32 {
     1
+}
+
+/// v439: the count-in lengths on offer (bars); anything else means off.
+pub const COUNT_IN_CHOICES: [u32; 4] = [0, 1, 2, 4];
+
+/// v439: clamp a requested count-in to the offered set (unknown = off).
+pub fn sanitize_count_in(bars: u32) -> u32 {
+    if COUNT_IN_CHOICES.contains(&bars) {
+        bars
+    } else {
+        0
+    }
+}
+
+fn de_count_in<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    use serde::Deserialize;
+    Ok(sanitize_count_in(u32::deserialize(d)?))
 }
 
 fn default_metro_num() -> u32 {
@@ -1729,6 +1764,26 @@ impl Config {
             .collect()
     }
 
+    /// v423: the per-track LOOP-record ticks (`rec_loop`, v42) are RETIRED in
+    /// favour of the ONE global toggle `rec_loop_all`. A pre-v423 file that
+    /// still carries `rec_loop` with ANY track on loads with the global
+    /// toggle on (the field itself is no longer modelled, so the next save
+    /// drops it). Returns true when the migration turned the toggle on.
+    pub fn migrate_legacy_rec_loop(&mut self, raw: &str) -> bool {
+        let any = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| {
+                v.get("rec_loop")
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.iter().any(|b| b.as_bool() == Some(true)))
+            })
+            .unwrap_or(false);
+        if any {
+            self.rec_loop_all = true;
+        }
+        any
+    }
+
     /// Load the config, falling back to defaults on any error.
     pub fn load() -> Self {
         let raw = std::fs::read_to_string(Self::path());
@@ -1747,6 +1802,9 @@ impl Config {
             },
             Err(_) => return Self::default(),
         };
+        if let Ok(s) = &raw {
+            cfg.migrate_legacy_rec_loop(s);
+        }
         if !cfg.vol_scale_v2 {
             // Pre-0.3 config: volumes were MIDI-linear (127 = 0 dB).
             cfg.master_vol = vol_midi_from_legacy(cfg.master_vol);
@@ -2175,7 +2233,6 @@ mod tests {
             rack_group_by_dir: true,
             rec_src: vec![[true, true, false], [false, false, true]],
             rec_prev: vec![true],
-            rec_loop: vec![true],
             value_binds: vec![ValueBind {
                 target: "track.vol".into(),
                 track: 1,

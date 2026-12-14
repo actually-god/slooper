@@ -66,6 +66,9 @@ pub(crate) mod mcp_windows;
 /// t_515ece15). A child module for the same reason as mcp_windows: the
 /// tools ride the App's private transport/save/load seams, one authority.
 pub(crate) mod mcp_transport;
+/// v436 (card t_a8287948): `tempo.sections.list/add/set/remove` — the tempo
+/// map's MCP twin of the '+ time' button / marker popover (one seam).
+pub(crate) mod mcp_tempo;
 
 /// v306 (card t_e6a5b12f): the `backend.stats` audio-health tool — the
 /// programmatic seam for the xrun count + DSP/RT load (before this, a
@@ -535,9 +538,6 @@ struct RecSrc {
     /// v42 "p": preview — bounce the track's PLAYBACK (its bus, post-FX)
     /// to an audio asset while the transport runs.
     preview: bool,
-    /// v42 "l": loop record — every pass of the timeline loop commits as
-    /// its own take, stacked as child clips, so the loop adds up live.
-    loop_rec: bool,
     midi: bool,
     auto: bool,
 }
@@ -608,9 +608,36 @@ struct AutoEdit {
     /// asset always stores samples; bars decide the grid, the labels and
     /// the snap the canvas edits with.
     len_bars: bool,
+    /// v406 (card t_cc79bf38): the Z+drag freehand stroke in flight, as
+    /// canvas fractions `(x 0..1 left→right, y 0..1 bottom→top)` — the
+    /// pitch tool's `nb_live` idiom. Non-empty = a stroke owns the press
+    /// (node arming / click-add stand down); committed or cleared on release.
+    stroke: Vec<(f32, f32)>,
+    /// v406: this editor's own undo history over `(target, nodes)` — the
+    /// roll-buffer idiom (`roll_hist_observe`): snapshot-at-rest, ONE entry
+    /// per finished edit (a whole stroke = one step).
+    hist: crate::history::History<(String, Vec<crate::automation::Node>)>,
 }
 
 impl AutoEdit {
+    /// v406 (card t_cc79bf38): the editor's own undo watcher — twin of
+    /// `roll_hist_observe`. Seeds on first sight; afterwards commits ONE
+    /// entry per finished edit (state differs from the base AND no pointer
+    /// button is down; `force` commits a pending change right now).
+    fn hist_observe(&mut self, pointer_down: bool, force: bool) {
+        if self.hist.base().is_none() {
+            self.hist.seed((self.target.clone(), self.nodes.clone()));
+            return;
+        }
+        let dirty = self
+            .hist
+            .base()
+            .is_some_and(|b| b.0 != self.target || b.1 != self.nodes);
+        if dirty && (force || !pointer_down) {
+            self.hist.commit((self.target.clone(), self.nodes.clone()));
+        }
+    }
+
     /// v394: the window's snap grid as a whole-note denominator (`1/N`) —
     /// the custom pick when set, else the SUBDIVISIONS row's `4 * steps`
     /// (the `App::snap_denom` law).
@@ -870,6 +897,11 @@ struct ProjSnap {
     midi_binds: [Option<MidiBind>; N_ACTIONS],
     knob_cal: Vec<Option<MidiAxisCal>>,
     short_keys: [Option<egui::Key>; N_ACTIONS],
+    /// v405: per-track whole-chain enable (the strip/column `fx` toggle).
+    chain_on: Vec<bool>,
+    /// v424: the tempo-map sections AFTER section 0 (section 0 is the
+    /// metronome boxes, exactly as before — box edits stay out of history).
+    tempo_rest: Vec<crate::tempo::TempoSection>,
 }
 
 /// v377: the Ctrl/Cmd+key history combo in this frame's events, read from
@@ -1451,6 +1483,10 @@ struct ClipboardItem {
     fade_out: u64,
     /// v58: clip color travels with copy/paste.
     color: Option<u8>,
+    /// v440: tempo-follow travels with copy/paste/duplicate (a copy of a
+    /// Rhythm clip stays Rhythm). `None` = a rack-asset copy: no source
+    /// clip, so the paste inherits the project default like any new clip.
+    follow: Option<crate::tempo::Follow>,
 }
 
 /// The clipboard: one copied group (pasted at the playhead on the target
@@ -2064,8 +2100,8 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         .button("REC group (selection)")
         .on_hover_text(format!(
             "join the {} selected track(s) to the record group so they arm \
-             and stop TOGETHER from the top-bar 'REC GROUP' button (loop \
-             'l' is shared); leave with 'Leave group' below",
+             and stop TOGETHER from the top-bar 'REC GROUP' button; leave \
+             with 'Leave group' below",
             n_sel
         ))
         .clicked()
@@ -2264,7 +2300,8 @@ pub enum ChainRow {
         bypass: bool,
         /// v189 (MIX-SC-1): per-consumer sidechain sources for this slot
         /// (see `ChainRow::Script::sc_srcs`). Plugin slots STORE the pick;
-        /// the audible plugin SC bus is future work (docs/SIDECHAIN.md).
+        /// it reaches the plugin's SC bus (v261) and the mixer offers the
+        /// picker only when the open entry `has_sc_bus` (v435).
         sc_srcs: u128,
     },
 }
@@ -2323,6 +2360,21 @@ fn chain_row_label(row: &ChainRow) -> String {
     match row {
         ChainRow::Script { stem, .. } => stem.clone(),
         ChainRow::Vst { name, .. } => name.clone(),
+    }
+}
+
+/// v435 (card t_6aad5b7c): the per-slot SC pick of a row that can take one
+/// — a script row, or a hosted plugin row whose open entry exposes a
+/// side-chain input bus (`StageEntry::has_sc_bus`). None = no picker on
+/// this row (VST2, SC-less plugin, still-loading plugin): the ONE read the
+/// popup, the cable chooser, the toggle seam and the mixer badges share.
+fn chain_row_sc_pick(row: &ChainRow) -> Option<u128> {
+    match row {
+        ChainRow::Script { sc_srcs, .. } => Some(*sc_srcs),
+        ChainRow::Vst { sc_srcs, entry, .. } => entry
+            .as_ref()
+            .is_some_and(|e| e.has_sc_bus())
+            .then_some(*sc_srcs),
     }
 }
 
@@ -2757,6 +2809,15 @@ pub struct App {
     /// pulls THAT window out, the docked-editor muscle memory), because a tab
     /// group's shared header rect cannot tell its members apart.
     tab_rects: Vec<(usize, [f32; 4])>,
+    /// v422 (card t_c93dc8cb): the layer egui ITSELF gave each window's
+    /// FLOATING chrome, indexed by roster slot — the z-order ground truth
+    /// for `gesture_layer_owns` (the "a gesture fires through a covering
+    /// window" class). Recorded from `Window::show`'s OWN response by
+    /// `note_float_layer` at every float paint site (never reconstructed
+    /// from a builder id — the v385 `float_wheel_layer` drift); the
+    /// docked/hidden slots are cleared every frame by `free_drag_pass`, so
+    /// a stale layer can never win a press. `None` = no float painted.
+    win_float_layers: Vec<Option<egui::LayerId>>,
     /// v47 R2: named window-layout templates (persisted) and the
     /// capture-name box (transient).
     win_layouts: Vec<crate::config::WinLayout>,
@@ -2775,6 +2836,11 @@ pub struct App {
     /// v42/MPE: Settings switch — bend/poly-AT from the port reach
     /// instruments (mirrored into the engine every frame it changes).
     mpe_on: bool,
+    /// v439: count-in bars (0/1/2/4) played before a recording starts.
+    count_in_bars: u32,
+    /// v444 (card t_d5e05f6c): the bars the top-bar COUNT-IN toggle restores when
+    /// it is switched back on (session-only; the persisted value is `count_in_bars`).
+    count_in_last: u32,
     /// v107/MCP: mirrors of the `Config::mcp_*` trio (Settings ▸
     /// AUTOMATION). The server itself starts/stops hot from the frame
     /// loop (`mcp_frame`) — a restart is never needed for any of them.
@@ -2906,15 +2972,41 @@ pub struct App {
     loop_area: (u64, u64),
     /// Which area-handle is being dragged on the ruler (0 = start, 1 = end).
     drag_loop_handle: Option<u8>,
+    /// v411: the ONE global loop-record toggle (top bar). While on, every
+    /// REC start that records audio feeds `set_rec_loop(i, true)`. v423: the
+    /// per-track "l" chip is RETIRED — this is the only loop-record switch.
+    loop_rec_all: bool,
     metro_on: bool,
     metro_bpm: String,
     metro_num: String,
     /// Index into [`SUBDIVISIONS`] (click subdivision).
     metro_sub: usize,
+    /// v422 (docs/TEMPO-MAP-DESIGN.md D7): project default tempo-follow mode
+    /// new clips will inherit (the visible toggle). Persisted in
+    /// `Project.tempo.follow_default`; model only until the engine/UI cards.
+    follow_default: crate::tempo::Follow,
     /// v182 (TS-026): the last COMMITTED grid (bpm/num) the top-bar commit
     /// echo reported — the echo fires only on real change, so clicking into
     /// a box and back out never spams the strip.
     metro_grid_key: String,
+    /// v422 (tm-grid-ui): the project's tempo map. Section 0 is a MIRROR of
+    /// the top-bar boxes (`tempo_now()` overrides it at read time, so the
+    /// boxes stay the one editor of section 0); later sections live here
+    /// only. ONE section = today's single-tempo behavior, byte for byte.
+    tempo: crate::tempo::TempoMap,
+    /// v422: the compiled form, keyed by (map, sample rate) — rebuilt only
+    /// when either changes (paint + snap read it every frame).
+    tempo_cache: std::cell::RefCell<
+        Option<(crate::tempo::TempoMap, u32, Arc<crate::tempo::CompiledMap>)>,
+    >,
+    /// v424 (card t_8009db5f): which section the bpm / beat boxes bind right
+    /// now (0 = section 0, the metronome boxes themselves; k = section k+1's
+    /// values, shown in `sec_bpm` / `sec_num`).
+    sec_k: usize,
+    sec_bpm: String,
+    sec_num: String,
+    /// v424: the ruler-marker popover's text state `(section, bpm, beats)`.
+    sec_edit: (usize, String, String),
     /// Index into [`SUBDIVISIONS`] for content quantize / clip snap.
     snap_sub: usize,
     /// Index into [`SUBDIVISIONS`] for the quantize-button grid.
@@ -2950,6 +3042,10 @@ pub struct App {
     /// v382 (card t_5acd5b6c): velocity-lane edit mode (Config mirror;
     /// 0 = bars, 1 = curve).
     vel_edit_mode: u8,
+    /// v408 (card t_63650ba8): automation-manager draw mode (Config
+    /// mirror; 0 = continuous smart-fit multi-point, 1 = simple single
+    /// segment).
+    auto_draw_mode: u8,
     /// v34 R1: automation manager snap selector (its own, persisted).
     auto_snap_on: bool,
     auto_snap_sub: usize,
@@ -3371,9 +3467,8 @@ pub struct App {
     live_takes: Vec<Option<LiveTake>>,
     /// v52 R4: tracks joined to the RECORD GROUP, in JOIN ORDER (front =
     /// oldest). The top-bar "REC GROUP" master arms/stops every member at
-    /// once; the loop ("l") selector is LINKED across members (a joining
-    /// track inherits the oldest member's value, a toggle mirrors to all),
-    /// every other selector stays per-track.
+    /// once; every source selector stays per-track (v423: the "l" chip
+    /// and its group link are retired — loop record is the top-bar toggle).
     rec_group: Vec<usize>,
     /// v29 R7: per-project MIDI-to-value bindings (automation manager
     /// side rack). Session copy lives in config; the project file wins.
@@ -4115,6 +4210,7 @@ impl App {
             },
             dyn_seed: dyn_seed_for(&cfg.dyn_docks),
             tab_rects: Vec::new(),
+            win_float_layers: Vec::new(),
             win_layouts: cfg.win_layouts.clone(),
             layout_name: String::new(),
             palette: None,
@@ -4138,6 +4234,11 @@ impl App {
             show_midi: cfg.show_midi,
             light_theme: cfg.theme.trim().eq_ignore_ascii_case("light"),
             mpe_on: cfg.mpe,
+            count_in_bars: crate::config::sanitize_count_in(cfg.count_in_bars),
+            count_in_last: match crate::config::sanitize_count_in(cfg.count_in_bars) {
+                0 => 2,
+                n => n,
+            },
             mcp_enabled: cfg.mcp_enabled,
             mcp_port: cfg.mcp_port,
             mcp_port_edit: cfg.mcp_port.to_string(),
@@ -4189,7 +4290,9 @@ impl App {
             loop_mode: cfg.loop_mode.min(2),
             loop_area: (cfg.loop_area_start, cfg.loop_area_end),
             drag_loop_handle: None,
+            loop_rec_all: cfg.rec_loop_all,
             metro_on: false,
+            follow_default: crate::tempo::Follow::default(),
             metro_bpm: cfg.metro_bpm.to_string(),
             metro_num: cfg.metro_num.clamp(1, 16).to_string(),
             metro_sub: SUBDIVISIONS
@@ -4197,6 +4300,16 @@ impl App {
                 .position(|(c, _)| *c == cfg.metro_sub)
                 .unwrap_or(0),
             metro_grid_key: String::new(),
+            tempo: crate::tempo::TempoMap::single(
+                cfg.metro_bpm.clamp(20, 300),
+                cfg.metro_num.clamp(1, 16),
+                cfg.metro_sub,
+            ),
+            tempo_cache: std::cell::RefCell::new(None),
+            sec_k: 0,
+            sec_bpm: String::new(),
+            sec_num: String::new(),
+            sec_edit: (0, String::new(), String::new()),
             q_sub: sub_idx(cfg.q_sub),
             snap_sub: sub_idx(cfg.snap_sub),
             snap_custom_presets: snap_presets.clone(),
@@ -4209,6 +4322,7 @@ impl App {
             vel_lane_h: cfg.vel_lane_h,
             nb_draw_mode: cfg.nb_draw_mode,
             vel_edit_mode: cfg.vel_edit_mode,
+            auto_draw_mode: cfg.auto_draw_mode.min(1),
             auto_snap_on: cfg.auto_snap_on,
             auto_snap_sub: sub_idx(cfg.auto_snap_sub),
             last_auto_asset: None,
@@ -4351,7 +4465,6 @@ impl App {
                     RecSrc {
                         audio: a[0],
                         preview: cfg.rec_prev.get(t).copied().unwrap_or(false),
-                        loop_rec: cfg.rec_loop.get(t).copied().unwrap_or(false),
                         midi: a[1],
                         auto: a[2],
                     }
@@ -5117,6 +5230,13 @@ impl App {
         // above (all of which return before here), so a dialog, a typing
         // field, the roll's own stack or a key-learn cell always wins.
         if let Some(redo) = undo_combo(ctx, &self.short_keys) {
+            // v406 (card t_cc79bf38): over the automation manager's canvas the
+            // combo steps THAT editor's own stack (its curve is buffer-local
+            // until SAVE, like the roll's) — the v363 nudge routing law.
+            let hover = ctx.input(|i| i.pointer.hover_pos());
+            if self.auto_undo_step(redo, hover) {
+                return;
+            }
             if redo {
                 self.redo_project();
             } else {
@@ -5531,6 +5651,8 @@ impl App {
                     || b.midi_binds != self.midi_binds
                     || b.knob_cal != self.knob_cal
                     || b.short_keys != self.short_keys
+                    || b.chain_on != self.chain_on_all()
+                    || b.tempo_rest.as_slice() != &self.tempo.sections()[1..]
             }
         }
     }
@@ -5542,7 +5664,26 @@ impl App {
             midi_binds: self.midi_binds,
             knob_cal: self.knob_cal.clone(),
             short_keys: self.short_keys,
+            chain_on: self.chain_on_all(),
+            tempo_rest: self.tempo.sections()[1..].to_vec(),
         }
+    }
+
+    /// v405: every track's whole-chain enable flag (history snapshot).
+    fn chain_on_all(&self) -> Vec<bool> {
+        (0..MAX_LOOPS).map(|t| self.backend.engine.chain_enabled(t)).collect()
+    }
+
+    /// v405 (card t_43f0a87d): THE whole-chain toggle seam — both mixer
+    /// surfaces ride it (law 6); one status voice names track + state.
+    fn toggle_chain_on(&mut self, t: usize) {
+        let now = !self.backend.engine.chain_enabled(t);
+        self.backend.engine.set_chain_enabled(t, now);
+        self.status = if now {
+            format!("track {} FX chain ON \u{b7} all effect slots audible", t + 1)
+        } else {
+            format!("track {} FX chain OFF \u{b7} audio passes through dry", t + 1)
+        };
     }
 
     /// v377: THE history detector — seed on first sight; afterwards commit
@@ -5571,6 +5712,16 @@ impl App {
         self.midi_binds = s.midi_binds;
         self.knob_cal = s.knob_cal;
         self.short_keys = s.short_keys;
+        for (t, on) in s.chain_on.iter().enumerate().take(MAX_LOOPS) {
+            self.backend.engine.set_chain_enabled(t, *on);
+        }
+        // v424: the snapshot carries sections 1.. only; section 0 stays
+        // whatever the boxes say right now.
+        let mut secs = vec![self.tempo_now().sections()[0]];
+        secs.extend(s.tempo_rest);
+        self.tempo = crate::tempo::TempoMap::from_sections(secs, self.tempo.sections()[0]);
+        self.publish_tempo();
+        self.refresh_section_boxes();
         self.sel_clips.clear();
         self.sel_anchor = None;
         self.push_project();
@@ -5723,6 +5874,51 @@ impl App {
                 CLIP_PALETTE_NAMES[i as usize]
             ),
             None => format!("{n} clip(s) reset to the track color"),
+        };
+    }
+
+    /// v440 (docs/TEMPO-MAP-DESIGN.md D7): the ONE constructor for a
+    /// genuinely NEW clip (record take, rack/OS drop, drum step, bounce,
+    /// MCP place): `Clip::new` plus the project default tempo-follow.
+    /// Copies (paste/duplicate/split) keep their source clip's follow
+    /// instead. A Time default is byte-identical to `Clip::new`.
+    fn new_clip(&self, asset: u32, pos: u64) -> crate::arrange::Clip {
+        crate::arrange::Clip {
+            follow: self.follow_default,
+            ..crate::arrange::Clip::new(asset, pos)
+        }
+    }
+
+    /// v434 (docs/TEMPO-MAP-DESIGN.md D7): set the tempo-follow mode on
+    /// every selected clip — the store side of the clip-menu toggle. Same
+    /// selection rules as [`Self::color_selection`] (the pick lands on the
+    /// whole selection) and undoable the same way. The engine cards
+    /// (tm-toggle-midi/-audio) read `Clip.follow`; this is the GUI's write.
+    fn follow_selection(&mut self, f: crate::tempo::Follow) {
+        let mut n = 0usize;
+        for &(t, k, c) in self.sel_clips.iter() {
+            if let Some(cl) = self
+                .arr
+                .tracks
+                .get_mut(t)
+                .and_then(|tr| tr.lanes.get_mut(k))
+                .and_then(|ln| ln.clips.get_mut(c))
+            {
+                cl.follow = f;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        self.push_project();
+        self.status = match f {
+            crate::tempo::Follow::Time => format!(
+                "{n} clip(s): preserve time \u{b7} footprint and speed stay put across tempo changes"
+            ),
+            crate::tempo::Follow::Rhythm => format!(
+                "{n} clip(s): preserve rhythm \u{b7} the clip follows the beat grid across tempo changes"
+            ),
         };
     }
 
@@ -6025,8 +6221,8 @@ impl App {
                     match entry {
                         Some(e) => {
                             // v189: plugin slots STORE the pick (round-trip
-                            // + union); the audible plugin SC bus is future
-                            // work (docs/SIDECHAIN.md § per-consumer).
+                            // + union); v261 feeds the plugin SC bus and
+                            // v435 lets the mixer pick for it.
                             slots.push(
                                 FxSlot::vst(e.clone())
                                     .with_bypass(*bypass)
@@ -6302,9 +6498,9 @@ impl App {
         if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
             return;
         }
-        let cur = match self.fx_rows.get(t).and_then(|v| v.get(k)) {
-            Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
-            _ => return, // no such slot (and VST rows offer no picker)
+        let Some(cur) = self.fx_rows.get(t).and_then(|v| v.get(k)).and_then(chain_row_sc_pick)
+        else {
+            return; // no such slot, or one with no SC bus (v80 honesty)
         };
         // v353: the anchor match is site glue (this seam's anchor carries
         // the slot too); the run math lives in `sc_mask_run`.
@@ -6333,9 +6529,9 @@ impl App {
     /// listens to the track's sidechain row again (the v189 legacy
     /// default, bit-exact). Same seam, same echo family.
     fn sc_slot_reset(&mut self, t: usize, k: usize) {
-        let cur = match self.fx_rows.get(t).and_then(|v| v.get(k)) {
-            Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
-            _ => return,
+        let Some(cur) = self.fx_rows.get(t).and_then(|v| v.get(k)).and_then(chain_row_sc_pick)
+        else {
+            return;
         };
         if cur == 0 {
             return; // already on the default feed — echo nothing
@@ -8622,6 +8818,26 @@ impl App {
                     .collect(),
             );
             crate::synth::set_host_trims(trims);
+            // v442 (card t_64880107): the per-recording envelope table
+            // rides the same push (same id-indexing rule, v63 snapshot).
+            let envs: Arc<Vec<crate::synth::HostEnv>> = Arc::new(
+                self.assets
+                    .iter()
+                    .map(|a| {
+                        self.sample_edits
+                            .get(&a.path.to_string_lossy().into_owned())
+                            .map(|e| crate::synth::HostEnv {
+                                attack_ms: e.env_attack_ms,
+                                decay_ms: e.env_decay_ms,
+                                sustain: e.env_sustain,
+                                release_ms: e.env_release_ms,
+                                curve: e.env_curve,
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+            );
+            crate::synth::set_host_envs(envs);
         }
         let arr = Arc::new(self.arr.clone());
         let len = self.total_len();
@@ -8836,9 +9052,6 @@ impl App {
         for &t in ts.iter() {
             if t >= self.n_tracks || self.rec_group.contains(&t) {
                 continue;
-            }
-            if let Some(old) = self.rec_group.first().copied() {
-                self.rec_src[t].loop_rec = self.rec_src[old].loop_rec;
             }
             self.rec_group.push(t);
             joined.push(t + 1);
@@ -9406,12 +9619,24 @@ impl App {
                 .mark_project(),
             );
         }
+        // v440: the merged clip is DERIVED from the selection, so it keeps
+        // the earliest clip's tempo-follow (a merge of Rhythm clips stays
+        // Rhythm); a brand-new clip would fall back to the project default.
+        let head_follow = resolved
+            .iter()
+            .min_by_key(|x| (x.3.pos, x.0, x.1))
+            .map(|x| x.3.follow)
+            .unwrap_or(self.follow_default);
+        let merged = crate::arrange::Clip {
+            follow: head_follow,
+            ..self.new_clip(new_id, base)
+        };
         // Replace the selection with the one merged clip.
         for (t, k, c) in ids.iter().rev() {
             self.arr.remove_clip(*t, *k, *c);
         }
         self.arr
-            .insert(ht, hk, crate::arrange::Clip::new(new_id, base));
+            .insert(ht, hk, merged);
         let idx = self.arr.tracks[ht].lanes[hk]
             .clips
             .iter()
@@ -9463,6 +9688,7 @@ impl App {
                             fade_in: 0,
                             fade_out: 0,
                             color: None,
+                            follow: None,
                         }],
                     });
                     let nm = a.name.clone();
@@ -9499,6 +9725,7 @@ impl App {
                     fade_in: cl.fade_in,
                     fade_out: cl.fade_out,
                     color: cl.color,
+                    follow: Some(cl.follow),
                 })
             })
             .collect();
@@ -9548,6 +9775,7 @@ impl App {
                     fade_in: it.fade_in,
                     fade_out: it.fade_out,
                     color: it.color,
+                    follow: it.follow.unwrap_or(self.follow_default),
                 },
                 span,
                 &arr_alen(&self.assets, self.sample_rate),
@@ -9601,6 +9829,7 @@ impl App {
             sub: SUBDIVISIONS[self.metro_sub.min(SUBDIVISIONS.len() - 1)].0,
             num: self.metro_num_parsed(),
         });
+        self.publish_tempo();
         self.save_config();
     }
 
@@ -9641,6 +9870,235 @@ impl App {
             .parse::<u32>()
             .unwrap_or(4)
             .clamp(1, 16)
+    }
+
+    /// v422: the live tempo map — the stored sections with section 0
+    /// OVERRIDDEN by the top-bar boxes (bpm / beats / click subdivision), so
+    /// the boxes remain the single editor of section 0 and a one-section map
+    /// is exactly what the boxes say.
+    fn tempo_now(&self) -> crate::tempo::TempoMap {
+        let mut m = self.tempo.clone();
+        let den = m.sections()[0].den;
+        let _ = m.set(
+            0,
+            self.metro_bpm_parsed(),
+            self.metro_num_parsed(),
+            den,
+            SUBDIVISIONS[self.metro_sub.min(SUBDIVISIONS.len() - 1)].0,
+        );
+        m
+    }
+
+    /// v422: the compiled map for the grid painters / snap — `None` while
+    /// the map has ONE section (callers then run their legacy code path
+    /// untouched) or the audio rate is not known yet.
+    fn tempo_compiled(&self) -> Option<Arc<crate::tempo::CompiledMap>> {
+        if self.tempo.len() < 2 || self.sample_rate == 0 {
+            return None;
+        }
+        let now = self.tempo_now();
+        let mut c = self.tempo_cache.borrow_mut();
+        if let Some((m, sr, cm)) = c.as_ref() {
+            if *sr == self.sample_rate && *m == now {
+                return Some(cm.clone());
+            }
+        }
+        let cm = Arc::new(now.compile(self.sample_rate));
+        *c = Some((now, self.sample_rate, cm.clone()));
+        Some(cm)
+    }
+
+    /// v422: the ONE store home for the tempo map. Section 0 flows into the
+    /// top-bar boxes, the compiled map is published to the engine, and the
+    /// metronome push + config save ride `send_metro`.
+    // First production caller: the add-section button card (t_8009db5f, v424).
+    fn set_tempo_map(&mut self, map: crate::tempo::TempoMap) {
+        let s0 = map.sections()[0];
+        self.metro_bpm = s0.bpm.to_string();
+        self.metro_num = s0.num.to_string();
+        if let Some(i) = SUBDIVISIONS.iter().position(|(c, _)| *c == s0.sub) {
+            self.metro_sub = i;
+        }
+        let n = map.len();
+        self.tempo = map;
+        self.send_metro();
+        // Echo law (v173): a map edit names its outcome on the status strip.
+        self.status = if n == 1 {
+            "tempo map: one section".into()
+        } else {
+            format!("tempo map: {n} sections")
+        };
+    }
+
+    /// v422: publish the compiled map (None for one section) to the engine.
+    fn publish_tempo(&self) {
+        self.backend
+            .engine
+            .set_tempo_map(self.tempo_compiled());
+    }
+
+    /// v422: snap a timeline position to the snap grid OF ITS TEMPO SECTION
+    /// (grid lines restart at each section's downbeat). One section / snap
+    /// off = the legacy `snap_start(pos, snap_unit())`.
+    fn snap_to(&self, pos: u64) -> u64 {
+        match (self.snap_on, self.tempo_compiled()) {
+            (true, Some(m)) => m.snap(pos, self.snap_denom()),
+            _ => snap_start(pos, self.snap_unit()),
+        }
+    }
+
+    /// v424: the section under the playhead (0 with a one-section map).
+    fn box_section(&self) -> usize {
+        self.tempo_compiled()
+            .map_or(0, |c| c.section_at_sample(self.backend.engine.pos()))
+    }
+
+    /// v424: point the bpm / beat boxes at the section under the playhead
+    /// (READING CHECK: the global boxes edit THAT section) and load its
+    /// values into the box strings.
+    fn refresh_section_boxes(&mut self) {
+        let k = self.box_section().min(self.tempo.len() - 1);
+        self.sec_k = k;
+        if k > 0 {
+            let s = self.tempo.sections()[k];
+            self.sec_bpm = s.bpm.to_string();
+            self.sec_num = s.num.to_string();
+        }
+    }
+
+    /// v424: per-frame follow of the playhead (never while a text field is
+    /// being edited — typing must not be re-pointed under the cursor).
+    fn sync_section_boxes(&mut self, typing: bool) {
+        if !typing && self.sec_k != self.box_section().min(self.tempo.len() - 1) {
+            self.refresh_section_boxes();
+        }
+    }
+
+    /// v424: THE add-section home: a new section at the playhead snapped to
+    /// the NEAREST bar (never bar 1 — section 0 owns it), inheriting the
+    /// section it splits.
+    fn add_tempo_section(&mut self) {
+        if self.sample_rate == 0 {
+            self.status =
+                "time section: start the audio engine first \u{2014} bars need a sample rate"
+                    .into();
+            return;
+        }
+        let map = self.tempo_now();
+        let c = map.compile(self.sample_rate);
+        let bb = c.bar_beat(self.backend.engine.pos());
+        let (num, _, _) = c.meter_of(bb.section);
+        let late = bb.beat as f64 + bb.frac >= num as f64 / 2.0;
+        let bar = bb.bar + u32::from(late);
+        if bar == 0 {
+            self.status = "time section not added: the playhead is in bar 1, which section 1 \
+                 owns \u{2014} move the playhead to a later bar first"
+                .into();
+            return;
+        }
+        let mut m = map;
+        match m.insert(bar) {
+            Ok(i) => {
+                let s = m.sections()[i];
+                self.set_tempo_map(m);
+                self.refresh_section_boxes();
+                self.status = format!(
+                    "time section {} added at bar {} \u{b7} {} bpm \u{b7} {}/{} (inherited) \u{b7} \
+                     edit it with the bpm / beat boxes while the playhead is inside it, \
+                     or click its ruler marker",
+                    i + 1,
+                    bar + 1,
+                    s.bpm,
+                    s.num,
+                    s.den
+                );
+            }
+            Err(e) => {
+                self.status = format!("time section not added at bar {}: {e}", bar + 1);
+            }
+        }
+    }
+
+    /// v424: edit section `k` (>= 1; section 0 is the boxes).
+    fn set_tempo_section(&mut self, k: usize, bpm: u32, num: u32, den: u32) {
+        let mut m = self.tempo_now();
+        let sub = m.sections().get(k).map_or(1, |s| s.sub);
+        if m.set(k, bpm, num, den, sub).is_ok() {
+            let s = m.sections()[k];
+            self.set_tempo_map(m);
+            self.status = format!(
+                "time section {} (bar {}): {} bpm \u{b7} {}/{}",
+                k + 1,
+                s.start_bar + 1,
+                s.bpm,
+                s.num,
+                s.den
+            );
+        }
+    }
+
+    /// v424: the bpm / beat boxes' commit while the playhead is inside a
+    /// section after the first.
+    fn commit_section_boxes(&mut self) {
+        let k = self.sec_k;
+        if k == 0 || k >= self.tempo.len() {
+            return;
+        }
+        let cur = self.tempo.sections()[k];
+        let bpm = self.sec_bpm.trim().parse::<u32>().unwrap_or(cur.bpm);
+        let num = self.sec_num.trim().parse::<u32>().unwrap_or(cur.num);
+        self.set_tempo_section(k, bpm, num, cur.den);
+        self.refresh_section_boxes();
+    }
+
+    /// v424: remove section `k` (the previous section extends over it).
+    fn remove_tempo_section(&mut self, k: usize) {
+        let mut m = self.tempo_now();
+        match m.remove(k) {
+            Ok(()) => {
+                self.set_tempo_map(m);
+                self.refresh_section_boxes();
+                self.status = format!(
+                    "time section {} removed \u{b7} section {} now runs to the next marker",
+                    k + 1,
+                    k
+                );
+            }
+            Err(e) => self.status = format!("time section not removed: {e}"),
+        }
+    }
+
+    /// v411: the ONE global loop-record toggle home (top-bar button + MCP
+    /// settings land here). Takes effect at the next REC start.
+    fn set_loop_rec_all(&mut self, on: bool) {
+        self.loop_rec_all = on;
+        self.status = if on {
+            if self.loop_tl {
+                "loop record: on \u{b7} every armed track commits one take per loop pass".into()
+            } else {
+                "loop record: on \u{b7} needs the LOOP button on to wrap into takes".into()
+            }
+        } else {
+            "loop record: off \u{b7} armed tracks record one continuous take".into()
+        };
+        self.save_config();
+    }
+
+    /// v444 (card t_d5e05f6c): the ONE count-in setter (top-bar toggle, bars
+    /// picker and the More... popup all land here). `bars` in {0,1,2,4}; the
+    /// echo names the state, the value persists, the arm seam reads it.
+    fn set_count_in(&mut self, bars: u32) {
+        let bars = crate::config::sanitize_count_in(bars);
+        self.count_in_bars = bars;
+        if bars > 0 {
+            self.count_in_last = bars;
+        }
+        self.status = match bars {
+            0 => "count-in: off".into(),
+            1 => "count-in: 1 bar \u{b7} REC plays one bar of clicks first".into(),
+            n => format!("count-in: {n} bars \u{b7} REC plays {n} bars of clicks first"),
+        };
+        self.save_config();
     }
 
     /// v182 (TS-026): the ONE metronome toggle for BOTH entry points — the
@@ -9793,6 +10251,7 @@ impl App {
             theme: if self.light_theme { "light" } else { "dark" }.into(),
             ui_theme: self.ui_theme.clone(),
             mpe: self.mpe_on,
+            count_in_bars: crate::config::sanitize_count_in(self.count_in_bars),
             win_editor_embed: self.win_embed,
             win_midi_inputs: self.win_midi.clone(),
             win_audio_backend: self.win_backend.clone(),
@@ -9865,6 +10324,7 @@ impl App {
             q_sub: SUBDIVISIONS[self.q_sub].0,
             snap_sub: SUBDIVISIONS[self.snap_sub].0,
             auto_quantize: self.auto_quantize,
+            rec_loop_all: self.loop_rec_all,
             loop_tl: self.loop_tl,
             loop_mode: self.loop_mode,
             loop_area_start: self.loop_area.0,
@@ -9888,6 +10348,7 @@ impl App {
             vel_lane_h: self.vel_lane_h,
             nb_draw_mode: self.nb_draw_mode,
             vel_edit_mode: self.vel_edit_mode,
+            auto_draw_mode: self.auto_draw_mode,
             dir_memo: self.dir_memo.clone(),
             vol_scale_v2: true,
             project_dir: self.project_dir.clone(),
@@ -9902,7 +10363,6 @@ impl App {
                 .map(|s| [s.audio, s.midi, s.auto])
                 .collect(),
             rec_prev: self.rec_src.iter().map(|s| s.preview).collect(),
-            rec_loop: self.rec_src.iter().map(|s| s.loop_rec).collect(),
             value_binds: self.value_binds.clone(),
             drum: Some(self.drum.to_save()),
             drum_kits: self.kits_for_save(),
@@ -10066,6 +10526,7 @@ impl App {
             "auto_snap_sub" => self.auto_snap_sub = sub_idx(cfg.auto_snap_sub),
             "auto_quantize" => self.auto_quantize = cfg.auto_quantize,
             "loop_tl" => self.loop_tl = cfg.loop_tl,
+            "rec_loop_all" => self.loop_rec_all = cfg.rec_loop_all,
             "loop_mode" => self.loop_mode = cfg.loop_mode,
             "loop_area_start" => self.loop_area.0 = cfg.loop_area_start,
             "loop_area_end" => self.loop_area.1 = cfg.loop_area_end,
@@ -10090,6 +10551,8 @@ impl App {
             "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
             // v382: velocity-lane edit mode (0 bars / 1 curve).
             "vel_edit_mode" => self.vel_edit_mode = cfg.vel_edit_mode.min(1),
+            // v408: automation draw mode (0 continuous / 1 simple).
+            "auto_draw_mode" => self.auto_draw_mode = cfg.auto_draw_mode.min(1),
             "project_dir" => self.project_dir = cfg.project_dir.clone(),
             "dir_memo" => self.dir_memo = cfg.dir_memo.clone(),
             "rack_collapsed" => {
@@ -10105,15 +10568,14 @@ impl App {
             "rack_group_by_dir" => self.rack_group_by_dir = cfg.rack_group_by_dir,
             // One table, three persisted columns — any of them rebuilds all
             // three exactly like App::new.
-            "rec_src" | "rec_prev" | "rec_loop" => {
+            "rec_src" | "rec_prev" => {
                 self.rec_src = (0..MAX_LOOPS)
                     .map(|t| {
                         let a = cfg.rec_src.get(t).copied().unwrap_or([true, false, false]);
                         RecSrc {
                             audio: a[0],
                             preview: cfg.rec_prev.get(t).copied().unwrap_or(false),
-                            loop_rec: cfg.rec_loop.get(t).copied().unwrap_or(false),
-                            midi: a[1],
+                                midi: a[1],
                             auto: a[2],
                         }
                     })
@@ -10217,6 +10679,9 @@ impl App {
                 };
             }
             "mpe" => self.mpe_on = cfg.mpe,
+            "count_in_bars" => {
+                self.count_in_bars = crate::config::sanitize_count_in(cfg.count_in_bars)
+            }
             "win_editor_embed" => self.win_embed = cfg.win_editor_embed,
             "mcp_enabled" => self.mcp_enabled = cfg.mcp_enabled,
             "mcp_port" => {
@@ -12293,7 +12758,10 @@ impl App {
     /// (keybinds, value binds, the RMB menu) left gaps. A method (not
     /// inlined) so headless pins can drive it frame by frame.
     fn sample_auto_controls(&mut self) {
-        if !self.auto_rec.iter().any(|r| r.armed) || !self.backend.engine.transport_on() {
+        if !self.auto_rec.iter().any(|r| r.armed)
+            || !self.backend.engine.transport_on()
+            || self.backend.engine.counting_in()
+        {
             return;
         }
         for i in 0..MAX_LOOPS {
@@ -12447,10 +12915,10 @@ impl App {
                 .mark_project(),
         );
         self.last_auto_asset = Some(id); // v34 R1
-        let pos = snap_start(start, self.snap_unit());
+        let pos = self.snap_to(start);
         let lane = self.arr.place_auto(
                 i,
-                Clip::new(id, pos),
+                self.new_clip(id, pos),
                 len as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
@@ -13000,7 +13468,7 @@ impl App {
         self.drum_resolve();
         let t = self.drum.track.min(self.n_tracks.saturating_sub(1));
         let step = self.drum.step_samples(self.bar_samples(), self.beats());
-        let base = snap_start(self.backend.engine.pos(), self.snap_unit());
+        let base = self.snap_to(self.backend.engine.pos());
         self.drum.ensure_rows(self.kit(t).len());
         let grid = self.drum.grid.clone();
         let pads: Vec<(Option<usize>, bool)> =
@@ -13027,7 +13495,7 @@ impl App {
                 if *v == 0 {
                     continue;
                 }
-                let mut cl = Clip::new(id32, base + si as u64 * step);
+                let mut cl = self.new_clip(id32, base + si as u64 * step);
                 cl.gain = (*v as f32 / 127.0).powi(2).max(0.01);
                 self.arr.insert(t, pi, cl);
                 new_ids.push((t, pi, self.arr.tracks[t].lanes[pi].clips.len() - 1));
@@ -13277,6 +13745,8 @@ impl App {
             rec: false,
             rec_start: 0,
             len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
         }));
         self.status = format!(
             "automation: curve bound to {} \u{2014} save creates the asset + clip{}",
@@ -13357,6 +13827,8 @@ impl App {
             rec: false,
             rec_start: 0,
             len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
         }));
     }
 
@@ -14811,6 +15283,44 @@ impl App {
         }
     }
 
+    /// v406 (card t_cc79bf38): Ctrl+Z / Ctrl+Y with the pointer over the
+    /// automation manager's canvas steps the editor's own history. `false`
+    /// = not ours (pointer elsewhere / no manager) — the project stack runs.
+    fn auto_undo_step(&mut self, redo: bool, hover: Option<egui::Pos2>) -> bool {
+        let over = self.auto_edit.is_some()
+            && hover
+                .zip(self.auto_canvas_rect)
+                .is_some_and(|(h, r)| r.contains(h));
+        if !over {
+            return false;
+        }
+        let Some(ed) = self.auto_edit.as_mut() else {
+            return false;
+        };
+        ed.hist_observe(true, true);
+        let step = if redo { ed.hist.redo() } else { ed.hist.undo() }.cloned();
+        self.status = match step {
+            Some((target, nodes)) => {
+                ed.target = target;
+                ed.nodes = nodes;
+                ed.sel = ed.sel.min(ed.nodes.len().saturating_sub(1));
+                ed.drag = None;
+                ed.stroke.clear();
+                ed.changed = true;
+                format!(
+                    "automation {} \u{b7} {} step(s) left",
+                    if redo { "redo" } else { "undo" },
+                    ed.hist.undo_len()
+                )
+            }
+            None => format!(
+                "automation: nothing to {}",
+                if redo { "redo" } else { "undo" }
+            ),
+        };
+        true
+    }
+
     /// v365 (card t_7cc00c74): Delete/Backspace with the pointer over the
     /// automation manager's curve canvas — the node under the pointer
     /// (else the selected one) goes through the SAME body as RMB.
@@ -14944,6 +15454,13 @@ impl App {
         use crate::automation::{Automation, Node};
         let (rmin, rmax) = crate::automation::target_range(&ed.target);
         let len = ed.len_samples.max(1);
+        // v406 (card t_cc79bf38): this editor's own undo history — ONE entry
+        // per finished edit (a whole freehand stroke = one step). REC draws
+        // nodes every frame, so recording is not observed (it would flood
+        // the stack); the take is one undo entry once REC stops.
+        if !ed.rec {
+            ed.hist_observe(ui.ctx().input(|i| i.pointer.any_down()), false);
+        }
         // v23: target list can be thousands deep (plugin params)
         // — search box drives the combo's contents.
         let q = target_search_box(ui, "filter automation target");
@@ -15156,7 +15673,7 @@ impl App {
                     }
                     ui.label(
                         RichText::new(
-                            "click = add \u{b7} drag = move \u{b7} dbl-click / wheel = curvature \u{b7} r-click = delete",
+                            "click = add \u{b7} drag = move \u{b7} Z+drag = draw curve \u{b7} dbl-click / wheel = curvature \u{b7} r-click = delete",
                         )
                             .weak()
                             .italics(),
@@ -15174,6 +15691,33 @@ impl App {
                 .clicked()
             {
                 self.auto_pick_open = true;
+            }
+            // v408 (card t_63650ba8): the freehand DRAW-MODE selector —
+            // the roll's v273 pair (law 3: the manager's TOP config rows,
+            // flow layout above the canvas, so it cannot overlap it at any
+            // window size). Same widget family + wording as the roll's;
+            // persisted in Config `auto_draw_mode` (its own switch).
+            ui.label(RichText::new("draw mode:").weak().small())
+                .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
+            for (m, name, tip) in [
+                (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 1% of the range, each node carrying its best curvature"),
+                (1u8, "simple", "exactly ONE curve point: the stroke becomes a single segment from start to end with the best-fit curvature"),
+            ] {
+                let active = self.auto_draw_mode == m;
+                if ui
+                    .selectable_label(active, name)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && !active
+                {
+                    self.auto_draw_mode = m;
+                    self.save_config();
+                    self.status = if m == 1 {
+                        "automation draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
+                    } else {
+                        "automation draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
+                    };
+                }
             }
         });
 
@@ -15383,8 +15927,81 @@ impl App {
                 );
             }
         }
+        // v406 (card t_cc79bf38): Z+drag = FREEHAND CURVE — the pitch tool's
+        // modifier + idiom on the automation canvas. Press with a bare Z
+        // held starts a stroke (live accent preview); release commits it
+        // through the pitch tool's own smart fit (`fit_pitch_stroke`) as ONE
+        // edit that replaces the stroked span. While a stroke owns the
+        // press, the node click/drag/delete gestures below stand down.
+        let z_down = ui.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command);
+        let mut stroke_owns = false;
+        if ed.stroke.is_empty() {
+            if z_down
+                && !ed.rec
+                && resp.hovered()
+                && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
+            {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    ed.stroke.push(auto_stroke_frac(rect, pos));
+                    ed.drag = None;
+                    self.status = format!(
+                        "drawing an automation curve \u{b7} release to keep \u{b7} {id}",
+                        id = ed.target
+                    );
+                }
+            }
+        } else if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+            // same extend/update rule as the pitch stroke (`nb_live`)
+            let (fx, fy) = auto_stroke_frac(rect, pos);
+            let extend = ed.stroke.last().is_some_and(|lp| fx - lp.0 >= 1e-4);
+            if extend {
+                ed.stroke.push((fx, fy));
+            } else if let Some(lp) = ed.stroke.last_mut() {
+                lp.1 = fy;
+            }
+        }
+        if !ed.stroke.is_empty() {
+            stroke_owns = true;
+            let pal = crate::kit::active_palette();
+            let pp = ui.painter().with_clip_rect(rect);
+            let at = |q: &(f32, f32)| {
+                egui::pos2(
+                    rect.min.x + q.0 * rect.width(),
+                    rect.max.y - q.1 * rect.height(),
+                )
+            };
+            for w in ed.stroke.windows(2) {
+                pp.line_segment([at(&w[0]), at(&w[1])], egui::Stroke::new(1.8, pal.accent));
+            }
+            if let Some(q) = ed.stroke.last() {
+                pp.circle_filled(at(q), 3.5, pal.accent);
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                let stroke = std::mem::take(&mut ed.stroke);
+                self.status = match auto_commit_stroke(ed, &stroke, rmin, rmax, len, self.auto_draw_mode, |fx| {
+                    t_of(rect.min.x + fx * rect.width())
+                }) {
+                    Some((n, t0, t1)) => format!(
+                        "automation: freehand curve > {} {} \u{2192} {} \u{b7} Ctrl+Z undoes \u{b7} {id}",
+                        if self.auto_draw_mode == 1 {
+                            "simple: 1 segment".to_string()
+                        } else {
+                            format!("{n} nodes")
+                        },
+                        pos_label(t0),
+                        pos_label(t1),
+                        id = ed.target
+                    ),
+                    None => "automation: curve too short \u{b7} Z+drag a longer stroke across the canvas"
+                        .into(),
+                };
+            }
+        }
         // gestures
-        if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+        if let Some(pos) = resp
+            .interact_pointer_pos()
+            .filter(|_| resp.clicked() && !stroke_owns)
+        {
             let hit = nearest_auto_node(&ed.nodes, pos, x_of, y_of);
             match hit {
                 Some(idx) => {
@@ -15421,8 +16038,9 @@ impl App {
         // v0.15: arm the drag at PRESS time (directly on a node).
         // clicked() only fires on release-without-move, so the old
         // "arm on click" code never let a press flow into a drag.
-        let just_pressed =
-            resp.hovered() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+        let just_pressed = resp.hovered()
+            && !stroke_owns
+            && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
         if just_pressed {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if let Some(idx) = nearest_auto_node(&ed.nodes, pos, x_of, y_of) {
@@ -15431,7 +16049,7 @@ impl App {
                 }
             }
         }
-        if resp.drag_started_by(egui::PointerButton::Primary) {
+        if resp.drag_started_by(egui::PointerButton::Primary) && !stroke_owns {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if let Some(idx) = nearest_auto_node(&ed.nodes, pos, x_of, y_of) {
                     ed.sel = idx;
@@ -15439,7 +16057,7 @@ impl App {
                 }
             }
         }
-        if resp.dragged_by(egui::PointerButton::Primary) {
+        if resp.dragged_by(egui::PointerButton::Primary) && !stroke_owns {
             if let Some(idx) = ed.drag {
                 let lo = if idx > 0 {
                     ed.nodes.get(idx - 1).map(|q| q.t + 1)
@@ -15463,7 +16081,7 @@ impl App {
                 }
             }
         }
-        if resp.drag_stopped() {
+        if resp.drag_stopped() && !stroke_owns {
             // v179: the move echoes ONCE at release (mid-drag would spam).
             if let Some(idx) = ed.drag {
                 if let Some(n) = ed.nodes.get(idx) {
@@ -15524,7 +16142,7 @@ impl App {
             ed.drag = None;
         }
         resp.on_hover_text(format!(
-            "automation curve for {} (drives {} from {:.2} to {:.2}): click empty space to add a node, drag nodes to move them, double-click a node to cycle its segment curvature, right-click a node to delete it \u{b7} wheel over a node (or HOLD it and wheel) bends its curvature \u{b1}0.1, pick the segment TYPE in the bottom strip",
+            "automation curve for {} (drives {} from {:.2} to {:.2}): click empty space to add a node, drag nodes to move them, hold Z and drag to draw a freehand curve (simplified into nodes on release; Ctrl+Z undoes it), double-click a node to cycle its segment curvature, right-click a node to delete it \u{b7} wheel over a node (or HOLD it and wheel) bends its curvature \u{b1}0.1, pick the segment TYPE in the bottom strip",
             ed.target,
             crate::automation::describe_target(&ed.target),
             rmin,
@@ -15933,12 +16551,12 @@ impl App {
             .mark_project(),
         );
         self.last_auto_asset = Some(id); // v34 R1: newest curve = overwrite fallback
-        let pos = at.unwrap_or_else(|| snap_start(self.backend.engine.pos(), self.snap_unit()));
+        let pos = at.unwrap_or_else(|| self.snap_to(self.backend.engine.pos()));
         let lane = self
             .arr
             .place_auto(
                 track,
-                Clip::new(id, pos),
+                self.new_clip(id, pos),
                 auto.len_samples as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
@@ -16041,6 +16659,10 @@ impl App {
     /// Push one live message into every armed track's buffer (stamped with
     /// the engine position so the take lands exactly where it was played).
     fn capture_midi_msg(&mut self, msg: &MidiMsg) {
+        // v439: nothing lands in a take during the count-in lead-in.
+        if self.backend.engine.counting_in() {
+            return;
+        }
         let at = self.backend.engine.pos();
         let mut evs: Vec<(u64, u8, u8, u8, u8)> = Vec::with_capacity(1);
         match *msg {
@@ -16218,8 +16840,8 @@ impl App {
         self.assets.push(
             Asset::midi(id, name.clone(), path, pat, false).mark_project(),
         );
-        let pos = snap_start(start, self.snap_unit());
-        let lane = self.arr.place_auto(t, Clip::new(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
+        let pos = self.snap_to(start);
+        let lane = self.arr.place_auto(t, self.new_clip(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
         // Re-scan so the rack shows the new file instantly.
         self.rack_reindex_after_write(Some(0));
         self.push_project();
@@ -16809,7 +17431,14 @@ impl App {
         };
         // The roll has NO own tempo: the metronome bpm IS the project
         // tempo, and the pattern grid follows it every frame.
-        roll.pat.bpm = self.bpm().clamp(20, 999) as u16;
+        // v443 (tm-roll-axis): under a multi-section tempo map the axis is
+        // the tempo (and meter) of the section the edited clip STARTS in;
+        // `None` (one section) = the legacy axis, byte-for-byte.
+        let roll_axis = self.roll_start_section(roll.edit_asset);
+        roll.pat.bpm = match roll_axis {
+            Some((bpm, _)) => bpm.clamp(20, 999) as u16,
+            None => self.bpm().clamp(20, 999) as u16,
+        };
         // v377 (card t_ab112cd0): the roll buffer's own history — one
         // entry per finished note edit (docs/UNDO-DESIGN.md).
         roll_hist_observe(&mut roll, ui.ctx().input(|i| i.pointer.any_down()), false);
@@ -17481,6 +18110,8 @@ impl App {
         placed: &mut Option<u8>,
         curve_echo: &mut Option<String>,
     ) {
+        // v443: the start-section axis (None = one section = legacy).
+        let roll_axis = self.roll_start_section(roll.edit_asset);
         // ---- toolbar ----
         ui.horizontal(|ui| {
                     // DAW-style routing: pick the TRACK whose instrument AND
@@ -18045,7 +18676,7 @@ impl App {
             if x > grid_x0 {
                 let beats = tt / sec_per_beat;
                 let is_beat = (beats - beats.round()).abs() < 0.01;
-                let is_bar = is_beat && ((beats.round() as i64) % 4 == 0);
+                let (is_bar, bar_no) = roll_bar_at(beats, is_beat, roll_axis);
                 let col = if is_bar {
                     Color32::from_gray(120)
                 } else if is_beat {
@@ -18061,7 +18692,7 @@ impl App {
                     painter.text(
                         egui::pos2(x + 2.0, rect.min.y + 6.0),
                         egui::Align2::LEFT_TOP,
-                        format!("{}", (beats.round() as i64) / 4 + 1),
+                        format!("{bar_no}"),
                         egui::FontId::proportional(9.0),
                         Color32::from_gray(150),
                     );
@@ -18612,7 +19243,7 @@ impl App {
                     if x > grid_x0 && x < vel_lane.max.x {
                         let beats = tt / sec_per_beat;
                         let is_beat = (beats - beats.round()).abs() < 0.01;
-                        let is_bar = is_beat && ((beats.round() as i64) % 4 == 0);
+                        let is_bar = roll_bar_at(beats, is_beat, roll_axis).0;
                         painter.line_segment(
                             [
                                 egui::pos2(x, vel_lane.min.y + 1.0),
@@ -20642,6 +21273,36 @@ impl App {
         }
     }
 
+    /// v443 (tm-roll-axis, docs/TEMPO-MAP-DESIGN.md § 10): the roll's time
+    /// axis under a MULTI-section tempo map — `(bpm, bar length in quarter
+    /// beats)` of the section the edited clip STARTS in. The clip is the
+    /// single selected one that plays `asset`, else the first clip using it.
+    /// `None` = one-section map / no clip found: the roll keeps its legacy
+    /// axis (project bpm, 4-beat bars) untouched. A clip that STRADDLES a
+    /// section boundary still shows its start section only (Q9: documented
+    /// gap — nothing is painted for the later sections).
+    fn roll_start_section(&self, asset: Option<u32>) -> Option<(u32, f64)> {
+        let asset = asset?;
+        let cm = self.tempo_compiled()?;
+        let sel = (self.sel_clips.len() == 1).then(|| self.sel_clips[0]);
+        let selected = sel.and_then(|(t, k, c)| {
+            let cl = self.arr.tracks.get(t)?.lanes.get(k)?.clips.get(c)?;
+            (cl.asset == asset).then_some(cl.pos)
+        });
+        let pos = selected.or_else(|| {
+            self.arr
+                .tracks
+                .iter()
+                .flat_map(|t| t.lanes.iter())
+                .flat_map(|l| l.clips.iter())
+                .find(|cl| cl.asset == asset)
+                .map(|cl| cl.pos)
+        })?;
+        let k = cm.section_at_sample(pos);
+        let (num, den, _) = cm.meter_of(k);
+        Some((cm.bpm_at(pos), num as f64 * 4.0 / den.max(1) as f64))
+    }
+
     /// v64 (S10): open the piano roll, or — when it is already open —
     /// RETARGET it to the MIDI asset `edit` (was: the toolbar button was
     /// gated on `piano_roll.is_none()`, so clicking it while a roll was
@@ -20835,11 +21496,11 @@ impl App {
         self.assets.push(
             Asset::midi(id, name.clone(), path, pat, false).mark_project(),
         );
-        let pos = snap_start(self.backend.engine.pos(), self.snap_unit());
+        let pos = self.snap_to(self.backend.engine.pos());
         let track = track.min(self.n_tracks - 1);
         let lane = self.arr.place_auto(
             track,
-            Clip::new(id, pos),
+            self.new_clip(id, pos),
             len,
             &arr_alen(&self.assets, self.sample_rate),
         );
@@ -23665,6 +24326,8 @@ impl App {
         let resp = w.show(ctx, |ui| {
             body_clipped(ui, |ui| self.embed_body(ui, xid, size, painted))
         });
+        // v422: the layer egui gave THIS float — the occlusion gate's truth.
+        note_float_layer(self, idx, resp.as_ref().map(|r| r.response.layer_id));
         if !open {
             // The chrome's X IS the window-manager close: same WM_CLOSE
             // protocol as the top-level container, so teardown order and
@@ -24100,6 +24763,11 @@ impl App {
         }
         e.stop_preview();
         e.stop_audition();
+        // v439: a recorder-armed transport START plays the configured
+        // count-in first (the RT consumes the request on the transport's
+        // rising edge; the take begins on the downbeat). Already-rolling
+        // transports returned above and never count in.
+        e.request_count_in(self.count_in_bars);
         e.set_transport(true);
     }
 
@@ -24144,9 +24812,9 @@ impl App {
             Some(s) => *s,
             None => return,
         };
-        if !src.audio && !src.preview && !src.loop_rec && !src.midi && !src.auto {
+        if !src.audio && !src.preview && !src.midi && !src.auto {
             self.status = format!(
-                "track {}: tick a source (aud / prev / loop / mid / auto) first",
+                "track {}: tick a source (aud / prev / mid / auto) first",
                 i + 1
             );
             return;
@@ -24163,15 +24831,18 @@ impl App {
         if src.preview && src.audio {
             self.status = format!("track {}: 'a' wins over 'p' — untick 'a' to preview", i + 1);
         }
-        if src.preview && !src.audio && !src.loop_rec {
+        // v411/v423: the global top-bar toggle is the ONLY loop switch, and only
+        // for tracks that record audio (a MIDI/auto-only arm stays untouched).
+        let want_loop = self.loop_rec_all && src.audio;
+        if src.preview && !src.audio && !want_loop {
             self.backend.engine.set_rec_preview(i, true);
             self.toggle_record(i);
-        } else if src.audio || src.loop_rec {
+        } else if src.audio || want_loop {
             // v42 "l": a loop take IS an audio take + the loop flag; the
             // RT commits one take per pass while the timeline wraps.
-            self.backend.engine.set_rec_loop(i, src.loop_rec);
+            self.backend.engine.set_rec_loop(i, want_loop);
             self.toggle_record(i);
-            if src.loop_rec && !self.backend.engine.loop_tl() {
+            if want_loop && !self.backend.engine.loop_tl() {
                 self.status = format!("track {}: loop record needs the LOOP button on", i + 1);
             }
         }
@@ -24295,13 +24966,13 @@ impl App {
         // not a recorded take); with auto-quantize ON, placement stays on
         // the snap grid so the re-gridded content keeps its on-grid law.
         let pos = if self.auto_quantize {
-            snap_start(at, self.snap_unit())
+            self.snap_to(at)
         } else {
             at
         };
         let lane = self.arr.place_auto(
             track,
-            Clip::new(id, pos),
+            self.new_clip(id, pos),
             len,
             &arr_alen(&self.assets, self.sample_rate),
         );
@@ -24716,16 +25387,21 @@ impl App {
                                 fade_in: c.fade_in,
                                 fade_out: c.fade_out,
                                 color: c.color,
+                                follow: c.follow,
                             })
                             .collect()
                     })
                     .collect(),
             })
             .collect();
-        Project {
+        let mut pr = Project {
             format: project::FORMAT.into(),
-            version: project::VERSION,
+            version: project::BASE_VERSION,
             name,
+            // v407/v422: the project default follow mode rides in the same
+            // object (None while `Time`); `set_tempo_map` below layers the
+            // section list on top (a one-section save stays the v3 shape).
+            tempo: Project::pack_tempo(Vec::new(), self.follow_default),
             // v34 R8: every picker's last folder travels with the file.
             dirs: {
                 let mut d: Vec<(String, String)> = self
@@ -24799,7 +25475,10 @@ impl App {
             drum_kits: self.kits_for_save(),
             sampler_maps: self.sampler_maps.clone(),
             sample_edits: self.sample_edits.clone(),
-        }
+        };
+        // v422: the tempo map rides the project (one section = unchanged v3).
+        pr.set_tempo_map(&self.tempo_now());
+        pr
     }
 
     /// Write audio for new/edited assets, then the project file itself.
@@ -25137,6 +25816,7 @@ impl App {
                             fade_in: c.fade_in,
                             fade_out: c.fade_out,
                             color: c.color,
+                            follow: c.follow,
                         },
                     );
                 }
@@ -25368,12 +26048,16 @@ impl App {
             self.finish_load(pr, skipped_binds, missing);
             return;
         }
+        self.follow_default = pr.follow_default();
         self.metro_bpm = pr.metro.bpm.to_string();
         self.metro_num = pr.metro.num.to_string();
         self.metro_sub = SUBDIVISIONS
             .iter()
             .position(|(c, _)| *c == pr.metro.sub)
             .unwrap_or(0);
+        // v422: the saved map (one section for every pre-map file).
+        self.tempo = pr.tempo_map();
+        self.publish_tempo();
         self.q_sub = SUBDIVISIONS
             .iter()
             .position(|(c, _)| *c == pr.quantize.q_sub)
@@ -26109,6 +26793,7 @@ impl App {
             } => {
                 self.client_name = Some(client_name.clone());
                 self.sample_rate = sample_rate;
+                self.publish_tempo(); // v424: compile the map for this rate
                 // Synth instances need the rate: create the default piano
                 // and every bound track synth now.
                 self.rebuild_all_synths();
@@ -27816,6 +28501,9 @@ impl App {
                 self.master_midi = m;
             }
         }
+        // v424: the bpm / beat boxes follow the section under the playhead.
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        self.sync_section_boxes(typing);
         // Tempo: automation drives the real metro_bpm atomic — mirror the
         // readout while transport runs (never while a text field is open).
         if self.backend.engine.transport_on() && ui.ctx().memory(|m| m.focused().is_none()) {
@@ -28279,6 +28967,8 @@ impl App {
                 }
             })
         });
+        // v422: the layer egui gave THIS float — the occlusion gate's truth.
+        note_float_layer(self, idx, resp.as_ref().map(|r| r.response.layer_id));
         if let Some(out) = resp.as_ref().map(|r| r.response.rect) {
             self.dyn_remember(idx, out);
         }
@@ -28554,6 +29244,8 @@ impl App {
                 },
                 labels: Some(&labels),
                 edge_slots: &edge_slots,
+                // v421: the mixer's own float window layer (see `covering_window_rects`).
+                mixer_win: Some(egui::Id::new(("sidewin", 3u8))),
                 // v1: the resolve-time protected-anchor rejection (row
                 // 19) IS the contract; the paint-time overlap drop stays
                 // empty until the protected-rect registry lands.
@@ -28580,9 +29272,9 @@ const TOPBAR_TITLE_W: f32 = 140.0;
 const TOPBAR_TITLE_H: f32 = 25.75;
 const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
-const TOPBAR_FOLD_AVAIL: f32 = 1138.0;
+const TOPBAR_FOLD_AVAIL: f32 = 1168.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
-const TOPBAR_TAIL_FULL: f32 = 850.0;
+const TOPBAR_TAIL_FULL: f32 = 1072.0;
 const TOPBAR_TAIL_FOLD: f32 = 600.0;
 const TOPBAR_TAIL_COMPACT: f32 = 346.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
@@ -28865,6 +29557,14 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // the single source of truth whichever way it changed.
                     app.toggle_metro();
                 }
+                // v411: the ONE global loop-record toggle, right beside METRO
+                // (rides the same selectable-button family; at the fold tier
+                // it moves into the More… hub with the other grid-zone
+                // controls, so the fold/compact tail budgets stay frozen).
+                if !fold {
+                    loop_rec_button(ui, app);
+                    count_in_button(ui, app, false);
+                }
                 if !fold {
                     grid_boxes(ui, app);
                 } else {
@@ -29103,7 +29803,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // survive focus (v47 trap).
                     if fold {
                         let mresp = ui.button("More\u{2026}").on_hover_text(format!(
-                            "folded controls: grid tempo / beats / REC group{} \
+                            "folded controls: grid tempo / beats / REC group / LOOP REC / COUNT-IN{} \
                              \u{b7} widen the window to show them inline",
                             if compact {
                                 ", Export / master out / drum machine"
@@ -29124,6 +29824,8 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 }
                                 rec_group_button(ui, app);
                                 ui.label(RichText::new(pos_label(app)).monospace());
+                                loop_rec_button(ui, app);
+                                ui.horizontal(|ui| count_in_button(ui, app, true));
                                 grid_boxes(ui, app);
                             });
                     }
@@ -29140,6 +29842,88 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 });
             });
         });
+}
+
+/// v444 (card t_d5e05f6c): the top-bar COUNT-IN control, right beside METRO /
+/// LOOP REC (same selectable-button family, law 6/7: no new chrome). A lit
+/// toggle (restores the last bars) + a small bars picker. Full tier: the
+/// picker is a popup; inside the More... popup (`nested`) it is a segmented
+/// 1/2/4 row - a nested popup would close its CloseOnClickOutside parent.
+fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
+    let on = app.count_in_bars > 0;
+    let tog = ui
+        .add_sized(
+            [58.0, 20.0],
+            egui::Button::selectable(on, RichText::new("COUNT-IN").strong().small()),
+        )
+        .on_hover_text(
+            "Count-in: when on, REC on a stopped transport first plays the chosen \
+             number of bars of clicks (even with METRO off), then the take starts \
+             exactly on the downbeat.",
+        );
+    if tog.clicked() {
+        let to = if on { 0 } else { app.count_in_last };
+        app.set_count_in(to);
+    }
+    let shown = if on { app.count_in_bars } else { app.count_in_last };
+    let bar_s = |n: u32| if n == 1 { "1 bar".to_string() } else { format!("{n} bars") };
+    if nested {
+        for n in crate::config::COUNT_IN_CHOICES.into_iter().filter(|n| *n > 0) {
+            if ui
+                .add_sized(
+                    [22.0, 20.0],
+                    egui::Button::selectable(on && app.count_in_bars == n, n.to_string()),
+                )
+                .on_hover_text(format!("Count-in length: {}", bar_s(n)))
+                .clicked()
+            {
+                app.set_count_in(n);
+            }
+        }
+        return;
+    }
+    let pick = ui
+        .add_sized(
+            [24.0, 20.0],
+            egui::Button::new(RichText::new(shown.to_string()).small()),
+        )
+        .on_hover_text(format!(
+            "Count-in length: {} \u{b7} click to pick 1 / 2 / 4 bars",
+            bar_s(shown)
+        ));
+    egui::Popup::menu(&pick).show(|ui| {
+        for n in crate::config::COUNT_IN_CHOICES.into_iter().filter(|n| *n > 0) {
+            if ui
+                .selectable_label(on && app.count_in_bars == n, bar_s(n))
+                .on_hover_text(format!("Count-in length: {}", bar_s(n)))
+                .clicked()
+            {
+                app.set_count_in(n);
+            }
+        }
+    });
+}
+
+/// v411: the global LOOP REC toggle (top bar). One button, one setter
+/// (`set_loop_rec_all`); lit while on. Hover names the contract.
+fn loop_rec_button(ui: &mut egui::Ui, app: &mut App) {
+    let btn = ui
+        .add_sized(
+            [58.0, 20.0],
+            egui::Button::selectable(
+                app.loop_rec_all,
+                RichText::new("LOOP REC").strong().small(),
+            ),
+        )
+        .on_hover_text(
+            "Loop record (all tracks): while on, every record-armed audio track \
+             commits one take per loop pass when you hit REC with the LOOP \
+             button on. Off: one continuous take.",
+        );
+    if btn.clicked() {
+        let on = !app.loop_rec_all;
+        app.set_loop_rec_all(on);
+    }
 }
 
 /// v182 (TS-026): the top bar's file row (Load / Save as) — ONE seam at the
@@ -29266,35 +30050,91 @@ fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
 /// commit could leave a rejected clamp (20..300 / 1..16) looking like the
 /// typed value.
 fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
-    ui.label("bpm");
+    // v424 (card t_8009db5f): while the playhead sits in a time section
+    // after the first, the boxes edit THAT section (READING CHECK) — the
+    // labels light in the accent tone and the hovers name it, so the
+    // strip never lies about which tempo a keystroke lands on.
+    let sec = app.sec_k.min(app.tempo.len() - 1);
+    let lab = |t: &str| {
+        if sec > 0 {
+            RichText::new(t).color(crate::kit::active_palette().accent)
+        } else {
+            RichText::new(t)
+        }
+    };
+    ui.label(lab("bpm"));
     // Bound straight to the app state: the old pattern of cloning
     // into a local EVERY FRAME wiped each keystroke before it could
     // land, so the box could never be edited (it snapped back to
     // the saved value). Commit to the engine on Enter / focus-out.
+    let bpm_hover = if sec > 0 {
+        format!(
+            "Tempo of time section {} (the playhead is inside it) \u{b7} 20..300 BPM. \
+             Press Enter to apply.",
+            sec + 1
+        )
+    } else {
+        "Grid tempo 20..300 BPM. Press Enter to apply; right-click for automation.".to_string()
+    };
     let bpm_rt = ui
         .add(
-            egui::TextEdit::singleline(&mut app.metro_bpm)
-                .desired_width(38.0)
-                .horizontal_align(egui::Align::Center)
-                .font(egui::TextStyle::Monospace),
+            egui::TextEdit::singleline(if sec > 0 {
+                &mut app.sec_bpm
+            } else {
+                &mut app.metro_bpm
+            })
+            .desired_width(38.0)
+            .horizontal_align(egui::Align::Center)
+            .font(egui::TextStyle::Monospace),
         )
-        .on_hover_text(
-            "Grid tempo 20..300 BPM. Press Enter to apply; right-click for automation.",
-        );
+        .on_hover_text(bpm_hover);
     app.bpm_rect = Some(bpm_rt.rect);
     let lost_bpm = bpm_rt.lost_focus();
-    ui.label("beat");
+    ui.label(lab("beat"));
+    let num_hover = if sec > 0 {
+        format!(
+            "Beats per measure of time section {} (the playhead is inside it) \u{b7} 1..16. \
+             Press Enter to apply.",
+            sec + 1
+        )
+    } else {
+        "Beats per measure 1..16. Press Enter to apply.".to_string()
+    };
     let num_rt = ui
         .add(
-            egui::TextEdit::singleline(&mut app.metro_num)
-                .desired_width(24.0)
-                .horizontal_align(egui::Align::Center)
-                .font(egui::TextStyle::Monospace),
+            egui::TextEdit::singleline(if sec > 0 {
+                &mut app.sec_num
+            } else {
+                &mut app.metro_num
+            })
+            .desired_width(24.0)
+            .horizontal_align(egui::Align::Center)
+            .font(egui::TextStyle::Monospace),
         )
-        .on_hover_text("Beats per measure 1..16. Press Enter to apply.");
+        .on_hover_text(num_hover);
     let lost_num = num_rt.lost_focus();
     if lost_bpm || lost_num {
-        app.commit_grid_tempo();
+        if sec > 0 {
+            app.commit_section_boxes();
+        } else {
+            app.commit_grid_tempo();
+        }
+    }
+    // v424: add a time section at the playhead (nearest bar). Rides the
+    // same small-button family as the neighbours; the ruler marker it
+    // creates carries the per-section editor.
+    if ui
+        .button(RichText::new("+ time").small())
+        .on_hover_text(
+            "Add a time section at the playhead (snapped to the nearest bar): from there \
+             the project has its own tempo and time signature. It starts as a copy of the \
+             section it splits; edit it with the bpm / beat boxes while the playhead is \
+             inside it, or click its marker on the ruler (remove lives there too). \
+             Ctrl+Z undoes.",
+        )
+        .clicked()
+    {
+        app.add_tempo_section();
     }
 }
 
@@ -29348,6 +30188,88 @@ fn auto_delete_node(ed: &mut AutoEdit, idx: usize) -> String {
     } else {
         "automation: the last node always stays \u{b7} use Close to discard".to_string()
     }
+}
+
+/// v406 (card t_cc79bf38): the freehand stroke fit rides the pitch tool's
+/// smart fit (`fit_pitch_stroke`, never forked): canvas y fractions are
+/// lifted x100 so the fit tolerance reads as a PERCENT of the target's
+/// range — `AUTO_FIT_EPS` = 1 % of the range.
+const AUTO_FIT_SCALE: f32 = 100.0;
+const AUTO_FIT_EPS: f32 = 1.0;
+
+/// v406: pointer -> canvas fractions `(x 0..1 left to right, y 0..1 bottom
+/// to top)`, clamped onto the canvas (a stroke that leaves it rides the edge).
+fn auto_stroke_frac(rect: egui::Rect, pos: egui::Pos2) -> (f32, f32) {
+    (
+        ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0),
+        ((rect.max.y - pos.y) / rect.height().max(1.0)).clamp(0.0, 1.0),
+    )
+}
+
+/// v406: commit a finished freehand stroke into the curve. The stroke is
+/// simplified by the pitch tool's smart fit (fewest nodes within the eps
+/// band, each carrying its best curvature `c`), mapped to samples through
+/// `t_of` (the canvas's own snap-aware time law: the lane's snap setting
+/// when on, Alt = freehand) and to values clamped into the target's
+/// `target_range`. The fitted run REPLACES every existing node inside its
+/// span (inclusive); nodes outside keep their place. Returns
+/// `(node count, first t, last t)`, or `None` for a stroke too short to fit
+/// (nothing changes).
+fn auto_commit_stroke(
+    ed: &mut AutoEdit,
+    stroke: &[(f32, f32)],
+    rmin: f32,
+    rmax: f32,
+    len: i64,
+    mode: u8,
+    t_of: impl Fn(f32) -> i64,
+) -> Option<(usize, i64, i64)> {
+    use crate::automation::Node;
+    if stroke.len() < 2 {
+        return None;
+    }
+    let pts: Vec<(f32, f32)> = stroke
+        .iter()
+        .map(|&(x, y)| (x, y * AUTO_FIT_SCALE))
+        .collect();
+    // v408: SIMPLE = exactly ONE segment (start -> end, best-fit
+    // curvature) — the roll's simple mode; CONTINUOUS = the smart fit.
+    let (fit, _) = if mode == 1 {
+        let (bc, berr, _) = fit_best_segment(&pts, 0, pts.len() - 1);
+        let (p0, p1) = (pts[0], pts[pts.len() - 1]);
+        (vec![fit_node(p0, 0.0), fit_node(p1, bc)], berr)
+    } else {
+        fit_pitch_stroke(&pts, AUTO_FIT_EPS)
+    };
+    let mut fresh: Vec<Node> = Vec::with_capacity(fit.len());
+    for p in &fit {
+        let t = t_of(p.t).clamp(0, len);
+        let f = (p.cents / AUTO_FIT_SCALE).clamp(0.0, 1.0);
+        let v = (rmin + f * (rmax - rmin)).clamp(rmin.min(rmax), rmax.max(rmin));
+        match fresh.last_mut() {
+            // two fit nodes snapped onto one grid line: the later value wins
+            Some(l) if l.t >= t => l.v = v,
+            _ => fresh.push(Node {
+                t,
+                v,
+                c: p.c.unwrap_or(0.0).clamp(-1.0, 1.0),
+            }),
+        }
+    }
+    if fresh.len() < 2 {
+        return None;
+    }
+    // the first node's `c` is the arrival from a node it no longer follows
+    fresh[0].c = 0.0;
+    let (t0, t1) = (fresh[0].t, fresh[fresh.len() - 1].t);
+    ed.nodes.retain(|n| n.t < t0 || n.t > t1);
+    let at = ed.nodes.partition_point(|n| n.t < t0);
+    let n = fresh.len();
+    ed.nodes.splice(at..at, fresh);
+    ed.sel = at + n - 1;
+    ed.drag = None;
+    ed.changed = true;
+    Some((n, t0, t1))
 }
 
 fn nearest_auto_node(
@@ -30727,6 +31649,82 @@ fn wheel_uncovered(ctx: &egui::Context) -> bool {
     })
 }
 
+/// v418 (card t_7064e4d8): is a floating window's title-bar chip COVERED by
+/// another floating window? The dock-button / link chips ride a Foreground
+/// layer (egui windows cannot host title-bar widgets), and egui paints
+/// Foreground ABOVE every `Order::Middle` window — so without this gate a
+/// lower window's chip shows THROUGH the window stacked over its title bar.
+/// A chip counts as covered when `gesture_layer_owns` (v428: the ONE
+/// identity home — the owner's RECORDED float layer in `win_float_layers`,
+/// the same record the v422 input gate reads) denies the owner at its
+/// centre or any corner. The v418 area-rect == stored-rect (+-1.5 px)
+/// heuristic is deleted: it misread a drifted owner as "not itself" and a
+/// cover matching the stored rect as "itself". Paint-only: the geometry
+/// and the press hit-test are untouched.
+fn win_chip_occluded(ctx: &egui::Context, app: &App, idx: usize, chip: egui::Rect) -> bool {
+    let probes = [chip.center(), chip.left_top(), chip.right_top(), chip.left_bottom(), chip.right_bottom()];
+    probes.iter().any(|p| !gesture_layer_owns(ctx, app, idx, *p))
+}
+
+/// v422 (card t_c93dc8cb): record the layer egui ITSELF used for a
+/// window's floating chrome — the drift-proof source for the occlusion
+/// gate. `Window::show` hands back the area's own `Response`, whose
+/// `layer_id` IS the layer the window painted on; reconstructing it from a
+/// builder id instead would need every window class to agree on one id
+/// (the v385 `float_wheel_layer` drift its own doc comment warns about).
+/// Called right after `show` at EVERY float paint site (`draw_float`,
+/// `dyn_window`, `embed_chrome`). A window class that forgets it owns no
+/// layer, so the gate yields its gestures — fail-CLOSED, never a silent
+/// pass-through.
+fn note_float_layer(app: &mut App, idx: usize, layer: Option<egui::LayerId>) {
+    let n = win_count(app);
+    if app.win_float_layers.len() < n {
+        app.win_float_layers.resize(n, None);
+    }
+    if let Some(slot) = app.win_float_layers.get_mut(idx) {
+        *slot = layer;
+    }
+}
+
+/// v422 (card t_c93dc8cb): THE occlusion gate every geometric hit-test in
+/// `free_drag_pass` runs before it consumes a press/tap. Raw rect
+/// containment answers "is the point inside the window's STORED rect"; it
+/// cannot answer "is the point inside the window the user actually sees".
+/// With floating window B stacked on floating window A, a press that
+/// visually lands on B's body used to re-dock the hidden A through A's
+/// dock-button chip (consume-before-carry then swallowed B's own click) or
+/// carry / menu / toggle the covered A — the reported "elements fire
+/// through subwindows" class, one class over from v385's wheel law: egui's
+/// area stack IS the z-order of record.
+///
+/// `ctx.layer_id_at(p)` is the top-most layer at the point (last frame's
+/// paint — the same frame the v385 wheel gates read, since the input pass
+/// runs before this frame's windows paint):
+///
+/// * no `Order::Middle` layer there → nothing floats over the point → the
+///   candidate owns it. A docked body paints inside the panel tree, i.e.
+///   on egui's background layer, so an uncovered dock band keeps every
+///   header gesture byte-identically (AC5);
+/// * a `Order::Middle` layer there → it must BE the candidate's own
+///   recorded float layer. Any other window's layer means the candidate is
+///   COVERED, and it yields the gesture ENTIRELY (neither consumes,
+///   carries nor menus it).
+///
+/// Deliberately Middle-only: Foreground-layer bleed (another window's dock
+/// chip, the corner map, the theme canvas) is the sibling PAINT cards'
+/// class (t_7064e4d8 / t_20298af0 / t_56ff16c1) — gating input on it here
+/// would tie gesture ownership to painters this card does not own.
+fn gesture_layer_owns(ctx: &egui::Context, app: &App, idx: usize, p: egui::Pos2) -> bool {
+    let top = ctx.layer_id_at(p);
+    if !top.is_some_and(|t| t.order == egui::Order::Middle) {
+        return true;
+    }
+    match app.win_float_layers.get(idx).copied().flatten() {
+        Some(own) => top == Some(own),
+        None => false,
+    }
+}
+
 fn is_docked(app: &App, idx: usize) -> bool {
     if idx < 4 {
         app.side_wins.dock[idx][0] == 1
@@ -31627,6 +32625,25 @@ fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
     });
 }
 
+/// v419: is any part of `chip` covered by a floating window? Probes the
+/// centre + four corners with `layer_id_at` (the v385 wheel-gate layer
+/// semantics): a `Order::Middle` layer at any probe = a window sits on
+/// top of the chip there. Exposed corners are untouched.
+fn corner_chip_covered(ctx: &egui::Context, chip: egui::Rect) -> bool {
+    [
+        chip.center(),
+        chip.left_top(),
+        chip.right_top(),
+        chip.left_bottom(),
+        chip.right_bottom(),
+    ]
+    .iter()
+    .any(|&q| {
+        ctx.layer_id_at(q)
+            .is_some_and(|l| l.order == egui::Order::Middle)
+    })
+}
+
 /// v344 (DOCK-CORNERS discoverability, card t_fee57d58): the corner map —
 /// one chip at each corner of the dock band labelling WHO wins that
 /// corner. The label is the EFFECTIVE owner (`corner_owner_at`, the ONE
@@ -31668,6 +32685,13 @@ fn corner_map_pass(ui: &mut egui::Ui, app: &App, band: egui::Rect) {
             _ => egui::pos2(band.max.x - sz.x - 4.0, band.max.y - sz.y - 4.0),
         };
         let chip = egui::Rect::from_min_size(min, sz);
+        // v419 (RC-paint-2): the chip lives on a Foreground layer and its
+        // hover sense is layer-agnostic, so a floating window (an
+        // `Order::Middle` layer) parked over the corner would show the
+        // chip + tooltip THROUGH itself. Covered chip: no paint, no sense.
+        if corner_chip_covered(ui.ctx(), chip) {
+            continue;
+        }
         p.rect_filled(chip, 3.0, COL_CARRY_CHIP);
         p.rect_stroke(
             chip,
@@ -31862,9 +32886,27 @@ fn undock_to(app: &mut App, idx: usize, at: [f32; 2]) {
 /// already carry an egui context menu on their title), and a DOUBLE-click
 /// toggles docked <-> floating (the standard docked-editor muscle memory).
 fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
+    // v422 (card t_c93dc8cb): the occlusion gate reads LAST frame's paint
+    // (this pass runs before the floats paint). A window that is docked or
+    // hidden RIGHT NOW owns no float layer — drop its record so a stale
+    // layer can never win a press; the paint paths re-record every frame a
+    // window actually floats.
+    let n = win_count(app);
+    app.win_float_layers.truncate(n);
+    app.win_float_layers.resize(n, None);
+    for idx in 0..n {
+        if is_docked(app, idx) || !win_visible(app, idx) {
+            app.win_float_layers[idx] = None;
+        }
+    }
     /// The title-bar band of a visible window (docked or floating), if
     /// `pt` is on it. Top-down so the visually topmost header wins.
-    fn header_hit(app: &App, pt: egui::Pos2, floats_only: bool) -> Option<usize> {
+    fn header_hit(
+        app: &App,
+        ctx: &egui::Context,
+        pt: egui::Pos2,
+        floats_only: bool,
+    ) -> Option<usize> {
         // v47 R1: a tab IS a title bar — map the point onto the member
         // that owns the tab before any shared group header geometry.
         if !floats_only {
@@ -31885,6 +32927,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 win_rect(app, idx)
             };
             if r[2] < 8.0 {
+                continue;
+            }
+            // v422: ONE gate home — a covered window's header answers NO
+            // gesture (the carry grab below, the right-click slot menu and
+            // the double-click→float all resolve through here).
+            if !gesture_layer_owns(ctx, app, idx, pt) {
                 continue;
             }
             // v321 (card t_0e25f705): ONE carve-out home — the same
@@ -31921,7 +32969,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
     // On the press frame `interact_pos` IS the press position.
     let press_pos = pos.unwrap_or_default();
     if rpressed {
-        if let Some(idx) = pos.and_then(|p| header_hit(app, p, true)) {
+        if let Some(idx) = pos.and_then(|p| header_hit(app, ui.ctx(), p, true)) {
             app.win_menu = Some((idx, [press_pos.x, press_pos.y]));
             app.win_menu_armed = false;
         }
@@ -31933,7 +32981,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         // as another >=2 click) from toggling straight back.
         let now = ui.ctx().input(|i| i.time);
         if let Some(idx) = pos
-            .and_then(|p| header_hit(app, p, false))
+            .and_then(|p| header_hit(app, ui.ctx(), p, false))
             .filter(|_| now >= app.dbl_dock_lock)
         {
             app.dbl_dock_lock = now + 0.35;
@@ -31964,6 +33012,13 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 }
                 let r = win_rect(app, idx);
                 if r[2] <= 8.0 {
+                    continue;
+                }
+                // v422: ONE gate home — a chip answers only a press the
+                // user can SEE it: a floating window stacked on top of this
+                // one owns the point, and the cover's own click must
+                // survive (consume-before-carry used to swallow it).
+                if !gesture_layer_owns(ui.ctx(), app, idx, p) {
                     continue;
                 }
                 // v277 (card t_e780ec9c): a press on the mixer float's link
@@ -32024,6 +33079,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                     win_rect(app, idx)
                 };
                 if r[2] < 8.0 {
+                    continue;
+                }
+                // v422: ONE gate home — a covered window's header is not
+                // grabbable; the carry would otherwise pull the hidden
+                // window out from under the covering one.
+                if !gesture_layer_owns(ui.ctx(), app, idx, press_pos) {
                     continue;
                 }
                 if header_grab_rect(idx, &r).contains(press_pos) {
@@ -33366,6 +34427,8 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     // offered rect — the window frame is CONTENT-sized.
     let holding = app.float_rect_hold_get(idx).is_some();
     let resp = w.show(ui.ctx(), |ui| forced_body(holding, ui, |ui| window_body(ui, app, idx)));
+    // v422: the layer egui gave THIS float — the occlusion gate's truth.
+    note_float_layer(app, idx, resp.as_ref().map(|r| r.response.layer_id));
     set_visible(app, idx, vis);
     if let Some(out) = resp.map(|r| r.response.rect) {
         // Remember the live rect so the next launch (or window toggle)
@@ -33596,7 +34659,12 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                 continue;
             }
             let br = win_dock_btn_rect(&r);
-            let hot = hover.map(|h| br.expand(2.0).contains(h)).unwrap_or(false);
+            // v418: a chip covered by a window stacked above its owner
+            // paints NOTHING (chip, hover highlight, tooltip) — see
+            // `win_chip_occluded`. The mixer's link chip gates the same
+            // way on its own rect below.
+            let dock_covered = win_chip_occluded(ui.ctx(), app, idx, br);
+            let hot = !dock_covered && hover.map(|h| br.expand(2.0).contains(h)).unwrap_or(false);
             let (fill, stroke) = if hot {
                 (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::active_palette().accent))
             } else {
@@ -33605,6 +34673,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     egui::Stroke::new(1.0, crate::kit::active_palette().muted),
                 )
             };
+            if !dock_covered {
             p.rect_filled(br, 3.0, fill);
             p.rect_stroke(br, 3.0, stroke, egui::StrokeKind::Inside);
             // Vector icon: a pane docking into the right edge of a frame
@@ -33648,6 +34717,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     Color32::from_gray(210),
                 );
             }
+            }
             // v277 (card t_e780ec9c): the mixer's link/unlink chip —
             // immediately LEFT of the dock button, same Foreground-layer
             // mechanism. Selected (OWN LAYOUT, the non-default mode) = the
@@ -33657,6 +34727,11 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             // the hit-test rides `win_link_chip_rect` (the same fn).
             if idx == 3 {
                 let cr = win_link_chip_rect(&r);
+                // v418: covered by a window stacked above -> paint nothing
+                // (last item of the loop body, so `continue` skips only this).
+                if win_chip_occluded(ui.ctx(), app, idx, cr) {
+                    continue;
+                }
                 let chip_hot = hover.map(|h| cr.expand(2.0).contains(h)).unwrap_or(false);
                 // v335: EFFECTIVE state + forced-off hover (the ONE
                 // state helper shared with the docked widget).
@@ -36815,7 +37890,7 @@ const MIX_STRIP_GAP_MIN: f32 = 4.0;
 const MIX_STRIP_GAP_MAX: f32 = 10.0;
 /// v218: horizontal cell gap INSIDE a strip row (tighter than the
 /// vertical row gap; the probe budget is the law: header =
-/// name+REC+5 sources+mute+solo, tail = synth+Route+SC+badges+lane+-
+/// name+REC+4 sources+mute+solo, tail = synth+Route+SC+badges+lane+-
 /// readout — both rows' worst case must fit MIX_STRIP_CONTENT_W,
 /// pinned by v218_strip_natural_width_296).
 const MIX_STRIP_COL_GAP: f32 = 3.0;
@@ -37583,6 +38658,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         {
             app.fx_window = Some(t);
         }
+        chain_toggle_chip(ui, app, t, 18.0);
         if ui
             .small_button(RichText::new("\u{266a} synth"))
             .on_hover_text("This track's synthesizer \u{b7} opens the synth picker")
@@ -38310,9 +39386,9 @@ fn sc_src_text(m: u128) -> String {
         .join(" + ")
 }
 
-/// v204: the script slots of track `t` that listen on their own sources
-/// (the per-instance (SC) tag's data). Plugin rows are EXCLUDED: their SC
-/// bus is future work (v189), so a deaf slot must never be advertised.
+/// v204: the slots of track `t` that listen on their own sources (the
+/// per-instance (SC) tag's data). v435: plugin rows count ONLY when their
+/// open entry has an SC bus — a deaf slot is never advertised.
 fn sc_slot_listeners(app: &App, t: usize) -> Vec<(String, u128)> {
     app.fx_rows
         .get(t)
@@ -38326,6 +39402,11 @@ fn sc_slot_listeners(app: &App, t: usize) -> Vec<(String, u128)> {
                             .unwrap_or_else(|| stem.clone()),
                         *sc_srcs,
                     )),
+                    // v435: a plugin row listens only when its bus exists.
+                    ChainRow::Vst { name, .. } => match chain_row_sc_pick(r) {
+                        Some(m) if m != 0 => Some((name.clone(), m)),
+                        _ => None,
+                    },
                     _ => None,
                 })
                 .collect()
@@ -38384,6 +39465,10 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
         }
         sc_track_row(ui, app, t, s, &format!("Track {}", s + 1), 86.0);
     }
+    // v436 (ruling 2026-12-14, one SC surface): per-effect key scopes live
+    // here too — one `sc_slot_row` group per sidechain-capable slot, the
+    // same rows the cable chooser paints (law 6).
+    sc_effect_scopes(ui, app, t);
     if m != 0 {
         ui.separator();
         ui.horizontal(|ui| {
@@ -38410,6 +39495,50 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
     }
 }
 
+
+/// v436: the per-effect scope of the strip SC popup — for every
+/// sidechain-capable slot of track `t`, a header plus one `sc_slot_row` per
+/// source track (toggle / Shift-run language of the chain-row popup).
+fn sc_effect_scopes(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    let slots: Vec<(usize, String)> = app
+        .fx_rows
+        .get(t)
+        .map(|rows| {
+            rows.iter()
+                .enumerate()
+                .filter(|(_, r)| fx_row_sc_capable(app, r))
+                .map(|(k, _)| (k, app.fx_slot_name(t, k)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (k, name) in slots {
+        ui.separator();
+        ui.label(
+            RichText::new(format!("effect {} \u{b7} {name} \u{b7} keys (empty = track row)", k + 1))
+                .weak()
+                .small(),
+        );
+        for s in 0..app.n_tracks.min(MAX_LOOPS) {
+            if s != t {
+                sc_slot_row(ui, app, t, k, s, &format!("Track {}", s + 1));
+            }
+        }
+        // v441: the reset moved here with the retired chain-row popup.
+        let picked = app.fx_rows.get(t).and_then(|v| v.get(k)).and_then(chain_row_sc_pick).unwrap_or(0);
+        if picked != 0
+            && ui
+                .small_button("track row")
+                .on_hover_text(format!(
+                    "stop listening on its own \u{b7} \"{name}\" follows track {}'s sidechain row again",
+                    t + 1
+                ))
+                .clicked()
+        {
+            app.sc_slot_reset(t, k);
+            ui.close(); // v47 self-close
+        }
+    }
+}
 
 /// v387 (card t_b470fb82, law 6): the ONE track-level key row (receiver
 /// `t` listens to source `s`) — shared by the SC popup (`sc_items`) and the
@@ -38528,58 +39657,16 @@ fn sc_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
 // v218 (MIX-DENSE): `sc_compact` RETIRED — the SC row is unconditional
 // on every strip (route_compact precedent, same law).
 
-/// v204 (MIX-SC-2): contents of a per-instance (chain-slot) SC popup —
-/// what THIS effect listens to. Empty = the track's sidechain row (the
-/// v189 legacy default, bit-exact); any pick flips the slot to its OWN
-/// EXCLUSIVE list (docs/SIDECHAIN.md § per-consumer) — the header and the
-/// footer reset state that law in words.
-fn sc_slot_items(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize) {
-    let cur = match app.fx_rows.get(t).and_then(|v| v.get(k)) {
-        Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
-        _ => return,
-    };
-    let name = app.fx_slot_name(t, k);
-    ui.label(
-        RichText::new(format!(
-            "sidechain keys for \"{name}\" \u{b7} empty = track {}'s key row \u{b7} a pick makes this effect listen to these tracks ALONE",
-            t + 1
-        ))
-        .weak()
-        .small(),
-    );
-    for s in 0..app.n_tracks.min(MAX_LOOPS) {
-        if s == t {
-            continue; // a track cannot key itself
-        }
-        sc_slot_row(ui, app, t, k, s, &format!("Track {}", s + 1));
-    }
-    if cur != 0 {
-        ui.separator();
-        if ui
-            .small_button("track row")
-            .on_hover_text(format!(
-                "stop listening on its own \u{b7} \"{name}\" follows track {}'s sidechain row again",
-                t + 1
-            ))
-            .clicked()
-        {
-            app.sc_slot_reset(t, k);
-            ui.close(); // v47 self-close (see the `none` button)
-        }
-    }
-}
-
 /// v387 (card t_b470fb82, law 6): the ONE per-effect key row (slot `k` of
-/// track `t` listens to source track `s`) — shared by the per-slot SC
-/// popup (`sc_slot_items`) and the cable-drag chooser. Returns true when a
+/// track `t` listens to source track `s`) — shared by the strip SC
+/// popup's per-effect scope and the cable-drag chooser. Returns true when a
 /// click was applied.
 fn sc_slot_row(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize, s: usize, label: &str) -> bool {
     if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
         return false; // a track cannot key itself
     }
-    let cur = match app.fx_rows.get(t).and_then(|v| v.get(k)) {
-        Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
-        _ => return false,
+    let Some(cur) = app.fx_rows.get(t).and_then(|v| v.get(k)).and_then(chain_row_sc_pick) else {
+        return false;
     };
     let on = cur & (1u128 << s) != 0;
     let hover = if on {
@@ -38603,13 +39690,6 @@ fn sc_slot_row(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize, s: usize, l
         return true;
     }
     false
-}
-
-/// v204: the per-slot popup wrapper (same close behavior as `sc_popup`).
-fn sc_slot_popup(resp: &egui::Response, app: &mut App, t: usize, k: usize) {
-    egui::Popup::menu(resp)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| sc_slot_items(ui, app, t, k));
 }
 
 fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
@@ -38813,8 +39893,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // hover texts are UNCHANGED. Mutability flows through a flag
         // table because the loop owns the glyph/hover pairs.
         let mut src = app.rec_src[t];
-        let was_loop = src.loop_rec;
-        let mut sf = [src.audio, src.preview, src.loop_rec, src.midi, src.auto];
+        let mut sf = [src.audio, src.preview, src.midi, src.auto];
         let mut src_chg = false;
         for (k, &(g, hov)) in [
             (
@@ -38830,14 +39909,6 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                  audio asset — start the transport, play the MIDI through, \
                  press STOP: the take lands as 'preview-…' + a clip. \
                  Follows the transport; mutually exclusive with 'a'.",
-            ),
-            (
-                "l",
-                "LOOP record: keep recording across every pass of the \
-                 timeline loop — each pass commits as its own asset + clip \
-                 stacked on child lanes, so passes ADD UP by playback. \
-                 Stop (button or transport) ends the loop. Needs the LOOP \
-                 button on; records the raw input like 'a'.",
             ),
             (
                 "m",
@@ -38867,37 +39938,19 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if src_chg {
             src.audio = sf[0];
             src.preview = sf[1];
-            src.loop_rec = sf[2];
-            src.midi = sf[3];
-            src.auto = sf[4];
+            src.midi = sf[2];
+            src.auto = sf[3];
             app.rec_src[t] = src;
-            // v52 R4: loop ("l") is the LINKED selector — while several
-            // tracks are grouped, toggling it on one member sets it on all.
-            let mut linked = 0usize;
-            if src.loop_rec != was_loop
-                && app.rec_group.len() > 1
-                && app.rec_group.contains(&t)
-            {
-                linked = app.rec_group.len() - 1;
-                for &j in app.rec_group.iter() {
-                    if j != t {
-                        app.rec_src[j].loop_rec = src.loop_rec;
-                    }
-                }
-            }
             app.save_config();
             // v174 (TS-020): the tick set IS a state change — echo the
             // resulting sources (v72 contract: name what changed AND to
-            // what), including the group-loop linkage when it fired.
+            // what). v423: the "l" chip + its group linkage are retired.
             let mut names: Vec<&str> = Vec::new();
             if src.audio {
                 names.push("audio");
             }
             if src.preview {
                 names.push("preview");
-            }
-            if src.loop_rec {
-                names.push("loop");
             }
             if src.midi {
                 names.push("midi");
@@ -38906,17 +39959,12 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 names.push("automation");
             }
             app.status = format!(
-                "track {}: REC sources -> {}{}",
+                "track {}: REC sources -> {}",
                 t + 1,
                 if names.is_empty() {
                     "none".to_string()
                 } else {
                     names.join("+")
-                },
-                if linked > 0 {
-                    format!(" \u{b7} loop linked to {} grouped track(s)", linked)
-                } else {
-                    String::new()
                 }
             );
         }
@@ -39088,7 +40136,27 @@ fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     {
         app.fx_window = Some(t);
     }
+    chain_toggle_chip(ui, app, t, h);
     fx_buttons(ui, app, t, h);
+}
+
+/// v405 (card t_43f0a87d): the whole-chain on/off chip beside the FX chip.
+/// ONE renderer for the dock strip and the mixer column (law 6); accent
+/// fill = chain ON (the v218 REC-source chip idiom), default on.
+fn chain_toggle_chip(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
+    let on = app.backend.engine.chain_enabled(t);
+    if ui
+        .add_sized([MIX_STRIP_FX_W, h], egui::Button::selectable(on, RichText::new("fx").small()))
+        .on_hover_text(
+            "Whole-chain switch for this track. ON (lit): every effect slot \
+             processes. OFF: the whole chain is bypassed and audio passes \
+             through dry; slot settings are kept. Per-slot mute lives in the \
+             chain window.",
+        )
+        .clicked()
+    {
+        app.toggle_chain_on(t);
+    }
 }
 
 /// Synth entry of the mixer strip tail row (v218 MIX-DENSE).
@@ -40321,6 +41389,15 @@ fn paint_grid(
             tint.unwrap_or(crate::kit::SPEC_BG)
         },
     );
+    // v422 (tm-grid-ui): a multi-section tempo map paints every section's
+    // OWN lines (its bpm, its numerator, its downbeat anchor) through the
+    // same three brightness tiers. A one-section map takes the legacy body
+    // below untouched (pixel-identical, pinned by the v340 line-set pins).
+    if let Some(map) = app.tempo_compiled() {
+        paint_grid_sections(p, app, &map, rect, px, sr, ruler, x0);
+        paint_grid_playhead(ui, app, rect, px, sr, ruler, x0);
+        return;
+    }
     let beat_px = quantize::beat_samples(sr as u32, app.bpm()) * (px / sr);
     let num = app.beats() as u64;
     // Sub-beat snap tier: follow the snap combo, but only while the step
@@ -40397,6 +41474,21 @@ fn paint_grid(
             }
         }
     }
+    paint_grid_playhead(ui, app, rect, px, sr, ruler, x0);
+}
+
+/// v422: the playhead half of [`paint_grid`] (shared by the legacy and the
+/// multi-section body — one painter, one stroke).
+fn paint_grid_playhead(
+    ui: &mut egui::Ui,
+    app: &App,
+    rect: egui::Rect,
+    px: f64,
+    sr: f64,
+    ruler: bool,
+    x0: f32,
+) {
+    let p = ui.painter();
     // Playhead: the ruler paints its own segment; the track stack gets ONE
     // continuous line painted over lanes and separation bars together (see
     // `central_panels`), so it never breaks at a track boundary.
@@ -40407,6 +41499,97 @@ fn paint_grid(
             p.line_segment(
                 [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
                 egui::Stroke::new(1.6, COL_PLAYHEAD),
+            );
+        }
+    }
+}
+
+/// v422: the whole-note denominator of the sub-beat snap tier the grid
+/// paints (custom `1/N` wins, else the built-in steps/beat row; `None` =
+/// no sub-beat tier) — the legacy painter's `steps` / `snap_custom` rule.
+fn grid_snap_tier_denom(app: &App) -> Option<u32> {
+    match app.snap_custom {
+        Some(n) => Some(n),
+        None => {
+            let steps = SUBDIVISIONS[app.snap_sub].0;
+            (steps > 1).then(|| quantize::denom_of_steps(steps))
+        }
+    }
+}
+
+/// v443 (tm-roll-axis): is the roll line at `beats` (quarter beats from the
+/// pattern start) a BAR line, and which bar number labels it? `axis` None =
+/// the legacy 4-beat bar (identical to the pre-v443 inline test); Some =
+/// the start section's bar length in quarters (3/4 -> 3.0, 7/8 -> 3.5).
+fn roll_bar_at(beats: f64, is_beat: bool, axis: Option<(u32, f64)>) -> (bool, i64) {
+    match axis {
+        None => (
+            is_beat && ((beats.round() as i64) % 4 == 0),
+            (beats.round() as i64) / 4 + 1,
+        ),
+        Some((_, bar_q)) => {
+            let bq = bar_q.max(0.5);
+            let bars = beats / bq;
+            let is_bar = (bars - bars.round()).abs() < 0.01 / bq;
+            (is_bar, bars.round() as i64 + 1)
+        }
+    }
+}
+
+/// v422: line x positions of the multi-section grid, in paint order (snap
+/// under beat under bar, section by section) with the line's tier, 0-based
+/// bar and bar length in samples. ONE source for the painter and its pin.
+fn section_grid_xs(
+    app: &App,
+    map: &crate::tempo::CompiledMap,
+    rect: egui::Rect,
+    px: f64,
+    sr: f64,
+    x0: f32,
+) -> Vec<(f32, crate::tempo::GridKind, u32, f64)> {
+    let pps = px / sr;
+    let lo = ((rect.min.x - 1.0 - x0).max(0.0) as f64) / pps;
+    let hi = ((rect.max.x + 1.0 - x0).max(0.0) as f64) / pps;
+    map.grid_lines(lo, hi, pps, grid_snap_tier_denom(app))
+        .into_iter()
+        .map(|l| (x0 + (l.s * pps) as f32, l.kind, l.bar, l.bar_span))
+        .filter(|(x, ..)| *x >= rect.min.x - 1.0 && *x <= rect.max.x + 1.0)
+        .collect()
+}
+
+/// v422: the multi-section body of [`paint_grid`] — same strokes, tones and
+/// bar numbers as the legacy body (laws 6/7: shared tiers, no new colors),
+/// lines positioned per section.
+#[allow(clippy::too_many_arguments)]
+fn paint_grid_sections(
+    p: &egui::Painter,
+    app: &App,
+    map: &crate::tempo::CompiledMap,
+    rect: egui::Rect,
+    px: f64,
+    sr: f64,
+    ruler: bool,
+    x0: f32,
+) {
+    use crate::tempo::GridKind;
+    let pps = px / sr;
+    for (x, kind, bar, bar_span) in section_grid_xs(app, map, rect, px, sr, x0) {
+        let (w, col) = match kind {
+            GridKind::Snap => (0.6, COL_SNAP_LINE),
+            GridKind::Beat => (0.6, COL_BEAT_LINE),
+            GridKind::Bar => (1.3, COL_BAR_LINE),
+        };
+        p.line_segment(
+            [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+            egui::Stroke::new(w, col),
+        );
+        if ruler && kind == GridKind::Bar && bar_span * pps > 44.0 {
+            p.text(
+                egui::pos2(x + 3.0, rect.min.y + 3.0),
+                egui::Align2::LEFT_TOP,
+                format!("{}", bar + 1),
+                egui::FontId::proportional(10.0),
+                Color32::GRAY,
             );
         }
     }
@@ -40473,11 +41656,163 @@ fn skip_button(ui: &mut egui::Ui, to_start: bool) -> egui::Response {
     resp
 }
 
+/// v424 (card t_8009db5f): the time-section markers on the ruler — an
+/// accent line at each section's downbeat plus a small `bpm num/den` tag.
+/// Clicking a marker opens its editor (bpm / beats / denominator / remove).
+/// Paint tones are the kit's accent on the ruler bed (law 7: no new
+/// literals); the markers are interactions allocated AFTER the ruler's own,
+/// so their clicks win the hit-test over the scrub (v50 trap (b), used on
+/// purpose). Every edit goes through `App::set_tempo_section` /
+/// `remove_tempo_section` (one status voice, history via `ProjSnap.tempo_rest`).
+fn tempo_markers(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    rect: egui::Rect,
+    px: f64,
+    sr: f64,
+    x0: f32,
+) {
+    let Some(c) = app.tempo_compiled() else {
+        return;
+    };
+    let accent = crate::kit::active_palette().accent;
+    for k in 1..c.len() {
+        let (start, _) = c.section_bounds(k);
+        let x = x_of(x0, start, sr, px);
+        if x < rect.min.x - 1.0 || x > rect.max.x + 1.0 {
+            continue;
+        }
+        let Some(sec) = app.tempo.sections().get(k).copied() else {
+            continue;
+        };
+        let label = format!("{} {}/{}", sec.bpm, sec.num, sec.den);
+        let font = egui::FontId::proportional(10.0);
+        let tag = ui.painter().layout_no_wrap(label, font, accent);
+        // Right of the bar number the grid paints at the same downbeat.
+        let tag_pos = egui::pos2(x + 22.0, rect.min.y + 3.0);
+        ui.painter().line_segment(
+            [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+            egui::Stroke::new(2.0, accent),
+        );
+        let hit = egui::Rect::from_min_max(
+            egui::pos2(x - 3.0, rect.min.y),
+            egui::pos2(tag_pos.x + tag.size().x + 3.0, rect.max.y),
+        )
+        .intersect(rect);
+        let id = egui::Id::new(("tempo_marker", k));
+        let resp = ui.interact(hit, id, Sense::click());
+        let hot = resp.hovered();
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(
+                tag_pos - egui::vec2(2.0, 1.0),
+                tag.size() + egui::vec2(4.0, 2.0),
+            ),
+            2.0,
+            COL_RULER_BG,
+        );
+        ui.painter().galley(tag_pos, tag, accent);
+        if hot {
+            ui.painter().rect_stroke(
+                hit.shrink(0.5),
+                2.0,
+                egui::Stroke::new(1.0, accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let resp = resp.on_hover_text(format!(
+            "Time section {} \u{b7} starts at bar {} \u{b7} {} bpm \u{b7} {}/{}. \
+             Click to edit its tempo / time signature or remove it.",
+            k + 1,
+            sec.start_bar + 1,
+            sec.bpm,
+            sec.num,
+            sec.den
+        ));
+        if resp.clicked() {
+            app.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());
+        }
+        let mut remove = false;
+        let mut commit = false;
+        let mut den_pick = None;
+        egui::Popup::menu(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.label(
+                    RichText::new(format!("time section {} \u{b7} bar {}", k + 1, sec.start_bar + 1))
+                        .strong(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("bpm");
+                    let b = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut app.sec_edit.1)
+                                .desired_width(38.0)
+                                .horizontal_align(egui::Align::Center)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .on_hover_text("Tempo of this section, 20..300 BPM. Press Enter to apply.");
+                    ui.label("beat");
+                    let n = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut app.sec_edit.2)
+                                .desired_width(24.0)
+                                .horizontal_align(egui::Align::Center)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .on_hover_text(
+                            "Beats per measure of this section, 1..16. Press Enter to apply.",
+                        );
+                    commit = b.lost_focus() || n.lost_focus();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("beat =");
+                    for d in [2u32, 4, 8, 16] {
+                        if ui
+                            .add(egui::Button::selectable(sec.den == d, format!("1/{d}")))
+                            .on_hover_text(format!(
+                                "Time-signature denominator: the beat is a 1/{d} note \
+                                 (bpm stays quarter-note BPM)."
+                            ))
+                            .clicked()
+                        {
+                            den_pick = Some(d);
+                        }
+                    }
+                });
+                if ui
+                    .button("remove section")
+                    .on_hover_text(
+                        "Delete this time section: the previous section runs on through \
+                         its bars. Ctrl+Z brings it back.",
+                    )
+                    .clicked()
+                {
+                    remove = true;
+                    ui.close();
+                }
+            });
+        if commit && app.sec_edit.0 == k {
+            let bpm = app.sec_edit.1.trim().parse::<u32>().unwrap_or(sec.bpm);
+            let num = app.sec_edit.2.trim().parse::<u32>().unwrap_or(sec.num);
+            app.set_tempo_section(k, bpm, num, sec.den);
+            app.refresh_section_boxes();
+        }
+        if let Some(d) = den_pick {
+            app.set_tempo_section(k, sec.bpm, sec.num, d);
+        }
+        if remove {
+            app.remove_tempo_section(k);
+            break; // the table shifted under this loop
+        }
+    }
+}
+
 fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail, 20.0), Sense::click_and_drag());
     app.ruler_rect = Some(rect); // v35 R2 test hook
     let x0 = rect.min.x - app.hscroll;
     paint_grid(ui, app, rect, px, sr, true, x0, None);
+    tempo_markers(ui, app, rect, px, sr, x0);
     // Loop region on the ruler ("grid header"): a shaded span, plus two
     // draggable handles in area mode. Handles follow the snap setting.
     let (ls, le) = app.loop_region_eff();
@@ -40546,8 +41881,7 @@ fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
         }
         if let Some(h) = app.drag_loop_handle {
             if resp.dragged() {
-                let snapu = app.snap_unit();
-                let pos = snap_start(s_at(x0, pt.x, sr, px), snapu);
+                let pos = app.snap_to(s_at(x0, pt.x, sr, px));
                 let bar = app.bar_samples();
                 let (mut s, mut e) = (
                     app.loop_area.0,
@@ -41075,7 +42409,7 @@ fn lane_row(
             egui::pos2(rect.min.x, rect.min.y),
             egui::pos2(rect.max.x, rect.max.y),
         );
-        let ns = snap_start(s_at(x0, pt.x, sr, px), snapu);
+        let ns = app.snap_to(s_at(x0, pt.x, sr, px));
         let len = app.asset_len(a as u32);
         let gx0 = x_of(x0, ns, sr, px).clamp(rect.min.x, rect.max.x);
         let gx1 = x_of(x0, ns + len, sr, px).clamp(rect.min.x + 2.0, rect.max.x);
@@ -41220,8 +42554,9 @@ fn lane_row(
     if let Some(a) = resp.dnd_release_payload::<usize>().map(|a| *a) {
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
             if rect.contains(pt) {
-                let ns = snap_start(s_at(x0, pt.x, sr, px), snapu);
-                app.arr.insert(t, k, Clip::new(a as u32, ns));
+                let ns = app.snap_to(s_at(x0, pt.x, sr, px));
+                let nc = app.new_clip(a as u32, ns);
+                app.arr.insert(t, k, nc);
                 let li = app.arr.tracks[t].lanes[k].clips.len() - 1;
                 app.select_one((t, k, li));
                 app.push_project();
@@ -41243,7 +42578,7 @@ fn lane_row(
     if !app.os_drops.is_empty() {
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
             if rect.contains(pt) && !over_side_window(app, pt) {
-                let pos = snap_start(s_at(x0, pt.x, sr, px), snapu);
+                let pos = app.snap_to(s_at(x0, pt.x, sr, px));
                 let mut placed: Vec<(usize, usize, usize)> = Vec::new();
                 let mut names: Vec<String> = Vec::new();
                 let mut bad: Vec<String> = Vec::new();
@@ -41260,9 +42595,10 @@ fn lane_row(
                         continue;
                     };
                     let id = ai as u32;
+                    let nc = app.new_clip(id, pos);
                     let lane = app.arr.place_auto(
                         t,
-                        Clip::new(id, pos),
+                        nc,
                         app.asset_len(id),
                         &arr_alen(&app.assets, app.sample_rate),
                     );
@@ -41546,7 +42882,13 @@ fn lane_row(
                 } else if rect.contains(pt) {
                     let unit = (snapu as u64).max(1);
                     let raw = s_at(x0, pt.x, sr, px);
-                    let cand = snap_start(raw, unit as f64);
+                    // v422: the legacy truncated-unit snap stays for ONE
+                    // section (byte-identical); a map snaps per section.
+                    let cand = if app.tempo_compiled().is_some() {
+                        app.snap_to(raw)
+                    } else {
+                        snap_start(raw, unit as f64)
+                    };
                     app.apply_clip_edge(r, cand, unit);
                 }
             } else if let Some((tt, kk, cc, idx)) = app.auto_node {
@@ -41600,7 +42942,7 @@ fn lane_row(
                     }
                 }
             } else if let Some(d) = app.drag_clip.clone() {
-                let new_base = snap_start(s_at(x0, pt.x, sr, px).saturating_add(d.grab), snapu);
+                let new_base = app.snap_to(s_at(x0, pt.x, sr, px).saturating_add(d.grab));
                 let dx = new_base as i64 - d.base0 as i64;
                 if dx != 0 {
                     for (tt, kk, cc, p0, _) in &d.items {
@@ -42394,6 +43736,36 @@ fn grid_context_menu(
         if ui.button("Duplicate  (Ctrl+D)").on_hover_text("copy the selection into new clips in place").clicked() {
             app.duplicate_selection();
             ui.close();
+        }
+        // v434 (docs/TEMPO-MAP-DESIGN.md D7): the per-clip tempo-follow
+        // toggle — two-state, flips the whole selection (same rules as
+        // Duplicate/Delete above). The label names the RIGHT-CLICKED clip's
+        // CURRENT mode; the hover defines both words in plain language; the
+        // click echoes the new mode.
+        {
+            let cur = clips[ci].0.follow;
+            let (label, other) = if cur.is_time() {
+                ("Follow tempo: Time", crate::tempo::Follow::Rhythm)
+            } else {
+                ("Follow tempo: Rhythm", crate::tempo::Follow::Time)
+            };
+            if ui
+                .button(label)
+                .on_hover_text(
+                    "How this clip reacts when it crosses a tempo-section \
+                     boundary. \u{b7} PRESERVE TIME: keeps its place on the \
+                     timeline and plays at its own speed \u{2014} a tempo \
+                     change never moves or resizes it. \u{b7} PRESERVE RHYTHM: \
+                     keeps its beat position and length \u{2014} it stretches \
+                     or compresses with the new tempo so it stays on the grid. \
+                     \u{b7} Click to switch the selected clip(s) to the other \
+                     mode.",
+                )
+                .clicked()
+            {
+                app.follow_selection(other);
+                ui.close();
+            }
         }
         // v58: recolor the selected clips (any kind). The pick lands on
         // the whole selection, exactly like Delete/Duplicate above;
@@ -43750,14 +45122,19 @@ fn chain_row_ident(ui: &egui::Ui, resp: &egui::Response, row: &ChainRow, label: 
 }
 
 /// v387 (card t_b470fb82, law 6): the ONE "this chain row can HEAR a
-/// sidechain key" predicate — the chain window's per-slot SC button and
-/// the cable-drag chooser's per-effect list both read it, so a deaf slot
-/// is never advertised by either (v80 honesty doctrine: scripted slots
-/// with the ABI-v2 sidechain flag only; plugin rows have no SC bus yet).
+/// sidechain key" predicate — the mixer strip's per-effect SC scope
+/// (v436) and the cable-drag chooser's per-effect list read it, so a
+/// deaf slot is never advertised (v80 honesty doctrine: scripted slots
+/// with the ABI-v2 sidechain flag, and hosted plugins whose open entry
+/// exposes an SC input bus — v435 `StageEntry::has_sc_bus`).
 fn fx_row_sc_capable(app: &App, row: &ChainRow) -> bool {
     match row {
         ChainRow::Script { stem, .. } => app.fx_registry.desc(stem).is_some_and(|d| d.sidechain),
-        ChainRow::Vst { .. } => false,
+        // v435: a hosted plugin is keyable exactly when its open entry
+        // exposes a side-chain input bus (VST3 SideChain bus / CLAP
+        // non-main port); VST2, SC-less plugins and still-loading rows
+        // stay deaf and unadvertised.
+        ChainRow::Vst { entry, .. } => entry.as_ref().is_some_and(|e| e.has_sc_bus()),
     }
 }
 
@@ -43883,53 +45260,9 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                     if mb.clicked() {
                         act = Some((4, k));
                     }
-                    // v204 (MIX-SC-2): per-instance sidechain listen picker
-                    // — what THIS effect listens to (docs/MIXER-ROUTING.md
-                    // § 10: the picker lives on the effect instance rows).
-                    // Only slots that can HEAR a key get it: scripted slots
-                    // with the ABI-v2 sidechain flag (plugin slots are
-                    // future work — a live-looking control on a deaf slot
-                    // would be dishonest, v80 honesty doctrine).
-                    // v272 (D5): the master chain reads NO sidechain —
-                    // its slots hear silence, so the picker never shows
-                    // (v80 honesty doctrine: no live-looking control on
-                    // a deaf slot).
-                    let sc_cap = loop_i != FX_MASTER && loaded && fx_row_sc_capable(app, row);
-                    if sc_cap {
-                        let cur = match row {
-                            ChainRow::Script { sc_srcs, .. } => *sc_srcs,
-                            _ => 0,
-                        };
-                        let lbl = if cur == 0 {
-                            "SC".to_string()
-                        } else {
-                            format!("SC{}", cur.count_ones())
-                        };
-                        let sb = ui
-                            .add(
-                                egui::Button::new({
-                                    let txt = RichText::new(lbl).small();
-                                    if cur != 0 {
-                                        txt.color(crate::kit::Kit::of(ui.visuals()).accent)
-                                    } else {
-                                        txt.weak()
-                                    }
-                                })
-                                .min_size(egui::vec2(38.0, 0.0)), // v32 reserved slot (label swap)
-                            )
-                            .on_hover_text(if cur == 0 {
-                                format!(
-                                    "sidechain: listens to track {}'s key row \u{b7} click to pick sources for THIS effect only",
-                                    loop_i + 1
-                                )
-                            } else {
-                                format!(
-                                    "sidechain: listens to {} \u{b7} click to edit (excludes the track's key row)",
-                                    sc_src_text(cur)
-                                )
-                            });
-                        sc_slot_popup(&sb, app, loop_i, k); // every frame (popup law)
-                    }
+                    // v441: the per-effect SC button is RETIRED (docs/SIDECHAIN.md
+                    // Ruling 2026-12-14) — the mixer strip's SC popup is the one
+                    // surface (per-effect scope, v436); data/persistence unchanged.
                     if matches!(
                         row,
                         ChainRow::Vst {
@@ -44031,51 +45364,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     }
     ui.separator();
 
-    // --- sidechain in (v32 R5 \u2192 v204 MIX-SC-2) -------------------------
-    // The EDIT moved to the mixer: the track key row is edited by the
-    // strip's `SC` popup, every effect picks its own sources on its chain
-    // row. What remains here is a read-only readout (live state, incl.
-    // per-instance picks) pointing at the editor's home — the deference
-    // that removed the effects-window editor (MIX-SC-2 removal list,
-    // card t_fa57df56).
-    if loop_i == FX_MASTER {
-        // v272 (D5): no SC on the master bus — say so instead of
-        // reading a track table slot that does not exist.
-        ui.label(
-            RichText::new(
-                "Sidechain in \u{2014} the master chain reads silence (the \
-                 master bus has no sidechain source)",
-            )
-            .weak()
-            .small(),
-        );
-    } else {
-    ui.label(RichText::new("Sidechain in \u{2014} set on the mixer (SC):").strong().small());
-    {
-        let m = app.sc_send[loop_i];
-        let slots = sc_slot_listeners(app, loop_i);
-        if m == 0 && slots.is_empty() {
-            ui.label(
-                RichText::new(
-                    "nothing keys this chain \u{b7} the mixer's SC control picks source tracks",
-                )
-                .weak()
-                .small(),
-            );
-        } else {
-            let mut parts: Vec<String> = Vec::new();
-            if m != 0 {
-                parts.push(format!("keyed on the mixer: {}", sc_src_text(m)));
-            }
-            for (name, sm) in &slots {
-                parts.push(format!("\"{name}\" listens to {}", sc_src_text(*sm)));
-            }
-            ui.label(RichText::new(parts.join(" \u{b7} ")).weak().small());
-        }
-    }
-    }
-    ui.separator();
-
+    // v437: the read-only "Sidechain in" readout is gone (SIDECHAIN.md ruling
+    // 2026-12-14) — the mixer strip's SC badge/hover/popup is the one surface.
     // --- add ------------------------------------------------------
     ui.horizontal(|ui| {
         // v349: deprecated stock scripts stay loadable but are not offered.
@@ -47329,6 +48619,7 @@ mod tests {
             kind,
             version: None,
             backend: None,
+            ports: Vec::new(),
         };
         let snap1 = GraphSnapshot {
             nodes: vec![
@@ -48456,6 +49747,7 @@ mod tests {
             fade_in: 0,
             fade_out: 0,
             color: None,
+            follow: crate::tempo::Follow::Time,
         };
         app.arr.insert(0, 0, mk(0, 192_000));
         app.arr.insert(1, 0, mk(0, 48_000));
@@ -48969,6 +50261,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         app.sel_clips = vec![(0, 0, 0), (2, 0, 0)];
@@ -50067,6 +51360,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
             app.assets[k1].samples(),
             &arr_alen(&app.assets, app.sample_rate),
@@ -52867,6 +54161,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         app.arr.insert(
@@ -52882,6 +54177,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         app.arr.insert(
@@ -52897,6 +54193,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         frame(&mut app, &ctx, vec![]);
@@ -62830,6 +64127,485 @@ mod tests {
         );
     }
 
+    // ---- v422 (card t_c93dc8cb): a gesture must not fire through a covering window ----
+    //
+    // The class (t_04f29349 RC-hit): every title-bar gesture in
+    // `free_drag_pass` hit-tested raw rect containment against each visible
+    // window's STORED rect with no layer/occlusion check, so with floating
+    // window B stacked on floating window A a press that visually lands on
+    // B's body could (a) re-dock the hidden A through A's dock-button chip
+    // (consume-before-carry then swallowed B's own click) or (b) carry /
+    // right-click-menu / double-click-toggle the covered A. The fix is the
+    // v385 wheel law one class over: egui's area stack IS the z-order of
+    // record (`gesture_layer_owns`), and the layer each float actually
+    // painted on is recorded from egui's OWN response (`note_float_layer`)
+    // — never reconstructed from a builder id (the v385 `float_wheel_layer`
+    // drift this card's helper must not repeat).
+
+    /// The v422 rig: the rack (idx 0) and the bindings window (idx 1) both
+    /// FLOATING, the bindings window stacked ON TOP of the rack so its BODY
+    /// covers the rack's dock-button chip and header band. Primary floats
+    /// paint idx-ascending inside `side_frames`, so the higher idx is
+    /// egui's top-most layer wherever the two overlap; the v305 forced-rect
+    /// lever pins the geometry (the v385 pin's pattern). Returns the press
+    /// point — the hidden rack's dock-button chip centre — plus both
+    /// settled rects.
+    fn v422_stack_rig(app: &mut App, ctx: &egui::Context) -> (egui::Pos2, [f32; 4], [f32; 4]) {
+        frame(app, ctx, vec![]);
+        app.side_wins.dock[0] = [0, 0, 0]; // rack floats
+        app.side_wins.dock[1] = [0, 2, 1]; // bindings floats — and paints ON TOP
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let ar = [300.0f32, 180.0, 420.0, 300.0];
+        *win_rect_mut(app, 0) = ar;
+        app.request_float_rect(0, ar);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let chip = win_dock_btn_rect(&win_rect(app, 0)).expand(2.0).center();
+        // The cover sits above-LEFT of the chip and its 27 px header band
+        // ends 43 px above it, so the chip point lands on the cover's BODY.
+        let br = [chip.x - 60.0, chip.y - 70.0, 420.0, 300.0];
+        *win_rect_mut(app, 1) = br;
+        app.request_float_rect(1, br);
+        for _ in 0..5 {
+            frame(app, ctx, vec![]);
+        }
+        (chip, win_rect(app, 0), win_rect(app, 1))
+    }
+
+    /// AC1 (the reported bug): a press that visually lands on the COVERING
+    /// window must not reach the hidden window's dock-button chip. Pre-fix
+    /// the chip loop accepted the raw rect hit and re-docked the hidden
+    /// rack. The control leg proves the gesture machinery itself works, so
+    /// the pin cannot pass vacuously.
+    #[test]
+    fn v422_press_through_covering_window_does_not_dock_hidden_window() {
+        let mut app = headless_app("v422dockbtn");
+        let ctx = egui::Context::default();
+        let (p, ar, br) = v422_stack_rig(&mut app, &ctx);
+        let cover = egui::Rect::from_min_size(egui::pos2(br[0], br[1]), egui::vec2(br[2], br[3]));
+        // Geometry sanity: the point IS the hidden rack's dock-button chip
+        // and sits inside the covering window's body (below its header).
+        assert!(
+            win_dock_btn_rect(&ar).expand(2.0).contains(p),
+            "the point is the rack's dock-button chip"
+        );
+        assert!(
+            cover.contains(p) && p.y > br[1] + WIN_HEAD_H,
+            "… and the covering window's body"
+        );
+        eprintln!(
+            "DIAG v422 dockbtn chip={p:?} rack={ar:?} cover={br:?} top={:?}",
+            ctx.layer_id_at(p)
+        );
+
+        // --- COVERED: nothing may act on the hidden window ---
+        let before = win_rect(&app, 0);
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(p, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            !is_docked(&app, 0),
+            "a press through the covering window must NOT re-dock the hidden window"
+        );
+        assert!(
+            app.free_drag.is_none(),
+            "… and must not start a carry of the covering window"
+        );
+        assert!(
+            app.drag_pending.is_none(),
+            "… no pending carry either"
+        );
+        assert_eq!(win_rect(&app, 0), before, "the hidden window does not move");
+
+        // --- CONTROL: the same press on the EXPOSED chip docks it ---
+        let away = [p.x + 420.0, p.y + 280.0, 300.0, 200.0];
+        *win_rect_mut(&mut app, 1) = away;
+        app.request_float_rect(1, away);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        click_pt(&mut app, &ctx, p);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            is_docked(&app, 0),
+            "control: the EXPOSED chip press does dock the window"
+        );
+    }
+
+    /// The v422 link-chip rig: the MIXER (idx 3) floating, covered by the
+    /// DRUM MACHINE window. The cover MUST be a dynamic window: dyn
+    /// windows paint after `side_frames` (ui_root runs them past
+    /// `central_panels`), so they are egui's top-most layer over a primary
+    /// float — a primary cover would paint UNDER the mixer and prove
+    /// nothing. Returns the chip centre, the mixer rect and the drums slot.
+    fn v422_link_rig(app: &mut App, ctx: &egui::Context) -> (egui::Pos2, [f32; 4], usize, [f32; 4]) {
+        frame(app, ctx, vec![]);
+        app.show_mixer = true;
+        app.side_wins.dock[3] = [0, 2, 1]; // mixer floats
+        app.show_drums = true; // dynamic window: floats by default
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let mr = [260.0f32, 160.0, 560.0, 320.0];
+        *win_rect_mut(app, 3) = mr;
+        app.request_float_rect(3, mr);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let didx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Drums)
+            .map(|n| 4 + n)
+            .expect("drums slot registered");
+        let chip = win_link_chip_rect(&win_rect(app, 3)).expand(2.0).center();
+        let dr = [chip.x - 90.0, chip.y - 80.0, 520.0, 340.0];
+        *win_rect_mut(app, didx) = dr;
+        app.request_float_rect(didx, dr);
+        for _ in 0..5 {
+            frame(app, ctx, vec![]);
+        }
+        (chip, win_rect(app, 3), didx, win_rect(app, didx))
+    }
+
+    /// AC2: the mixer's v277 link chip is the SAME consume-before-carry
+    /// loop as the dock button — a press through the covering window must
+    /// not flip the hidden mixer's link bit either (the control leg proves
+    /// the exposed chip still flips it).
+    #[test]
+    fn v422_link_chip_yield_through_covering_window() {
+        let mut app = headless_app("v422link");
+        let ctx = egui::Context::default();
+        let (p, mr, didx, dr) = v422_link_rig(&mut app, &ctx);
+        let cover = egui::Rect::from_min_size(egui::pos2(dr[0], dr[1]), egui::vec2(dr[2], dr[3]));
+        assert!(
+            win_link_chip_rect(&mr).expand(2.0).contains(p),
+            "the point is the mixer's link chip"
+        );
+        assert!(
+            cover.contains(p) && p.y > dr[1] + WIN_HEAD_H,
+            "… through the covering window's body"
+        );
+        eprintln!(
+            "DIAG v422 linkchip chip={p:?} mixer={mr:?} drums slot={didx} rect={dr:?} top={:?}",
+            ctx.layer_id_at(p)
+        );
+        let link0 = app.mixer_follow_tracks;
+        click_pt(&mut app, &ctx, p);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            app.mixer_follow_tracks, link0,
+            "a press through the covering window must not flip the hidden mixer's link chip"
+        );
+
+        // --- CONTROL: the exposed chip flips it ---
+        let away = [p.x + 460.0, p.y + 300.0, 300.0, 200.0];
+        *win_rect_mut(&mut app, didx) = away;
+        app.request_float_rect(didx, away);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        click_pt(&mut app, &ctx, p);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_ne!(
+            app.mixer_follow_tracks, link0,
+            "control: the EXPOSED link chip flips the mixer link"
+        );
+    }
+
+    /// AC3: the three HEADER gestures (carry grab, right-click slot menu,
+    /// double-click dock toggle) answer only the window the user can see.
+    /// All three are covered-legs here; the exposed legs are the stock
+    /// family (v43_float_title_menu_docks, v43_dbl_title_toggles_dock_float,
+    /// v321 carry) plus the docked control pin below — and the control leg
+    /// inside this pin proves the gate is not a blanket reject.
+    #[test]
+    fn v422_header_gestures_yield_to_covering_window() {
+        let mut app = headless_app("v422header");
+        let ctx = egui::Context::default();
+        let (chip, ar, br) = v422_stack_rig(&mut app, &ctx);
+        // A point on the HIDDEN rack's header-grab band that the cover's
+        // BODY overlaps: 20 px left of the rack's grab-band right edge.
+        let hp = egui::pos2(
+            ar[0] + ar[2] - WIN_BTN_STRIP - WIN_DOCK_BTN_W - 6.0 - 20.0,
+            ar[1] + 13.0,
+        );
+        let cover = egui::Rect::from_min_size(egui::pos2(br[0], br[1]), egui::vec2(br[2], br[3]));
+        assert!(
+            header_grab_rect(0, &ar).contains(hp),
+            "the point is on the hidden window's header grab band"
+        );
+        assert!(
+            cover.contains(hp) && hp.y > br[1] + WIN_HEAD_H,
+            "… through the covering window's body"
+        );
+        eprintln!(
+            "DIAG v422 header pt={hp:?} rack={ar:?} cover={br:?} top={:?}",
+            ctx.layer_id_at(hp)
+        );
+
+        // (a) CARRY: press + hold must not arm a carry of the hidden
+        // window. v321 law: a press arms the carry on TRAVEL (> 6 px) or on
+        // a HOLD (>= DOCK_CARRY_ARM_S = 0.25 s) — hold it still long
+        // enough, and assert WHILE the press is still held: a dropped
+        // carry has already cleared `free_drag`, so asserting after the
+        // release would pass vacuously.
+        let dock0 = app.side_wins.dock[0];
+        let rect0 = win_rect(&app, 0);
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(hp), btn(hp, egui::PointerButton::Primary, true)],
+        );
+        for _ in 0..24 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.free_drag.is_none(),
+            "a carry through the covering window must not arm"
+        );
+        assert!(
+            app.drag_pending.is_none(),
+            "… no pending carry either"
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(hp, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(win_rect(&app, 0), rect0, "the hidden window does not move");
+        assert_eq!(
+            app.side_wins.dock[0], dock0,
+            "the hidden window is neither docked nor floated by the gesture"
+        );
+
+        // (b) RIGHT-CLICK: no slot menu for the covered window.
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(hp), btn(hp, egui::PointerButton::Secondary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(hp, egui::PointerButton::Secondary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.win_menu.is_none(),
+            "a right-press through the covering window opens no slot menu for the hidden window"
+        );
+
+        // (c) DOUBLE-CLICK: no dock toggle for the covered window. The
+        // mash lockout (v20 family) needs >= 0.35 s of frames first.
+        for _ in 0..30 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let was = is_docked(&app, 0);
+        frame(&mut app, &ctx, vec![moved(hp), btn(hp, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(hp, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![moved(hp), btn(hp, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(hp, egui::PointerButton::Primary, false)]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            is_docked(&app, 0),
+            was,
+            "a double-click through the covering window does not toggle the hidden window"
+        );
+
+        // --- CONTROL: with the cover moved away the header gesture fires ---
+        let away = [chip.x + 420.0, chip.y + 280.0, 300.0, 200.0];
+        *win_rect_mut(&mut app, 1) = away;
+        app.request_float_rect(1, away);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let r2 = win_rect(&app, 0);
+        let hp2 = egui::pos2(r2[0] + 40.0, r2[1] + 13.0);
+        assert!(
+            header_grab_rect(0, &r2).contains(hp2),
+            "control geometry: the point is on the exposed header"
+        );
+        frame(&mut app, &ctx, vec![moved(hp2)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(hp2), btn(hp2, egui::PointerButton::Secondary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(hp2, egui::PointerButton::Secondary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.win_menu.is_some(),
+            "control: the EXPOSED header right-press opens the slot menu"
+        );
+    }
+
+    /// AC5 (the no-regression leg): with NOTHING floating over it, a
+    /// docked window's header keeps every gesture — the carry arms and the
+    /// double-click still toggles dock <-> float. A docked body paints
+    /// inside the panel tree (egui's background layer), so the gate must
+    /// never reject an uncovered dock band.
+    #[test]
+    fn v422_docked_header_gestures_unchanged_when_uncovered() {
+        let mut app = headless_app("v422docked");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let h = app.dock_rects[0]; // rack docked left: the stock layout
+        assert!(h[2] > 8.0, "docked header rect recorded");
+        let dp = egui::pos2(h[0] + 30.0, h[1] + 12.0);
+        eprintln!(
+            "DIAG v422 docked header pt={dp:?} rect={h:?} top={:?}",
+            ctx.layer_id_at(dp)
+        );
+
+        // (a) carry: a docked header press arms exactly as before.
+        frame(&mut app, &ctx, vec![moved(dp)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(dp), btn(dp, egui::PointerButton::Primary, true)],
+        );
+        frame(&mut app, &ctx, vec![moved(dp + egui::vec2(40.0, 0.0))]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.free_drag.is_some(),
+            "an UNCOVERED docked header still arms the carry"
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(dp + egui::vec2(40.0, 0.0), egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(is_docked(&app, 0), "… and an off-band drop stays docked (v44 law)");
+
+        // (b) double-click: docked <-> float toggle unchanged.
+        let h2 = app.dock_rects[0];
+        let dp2 = egui::pos2(h2[0] + 30.0, h2[1] + 12.0);
+        frame(&mut app, &ctx, vec![moved(dp2), btn(dp2, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(dp2, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![moved(dp2), btn(dp2, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(dp2, egui::PointerButton::Primary, false)]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            app.side_wins.dock[0][0], 0,
+            "double-click floated the uncovered docked window"
+        );
+    }
+
+    /// AC4 (no per-site drift): the five geometric consumers in
+    /// `free_drag_pass` — the dock-button chip, the mixer's link chip, the
+    /// header carry grab, the right-click slot menu and the double-click
+    /// dock toggle — resolve through ONE gate home, and the layer record
+    /// has ONE writer called at EVERY float paint site. Scanned over the
+    /// PRODUCTION text only (the v86 idiom) so this pin's own source cannot
+    /// satisfy a needle, and every needle is concat-split for the same
+    /// reason (the repo's source-pin trap, both polarities).
+    #[test]
+    fn v422_every_free_drag_hit_test_runs_the_layer_gate() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        // THE one home: each helper is defined exactly once.
+        for (needle, n) in [
+            (concat!("fn gesture_layer_owns", "("), 1),
+            (concat!("fn note_float_layer", "("), 1),
+        ] {
+            assert_eq!(
+                prod.matches(needle).count(),
+                n,
+                "{needle} must have exactly {n} definition(s) — ONE home"
+            );
+        }
+        // The record is ONE App field (roster-slot indexed).
+        assert_eq!(
+            prod.matches("win_float_layers: Vec<Option<egui::LayerId>>").count(),
+            1,
+            "the float-layer record is ONE App field"
+        );
+        // THREE gated consumer loops inside free_drag_pass: the chip loop
+        // (dock button + link chip), `header_hit` (slot menu + double-click
+        // toggle — both resolve through it) and the carry-grab loop. A
+        // fourth rect consumer appearing without a gate is exactly the
+        // drift this pin exists to catch.
+        let drag = v86_fn_region(prod, "fn free_drag_pass(");
+        assert_eq!(
+            drag.matches(concat!("if !", "gesture_layer_owns(")).count(),
+            3,
+            "all three free_drag_pass consumer loops route through the ONE gate"
+        );
+        // The gate has no other caller: definition + the three above + the
+        // v428 paint-side helper `win_chip_occluded` (the chip cull reads the
+        // SAME record through the SAME gate instead of its own heuristic).
+        assert_eq!(
+            prod.matches(concat!("gesture_layer_owns", "(")).count(),
+            5,
+            "the gate is defined once and called from the three consumer loops + the v428 chip-cull helper"
+        );
+        // ONE writer per float paint site — a window class that forgets it
+        // owns no layer, so the gate yields its gestures (fail-closed).
+        assert_eq!(
+            prod.matches(concat!("note_float_layer", "(")).count(),
+            4,
+            "the recorder is defined once and called at every float paint site"
+        );
+        for anchor in [
+            "fn draw_float(",
+            "fn dyn_window<R>(",
+            "fn embed_chrome(",
+        ] {
+            let region = v86_fn_region(prod, anchor);
+            assert_eq!(
+                region.matches(concat!("note_float_layer", "(")).count(),
+                1,
+                "{anchor} must record the layer egui gave its float"
+            );
+        }
+    }
+
     /// v264 (card t_0dc36e26) AC1: the amendment of the v27 "no mode
     /// menu" law must be RECORDED where the law lives — the
     /// `automation::Node::c` doc, the USAGE copy, and the on-surface
@@ -64116,7 +65892,6 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         app.rec_src[0] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: true,
             midi: true,
             auto: true,
@@ -64287,6 +66062,35 @@ mod tests {
         assert_eq!(app.value_binds.len(), 1, "phantoms never bind");
     }
 
+    /// v422 (card t_fca05c83): the App's project-default follow mode and a
+    /// clip's own mode travel through build_project -> file -> apply_load
+    /// (accessor for the engine/UI cards); new apps default to `Time`.
+    #[test]
+    fn v422_app_follow_model_round_trips_through_project() {
+        use crate::tempo::Follow;
+        let mut app = headless_app("v422follow");
+        assert_eq!(app.follow_default, Follow::Time, "default = today's behavior");
+        assert!(app.build_project("v422".into()).tempo.is_none());
+        app.follow_default = Follow::Rhythm;
+        app.arr.tracks[0].lanes[0].clips.push(Clip {
+            follow: Follow::Rhythm,
+            ..Clip::new(0, 480)
+        });
+        app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 9600));
+        let pr = app.build_project("v422".into());
+        assert_eq!(pr.follow_default(), Follow::Rhythm);
+        assert_eq!(pr.file_version(), project::VERSION);
+        let json = serde_json::to_string(&pr).unwrap();
+        let pr2: Project = serde_json::from_str(&json).unwrap();
+        let mut app2 = headless_app("v422follow2");
+        assert_eq!(app2.follow_default, Follow::Time);
+        app2.apply_load(Path::new("."), &pr2, &LoadSel::all());
+        assert_eq!(app2.follow_default, Follow::Rhythm, "project default restored");
+        let cl = &app2.arr.tracks[0].lanes[0].clips;
+        assert_eq!(cl.iter().find(|c| c.pos == 480).unwrap().follow, Follow::Rhythm);
+        assert_eq!(cl.iter().find(|c| c.pos == 9600).unwrap().follow, Follow::Time);
+    }
+
     /// v42: merge rules — audio+audio mixes into a NEW asset (originals
     /// kept), automation never merges, kinds must match.
     #[test]
@@ -64351,7 +66155,6 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: false,
             preview: true,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -64365,7 +66168,6 @@ mod tests {
         app.rec_src[1] = RecSrc {
             audio: true,
             preview: true,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -64379,22 +66181,24 @@ mod tests {
 
     /// v42 "l": ticking loop arms the engine loop flag and, without the
     /// timeline loop on, says so; clearing mirrors the mixer's STOP.
+    /// v423 retarget: the arming source is the ONE global toggle (the
+    /// per-track "l" tick is retired).
     #[test]
     fn v42_loop_source_arms_loop_take() {
         let mut app = headless_app("v42lpsrc");
         app.sample_rate = 48_000;
         app.backend.engine.set_loop_tl(false);
+        app.loop_rec_all = true;
         app.rec_src[0] = RecSrc {
-            audio: false,
+            audio: true,
             preview: false,
-            loop_rec: true,
             midi: false,
             auto: false,
         };
         app.toggle_record_all(0);
         assert!(
             app.backend.engine.rec_loop_armed(0),
-            "loop tick must arm the engine loop flag"
+            "global loop toggle must arm the engine loop flag"
         );
         assert!(
             app.status.contains("LOOP button"),
@@ -64408,6 +66212,473 @@ mod tests {
         );
     }
 
+    // ---- v439 (card t_7474aac2): count-in arm seam -------------------------
+    // NULL_AUDIO never runs the RT, so the lead-in itself is pinned in
+    // audio::v439_tests; here the GUI half: the arm publishes the request, an
+    // already-rolling transport never counts in, and MIDI capture holds while
+    // the lead-in plays.
+    #[test]
+    fn v439_arm_requests_count_in_and_midi_capture_waits_for_the_downbeat() {
+        let mut app = headless_app("v439arm");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let src = RecSrc { audio: true, preview: false, midi: false, auto: false };
+        app.rec_src[0] = src;
+        // 0 = today: nothing requested.
+        assert_eq!(app.count_in_bars, 0, "default off");
+        app.toggle_record_all(0);
+        assert!(app.backend.engine.transport_on(), "recording starts playback");
+        assert_eq!(app.backend.engine.count_in_request(), 0, "off = no request");
+        app.backend.engine.set_transport(false);
+        // 2 bars: the arm publishes the request BEFORE the transport opens.
+        app.backend.engine.set_rec_loop(0, false);
+        app.count_in_bars = 2;
+        app.start_transport_now();
+        assert_eq!(app.backend.engine.count_in_request(), 2, "arm requests the lead-in");
+        assert!(app.backend.engine.counting_in(), "request counts as counting in");
+        // An armed MIDI recorder drops messages while counting in...
+        app.midi_rec[1].armed = true;
+        app.capture_midi_msg(&MidiMsg::NoteOn { channel: 0, note: 60, velocity: 100 });
+        assert!(app.midi_rec[1].evs.is_empty(), "no MIDI lands in the lead-in");
+        // ...and records again once the RT finished the lead-in.
+        app.backend.engine.request_count_in(0);
+        app.capture_midi_msg(&MidiMsg::NoteOn { channel: 0, note: 60, velocity: 100 });
+        assert_eq!(app.midi_rec[1].evs.len(), 1, "capture resumes after the downbeat");
+        // Stop clears a never-consumed request.
+        app.backend.engine.request_count_in(4);
+        app.backend.engine.set_transport(false);
+        assert_eq!(app.backend.engine.count_in_request(), 0, "stop drops a stale request");
+    }
+
+    #[test]
+    fn v439_arming_a_rolling_transport_never_requests_a_count_in() {
+        let mut app = headless_app("v439roll");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        app.count_in_bars = 4;
+        app.backend.engine.set_transport(true);
+        app.start_transport_now();
+        assert_eq!(app.backend.engine.count_in_request(), 0, "already rolling: no lead-in");
+    }
+
+    #[test]
+    fn v439_count_in_persists_in_the_config_snapshot() {
+        let mut app = headless_app("v439cfg");
+        app.count_in_bars = 4;
+        assert_eq!(app.config_snapshot().count_in_bars, 4);
+        app.count_in_bars = 3; // never offered: snapshot sanitizes to off
+        assert_eq!(app.config_snapshot().count_in_bars, 0);
+    }
+
+    /// v411: the ONE global LOOP REC toggle (top bar, beside METRO). The
+    /// click drives the real button; REC on every armed audio track then
+    /// feeds `set_rec_loop(i, true)` without any per-track tick; a MIDI-only
+    /// track is untouched; hover + status echo + config persistence hold.
+    #[test]
+    fn v411_global_loop_rec_toggle() {
+        let mut app = headless_app("v411glr");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        app.backend.engine.set_loop_tl(true);
+        let src = |audio: bool, midi: bool| RecSrc {
+            audio,
+            preview: false,
+            midi,
+            auto: false,
+        };
+        app.rec_src[0] = src(true, false);
+        app.rec_src[1] = src(true, false);
+        app.rec_src[2] = src(false, true);
+        assert!(!app.loop_rec_all, "default off");
+        let p = label_center(&mut app, &ctx, "LOOP REC").expect("LOOP REC painted");
+        click_pt(&mut app, &ctx, p);
+        assert!(app.loop_rec_all, "click turns the global toggle on");
+        assert!(
+            app.status.contains("loop record: on"),
+            "echo through the strip: {:?}",
+            app.status
+        );
+        assert!(
+            app.config_snapshot().rec_loop_all,
+            "persisted in the config snapshot"
+        );
+        app.toggle_record_all(0);
+        app.toggle_record_all(1);
+        app.toggle_record_all(2);
+        assert!(app.backend.engine.rec_loop_armed(0), "armed track 0 loops");
+        assert!(app.backend.engine.rec_loop_armed(1), "armed track 1 loops");
+        assert!(
+            !app.backend.engine.rec_loop_armed(2),
+            "MIDI-only arm stays out of loop mode"
+        );
+        // (null engine never reaches TR_REC, so clear the flags directly.)
+        app.backend.engine.set_rec_loop(0, false);
+        app.backend.engine.set_rec_loop(1, false);
+        let p = label_center(&mut app, &ctx, "LOOP REC").expect("LOOP REC painted");
+        click_pt(&mut app, &ctx, p);
+        assert!(!app.loop_rec_all, "second click turns it off");
+        assert!(app.status.contains("loop record: off"), "{:?}", app.status);
+        app.toggle_record_all(0);
+        assert!(
+            !app.backend.engine.rec_loop_armed(0),
+            "off: one continuous take"
+        );
+    }
+
+    // ---- v444 (card t_d5e05f6c): top-bar COUNT-IN toggle + bars picker ----
+
+    /// Real clicks: COUNT-IN lights + echoes + persists, the picker popup
+    /// chooses 1/2/4 bars (echo names the count), the arm seam then requests
+    /// that many bars, and a second toggle click turns it off.
+    #[test]
+    fn v444_count_in_toggle_and_picker_drive_the_arm_seam() {
+        let mut app = headless_app("v444ci");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.count_in_bars, 0, "default off");
+        let p = label_center(&mut app, &ctx, "COUNT-IN").expect("COUNT-IN painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.count_in_bars, 2, "toggle on restores the 2-bar default");
+        assert!(app.status.contains("count-in: 2 bars"), "echo: {:?}", app.status);
+        assert_eq!(app.config_snapshot().count_in_bars, 2, "persisted");
+        // The picker (a small button showing the bars) opens a popup.
+        let pk = label_center(&mut app, &ctx, "2").expect("bars picker painted");
+        click_pt(&mut app, &ctx, pk);
+        let four = label_center(&mut app, &ctx, "4 bars").expect("picker popup lists 4 bars");
+        click_pt(&mut app, &ctx, four);
+        assert_eq!(app.count_in_bars, 4, "picker chose 4 bars");
+        assert!(app.status.contains("count-in: 4 bars"), "echo: {:?}", app.status);
+        assert_eq!(app.config_snapshot().count_in_bars, 4);
+        // REC on a stopped transport requests the picked lead-in.
+        app.toggle_record_all(0);
+        assert_eq!(app.backend.engine.count_in_request(), 4, "arm requests 4 bars");
+        app.backend.engine.request_count_in(0);
+        // Toggle off, then on again: the last bars (4) come back.
+        let p = label_center(&mut app, &ctx, "COUNT-IN").expect("COUNT-IN painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.count_in_bars, 0, "second click turns it off");
+        assert!(app.status.contains("count-in: off"), "echo: {:?}", app.status);
+        let p = label_center(&mut app, &ctx, "COUNT-IN").expect("COUNT-IN painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.count_in_bars, 4, "toggle back on restores the last bars");
+    }
+
+    /// The top bar still fits at the default width (and every width down to
+    /// the 780 floor): COUNT-IN paints inline in the full tier, no galley
+    /// leaves the screen or overlaps another, the status strip keeps room,
+    /// and at the fold tier the control rides the More... popup.
+    #[test]
+    fn v444_count_in_fits_topbar_default_width_and_folds_into_more() {
+        let mut app = headless_app("v444fit");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        for w in [780.0f32, 900.0, 1100.0, 1240.0, 1300.0, 1440.0, 1920.0] {
+            let rows = v182_topbar_rows(&mut app, &ctx, w, vec![], TOPBAR_H);
+            for (t, r) in &rows {
+                assert!(r.max.x <= w + 1.0, "{w}: {t:?} runs past the edge to {:.1}", r.max.x);
+            }
+            for i in 0..rows.len() {
+                for j in (i + 1)..rows.len() {
+                    assert!(
+                        !rows[i].1.intersects(rows[j].1),
+                        "{w}: {:?} overlaps {:?}",
+                        rows[i].0,
+                        rows[j].0
+                    );
+                }
+            }
+        }
+        let rows = v182_topbar_rows(&mut app, &ctx, 1440.0, vec![], TOPBAR_H);
+        let x = |n: &str| rows.iter().find(|(t, _)| t == n).map(|(_, r)| r.center().x);
+        assert!(x("LOOP REC").unwrap_or(0.0) < x("COUNT-IN").unwrap(), "COUNT-IN sits right of LOOP REC");
+        assert!(x("COUNT-IN").unwrap() < x("bpm").unwrap(), "and left of the grid boxes");
+        // Fold tier: More... popup carries the toggle + segmented 1/2/4 row.
+        let mut app2 = headless_app("v444fold");
+        frame(&mut app2, &ctx, vec![]);
+        let rows = v182_topbar_rows(&mut app2, &ctx, 780.0, vec![], TOPBAR_H);
+        let m = rows.iter().find(|(t, _)| t.contains("More")).expect("More…").1.center();
+        v182_topbar_rows(&mut app2, &ctx, 780.0, vec![moved(m), btn(m, egui::PointerButton::Primary, true)], 320.0);
+        v182_topbar_rows(&mut app2, &ctx, 780.0, vec![btn(m, egui::PointerButton::Primary, false)], 320.0);
+        let rows = v182_topbar_rows(&mut app2, &ctx, 780.0, vec![], 320.0);
+        let ci = rows.iter().find(|(t, _)| t == "COUNT-IN").expect("More… carries COUNT-IN").1.center();
+        let four = rows.iter().find(|(t, r)| t == "4" && (r.center().y - ci.y).abs() < 4.0).expect("segmented 4").1.center();
+        v182_topbar_rows(&mut app2, &ctx, 780.0, vec![moved(four), btn(four, egui::PointerButton::Primary, true)], 320.0);
+        v182_topbar_rows(&mut app2, &ctx, 780.0, vec![btn(four, egui::PointerButton::Primary, false)], 320.0);
+        assert_eq!(app2.count_in_bars, 4, "More… segmented row picks 4 bars");
+        assert!(app2.status.contains("count-in: 4 bars"), "{:?}", app2.status);
+    }
+
+    // ---- v424 (card t_8009db5f): add-time-section button + per-section editors ----
+
+    /// A 48 kHz headless app with the map published (120 bpm 4/4 = one bar
+    /// is 96 000 samples) and the history seeded.
+    fn v424_rig(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.metro_num = "4".into();
+        let ctx = egui::Context::default();
+        frame_keys(&mut app, &ctx, vec![]);
+        frame_keys(&mut app, &ctx, vec![]);
+        (app, ctx)
+    }
+
+    const V424_BAR: u64 = 96_000;
+
+    /// Real click on the "+ time" button with the playhead at bar index 3,
+    /// 0.2 bar in: the section lands on bar index 3 (nearest bar), inherits
+    /// the split section, echoes through the strip, paints a ruler marker
+    /// and is ONE undo step.
+    #[test]
+    fn v424_add_section_click_snaps_to_bar_marks_ruler_and_undoes() {
+        let (mut app, ctx) = v424_rig("v424add");
+        assert!((app.tempo.len() == 1), "single section to start");
+        app.backend.engine.seek_to(3 * V424_BAR + V424_BAR / 5);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time button painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.tempo.len(), 2, "click adds ONE section: {}", app.status);
+        let s = app.tempo.sections()[1];
+        assert_eq!(s.start_bar, 3, "snapped to the nearest bar (0-based 3)");
+        assert_eq!((s.bpm, s.num, s.den), (120, 4, 4), "inherits the split section");
+        assert!(
+            app.status.contains("time section 2 added at bar 4"),
+            "echo through the strip: {:?}",
+            app.status
+        );
+        assert!(app.tempo_compiled().is_some(), "compiled map is published for the engine");
+        assert!(
+            app.backend.engine.tempo_map().is_some(),
+            "the engine received the map"
+        );
+        frame(&mut app, &ctx, vec![]);
+        let rr = app.ruler_rect.expect("ruler painted");
+        let tag = galley_at(&mut app, &ctx, "120 4/4").expect("ruler marker tag painted");
+        assert!(rr.contains(tag.center()), "marker tag sits on the ruler: {tag:?} vs {rr:?}");
+        // History: ONE step, Ctrl+Z removes the section, Ctrl+Shift+Z restores it.
+        frame_keys(&mut app, &ctx, vec![]);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert!((app.tempo.len() == 1), "undo removes the section: {}", app.status);
+        assert!(app.tempo_compiled().is_none(), "undo republishes the single-section (legacy) map");
+        v377_combo(&mut app, &ctx, egui::Key::Z, true);
+        assert_eq!(app.tempo.len(), 2, "redo restores it: {}", app.status);
+        assert_eq!(app.tempo.sections()[1].start_bar, 3);
+    }
+
+    /// The first bar belongs to section 1: adding there is refused with a
+    /// reason, not silently moved.
+    #[test]
+    fn v424_add_section_in_bar_one_is_refused_honestly() {
+        let (mut app, ctx) = v424_rig("v424bar1");
+        app.backend.engine.seek_to(V424_BAR / 10);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        assert!((app.tempo.len() == 1), "no section in bar 1");
+        assert!(app.status.contains("bar 1"), "reason echoed: {:?}", app.status);
+    }
+
+    /// READING CHECK: the bpm / beat boxes edit the section UNDER THE
+    /// PLAYHEAD. Typing into the boxes while the playhead sits in section 2
+    /// changes section 2 only; moving back to section 1 shows section 1's
+    /// untouched values.
+    #[test]
+    fn v424_boxes_edit_the_section_under_the_playhead() {
+        let (mut app, ctx) = v424_rig("v424box");
+        app.backend.engine.seek_to(3 * V424_BAR);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.tempo.len(), 2);
+        // Playhead inside section 2 now (it sits ON its downbeat).
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sec_k, 1, "boxes follow the playhead into section 2");
+        let l = label_center(&mut app, &ctx, "bpm").expect("bpm label painted");
+        click_pt(&mut app, &ctx, egui::pos2(l.x + 34.0, l.y));
+        type_into_focused(&mut app, &ctx, "90");
+        assert_eq!(app.tempo.sections()[1].bpm, 90, "section 2 took the typed tempo: {}", app.status);
+        assert_eq!(app.metro_bpm, "120", "section 1 untouched");
+        assert!(
+            app.status.contains("time section 2") && app.status.contains("90 bpm"),
+            "echo: {:?}",
+            app.status
+        );
+        // Beats box likewise.
+        let l = label_center(&mut app, &ctx, "beat").expect("beat label painted");
+        click_pt(&mut app, &ctx, egui::pos2(l.x + 24.0, l.y));
+        type_into_focused(&mut app, &ctx, "3");
+        assert_eq!(app.tempo.sections()[1].num, 3, "beats edit lands on section 2");
+        assert_eq!(app.metro_num, "4", "section 1 beats untouched");
+        // Back to section 1: the boxes show ITS values again.
+        app.backend.engine.seek_to(V424_BAR);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sec_k, 0);
+        assert!(galley_at(&mut app, &ctx, "120").is_some(), "section 1 tempo shown again");
+        // And the section is its own bpm in the compiled map.
+        let c = app.tempo_compiled().unwrap();
+        assert_eq!(c.meter_of(1).0, 3);
+    }
+
+    /// The ruler marker's popover edits tempo / beats / denominator and
+    /// removes the section; every step is undoable and persists.
+    #[test]
+    fn v424_marker_popover_edits_and_removes_section() {
+        let (mut app, ctx) = v424_rig("v424pop");
+        // Bar index 1: the marker must sit inside the grid's visible
+        // (clipped) x-range for its click to land.
+        app.backend.engine.seek_to(V424_BAR);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.tempo.len(), 2);
+        frame_keys(&mut app, &ctx, vec![]); // history sees the add as its own step
+        app.backend.engine.seek_to(0);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let tag = galley_at(&mut app, &ctx, "120 4/4").expect("marker tag");
+        click_pt(&mut app, &ctx, tag.center());
+        frame(&mut app, &ctx, vec![]);
+        // Denominator picker: 1/8.
+        let d8 = galley_at_last(&mut app, &ctx, "1/8").expect("1/8 button in the popover");
+        click_pt(&mut app, &ctx, d8.center());
+        assert_eq!(app.tempo.sections()[1].den, 8, "denominator pick lands: {}", app.status);
+        assert!(app.status.contains("4/8"), "echo names the new signature: {:?}", app.status);
+        frame_keys(&mut app, &ctx, vec![]); // …and the edit as another
+        // Persistence: a multi-section map saves as version 4 with the tempo object.
+        let pr = app.build_project("v424p".into());
+        assert_eq!(pr.version, 4, "multi-section stamps v4");
+        let t = pr.tempo.as_ref().expect("tempo written for >1 section");
+        assert_eq!(t.sections.len(), 2);
+        assert_eq!(t.sections[1].start_bar, 1);
+        assert_eq!(t.sections[1].den, 8);
+        // Remove through the popover.
+        let rm = galley_at_last(&mut app, &ctx, "remove section").expect("remove button");
+        click_pt(&mut app, &ctx, rm.center());
+        assert!((app.tempo.len() == 1), "remove deletes the section: {}", app.status);
+        assert!(app.status.contains("removed"), "echo: {:?}", app.status);
+        frame_keys(&mut app, &ctx, vec![]);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(app.tempo.len(), 2, "undo brings the removed section back");
+        assert_eq!(app.tempo.sections()[1].den, 8, "…with its edited signature");
+    }
+
+    /// Persistence both ways: a one-section project saves the unchanged v3
+    /// shape (no `tempo` key); a multi-section project round-trips through
+    /// the project file into a fresh app.
+    #[test]
+    fn v424_sections_persist_and_single_section_stays_v3() {
+        let (mut app, ctx) = v424_rig("v424persist");
+        let one = app.build_project("one".into());
+        assert!(one.tempo.is_none() && one.version == 3, "single section = today's v3 shape");
+        app.backend.engine.seek_to(4 * V424_BAR);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        app.set_tempo_section(1, 77, 7, 8);
+        let pr = app.build_project("two".into());
+        let json = serde_json::to_string(&pr).unwrap();
+        assert!(json.contains("\"tempo\""), "tempo object written");
+        let back: Project = serde_json::from_str(&json).unwrap();
+        let mut app2 = headless_app("v424persist2");
+        app2.sample_rate = 48_000;
+        let dir = std::env::temp_dir().join("v424persist2");
+        let _ = std::fs::create_dir_all(&dir);
+        app2.apply_load(&dir, &back, &LoadSel::all());
+        assert_eq!(app2.tempo.len(), 2, "section restored from the file");
+        let s = app2.tempo.sections()[1];
+        assert_eq!((s.start_bar, s.bpm, s.num, s.den), (4, 77, 7, 8));
+        assert!(app2.tempo_compiled().is_some(), "restored map is published");
+    }
+
+    /// The button + marker + popover controls all carry hover copy (the
+    /// top-bar corridor pin v182_topbar_hover_completeness covers the
+    /// button; this one covers the ruler marker + popover source).
+    #[test]
+    fn v424_tempo_marker_controls_carry_hover_copy() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").unwrap_or(srcs.len())];
+        let span = &prod[prod.find("fn tempo_markers(").unwrap()
+            ..prod.find("fn ruler_row(").unwrap()];
+        for ctl in [".button(", "Button::selectable", "TextEdit::singleline", "ui.interact("] {
+            for (i, _) in span.match_indices(ctl) {
+                let win = &span[i..(i + 700).min(span.len())];
+                assert!(
+                    win.contains("on_hover_text"),
+                    "marker control without hover copy near: {}",
+                    win.chars().take(60).collect::<String>().replace('\n', " ")
+                );
+            }
+        }
+    }
+
+    /// v423 (card t_3e7112b4): the per-track loop-record "l" chip is RETIRED
+    /// (loop record = the ONE top-bar toggle, v411). (a) the strip's source
+    /// row paints a/p/m/x and NO "l"; the four remaining chips tile at the
+    /// equal MIX_STRIP_SRC_W + MIX_STRIP_COL_GAP pitch (no reflow, no hole
+    /// where the chip was); (b) an OLD config carrying `rec_loop` with any
+    /// track on loads with the global toggle on, an all-false/absent one
+    /// does not, and the retired key is no longer written back; (c) source
+    /// scan: nothing in the tree still models a per-track loop tick (needle
+    /// concat-split so this pin never matches itself).
+    #[test]
+    fn v423_per_track_loop_chip_retired() {
+        // (a) strip row.
+        let (mut app, ctx) = v218_strip_view("v423strip", 340.0);
+        let got = v218_strip_texts(&mut app, &ctx);
+        assert!(
+            !got.iter().any(|(t, _)| t.as_str() == "l"),
+            "the per-track loop chip must not paint: {:?}",
+            got.iter().map(|(t, _)| t).collect::<Vec<_>>()
+        );
+        let cx = |name: &str| -> f32 {
+            got.iter()
+                .find(|(t, _)| t.as_str() == name)
+                .unwrap_or_else(|| panic!("{name:?} chip missing (positive control)"))
+                .1
+                .center()
+                .x
+        };
+        let xs = [cx("a"), cx("p"), cx("m"), cx("x")];
+        // Buttons grow to their glyph (a/p/m/x differ by a pixel or two), so
+        // the law is "evenly stepped, no hole": every step is within the
+        // single-chip band [SRC_W, SRC_W + gap + 8] — a vacated "l" slot
+        // would show as a double-width step.
+        for w in xs.windows(2) {
+            let step = w[1] - w[0];
+            assert!(
+                (MIX_STRIP_SRC_W..=MIX_STRIP_SRC_W + MIX_STRIP_COL_GAP + 8.0).contains(&step),
+                "remaining chips step evenly (no hole), got {xs:?}"
+            );
+        }
+        // (b) migration.
+        let mut cfg = Config::default();
+        assert!(cfg.migrate_legacy_rec_loop(r#"{"rec_loop":[false,true,false]}"#));
+        assert!(cfg.rec_loop_all, "any legacy track on => global toggle on");
+        let mut cfg = Config::default();
+        assert!(!cfg.migrate_legacy_rec_loop(r#"{"rec_loop":[false,false]}"#));
+        assert!(!cfg.migrate_legacy_rec_loop("{}"));
+        assert!(!cfg.rec_loop_all, "all-false / absent leaves it off");
+        // Through the App: the migrated toggle is what the top-bar button shows.
+        let mut mig = Config::default();
+        mig.migrate_legacy_rec_loop(r#"{"rec_loop":[true]}"#);
+        let json = serde_json::to_string(&mig).unwrap();
+        assert!(
+            !json.contains("\"rec_loop\":"),
+            "the retired per-track key is not written back"
+        );
+        assert!(json.contains("\"rec_loop_all\":true"), "{json}");
+        // (c) source scan.
+        let ui_src = include_str!("ui.rs");
+        let needle = concat!(".loop", "_rec");
+        let active = ui_src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains(needle) && !l.contains(concat!("self.loop", "_rec_all")))
+            .filter(|l| !l.contains(concat!("app.loop", "_rec_all")))
+            .count();
+        assert_eq!(active, 0, "no per-track loop tick may remain in the tree");
+    }
+
     /// v169 AC1: pressing the track REC button starts the transport right
     /// away from the current position — no separate Play. Both classic
     /// guards keep their veto, a MIDI-only arm shares the same seam, and
@@ -64419,7 +66690,6 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: true,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -64436,7 +66706,6 @@ mod tests {
         app.rec_src[1] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -64470,7 +66739,6 @@ mod tests {
         app.rec_src[2] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -65056,7 +67324,6 @@ mod tests {
         let mut app = headless_app("v29recnone");
         app.rec_src[0] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: false,
             midi: false,
             auto: false,
@@ -65081,7 +67348,6 @@ mod tests {
         app.selected = 1;
         app.rec_src[1] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: false,
             midi: true,
             auto: false,
@@ -66220,6 +68486,166 @@ mod tests {
             "selection follows: {:?}",
             app.sel_clips
         );
+    }
+
+    /// v434 (card t_85dcd34e): the clip-menu tempo-follow toggle. A real
+    /// right-click + click flips the selected clip's `Clip.follow`, the
+    /// hover defines both modes in plain language, the status echo names
+    /// the new mode, and the value survives a save/load round-trip.
+    #[test]
+    fn v434_clip_menu_follow_toggle_click() {
+        use crate::tempo::Follow;
+        let mut app = headless_app("v434follow");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        frame(&mut app, &ctx, vec![]);
+        // Open the clip context menu exactly like the v29 pin.
+        let top0 = app.grid_anchor - app.vscroll;
+        let p = egui::pos2(250.0, top0 + app.track_h(0) * 0.5);
+        click_pt(&mut app, &ctx, p);
+        rmb(&mut app, &ctx, p);
+        assert!(
+            !v25_hits(&mut app, &ctx, "Cut").is_empty(),
+            "clip menu opened"
+        );
+        // The toggle is present, labelled with the clip's CURRENT mode.
+        let item = galley_centers(&mut app, &ctx, "Follow tempo: Time", false);
+        assert!(
+            !item.is_empty(),
+            "Follow-tempo toggle present in the clip menu"
+        );
+        // Hover leg: the tooltip defines BOTH words in plain language.
+        let tips = hover_until_tip(&mut app, &ctx, item[0], &["PRESERVE TIME", "PRESERVE RHYTHM"]);
+        assert!(
+            tips.iter().any(|t| t.contains("PRESERVE TIME")),
+            "hover text defines preserve-time"
+        );
+        assert!(
+            tips.iter().any(|t| t.contains("PRESERVE RHYTHM")),
+            "hover text defines preserve-rhythm"
+        );
+        // Click leg (re-sample immediately before, v50 law): flips the
+        // selected clip to Rhythm and echoes the new mode.
+        let item2 = galley_centers(&mut app, &ctx, "Follow tempo: Time", false);
+        assert!(!item2.is_empty(), "toggle still present after hover");
+        click_pt(&mut app, &ctx, item2[0]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.arr.tracks[0].lanes[0].clips[0].follow,
+            Follow::Rhythm,
+            "the real click flipped the clip to preserve-rhythm"
+        );
+        assert!(
+            app.status.contains("preserve rhythm"),
+            "status echo names the new mode: {}",
+            app.status
+        );
+        // Persistence leg: save to file + load it back; the value survives.
+        app.do_save("v434follow");
+        let path = crate::project::project_path(&app.projects_dir(), "v434follow");
+        app.test_load_all(&path);
+        let back = app
+            .arr
+            .tracks
+            .iter()
+            .flat_map(|tr| tr.lanes.iter())
+            .flat_map(|ln| ln.clips.iter())
+            .find(|c| c.pos == 0);
+        assert_eq!(
+            back.map(|c| c.follow),
+            Some(Follow::Rhythm),
+            "follow persists across save/load"
+        );
+    }
+
+    /// v440 (card t_acbbfe0e): new clips inherit the project tempo-follow
+    /// default (docs/TEMPO-MAP-DESIGN.md D7). Genuinely NEW clips (drum
+    /// commit, rack-asset paste) take `app.follow_default`; copies
+    /// (duplicate/paste of a clip) keep the SOURCE clip's mode; a Time
+    /// default stays byte-identical to the legacy `Clip::new`.
+    #[test]
+    fn v440_new_clips_inherit_follow_default() {
+        use crate::tempo::Follow;
+        let tmp = std::env::temp_dir().join(format!("sl-v440-{}", std::process::id()));
+        let kick = write_test_wav(&tmp, "kick.wav", 4_800, 60.0);
+        let all_follow = |a: &App, t: usize| -> Vec<Follow> {
+            a.arr.tracks[t]
+                .lanes
+                .iter()
+                .flat_map(|l| l.clips.iter().map(|c| c.follow))
+                .collect()
+        };
+        let drum_app = |tag: &str, f: Follow| -> App {
+            let mut app = headless_app(tag);
+            app.ensure_asset(&kick).unwrap();
+            app.drum.track = 1;
+            app.kit_mut(1)[0].asset_path = kick.to_string_lossy().into_owned();
+            app.follow_default = f;
+            app.drum.grid[0][0] = 127;
+            app.drum.grid[0][4] = 100;
+            app.drum_commit();
+            app
+        };
+        // Legacy leg: the default project default is Time -> Time clips.
+        let legacy = drum_app("v440legacy", Follow::Time);
+        let l = all_follow(&legacy, 1);
+        assert!(l.len() >= 2 && l.iter().all(|f| *f == Follow::Time), "{l:?}");
+        // Inherit leg: project default Rhythm -> the drum commit (a real
+        // production placement) lays Rhythm clips.
+        let inh = drum_app("v440inherit", Follow::Rhythm);
+        let i = all_follow(&inh, 1);
+        assert!(i.len() >= 2 && i.iter().all(|f| *f == Follow::Rhythm), "{i:?}");
+        // Copy leg: duplicate keeps the SOURCE mode (Rhythm source under a
+        // Time default stays Rhythm)...
+        let mut app = headless_app("v440copy");
+        let a = app.ensure_asset(&kick).unwrap() as u32;
+        app.follow_default = Follow::Time;
+        app.arr.insert(0, 0, Clip { follow: Follow::Rhythm, ..Clip::new(a, 0) });
+        app.sel_clips = vec![(0, 0, 0)];
+        app.duplicate_selection();
+        let dup = all_follow(&app, 0);
+        assert_eq!(dup.len(), 2, "duplicate placed a copy: {dup:?}");
+        assert!(dup.iter().all(|f| *f == Follow::Rhythm), "copy stays Rhythm: {dup:?}");
+        // ...and the mirror: a Time source duplicated under a Rhythm
+        // default stays Time (copies never re-inherit).
+        let mut app = headless_app("v440copy2");
+        let a = app.ensure_asset(&kick).unwrap() as u32;
+        app.follow_default = Follow::Rhythm;
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        app.sel_clips = vec![(0, 0, 0)];
+        app.duplicate_selection();
+        let dup2 = all_follow(&app, 0);
+        assert_eq!(dup2.len(), 2);
+        assert!(dup2.iter().all(|f| *f == Follow::Time), "Time copy stays Time: {dup2:?}");
+        // Rack-asset paste (no source clip) is a NEW clip: inherits.
+        let mut app = headless_app("v440rackpaste");
+        let a = app.ensure_asset(&kick).unwrap();
+        app.follow_default = Follow::Rhythm;
+        app.sel_clips.clear();
+        app.sel_asset = Some(a);
+        app.clipboard_copy();
+        app.clipboard_paste();
+        let rp = all_follow(&app, 0);
+        assert!(!rp.is_empty() && rp.iter().all(|f| *f == Follow::Rhythm), "{rp:?}");
+        // Completeness (source scan over PRODUCTION code): the only bare
+        // constructor call left is the pure `new_clip` seam; every other
+        // placement (ui.rs + mcp_mixer.rs) goes through it.
+        let src = include_str!("ui.rs");
+        let prod = src.split("\nmod tests {").next().unwrap();
+        let bare = concat!("Clip", "::new(");
+        let hits: Vec<&str> = prod
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//") && l.contains(bare))
+            .collect();
+        assert_eq!(hits.len(), 1, "only the new_clip seam builds a bare Clip: {hits:?}");
+        assert!(hits[0].contains("new(asset, pos)"));
+        let mm = include_str!("ui/mcp_mixer.rs");
+        let mm_prod = mm.split("\nmod tests").next().unwrap();
+        assert!(!mm_prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(bare)));
     }
 
     /// BUG 3 repro: dragging the mixer volume slider must move the value.
@@ -70381,6 +72807,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -70458,6 +72885,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -70521,6 +72949,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -71046,14 +73475,12 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
         app.rec_src[1] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -71093,9 +73520,10 @@ mod tests {
         );
     }
 
-    /// The loop ("l") selector is LINKED across members: joining inherits
-    /// the oldest member's value, and a toggle on any member mirrors to
-    /// all — while tracks OUTSIDE the group stay independent.
+    /// v423 (retargets the v52 R4 link pin): the per-track loop ("l") chip
+    /// and its group link are RETIRED — no "l" galley paints on any strip,
+    /// joining the group copies nothing loop-related, and the remaining
+    /// source chips (a/p/m/x) stay per-track (audio is NOT a linked selector).
     #[test]
     fn v52_rec_loop_link_inherit() {
         let mut app = headless_app("v52reclink");
@@ -71106,9 +73534,6 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        app.rec_src[0].loop_rec = true;
-        // v171 retarget: join via selection + head menu (the strip "G"
-        // checkbox is retired) — the inherit contract below is unchanged.
         let p = v94_strip_head(&mut app, &ctx, 2);
         v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
         let p = v94_strip_head(&mut app, &ctx, 2);
@@ -71117,28 +73542,10 @@ mod tests {
             .expect("join entry in the shared head menu");
         click_pt(&mut app, &ctx, item.center());
         frame(&mut app, &ctx, vec![]);
+        assert!(!app.rec_group.is_empty(), "the join went through");
         assert!(
-            app.rec_src[1].loop_rec,
-            "joining inherits the oldest member's loop value"
-        );
-        assert!(
-            !app.rec_src[2].loop_rec,
-            "a track outside the group never follows"
-        );
-        // Untick loop on the SECOND member -> mirrors to the first.
-        let ls = galley_centers(&mut app, &ctx, "l", true);
-        assert!(ls.len() >= 3, "one loop checkbox per strip");
-        click_pt(&mut app, &ctx, ls[1]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(!app.rec_src[1].loop_rec, "unticked on the member itself");
-        assert!(!app.rec_src[0].loop_rec, "mirrored to every member");
-        // Re-tick from the OTHER member -> mirrors again.
-        let ls = galley_centers(&mut app, &ctx, "l", true);
-        click_pt(&mut app, &ctx, ls[0]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.rec_src[0].loop_rec && app.rec_src[1].loop_rec,
-            "loop re-ticked from one member mirrors to all"
+            galley_centers(&mut app, &ctx, "l", true).is_empty(),
+            "the per-track loop chip is retired"
         );
         // An independent selector (audio 'a') must NOT mirror: default mix
         // is audio-ON, so unticking it on one member leaves the other ON.
@@ -75505,6 +77912,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -84349,8 +86757,8 @@ mod tests {
     }
 
     /// AC5: the shared head menu joins ALL selected tracks to the RECORD
-    /// GROUP through the ONE seam — ascending order, the v52 R4 loop ("l")
-    /// inherit contract, already-members skipped — and echoes the joiners.
+    /// GROUP through the ONE seam — ascending order (v423: the v52 R4 loop
+    /// inherit is retired with the "l" chip), already-members skipped — and echoes the joiners.
     #[test]
     fn v94_rec_group_join_from_selection() {
         let mut app = headless_app("v94recgrp");
@@ -84360,9 +86768,8 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        // Pre-joined front member carries loop "l"; joiners must inherit it.
+        // Pre-joined front member.
         app.rec_group.push(0);
-        app.rec_src[0].loop_rec = true;
         // Select tracks 1, 3, 5 on the real strips.
         let p = v94_strip_head(&mut app, &ctx, 1);
         click_pt(&mut app, &ctx, p);
@@ -84382,10 +86789,6 @@ mod tests {
             app.rec_group,
             vec![0, 2, 4],
             "selected tracks joined in ascending order (track 1 already a member — skipped)"
-        );
-        assert!(
-            app.rec_src[2].loop_rec && app.rec_src[4].loop_rec,
-            "joiners inherit the front member's loop selector (v52 R4)"
         );
         assert!(
             app.status.contains("tracks 3, 5 join"),
@@ -84408,7 +86811,7 @@ mod tests {
     }
 
     /// v171 AC1: the strip "G" checkbox is GONE — no exact "G" galley
-    /// paints anywhere. Positive controls (the 'a'/'l' source checkboxes
+    /// paints anywhere. Positive controls (the 'a'/'p' source checkboxes
     /// of the SAME strip rows) prove the strips still render, so the
     /// absence is not a blank-canvas false green.
     #[test]
@@ -84427,8 +86830,8 @@ mod tests {
             "strips still render (audio ticks)"
         );
         assert!(
-            galley_centers(&mut app, &ctx, "l", true).len() >= 3,
-            "strips still render (loop ticks)"
+            galley_centers(&mut app, &ctx, "p", true).len() >= 3,
+            "strips still render (preview ticks; v423 retired the loop ticks)"
         );
     }
 
@@ -92646,7 +95049,6 @@ mod tests {
                 "fn mixer_strip(",
                 &[
                     "REC sources -> ",
-                    "loop linked to",
                     "\"muted\" } else { \"unmuted\"",
                     "child lane added (",
                     // v218 (MIX-DENSE): the "… more" fold popup (which owned
@@ -95868,9 +98270,13 @@ mod tests {
     /// inside its band? (The band table is panel-space and x-invariant.)
     fn v184_strip_tail(app: &mut App, ctx: &egui::Context, t: usize) -> bool {
         let band = app.mix_strip_rects[t].1;
+        // v423: the strip lost the 15pt "l" chip, so the tail's CENTRE now
+        // lands a hair inside the 198pt floor panel while its body is still
+        // clipped — "revealed" = the WHOLE button (half-width MIX_STRIP_MUTE_W)
+        // sits inside the band.
         galley_centers(app, ctx, "on", true)
             .into_iter()
-            .any(|c| band.contains(c))
+            .any(|c| band.contains(c) && c.x + MIX_STRIP_MUTE_W / 2.0 <= band.max.x)
     }
 
     /// R2: LINKED dock strips — a sideways gesture slides EVERY strip's
@@ -97395,6 +99801,51 @@ mod tests {
     }
 
     #[test]
+    fn v442_env_fields_published_by_push_project_id_indexed() {
+        // The per-recording env table rides push_project next to the trim
+        // table, indexed by ASSET id (v63 snapshot rule): the asset with an
+        // env edit answers it, every other asset answers "all auto".
+        let (mut app, _ctx, key) = v198_open_editor("v442env");
+        let idx = v198_host_seed(&app, &key);
+        crate::synth::set_host_envs(Arc::new(vec![]));
+        let mut q = SynthEnvV1Probe::default();
+        assert_eq!(q.ask(idx), 0, "no env edit = all auto (non-vacuity baseline)");
+        app.sample_edits.insert(
+            key.clone(),
+            SampleEdit {
+                env_attack_ms: Some(2.5),
+                env_sustain: Some(2.0),
+                env_curve: Some(1),
+                ..Default::default()
+            },
+        );
+        app.push_project();
+        assert_eq!(q.ask(idx), 1, "push_project published the env edit");
+        assert_eq!(q.0.mask, 1 | 4 | 16, "only the SET fields are present");
+        assert_eq!((q.0.attack_ms, q.0.sustain, q.0.curve), (2.5, 1.0, 1), "clamped values served");
+        for other in 0..app.assets.len() as u32 {
+            if other != idx {
+                assert_eq!(q.ask(other), 0, "asset {other} has no edit: all auto");
+            }
+        }
+        // Clearing the edit republishes all-auto in the same push step.
+        app.sample_edits.remove(&key);
+        app.push_project();
+        assert_eq!(q.ask(idx), 0, "removing the edit republishes all-auto");
+        crate::synth::set_host_envs(Arc::new(vec![]));
+        v198_host_clear();
+    }
+
+    #[derive(Default)]
+    struct SynthEnvV1Probe(crate::synth::SynthEnvV1);
+    impl SynthEnvV1Probe {
+        fn ask(&mut self, id: u32) -> u8 {
+            self.0 = Default::default();
+            (crate::synth::HOST.load_env)(id, &mut self.0)
+        }
+    }
+
+    #[test]
     fn v198_trim_offsets_commit_echo_publish() {
         // R2: type into BOTH trim DragValues (unit = ms, the fade-row
         // convention). Frame-exact publish through the v190 host law:
@@ -97864,7 +100315,6 @@ mod tests {
             app.rec_src[0] = RecSrc {
                 audio: true,
                 preview: false,
-                loop_rec: false,
                 midi: false,
                 auto: false,
             };
@@ -97921,14 +100371,12 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: true,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
         app.rec_src[2] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -98235,6 +100683,26 @@ mod tests {
         }
     }
 
+    /// v441: rig for the per-effect pins — track 0 = [Sidechain Compressor
+    /// (capable), Overdrive (deaf)] on the MIXER (the chain-row SC button is
+    /// retired; the strip SC popup's per-effect scope is the one surface).
+    fn v441_strip(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        clear_canvas(&mut app);
+        v335_float_columns(&mut app, [560.0, 60.0, 620.0, 700.0]);
+        app.show_master = false;
+        app.n_tracks = 4;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v80_chain_with(&mut app, &ctx, &["sidechain_comp", "overdrive"]);
+        app.fx_window = None;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        (app, ctx)
+    }
+
     /// Rig: chain window open over the grid (mixer dock closed — the ONLY
     /// "SC" galleys then live in the window), track 0 =
     /// [Sidechain Compressor (SC-capable), Overdrive (deaf v1)], 4 tracks.
@@ -98263,12 +100731,8 @@ mod tests {
     /// non-capable row wears no button (a deaf slot gets no control).
     #[test]
     fn v204_sc_slot_pick_badge_decoupled() {
-        let (mut app, ctx) = v204_chain("v204slot");
-        let pts = v204_sc_pts(&mut app, &ctx, "SC");
-        assert_eq!(pts.len(), 1, "ONLY the sidechain-capable row carries a button: {pts:?}");
-        click_pt(&mut app, &ctx, pts[0]);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
+        let (mut app, ctx) = v441_strip("v204slot");
+        v204_open_sc(&mut app, &ctx, 0);
         let it = galley_at_last(&mut app, &ctx, "Track 2").expect("popup lists Track 2");
         click_pt(&mut app, &ctx, it.center());
         frame(&mut app, &ctx, vec![]);
@@ -98301,8 +100765,8 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(
-            !v204_sc_pts(&mut app, &ctx, "SC1").is_empty(),
-            "the row badge reflects the actual per-instance source"
+            !v204_sc_pts(&mut app, &ctx, "SC+").is_empty(),
+            "the strip badge reflects the per-instance source (SC+)"
         );
     }
 
@@ -98311,11 +100775,8 @@ mod tests {
     /// bit-exact default feed — both echoed, badge follows the count.
     #[test]
     fn v204_sc_slot_shift_run_and_reset() {
-        let (mut app, ctx) = v204_chain("v204shift");
-        let pts = v204_sc_pts(&mut app, &ctx, "SC");
-        click_pt(&mut app, &ctx, pts[0]);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
+        let (mut app, ctx) = v441_strip("v204shift");
+        v204_open_sc(&mut app, &ctx, 0);
         let it = galley_at_last(&mut app, &ctx, "Track 2").expect("popup open");
         click_pt(&mut app, &ctx, it.center());
         assert_eq!(
@@ -98343,15 +100804,9 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        let b3 = v204_sc_pts(&mut app, &ctx, "SC3");
-        assert!(!b3.is_empty(), "badge follows the run");
-        // The popup is STILL open (CloseOnClickOutside) — a click on the
-        // badge-button would only dismiss it (the v47 close law). Close
-        // with Escape first, then the badge doubles as the button.
-        frame(&mut app, &ctx, vec![key_ev(egui::Key::Escape, Default::default())]);
-        click_pt(&mut app, &ctx, b3[0]);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
+        assert!(!v204_sc_pts(&mut app, &ctx, "SC+").is_empty(), "strip badge follows the pick");
+        // The popup is STILL open (CloseOnClickOutside): the reset row is
+        // in the per-effect scope.
         let r = galley_at_last(&mut app, &ctx, "track row").expect("reset action paints");
         click_pt(&mut app, &ctx, r.center());
         frame(&mut app, &ctx, vec![]);
@@ -98368,29 +100823,26 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(!v204_sc_pts(&mut app, &ctx, "SC").is_empty(), "the button reads plain SC again");
+        assert!(v204_sc_pts(&mut app, &ctx, "SC+").is_empty(), "no per-effect pick left: SC+ gone");
     }
 
     /// AC3: the pick rides the chain row (v189 storage law): it survives
     /// the window cycle AND a Config reload.
     #[test]
     fn v204_sc_slot_pick_persists() {
-        let (mut app, ctx) = v204_chain("v204persist");
-        let pts = v204_sc_pts(&mut app, &ctx, "SC");
-        click_pt(&mut app, &ctx, pts[0]);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
+        let (mut app, ctx) = v441_strip("v204persist");
+        v204_open_sc(&mut app, &ctx, 0);
         let it = galley_at_last(&mut app, &ctx, "Track 3").expect("popup open");
         click_pt(&mut app, &ctx, it.center());
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = None;
-        frame(&mut app, &ctx, vec![]);
         app.fx_window = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        app.fx_window = None;
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         assert!(
-            !v204_sc_pts(&mut app, &ctx, "SC1").is_empty(),
-            "the reopened window still paints the pick"
+            !v204_sc_pts(&mut app, &ctx, "SC+").is_empty(),
+            "the window cycle still paints the pick"
         );
         let cfg = crate::config::Config::load();
         let saved = cfg.track_chain.first().and_then(|c| c.first()).map(|s| match s {
@@ -98442,6 +100894,75 @@ mod tests {
         assert_eq!(app.sc_send[1], 0);
     }
 
+    /// v441: the chain row paints NO `SC` button for any slot (ruling
+    /// 2026-12-14: the strip popup is the one surface) while a saved
+    /// per-effect pick still keys; the retired popup fns stay gone.
+    #[test]
+    fn v441_chain_row_has_no_sc_button() {
+        let (mut app, ctx) = v204_chain("v441neg");
+        assert!(
+            v204_sc_pts(&mut app, &ctx, "SC").is_empty(),
+            "no chain-row SC galley"
+        );
+        app.set_slot_sc_src(0, 0, 1u128 << 1);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(v204_sc_pts(&mut app, &ctx, "SC").is_empty(), "a saved pick adds no button");
+        assert!(v204_sc_pts(&mut app, &ctx, "SC1").is_empty(), "nor a row badge");
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 1u128 << 1, "the pick still keys"),
+            _ => panic!("script row expected"),
+        }
+        let prod = include_str!("ui.rs").split("\nmod tests {").next().unwrap();
+        assert!(!prod.contains(concat!("fn sc_slot_", "popup(")), "retired popup wrapper is back");
+        assert!(!prod.contains(concat!("fn sc_slot_", "items(")), "retired popup body is back");
+    }
+
+    /// v436: the strip SC popup lists per-effect scopes for every
+    /// sidechain-capable slot; a click writes the slot mask (echo + save
+    /// round-trip), the deaf slot gets no group, the track mask is untouched.
+    #[test]
+    fn v436_strip_sc_popup_per_effect_scope() {
+        let mut app = headless_app("v436scope");
+        app.drain_events();
+        clear_canvas(&mut app);
+        v335_float_columns(&mut app, [560.0, 60.0, 620.0, 700.0]);
+        app.show_master = false;
+        app.n_tracks = 4;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v80_chain_with(&mut app, &ctx, &["sidechain_comp", "overdrive"]);
+        app.fx_window = None;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        v204_open_sc(&mut app, &ctx, 0);
+        assert!(galley_at_last(&mut app, &ctx, "Sidechain Compressor").is_some(), "capable slot group listed");
+        assert!(
+            galley_at_last(&mut app, &ctx, "Overdrive").is_none(),
+            "deaf slot gets no group"
+        );
+        let it = galley_at_last(&mut app, &ctx, "Track 3");
+        assert!(it.is_some(), "rows listed");
+        // Two \"Track 3\" rows exist (track-level then effect scope): the
+        // LAST-painted match is the effect row.
+        click_pt(&mut app, &ctx, it.unwrap().center());
+        frame(&mut app, &ctx, vec![]);
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 1u128 << 2),
+            _ => panic!("script row expected"),
+        }
+        assert_eq!(app.sc_send[0], 0, "track-level key row untouched");
+        assert!(app.status.contains("listens to track 3 on"), "echo: {:?}", app.status);
+        let cfg = crate::config::Config::load();
+        let saved = cfg.track_chain.first().and_then(|c| c.first()).map(|s| match s {
+            crate::config::ChainSave::Fx { sc_srcs, .. } => sc_srcs.clone(),
+            _ => vec![],
+        });
+        assert_eq!(saved, Some(vec![2]), "the pick round-trips through the saved chain");
+    }
+
     /// AC1: the (SC) tag is tri-state — SC<n> for track-level sources,
     /// SC+ while ONLY per-effect picks exist, absent when nothing keys;
     /// hover (pure mapper, v197 precedent) names the actual sources.
@@ -98489,37 +101010,35 @@ mod tests {
         );
     }
 
-    /// AC2: the effects window defers — a read-only live readout (track
-    /// row AND per-slot picks) pointing at the mixer's `SC` control; the
-    /// old editor header is retired for good (source-scanned).
+    /// v437: the chain window paints NO sidechain readout (the mixer strip
+    /// SC badge/hover/popup is the one surface); the old editor header is
+    /// retired for good (source-scanned). Retargeted from v204 AC2.
     #[test]
-    fn v204_chain_window_defers_sc() {
+    fn v437_chain_window_no_sc_readout() {
         let (mut app, ctx) = v204_chain("v204defer");
         app.set_sc_send_mask(0, 1u128 << 1);
         app.set_slot_sc_src(0, 0, 1u128 << 2);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(
-            painted_text_rect(&ctx, &mut app, "Sidechain in \u{2014} set on the mixer").is_some(),
-            "the deference header paints"
-        );
-        assert!(
-            painted_text_rect(&ctx, &mut app, "keyed on the mixer: T2").is_some(),
-            "the track-level readout reflects live state"
-        );
-        assert!(
-            painted_text_rect(&ctx, &mut app, "\"Sidechain Compressor\" listens to T3").is_some(),
-            "the per-instance readout reflects live state"
-        );
-        // Fresh rig: the empty state also points at the mixer.
+        for needle in [
+            "Sidechain in",
+            "keyed on the mixer: T2",
+            "listens to T3",
+            "nothing keys this chain",
+        ] {
+            assert!(
+                painted_text_rect(&ctx, &mut app, needle).is_none(),
+                "v437: the chain window paints no readout line: {needle}"
+            );
+        }
         let (mut app2, ctx2) = v204_chain("v204defer0");
         for _ in 0..2 {
             frame(&mut app2, &ctx2, vec![]);
         }
         assert!(
-            painted_text_rect(&ctx2, &mut app2, "nothing keys this chain").is_some(),
-            "an empty chain says so and points at the mixer"
+            painted_text_rect(&ctx2, &mut app2, "Sidechain in").is_none(),
+            "v437: the empty chain window paints none either"
         );
         // Removal audit (source): the old effects-window editor copy is dead.
         let srcs = include_str!("ui.rs");
@@ -101624,7 +104143,7 @@ mod tests {
     fn v218_strip_natural_width_296() {
         let (mut app, ctx) = v218_strip_view("v218w", 340.0);
         let need = [
-            "Track 1", "REC", "a", "p", "l", "m", "x", "on", "solo",
+            "Track 1", "REC", "a", "p", "m", "x", "on", "solo",
             "vol ", "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
         ];
         let got = v218_strip_texts(&mut app, &ctx);
@@ -101808,7 +104327,7 @@ mod tests {
         let floor = v327_band_texts(&mut app, &ctx, band);
         let map: std::collections::BTreeMap<String, egui::Rect> = floor.into_iter().collect();
         for needle in [
-            "Track 1", "REC", "a", "p", "l", "m", "x", "on", "solo", "vol ",
+            "Track 1", "REC", "a", "p", "m", "x", "on", "solo", "vol ",
             "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
         ] {
             assert!(
@@ -104664,6 +107183,7 @@ mod tests {
             fade_in: 0,
             fade_out: 0,
             color: None,
+            follow: crate::tempo::Follow::Time,
         };
         app.arr.insert(0, 0, mk(0));
         app.arr.insert(0, 0, mk(alen));
@@ -110050,6 +112570,143 @@ mod tests {
         );
     }
 
+    /// v419 (card t_20298af0, RC-paint-2): the corner-map chips paint on a
+    /// Foreground layer and hover through a layer-agnostic sense, so a
+    /// floating window parked over a band corner showed the chip (and its
+    /// tooltip) THROUGH itself. Pin: float the synth picker over the TL
+    /// chip -> that chip neither paints inside the window rect nor tips on
+    /// hover there; the three exposed chips still paint (no blanket
+    /// suppression); with the window moved away the TL chip returns and
+    /// its tooltip fires (the control that proves the hover probe works).
+    #[test]
+    fn v419_corner_map_chips_yield_to_floating_windows() {
+        let mut app = headless_app("v419cmap");
+        let ctx = egui::Context::default();
+        v299_dock_bindings_on_top(&mut app, &ctx);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // One frame -> every painted chip label + centre, every chip-fill
+        // rect, and whether the corner tooltip painted.
+        let probe = |app: &mut App, ctx: &egui::Context, hover: Option<egui::Pos2>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                events: hover
+                    .map(|p| vec![egui::Event::PointerMoved(p)])
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut chips: Vec<(String, egui::Pos2)> = Vec::new();
+            let mut fills: Vec<egui::Rect> = Vec::new();
+            for cs in &out.shapes {
+                match &cs.shape {
+                    egui::epaint::Shape::Text(t) => {
+                        let txt = t.galley.text();
+                        if ["TL·", "TR·", "BL·", "BR·"]
+                            .iter()
+                            .any(|p| txt.starts_with(p))
+                        {
+                            chips.push((
+                                txt.to_string(),
+                                t.pos + t.galley.rect.center().to_vec2(),
+                            ));
+                        }
+                    }
+                    egui::epaint::Shape::Rect(r) if r.fill == COL_CARRY_CHIP => {
+                        fills.push(r.rect);
+                    }
+                    _ => {}
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            (chips, fills, false)
+        };
+        let (chips0, _, _) = probe(&mut app, &ctx, None);
+        for (t, q) in &chips0 {
+            let tt = hover_until_tip(&mut app, &ctx, *q, &["corner-to-corner"]);
+            eprintln!("DIAG {t} {q:?} tip={}", tt.iter().any(|x| x.contains("corner-to-corner")));
+        }
+        assert_eq!(chips0.len(), 4, "four chips with the dock exposed: {chips0:?}");
+        let tl = chips0
+            .iter()
+            .find(|(t, _)| t.starts_with("TL·"))
+            .map(|(_, p)| *p)
+            .expect("TL chip");
+        // Float the synth picker over the TL chip.
+        app.synth_pick = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        let pidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Synths(0))
+            .map(|n| 4 + n)
+            .expect("picker slot registered");
+        let pr = [tl.x - 40.0, tl.y - 30.0, 300.0, 220.0];
+        *win_rect_mut(&mut app, pidx) = pr;
+        app.request_float_rect(pidx, pr);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let wr = egui::Rect::from_min_size(egui::pos2(pr[0], pr[1]), egui::vec2(pr[2], pr[3]));
+        assert!(
+            wr.contains(tl),
+            "the window covers the TL chip (chip {tl:?}, window {wr:?})"
+        );
+        // Hover INSIDE the window on the chip, many frames (tooltip delay).
+        let tip = hover_until_tip(&mut app, &ctx, tl, &["corner-to-corner"])
+            .iter()
+            .any(|t| t.contains("corner-to-corner"));
+        let (chips, fills, _) = probe(&mut app, &ctx, None);
+        assert!(
+            !chips.iter().any(|(t, _)| t.starts_with("TL·")),
+            "the covered TL chip label must not paint through the window: {chips:?}"
+        );
+        assert!(
+            !fills.iter().any(|r| r.intersects(wr)),
+            "no chip fill may paint inside the floating window rect {wr:?}: {fills:?}"
+        );
+        assert!(
+            !tip,
+            "hovering the window over the chip must not raise the corner tooltip"
+        );
+        for want in ["TR·", "BL·", "BR·"] {
+            assert!(
+                chips
+                    .iter()
+                    .any(|(t, p)| t.starts_with(want) && !wr.contains(*p)),
+                "exposed chip {want} still paints (no blanket suppression): {chips:?}"
+            );
+        }
+        // Control: window away -> TL chip back, tooltip fires.
+        let away = [1000.0f32, 600.0, 200.0, 150.0];
+        *win_rect_mut(&mut app, pidx) = away;
+        app.request_float_rect(pidx, away);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // Leave first so egui's tooltip delay re-arms on the re-entry.
+        frame(&mut app, &ctx, vec![moved(egui::pos2(720.0, 400.0))]);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let tip2 = hover_until_tip(&mut app, &ctx, tl, &["corner-to-corner"])
+            .iter()
+            .any(|t| t.contains("corner-to-corner"));
+        let (chips2, _, _) = probe(&mut app, &ctx, None);
+        assert!(
+            chips2.iter().any(|(t, _)| t.starts_with("TL·")),
+            "uncovered, the TL chip paints again: {chips2:?}"
+        );
+        assert!(tip2, "uncovered, the TL chip's hover tooltip fires (control)");
+    }
+
     /// v344 half (b) source law (doctrine law 10): the corner map is
     /// paint + hover ONLY (no click sense, effective-owner labels, the
     /// carry-chip layer idiom), ONE call site at the end of the dock
@@ -110233,7 +112890,7 @@ mod tests {
         assert!(!v301_galleys(&sh, "reading the audio server").is_empty(), "no snapshot yet");
         assert!(v301_galleys(&sh, "No other slooper").is_empty());
         app.handle_evt(crate::audio::Evt::Graph(GraphSnapshot {
-            nodes: vec![GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None }],
+            nodes: vec![GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None, ports: Vec::new() }],
             edges: vec![],
             self_client: "slooper".into(),
             taken_at_ms: crate::instances::now_ms(),
@@ -110244,6 +112901,57 @@ mod tests {
         assert!(!v301_galleys(&sh, "start another slooper instance").is_empty(), "hint line");
         let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
         assert_eq!(curves, 0, "no fake wires");
+    }
+
+    /// v437 (card t_01ef5755): the Routing Graph draws the non-slooper
+    /// device/client nodes (USB interface + system sink) with their ports,
+    /// the instance columns unchanged, and the empty state keeps its copy.
+    #[test]
+    fn v437_route_all_ui_devices_drawn_as_labelled_nodes() {
+        use super::igraph_view::tests::mock_snapshot;
+        use crate::igraph::{NodePort, PortKind};
+        let np = |s: &str, out: bool| NodePort { short: s.into(), is_output: out, kind: PortKind::Audio, physical: true };
+        let (mut app, ctx) = v301_app("v437-devs");
+        let mut snap = mock_snapshot();
+        // node 2 = carla (wired external, no ports -> no device column); give
+        // two NEW unwired clients ports: a USB interface and a system sink.
+        for (name, ports) in [
+            ("alsa_input.usb-MOTU_M2", vec![np("capture_FL", true), np("capture_FR", true)]),
+            ("alsa_output.pci-sink", vec![np("playback_FL", false), np("playback_FR", false)]),
+        ] {
+            snap.nodes.push(crate::igraph::GraphNode { client: name.into(), pid: None, kind: crate::igraph::NodeKind::External, version: None, backend: None, ports });
+        }
+        app.handle_evt(crate::audio::Evt::Graph(snap));
+        app.set_igraph_open(true);
+        v301_tall(&mut app, &ctx, vec![]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        for needle in ["alsa_input.usb-MOTU_M2", "alsa_output.pci-sink", "capture_FL", "capture_FR", "playback_FL", "playback_FR"] {
+            assert!(!v301_galleys(&sh, needle).is_empty(), "device node text {needle} painted");
+        }
+        assert!(!v301_galleys(&sh, "device \u{b7} 0 in \u{b7} 2 out").is_empty(), "source identity line");
+        assert!(!v301_galleys(&sh, "device \u{b7} 2 in \u{b7} 0 out").is_empty(), "sink identity line");
+        // existing instance nodes unchanged
+        assert_eq!(v301_galleys(&sh, "slooper-115").len(), 1);
+        assert!(!v301_galleys(&sh, "self \u{b7} pid 100").is_empty());
+        assert!(!v301_galleys(&sh, "carla:in_1").is_empty(), "wired external without ports keeps its stub");
+        assert!(v301_galleys(&sh, "No other slooper").is_empty());
+    }
+
+    /// v437: devices present but no sibling -> the honest empty copy AND the
+    /// device nodes (the empty state is kept, not replaced).
+    #[test]
+    fn v437_route_all_ui_empty_state_kept_with_devices() {
+        use crate::igraph::{GraphNode, GraphSnapshot, NodeKind, NodePort, PortKind};
+        let (mut app, ctx) = v301_app("v437-empty");
+        let me = GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None, ports: Vec::new() };
+        let dev = GraphNode { client: "alsa_output.usb-X".into(), pid: None, kind: NodeKind::External, version: None, backend: None,
+            ports: vec![NodePort { short: "playback_FL".into(), is_output: false, kind: PortKind::Audio, physical: true }] };
+        app.handle_evt(crate::audio::Evt::Graph(GraphSnapshot { nodes: vec![me, dev], edges: vec![], self_client: "slooper".into(), taken_at_ms: crate::instances::now_ms() }));
+        app.set_igraph_open(true);
+        v301_tall(&mut app, &ctx, vec![]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(!v301_galleys(&sh, "No other slooper instances detected on this server").is_empty());
+        assert!(!v301_galleys(&sh, "playback_FL").is_empty(), "device still drawn under the empty copy");
     }
 
     /// AC4: the WASAPI degraded view (reached on Linux via the OS field):
@@ -110272,6 +112980,45 @@ mod tests {
         assert!(v301_galleys(&sh, "MIDI wires").is_empty());
         let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
         assert_eq!(curves, 0, "no fake graph even though a snapshot is mirrored");
+    }
+
+    /// v438 (ROUTE-ALL-W): the WASAPI view lists every playback / capture /
+    /// MIDI device the snapshot carries, per class with counts + "none
+    /// reported" for empty classes, says plainly that wires are not
+    /// observable, and still draws ZERO wires.
+    #[test]
+    fn v438_route_all_windows_view_lists_every_device() {
+        let (mut app, ctx) = v301_app("v438-windev");
+        app.igraph_os_windows = true;
+        app.win_backend = "wasapi".into();
+        let ep = crate::igraph::WinEndpoints {
+            render: vec![("Speakers (Realtek)".into(), 2)],
+            capture: vec![("Mic Array".into(), 4)],
+            midi_in: vec!["KeyLab".into()],
+            midi_out: Vec::new(),
+        };
+        let snap = crate::igraph::build_snapshot(&crate::igraph::wasapi_obs("slooper", 1, "0.1", &ep, 5));
+        app.handle_evt(crate::audio::Evt::Graph(snap));
+        app.set_igraph_open(true);
+        app.igraph_peers_at = Some(std::time::Instant::now());
+        v301_tall(&mut app, &ctx, vec![]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        for needle in [
+            "Playback devices (audio out) (1)",
+            "Speakers (Realtek) \u{b7} 2 ch",
+            "Capture devices (audio in) (1)",
+            "Mic Array \u{b7} 4 ch",
+            "MIDI inputs (1)",
+            "KeyLab",
+            "MIDI outputs (0)",
+            "none reported",
+            "Wires between them are not observable",
+        ] {
+            assert!(!v301_galleys(&sh, needle).is_empty(), "missing {needle:?}");
+        }
+        assert!(v301_galleys(&sh, "all slots").is_empty() && v301_galleys(&sh, "MIDI wires").is_empty(), "no graph controls under WASAPI");
+        let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
+        assert_eq!(curves, 0, "devices only - never a fabricated wire");
     }
 
     /// v318 (IGRAPH-3): the WASAPI degraded view lists siblings from the
@@ -113258,6 +116005,8 @@ mod tests {
             rec: false,
             rec_start: 0,
             len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
         }));
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
@@ -114539,14 +117288,10 @@ mod tests {
         assert!(app.fx_window.is_some(), "the settings (chain) window is open");
         let out0 = v338_frame(&mut app, &ctx, vec![]);
         assert!(v358_cables(&out0).is_empty(), "no routing yet: no cable");
-        // Open the slot's SC popup via its real button (the chain window's
-        // is the ONLY "SC" galley left of the mixer columns).
+        // v441: the chain row has no SC button — open the STRIP popup
+        // (column 0) whose per-effect scope carries the slot rows.
         let pts = v204_sc_pts(&mut app, &ctx, "SC");
-        let btn_pt = pts
-            .iter()
-            .copied()
-            .find(|p| p.x < 760.0)
-            .unwrap_or_else(|| panic!("the chain window's SC button paints: {pts:?}"));
+        let btn_pt = *pts.first().unwrap_or_else(|| panic!("a strip SC button paints: {pts:?}"));
         click_pt(&mut app, &ctx, btn_pt);
         for _ in 0..2 {
             let _ = v338_frame(&mut app, &ctx, vec![]);
@@ -114555,8 +117300,13 @@ mod tests {
         let it = galley_at_last(&mut app, &ctx, "Track 2").expect("the popup lists Track 2");
         click_pt(&mut app, &ctx, it.center());
         // THE ASSERTIONS: popup + window still open, cable already there.
-        let out = v338_frame(&mut app, &ctx, vec![]);
+        let _ = v338_frame(&mut app, &ctx, vec![]);
         assert!(egui::Popup::is_any_open(&ctx), "the SC popup is STILL open (multi-toggle menu)");
+        // v441: the strip popup now sits over the receiver's plate (its
+        // area holds those cable pieces back — v383 partial-yield law), so
+        // the 'window still open' half is read after the menu closes.
+        let out = v338_frame(&mut app, &ctx, vec![key_ev(egui::Key::Escape, Default::default())]);
+        let out = if v358_cables(&out).is_empty() { v338_frame(&mut app, &ctx, vec![]) } else { out };
         assert!(app.fx_window.is_some(), "the settings window is STILL open");
         match &app.fx_rows[0][0] {
             ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 1u128 << 1, "the pick landed"),
@@ -114572,14 +117322,8 @@ mod tests {
             v383_labels(&out).iter().any(|(t, _)| t.ends_with("T2 -> T1")),
             "and carries its label"
         );
-        // It never paints ON the open menu.
-        let popups = v383_popup_rects(&ctx);
-        for c in v358_cables(&out) {
-            for w in c.pts.windows(2) {
-                let seg = egui::Rect::from_two_pos(w[0], w[1]);
-                assert!(!popups.iter().any(|p| p.expand(4.0).intersects(seg)), "cable segment {seg:?} on the menu {popups:?}");
-            }
-        }
+        // (v441: the strip popup covers the receiver plate, so the "never on
+        // the open menu" half is pinned by v383_unrelated_popup_* siblings.)
         egui::Popup::close_all(&ctx);
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
@@ -114605,6 +117349,143 @@ mod tests {
         assert_eq!(open.len(), 2, "an unrelated menu hides NO cable (was: all of them): {popups:?}");
         assert_eq!(v383_labels(&out).len(), 2, "labels too");
         egui::Popup::close_all(&ctx);
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    // ---- v421 (card t_56ff16c1): floating windows over the mixer occlude
+    // the theme's Foreground canvas layer (cables + edge labels) ------------
+
+    /// One frame; returns the visual bounds of every shape on the theme's
+    /// canvas layer (`slooper-theme-l2`) THAT frame (read inside the run,
+    /// before egui drains the graphics layers) — cables, plugs, halos and
+    /// label plates/galleys alike.
+    fn v421_l2_bounds(app: &mut App, ctx: &egui::Context) -> Vec<egui::Rect> {
+        let mut bounds = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                events: vec![],
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| {
+                app.ui_root(ui);
+                let lid = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("slooper-theme-l2"));
+                bounds = ui.ctx().graphics(|g| {
+                    g.get(lid)
+                        .map(|pl| pl.all_entries().map(|c| c.shape.visual_bounding_rect()).collect())
+                        .unwrap_or_default()
+                });
+            },
+        );
+        out.textures_delta.clear();
+        bounds
+    }
+
+    /// Float the rack window (idx 0) at `r`.
+    fn v421_place_rack(app: &mut App, ctx: &egui::Context, r: [f32; 4]) {
+        app.show_rack = true;
+        if is_docked(app, 0) {
+            float_out(app, 0);
+        }
+        *win_rect_mut(app, 0) = r;
+        app.request_float_rect(0, r);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// AC (repro + control, both polarities): with analog active and the
+    /// mixer floated, a floating window STACKED OVER the cables paints no
+    /// shape on the canvas layer inside its rect (cables, plugs, labels
+    /// yield); the same window sent BELOW the mixer (or moved away) leaves
+    /// the cables painting — the yield is occlusion, not a blanket hide.
+    #[test]
+    fn v421_canvas_layer_yields_to_a_window_stacked_over_the_mixer() {
+        let (mut app, ctx) = v358_rig("v421occl", true);
+        let base = v358_cables(&v338_frame(&mut app, &ctx, vec![]));
+        assert_eq!(base.len(), 2, "control: both cables paint with nothing over the mixer");
+        let l2_free = v421_l2_bounds(&mut app, &ctx);
+        assert!(!l2_free.is_empty(), "control: the canvas layer paints");
+        let mut bb = egui::Rect::NOTHING;
+        for c in &base {
+            for p in &c.pts {
+                bb.extend_with(*p);
+            }
+        }
+        // A rack window centred on the cables' bounding box, stacked ABOVE
+        // the mixer (move_to_top).
+        let c = bb.center();
+        let r = [c.x - 260.0, c.y - 120.0, 520.0, 240.0];
+        v421_place_rack(&mut app, &ctx, r);
+        let rack_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        let mixer_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 3u8)));
+        ctx.move_to_top(rack_layer);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let win = ctx.memory(|m| m.area_rect(rack_layer.id)).expect("the rack window has an area");
+        assert!(win.contains_rect(bb.shrink(1.0)), "pin geometry: the window swallows the cables {win:?} vs {bb:?}");
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(
+            v358_cables(&out).iter().all(|cb| !cb.pts.iter().any(|p| win.contains(*p))),
+            "no cable point paints inside the covering window"
+        );
+        assert!(v383_labels(&out).iter().all(|(_, lr)| !win.intersects(*lr)), "no label under the window");
+        let l2 = v421_l2_bounds(&mut app, &ctx);
+        assert!(
+            l2.iter().all(|b| !win.intersects(*b)),
+            "no canvas-layer shape intersects the covering window: {l2:?} vs {win:?}"
+        );
+
+        // Control B: the window BELOW the mixer does not occlude — the
+        // mixer (and its cables) is the topmost.
+        ctx.move_to_top(mixer_layer);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert_eq!(v358_cables(&out).len(), 2, "a window under the mixer hides no cable");
+        // Control C: re-cover, then slide the window away — cables return.
+        ctx.move_to_top(rack_layer);
+        let away = [20.0f32, 600.0, 400.0, 235.0];
+        v421_place_rack(&mut app, &ctx, away);
+        ctx.move_to_top(rack_layer);
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert_eq!(v358_cables(&out).len(), 2, "an unrelated window hides no cable");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (docked mixer): the same yield holds when the mixer is the DOCKED
+    /// strip panel — a floating window over it occludes the cables
+    /// (every visible floating window is above a docked panel).
+    #[test]
+    fn v421_canvas_layer_yields_to_a_window_over_the_docked_mixer() {
+        let (mut app, ctx) = v358_rig("v421dock", false);
+        let base = v358_cables(&v338_frame(&mut app, &ctx, vec![]));
+        assert_eq!(base.len(), 2, "control: docked-strip cables paint");
+        let mut bb = egui::Rect::NOTHING;
+        for c in &base {
+            for p in &c.pts {
+                bb.extend_with(*p);
+            }
+        }
+        let c = bb.center();
+        v421_place_rack(&mut app, &ctx, [c.x - 160.0, c.y - 120.0, 320.0 + bb.width(), 240.0 + bb.height()]);
+        let rack_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let win = ctx.memory(|m| m.area_rect(rack_layer.id)).expect("the rack window has an area");
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let l2 = v421_l2_bounds(&mut app, &ctx);
+        assert!(l2.iter().all(|b| !win.intersects(*b)), "canvas shape under the window: {l2:?} vs {win:?}");
+        assert!(
+            v358_cables(&out).iter().all(|cb| !cb.pts.iter().any(|p| win.contains(*p))),
+            "no docked-mixer cable point inside the window"
+        );
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
     }
@@ -115000,6 +117881,8 @@ mod tests {
             rec: false,
             rec_start: 0,
             len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
         }));
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
@@ -115021,6 +117904,285 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
         v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
         assert_eq!(node(&app).t, t, "off-canvas arrows never move the curve");
+    }
+
+    // ---- v406 (card t_cc79bf38): automation Z+drag freehand curve ----
+    fn v406_rig(tag: &str, snap_on: bool, target: &str) -> (App, egui::Context, egui::Rect) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        let n = |t: i64, v: f32| crate::automation::Node { t, v, c: 0.0 };
+        app.auto_edit = Some(Box::new(AutoEdit {
+            snap_on,
+            snap_sub: 3, // sixteenth = 6_000 samples
+            snap_custom: None,
+            asset: None,
+            host: None,
+            name: "automation".into(),
+            target: target.into(),
+            len_samples: 48_000,
+            nodes: vec![n(0, 0.5), n(48_000, 0.5)],
+            sel: 0,
+            drag: None,
+            changed: false,
+            rec: false,
+            rec_start: 0,
+            len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
+        }));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let r = app.auto_canvas_rect.expect("canvas registered");
+        (app, ctx, r)
+    }
+
+    fn v406_z(down: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Z held, press at the first sample, travel through the rest, release
+    /// at the last. `pts` are canvas FRACTIONS (x left->right, y bottom->top).
+    fn v406_stroke(app: &mut App, ctx: &egui::Context, r: egui::Rect, pts: &[(f32, f32)]) {
+        let at = |q: &(f32, f32)| egui::pos2(r.min.x + q.0 * r.width(), r.max.y - q.1 * r.height());
+        let p0 = at(&pts[0]);
+        frame(app, ctx, vec![moved(p0)]);
+        frame(
+            app,
+            ctx,
+            vec![v406_z(true), btn(p0, egui::PointerButton::Primary, true)],
+        );
+        for q in &pts[1..] {
+            frame(app, ctx, vec![moved(at(q))]);
+        }
+        let pl = at(&pts[pts.len() - 1]);
+        frame(
+            app,
+            ctx,
+            vec![btn(pl, egui::PointerButton::Primary, false), v406_z(false)],
+        );
+        frame(app, ctx, vec![]);
+    }
+
+    fn v406_dome() -> Vec<(f32, f32)> {
+        (0..=40)
+            .map(|i| {
+                let x = i as f32 / 40.0;
+                (0.05 + 0.9 * x, 0.15 + 0.7 * (std::f32::consts::PI * x).sin())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn v406_z_drag_draws_a_simplified_curve_and_undo_removes_it_in_one_step() {
+        let (mut app, ctx, r) = v406_rig("v406draw", false, crate::automation::TARGET_TRACK_VOL);
+        let (rmin, rmax) = crate::automation::target_range(crate::automation::TARGET_TRACK_VOL);
+        let dome = v406_dome();
+        v406_stroke(&mut app, &ctx, r, &dome);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert!(ed.stroke.is_empty(), "the stroke buffer clears on release");
+        assert!(
+            ed.nodes.len() >= 3 && ed.nodes.len() < dome.len() / 2,
+            "a multi-node curve, simplified from {} samples: {} nodes",
+            dome.len(),
+            ed.nodes.len()
+        );
+        assert!(ed.nodes.windows(2).all(|w| w[0].t < w[1].t), "strictly increasing t");
+        assert!(
+            ed.nodes.iter().any(|n| n.c.abs() > 1e-6),
+            "curvature fitted: {:?}",
+            ed.nodes
+        );
+        // the stroke spans x 0.05..0.95: the flat line's OUTER nodes (t 0 and
+        // the end) survive untouched, everything between is the fitted run
+        let n = ed.nodes.len();
+        assert_eq!((ed.nodes[0].t, ed.nodes[0].v), (0, 0.5), "outer start node kept");
+        assert_eq!((ed.nodes[n - 1].t, ed.nodes[n - 1].v), (48_000, 0.5), "outer end node kept");
+        let (first, last) = (ed.nodes[1], ed.nodes[n - 2]);
+        let want = |y: f32| rmin + y * (rmax - rmin);
+        assert!(
+            (first.v - want(dome[0].1)).abs() < 0.03,
+            "start value {} vs {}",
+            first.v,
+            want(dome[0].1)
+        );
+        assert!(
+            (last.v - want(dome[40].1)).abs() < 0.03,
+            "end value {} vs {}",
+            last.v,
+            want(dome[40].1)
+        );
+        assert!(
+            first.t > 0 && last.t < 48_000,
+            "the run sits strictly inside the lane: {} .. {}",
+            first.t,
+            last.t
+        );
+        assert!(ed.changed, "the edit marks the curve unsaved");
+        assert!(app.status.contains("freehand curve"), "status echo: {}", app.status);
+        let curve = ed.nodes.clone();
+        // Ctrl+Z over the canvas: ONE step removes the whole stroke
+        let c = r.center();
+        frame_keys(&mut app, &ctx, vec![moved(c)]);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes.len(), 2, "undo removed the stroke in one step: {:?}", ed.nodes);
+        assert_eq!((ed.nodes[0].t, ed.nodes[1].t), (0, 48_000));
+        assert!(app.status.contains("automation undo"), "undo echo: {}", app.status);
+        v377_combo(&mut app, &ctx, egui::Key::Z, true);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes.len(), curve.len(), "redo restores the stroke");
+        assert!(ed
+            .nodes
+            .iter()
+            .zip(&curve)
+            .all(|(a, b)| a.t == b.t && (a.v - b.v).abs() < 1e-6));
+    }
+
+    #[test]
+    fn v406_stroke_respects_snap_and_the_target_range_clamp() {
+        let (mut app, ctx, r) = v406_rig("v406snap", true, crate::automation::TARGET_TRACK_PAN);
+        let (rmin, rmax) = crate::automation::target_range(crate::automation::TARGET_TRACK_PAN);
+        // overshoots the canvas top mid-stroke (the pointer leaves the rect)
+        let stroke: Vec<(f32, f32)> = (0..=30)
+            .map(|i| {
+                let x = 0.04 + 0.92 * i as f32 / 30.0;
+                (x, if (12..=18).contains(&i) { 1.4 } else { 0.3 })
+            })
+            .collect();
+        v406_stroke(&mut app, &ctx, r, &stroke);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert!(ed.nodes.len() >= 4, "a plateau fits >= 4 nodes: {:?}", ed.nodes);
+        for n in &ed.nodes {
+            assert_eq!(n.t % 6_000, 0, "snap ON: node t {} sits on the sixteenth grid", n.t);
+            assert!(n.v >= rmin && n.v <= rmax, "value {} inside the target range", n.v);
+        }
+        assert!(
+            ed.nodes.iter().any(|n| (n.v - rmax).abs() < 1e-3),
+            "the off-canvas excursion clamps to the range top ({rmax}): {:?}",
+            ed.nodes
+        );
+    }
+
+    #[test]
+    fn v406_plain_click_still_adds_one_node_and_a_short_z_stroke_commits_nothing() {
+        let (mut app, ctx, r) = v406_rig("v406plain", false, crate::automation::TARGET_TRACK_VOL);
+        let p0 = egui::pos2(r.min.x + 0.3 * r.width(), r.min.y + 0.3 * r.height());
+        frame(&mut app, &ctx, vec![moved(p0)]);
+        frame(&mut app, &ctx, vec![btn(p0, egui::PointerButton::Primary, true)]);
+        assert!(app.auto_edit.as_ref().unwrap().stroke.is_empty(), "no Z = no stroke");
+        frame(&mut app, &ctx, vec![btn(p0, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.auto_edit.as_ref().unwrap().nodes.len(), 3, "click still adds ONE node");
+        let p1 = egui::pos2(r.min.x + 0.7 * r.width(), r.min.y + 0.6 * r.height());
+        frame(&mut app, &ctx, vec![moved(p1)]);
+        frame(&mut app, &ctx, vec![v406_z(true), btn(p1, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(p1, egui::PointerButton::Primary, false), v406_z(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes.len(), 3, "a zero-length Z stroke changes nothing: {:?}", ed.nodes);
+        assert!(app.status.contains("too short"), "honest echo: {}", app.status);
+    }
+
+    #[test]
+    fn v406_hint_strip_and_hover_name_the_gesture_and_reuse_the_pitch_fit() {
+        // source pin (concat-split needles; every polarity is split)
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find(concat!("mod ", "tests {")).unwrap_or(src.len())];
+        assert!(prod.contains(concat!("Z+drag = ", "draw curve")), "hint strip names the gesture");
+        assert!(
+            prod.contains(concat!("hold Z and ", "drag to draw a freehand curve")),
+            "hover names it"
+        );
+        assert!(
+            prod.contains(concat!("fit_pitch_stroke(&", "pts, AUTO_FIT_EPS)")),
+            "the commit reuses the pitch tool's fit — no forked simplifier"
+        );
+    }
+
+    // ---- v408 (card t_63650ba8): automation draw-mode selector ----
+    #[test]
+    fn v408_selector_sits_in_the_top_config_rows_above_the_canvas() {
+        let (mut app, ctx, r) = v406_rig("v408top", false, crate::automation::TARGET_TRACK_VOL);
+        for needle in ["draw mode:", "continuous", "simple"] {
+            let g = galley_at_last(&mut app, &ctx, needle)
+                .unwrap_or_else(|| panic!("'{needle}' painted in the manager"));
+            assert!(
+                g.max.y <= r.min.y,
+                "'{needle}' {g:?} must sit ABOVE the canvas {r:?} (flow layout, no overlap)"
+            );
+        }
+        // same row as the Select-value button (the config row family)
+        let sel = galley_at_last(&mut app, &ctx, "Select value").expect("Select value painted");
+        let ms = galley_at_last(&mut app, &ctx, "simple").unwrap();
+        assert!((sel.center().y - ms.center().y).abs() < 10.0, "same config row: {sel:?} vs {ms:?}");
+    }
+
+    #[test]
+    fn v408_toggle_switches_mode_echoes_and_persists() {
+        let (mut app, ctx, _r) = v406_rig("v408tog", false, crate::automation::TARGET_TRACK_VOL);
+        assert_eq!(app.auto_draw_mode, 0, "default = continuous");
+        let sr = galley_at_last(&mut app, &ctx, "simple").expect("simple painted");
+        frame(&mut app, &ctx, vec![moved(sr.center())]);
+        frame(&mut app, &ctx, vec![btn(sr.center(), egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(sr.center(), egui::PointerButton::Primary, false)]);
+        assert_eq!(app.auto_draw_mode, 1, "click sets simple (status {})", app.status);
+        assert!(app.status.contains("simple"), "echo: {}", app.status);
+        let snap = app.config_snapshot();
+        assert_eq!(snap.auto_draw_mode, 1, "snapshot carries the mode");
+        let back: crate::config::Config =
+            serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+        assert_eq!(back.auto_draw_mode, 1, "survives the config round-trip");
+        let old: crate::config::Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.auto_draw_mode, 0, "old config = continuous");
+        let cr = galley_at_last(&mut app, &ctx, "continuous").expect("continuous painted");
+        frame(&mut app, &ctx, vec![moved(cr.center())]);
+        frame(&mut app, &ctx, vec![btn(cr.center(), egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(cr.center(), egui::PointerButton::Primary, false)]);
+        assert_eq!(app.auto_draw_mode, 0, "toggle back (status {})", app.status);
+        assert!(app.status.contains("continuous"), "echo: {}", app.status);
+    }
+
+    #[test]
+    fn v408_simple_commits_one_segment_continuous_stays_multi_point() {
+        let dome = v406_dome();
+        let (mut app, ctx, r) = v406_rig("v408cont", false, crate::automation::TARGET_TRACK_VOL);
+        v406_stroke(&mut app, &ctx, r, &dome);
+        let multi = app.auto_edit.as_ref().unwrap().nodes.len();
+        assert!(multi >= 5, "continuous keeps the smart multi-point fit: {multi}");
+        let (mut app, ctx, r) = v406_rig("v408simple", false, crate::automation::TARGET_TRACK_VOL);
+        app.auto_draw_mode = 1;
+        v406_stroke(&mut app, &ctx, r, &dome);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes.len(), 4, "outer 2 + ONE segment (2 nodes): {:?}", ed.nodes);
+        assert!(ed.nodes.windows(2).all(|w| w[0].t < w[1].t), "strictly increasing t");
+        assert!(app.status.contains("simple: 1 segment"), "echo names the mode: {}", app.status);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(app.auto_edit.as_ref().unwrap().nodes.len(), 2, "one undo step");
+    }
+
+    #[test]
+    fn v408_wiring_source_pin_and_mcp_settings_roster() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find(concat!("mod ", "tests {")).unwrap_or(src.len())];
+        assert!(
+            prod.contains(concat!("auto_commit_stroke(ed, &stroke, rmin, rmax, len, self.", "auto_draw_mode,")),
+            "the commit reads the persisted mode"
+        );
+        assert!(
+            prod.contains(concat!("\"auto_draw_mode\" => self.", "auto_draw_mode = cfg.auto_draw_mode")),
+            "the hot-reload arm exists"
+        );
+        let m = include_str!("mcp_settings/mod.rs");
+        assert!(m.contains(concat!("\"auto_draw_", "mode\" => meta(")), "settings meta registered");
     }
 
     // ---- v373 (card t_e05332b0): audio-asset snapshot memo ----
@@ -116195,6 +119357,159 @@ mod tests {
         assert!(doc.contains("2026-12-13") && doc.contains("OVERRULES"), "analog.md records the overruling");
         let des = include_str!("../docs/THEMING-DESIGN.md");
         assert!(des.contains("v387 amendment (2026-12-13"), "THEMING-DESIGN § 11.13 records the overruling");
+    }
+
+    // ── v435 (card t_6aad5b7c): hosted plugin rows with a side-chain bus are
+    // pickable in the mixer SC scope (StageEntry::has_sc_bus). ──
+
+    /// v435 helper: a minimal hosted entry whose SC-bus answer is injected.
+    struct V435Entry {
+        sc: bool,
+    }
+    impl crate::vsthost::StageEntry for V435Entry {
+        fn name(&self) -> &str {
+            "v435-entry"
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("/")
+        }
+        fn spec(&self) -> &(std::path::PathBuf, crate::vsthost::VstKind) {
+            static S: std::sync::OnceLock<(std::path::PathBuf, crate::vsthost::VstKind)> =
+                std::sync::OnceLock::new();
+            S.get_or_init(|| (std::path::PathBuf::from("/"), crate::vsthost::VstKind::V3))
+        }
+        fn kind(&self) -> crate::vsthost::VstKind {
+            crate::vsthost::VstKind::V3
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn descs(&self) -> &[crate::vsthost::VstParamDesc] {
+            &[]
+        }
+        fn params(&self) -> &std::sync::Arc<crate::vsthost::VstParams> {
+            static P: std::sync::OnceLock<std::sync::Arc<crate::vsthost::VstParams>> =
+                std::sync::OnceLock::new();
+            P.get_or_init(|| crate::vsthost::VstParams::new(&[]))
+        }
+        fn has_editor(&self) -> bool {
+            false
+        }
+        fn has_sc_bus(&self) -> bool {
+            self.sc
+        }
+        fn set_param(&self, _i: usize, _v: f32) {}
+        fn set_param_rt(&self, _i: usize, _v: f32) {}
+        fn process(&self, _i: &[f32], _o: &mut [f32]) {}
+        fn process_with_midi(&self, _i: &[f32], _o: &mut [f32], _e: &[(usize, [u8; 3])]) {}
+        fn all_notes_off(&self) {}
+        fn flush(&self) {}
+        fn midi_drops(&self) -> u64 {
+            0
+        }
+    }
+
+    /// v435 helper: a hosted-plugin chain row around an injected entry
+    /// (`None` entry = a row still loading).
+    fn v435_row(name: &str, entry: Option<bool>) -> ChainRow {
+        ChainRow::Vst {
+            path: format!("/v435/{name}.vst3"),
+            kind: crate::vsthost::VstKind::V3,
+            plugin_id: None,
+            name: name.to_string(),
+            params: Vec::new(),
+            entry: entry.map(|sc| {
+                std::sync::Arc::new(V435Entry { sc }) as std::sync::Arc<dyn crate::vsthost::StageEntry>
+            }),
+            open_rx: None,
+            state: None,
+            program: None,
+            bypass: false,
+            sc_srcs: 0,
+        }
+    }
+
+    /// The predicate: an OPEN plugin row with an SC bus is capable; the
+    /// same row without a bus (VST2 / SC-less VST3) and a still-loading
+    /// row are not (v80 honesty - NEGATIVE CONTROLS).
+    #[test]
+    fn v435_vst_row_capable_iff_open_entry_has_sc_bus() {
+        let app = headless_app("v435cap");
+        assert!(fx_row_sc_capable(&app, &v435_row("keyed", Some(true))), "bus => capable");
+        assert!(!fx_row_sc_capable(&app, &v435_row("deaf", Some(false))), "no bus => deaf");
+        assert!(!fx_row_sc_capable(&app, &v435_row("loading", None)), "loading => deaf");
+        assert_eq!(chain_row_sc_pick(&v435_row("keyed", Some(true))), Some(0));
+        assert_eq!(chain_row_sc_pick(&v435_row("deaf", Some(false))), None);
+        done();
+    }
+
+    /// The gesture, end to end: the cable chooser lists ONLY the plugin
+    /// with a bus, the pick lands in that row's mask through the one
+    /// seam, persists as ChainSave::Vst sc_srcs, and the per-effect
+    /// listener read (SC+ badge source) now names the plugin.
+    #[test]
+    fn v435_chooser_offers_keyed_plugin_pick_persists() {
+        let (mut app, ctx) = rig("v435ch", false);
+        let v = vis(&app, false);
+        let (a, b) = (v[0], v[1]);
+        app.fx_rows[b].push(v435_row("Deafplug", Some(false)));
+        app.fx_rows[b].push(v435_row("Keyedplug", Some(true)));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (out_a, _) = halves(&app, false, a);
+        let (_, in_b) = halves(&app, false, b);
+        drag(&mut app, &ctx, out_a, in_b, true);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            galley_at_last(&mut app, &ctx, "effect 1 \u{b7} Deafplug").is_none(),
+            "a plugin WITHOUT an SC bus is never offered"
+        );
+        let it = galley_at_last(&mut app, &ctx, "effect 2 \u{b7} Keyedplug")
+            .expect("the plugin WITH an SC bus is offered");
+        click_pt(&mut app, &ctx, it.center());
+        let masks: Vec<u128> = app.fx_rows[b]
+            .iter()
+            .map(|r| match r {
+                ChainRow::Vst { sc_srcs, .. } => *sc_srcs,
+                _ => u128::MAX,
+            })
+            .collect();
+        assert_eq!(masks, vec![0, 1u128 << a], "exactly the keyed plugin listens");
+        assert_eq!(app.sc_send[b], 0, "the track-level key row is untouched");
+        assert!(app.status.contains("Keyedplug"), "echo names the plugin: {}", app.status);
+        match chain_row_to_save(&app.fx_rows[b][1]) {
+            ChainSave::Vst { sc_srcs, .. } => assert_eq!(sc_srcs, vec![a as u8], "pick persists"),
+            _ => panic!("plugin row saves as ChainSave::Vst"),
+        }
+        let l = sc_slot_listeners(&app, b);
+        assert_eq!(l, vec![("Keyedplug".to_string(), 1u128 << a)], "listener read names it");
+        done();
+    }
+
+    /// Negative control at the WRITE seam: a toggle aimed at a deaf plugin
+    /// row (or a loading one) changes nothing and echoes nothing, and a
+    /// stored pick on a row whose bus is gone is not advertised.
+    #[test]
+    fn v435_toggle_on_deaf_or_loading_plugin_is_a_noop() {
+        let mut app = headless_app("v435deaf");
+        let (a, b) = (0usize, 1usize);
+        app.fx_rows[b].push(v435_row("Deafplug", Some(false)));
+        app.fx_rows[b].push(v435_row("Loadplug", None));
+        app.status.clear();
+        app.sc_slot_apply_toggle(b, 0, a, false);
+        app.sc_slot_apply_toggle(b, 1, a, false);
+        for r in &app.fx_rows[b] {
+            assert!(matches!(r, ChainRow::Vst { sc_srcs: 0, .. }), "no pick written");
+        }
+        assert!(app.status.is_empty(), "nothing echoed: {}", app.status);
+        if let ChainRow::Vst { sc_srcs, .. } = &mut app.fx_rows[b][0] {
+            *sc_srcs = 1u128 << a;
+        }
+        assert!(sc_slot_listeners(&app, b).is_empty(), "deaf slot not advertised");
+        done();
     }
 
     // ── v390 (card t_3300c7c1, analog-overhaul S6): `data.*` palette tokens
@@ -117388,6 +120703,8 @@ mod tests {
             rec: false,
             rec_start: 0,
             len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
         }));
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
@@ -117931,6 +121248,7 @@ mod tests {
                         labels: None,
                         protected: &[],
                         edge_slots: &[],
+                        mixer_win: None,
                     };
                     let _ = paint(&frame);
                 });
@@ -118148,6 +121466,592 @@ mod tests {
         assert!(!rings(&back).contains(&meter), "built-in restores: the housing is gone");
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
+    }
+
+    /// v405 (card t_43f0a87d): the whole-chain `fx` chip beside the FX chip
+    /// on BOTH mixer surfaces — real clicks, shared state, echo, undo, and
+    /// the strip width budget (v218 296pt probe keeps passing).
+    #[test]
+    fn v405_chain_toggle_chip_both_surfaces() {
+        let click = |app: &mut App, ctx: &egui::Context| {
+            let p = label_center(app, ctx, "fx").expect("fx chip painted");
+            frame(app, ctx, vec![btn(p, egui::PointerButton::Primary, true)]);
+            frame(app, ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
+            for _ in 0..25 {
+                frame_keys(app, ctx, vec![]);
+            }
+        };
+        // surface 1: dock strip
+        let (mut app, ctx) = v218_strip_view("v405s", 340.0);
+        assert!(app.backend.engine.chain_enabled(0), "default on");
+        frame_keys(&mut app, &ctx, vec![]); // seed the history base
+        click(&mut app, &ctx);
+        assert!(!app.backend.engine.chain_enabled(0), "strip click turns chain off");
+        assert!(app.status.contains("track 1 FX chain OFF"), "echo: {}", app.status);
+        // undo restores through the history seam
+        app.undo_project();
+        assert!(app.backend.engine.chain_enabled(0), "undo restores on: {}", app.status);
+        app.redo_project();
+        assert!(!app.backend.engine.chain_enabled(0), "redo re-applies off");
+        // surface 2: mixer column shows the SAME state and flips it back
+        v335_float_columns(&mut app, [200.0, 100.0, 600.0, 600.0]);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        click(&mut app, &ctx);
+        assert!(app.backend.engine.chain_enabled(0), "column click turns chain back on");
+        assert!(app.status.contains("track 1 FX chain ON"), "echo: {}", app.status);
+    }
+
+    // ---- v418 (card t_7064e4d8): title-bar chips never paint through a
+    // window stacked above their owner --------------------------------------
+
+    /// One frame; returns the visual bounds of every shape on the
+    /// `win-dock-btn` Foreground layer THAT frame (read inside the run,
+    /// before egui drains the graphics layers).
+    fn v418_chip_bounds(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::Rect> {
+        let mut bounds = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                events,
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| {
+                app.ui_root(ui);
+                let lid = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("win-dock-btn"));
+                bounds = ui.ctx().graphics(|g| {
+                    g.get(lid)
+                        .map(|pl| pl.all_entries().map(|c| c.shape.visual_bounding_rect()).collect())
+                        .unwrap_or_default()
+                });
+            },
+        );
+        out.textures_delta.clear();
+        bounds
+    }
+
+    /// Two FLOATING windows, the upper one (monitor idx 2 is drawn after
+    /// the rack idx 0 = on top) covering the lower one's dock-button
+    /// corner: the covered chip — body AND hover highlight/tooltip — paints
+    /// NOTHING; the topmost window keeps its own chip; once the cover moves
+    /// away the lower chip is back (control: the gate is occlusion, not a
+    /// blanket removal).
+    #[test]
+    fn v418_dock_chip_hidden_under_covering_window() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut app = headless_app("v418chip");
+        frame(&mut app, &ctx, vec![]);
+        float_out(&mut app, 0);
+        float_out(&mut app, 2);
+        let lo = [600.0f32, 300.0, 400.0, 235.0]; // rack (lower)
+        let hi = [850.0f32, 280.0, 400.0, 235.0]; // monitor (covers lo's chip)
+        for (i, r) in [(0usize, lo), (2usize, hi)] {
+            *win_rect_mut(&mut app, i) = r;
+            app.request_float_rect(i, r);
+        }
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let lo_chip = win_dock_btn_rect(&win_rect(&app, 0));
+        let hi_chip = win_dock_btn_rect(&win_rect(&app, 2));
+        let hi_rect = {
+            let r = win_rect(&app, 2);
+            egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
+        };
+        assert!(hi_rect.contains_rect(lo_chip), "pin geometry: the cover swallows the lower chip");
+        assert!(win_visible(&app, 0) && win_visible(&app, 2) && !is_docked(&app, 0) && !is_docked(&app, 2));
+
+        let hits = |b: &[egui::Rect], r: egui::Rect| b.iter().any(|s| s.intersects(r));
+        // Idle AND hovering the covered chip (hot highlight + tooltip).
+        for hover in [false, true] {
+            if hover {
+                let _ = v418_chip_bounds(&mut app, &ctx, vec![moved(lo_chip.center())]);
+            }
+            let b = v418_chip_bounds(&mut app, &ctx, vec![]);
+            assert!(hits(&b, hi_chip), "the topmost window's own chip still paints: {b:?}");
+            assert!(
+                !hits(&b, lo_chip.expand(2.0)),
+                "covered chip must not paint at all (hover={hover}): {b:?}"
+            );
+        }
+        // Control: slide the cover away — the lower chip paints again.
+        let away = [850.0f32, 600.0, 400.0, 235.0];
+        *win_rect_mut(&mut app, 2) = away;
+        app.request_float_rect(2, away);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let b = v418_chip_bounds(&mut app, &ctx, vec![]);
+        assert!(hits(&b, lo_chip), "uncovered chip paints again: {b:?}");
+    }
+
+
+    // ---- v428 (card t_5cc499f0): chip-cull owner identity = the RECORDED
+    // float layer (`win_float_layers`), not a +-1.5 px area-rect match ------
+
+    /// Two REAL egui `Middle` areas (owner A below, cover B above) and the
+    /// owner's layer recorded the way `note_float_layer` does at a paint
+    /// site. The per-frame rect write-back keeps stored == painted in the
+    /// full UI, so the drift legs (the class this card removes: content-
+    /// sized float, forced-rect frame, DPI change) are driven at the gate
+    /// directly, with the owner's STORED rect set to the hostile value.
+    /// Returns (ctx, app, chip rect inside the cover's area).
+    fn v428_two_areas(tag: &str) -> (egui::Context, App, egui::Rect, egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut app = headless_app(tag);
+        let a = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(300.0, 200.0));
+        let b = egui::Rect::from_min_size(egui::pos2(250.0, 80.0), egui::vec2(300.0, 200.0));
+        let la = egui::LayerId::new(egui::Order::Middle, egui::Id::new("v428-a"));
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 853.0),
+                    )),
+                    time: Some(test_time()),
+                    ..Default::default()
+                },
+                |ui| {
+                    for (id, r) in [("v428-a", a), ("v428-b", b)] {
+                        egui::Area::new(egui::Id::new(id))
+                            .order(egui::Order::Middle)
+                            .fixed_pos(r.min)
+                            .show(ui.ctx(), |ui| {
+                                ui.allocate_space(r.size());
+                            });
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        }
+        note_float_layer(&mut app, 0, Some(la));
+        // A chip near A's top-right corner, inside the overlap with B.
+        let chip = egui::Rect::from_min_size(egui::pos2(300.0, 105.0), egui::vec2(40.0, 16.0));
+        (ctx, app, chip, a, b)
+    }
+
+    /// AC2: the owner's STORED rect is NOT the identity. (a) Stored rect
+    /// drifted >1.5 px from the painted area while the owner's chip sits
+    /// UNCOVERED: the chip must paint (old heuristic: owner read as "not
+    /// me" -> culled under no cover). (b) Stored rect == the COVER's
+    /// painted area: the chip is covered and must cull (old heuristic read
+    /// the cover as "me" -> chip painted through it).
+    #[test]
+    fn v428_chip_cull_ignores_stored_rect_uses_recorded_layer() {
+        let (ctx, mut app, _, a, b) = v428_two_areas("v428gate");
+        // (a) uncovered chip: left part of A, outside B.
+        let free = egui::Rect::from_min_size(egui::pos2(110.0, 105.0), egui::vec2(40.0, 16.0));
+        assert!(!b.intersects(free) && a.contains_rect(free), "pin geometry");
+        for drift in [0.0f32, 4.0, 9.0] {
+            *win_rect_mut(&mut app, 0) = [a.min.x + drift, a.min.y - drift, a.width() + drift, a.height() - drift];
+            assert!(
+                !win_chip_occluded(&ctx, &app, 0, free),
+                "uncovered owner chip must paint (stored-rect drift {drift})"
+            );
+        }
+        // (b) covered chip (inside A ∩ B, B on top).
+        let hid = egui::Rect::from_min_size(egui::pos2(300.0, 105.0), egui::vec2(40.0, 16.0));
+        assert!(a.contains_rect(hid) && b.contains_rect(hid), "pin geometry");
+        for stored in [
+            [a.min.x, a.min.y, a.width(), a.height()],
+            [b.min.x, b.min.y, b.width(), b.height()], // == the cover's area
+            [0.0, 0.0, 10.0, 10.0],
+        ] {
+            *win_rect_mut(&mut app, 0) = stored;
+            assert!(
+                win_chip_occluded(&ctx, &app, 0, hid),
+                "covered owner chip must cull whatever the stored rect says ({stored:?})"
+            );
+        }
+        // Fail-closed: an owner that recorded no layer yields its chip.
+        note_float_layer(&mut app, 0, None);
+        assert!(win_chip_occluded(&ctx, &app, 0, hid), "no recorded layer -> yield");
+    }
+
+    /// AC1: ONE identity home — `win_chip_occluded` resolves ownership
+    /// through `gesture_layer_owns` (the `win_float_layers` record); the
+    /// area-rect + tolerance match is gone. Needles concat-split so this
+    /// pin's own source cannot satisfy them.
+    #[test]
+    fn v428_chip_cull_identity_is_the_recorded_layer() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let body = v86_fn_region(prod, "fn win_chip_occluded(");
+        assert!(
+            body.contains(concat!("gesture_layer_owns", "(")),
+            "the chip cull must read the recorded layer through the ONE gate"
+        );
+        for gone in [concat!("area", "_rect("), concat!("<= ", "1.5")] {
+            assert!(
+                !body.contains(gone),
+                "the area-rect + tolerance identity must be deleted (found {gone})"
+            );
+        }
+        assert_eq!(
+            prod.matches(concat!("win_chip_occluded", "(ui.ctx(), app, idx, ")).count(),
+            2,
+            "both chip sites pass app + the owner idx"
+        );
+    }
+
+    // ---- v443 (card t_b020d61f, tm-roll-axis): the roll axis follows the clip's start section ----
+
+    /// v443 helper: x of every painted roll BAR line (the strong gray(120)
+    /// vertical spanning the roll canvas top), sorted + deduped.
+    fn v443_roll_bar_xs(app: &mut App, ctx: &egui::Context, canvas: egui::Rect) -> Vec<f32> {
+        let mut xs: Vec<f32> = painted_lines(app, ctx)
+            .into_iter()
+            .filter(|(p, c)| {
+                *c == egui::Color32::from_gray(120)
+                    && p.len() == 2
+                    && (p[0].x - p[1].x).abs() < 0.01
+                    && (p[0].y - canvas.min.y).abs() < 0.6
+            })
+            .map(|(p, _)| p[0].x)
+            .collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        xs.dedup_by(|a, b| (*a - *b).abs() < 0.3);
+        xs
+    }
+
+    /// v443 AC1: a clip in section 1 (90 bpm 3/4, from bar 2) opens a roll
+    /// whose bar lines sit every 3 beats; a section-0 clip (120 bpm 4/4)
+    /// keeps its 4-beat bars. Measured on the painted bar-line x positions
+    /// at the roll's 90 px/beat zoom (bar = 270 px vs 360 px).
+    #[test]
+    fn v443_roll_bar_lines_follow_the_clip_start_section() {
+        let (mut app, ctx) = v422_two_section_app("v443roll");
+        let (_a1, a2) = v64_two_midi(&mut app);
+        // Clip B starts in section 1 (bar 2 at 120 bpm 4/4 = 4 s = 192000).
+        app.arr.tracks[1].lanes[0].clips[0].pos = 192_000;
+        frame(&mut app, &ctx, vec![]);
+        // Section-0 clip first.
+        app.select_one((0, 0, 0));
+        frame(&mut app, &ctx, vec![]);
+        v64_click_roll_button(&mut app, &ctx);
+        for _ in 0..24 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        app.piano_roll.as_mut().unwrap().px_per_beat = 90.0;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let canvas = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("roll canvas painted");
+        let x0 = v443_roll_bar_xs(&mut app, &ctx, canvas);
+        assert!(x0.len() >= 3, "section-0 bar lines painted: {x0:?}");
+        for w in x0.windows(2) {
+            assert!((w[1] - w[0] - 360.0).abs() < 0.8, "4 beats x 90 px per bar: {x0:?}");
+        }
+        // Retarget to the section-1 clip (the toolbar button switches).
+        app.select_one((1, 0, 0));
+        frame(&mut app, &ctx, vec![]);
+        v64_click_roll_button(&mut app, &ctx);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.piano_roll.as_ref().unwrap().edit_asset, Some(a2), "retargeted to B");
+        let canvas = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("roll canvas painted");
+        let x1 = v443_roll_bar_xs(&mut app, &ctx, canvas);
+        assert!(x1.len() >= 3, "section-1 bar lines painted: {x1:?}");
+        for w in x1.windows(2) {
+            assert!((w[1] - w[0] - 270.0).abs() < 0.8, "3 beats x 90 px per bar: {x1:?}");
+        }
+        // The roll pattern runs at the section's tempo, not the box's.
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.bpm, 90, "axis = start-section bpm");
+    }
+
+    /// v443 AC2: one section = the legacy axis exactly — `roll_bar_at` with
+    /// no axis equals the pre-v443 inline test (4-beat bars, bar number
+    /// beats/4 + 1) over a dense sweep, and a one-section map has no axis.
+    #[test]
+    fn v443_single_section_roll_axis_is_legacy() {
+        for i in 0..4000 {
+            let beats = i as f64 * 0.25;
+            let is_beat = (beats - beats.round()).abs() < 0.01;
+            let old = (
+                is_beat && ((beats.round() as i64) % 4 == 0),
+                (beats.round() as i64) / 4 + 1,
+            );
+            assert_eq!(roll_bar_at(beats, is_beat, None), old, "beats {beats}");
+        }
+        let mut app = headless_app("v443single");
+        let (_a1, _a2) = v64_two_midi(&mut app);
+        assert_eq!(app.roll_start_section(Some(_a1)), None, "one section: legacy axis");
+        // 3/4 and 7/8 bar lengths for the multi-section branch.
+        assert!(roll_bar_at(3.0, true, Some((90, 3.0))).0);
+        assert!(!roll_bar_at(4.0, true, Some((90, 3.0))).0);
+        assert_eq!(roll_bar_at(6.0, true, Some((90, 3.0))).1, 3);
+        assert!(roll_bar_at(3.5, false, Some((90, 3.5))).0, "7/8 bar = 3.5 quarters");
+    }
+
+    // ---- v422 (card t_76274f58, tm-grid-ui): the main grid follows the tempo map ----
+
+    /// v422 helper: the ruler strip's painted VERTICAL grid lines as
+    /// `(x, tier)` (deduped to 0.3 px), tier from the painted stroke colour.
+    fn v422_ruler_lines(
+        app: &mut App,
+        ctx: &egui::Context,
+    ) -> Vec<(f32, crate::tempo::GridKind)> {
+        use crate::tempo::GridKind;
+        let rr = app.ruler_rect.expect("ruler rect published");
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        let mut v: Vec<(f32, GridKind)> = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::LineSegment { points, stroke } = &cs.shape {
+                let vertical = (points[0].x - points[1].x).abs() < 0.01;
+                let in_ruler = (points[0].y - rr.min.y).abs() < 0.6
+                    && (points[1].y - rr.max.y).abs() < 0.6;
+                let kind = if stroke.color == COL_BAR_LINE {
+                    Some(GridKind::Bar)
+                } else if stroke.color == COL_BEAT_LINE {
+                    Some(GridKind::Beat)
+                } else if stroke.color == COL_SNAP_LINE {
+                    Some(GridKind::Snap)
+                } else {
+                    None
+                };
+                if let (true, true, Some(k)) = (vertical, in_ruler, kind) {
+                    if !v.iter().any(|(x, kk)| (x - points[0].x).abs() < 0.3 && *kk == k) {
+                        v.push((points[0].x, k));
+                    }
+                }
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        v
+    }
+
+    /// v422 helper: a two-section map — 120 bpm 4/4 for bars 0..2, then
+    /// 90 bpm 3/4 from bar 2 — on a headless app at 48 kHz, quarter-note
+    /// snap (so only bar + beat tiers paint unless the pin raises it).
+    fn v422_two_section_app(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.sample_rate = 48_000;
+        app.snap_sub = 0;
+        app.snap_custom = None;
+        let mut m = crate::tempo::TempoMap::single(120, 4, 1);
+        let i = m.insert(2).expect("insert section at bar 2");
+        m.set(i, 90, 3, 4, 1).expect("90 bpm 3/4");
+        app.set_tempo_map(m);
+        frame(&mut app, &ctx, vec![]);
+        (app, ctx)
+    }
+
+    /// v422 AC1: with a 2-section map the bar lines change SPACING and
+    /// COUNT at the boundary — measured on the painted ruler. Section 0
+    /// (120 bpm 4/4): a beat every 0.5 s, a bar every 2.0 s. Section 1
+    /// (90 bpm 3/4, from bar 2 = 4.0 s): a beat every 2/3 s, a bar every
+    /// 2.0 s (3 beats) — same bar span but 3 beat slots, not 4, and the
+    /// beat spacing is 4/3 wider. The boundary line itself is a BAR line.
+    #[test]
+    fn v422_grid_two_sections_lines_follow_each_section() {
+        use crate::tempo::GridKind;
+        let (mut app, ctx) = v422_two_section_app("v422lines");
+        let rr = app.ruler_rect.expect("ruler");
+        let sr = 48_000.0f64;
+        let px = app.px_per_sec as f64;
+        let x0 = rr.min.x - app.hscroll;
+        let xs = |sec: f64| x0 + (sec * px) as f32;
+        let lines = v422_ruler_lines(&mut app, &ctx);
+        let near = |x: f32, k: GridKind| lines.iter().any(|(lx, lk)| (lx - x).abs() < 0.7 && *lk == k);
+        // Section 0: bars at 0 and 2 s; beats between (0.5/1.0/1.5 s).
+        for (sec, k) in [
+            (0.0, GridKind::Bar),
+            (0.5, GridKind::Beat),
+            (1.0, GridKind::Beat),
+            (1.5, GridKind::Beat),
+            (2.0, GridKind::Bar),
+            (2.5, GridKind::Beat),
+            (3.0, GridKind::Beat),
+            (3.5, GridKind::Beat),
+            // The boundary: section 1's downbeat is a bar line.
+            (4.0, GridKind::Bar),
+            // Section 1: beats every 2/3 s, a bar after 3 beats (=6.0 s).
+            (4.0 + 2.0 / 3.0, GridKind::Beat),
+            (4.0 + 4.0 / 3.0, GridKind::Beat),
+            (6.0, GridKind::Bar),
+            (6.0 + 2.0 / 3.0, GridKind::Beat),
+        ] {
+            let x = xs(sec);
+            if x > rr.max.x {
+                continue;
+            }
+            assert!(near(x, k), "expected a {k:?} line at {sec} s (x={x}); painted {lines:?}");
+        }
+        // NOT painted: section 0's 4-beat rhythm leaking past the boundary
+        // (a legacy 120-bpm grid would draw a beat at 4.5 s and a bar at 6.0
+        // only by coincidence — the beat at 4.5 s is the leak).
+        assert!(
+            !lines.iter().any(|(lx, _)| (lx - xs(4.5)).abs() < 0.7),
+            "no 120-bpm beat past the boundary at 4.5 s: {lines:?}"
+        );
+        // Spacing law, from the painted lines themselves.
+        let beats0: Vec<f32> = lines
+            .iter()
+            .filter(|(x, _)| *x > xs(0.0) - 1.0 && *x < xs(4.0) - 1.0)
+            .map(|(x, _)| *x)
+            .collect();
+        let beats1: Vec<f32> = lines
+            .iter()
+            .filter(|(x, _)| *x > xs(4.0) - 1.0 && *x < xs(6.0) + 1.0 && *x <= rr.max.x)
+            .map(|(x, _)| *x)
+            .collect();
+        assert_eq!(beats0.len(), 8, "section 0: 2 bars x 4 beats: {beats0:?}");
+        if xs(6.0) <= rr.max.x {
+            assert_eq!(beats1.len(), 4, "section 1 up to its 2nd bar edge: {beats1:?}");
+        }
+        let gap0 = beats0[1] - beats0[0];
+        let gap1 = beats1[1] - beats1[0];
+        assert!(
+            (gap0 - (0.5 * px) as f32).abs() < 0.7 && (gap1 - (2.0 / 3.0 * px) as f32).abs() < 0.7,
+            "beat gap 120 bpm {gap0} vs 90 bpm {gap1} (px/s {px}, sr {sr})"
+        );
+    }
+
+    /// v422 AC1b: the sub-beat SNAP tier follows each section too (eighth
+    /// snap: one snap line mid-beat, in BOTH sections, at each section's own
+    /// half-beat), and never lands on a beat line.
+    #[test]
+    fn v422_grid_snap_tier_follows_each_section() {
+        use crate::tempo::GridKind;
+        let (mut app, ctx) = v422_two_section_app("v422snaptier");
+        app.snap_sub = 1; // eighth note
+        frame(&mut app, &ctx, vec![]);
+        let rr = app.ruler_rect.expect("ruler");
+        let px = app.px_per_sec as f64;
+        let x0 = rr.min.x - app.hscroll;
+        let lines = v422_ruler_lines(&mut app, &ctx);
+        let snaps: Vec<f32> = lines
+            .iter()
+            .filter(|(_, k)| *k == GridKind::Snap)
+            .map(|(x, _)| *x)
+            .collect();
+        for sec in [0.25, 0.75, 3.75, 4.0 + 1.0 / 3.0, 4.0 + 1.0, 4.0 + 5.0 / 3.0] {
+            let x = x0 + (sec * px) as f32;
+            if x > rr.max.x {
+                continue;
+            }
+            assert!(
+                snaps.iter().any(|sx| (sx - x).abs() < 0.7),
+                "snap line at {sec} s (x={x}); snap lines {snaps:?}"
+            );
+        }
+        for (x, k) in &lines {
+            if *k == GridKind::Snap {
+                assert!(
+                    !lines.iter().any(|(bx, bk)| *bk != GridKind::Snap && (bx - x).abs() < 0.3),
+                    "a snap line sits on a beat/bar line at {x}"
+                );
+            }
+        }
+    }
+
+    /// v422 AC2: snap targets follow the section. At 48 kHz the section-1
+    /// quarter-note grid is 32 000 samples from its downbeat (192 000);
+    /// the legacy 120-bpm grid would snap 220 800 to 216 000 — the map
+    /// snaps it to 224 000. Section 0 and a one-section map are legacy.
+    #[test]
+    fn v422_snap_targets_follow_the_section() {
+        let (mut app, _ctx) = v422_two_section_app("v422snap");
+        assert!(app.snap_on, "rig: snap is on");
+        let legacy = |app: &App, p: u64| snap_start(p, app.snap_unit());
+        assert_eq!(app.snap_to(220_800), 224_000, "section 1 grid: 192000 + n*32000");
+        assert_ne!(legacy(&app, 220_800), 224_000, "the legacy grid is a different target");
+        assert_eq!(app.snap_to(11_000), legacy(&app, 11_000), "section 0 = legacy 24000 grid");
+        assert_eq!(app.snap_to(36_500), 48_000, "section 0 rounds to its own 24000 multiple");
+        // The boundary belongs to the NEW section and snapping never crosses it.
+        assert_eq!(app.snap_to(191_000), 192_000, "snap clamps at the section end");
+        assert_eq!(app.snap_to(192_000), 192_000);
+        // Snap OFF = one sample, map or not.
+        app.snap_on = false;
+        assert_eq!(app.snap_to(220_801), 220_801);
+        app.snap_on = true;
+        // One-section map: tempo_compiled is None and snap is the legacy law.
+        app.set_tempo_map(crate::tempo::TempoMap::single(120, 4, 1));
+        assert!(app.tempo_compiled().is_none(), "one section = legacy path");
+        assert_eq!(app.snap_to(220_800), legacy(&app, 220_800));
+    }
+
+    /// v422 AC3: a ONE-section map paints exactly the legacy line set (the
+    /// v340 formula) and publishes nothing to the engine; the two-section
+    /// map publishes its compiled form.
+    #[test]
+    fn v422_single_section_is_legacy_and_multi_publishes() {
+        let mut app = headless_app("v422single");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.sample_rate = 48_000;
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.tempo.len(), 1);
+        assert!(app.tempo_compiled().is_none());
+        assert!(app.backend.engine.tempo_map().is_none(), "nothing published for one section");
+        let xs = v340_grid_line_xs(&mut app, &ctx);
+        v340_assert_line_set(&xs, &v340_expected_line_xs(&app, 0.0), "single section");
+        let mut m = crate::tempo::TempoMap::single(120, 4, 1);
+        m.insert(2).unwrap();
+        app.set_tempo_map(m);
+        assert_eq!(app.backend.engine.tempo_map().map(|c| c.len()), Some(2));
+        let mut one = crate::tempo::TempoMap::single(120, 4, 1);
+        one.set(0, 120, 4, 4, 1).unwrap();
+        app.set_tempo_map(one);
+        assert!(app.backend.engine.tempo_map().is_none(), "back to one section clears it");
+    }
+
+    /// v422 AC4: the map persists through save/load (project JSON v4) and
+    /// section 0 stays the top-bar boxes' mirror (editing the boxes moves
+    /// section 0 only).
+    #[test]
+    fn v422_tempo_map_round_trips_and_boxes_edit_section_zero() {
+        let (mut app, _ctx) = v422_two_section_app("v422persist");
+        let pr = app.build_project("t".into());
+        assert_eq!(pr.version, project::VERSION, "multi-section stamps v4");
+        assert_eq!(pr.tempo_map().len(), 2);
+        let back: Project = serde_json::from_str(&serde_json::to_string(&pr).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join("sp-uity-v422persist");
+        let mut other = headless_app("v422persist2");
+        other.sample_rate = 48_000;
+        other.apply_load(&dir, &back, &LoadSel::all());
+        assert_eq!(other.tempo.len(), 2, "the loaded app owns the map");
+        assert_eq!(other.tempo.sections()[1].bpm, 90);
+        assert_eq!(other.tempo.sections()[1].num, 3);
+        assert!(other.backend.engine.tempo_map().is_some(), "load republishes");
+        // Boxes edit section 0 only.
+        app.metro_bpm = "100".into();
+        App::commit_grid_tempo(&mut app);
+        let now = app.tempo_now();
+        assert_eq!(now.sections()[0].bpm, 100);
+        assert_eq!(now.sections()[1].bpm, 90, "later sections untouched by the boxes");
+        // A one-section save is the unchanged v3 shape.
+        app.set_tempo_map(crate::tempo::TempoMap::single(100, 4, 1));
+        assert_eq!(app.build_project("t".into()).version, project::BASE_VERSION);
     }
 
     // ---- v398 (ANALOG-S4): bundled analog fader / pan / toggle / led as REPLACING skins ----
@@ -118446,3 +122350,8 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 }
+
+// v405: the `.slscript` runner pins seed private App fields, so they live under ui.
+#[cfg(test)]
+#[path = "mcp/script/tests.rs"]
+mod v405_script_pins;

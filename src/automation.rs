@@ -44,7 +44,7 @@ fn legacy_c(s: LegacyShape) -> f32 {
 
 /// One control point of the curve. `t` is a SAMPLE position inside the
 /// asset (0 .. len_samples); `v` is the absolute target value.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Node {
     pub t: i64,
     pub v: f32,

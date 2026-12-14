@@ -348,6 +348,11 @@ examples/       live dev probes run via `cargo run --example <name>`.
                   examples/v165_bend_probe v165 bend-audibility audio arbiter
                   examples/latency_probe   v281 latency audit rig (two-client
                                   impulse loopback; methodology of docs/LATENCY.md)
+                  examples/scripts/        NOT probes: five runnable .slscript
+                                  automation scripts (mixer, sections, clip
+                                  arrange, automation lane, export stems);
+                                  pin v426 in src/mcp/script/tests.rs runs
+                                  every file in the dir (header, tool names)
 tests/e2e.rs    end-to-end tests that drive a LIVE JACK server
 tests/packaging.sh  packaging regression test (needs a PKGBUILD; see below)
 assets/icon.png 256x256 app icon (artist-made — see the README
@@ -574,9 +579,11 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
 
 - Commands/events: `Cmd::` / `Evt::` in `src/audio/mod.rs` (take placement
   lands in the manager thread's `Evt::Take` handler)
-- Take sources (v42): the mixer's `a/p/l/m/x` ticks live in `RecSrc`
-  (`src/ui.rs`, persisted as `rec_src` + parallel `rec_prev`/`rec_loop`
-  bool vecs in config). Engine-side: `set_rec_preview`/`set_rec_loop`
+- Take sources (v42): the mixer's `a/p/m/x` ticks live in `RecSrc`
+  (`src/ui.rs`, persisted as `rec_src` + parallel `rec_prev` bool vec in
+  config; v423 retired the per-track "l" chip — loop record is the ONE
+  top-bar toggle `rec_loop_all`, and `Config::migrate_legacy_rec_loop`
+  folds an old `rec_loop[t]=true` into it). Engine-side: `set_rec_preview`/`set_rec_loop`
   arm flags snapshotted by `start_rec` (`rec_is_preview`/`rec_is_loop`
   read the live snapshot; `*_armed` the arm flags). A PREVIEW take
   captures the post-FX track bus (tap in the RT mix, transport-gated);
@@ -681,4 +688,5 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
 | effect-script author | `effects/template.rs` (self-documenting) + *Track effects & plugins* in USAGE.md + bundled suite examples (`effects/`, roster in [EFFECT-SUITE.md](EFFECT-SUITE.md)) |
 | synth-script / VST author | [PLUGINS.md](PLUGINS.md) + `synths/synth_api.rs` |
 | AI agent driving the app | [MCP.md](MCP.md) (enable flow, token, bridge, tool reference) |
+| scripted automation (`.slscript`) | [SCRIPTING.md](SCRIPTING.md) (format, exit codes, recipes); design in [SCRIPTING-DESIGN.md](SCRIPTING-DESIGN.md) |
 | CI/automation agents | this file |

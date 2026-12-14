@@ -950,7 +950,6 @@ fn v292_mcp_arm_guards() {
     let src3 = &mut app.rec_src[3];
     src3.audio = false;
     src3.preview = false;
-    src3.loop_rec = false;
     src3.midi = false;
     src3.auto = false;
     let s4 = structured(&mut app, "mixer.set", json!({"track": 3, "control": "arm", "value": true}));
@@ -1195,4 +1194,54 @@ fn v313_docs_mcp_md_documents_master_address() {
     let tool = crate::mcp::tools::table();
     let pick = tool.iter().find(|t| t.name == "chain.pick").unwrap();
     assert!(pick.description.contains("master"), "the tool description names it too");
+}
+
+// ── v403 (card t_e8cd1e20): the per-track whole-chain FX toggle ──────────
+//
+// Pins drive the REAL dispatcher and read back through the same tools the
+// agent uses (observed-then-ack). The flag is the v402 engine atomic
+// (Engine::set_chain_enabled, off-RT like solo), observable headless.
+
+/// Row shape + default (on), set/get/list round-trip, per-track isolation,
+/// and the PROJECT save carrying the flag (like the GUI toggle will).
+#[test]
+fn v403_mcp_chain_on_roundtrip() {
+    let mut app = headless_app("v403chain");
+    let l = structured(&mut app, "mixer.list", json!({}));
+    assert_eq!(l["tracks"][0]["chain_on"], json!(true), "fresh: chain on");
+    let g = structured(&mut app, "mixer.get", json!({"track": 1}));
+    assert_eq!(g["chain_on"], json!(true), "get carries chain_on: {g}");
+
+    let s = structured(&mut app, "mixer.set", json!({"track": 1, "control": "chain_on", "value": false}));
+    assert_eq!(s["row"]["chain_on"], json!(false), "ack carries the OBSERVED row");
+    assert!(!app.backend.engine.chain_enabled(1), "the v402 atomic really flipped");
+    assert!(app.backend.engine.chain_enabled(0), "other tracks untouched");
+    let g = structured(&mut app, "mixer.get", json!({"track": 1}));
+    assert_eq!(g["chain_on"], json!(false));
+    let l = structured(&mut app, "mixer.list", json!({}));
+    assert_eq!(l["tracks"][0]["chain_on"], json!(true));
+    assert_eq!(l["tracks"][1]["chain_on"], json!(false));
+
+    let proj = app.build_project("v403".into());
+    assert!(!proj.tracks[1].chain_on && proj.tracks[0].chain_on, "project save carries the flag");
+
+    let s = structured(&mut app, "mixer.set", json!({"track": 1, "control": "chain_on", "value": true}));
+    assert_eq!(s["row"]["chain_on"], json!(true));
+    assert!(app.backend.engine.chain_enabled(1));
+}
+
+/// Guards: a non-boolean value and a missing/out-of-range track are refused
+/// without touching the flag.
+#[test]
+fn v403_mcp_chain_on_guards() {
+    let mut app = headless_app("v403guard");
+    for bad in [json!(0), json!(1), json!("off"), json!(null)] {
+        let e = is_error(&mut app, "mixer.set", json!({"track": 0, "control": "chain_on", "value": bad}));
+        assert_eq!(e["error"], "invalid_params", "non-bool {bad} must be refused: {e}");
+    }
+    assert!(app.backend.engine.chain_enabled(0), "refusals never touch the flag");
+    let e = is_error(&mut app, "mixer.set", json!({"control": "chain_on", "value": false}));
+    assert_eq!(e["error"], "invalid_params", "needs a track: {e}");
+    let e = is_error(&mut app, "mixer.set", json!({"track": 999, "control": "chain_on", "value": false}));
+    assert_eq!(e["error"], "out_of_range", "{e}");
 }

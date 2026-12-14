@@ -163,6 +163,81 @@ const SEAM_XF_MAX_MS: f64 = 40.0;
 const SEAM_XF_MIN_SPAN: f64 = 64.0;
 const SEAM_XF_MIN_FRAMES: f64 = 16.0;
 
+/// v444 (card t_534717e9): the per-recording amplitude ENVELOPE. Each
+/// voice snapshots the asset's `SynthEnvV1` at note_on (`resolve_env`);
+/// an UNSET field takes the AUTO_* constant below (the `-default` card
+/// owns these values — they are the identity here, so a recording with
+/// no env_* set renders byte-identically to v442). Shape law, all times
+/// in OUTPUT samples, every ramp runs through `xf_weights(curve)`:
+///   attack  : level = hi(age / A)                    (0 -> 1)
+///   decay   : level = 1 - (1 - S) * hi((age-A) / D)  (1 -> S, then holds S)
+///   release : level = lvl_at_off * lo(rel_age / R)   (to 0, then voice off)
+///   tail    : the last R output samples before the tail-cut / buffer-end
+///             hard stop fade by lo(1 - rem / R) — release_ms ALSO sizes
+///             this ramp-out (AUTO_TAIL_MS when release is unset), so a
+///             sample that does not end at 0 no longer steps at its end.
+/// The envelope clock is per NOTE (`age` never resets at a loop wrap) and a
+/// looping voice has no tail ramp (it never reaches the end). A release_ms
+/// that is SET replaces the v183 exponential ramp; unset keeps it.
+const AUTO_ATTACK_MS: f64 = 0.0;
+const AUTO_DECAY_MS: f64 = 0.0;
+const AUTO_SUSTAIN: f64 = 1.0;
+const AUTO_TAIL_MS: f64 = 0.0;
+const AUTO_CURVE: u32 = 0;
+/// A decay toward sustain < 1 never shorter than this (a 0 ms decay is a
+/// step — the very click this series removes).
+const ENV_MIN_DECAY_MS: f64 = 1.0;
+
+/// Resolved per-voice envelope (output samples). `on` = false is the
+/// identity: the voice takes none of the envelope code paths.
+#[derive(Clone, Copy)]
+struct EnvR {
+    on: bool,
+    a: f64,
+    d: f64,
+    s: f64,
+    r_set: bool,
+    r: f64,
+    tail: f64,
+    curve: u32,
+}
+
+const ENV_OFF: EnvR = EnvR { on: false, a: 0.0, d: 0.0, s: 1.0, r_set: false, r: 0.0, tail: 0.0, curve: 0 };
+
+fn resolve_env(e: &SynthEnvV1, sr: f64) -> EnvR {
+    let ms = |bit: u32, v: f32, auto: f64| if e.mask & bit != 0 { v as f64 } else { auto };
+    let a = ms(1, e.attack_ms, AUTO_ATTACK_MS).max(0.0) * 0.001 * sr;
+    let mut d = ms(2, e.decay_ms, AUTO_DECAY_MS).max(0.0) * 0.001 * sr;
+    let s = if e.mask & 4 != 0 { (e.sustain as f64).clamp(0.0, 1.0) } else { AUTO_SUSTAIN };
+    if s < 1.0 {
+        d = d.max(ENV_MIN_DECAY_MS * 0.001 * sr);
+    }
+    let r_set = e.mask & 8 != 0;
+    let r = if r_set { (e.release_ms as f64).max(0.0) * 0.001 * sr } else { 0.0 };
+    let tail = if r_set { r } else { AUTO_TAIL_MS * 0.001 * sr };
+    let curve = if e.mask & 16 != 0 { e.curve } else { AUTO_CURVE };
+    let on = a > 0.0 || s < 1.0 || r_set || tail > 0.0;
+    if !on {
+        return ENV_OFF;
+    }
+    EnvR { on, a, d, s, r_set, r, tail, curve }
+}
+
+/// Held level (attack -> decay -> sustain) at `age` output samples.
+fn env_held(e: &EnvR, xf: &[XfNodeV1], age: f64) -> f64 {
+    if e.a > 0.0 && age < e.a {
+        return xf_weights(e.curve, xf, age / e.a).1;
+    }
+    if e.s < 1.0 {
+        let t = age - e.a;
+        if t >= e.d {
+            return e.s;
+        }
+        return 1.0 - (1.0 - e.s) * xf_weights(e.curve, xf, t / e.d).1;
+    }
+    1.0
+}
+
 /// One cached rack asset copy (identity = host pointer + length, so a
 /// re-recorded/trimmed sample under the SAME id is picked up, v0.10 rule).
 /// `lst`/`lend` are the v187 loop region in buffer frames (end EXCLUSIVE;
@@ -181,6 +256,10 @@ struct Buf {
     lxf: u32,
     ts: f64,
     te: f64,
+    /// v442: per-recording envelope record (SynthHostV1::load_env), polled
+    /// every sync like the region/trim; v444 snapshots it into each voice
+    /// at note_on (`resolve_env`).
+    env: SynthEnvV1,
     data: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -218,6 +297,14 @@ struct Voice {
     // from the cache + map mode at note_on like lst/lend.
     seam: f64,
     seam_curve: u32,
+    // v444: envelope snapshot + per-note clocks (output samples). `age`
+    // runs from note_on and is NEVER reset by the loop wrap; `lvl` is
+    // the held level, frozen at the note-off; `rel_age` counts the
+    // explicit release ramp (only when the env sets release_ms).
+    env: EnvR,
+    age: f64,
+    lvl: f64,
+    rel_age: f64,
     buf: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -290,6 +377,10 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
             te: 0.0,
             seam: 0.0,
             seam_curve: 0,
+            env: ENV_OFF,
+            age: 0.0,
+            lvl: 1.0,
+            rel_age: 0.0,
             buf: std::rc::Rc::new(std::vec::Vec::new()),
         }),
         next: 0,
@@ -427,8 +518,14 @@ fn sync_bufs(s: &mut Sampler) {
         // reason). Meaningless while the region is OFF — the voice only
         // consults it behind `lend > lst`, so 0 = linear is safe here.
         let lxf = if ls < le { (host.load_loop_xf)(id) } else { 0 };
+        // v442: envelope record, same every-sync rule; mask 0 = all auto.
+        let mut env = SynthEnvV1::default();
+        if (host.load_env)(id, &mut env) != 1 {
+            env = SynthEnvV1::default();
+        }
         if ptr == known.0 && info.len == known.1 {
             if let Some(b) = s.cache.get_mut(&id) {
+                b.env = env;
                 b.lst = ls;
                 b.lend = le;
                 b.lxf = lxf;
@@ -458,6 +555,7 @@ fn sync_bufs(s: &mut Sampler) {
                 lxf,
                 ts: tstart,
                 te: tend,
+                env,
                 data: std::rc::Rc::new(data),
             },
         );
@@ -566,8 +664,8 @@ fn xf_custom(xf: &[XfNodeV1], t: f64) -> Option<f64> {
 /// the channel `ch` (v183 release identity).
 fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, pid: u64) {
     let slot = s.slots[idx];
-    let (buf, lst, lend, ts, te, lxf, brate) = match s.cache.get(&slot.asset) {
-        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend, b.ts, b.te, b.lxf, b.rate),
+    let (buf, lst, lend, ts, te, lxf, brate, env) = match s.cache.get(&slot.asset) {
+        Some(b) if !b.data.is_empty() => (b.data.clone(), b.lst, b.lend, b.ts, b.te, b.lxf, b.rate, b.env),
         _ => return,
     };
     let mut vi = None;
@@ -630,6 +728,10 @@ fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, p
         0.0
     };
     v.seam_curve = lxf;
+    v.env = resolve_env(&env, s.sr);
+    v.age = 0.0;
+    v.lvl = 1.0;
+    v.rel_age = 0.0;
     v.buf = buf;
 }
 
@@ -905,8 +1007,35 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
                     smp = w_lo * smp + w_hi * head;
                 }
             }
-            acc += smp * v.vel * v.rel * (1.0 + 0.5 * v.press);
-            v.pos += v.rate * bend_ratio;
+            let mut g = v.vel * v.rel * (1.0 + 0.5 * v.press);
+            let adv = v.rate * bend_ratio;
+            if v.env.on {
+                // v444: held level (frozen at the note-off), explicit
+                // release ramp, and the tail ramp-out before the hard stop.
+                if !v.releasing {
+                    v.lvl = env_held(&v.env, xf_tbl, v.age);
+                }
+                g *= v.lvl;
+                if v.releasing && v.env.r_set {
+                    if v.rel_age >= v.env.r {
+                        v.on = false;
+                        v.releasing = false;
+                        continue;
+                    }
+                    g *= xf_weights(v.env.curve, xf_tbl, v.rel_age / v.env.r).0;
+                }
+                if v.env.tail > 0.0 && v.lend <= v.lst {
+                    let blen = buf.len() as f64 - 1.0;
+                    let end = if v.te > 0.0 && v.te < blen { v.te } else { blen };
+                    let rem = (end - v.pos) / adv.max(1e-9);
+                    if rem < v.env.tail {
+                        g *= xf_weights(v.env.curve, xf_tbl, 1.0 - rem / v.env.tail).0;
+                    }
+                }
+                v.age += 1.0;
+            }
+            acc += smp * g;
+            v.pos += adv;
             // v187: loop wrap. `lend` is the host-clamped exclusive
             // boundary (OFF voices keep lend == 0.0 and never enter —
             // the OFF render stays byte-identical). Subtracting the
@@ -921,7 +1050,9 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
                     v.pos -= step;
                 }
             }
-            if v.releasing {
+            if v.releasing && v.env.on && v.env.r_set {
+                v.rel_age += 1.0;
+            } else if v.releasing {
                 v.rel *= rel_step;
                 if v.rel < RELEASE_FLOOR {
                     v.on = false;

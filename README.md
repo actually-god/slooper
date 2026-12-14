@@ -76,7 +76,8 @@ and a Linux tarball.
 - **Mixer & routing** — per-track vol/gain/pan/solo, a **Route** popup that
   sends a track to MASTER, other tracks, several at once or nowhere, and a
   listen-only **SC** popup that keys effects and hosted plugins from other
-  tracks. The master channel has its own effect chain, peak/RMS/LUFS meters
+  tracks — for the whole chain, or scoped to one effect. The master
+  channel has its own effect chain, peak/RMS/LUFS meters
   and an inspectable spectrum (hold-click readout, peak hold); the mixer
   window flips between strip and column layouts on `F9`.
 - **Dock everything** — panels dock to any edge, float, or tab-group; named
@@ -137,6 +138,7 @@ troubleshooting: **[docs/INSTALL.md](docs/INSTALL.md)**.
 | [docs/INSTALL.md](docs/INSTALL.md) | install & audio-server setup, Linux + Windows |
 | [docs/USAGE.md](docs/USAGE.md) | walkthrough + reference: recording, piano roll, quantize, shortcuts, MIDI control, effect presets |
 | [docs/MCP.md](docs/MCP.md) | driving slooper from an AI agent over MCP — enable flow, token, bridge, tool reference |
+| [docs/SCRIPTING.md](docs/SCRIPTING.md) | deterministic `.slscript` automation files run with `slooper --run-script` — format, exit codes, recipes |
 | [docs/PLUGINS.md](docs/PLUGINS.md) | binary plugin hosting (VST2/VST3/CLAP): scan folders, editors, plugin patches; scripted-synth authoring |
 | [docs/EFFECT-SUITE.md](docs/EFFECT-SUITE.md) | the 23 bundled effects, and writing your own |
 | [docs/THEMING.md](docs/THEMING.md) | custom themes: writing a `<id>.theme.jsonc`, the token/surface reference, the bundled `minimal` theme |

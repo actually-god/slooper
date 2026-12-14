@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub use crate::synth_api::{
-    SynthAssetV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
+    SynthAssetV1, SynthEnvV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
     SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3,
 };
 
@@ -215,6 +215,86 @@ static HOST_TRIMS: RwLock<Option<Arc<Vec<HostTrim>>>> = RwLock::new(None);
 pub fn set_host_trims(trims: Arc<Vec<HostTrim>>) {
     if let Ok(mut t) = HOST_TRIMS.write() {
         *t = Some(trims);
+    }
+}
+
+/// v442 (card t_64880107): per-asset amplitude envelope (sampler
+/// declick series), published by the UI in the same push as
+/// [`HostLoop`]/[`HostTrim`] (same id-indexing rule). `None` = UNSET/auto.
+/// ALL interpretation and clamping lives in [`env_params`] (single
+/// authority, unit-tested); this carries the raw `SampleEdit::env_*`.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct HostEnv {
+    pub attack_ms: Option<f32>,
+    pub decay_ms: Option<f32>,
+    pub sustain: Option<f32>,
+    pub release_ms: Option<f32>,
+    pub curve: Option<u8>,
+}
+
+/// Largest env time the host hands out (ms) — a 5 s ramp is already far
+/// past any declick; the cap keeps a typo from muting a voice forever.
+pub const ENV_MAX_MS: f32 = 5000.0;
+
+static HOST_ENVS: RwLock<Option<Arc<Vec<HostEnv>>>> = RwLock::new(None);
+
+pub fn set_host_envs(envs: Arc<Vec<HostEnv>>) {
+    if let Ok(mut t) = HOST_ENVS.write() {
+        *t = Some(envs);
+    }
+}
+
+/// The clamped envelope record of asset `id`; `None` when the table has
+/// no entry or EVERY field is unset (all-auto = the script's own
+/// defaults). Clamp law: a non-finite value is UNSET (never NaN into a
+/// voice), a negative time folds to 0, times cap at [`ENV_MAX_MS`],
+/// sustain clamps into 0..=1, an unknown curve id folds to linear (0).
+pub fn env_params(id: u32) -> Option<SynthEnvV1> {
+    let h = {
+        let t = HOST_ENVS.read().ok()?;
+        t.as_ref().and_then(|v| v.get(id as usize)).copied()?
+    };
+    let time = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, ENV_MAX_MS));
+    let mut o = SynthEnvV1::default();
+    if let Some(v) = time(h.attack_ms) {
+        o.mask |= 1;
+        o.attack_ms = v;
+    }
+    if let Some(v) = time(h.decay_ms) {
+        o.mask |= 2;
+        o.decay_ms = v;
+    }
+    if let Some(v) = h.sustain.filter(|x| x.is_finite()) {
+        o.mask |= 4;
+        o.sustain = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = time(h.release_ms) {
+        o.mask |= 8;
+        o.release_ms = v;
+    }
+    if let Some(c) = h.curve {
+        o.mask |= 16;
+        o.curve = crate::xfcurve::XfCurve::from_id(c).id() as u32;
+    }
+    if o.mask == 0 {
+        None
+    } else {
+        Some(o)
+    }
+}
+
+/// Script-facing query ([`SynthHostV1::load_env`]): 1 + the clamped
+/// record, 0 = every field unset/unknown (`*out` untouched).
+extern "C" fn host_load_env(id: u32, out: *mut SynthEnvV1) -> u8 {
+    if out.is_null() {
+        return 0;
+    }
+    match env_params(id) {
+        Some(e) => {
+            unsafe { *out = e };
+            1
+        }
+        None => 0,
     }
 }
 
@@ -424,6 +504,7 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_trim: host_load_trim,
     load_xf: host_load_xf,
     load_loop_xf: host_load_loop_xf,
+    load_env: host_load_env,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -5325,6 +5406,324 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         );
     }
 
+
+    // ===================== v442 pins (sampler env model, card t_64880107) =====================
+
+    fn v442_env_query(id: u32) -> Option<SynthEnvV1> {
+        let mut o = SynthEnvV1 { mask: 0xDEAD, curve: 77, attack_ms: -9.0, decay_ms: -9.0, sustain: -9.0, release_ms: -9.0 };
+        if (HOST.load_env)(id, &mut o) == 1 {
+            Some(o)
+        } else {
+            assert_eq!(o.mask, 0xDEAD, "answer 0 must leave *out untouched");
+            None
+        }
+    }
+
+    #[test]
+    fn v442_host_env_clamps_and_unset_is_representable() {
+        set_host_envs(Arc::new(vec![]));
+        assert_eq!(v442_env_query(0), None, "missing table entry = all auto");
+        set_host_envs(Arc::new(vec![HostEnv::default()]));
+        assert_eq!(v442_env_query(0), None, "all-None entry = all auto");
+        assert_eq!(v442_env_query(5), None, "unknown id = all auto");
+        assert_eq!((HOST.load_env)(0, std::ptr::null_mut()), 0, "null out is safe");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(2.0),
+            decay_ms: None,
+            sustain: Some(0.5),
+            release_ms: Some(30.0),
+            curve: Some(2),
+        }]));
+        let e = v442_env_query(0).expect("set fields answer 1");
+        assert_eq!(e.mask, 1 | 4 | 8 | 16, "mask names exactly the SET fields");
+        assert_eq!((e.attack_ms, e.sustain, e.release_ms, e.curve), (2.0, 0.5, 30.0, 2));
+        assert_eq!(e.decay_ms, 0.0, "unset slot is zero");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(-5.0),
+            decay_ms: Some(1.0e9),
+            sustain: Some(7.0),
+            release_ms: Some(0.0),
+            curve: Some(200),
+        }]));
+        let e = v442_env_query(0).unwrap();
+        assert_eq!((e.attack_ms, e.decay_ms, e.sustain, e.release_ms), (0.0, ENV_MAX_MS, 1.0, 0.0));
+        assert_eq!(e.curve, 0, "unknown curve id folds to linear");
+        set_host_envs(Arc::new(vec![HostEnv { sustain: Some(-3.0), curve: Some(255), ..Default::default() }]));
+        let e = v442_env_query(0).unwrap();
+        assert_eq!((e.sustain, e.curve), (0.0, 255), "negative sustain -> 0; custom id kept");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(f32::NAN),
+            decay_ms: Some(f32::INFINITY),
+            sustain: Some(f32::NEG_INFINITY),
+            release_ms: Some(4.0),
+            curve: None,
+        }]));
+        let e = v442_env_query(0).unwrap();
+        assert_eq!(e.mask, 8, "only the finite field survives");
+        assert!(e.attack_ms == 0.0 && e.decay_ms == 0.0 && e.sustain == 0.0);
+        set_host_envs(Arc::new(vec![HostEnv { attack_ms: Some(f32::NAN), ..Default::default() }]));
+        assert_eq!(v442_env_query(0), None, "all-non-finite = all auto");
+        set_host_envs(Arc::new(vec![]));
+    }
+
+    // v444 (card t_534717e9) RETARGET of the v442 pin: v442 proved the env
+    // table was inert while no voice read it. The engine now honours it, so
+    // the contract splits in two - an all-unset entry is still byte-identical
+    // (the identity law), a SET entry must change the render (non-vacuity;
+    // the shape pins are the v444_ family below).
+    #[test]
+    fn v442_sampler_render_byte_identical_with_env_table() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v190_ramp(4801)]), 48_000);
+        set_host_trims(Arc::new(vec![]));
+        set_host_envs(Arc::new(vec![]));
+        let base = v190_render_held(&reg);
+        v190_assert_baseline(&base);
+        set_host_envs(Arc::new(vec![HostEnv::default()]));
+        let unset = v190_render_held(&reg);
+        assert_eq!(unset, base, "an all-unset env entry must not change the sampler output");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(5.0),
+            decay_ms: Some(10.0),
+            sustain: Some(0.3),
+            release_ms: Some(40.0),
+            curve: Some(1),
+        }]));
+        assert!(v442_env_query(0).is_some(), "non-vacuity: the table answers");
+        let with = v190_render_held(&reg);
+        set_host_envs(Arc::new(vec![]));
+        assert_ne!(with, base, "v444: a set envelope must now shape the sampler output");
+    }
+
+    #[test]
+    fn v442_api_contract_load_env_documented() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let api = std::fs::read_to_string(root.join("synths").join("synth_api.rs")).unwrap();
+        let script = std::fs::read_to_string(root.join("synths").join("sampler.rs")).unwrap();
+        assert!(
+            api.contains("pub load_env: extern \"C\" fn(id: u32, out: *mut SynthEnvV1) -> u8"),
+            "synth_api.rs lost the load_env field declaration"
+        );
+        assert!(api.contains("pub struct SynthEnvV1"), "SynthEnvV1 record missing");
+        assert!(
+            script.contains("(host.load_env)(id, &mut env)"),
+            "the bundled sampler no longer polls load_env"
+        );
+    }
+
+    // ===================== v444 pins (sampler env engine, card t_534717e9) =====================
+    // Rig: ONE slot (root 60, vel 127), note 60 @127, gain param 1.0 =>
+    // voice rate exactly 1.0 and output = buffer value x envelope level.
+
+    fn v444_render(reg: &Registry, buf: Arc<[f32]>, env: Option<HostEnv>, off: u64, n: usize) -> Vec<f32> {
+        set_host_assets(Arc::new(vec![buf]), 48_000);
+        set_host_envs(Arc::new(env.into_iter().collect()));
+        let inst = v51_sampler(reg);
+        inst.set_map(&[(0, 60, 127)], 0);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (off, 0, 0, 60, 0)];
+        let mut out = vec![0f32; n];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, n, &mut out);
+        set_host_envs(Arc::new(vec![]));
+        out
+    }
+
+    fn v444_ones(len: usize) -> Arc<[f32]> {
+        vec![1.0f32; len].into()
+    }
+
+    /// A DC-offset buffer: starts AND ends at 0.5 (never at 0).
+    fn v444_dc(len: usize) -> Arc<[f32]> {
+        vec![0.5f32; len].into()
+    }
+
+    fn v444_max_step(x: &[f32]) -> f32 {
+        let mut prev = 0.0f32;
+        let mut m = 0.0f32;
+        for &v in x {
+            m = m.max((v - prev).abs());
+            prev = v;
+        }
+        m
+    }
+
+    fn v444_near(x: f32, want: f32, tol: f32, what: &str) {
+        assert!((x - want).abs() <= tol, "{what}: got {x}, want {want} +- {tol}");
+    }
+
+    #[test]
+    fn v444_repro_dc_buffer_clicks_without_env_and_is_smooth_with_it() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // Pre-change behaviour (no env set): a DC buffer steps 0 -> 0.5 at
+        // the note start AND 0.5 -> 0 at the buffer end.
+        let raw = v444_render(&reg, v444_dc(4801), None, 40_000, 8_000);
+        assert!(raw[0] > 0.2, "repro: the first sample steps from silence: {}", raw[0]);
+        let last = raw.iter().rposition(|&v| v != 0.0).unwrap();
+        assert!(raw[last] > 0.2 && raw[last + 1] == 0.0, "repro: the buffer-end hard stop steps from {}", raw[last]);
+        assert!(v444_max_step(&raw) > 0.2, "repro: max adjacent step > 0.2 pre-change");
+        // Stated threshold after: max adjacent step < 0.02 (a 2 ms attack of
+        // a 0.5 buffer is <= 0.0053/sample linear) at start, buffer end.
+        let env = HostEnv { attack_ms: Some(2.0), release_ms: Some(3.0), ..Default::default() };
+        let held = v444_render(&reg, v444_dc(4801), Some(env), 40_000, 8_000);
+        let m = v444_max_step(&held);
+        assert!(m < 0.02, "start + buffer-end max step {m} must be < 0.02");
+        assert!(held[0].abs() < 0.02, "note starts from ~0: {}", held[0]);
+        let lastn = held.iter().rposition(|&v| v != 0.0).unwrap();
+        assert!(held[lastn].abs() < 0.02, "buffer end fades to ~0: {}", held[lastn]);
+        // Note-off mid-buffer (release ramp) and the tail-cut path.
+        let off = v444_render(&reg, v444_dc(4801), Some(env), 2_000, 8_000);
+        assert!(v444_max_step(&off) < 0.02, "note-off max step {}", v444_max_step(&off));
+        let t = HostTrim { attack_ms: 0.0, tail_ms: 20.0 };
+        set_host_trims(Arc::new(vec![t]));
+        let cut = v444_render(&reg, v444_dc(4801), Some(env), 40_000, 8_000);
+        set_host_trims(Arc::new(vec![]));
+        assert!(v444_max_step(&cut) < 0.02, "tail-cut max step {}", v444_max_step(&cut));
+        let lastc = cut.iter().rposition(|&v| v != 0.0).unwrap();
+        assert!(lastc < lastn, "non-vacuity: the tail cut ends earlier ({lastc} < {lastn})");
+    }
+
+    #[test]
+    fn v444_attack_shape_linear_and_curve() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // 10 ms attack = 480 frames, linear: level k/480.
+        let x = v444_render(&reg, v444_ones(4801), Some(HostEnv { attack_ms: Some(10.0), ..Default::default() }), 40_000, 4_000);
+        v444_near(x[0], 0.0, 1e-6, "linear attack @0");
+        v444_near(x[120], 0.25, 1e-4, "linear attack @120");
+        v444_near(x[240], 0.5, 1e-4, "linear attack @240");
+        v444_near(x[479], 479.0 / 480.0, 1e-4, "linear attack @479");
+        v444_near(x[480], 1.0, 1e-6, "attack done @480");
+        v444_near(x[3000], 1.0, 1e-6, "held at 1.0");
+        // Sine (id 1): the rising arm is sin(pi/2 t).
+        let y = v444_render(&reg, v444_ones(4801), Some(HostEnv { attack_ms: Some(10.0), curve: Some(1), ..Default::default() }), 40_000, 4_000);
+        v444_near(y[240], (std::f32::consts::FRAC_PI_4).sin(), 1e-3, "sine attack @240");
+        v444_near(y[480], 1.0, 1e-6, "sine attack done");
+        assert!((y[240] - x[240]).abs() > 0.1, "non-vacuity: the curve id changes the shape");
+    }
+
+    #[test]
+    fn v444_decay_to_sustain_shape() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // No attack, decay 10 ms (480) to sustain 0.4, linear.
+        let env = HostEnv { decay_ms: Some(10.0), sustain: Some(0.4), ..Default::default() };
+        let x = v444_render(&reg, v444_ones(4801), Some(env), 40_000, 4_000);
+        v444_near(x[0], 1.0, 1e-6, "decay starts at 1");
+        v444_near(x[240], 0.7, 1e-4, "decay midpoint");
+        v444_near(x[480], 0.4, 1e-4, "decay lands on sustain");
+        v444_near(x[3000], 0.4, 1e-6, "sustain holds while the key is down");
+        // Attack THEN decay: 5 ms attack (240) then the 480-frame decay.
+        let env = HostEnv { attack_ms: Some(5.0), decay_ms: Some(10.0), sustain: Some(0.4), ..Default::default() };
+        let y = v444_render(&reg, v444_ones(4801), Some(env), 40_000, 4_000);
+        v444_near(y[120], 0.5, 1e-4, "attack half");
+        v444_near(y[240], 1.0, 1e-4, "attack peak");
+        v444_near(y[240 + 240], 0.7, 1e-4, "decay midpoint after the attack");
+        v444_near(y[240 + 480 + 100], 0.4, 1e-6, "sustain after attack+decay");
+    }
+
+    #[test]
+    fn v444_release_ramp_runs_from_the_held_level() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // Release 20 ms (960) linear, off at 3000 from sustain 1.0.
+        let env = HostEnv { release_ms: Some(20.0), ..Default::default() };
+        let x = v444_render(&reg, v444_ones(9_000), Some(env), 3_000, 6_000);
+        v444_near(x[2_999], 1.0, 1e-6, "held until the off");
+        v444_near(x[3_000 + 480], 0.5, 2e-3, "release midpoint");
+        v444_near(x[3_000 + 960 + 50], 0.0, 1e-6, "voice off after the ramp");
+        // Off mid-decay: the ramp starts from the FROZEN level (0.7), not 1.
+        let env = HostEnv { decay_ms: Some(10.0), sustain: Some(0.4), release_ms: Some(20.0), ..Default::default() };
+        let y = v444_render(&reg, v444_ones(9_000), Some(env), 240, 3_000);
+        v444_near(y[240], 0.7, 2e-3, "release starts at the frozen decay level");
+        v444_near(y[240 + 480], 0.35, 3e-3, "release midpoint from the frozen level");
+        v444_near(y[240 + 960 + 50], 0.0, 1e-6, "silent after");
+    }
+
+    #[test]
+    fn v444_tail_ramp_out_before_buffer_end_and_tail_cut() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // release 10 ms (480) doubles as the tail ramp. Buffer 4801 frames:
+        // the hard stop is frame 4800 (interpolation-pair bound).
+        let env = HostEnv { release_ms: Some(10.0), ..Default::default() };
+        let x = v444_render(&reg, v444_ones(4801), Some(env), 40_000, 6_000);
+        v444_near(x[4_000], 1.0, 1e-6, "full level before the ramp-out");
+        v444_near(x[4_800 - 480], 1.0, 1e-4, "ramp-out starts 480 frames before the end");
+        v444_near(x[4_800 - 240], 0.5, 3e-3, "ramp-out midpoint");
+        assert!(x[4_799] < 0.01, "last sound is ~0: {}", x[4_799]);
+        assert_eq!(x[4_800], 0.0, "silent after the stop");
+        // Tail cut (trim tail 20 ms): the ramp-out lands on the cut frame.
+        set_host_trims(Arc::new(vec![HostTrim { attack_ms: 0.0, tail_ms: 20.0 }]));
+        let c = v444_render(&reg, v444_ones(4801), Some(env), 40_000, 6_000);
+        set_host_trims(Arc::new(vec![]));
+        let last = c.iter().rposition(|&v| v != 0.0).unwrap();
+        assert!(last < 4_000, "non-vacuity: the cut ends the voice early ({last})");
+        assert!(c[last] < 0.01, "ramp ends ~0 at the cut: {}", c[last]);
+        v444_near(c[last - 240], 0.5, 4e-3, "cut ramp midpoint");
+    }
+
+    #[test]
+    fn v444_unset_fields_keep_v183_release_and_one_shot_identity() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        v183_tones();
+        let inst = v51_sampler(&reg);
+        inst.set_map(&[(0, 60, 127)], 0);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 110u8), (9_600, 0, 0, 60, 0)];
+        set_host_envs(Arc::new(vec![]));
+        let base = v183_render(&inst, &mut ev, 30_000);
+        // Only the ATTACK set: past the 5 ms ramp the output is bit-identical
+        // to the untouched render, release (exponential v183) included.
+        set_host_envs(Arc::new(vec![HostEnv { attack_ms: Some(5.0), ..Default::default() }]));
+        let inst2 = v51_sampler(&reg);
+        inst2.set_map(&[(0, 60, 127)], 0);
+        let mut ev2 = vec![(0u64, 3u8, 0u8, 60u8, 110u8), (9_600, 0, 0, 60, 0)];
+        let with = v183_render(&inst2, &mut ev2, 30_000);
+        set_host_envs(Arc::new(vec![]));
+        assert_ne!(with[..240], base[..240], "non-vacuity: the attack changed the start");
+        assert_eq!(with[240..], base[240..], "unset release/decay/sustain must stay byte-identical");
+    }
+
+    #[test]
+    fn v444_envelope_is_per_note_never_retriggered_at_the_loop_seam() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // Loop 10..30 ms of a constant-1.0 buffer: ~25 wraps in 24 000
+        // frames. Attack 10 ms + release 20 ms (the release doubles as the
+        // tail ramp, which a looping voice must NOT take).
+        v195_loop(true, 10.0, 30.0, 0);
+        let env = HostEnv { attack_ms: Some(10.0), release_ms: Some(20.0), ..Default::default() };
+        let x = v444_render(&reg, v444_ones(4801), Some(env), 20_000, 24_000);
+        v195_loop(true, 10.0, 30.0, 0);
+        let nolp = {
+            set_host_loops(Arc::new(vec![]));
+            v444_render(&reg, v444_ones(4801), Some(env), 20_000, 24_000)
+        };
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(nolp[10_000], 0.0, "non-vacuity: without the loop the one-shot is over");
+        for (k, &v) in x.iter().enumerate().take(20_000).skip(480) {
+            assert!(v > 0.999, "level must stay 1.0 across every seam (re-trigger dips) @{k}: {v}");
+        }
+        v444_near(x[20_000 + 480], 0.5, 3e-3, "release ramp still runs on the looping voice");
+        v444_near(x[20_000 + 960 + 100], 0.0, 1e-6, "and ends it");
+    }
 
     // ---- v188 (SAMP-XF-1): curve-driven crossfade engine pins -------
     //

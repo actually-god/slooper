@@ -8,6 +8,46 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **On Windows, the Routing Graph window now lists every device Windows reports.** Playback and capture endpoints (with channel counts) and MIDI inputs and outputs are listed in four groups, with "none reported" for an empty group. Wires between devices cannot be observed under WASAPI, so none are drawn, and the window says so. The list is read only while the window is open.
+
+### Changed
+
+- **New clips follow the project's tempo-follow default.** Recorded takes,
+  dropped files, drum steps and automation clips now start in the project's
+  default mode (preserve time or preserve rhythm) instead of always preserve
+  time. Copies and duplicates keep the mode of the clip they came from. With
+  the default left on preserve time, nothing changes.
+
+### Fixed
+
+- **Non-12 EDO chords on VST2 / plain-MIDI plugins now sound every note in
+  tune.** The EDO retune rides the channel pitch bend, which every note of a
+  chord on one channel shared, so only the last note was exactly in tune.
+  Notes whose retune differs now go onto their own MIDI channel with their
+  own bend (MPE style); the note-off and any bend lane follow them. Single
+  notes, mono lines and 12-EDO are unchanged, and an in-tune note after a
+  bent one no longer inherits the old bend. A plugin that ignores MIDI
+  channels plays the exact chord; one that routes by channel plays the
+  rotated notes on other parts.
+
+### Added
+
+- **The Routing Graph window now draws every audio device and client on the server.** USB interfaces, system sinks and sources, MIDI bridges and apps appear as labelled nodes with their ports, in a dashed-outline group to the right of the slooper instances; a long list scrolls. MIDI ports follow the "MIDI wires" box. The empty and WASAPI messages are unchanged.
+- **Five example automation scripts in `examples/scripts/`.** Mixer levels,
+  song sections (bar positions), clip split/move/trim, an automation lane and
+  per-track stem export, each a small `.slscript` with a header saying what it
+  does, which `--var` inputs it takes and why it is deterministic. A test runs
+  every file in the folder against a headless app and fails if one names a tool
+  that does not exist.
+- **`slooper --run-script <file|->` runs an automation script against the running app.**
+  Start slooper with MCP ticked on in Settings > AUTOMATION, then run
+  `slooper --run-script my.slscript` from a terminal (or pipe a script in with
+  `-`). It prints a JSON-lines log and exits `0` on success, or `1`-`6` for a
+  failed call, an invalid script, no running app, the read-only latch, a
+  transport problem, or a failed check. Options: `--var name=value`,
+  `--max-mode read|write|destructive`, `--log full|calls|none`, `--out <file>`
+  (also writes the exit code to `<file>.exit`, handy on Windows), and
+  `--dry-run [--live]` to preview the plan without changing anything.
 - **Custom snap fractions in the piano roll and the automation manager.**
   The roll's snap dropdown and the automation manager's snap dropdown now
   list the same saved `1/N` fractions as the grid header, with the same
@@ -47,6 +87,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Chords at a non-12-EDO tuning now play every note in tune on hosted VST3
+  plugins that support per-note tuning.** Before, every note of a chord shared
+  one pitch-bend value, so only one note could land on its exact pitch. A VST3
+  plugin that advertises the Tuning note expression and actually responds to it
+  (slooper checks by ear at load) now gets each note as its own voice with its own
+  tuning. Other plugins keep the bend path, and 12-EDO output is unchanged.
 - **The master spectrum keeps up under load and no longer freezes.** The display
   refreshes on the audio clock: each paint tier's worth of new audio triggers one
   refresh, and a late frame catches up in a single step instead of dribbling a
