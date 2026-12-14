@@ -166,6 +166,30 @@ pub struct SampleEdit {
     /// dangling ⇒ linear. Persisted now so the selection survives.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub loop_xf_name: String,
+    /// v442 (card t_64880107, sampler envelope series): per-recording
+    /// amplitude envelope of a sampler VOICE (declick). `None` = UNSET /
+    /// AUTO — the engine/default cards substitute the shipped value; a
+    /// set value is an explicit user choice. NAMING: `attack_offset_ms`
+    /// above SKIPS leading audio; these are amplitude-shape fields, hence
+    /// the `env_` prefix. Runtime fields like the loop/trim set: `render`
+    /// never reads them, the host clamps everything (`synth::env_params`)
+    /// and serves them via `SynthHostV1::load_env`. Attack ramp length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_attack_ms: Option<f32>,
+    /// v442: decay time from the attack peak down to `env_sustain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_decay_ms: Option<f32>,
+    /// v442: sustain level 0..=1 (1 = no decay stage audible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_sustain: Option<f32>,
+    /// v442: release ramp length on note-off / tail cut / buffer end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_release_ms: Option<f32>,
+    /// v442: shape id of the env ramps — the `XfCurve` id space (0 linear,
+    /// 1 sine, 2 cosine, 3 exp in, 4 exp out, 5 log, 255 custom), reused,
+    /// NOT a new enum. Unknown ids fold to linear in the host clamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_curve: Option<u8>,
 }
 
 /// v195 § 7 verbatim: the seam default is `sine` (id 1, equal-power) —
@@ -195,6 +219,11 @@ impl Default for SampleEdit {
             tail_cut_ms: 0.0,
             loop_xf_curve: default_loop_xf(),
             loop_xf_name: String::new(),
+            env_attack_ms: None,
+            env_decay_ms: None,
+            env_sustain: None,
+            env_release_ms: None,
+            env_curve: None,
         }
     }
 }
@@ -969,6 +998,80 @@ mod tests {
         let base = SampleEdit { reverse: true, fade_in_ms: 5.0, ..Default::default() };
         let both = SampleEdit { reverse: true, fade_in_ms: 5.0, attack_offset_ms: 8.0, tail_cut_ms: 4.0, ..Default::default() };
         assert_eq!(render(&s, 48000, &both), render(&s, 48000, &base), "trim fields perturbed render");
+    }
+
+    // ===================== v442 acceptance pins (sampler env model) =====================
+
+    #[test]
+    fn v442_env_fields_default_unset_and_old_json_loads() {
+        let d = SampleEdit::default();
+        assert!(
+            d.env_attack_ms.is_none()
+                && d.env_decay_ms.is_none()
+                && d.env_sustain.is_none()
+                && d.env_release_ms.is_none()
+                && d.env_curve.is_none(),
+            "default = every env field UNSET/auto"
+        );
+        // A pre-v442 project (carries even v195 loop fields) loads clean.
+        let old = r#"{"reverse":false,"pingpong":false,"pitch_cents":0.0,
+            "bend_start_cents":0.0,"bend_end_cents":0.0,"stretch":1.0,
+            "preserve_pitch":true,"fade_in_ms":0.0,"fade_in":"Sin",
+            "fade_out_ms":0.0,"fade_out":"Sin","loop_on":true,"tail_cut_ms":4.0}"#;
+        let e: SampleEdit = serde_json::from_str(old).expect("old JSON must load");
+        assert!(e.loop_on && e.tail_cut_ms == 4.0, "old fields kept");
+        assert_eq!(e.env_attack_ms, None);
+        assert_eq!(e.env_curve, None);
+        assert!(!e.is_identity(), "loop edit stays non-identity");
+        // Explicit null also reads as unset.
+        let e2: SampleEdit = serde_json::from_str(
+            &old.replace("\"loop_on\":true", "\"loop_on\":true,\"env_sustain\":null"),
+        )
+        .unwrap();
+        assert_eq!(e2.env_sustain, None);
+    }
+
+    #[test]
+    fn v442_env_fields_serde_round_trip_and_unset_not_serialized() {
+        let d = serde_json::to_string(&SampleEdit::default()).unwrap();
+        assert!(!d.contains("env_"), "unset env fields must not serialize: {d}");
+        let e = SampleEdit {
+            env_attack_ms: Some(1.5),
+            env_decay_ms: Some(20.0),
+            env_sustain: Some(0.75),
+            env_release_ms: Some(8.25),
+            env_curve: Some(1),
+            ..Default::default()
+        };
+        assert!(!e.is_identity(), "an env-only edit is NOT identity (must persist)");
+        let j = serde_json::to_string(&e).unwrap();
+        for needle in ["\"env_attack_ms\":1.5", "\"env_decay_ms\":20.0", "\"env_sustain\":0.75", "\"env_release_ms\":8.25", "\"env_curve\":1"] {
+            assert!(j.contains(needle), "missing {needle} in {j}");
+        }
+        let back: SampleEdit = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, e, "round trip");
+        // A partially set record keeps unset fields unset.
+        let part = SampleEdit { env_release_ms: Some(3.0), ..Default::default() };
+        let back: SampleEdit = serde_json::from_str(&serde_json::to_string(&part).unwrap()).unwrap();
+        assert_eq!(back, part);
+        assert_eq!(back.env_attack_ms, None);
+    }
+
+    #[test]
+    fn v442_render_ignores_env_fields() {
+        let s: Vec<f32> = (0..640).map(|i| (i as f32 * 0.13).sin()).collect();
+        let env = SampleEdit {
+            env_attack_ms: Some(5.0),
+            env_decay_ms: Some(9.0),
+            env_sustain: Some(0.5),
+            env_release_ms: Some(7.0),
+            env_curve: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(render(&s, 48000, &env), s, "env-only edit must render untouched");
+        let base = SampleEdit { reverse: true, fade_in_ms: 5.0, ..Default::default() };
+        let both = SampleEdit { env_attack_ms: Some(5.0), env_curve: Some(4), ..base.clone() };
+        assert_eq!(render(&s, 48000, &both), render(&s, 48000, &base), "env fields perturbed render");
     }
 
     // ===================== v195 acceptance pins (SAMP-LP-3) =====================
