@@ -8,7 +8,7 @@ key map, drum kits, MIDI patterns, the transport (play / stop / seek / tempo)
 and project save / load, plus live backend health (xruns / DSP load). It is
 off by default — no socket is opened until you tick it in Settings.
 
-The registry today exposes **72 tools**; every one is documented below,
+The registry today exposes **73 tools**; every one is documented below,
 generated from the live registry itself.
 
 ## Enable it
@@ -162,6 +162,11 @@ No arguments.
 | --- | --- | --- | --- |
 | `name` | string | yes | setting name from settings.list |
 | `value` | any JSON | yes | new value; JSON type must match the field's json_type |
+
+#### `settings.reload_themes`
+*write.* Rescan the themes folder (the 'reload themes' palette command's own seam) so a theme file written after boot becomes a valid `ui_theme` choice, and return the diagnostics: found / valid / rejected counts, the first rejection's error (null when none), the status-line echo, the live `choices`, and per_entry rows {id, name, file, valid, diags[{severity, line, col, msg, rendered}]} — a rejected theme's reason is fetched here, a valid theme's warnings too. Never changes `ui_theme`.
+
+No arguments.
 
 ### windows.* — subwindow arrangement
 
