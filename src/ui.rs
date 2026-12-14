@@ -117128,7 +117128,7 @@ mod tests {
     }
 
     /// v397 helper: the spectrum painter's full output for a fixed two-tone
-    /// + hiss signal (a quieter second block so held peaks sit ABOVE the
+    /// signal with hiss (a quieter second block so held peaks sit ABOVE the
     /// live bars and the caps paint), shapes kept in order.
     fn v397_spectrum_out(line_mode: bool, rect: egui::Rect) -> egui::FullOutput {
         use crate::meter::{MasterMeter, FFT_WINDOW};
