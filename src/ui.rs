@@ -44973,9 +44973,9 @@ fn chain_row_ident(ui: &egui::Ui, resp: &egui::Response, row: &ChainRow, label: 
 }
 
 /// v387 (card t_b470fb82, law 6): the ONE "this chain row can HEAR a
-/// sidechain key" predicate — the chain window's per-slot SC button and
-/// the cable-drag chooser's per-effect list both read it, so a deaf slot
-/// is never advertised by either (v80 honesty doctrine: scripted slots
+/// sidechain key" predicate — the mixer strip's per-effect SC scope
+/// (v436) and the cable-drag chooser's per-effect list read it, so a
+/// deaf slot is never advertised (v80 honesty doctrine: scripted slots
 /// with the ABI-v2 sidechain flag, and hosted plugins whose open entry
 /// exposes an SC input bus — v435 `StageEntry::has_sc_bus`).
 fn fx_row_sc_capable(app: &App, row: &ChainRow) -> bool {
