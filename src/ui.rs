@@ -14191,7 +14191,7 @@ impl App {
         }
     }
 
-    /// v29 R5 / v30 R1: the drum machine window (toolbar "Drums") = the
+    /// v29 R5 / v30 R1: the drum machine window (Windows ▸ drum machine) = the
     /// PATTERN BUILDER. Pad sounds, velocities and mutes live in the
     /// TARGET track's drum kit (its SYNTHS window), so every synth can
     /// carry a different patch. This window owns: the target track, the
@@ -29258,11 +29258,11 @@ impl App {
 
 /// v182 (TS-026): the top-bar geometry homes, measured off the real painter
 /// (probe): the FULL row (title · strip · PLAY · REC GROUP · position ·
-/// METRO · bpm/beat ‖ Export Meter Drums Windows Load Save as Save) needs
+/// METRO · bpm/beat ‖ Export Windows Load Save as Save) needs
 /// ≈1350 px while the window floor is 780 px (`with_min_inner_size`). Below
 /// `TOPBAR_FOLD_AVAIL` the grid zone (REC GROUP / position / bpm / beat)
 /// folds into the More… popup; below `TOPBAR_COMPACT_AVAIL` the view
-/// buttons (Export / Meter / Drums) fold into it too — nothing is ever
+/// button (Export) folds into it too — nothing is ever
 /// clipped or overlapped (v30/v44 horizontal-clip trap, v18 title-push).
 /// The status field takes the leftover width; `TOPBAR_TAIL_*` are the
 /// reserved widths of everything that follows it in the row (fold tier /
@@ -29678,9 +29678,18 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                             // window (plugin params, FX editor, chain, synth,
                             // roll, automation, …) shows here with a live tick,
                             // so a window that wandered off is findable by name.
-                            if win_count(app) > 4 {
+                            // v450 (card t_bee6c863): MASTER OUT / DRUM MACHINE already
+                            // own the static "master out" / "drum machine" checkboxes
+                            // above (same show_master / show_drums fields) — the roster
+                            // skips them so each window has ONE row in this popup.
+                            let roster: Vec<usize> = (4..win_count(app))
+                                .filter(|&i| {
+                                    !matches!(app.dyn_wins[i - 4].kind, DynKind::Drums | DynKind::Master)
+                                })
+                                .collect();
+                            if !roster.is_empty() {
                                 ui.separator();
-                                for i in 4..win_count(app) {
+                                for i in roster {
                                     let mut v = win_visible(app, i);
                                     let t = win_title(app, i);
                                     let cb = ui.checkbox(&mut v, t).on_hover_text(
@@ -29806,7 +29815,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                             "folded controls: grid tempo / beats / REC group / LOOP REC / COUNT-IN{} \
                              \u{b7} widen the window to show them inline",
                             if compact {
-                                ", Export / master out / drum machine"
+                                ", Export"
                             } else {
                                 ""
                             }
@@ -29946,9 +29955,12 @@ fn file_buttons(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-/// v182 (TS-026): the top bar's view-window buttons — Export / master out /
-/// drum machine — rendered from ONE seam at either the inline right cluster
-/// or inside the More… popup (never a second copy of the widgets).
+/// v182 (TS-026): the top bar's view-window button — Export — rendered from
+/// ONE seam at either the inline right cluster or inside the More… popup
+/// (never a second copy of the widget). v450 (card t_bee6c863): the Meter and
+/// Drums buttons that used to sit beside it are RETIRED — each toggled
+/// `show_master` / `show_drums`, the exact fields the Windows popup's
+/// "master out" / "drum machine" checkboxes (same top bar) already drive.
 fn view_buttons(ui: &mut egui::Ui, app: &mut App) {
     if ui
         .button("Export")
@@ -29956,28 +29968,6 @@ fn view_buttons(ui: &mut egui::Ui, app: &mut App) {
         .clicked()
     {
         app.show_export = true;
-    }
-    if ui
-        .button("Meter")
-        .on_hover_text(
-            "MASTER OUT panel: stereo meters + live LUFS \
-             (momentary/short-term/integrated + LRA) + spectrum \
-             viewer for the master output. Docks next to the mixer.",
-        )
-        .clicked()
-    {
-        app.show_master = !app.show_master;
-    }
-    if ui
-        .button("Drums")
-        .on_hover_text(
-            "Drum machine / pattern builder: pads = \
-             impulse sounds, grid = velocity per step. Commit \
-             stamps the pattern into the arrangement.",
-        )
-        .clicked()
-    {
-        app.show_drums = !app.show_drums;
     }
 }
 
@@ -37831,7 +37821,7 @@ fn bezier_curve(
 // v44 R4: the mixer's embedded master strip was REMOVED from here — it
 // duplicated the MASTER OUT window (both carried master volume + a meter,
 // and the mixer copy could not hold the loudness readouts anyway). MASTER
-// OUT (top-bar "Meter", Windows ▸ master out) is now the one master
+// OUT (Windows ▸ master out; v450 retired the top-bar "Meter" twin) is now the one master
 // section; it docks beside the mixer out of the box.
 
 // ---- v68 (S4): full-page mix page — FL's Mixing tab -----------------
@@ -67489,7 +67479,7 @@ mod tests {
         assert_eq!(app.arr.tracks[1].lanes[2].clips.len(), 1);
     }
 
-    /// v29 R5: the toolbar opens the window; grid edits persist through
+    /// v29 R5: the Windows menu opens the window; grid edits persist through
     /// the session config AND the project file.
     #[test]
     fn v29_drum_window_paints_and_persists() {
@@ -67497,10 +67487,15 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         frame(&mut app, &ctx, vec![]);
-        let d = galley_centers(&mut app, &ctx, "Drums", true);
-        assert!(!d.is_empty(), "toolbar has the Drums button");
-        click_pt(&mut app, &ctx, d[0]);
+        // v450 (card t_bee6c863): the top-bar "Drums" button is retired —
+        // the Windows popup's "drum machine" checkbox is the opener.
+        let w = label_center(&mut app, &ctx, "Windows").expect("Windows button");
+        click_pt(&mut app, &ctx, w);
+        frame(&mut app, &ctx, vec![]);
+        let d = label_center(&mut app, &ctx, "drum machine").expect("Windows menu drum row");
+        click_pt(&mut app, &ctx, d);
         assert!(app.show_drums);
+        click_pt(&mut app, &ctx, egui::pos2(720.0, 700.0)); // close the popup
         frame(&mut app, &ctx, vec![]);
         let x = galley_centers(&mut app, &ctx, "x", true);
         // The drum window docks at the left of the screen; its row-clear
@@ -71847,19 +71842,22 @@ mod tests {
     fn v47_windows_menu_lists_dyn_windows() {
         let mut app = headless_app("v47wmdyn");
         let ctx = egui::Context::default();
-        app.show_master = true;
+        // v450 (card t_bee6c863): MASTER OUT / DRUM MACHINE own the static
+        // "master out" / "drum machine" checkbox rows, so the roster lists the
+        // OTHER dynamic windows - the piano roll stands in for them here.
+        app.roll_open_or_retarget(None);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
-        assert!(win_count(&app) > 4, "master out registered a slot");
+        assert!(win_count(&app) > 4, "the roll registered a slot");
         let w = label_center(&mut app, &ctx, "Windows").expect("Windows button");
         click_pt(&mut app, &ctx, w);
         frame(&mut app, &ctx, vec![]);
-        let row = galley_at_last(&mut app, &ctx, "MASTER OUT").expect("dyn window in menu");
+        let row = galley_at_last(&mut app, &ctx, "\u{266b} Piano roll").expect("dyn window in menu");
         click_pt(&mut app, &ctx, row.center());
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(!app.show_master, "unchecking closed the dynamic window");
+        assert!(app.piano_roll.is_none(), "unchecking closed the dynamic window");
     }
 
     // ==================== v49 pins ====================
@@ -122348,6 +122346,72 @@ mod tests {
         assert!(everywhere > 0, "the base widget fill DOES paint on plain buttons (non-vacuous census)");
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
+    }
+
+    // ==================== v450 pins (card t_bee6c863) ====================
+
+    /// v450 (UI sweep: main GUI dead/duplicate controls): the top-bar Meter and
+    /// Drums buttons are gone - each flipped `show_master` / `show_drums`, the
+    /// fields the Windows popup's "master out" / "drum machine" checkboxes (same
+    /// top bar) still drive - and the popup's roster no longer lists a second
+    /// MASTER OUT / DRUM MACHINE row for them.
+    #[test]
+    fn v450_topbar_meter_drums_buttons_retired_windows_twins_work() {
+        let mut app = headless_app("v450twin");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = true;
+        app.show_drums = true;
+        frame(&mut app, &ctx, vec![]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let titles0 = galleys_all(&mut app, &ctx, "MASTER OUT").len();
+        assert!(titles0 >= 1, "MASTER OUT window title paints");
+        assert!(label_center(&mut app, &ctx, "Meter").is_none(), "top-bar Meter button retired");
+        assert!(label_center(&mut app, &ctx, "Drums").is_none(), "top-bar Drums button retired");
+        assert!(label_center(&mut app, &ctx, "Export").is_some(), "Export keeps its top-bar button");
+        // The surviving twins: Windows popup checkboxes open both windows.
+        let w = label_center(&mut app, &ctx, "Windows").expect("Windows button");
+        click_pt(&mut app, &ctx, w);
+        frame(&mut app, &ctx, vec![]);
+        // Both windows are already open: the static rows tick, and unchecking
+        // them closes the windows (the twin works in both directions).
+        let m = label_center(&mut app, &ctx, "master out").expect("Windows menu master row");
+        // No second (roster) MASTER OUT row: the popup adds no extra title galley.
+        assert_eq!(
+            galleys_all(&mut app, &ctx, "MASTER OUT").len(),
+            titles0,
+            "the open Windows popup lists MASTER OUT only through its static row"
+        );
+        click_pt(&mut app, &ctx, m);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!app.show_master, "the Windows-menu row closes MASTER OUT");
+        // (the open window's own title is also "drum machine" - the popup row
+        // is the LAST-painted match, the v50 egui family trap (a))
+        let d = galley_at_last(&mut app, &ctx, "drum machine").expect("Windows menu drum row").center();
+        click_pt(&mut app, &ctx, d);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!app.show_drums, "the Windows-menu row closes the DRUM MACHINE");
+        let m = label_center(&mut app, &ctx, "master out").expect("Windows menu master row");
+        click_pt(&mut app, &ctx, m);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.show_master, "the Windows-menu row re-opens MASTER OUT");
+        // Source polarity (needles split so this pin never matches its own literals).
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").unwrap_or(src.len())];
+        let vb = &prod[prod.find(concat!("fn view_", "buttons(")).unwrap()
+            ..prod.find(concat!("fn rec_group_", "button(")).unwrap()];
+        for gone in [concat!(".button(\"Me", "ter\")"), concat!(".button(\"Dr", "ums\")")] {
+            assert!(!vb.contains(gone), "view_buttons must not carry {gone}");
+        }
+        assert!(vb.contains(concat!(".button(\"Ex", "port\")")), "Export stays");
     }
 }
 
