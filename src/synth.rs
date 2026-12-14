@@ -1108,6 +1108,22 @@ fn stamped_artifact(build: &Path, stem: &str, src: &Path) -> Result<PathBuf, Str
     Ok(build.join(format!("{stem}-{stamp:016x}.{}", crate::paths::dylib_ext())))
 }
 
+/// True when `name` is a stamped build artifact (or its `.tmp`/`.failed`
+/// sidecar) of EXACTLY this stem: `{stem}-{16 hex}.{dylib ext}[.tag]`.
+/// Twin of `fx::is_artifact_of` (v485, t_6df255ae).
+fn is_artifact_of(name: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_prefix('-')) else {
+        return false;
+    };
+    let Some((stamp, ext)) = rest.split_once('.') else {
+        return false;
+    };
+    let dy = crate::paths::dylib_ext();
+    stamp.len() == 16
+        && stamp.bytes().all(|b| b.is_ascii_hexdigit())
+        && (ext == dy || ext.strip_prefix(dy).is_some_and(|t| t.starts_with('.')))
+}
+
 /// Delete older artifacts of the same stem — extra stamps from edits and
 /// the pre-W14 fixed-name file (which nothing looks up anymore).
 /// Best-effort: deleting a still-mapped dll fails on Windows and the file
@@ -1116,7 +1132,6 @@ fn stamped_artifact(build: &Path, stem: &str, src: &Path) -> Result<PathBuf, Str
 /// lookups key on the current content stamp.
 fn prune_stale(build: &Path, stem: &str, keep: &Path) {
     if let Ok(rd) = std::fs::read_dir(build) {
-        let prefix = format!("{stem}-");
         let legacy = format!("{stem}.{}", crate::paths::dylib_ext());
         for ent in rd.flatten() {
             let p = ent.path();
@@ -1124,7 +1139,10 @@ fn prune_stale(build: &Path, stem: &str, keep: &Path) {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if (name.starts_with(&prefix) || name == legacy) && p != keep {
+            // v485: EXACT stem match — a bare `{stem}-` prefix also caught a
+            // hyphenated sibling stem (`piano` vs `piano-2`) and deleted its
+            // fresh artifact.
+            if (is_artifact_of(&name, stem) || name == legacy) && p != keep {
                 let _ = std::fs::remove_file(p);
             }
         }
@@ -6638,5 +6656,43 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert!(p5 <= 4.0, "res 0.5 must not blow up (was +50 dB): {p5:.2}");
         assert!(p10 > p5 + 6.0 && p10 < 20.0, "res 1 must resonate audibly yet bounded: {p10:.2} vs {p5:.2}");
         crate::tune::set(back.0, back.1);
+    }
+
+
+    /// v485 (t_6df255ae): `prune_stale("piano")` must only reap artifacts
+    /// of EXACTLY the stem `piano` — a hyphenated sibling stem `piano-2`
+    /// shares the `piano-` prefix and its fresh `.so` was being deleted.
+    #[test]
+    fn v485_synth_prune_stale_spares_hyphen_sibling_stem() {
+        let dir = std::env::temp_dir().join(format!("sp-v485-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ext = crate::paths::dylib_ext();
+        let mk = |n: String| {
+            let p = dir.join(n);
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let keep = mk(format!("piano-0000000000000002.{ext}"));
+        let stale = mk(format!("piano-0000000000000001.{ext}"));
+        let stale_tmp = mk(format!("piano-0000000000000001.{ext}.tmp"));
+        let legacy = mk(format!("piano.{ext}"));
+        let sibling = mk(format!("piano-2-0000000000000003.{ext}"));
+        let sibling_tmp = mk(format!("piano-2-0000000000000003.{ext}.tmp"));
+        let other = mk(format!("pianoforte-0000000000000004.{ext}"));
+        prune_stale(&dir, "piano", &keep);
+        assert!(keep.exists(), "kept artifact survives");
+        assert!(!stale.exists(), "older stamp of the same stem is pruned");
+        assert!(!stale_tmp.exists(), "same-stem sidecar is pruned");
+        assert!(!legacy.exists(), "pre-W14 legacy fixed-name file is pruned");
+        assert!(sibling.exists(), "hyphen-sibling stem piano-2 must survive");
+        assert!(sibling_tmp.exists(), "hyphen-sibling sidecar must survive");
+        assert!(other.exists(), "unrelated stem must survive");
+        // and the sibling's own prune still reaps ITS stale stamp, not piano's
+        let sib_stale = mk(format!("piano-2-0000000000000001.{ext}"));
+        prune_stale(&dir, "piano-2", &sibling);
+        assert!(!sib_stale.exists());
+        assert!(sibling.exists() && keep.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
