@@ -49652,12 +49652,17 @@ mod tests {
             .expect("master registered");
         let dr = app.dock_rects[mi];
         let r = if dr[2] > 8.0 { dr } else { win_rect(&app, mi) };
+        // v457: the zeroize "0" is the LEFTMOST "0" inside the master rect
+        // (its left gutter). A first-match find went fragile once the header
+        // lost its rule row: a mixer-column "0" 9 px higher slid into the
+        // rect's top edge and won the probe.
         let z = galley_centers(&mut app, &ctx, "0", true)
             .into_iter()
-            .find(|c| {
+            .filter(|c| {
                 egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
                     .contains(*c)
             })
+            .min_by(|a, b| a.x.total_cmp(&b.x))
             .expect("MASTER OUT's \"0\" zeroize button is painted");
         frame(
             &mut app,
