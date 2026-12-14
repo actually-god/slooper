@@ -27,6 +27,15 @@ use crate::ui::App;
 
 /// Whole-script cap on steps (design §3).
 const MAX_STEPS: usize = 10_000;
+/// Loop caps (design §3): iterations per `for`, nesting depth.
+const MAX_LOOP_ITERS: usize = 4096;
+const MAX_LOOP_DEPTH: usize = 4;
+/// `poll` bounds so a script's worst-case wall time is finite
+/// (1000 attempts x 10 s): attempts and the fixed interval.
+const MAX_POLL_ATTEMPTS: u64 = 1000;
+const MAX_POLL_EVERY_MS: u64 = 10_000;
+/// A poll without `every_ms` waits this long between attempts.
+const POLL_EVERY_DEFAULT_MS: u64 = 250;
 /// `settings.set` names a script must never touch (design §7 layer 4).
 const PROTECTED_SETTINGS: [&str; 3] = ["mcp_enabled", "mcp_port", "mcp_read_only"];
 
@@ -156,6 +165,12 @@ pub struct Cond {
 #[derive(Clone, Debug)]
 pub enum Step {
     Call { tool: String, args: Value, capture: Option<String>, expect: Vec<Cond>, optional: bool },
+    /// v417: ONE logical step — a READ tool repeated every `every_ms` until
+    /// every `until` condition holds, at most `max` attempts (design §3/§5.3).
+    Poll { tool: String, args: Value, until: Vec<Cond>, every_ms: u64, max: u64, capture: Option<String> },
+    /// v417: a loop variable binding, emitted by `for` expansion at parse
+    /// time (silent: no log record, no seq).
+    Bind { name: String, value: Value },
     Set { name: String, value: Value },
     Assert { conds: Vec<Cond> },
 }
@@ -187,13 +202,37 @@ fn is_ident(s: &str) -> bool {
         && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
 }
 
+/// An open `for` while parsing: its body is collected, then expanded
+/// STATICALLY in index order (design §5 rule 5) when its `end` arrives.
+struct Frame {
+    var: String,
+    values: Vec<Value>,
+    line: usize,
+    body: Vec<Line>,
+}
+
+/// What one source line means to the parser.
+enum Parsed {
+    Skip,
+    Step(Step),
+    For { var: String, values: Vec<Value> },
+    End,
+}
+
+fn pending_steps(steps: &[Line], frames: &[Frame]) -> usize {
+    steps.len() + frames.iter().map(|f| f.body.len()).sum::<usize>()
+}
+
 /// Parse a `.slscript` text. Blank lines and `#` comment lines are
 /// ignored but still count for line numbers; `\r\n` and a leading BOM
-/// (Windows editors) are fine.
+/// (Windows editors) are fine. `for`/`end` loops are expanded here (the
+/// returned steps are flat, every cloned body step keeps its SOURCE line).
 pub fn parse(text: &str) -> Result<Script, ScriptError> {
     let text = text.trim_start_matches('\u{feff}');
     let mut header: Option<Header> = None;
     let mut steps: Vec<Line> = Vec::new();
+    let mut frames: Vec<Frame> = Vec::new();
+    let too_big = |no: usize| ScriptError::invalid(no, format!("script exceeds {MAX_STEPS} steps (after loop expansion)"));
     for (i, raw) in text.lines().enumerate() {
         let no = i + 1;
         let t = raw.trim();
@@ -205,16 +244,56 @@ pub fn parse(text: &str) -> Result<Script, ScriptError> {
         let Value::Object(o) = v else {
             return Err(ScriptError::invalid(no, "each line must be a JSON object"));
         };
-        if header.is_none() {
+        let Some(h) = header.as_ref() else {
             header = Some(parse_header(no, &o)?);
             continue;
-        }
-        if let Some(step) = parse_step(no, &o)? {
-            steps.push(Line { no, step });
-            if steps.len() > MAX_STEPS {
-                return Err(ScriptError::invalid(no, format!("script exceeds {MAX_STEPS} steps")));
+        };
+        match parse_step(no, &o)? {
+            Parsed::Skip => {}
+            Parsed::Step(step) => {
+                match frames.last_mut() {
+                    Some(f) => f.body.push(Line { no, step }),
+                    None => steps.push(Line { no, step }),
+                }
+                if pending_steps(&steps, &frames) > MAX_STEPS {
+                    return Err(too_big(no));
+                }
+            }
+            Parsed::For { var, values } => {
+                if frames.len() >= MAX_LOOP_DEPTH {
+                    return Err(ScriptError::invalid(no, format!("loops nest at most {MAX_LOOP_DEPTH} deep")));
+                }
+                if h.vars.contains_key(&var) || frames.iter().any(|f| f.var == var) {
+                    return Err(ScriptError::invalid(
+                        no,
+                        format!("loop variable `{var}` would shadow a header var or an enclosing loop variable"),
+                    ));
+                }
+                frames.push(Frame { var, values, line: no, body: Vec::new() });
+            }
+            Parsed::End => {
+                let f = frames
+                    .pop()
+                    .ok_or_else(|| ScriptError::invalid(no, "`end` without a matching `for`"))?;
+                // Size check BEFORE cloning anything (4096^4 must never allocate).
+                let each = f.body.len() + 1;
+                if pending_steps(&steps, &frames).saturating_add(f.values.len().saturating_mul(each)) > MAX_STEPS {
+                    return Err(too_big(f.line));
+                }
+                let mut out = Vec::with_capacity(f.values.len() * each);
+                for val in &f.values {
+                    out.push(Line { no: f.line, step: Step::Bind { name: f.var.clone(), value: val.clone() } });
+                    out.extend(f.body.iter().cloned());
+                }
+                match frames.last_mut() {
+                    Some(p) => p.body.extend(out),
+                    None => steps.extend(out),
+                }
             }
         }
+    }
+    if let Some(f) = frames.last() {
+        return Err(ScriptError::invalid(f.line, "`for` is never closed by an `end`"));
     }
     let header = header.ok_or_else(|| ScriptError::invalid(0, "empty script: a header line is required"))?;
     Ok(Script { header, steps })
@@ -309,7 +388,7 @@ fn parse_conds(no: usize, v: &Value, key: &str, what: &str) -> Result<Vec<Cond>,
     Ok(out)
 }
 
-fn parse_step(no: usize, o: &Map<String, Value>) -> Result<Option<Step>, ScriptError> {
+fn parse_step(no: usize, o: &Map<String, Value>) -> Result<Parsed, ScriptError> {
     const KINDS: [&str; 7] = ["call", "poll", "set", "assert", "for", "end", "note"];
     let kinds: Vec<&str> = KINDS.iter().copied().filter(|k| o.contains_key(*k)).collect();
     let kind = match kinds.as_slice() {
@@ -317,7 +396,7 @@ fn parse_step(no: usize, o: &Map<String, Value>) -> Result<Option<Step>, ScriptE
         [] => {
             return Err(ScriptError::invalid(
                 no,
-                "a step needs one of: call, set, assert, note (poll / for / end arrive with card script-loops-poll)",
+                "a step needs one of: call, poll, set, assert, for, end, note",
             ))
         }
         _ => return Err(ScriptError::invalid(no, format!("a step line has ONE kind, found: {}", kinds.join(", ")))),
@@ -348,7 +427,7 @@ fn parse_step(no: usize, o: &Map<String, Value>) -> Result<Option<Step>, ScriptE
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err(ScriptError::invalid(no, "\"optional\" must be true or false")),
             };
-            Ok(Some(Step::Call { tool, args, capture, expect, optional }))
+            Ok(Parsed::Step(Step::Call { tool, args, capture, expect, optional }))
         }
         "set" => {
             only_keys(no, o, &["set", "value"], "a set step")?;
@@ -359,23 +438,95 @@ fn parse_step(no: usize, o: &Map<String, Value>) -> Result<Option<Step>, ScriptE
                 .get("value")
                 .cloned()
                 .ok_or_else(|| ScriptError::invalid(no, "a set step needs \"value\""))?;
-            Ok(Some(Step::Set { name: name.to_string(), value }))
+            Ok(Parsed::Step(Step::Set { name: name.to_string(), value }))
         }
         "assert" => {
             only_keys(no, o, &["assert"], "an assert step")?;
-            Ok(Some(Step::Assert { conds: parse_conds(no, &o["assert"], "ref", "assert")? }))
+            Ok(Parsed::Step(Step::Assert { conds: parse_conds(no, &o["assert"], "ref", "assert")? }))
         }
         "note" => {
             only_keys(no, o, &["note"], "a note")?;
             if !o["note"].is_string() {
                 return Err(ScriptError::invalid(no, "\"note\" must be a string"));
             }
-            Ok(None)
+            Ok(Parsed::Skip)
         }
-        other => Err(ScriptError::invalid(
-            no,
-            format!("`{other}` steps are not supported by this runner yet (card script-loops-poll)"),
-        )),
+        "poll" => {
+            only_keys(no, o, &["poll", "args", "until", "every_ms", "max", "as"], "a poll step")?;
+            let tool = o["poll"]
+                .as_str()
+                .ok_or_else(|| ScriptError::invalid(no, "\"poll\" must be a tool name string"))?
+                .to_string();
+            let args = match o.get("args") {
+                None => json!({}),
+                Some(v @ Value::Object(_)) => v.clone(),
+                Some(_) => return Err(ScriptError::invalid(no, "\"args\" must be an object")),
+            };
+            let until = match o.get("until") {
+                Some(v) => parse_conds(no, v, "path", "until")?,
+                None => return Err(ScriptError::invalid(no, "a poll step needs \"until\": [conditions]")),
+            };
+            if until.is_empty() {
+                return Err(ScriptError::invalid(no, "a poll `until` needs at least one condition"));
+            }
+            let every_ms = match o.get("every_ms") {
+                None => POLL_EVERY_DEFAULT_MS,
+                Some(v) => v.as_u64().filter(|n| *n <= MAX_POLL_EVERY_MS).ok_or_else(|| {
+                    ScriptError::invalid(no, format!("poll \"every_ms\" must be an integer 0..={MAX_POLL_EVERY_MS}"))
+                })?,
+            };
+            let max = match o.get("max") {
+                Some(v) => v.as_u64().filter(|n| (1..=MAX_POLL_ATTEMPTS).contains(n)).ok_or_else(|| {
+                    ScriptError::invalid(no, format!("poll \"max\" must be an integer 1..={MAX_POLL_ATTEMPTS}"))
+                })?,
+                None => return Err(ScriptError::invalid(no, "a poll step needs an explicit \"max\" attempt bound")),
+            };
+            let capture = match o.get("as") {
+                None => None,
+                Some(Value::String(s)) if is_ident(s) => Some(s.clone()),
+                Some(_) => return Err(ScriptError::invalid(no, "\"as\" must be an identifier string")),
+            };
+            Ok(Parsed::Step(Step::Poll { tool, args, until, every_ms, max, capture }))
+        }
+        "for" => {
+            only_keys(no, o, &["for", "range", "in"], "a for step")?;
+            let var = o["for"]
+                .as_str()
+                .filter(|s| is_ident(s))
+                .ok_or_else(|| ScriptError::invalid(no, "\"for\" must be an identifier string"))?
+                .to_string();
+            let values = match (o.get("range"), o.get("in")) {
+                (Some(Value::Array(r)), None) => match r.as_slice() {
+                    [a, b] => match (a.as_i64(), b.as_i64()) {
+                        (Some(a), Some(b)) if b >= a => {
+                            let n = (b as i128 - a as i128) as u128;
+                            if n > MAX_LOOP_ITERS as u128 {
+                                return Err(ScriptError::invalid(no, format!("a loop runs at most {MAX_LOOP_ITERS} iterations, this range has {n}")));
+                            }
+                            (a..b).map(|i| json!(i)).collect()
+                        }
+                        _ => return Err(ScriptError::invalid(no, "\"range\" is [start, end) with integer start <= end")),
+                    },
+                    _ => return Err(ScriptError::invalid(no, "\"range\" is [start, end) with integer start <= end")),
+                },
+                (None, Some(Value::Array(l))) => {
+                    if l.len() > MAX_LOOP_ITERS {
+                        return Err(ScriptError::invalid(no, format!("a loop runs at most {MAX_LOOP_ITERS} iterations, this list has {}", l.len())));
+                    }
+                    l.clone()
+                }
+                _ => return Err(ScriptError::invalid(no, "a for step needs exactly one of \"range\": [a, b) or \"in\": [values…]")),
+            };
+            Ok(Parsed::For { var, values })
+        }
+        "end" => {
+            only_keys(no, o, &["end"], "an end step")?;
+            if o["end"] != Value::Bool(true) {
+                return Err(ScriptError::invalid(no, "write the loop terminator as {\"end\":true}"));
+            }
+            Ok(Parsed::End)
+        }
+        _ => unreachable!("kind is one of KINDS"),
     }
 }
 
@@ -655,6 +806,8 @@ pub struct PlanStep {
     pub args: Value,
     pub mode: Mode,
     pub idempotent: bool,
+    /// v417: this call is a `poll` (repeated until its condition holds).
+    pub poll: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -672,10 +825,14 @@ impl Plan {
         let mut out = Vec::new();
         out.push(json!({"plan": true, "slscript": 1, "name": self.name, "vars": self.vars}));
         for s in &self.steps {
-            out.push(json!({
+            let mut rec = json!({
                 "seq": s.seq, "line": s.line, "call": s.tool, "args": s.args,
                 "mode": s.mode.name(), "idempotent": s.idempotent,
-            }));
+            });
+            if s.poll {
+                rec["poll"] = json!(true);
+            }
+            out.push(rec);
         }
         out.push(json!({
             "plan_done": true, "calls": self.steps.len(),
@@ -718,10 +875,17 @@ pub fn plan(
     for l in &script.steps {
         let bad = |m: String| ScriptError::invalid(l.no, m);
         match &l.step {
-            Step::Call { tool, args, capture, expect, .. } => {
+            Step::Call { tool, args, capture, expect, .. } | Step::Poll { tool, args, capture, until: expect, .. } => {
+                let is_poll = matches!(&l.step, Step::Poll { .. });
                 let def = find_tool(tools, tool)
                     .ok_or_else(|| bad(format!("unknown tool `{tool}` (tools/list has the live registry)")))?;
                 let mode = Mode::of_tool(def);
+                if is_poll && mode != Mode::Read {
+                    return Err(bad(format!(
+                        "`poll` repeats a call, so it only accepts READ tools; `{tool}` is a {} tool (use a `call`)",
+                        mode.name()
+                    )));
+                }
                 if mode > script.header.mode {
                     return Err(bad(format!(
                         "`{tool}` is a {} tool but the script header declares mode \"{}\"",
@@ -753,13 +917,14 @@ pub fn plan(
                     args: resolved,
                     mode,
                     idempotent: def.idempotent,
+                    poll: is_poll,
                 });
                 if let Some(c) = capture {
                     env.vals.remove(c);
                     env.runtime.insert(c.clone());
                 }
             }
-            Step::Set { name, value } => {
+            Step::Set { name, value } | Step::Bind { name, value } => {
                 let (v, pending) = resolve(value, &env).map_err(bad)?;
                 if pending {
                     env.vals.remove(name);
@@ -838,8 +1003,11 @@ pub struct Report {
     records: Vec<Value>,
     pub exit: ExitCode,
     pub error: Option<ScriptError>,
-    /// Steps executed (calls + sets + asserts).
+    /// Steps executed (calls + polls + sets + asserts; loop binds are free).
     pub steps: usize,
+    /// `(source line, attempts used)` per poll — TIMING data, so it is
+    /// stderr-only and NEVER part of [`Report::render`] (design §5 rule 3).
+    pub poll_attempts: Vec<(usize, u64)>,
 }
 
 impl Report {
@@ -960,9 +1128,25 @@ fn classify(resp: &Value) -> Result<Value, (ExitCode, Value)> {
     }
 }
 
+/// The runner's ONLY use of the clock (pacing between poll attempts; design
+/// §4). Injected so the interpreter stays clock-free: the CLI supplies a
+/// real sleeper, tests a recording one, and [`run`] a [`NoSleep`].
+pub trait Sleeper {
+    fn sleep_ms(&mut self, ms: u64);
+}
+
+/// Does not wait: attempts follow each other immediately (headless pins,
+/// the in-process transport where nothing can change between attempts).
+pub struct NoSleep;
+
+impl Sleeper for NoSleep {
+    fn sleep_ms(&mut self, _ms: u64) {}
+}
+
 /// Validate, then execute `script` strictly in order through `transport`.
 /// Stops at the first failure (unless the call is `optional` and merely
-/// failed). Never panics on script content.
+/// failed). Never panics on script content. Polls do not wait
+/// ([`NoSleep`]); use [`run_with_sleeper`] to pace them.
 pub fn run(
     script: &Script,
     tools: &[ToolDef],
@@ -970,12 +1154,25 @@ pub fn run(
     max_mode: Mode,
     transport: &mut dyn Transport,
 ) -> Report {
+    run_with_sleeper(script, tools, overrides, max_mode, transport, &mut NoSleep)
+}
+
+/// [`run`] with an injected [`Sleeper`] for `poll` pacing.
+pub fn run_with_sleeper(
+    script: &Script,
+    tools: &[ToolDef],
+    overrides: &BTreeMap<String, Value>,
+    max_mode: Mode,
+    transport: &mut dyn Transport,
+    sleeper: &mut dyn Sleeper,
+) -> Report {
     let mut report = Report {
         header: json!({"slscript": 1, "name": script.header.name, "vars": script.header.vars}),
         records: Vec::new(),
         exit: ExitCode::Ok,
         error: None,
         steps: 0,
+        poll_attempts: Vec::new(),
     };
     // Validate everything BEFORE the first call.
     if let Err(e) = plan(script, tools, overrides, max_mode) {
@@ -1000,8 +1197,89 @@ pub fn run(
     }
 
     for l in &script.steps {
-        seq += 1;
+        if !matches!(l.step, Step::Bind { .. }) {
+            seq += 1;
+        }
         match &l.step {
+            // A loop variable binding: silent (no record, no seq).
+            Step::Bind { name, value } => match resolve(value, &env) {
+                Ok((v, _)) => {
+                    env.vals.insert(name.clone(), v);
+                }
+                Err(m) => fail!(l.no, ExitCode::Expect, m),
+            },
+            Step::Poll { tool, args, until, every_ms, max, capture } => {
+                let args = match resolve(args, &env) {
+                    Ok((a, _)) => a,
+                    Err(m) => fail!(l.no, ExitCode::Expect, m),
+                };
+                // ONE logical step = ONE request id: the attempt count can
+                // never shift the ids (or bytes) of any later request.
+                id += 1;
+                let req = json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": {"name": tool, "arguments": args},
+                });
+                let mut rec = json!({"seq": seq, "line": l.no, "call": tool, "args": args, "poll": true});
+                let mut attempts = 0u64;
+                loop {
+                    attempts += 1;
+                    let outcome = match transport.send(&req) {
+                        Ok(resp) => classify(&resp),
+                        Err(TransportError::NoInstance(m)) => {
+                            Err((ExitCode::NoInstance, json!({"kind": "no_instance", "message": m})))
+                        }
+                        Err(TransportError::Failed(m)) => Err((ExitCode::Transport, json!({"kind": "transport", "message": m}))),
+                    };
+                    let result = match outcome {
+                        Ok(r) => r,
+                        Err((exit, err)) => {
+                            let msg = format!(
+                                "{tool}: {}{}",
+                                err["kind"].as_str().unwrap_or("error"),
+                                err["message"].as_str().filter(|m| !m.is_empty()).map(|m| format!(" — {m}")).unwrap_or_default()
+                            );
+                            rec["ok"] = json!(false);
+                            rec["error"] = err;
+                            report.records.push(rec);
+                            report.poll_attempts.push((l.no, attempts));
+                            fail!(l.no, exit, msg);
+                        }
+                    };
+                    let mut miss: Option<String> = None;
+                    for c in until {
+                        let Subject::Path(p) = &c.subject else { continue };
+                        let r = resolve(&c.operand, &env).and_then(|(operand, _)| {
+                            eval_cond(&format!("poll `{p}` of {tool}"), get_path(&result, p), c.op, &operand)
+                        });
+                        if let Err(m) = r {
+                            miss = Some(m);
+                            break;
+                        }
+                    }
+                    match miss {
+                        None => {
+                            rec["ok"] = json!(true);
+                            rec["result"] = result.clone();
+                            if let Some(c) = capture {
+                                env.vals.insert(c.clone(), result);
+                            }
+                            report.records.push(rec);
+                            report.poll_attempts.push((l.no, attempts));
+                            break;
+                        }
+                        Some(m) if attempts >= *max => {
+                            rec["ok"] = json!(false);
+                            // The attempt count is timing: never in the log.
+                            rec["error"] = json!({"kind": "poll_exhausted", "message": format!("{tool}: condition never held within max={max}: {m}")});
+                            report.records.push(rec);
+                            report.poll_attempts.push((l.no, attempts));
+                            fail!(l.no, ExitCode::Expect, format!("poll {tool}: condition never held within max={max} attempts ({m})"));
+                        }
+                        Some(_) => sleeper.sleep_ms(*every_ms),
+                    }
+                }
+            }
             Step::Set { name, value } => match resolve(value, &env) {
                 Ok((v, _)) => {
                     report.records.push(json!({"seq": seq, "line": l.no, "set": name, "value": v}));
