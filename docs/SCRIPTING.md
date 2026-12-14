@@ -166,6 +166,21 @@ once, so a `poll` waits for the job to finish.
 On Windows, pass a Windows path for `dir`, for example
 `--var dir=C:\\stems` in `cmd`. Quote it so the shell keeps the backslashes.
 
+### 3. Set section tempos
+
+Give a project three tempo sections: 120 bpm up to bar 8, then 90 bpm in 3/4,
+then 140 bpm from bar 16. Bars are 1-based. The first section starts at bar 1
+and is edited with `index` 0. Each call is one undo step. The last line reads
+the map back and checks it.
+
+```slscript
+{"slscript":1,"mode":"write","name":"section-tempos"}
+{"call":"tempo.sections.set","args":{"index":0,"bpm":120}}
+{"call":"tempo.sections.add","args":{"bar":8,"bpm":90,"beats":3}}
+{"call":"tempo.sections.add","args":{"bar":16,"bpm":140,"beats":4}}
+{"call":"tempo.sections.list","args":{},"expect":[{"path":"count","eq":3},{"path":"sections.1.bpm","eq":90},{"path":"sections.2.bar","eq":16}]}
+```
+
 ## Writing scripts with an agent
 
 An agent can write `.slscript` text and pipe it in with `-`. Ask it to
