@@ -319,6 +319,16 @@ pub trait StageEntry: Send + Sync {
     /// Drop all buffered audio (transport seek). Audio thread only.
     fn flush(&self);
     fn midi_drops(&self) -> u64;
+    /// v400 (card t_fa75827a): TRUE when this entry takes an EXACT per-note
+    /// tuning offset (CLAP: the plugin advertises the CLAP note dialect on
+    /// its input note port = `clap_event_note_expression`), so
+    /// `audio::stage_edo` sends each note's EDO residual WITH the note
+    /// (kind-8 carrier, 0xF5 on the wire) instead of the one channel-wide
+    /// pitch bend that chord notes would share. Default false: VST2 /
+    /// VST3 / built-ins / non-advertising CLAPs keep the bend path.
+    fn per_note_tuning(&self) -> bool {
+        false
+    }
     /// v103 (card t_62c5a14e): per-track pitch-bend RANGE in semitones
     /// (0 = bend disabled) sent to the plugin as RPN0 and used to rescale
     /// the roll-space bend currency (midipat::BEND_FULL_ST, ±12 st full

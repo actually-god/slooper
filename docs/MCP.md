@@ -250,13 +250,13 @@ No arguments.
 | `track` | integer | no | 0-based track index |
 
 #### `mixer.set`
-*write.* Write one mixer control through the GUI's own setter seams. Controls: vol | gain | pan | color | sc_send | route | solo | mute | arm (need track) and master_vol (no track). Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = array of destination track indices; route = array of destinations ("master", 255, or 0-based track index; empty = master-only · cycle-closing destinations are refused · the set lives in the project save). solo / mute / arm take BOOLEANS: solo = the v215 solo button (additive multi-solo; mute still wins); mute = the track_on inverse (the strip's on/mute button); arm = the REC/STOP button · arming rolls the transport (v169) and arms the track's ticked sources, the audio-take flag lands on the audio manager thread (a fraction of a second) while MIDI/auto arming is immediate — poll mixer.get to confirm. Echoes the observed post-change state.
+*write.* Write one mixer control through the GUI's own setter seams. Controls: vol | gain | pan | color | sc_send | route | solo | mute | arm | chain_on (need track) and master_vol (no track). Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: 80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = array of destination track indices; route = array of destinations ("master", 255, or 0-based track index; empty = master-only · cycle-closing destinations are refused · the set lives in the project save). solo / mute / arm take BOOLEANS: solo = the v215 solo button (additive multi-solo; mute still wins); mute = the track_on inverse (the strip's on/mute button); arm = the REC/STOP button · arming rolls the transport (v169) and arms the track's ticked sources, the audio-take flag lands on the audio manager thread (a fraction of a second) while MIDI/auto arming is immediate — poll mixer.get to confirm. chain_on takes a BOOLEAN: the track's whole mixer FX chain on/off (v402; false = every slot is skipped and the dry signal passes, crossfaded click-free; plugin state and per-slot bypass untouched; persists in the project save). Echoes the observed post-change state.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
-| `control` | string | yes | vol \| gain \| pan \| color \| sc_send \| route \| solo \| mute \| arm \| master_vol |
+| `control` | string | yes | vol \| gain \| pan \| color \| sc_send \| route \| solo \| mute \| arm \| chain_on \| master_vol |
 | `track` | integer | no | 0-based track index (omit only for master_vol) |
-| `value` | any JSON | yes | MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of "master"/255/track-index entries; solo/mute/arm: boolean |
+| `value` | any JSON | yes | MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of "master"/255/track-index entries; solo/mute/arm/chain_on: boolean |
 
 ### chain.* — FX chains
 
