@@ -151,24 +151,7 @@ Mute tracks 2 through 5. A `for` loop keeps the list in one place.
 {"call":"mixer.get","args":{"track":2},"expect":[{"path":"mute","eq":true}]}
 ```
 
-### 2. Set the grid tempo for a section
-
-slooper's tempo is one grid tempo for the whole project. `transport.set`
-changes it. Per-section tempo is not available through MCP yet, so this
-recipe changes the single grid tempo.
-
-```slscript
-{"slscript":1,"mode":"write","name":"set-tempo","vars":{"bpm":120}}
-{"call":"transport.set","args":{"bpm":"$bpm"},"expect":[{"path":"transport.bpm","eq":120}]}
-```
-
-Run it with a different tempo:
-
-```sh
-slooper --run-script set-tempo.slscript --var bpm=96
-```
-
-### 3. Render stems
+### 2. Render stems
 
 Render every track that has clips to its own file. `export.render` returns at
 once, so a `poll` waits for the job to finish.
