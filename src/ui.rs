@@ -38096,6 +38096,23 @@ fn mix_col_hit(app: &App, x0: f32, px: f32) -> Option<usize> {
     best.map(|(t, _)| t)
 }
 
+/// v460 (card t_4730c27b): the mixer's sideways pan amount from egui's
+/// smoothed wheel delta. With SHIFT held egui's own wheel state ALREADY
+/// folds the vertical notch into x (`horizontal_scroll_modifier`, SHIFT
+/// by default: delta = (x + y, 0)), so a real shift+wheel arrives as
+/// `s.x` with `s.y == 0` — the v184 reader took `s.y` under shift and
+/// saw NOTHING on a real mouse (the headless pins never set the
+/// input-state modifiers, so they read the x path and passed). Summing
+/// both axes under shift is correct for every producer: folded
+/// (x+y, 0), a raw y-only delta, and trackpad-x. Without shift only x.
+fn mixer_pan_dx(s: egui::Vec2, shift: bool) -> f32 {
+    if shift {
+        s.x + s.y
+    } else {
+        s.x
+    }
+}
+
 /// v184: which docked strip band contains the cursor's y — LAST-frame
 /// bands (the wheel is read before this frame's layout runs). Empty on
 /// the very first paint: that frame's gesture simply no-ops.
@@ -38148,7 +38165,7 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
         let (d_x, d_y, pt) = ui.input(|i| {
             let s = i.smooth_scroll_delta;
             if i.modifiers.shift {
-                (s.y, 0.0, i.pointer.interact_pos())
+                (mixer_pan_dx(s, true), 0.0, i.pointer.interact_pos())
             } else {
                 (s.x, s.y, i.pointer.interact_pos())
             }
@@ -38755,8 +38772,7 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     if hover_w > 0.0 && ui.rect_contains_pointer(base) {
         let (d_x, pt) = ui.input(|i| {
             let s = i.smooth_scroll_delta;
-            let d = if i.modifiers.shift { s.y } else { s.x };
-            (d, i.pointer.interact_pos())
+            (mixer_pan_dx(s, i.modifiers.shift), i.pointer.interact_pos())
         });
         if d_x != 0.0 {
             if app.mixer_scroll_linked {
@@ -98392,6 +98408,218 @@ mod tests {
             assert!(u0[0].1 - u1[0].1 > 5.0, "the cursor column slid up");
             assert!((u0[1].1 - u1[1].1).abs() < 0.6, "the other column froze");
         }
+    }
+
+    /// v460 helper: one REAL-mouse shift+wheel notch (LINE unit, the
+    /// unit winit reports for a wheel mouse) at `p` — the router's own
+    /// claim path, not a pre-shifted trackpad-x delta.
+    fn v460_shift_notch(p: egui::Pos2, dy: f32) -> Vec<egui::Event> {
+        vec![
+            moved(p),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::SHIFT,
+            },
+        ]
+    }
+
+    /// v460 helper: settle the docked mixer under a hovering pointer,
+    /// then fire `notches` shift+wheel notches in the panel's centre and
+    /// let the smoothing tail drain. Returns (hscroll before/after the
+    /// gesture as the timeline sees it) via the app fields the caller
+    /// reads.
+    fn v460_shift_over_mixer(app: &mut App, ctx: &egui::Context, notches: usize) {
+        v335_hover_mixer(app, ctx, 4);
+        let r = app.dock_rects[3];
+        let p = if r[2] > 0.0 && r[3] > 0.0 {
+            egui::pos2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+        } else {
+            app.mix_panel_rect.center()
+        };
+        for _ in 0..notches {
+            v460_frame_shift(app, ctx, v460_shift_notch(p, -3.0));
+        }
+        for _ in 0..4 {
+            v460_frame_shift(app, ctx, vec![moved(p)]);
+        }
+    }
+
+    /// v460 helper: a frame whose RawInput carries the SHIFT modifier
+    /// state the way a real window does (winit sends ModifiersChanged AND
+    /// stamps the wheel event). The wheel-only `frame()` pins never set
+    /// the input-state modifiers, so `i.modifiers.shift` reads false
+    /// there — the real-input path was never exercised.
+    fn v460_frame_shift(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        v460_frame_shift_w(app, ctx, 1440.0, events);
+    }
+
+    fn v460_frame_shift_w(app: &mut App, ctx: &egui::Context, w: f32, events: Vec<egui::Event>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, 853.0),
+            )),
+            time: Some(test_time()),
+            events: std::iter::once(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT))
+                .chain(events)
+                .collect(),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+    }
+
+    /// v460 (card t_4730c27b): shift+wheel over a BOTTOM-docked mixer
+    /// pans its strips sideways (the user report: "shift+scrollwheel
+    /// doesn't currently work on the mixer when on the bottom rack") —
+    /// LINKED moves the shared page offset, the timeline never pans.
+    #[test]
+    fn v460_bottom_dock_shift_wheel_pans_columns_linked() {
+        let mut app = headless_app("v460bl");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.n_tracks = 12;
+        app.side_wins.dock[3] = [1, 2, 0]; // bottom
+        assert_eq!(mixer_edge_class(&app), MixerEdgeClass::TopBottom);
+        assert_eq!(
+            effective_view(mixer_edge_class(&app), &app.mixer_view),
+            MixerView::Columns,
+            "bottom dock defaults to the column view"
+        );
+        let (h0, g0) = (app.mix_hscroll, app.hscroll);
+        v460_shift_over_mixer(&mut app, &ctx, 1);
+        eprintln!(
+            "V460DIAG linked bottom: mix_hscroll {h0} -> {} hscroll {g0} -> {} panel {:?}",
+            app.mix_hscroll, app.hscroll, app.mix_panel_rect
+        );
+        assert!(
+            app.mix_hscroll > h0 + 5.0,
+            "shift+wheel pans the bottom-docked mixer: {h0} -> {}",
+            app.mix_hscroll
+        );
+        assert!(
+            (app.hscroll - g0).abs() < 0.01,
+            "the router must not steal it for timeline pan: {g0} -> {}",
+            app.hscroll
+        );
+    }
+
+    /// v460: PER-STRIP mode, bottom dock — only the cursor column moves.
+    #[test]
+    fn v460_bottom_dock_shift_wheel_pans_columns_per_strip() {
+        let mut app = headless_app("v460bp");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.n_tracks = 12;
+        app.side_wins.dock[3] = [1, 2, 0];
+        app.set_mixer_scroll_linked(false);
+        let g0 = app.hscroll;
+        v460_shift_over_mixer(&mut app, &ctx, 1);
+        let moved_cols = app.mix_col_x.iter().filter(|v| **v > 5.0).count();
+        eprintln!("V460DIAG per-strip bottom: col_x {:?}", &app.mix_col_x[..4]);
+        assert_eq!(moved_cols, 1, "exactly the cursor column panned: {:?}", app.mix_col_x);
+        assert!(app.mix_hscroll.abs() < 0.01, "PER-STRIP never writes the shared offset");
+        assert!((app.hscroll - g0).abs() < 0.01, "no timeline pan");
+    }
+
+    /// v460: the SIDE-docked STRIP view (the v184 narrow-dock overflow rig)
+    /// pans under a real shift+wheel — LINKED slides the shared offset,
+    /// PER-STRIP only the cursor strip's own table.
+    #[test]
+    fn v460_side_dock_strips_shift_wheel_pans() {
+        for linked in [true, false] {
+            let mut app = headless_app("v460sd");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            v184_dock_narrow(&mut app, &ctx);
+            app.set_mixer_scroll_linked(linked);
+            let g0 = app.hscroll;
+            let band = app.mix_strip_rects[1].1;
+            let p = band.center();
+            v460_frame_shift(&mut app, &ctx, v460_shift_notch(p, -3.0));
+            for _ in 0..4 {
+                v460_frame_shift(&mut app, &ctx, vec![moved(p)]);
+            }
+            if linked {
+                assert!(app.mix_scroll_x > 5.0, "linked strips panned: {}", app.mix_scroll_x);
+            } else {
+                assert!(app.mix_strip_off[1] > 5.0, "cursor strip panned: {:?}", &app.mix_strip_off[..3]);
+                assert!(app.mix_scroll_x.abs() < 0.01, "shared offset untouched");
+            }
+            assert!((app.hscroll - g0).abs() < 0.01, "no timeline pan (linked={linked})");
+        }
+    }
+
+    /// v460: BOTTOM dock in the STRIP view (the user may flip the class
+    /// memory) pans the strips too — the `TopBottom` strip layout reads
+    /// the same `mix_scroll_x` law.
+    #[test]
+    fn v460_bottom_dock_strips_shift_wheel_pans() {
+        let mut app = headless_app("v460bs");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.mixer_view.top_bottom = MixerView::Strip;
+        app.side_wins.dock[3] = [1, 2, 0];
+        let g0 = app.hscroll;
+        // A NARROW window (280 pt) makes the bottom dock overflow the
+        // 296 pt strip content floor, so the horizontal axis is live.
+        let hover = egui::pos2(140.0, 700.0);
+        for _ in 0..4 {
+            v460_frame_shift_w(&mut app, &ctx, 280.0, vec![moved(hover)]);
+        }
+        let panel = app.mix_panel_rect;
+        eprintln!("V460DIAG bottom strips panel {panel:?}");
+        assert!(
+            !panel.is_negative() && panel.width() < MIX_STRIP_CONTENT_W,
+            "the bottom strip panel overflows: {panel:?}"
+        );
+        let p = panel.center();
+        v460_frame_shift_w(&mut app, &ctx, 280.0, v460_shift_notch(p, -3.0));
+        for _ in 0..4 {
+            v460_frame_shift_w(&mut app, &ctx, 280.0, vec![moved(p)]);
+        }
+        assert!(app.mix_scroll_x > 5.0, "bottom strips panned: {}", app.mix_scroll_x);
+        assert!((app.hscroll - g0).abs() < 0.01, "no timeline pan");
+    }
+
+    /// v460: a FLOATING column mixer pans under a real shift+wheel.
+    #[test]
+    fn v460_float_columns_shift_wheel_pans() {
+        let mut app = headless_app("v460fl");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.n_tracks = 12;
+        v335_float_columns(&mut app, [300.0, 60.0, 800.0, 300.0]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let c = app.mix_geom.head[1].center();
+        let g0 = app.hscroll;
+        v460_frame_shift(&mut app, &ctx, v460_shift_notch(c, -3.0));
+        for _ in 0..4 {
+            v460_frame_shift(&mut app, &ctx, vec![moved(c)]);
+        }
+        assert!(app.mix_hscroll > 5.0, "floating mixer panned: {}", app.mix_hscroll);
+        assert!((app.hscroll - g0).abs() < 0.01, "no timeline pan");
+    }
+
+    /// v460: the reader law, pure — folded (x+y,0), raw y-only and
+    /// trackpad-x all pan under shift; plain keeps x only.
+    #[test]
+    fn v460_mixer_pan_dx_law() {
+        assert_eq!(mixer_pan_dx(egui::vec2(-9.0, 0.0), true), -9.0);
+        assert_eq!(mixer_pan_dx(egui::vec2(0.0, -9.0), true), -9.0);
+        assert_eq!(mixer_pan_dx(egui::vec2(-9.0, 0.0), false), -9.0);
+        assert_eq!(mixer_pan_dx(egui::vec2(0.0, -9.0), false), 0.0);
     }
 
     /// R1/router: shift+wheel is the mixer's sideways scroller over the
