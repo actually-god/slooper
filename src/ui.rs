@@ -2786,6 +2786,15 @@ pub struct App {
     /// pulls THAT window out, the docked-editor muscle memory), because a tab
     /// group's shared header rect cannot tell its members apart.
     tab_rects: Vec<(usize, [f32; 4])>,
+    /// v422 (card t_c93dc8cb): the layer egui ITSELF gave each window's
+    /// FLOATING chrome, indexed by roster slot — the z-order ground truth
+    /// for `gesture_layer_owns` (the "a gesture fires through a covering
+    /// window" class). Recorded from `Window::show`'s OWN response by
+    /// `note_float_layer` at every float paint site (never reconstructed
+    /// from a builder id — the v385 `float_wheel_layer` drift); the
+    /// docked/hidden slots are cleared every frame by `free_drag_pass`, so
+    /// a stale layer can never win a press. `None` = no float painted.
+    win_float_layers: Vec<Option<egui::LayerId>>,
     /// v47 R2: named window-layout templates (persisted) and the
     /// capture-name box (transient).
     win_layouts: Vec<crate::config::WinLayout>,
@@ -2952,6 +2961,16 @@ pub struct App {
     /// echo reported — the echo fires only on real change, so clicking into
     /// a box and back out never spams the strip.
     metro_grid_key: String,
+    /// v422 (tm-grid-ui): the project's tempo map. Section 0 is a MIRROR of
+    /// the top-bar boxes (`tempo_now()` overrides it at read time, so the
+    /// boxes stay the one editor of section 0); later sections live here
+    /// only. ONE section = today's single-tempo behavior, byte for byte.
+    tempo: crate::tempo::TempoMap,
+    /// v422: the compiled form, keyed by (map, sample rate) — rebuilt only
+    /// when either changes (paint + snap read it every frame).
+    tempo_cache: std::cell::RefCell<
+        Option<(crate::tempo::TempoMap, u32, Arc<crate::tempo::CompiledMap>)>,
+    >,
     /// Index into [`SUBDIVISIONS`] for content quantize / clip snap.
     snap_sub: usize,
     /// Index into [`SUBDIVISIONS`] for the quantize-button grid.
@@ -4156,6 +4175,7 @@ impl App {
             },
             dyn_seed: dyn_seed_for(&cfg.dyn_docks),
             tab_rects: Vec::new(),
+            win_float_layers: Vec::new(),
             win_layouts: cfg.win_layouts.clone(),
             layout_name: String::new(),
             palette: None,
@@ -4240,6 +4260,12 @@ impl App {
                 .position(|(c, _)| *c == cfg.metro_sub)
                 .unwrap_or(0),
             metro_grid_key: String::new(),
+            tempo: crate::tempo::TempoMap::single(
+                cfg.metro_bpm.clamp(20, 300),
+                cfg.metro_num.clamp(1, 16),
+                cfg.metro_sub,
+            ),
+            tempo_cache: std::cell::RefCell::new(None),
             q_sub: sub_idx(cfg.q_sub),
             snap_sub: sub_idx(cfg.snap_sub),
             snap_custom_presets: snap_presets.clone(),
@@ -9675,6 +9701,7 @@ impl App {
             sub: SUBDIVISIONS[self.metro_sub.min(SUBDIVISIONS.len() - 1)].0,
             num: self.metro_num_parsed(),
         });
+        self.publish_tempo();
         self.save_config();
     }
 
@@ -9715,6 +9742,83 @@ impl App {
             .parse::<u32>()
             .unwrap_or(4)
             .clamp(1, 16)
+    }
+
+    /// v422: the live tempo map — the stored sections with section 0
+    /// OVERRIDDEN by the top-bar boxes (bpm / beats / click subdivision), so
+    /// the boxes remain the single editor of section 0 and a one-section map
+    /// is exactly what the boxes say.
+    fn tempo_now(&self) -> crate::tempo::TempoMap {
+        let mut m = self.tempo.clone();
+        let den = m.sections()[0].den;
+        let _ = m.set(
+            0,
+            self.metro_bpm_parsed(),
+            self.metro_num_parsed(),
+            den,
+            SUBDIVISIONS[self.metro_sub.min(SUBDIVISIONS.len() - 1)].0,
+        );
+        m
+    }
+
+    /// v422: the compiled map for the grid painters / snap — `None` while
+    /// the map has ONE section (callers then run their legacy code path
+    /// untouched) or the audio rate is not known yet.
+    fn tempo_compiled(&self) -> Option<Arc<crate::tempo::CompiledMap>> {
+        if self.tempo.len() < 2 || self.sample_rate == 0 {
+            return None;
+        }
+        let now = self.tempo_now();
+        let mut c = self.tempo_cache.borrow_mut();
+        if let Some((m, sr, cm)) = c.as_ref() {
+            if *sr == self.sample_rate && *m == now {
+                return Some(cm.clone());
+            }
+        }
+        let cm = Arc::new(now.compile(self.sample_rate));
+        *c = Some((now, self.sample_rate, cm.clone()));
+        Some(cm)
+    }
+
+    /// v422: the ONE store home for the tempo map. Section 0 flows into the
+    /// top-bar boxes, the compiled map is published to the engine, and the
+    /// metronome push + config save ride `send_metro`.
+    // First production caller: the add-section button card (t_8009db5f);
+    // pinned here by the v422 pins.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn set_tempo_map(&mut self, map: crate::tempo::TempoMap) {
+        let s0 = map.sections()[0];
+        self.metro_bpm = s0.bpm.to_string();
+        self.metro_num = s0.num.to_string();
+        if let Some(i) = SUBDIVISIONS.iter().position(|(c, _)| *c == s0.sub) {
+            self.metro_sub = i;
+        }
+        let n = map.len();
+        self.tempo = map;
+        self.send_metro();
+        // Echo law (v173): a map edit names its outcome on the status strip.
+        self.status = if n == 1 {
+            "tempo map: one section".into()
+        } else {
+            format!("tempo map: {n} sections")
+        };
+    }
+
+    /// v422: publish the compiled map (None for one section) to the engine.
+    fn publish_tempo(&self) {
+        self.backend
+            .engine
+            .set_tempo_map(self.tempo_compiled());
+    }
+
+    /// v422: snap a timeline position to the snap grid OF ITS TEMPO SECTION
+    /// (grid lines restart at each section's downbeat). One section / snap
+    /// off = the legacy `snap_start(pos, snap_unit())`.
+    fn snap_to(&self, pos: u64) -> u64 {
+        match (self.snap_on, self.tempo_compiled()) {
+            (true, Some(m)) => m.snap(pos, self.snap_denom()),
+            _ => snap_start(pos, self.snap_unit()),
+        }
     }
 
     /// v411: the ONE global loop-record toggle home (top-bar button + MCP
@@ -12542,7 +12646,7 @@ impl App {
                 .mark_project(),
         );
         self.last_auto_asset = Some(id); // v34 R1
-        let pos = snap_start(start, self.snap_unit());
+        let pos = self.snap_to(start);
         let lane = self.arr.place_auto(
                 i,
                 Clip::new(id, pos),
@@ -13095,7 +13199,7 @@ impl App {
         self.drum_resolve();
         let t = self.drum.track.min(self.n_tracks.saturating_sub(1));
         let step = self.drum.step_samples(self.bar_samples(), self.beats());
-        let base = snap_start(self.backend.engine.pos(), self.snap_unit());
+        let base = self.snap_to(self.backend.engine.pos());
         self.drum.ensure_rows(self.kit(t).len());
         let grid = self.drum.grid.clone();
         let pads: Vec<(Option<usize>, bool)> =
@@ -16178,7 +16282,7 @@ impl App {
             .mark_project(),
         );
         self.last_auto_asset = Some(id); // v34 R1: newest curve = overwrite fallback
-        let pos = at.unwrap_or_else(|| snap_start(self.backend.engine.pos(), self.snap_unit()));
+        let pos = at.unwrap_or_else(|| self.snap_to(self.backend.engine.pos()));
         let lane = self
             .arr
             .place_auto(
@@ -16463,7 +16567,7 @@ impl App {
         self.assets.push(
             Asset::midi(id, name.clone(), path, pat, false).mark_project(),
         );
-        let pos = snap_start(start, self.snap_unit());
+        let pos = self.snap_to(start);
         let lane = self.arr.place_auto(t, Clip::new(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
         // Re-scan so the rack shows the new file instantly.
         self.rack_reindex_after_write(Some(0));
@@ -21080,7 +21184,7 @@ impl App {
         self.assets.push(
             Asset::midi(id, name.clone(), path, pat, false).mark_project(),
         );
-        let pos = snap_start(self.backend.engine.pos(), self.snap_unit());
+        let pos = self.snap_to(self.backend.engine.pos());
         let track = track.min(self.n_tracks - 1);
         let lane = self.arr.place_auto(
             track,
@@ -23910,6 +24014,8 @@ impl App {
         let resp = w.show(ctx, |ui| {
             body_clipped(ui, |ui| self.embed_body(ui, xid, size, painted))
         });
+        // v422: the layer egui gave THIS float — the occlusion gate's truth.
+        note_float_layer(self, idx, resp.as_ref().map(|r| r.response.layer_id));
         if !open {
             // The chrome's X IS the window-manager close: same WM_CLOSE
             // protocol as the top-level container, so teardown order and
@@ -24543,7 +24649,7 @@ impl App {
         // not a recorded take); with auto-quantize ON, placement stays on
         // the snap grid so the re-gridded content keeps its on-grid law.
         let pos = if self.auto_quantize {
-            snap_start(at, self.snap_unit())
+            self.snap_to(at)
         } else {
             at
         };
@@ -24971,13 +25077,13 @@ impl App {
                     .collect(),
             })
             .collect();
-        Project {
+        let mut pr = Project {
             format: project::FORMAT.into(),
             version: project::BASE_VERSION,
             name,
-            // v407: no App-side tempo map yet (tm-model-b); a one-section
-            // save is the unchanged v3 shape. v422: the project default
-            // follow mode rides in the same object (None while `Time`).
+            // v407/v422: the project default follow mode rides in the same
+            // object (None while `Time`); `set_tempo_map` below layers the
+            // section list on top (a one-section save stays the v3 shape).
             tempo: Project::pack_tempo(Vec::new(), self.follow_default),
             // v34 R8: every picker's last folder travels with the file.
             dirs: {
@@ -25052,7 +25158,10 @@ impl App {
             drum_kits: self.kits_for_save(),
             sampler_maps: self.sampler_maps.clone(),
             sample_edits: self.sample_edits.clone(),
-        }
+        };
+        // v422: the tempo map rides the project (one section = unchanged v3).
+        pr.set_tempo_map(&self.tempo_now());
+        pr
     }
 
     /// Write audio for new/edited assets, then the project file itself.
@@ -25629,6 +25738,9 @@ impl App {
             .iter()
             .position(|(c, _)| *c == pr.metro.sub)
             .unwrap_or(0);
+        // v422: the saved map (one section for every pre-map file).
+        self.tempo = pr.tempo_map();
+        self.publish_tempo();
         self.q_sub = SUBDIVISIONS
             .iter()
             .position(|(c, _)| *c == pr.quantize.q_sub)
@@ -28534,6 +28646,8 @@ impl App {
                 }
             })
         });
+        // v422: the layer egui gave THIS float — the occlusion gate's truth.
+        note_float_layer(self, idx, resp.as_ref().map(|r| r.response.layer_id));
         if let Some(out) = resp.as_ref().map(|r| r.response.rect) {
             self.dyn_remember(idx, out);
         }
@@ -31121,6 +31235,65 @@ fn win_chip_occluded(ctx: &egui::Context, own: &[f32; 4], chip: egui::Rect) -> b
     })
 }
 
+/// v422 (card t_c93dc8cb): record the layer egui ITSELF used for a
+/// window's floating chrome — the drift-proof source for the occlusion
+/// gate. `Window::show` hands back the area's own `Response`, whose
+/// `layer_id` IS the layer the window painted on; reconstructing it from a
+/// builder id instead would need every window class to agree on one id
+/// (the v385 `float_wheel_layer` drift its own doc comment warns about).
+/// Called right after `show` at EVERY float paint site (`draw_float`,
+/// `dyn_window`, `embed_chrome`). A window class that forgets it owns no
+/// layer, so the gate yields its gestures — fail-CLOSED, never a silent
+/// pass-through.
+fn note_float_layer(app: &mut App, idx: usize, layer: Option<egui::LayerId>) {
+    let n = win_count(app);
+    if app.win_float_layers.len() < n {
+        app.win_float_layers.resize(n, None);
+    }
+    if let Some(slot) = app.win_float_layers.get_mut(idx) {
+        *slot = layer;
+    }
+}
+
+/// v422 (card t_c93dc8cb): THE occlusion gate every geometric hit-test in
+/// `free_drag_pass` runs before it consumes a press/tap. Raw rect
+/// containment answers "is the point inside the window's STORED rect"; it
+/// cannot answer "is the point inside the window the user actually sees".
+/// With floating window B stacked on floating window A, a press that
+/// visually lands on B's body used to re-dock the hidden A through A's
+/// dock-button chip (consume-before-carry then swallowed B's own click) or
+/// carry / menu / toggle the covered A — the reported "elements fire
+/// through subwindows" class, one class over from v385's wheel law: egui's
+/// area stack IS the z-order of record.
+///
+/// `ctx.layer_id_at(p)` is the top-most layer at the point (last frame's
+/// paint — the same frame the v385 wheel gates read, since the input pass
+/// runs before this frame's windows paint):
+///
+/// * no `Order::Middle` layer there → nothing floats over the point → the
+///   candidate owns it. A docked body paints inside the panel tree, i.e.
+///   on egui's background layer, so an uncovered dock band keeps every
+///   header gesture byte-identically (AC5);
+/// * a `Order::Middle` layer there → it must BE the candidate's own
+///   recorded float layer. Any other window's layer means the candidate is
+///   COVERED, and it yields the gesture ENTIRELY (neither consumes,
+///   carries nor menus it).
+///
+/// Deliberately Middle-only: Foreground-layer bleed (another window's dock
+/// chip, the corner map, the theme canvas) is the sibling PAINT cards'
+/// class (t_7064e4d8 / t_20298af0 / t_56ff16c1) — gating input on it here
+/// would tie gesture ownership to painters this card does not own.
+fn gesture_layer_owns(ctx: &egui::Context, app: &App, idx: usize, p: egui::Pos2) -> bool {
+    let top = ctx.layer_id_at(p);
+    if !top.is_some_and(|t| t.order == egui::Order::Middle) {
+        return true;
+    }
+    match app.win_float_layers.get(idx).copied().flatten() {
+        Some(own) => top == Some(own),
+        None => false,
+    }
+}
+
 fn is_docked(app: &App, idx: usize) -> bool {
     if idx < 4 {
         app.side_wins.dock[idx][0] == 1
@@ -32282,9 +32455,27 @@ fn undock_to(app: &mut App, idx: usize, at: [f32; 2]) {
 /// already carry an egui context menu on their title), and a DOUBLE-click
 /// toggles docked <-> floating (the standard docked-editor muscle memory).
 fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
+    // v422 (card t_c93dc8cb): the occlusion gate reads LAST frame's paint
+    // (this pass runs before the floats paint). A window that is docked or
+    // hidden RIGHT NOW owns no float layer — drop its record so a stale
+    // layer can never win a press; the paint paths re-record every frame a
+    // window actually floats.
+    let n = win_count(app);
+    app.win_float_layers.truncate(n);
+    app.win_float_layers.resize(n, None);
+    for idx in 0..n {
+        if is_docked(app, idx) || !win_visible(app, idx) {
+            app.win_float_layers[idx] = None;
+        }
+    }
     /// The title-bar band of a visible window (docked or floating), if
     /// `pt` is on it. Top-down so the visually topmost header wins.
-    fn header_hit(app: &App, pt: egui::Pos2, floats_only: bool) -> Option<usize> {
+    fn header_hit(
+        app: &App,
+        ctx: &egui::Context,
+        pt: egui::Pos2,
+        floats_only: bool,
+    ) -> Option<usize> {
         // v47 R1: a tab IS a title bar — map the point onto the member
         // that owns the tab before any shared group header geometry.
         if !floats_only {
@@ -32305,6 +32496,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 win_rect(app, idx)
             };
             if r[2] < 8.0 {
+                continue;
+            }
+            // v422: ONE gate home — a covered window's header answers NO
+            // gesture (the carry grab below, the right-click slot menu and
+            // the double-click→float all resolve through here).
+            if !gesture_layer_owns(ctx, app, idx, pt) {
                 continue;
             }
             // v321 (card t_0e25f705): ONE carve-out home — the same
@@ -32341,7 +32538,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
     // On the press frame `interact_pos` IS the press position.
     let press_pos = pos.unwrap_or_default();
     if rpressed {
-        if let Some(idx) = pos.and_then(|p| header_hit(app, p, true)) {
+        if let Some(idx) = pos.and_then(|p| header_hit(app, ui.ctx(), p, true)) {
             app.win_menu = Some((idx, [press_pos.x, press_pos.y]));
             app.win_menu_armed = false;
         }
@@ -32353,7 +32550,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         // as another >=2 click) from toggling straight back.
         let now = ui.ctx().input(|i| i.time);
         if let Some(idx) = pos
-            .and_then(|p| header_hit(app, p, false))
+            .and_then(|p| header_hit(app, ui.ctx(), p, false))
             .filter(|_| now >= app.dbl_dock_lock)
         {
             app.dbl_dock_lock = now + 0.35;
@@ -32384,6 +32581,13 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 }
                 let r = win_rect(app, idx);
                 if r[2] <= 8.0 {
+                    continue;
+                }
+                // v422: ONE gate home — a chip answers only a press the
+                // user can SEE it: a floating window stacked on top of this
+                // one owns the point, and the cover's own click must
+                // survive (consume-before-carry used to swallow it).
+                if !gesture_layer_owns(ui.ctx(), app, idx, p) {
                     continue;
                 }
                 // v277 (card t_e780ec9c): a press on the mixer float's link
@@ -32444,6 +32648,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                     win_rect(app, idx)
                 };
                 if r[2] < 8.0 {
+                    continue;
+                }
+                // v422: ONE gate home — a covered window's header is not
+                // grabbable; the carry would otherwise pull the hidden
+                // window out from under the covering one.
+                if !gesture_layer_owns(ui.ctx(), app, idx, press_pos) {
                     continue;
                 }
                 if header_grab_rect(idx, &r).contains(press_pos) {
@@ -33786,6 +33996,8 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     // offered rect — the window frame is CONTENT-sized.
     let holding = app.float_rect_hold_get(idx).is_some();
     let resp = w.show(ui.ctx(), |ui| forced_body(holding, ui, |ui| window_body(ui, app, idx)));
+    // v422: the layer egui gave THIS float — the occlusion gate's truth.
+    note_float_layer(app, idx, resp.as_ref().map(|r| r.response.layer_id));
     set_visible(app, idx, vis);
     if let Some(out) = resp.map(|r| r.response.rect) {
         // Remember the live rect so the next launch (or window toggle)
@@ -40769,6 +40981,15 @@ fn paint_grid(
             tint.unwrap_or(crate::kit::SPEC_BG)
         },
     );
+    // v422 (tm-grid-ui): a multi-section tempo map paints every section's
+    // OWN lines (its bpm, its numerator, its downbeat anchor) through the
+    // same three brightness tiers. A one-section map takes the legacy body
+    // below untouched (pixel-identical, pinned by the v340 line-set pins).
+    if let Some(map) = app.tempo_compiled() {
+        paint_grid_sections(p, app, &map, rect, px, sr, ruler, x0);
+        paint_grid_playhead(ui, app, rect, px, sr, ruler, x0);
+        return;
+    }
     let beat_px = quantize::beat_samples(sr as u32, app.bpm()) * (px / sr);
     let num = app.beats() as u64;
     // Sub-beat snap tier: follow the snap combo, but only while the step
@@ -40845,6 +41066,21 @@ fn paint_grid(
             }
         }
     }
+    paint_grid_playhead(ui, app, rect, px, sr, ruler, x0);
+}
+
+/// v422: the playhead half of [`paint_grid`] (shared by the legacy and the
+/// multi-section body — one painter, one stroke).
+fn paint_grid_playhead(
+    ui: &mut egui::Ui,
+    app: &App,
+    rect: egui::Rect,
+    px: f64,
+    sr: f64,
+    ruler: bool,
+    x0: f32,
+) {
+    let p = ui.painter();
     // Playhead: the ruler paints its own segment; the track stack gets ONE
     // continuous line painted over lanes and separation bars together (see
     // `central_panels`), so it never breaks at a track boundary.
@@ -40855,6 +41091,78 @@ fn paint_grid(
             p.line_segment(
                 [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
                 egui::Stroke::new(1.6, COL_PLAYHEAD),
+            );
+        }
+    }
+}
+
+/// v422: the whole-note denominator of the sub-beat snap tier the grid
+/// paints (custom `1/N` wins, else the built-in steps/beat row; `None` =
+/// no sub-beat tier) — the legacy painter's `steps` / `snap_custom` rule.
+fn grid_snap_tier_denom(app: &App) -> Option<u32> {
+    match app.snap_custom {
+        Some(n) => Some(n),
+        None => {
+            let steps = SUBDIVISIONS[app.snap_sub].0;
+            (steps > 1).then(|| quantize::denom_of_steps(steps))
+        }
+    }
+}
+
+/// v422: line x positions of the multi-section grid, in paint order (snap
+/// under beat under bar, section by section) with the line's tier, 0-based
+/// bar and bar length in samples. ONE source for the painter and its pin.
+fn section_grid_xs(
+    app: &App,
+    map: &crate::tempo::CompiledMap,
+    rect: egui::Rect,
+    px: f64,
+    sr: f64,
+    x0: f32,
+) -> Vec<(f32, crate::tempo::GridKind, u32, f64)> {
+    let pps = px / sr;
+    let lo = ((rect.min.x - 1.0 - x0).max(0.0) as f64) / pps;
+    let hi = ((rect.max.x + 1.0 - x0).max(0.0) as f64) / pps;
+    map.grid_lines(lo, hi, pps, grid_snap_tier_denom(app))
+        .into_iter()
+        .map(|l| (x0 + (l.s * pps) as f32, l.kind, l.bar, l.bar_span))
+        .filter(|(x, ..)| *x >= rect.min.x - 1.0 && *x <= rect.max.x + 1.0)
+        .collect()
+}
+
+/// v422: the multi-section body of [`paint_grid`] — same strokes, tones and
+/// bar numbers as the legacy body (laws 6/7: shared tiers, no new colors),
+/// lines positioned per section.
+#[allow(clippy::too_many_arguments)]
+fn paint_grid_sections(
+    p: &egui::Painter,
+    app: &App,
+    map: &crate::tempo::CompiledMap,
+    rect: egui::Rect,
+    px: f64,
+    sr: f64,
+    ruler: bool,
+    x0: f32,
+) {
+    use crate::tempo::GridKind;
+    let pps = px / sr;
+    for (x, kind, bar, bar_span) in section_grid_xs(app, map, rect, px, sr, x0) {
+        let (w, col) = match kind {
+            GridKind::Snap => (0.6, COL_SNAP_LINE),
+            GridKind::Beat => (0.6, COL_BEAT_LINE),
+            GridKind::Bar => (1.3, COL_BAR_LINE),
+        };
+        p.line_segment(
+            [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+            egui::Stroke::new(w, col),
+        );
+        if ruler && kind == GridKind::Bar && bar_span * pps > 44.0 {
+            p.text(
+                egui::pos2(x + 3.0, rect.min.y + 3.0),
+                egui::Align2::LEFT_TOP,
+                format!("{}", bar + 1),
+                egui::FontId::proportional(10.0),
+                Color32::GRAY,
             );
         }
     }
@@ -40994,8 +41302,7 @@ fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
         }
         if let Some(h) = app.drag_loop_handle {
             if resp.dragged() {
-                let snapu = app.snap_unit();
-                let pos = snap_start(s_at(x0, pt.x, sr, px), snapu);
+                let pos = app.snap_to(s_at(x0, pt.x, sr, px));
                 let bar = app.bar_samples();
                 let (mut s, mut e) = (
                     app.loop_area.0,
@@ -41523,7 +41830,7 @@ fn lane_row(
             egui::pos2(rect.min.x, rect.min.y),
             egui::pos2(rect.max.x, rect.max.y),
         );
-        let ns = snap_start(s_at(x0, pt.x, sr, px), snapu);
+        let ns = app.snap_to(s_at(x0, pt.x, sr, px));
         let len = app.asset_len(a as u32);
         let gx0 = x_of(x0, ns, sr, px).clamp(rect.min.x, rect.max.x);
         let gx1 = x_of(x0, ns + len, sr, px).clamp(rect.min.x + 2.0, rect.max.x);
@@ -41668,7 +41975,7 @@ fn lane_row(
     if let Some(a) = resp.dnd_release_payload::<usize>().map(|a| *a) {
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
             if rect.contains(pt) {
-                let ns = snap_start(s_at(x0, pt.x, sr, px), snapu);
+                let ns = app.snap_to(s_at(x0, pt.x, sr, px));
                 app.arr.insert(t, k, Clip::new(a as u32, ns));
                 let li = app.arr.tracks[t].lanes[k].clips.len() - 1;
                 app.select_one((t, k, li));
@@ -41691,7 +41998,7 @@ fn lane_row(
     if !app.os_drops.is_empty() {
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
             if rect.contains(pt) && !over_side_window(app, pt) {
-                let pos = snap_start(s_at(x0, pt.x, sr, px), snapu);
+                let pos = app.snap_to(s_at(x0, pt.x, sr, px));
                 let mut placed: Vec<(usize, usize, usize)> = Vec::new();
                 let mut names: Vec<String> = Vec::new();
                 let mut bad: Vec<String> = Vec::new();
@@ -41994,7 +42301,13 @@ fn lane_row(
                 } else if rect.contains(pt) {
                     let unit = (snapu as u64).max(1);
                     let raw = s_at(x0, pt.x, sr, px);
-                    let cand = snap_start(raw, unit as f64);
+                    // v422: the legacy truncated-unit snap stays for ONE
+                    // section (byte-identical); a map snaps per section.
+                    let cand = if app.tempo_compiled().is_some() {
+                        app.snap_to(raw)
+                    } else {
+                        snap_start(raw, unit as f64)
+                    };
                     app.apply_clip_edge(r, cand, unit);
                 }
             } else if let Some((tt, kk, cc, idx)) = app.auto_node {
@@ -42048,7 +42361,7 @@ fn lane_row(
                     }
                 }
             } else if let Some(d) = app.drag_clip.clone() {
-                let new_base = snap_start(s_at(x0, pt.x, sr, px).saturating_add(d.grab), snapu);
+                let new_base = app.snap_to(s_at(x0, pt.x, sr, px).saturating_add(d.grab));
                 let dx = new_base as i64 - d.base0 as i64;
                 if dx != 0 {
                     for (tt, kk, cc, p0, _) in &d.items {
@@ -63194,6 +63507,483 @@ mod tests {
             )),
             "USAGE.md states the wheel-follows-cursor rule"
         );
+    }
+
+    // ---- v422 (card t_c93dc8cb): a gesture must not fire through a covering window ----
+    //
+    // The class (t_04f29349 RC-hit): every title-bar gesture in
+    // `free_drag_pass` hit-tested raw rect containment against each visible
+    // window's STORED rect with no layer/occlusion check, so with floating
+    // window B stacked on floating window A a press that visually lands on
+    // B's body could (a) re-dock the hidden A through A's dock-button chip
+    // (consume-before-carry then swallowed B's own click) or (b) carry /
+    // right-click-menu / double-click-toggle the covered A. The fix is the
+    // v385 wheel law one class over: egui's area stack IS the z-order of
+    // record (`gesture_layer_owns`), and the layer each float actually
+    // painted on is recorded from egui's OWN response (`note_float_layer`)
+    // — never reconstructed from a builder id (the v385 `float_wheel_layer`
+    // drift this card's helper must not repeat).
+
+    /// The v422 rig: the rack (idx 0) and the bindings window (idx 1) both
+    /// FLOATING, the bindings window stacked ON TOP of the rack so its BODY
+    /// covers the rack's dock-button chip and header band. Primary floats
+    /// paint idx-ascending inside `side_frames`, so the higher idx is
+    /// egui's top-most layer wherever the two overlap; the v305 forced-rect
+    /// lever pins the geometry (the v385 pin's pattern). Returns the press
+    /// point — the hidden rack's dock-button chip centre — plus both
+    /// settled rects.
+    fn v422_stack_rig(app: &mut App, ctx: &egui::Context) -> (egui::Pos2, [f32; 4], [f32; 4]) {
+        frame(app, ctx, vec![]);
+        app.side_wins.dock[0] = [0, 0, 0]; // rack floats
+        app.side_wins.dock[1] = [0, 2, 1]; // bindings floats — and paints ON TOP
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let ar = [300.0f32, 180.0, 420.0, 300.0];
+        *win_rect_mut(app, 0) = ar;
+        app.request_float_rect(0, ar);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let chip = win_dock_btn_rect(&win_rect(app, 0)).expand(2.0).center();
+        // The cover sits above-LEFT of the chip and its 27 px header band
+        // ends 43 px above it, so the chip point lands on the cover's BODY.
+        let br = [chip.x - 60.0, chip.y - 70.0, 420.0, 300.0];
+        *win_rect_mut(app, 1) = br;
+        app.request_float_rect(1, br);
+        for _ in 0..5 {
+            frame(app, ctx, vec![]);
+        }
+        (chip, win_rect(app, 0), win_rect(app, 1))
+    }
+
+    /// AC1 (the reported bug): a press that visually lands on the COVERING
+    /// window must not reach the hidden window's dock-button chip. Pre-fix
+    /// the chip loop accepted the raw rect hit and re-docked the hidden
+    /// rack. The control leg proves the gesture machinery itself works, so
+    /// the pin cannot pass vacuously.
+    #[test]
+    fn v422_press_through_covering_window_does_not_dock_hidden_window() {
+        let mut app = headless_app("v422dockbtn");
+        let ctx = egui::Context::default();
+        let (p, ar, br) = v422_stack_rig(&mut app, &ctx);
+        let cover = egui::Rect::from_min_size(egui::pos2(br[0], br[1]), egui::vec2(br[2], br[3]));
+        // Geometry sanity: the point IS the hidden rack's dock-button chip
+        // and sits inside the covering window's body (below its header).
+        assert!(
+            win_dock_btn_rect(&ar).expand(2.0).contains(p),
+            "the point is the rack's dock-button chip"
+        );
+        assert!(
+            cover.contains(p) && p.y > br[1] + WIN_HEAD_H,
+            "… and the covering window's body"
+        );
+        eprintln!(
+            "DIAG v422 dockbtn chip={p:?} rack={ar:?} cover={br:?} top={:?}",
+            ctx.layer_id_at(p)
+        );
+
+        // --- COVERED: nothing may act on the hidden window ---
+        let before = win_rect(&app, 0);
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(p, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            !is_docked(&app, 0),
+            "a press through the covering window must NOT re-dock the hidden window"
+        );
+        assert!(
+            app.free_drag.is_none(),
+            "… and must not start a carry of the covering window"
+        );
+        assert!(
+            app.drag_pending.is_none(),
+            "… no pending carry either"
+        );
+        assert_eq!(win_rect(&app, 0), before, "the hidden window does not move");
+
+        // --- CONTROL: the same press on the EXPOSED chip docks it ---
+        let away = [p.x + 420.0, p.y + 280.0, 300.0, 200.0];
+        *win_rect_mut(&mut app, 1) = away;
+        app.request_float_rect(1, away);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        click_pt(&mut app, &ctx, p);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            is_docked(&app, 0),
+            "control: the EXPOSED chip press does dock the window"
+        );
+    }
+
+    /// The v422 link-chip rig: the MIXER (idx 3) floating, covered by the
+    /// DRUM MACHINE window. The cover MUST be a dynamic window: dyn
+    /// windows paint after `side_frames` (ui_root runs them past
+    /// `central_panels`), so they are egui's top-most layer over a primary
+    /// float — a primary cover would paint UNDER the mixer and prove
+    /// nothing. Returns the chip centre, the mixer rect and the drums slot.
+    fn v422_link_rig(app: &mut App, ctx: &egui::Context) -> (egui::Pos2, [f32; 4], usize, [f32; 4]) {
+        frame(app, ctx, vec![]);
+        app.show_mixer = true;
+        app.side_wins.dock[3] = [0, 2, 1]; // mixer floats
+        app.show_drums = true; // dynamic window: floats by default
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let mr = [260.0f32, 160.0, 560.0, 320.0];
+        *win_rect_mut(app, 3) = mr;
+        app.request_float_rect(3, mr);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let didx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Drums)
+            .map(|n| 4 + n)
+            .expect("drums slot registered");
+        let chip = win_link_chip_rect(&win_rect(app, 3)).expand(2.0).center();
+        let dr = [chip.x - 90.0, chip.y - 80.0, 520.0, 340.0];
+        *win_rect_mut(app, didx) = dr;
+        app.request_float_rect(didx, dr);
+        for _ in 0..5 {
+            frame(app, ctx, vec![]);
+        }
+        (chip, win_rect(app, 3), didx, win_rect(app, didx))
+    }
+
+    /// AC2: the mixer's v277 link chip is the SAME consume-before-carry
+    /// loop as the dock button — a press through the covering window must
+    /// not flip the hidden mixer's link bit either (the control leg proves
+    /// the exposed chip still flips it).
+    #[test]
+    fn v422_link_chip_yield_through_covering_window() {
+        let mut app = headless_app("v422link");
+        let ctx = egui::Context::default();
+        let (p, mr, didx, dr) = v422_link_rig(&mut app, &ctx);
+        let cover = egui::Rect::from_min_size(egui::pos2(dr[0], dr[1]), egui::vec2(dr[2], dr[3]));
+        assert!(
+            win_link_chip_rect(&mr).expand(2.0).contains(p),
+            "the point is the mixer's link chip"
+        );
+        assert!(
+            cover.contains(p) && p.y > dr[1] + WIN_HEAD_H,
+            "… through the covering window's body"
+        );
+        eprintln!(
+            "DIAG v422 linkchip chip={p:?} mixer={mr:?} drums slot={didx} rect={dr:?} top={:?}",
+            ctx.layer_id_at(p)
+        );
+        let link0 = app.mixer_follow_tracks;
+        click_pt(&mut app, &ctx, p);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            app.mixer_follow_tracks, link0,
+            "a press through the covering window must not flip the hidden mixer's link chip"
+        );
+
+        // --- CONTROL: the exposed chip flips it ---
+        let away = [p.x + 460.0, p.y + 300.0, 300.0, 200.0];
+        *win_rect_mut(&mut app, didx) = away;
+        app.request_float_rect(didx, away);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        click_pt(&mut app, &ctx, p);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_ne!(
+            app.mixer_follow_tracks, link0,
+            "control: the EXPOSED link chip flips the mixer link"
+        );
+    }
+
+    /// AC3: the three HEADER gestures (carry grab, right-click slot menu,
+    /// double-click dock toggle) answer only the window the user can see.
+    /// All three are covered-legs here; the exposed legs are the stock
+    /// family (v43_float_title_menu_docks, v43_dbl_title_toggles_dock_float,
+    /// v321 carry) plus the docked control pin below — and the control leg
+    /// inside this pin proves the gate is not a blanket reject.
+    #[test]
+    fn v422_header_gestures_yield_to_covering_window() {
+        let mut app = headless_app("v422header");
+        let ctx = egui::Context::default();
+        let (chip, ar, br) = v422_stack_rig(&mut app, &ctx);
+        // A point on the HIDDEN rack's header-grab band that the cover's
+        // BODY overlaps: 20 px left of the rack's grab-band right edge.
+        let hp = egui::pos2(
+            ar[0] + ar[2] - WIN_BTN_STRIP - WIN_DOCK_BTN_W - 6.0 - 20.0,
+            ar[1] + 13.0,
+        );
+        let cover = egui::Rect::from_min_size(egui::pos2(br[0], br[1]), egui::vec2(br[2], br[3]));
+        assert!(
+            header_grab_rect(0, &ar).contains(hp),
+            "the point is on the hidden window's header grab band"
+        );
+        assert!(
+            cover.contains(hp) && hp.y > br[1] + WIN_HEAD_H,
+            "… through the covering window's body"
+        );
+        eprintln!(
+            "DIAG v422 header pt={hp:?} rack={ar:?} cover={br:?} top={:?}",
+            ctx.layer_id_at(hp)
+        );
+
+        // (a) CARRY: press + hold must not arm a carry of the hidden
+        // window. v321 law: a press arms the carry on TRAVEL (> 6 px) or on
+        // a HOLD (>= DOCK_CARRY_ARM_S = 0.25 s) — hold it still long
+        // enough, and assert WHILE the press is still held: a dropped
+        // carry has already cleared `free_drag`, so asserting after the
+        // release would pass vacuously.
+        let dock0 = app.side_wins.dock[0];
+        let rect0 = win_rect(&app, 0);
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(hp), btn(hp, egui::PointerButton::Primary, true)],
+        );
+        for _ in 0..24 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.free_drag.is_none(),
+            "a carry through the covering window must not arm"
+        );
+        assert!(
+            app.drag_pending.is_none(),
+            "… no pending carry either"
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(hp, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(win_rect(&app, 0), rect0, "the hidden window does not move");
+        assert_eq!(
+            app.side_wins.dock[0], dock0,
+            "the hidden window is neither docked nor floated by the gesture"
+        );
+
+        // (b) RIGHT-CLICK: no slot menu for the covered window.
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(hp), btn(hp, egui::PointerButton::Secondary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(hp, egui::PointerButton::Secondary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.win_menu.is_none(),
+            "a right-press through the covering window opens no slot menu for the hidden window"
+        );
+
+        // (c) DOUBLE-CLICK: no dock toggle for the covered window. The
+        // mash lockout (v20 family) needs >= 0.35 s of frames first.
+        for _ in 0..30 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let was = is_docked(&app, 0);
+        frame(&mut app, &ctx, vec![moved(hp), btn(hp, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(hp, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![moved(hp), btn(hp, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(hp, egui::PointerButton::Primary, false)]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            is_docked(&app, 0),
+            was,
+            "a double-click through the covering window does not toggle the hidden window"
+        );
+
+        // --- CONTROL: with the cover moved away the header gesture fires ---
+        let away = [chip.x + 420.0, chip.y + 280.0, 300.0, 200.0];
+        *win_rect_mut(&mut app, 1) = away;
+        app.request_float_rect(1, away);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let r2 = win_rect(&app, 0);
+        let hp2 = egui::pos2(r2[0] + 40.0, r2[1] + 13.0);
+        assert!(
+            header_grab_rect(0, &r2).contains(hp2),
+            "control geometry: the point is on the exposed header"
+        );
+        frame(&mut app, &ctx, vec![moved(hp2)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(hp2), btn(hp2, egui::PointerButton::Secondary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(hp2, egui::PointerButton::Secondary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.win_menu.is_some(),
+            "control: the EXPOSED header right-press opens the slot menu"
+        );
+    }
+
+    /// AC5 (the no-regression leg): with NOTHING floating over it, a
+    /// docked window's header keeps every gesture — the carry arms and the
+    /// double-click still toggles dock <-> float. A docked body paints
+    /// inside the panel tree (egui's background layer), so the gate must
+    /// never reject an uncovered dock band.
+    #[test]
+    fn v422_docked_header_gestures_unchanged_when_uncovered() {
+        let mut app = headless_app("v422docked");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let h = app.dock_rects[0]; // rack docked left: the stock layout
+        assert!(h[2] > 8.0, "docked header rect recorded");
+        let dp = egui::pos2(h[0] + 30.0, h[1] + 12.0);
+        eprintln!(
+            "DIAG v422 docked header pt={dp:?} rect={h:?} top={:?}",
+            ctx.layer_id_at(dp)
+        );
+
+        // (a) carry: a docked header press arms exactly as before.
+        frame(&mut app, &ctx, vec![moved(dp)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(dp), btn(dp, egui::PointerButton::Primary, true)],
+        );
+        frame(&mut app, &ctx, vec![moved(dp + egui::vec2(40.0, 0.0))]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.free_drag.is_some(),
+            "an UNCOVERED docked header still arms the carry"
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(dp + egui::vec2(40.0, 0.0), egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(is_docked(&app, 0), "… and an off-band drop stays docked (v44 law)");
+
+        // (b) double-click: docked <-> float toggle unchanged.
+        let h2 = app.dock_rects[0];
+        let dp2 = egui::pos2(h2[0] + 30.0, h2[1] + 12.0);
+        frame(&mut app, &ctx, vec![moved(dp2), btn(dp2, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(dp2, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![moved(dp2), btn(dp2, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(dp2, egui::PointerButton::Primary, false)]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            app.side_wins.dock[0][0], 0,
+            "double-click floated the uncovered docked window"
+        );
+    }
+
+    /// AC4 (no per-site drift): the five geometric consumers in
+    /// `free_drag_pass` — the dock-button chip, the mixer's link chip, the
+    /// header carry grab, the right-click slot menu and the double-click
+    /// dock toggle — resolve through ONE gate home, and the layer record
+    /// has ONE writer called at EVERY float paint site. Scanned over the
+    /// PRODUCTION text only (the v86 idiom) so this pin's own source cannot
+    /// satisfy a needle, and every needle is concat-split for the same
+    /// reason (the repo's source-pin trap, both polarities).
+    #[test]
+    fn v422_every_free_drag_hit_test_runs_the_layer_gate() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        // THE one home: each helper is defined exactly once.
+        for (needle, n) in [
+            (concat!("fn gesture_layer_owns", "("), 1),
+            (concat!("fn note_float_layer", "("), 1),
+        ] {
+            assert_eq!(
+                prod.matches(needle).count(),
+                n,
+                "{needle} must have exactly {n} definition(s) — ONE home"
+            );
+        }
+        // The record is ONE App field (roster-slot indexed).
+        assert_eq!(
+            prod.matches("win_float_layers: Vec<Option<egui::LayerId>>").count(),
+            1,
+            "the float-layer record is ONE App field"
+        );
+        // THREE gated consumer loops inside free_drag_pass: the chip loop
+        // (dock button + link chip), `header_hit` (slot menu + double-click
+        // toggle — both resolve through it) and the carry-grab loop. A
+        // fourth rect consumer appearing without a gate is exactly the
+        // drift this pin exists to catch.
+        let drag = v86_fn_region(prod, "fn free_drag_pass(");
+        assert_eq!(
+            drag.matches(concat!("if !", "gesture_layer_owns(")).count(),
+            3,
+            "all three free_drag_pass consumer loops route through the ONE gate"
+        );
+        // The gate has no other caller: definition + the three above.
+        assert_eq!(
+            prod.matches(concat!("gesture_layer_owns", "(")).count(),
+            4,
+            "the gate is defined once and called from exactly the three consumer loops"
+        );
+        // ONE writer per float paint site — a window class that forgets it
+        // owns no layer, so the gate yields its gestures (fail-closed).
+        assert_eq!(
+            prod.matches(concat!("note_float_layer", "(")).count(),
+            4,
+            "the recorder is defined once and called at every float paint site"
+        );
+        for anchor in [
+            "fn draw_float(",
+            "fn dyn_window<R>(",
+            "fn embed_chrome(",
+        ] {
+            let region = v86_fn_region(prod, anchor);
+            assert_eq!(
+                region.matches(concat!("note_float_layer", "(")).count(),
+                1,
+                "{anchor} must record the layer egui gave its float"
+            );
+        }
     }
 
     /// v264 (card t_0dc36e26) AC1: the amendment of the v27 "no mode
@@ -119296,6 +120086,264 @@ mod tests {
         }
         let b = v418_chip_bounds(&mut app, &ctx, vec![]);
         assert!(hits(&b, lo_chip), "uncovered chip paints again: {b:?}");
+    }
+
+    // ---- v422 (card t_76274f58, tm-grid-ui): the main grid follows the tempo map ----
+
+    /// v422 helper: the ruler strip's painted VERTICAL grid lines as
+    /// `(x, tier)` (deduped to 0.3 px), tier from the painted stroke colour.
+    fn v422_ruler_lines(
+        app: &mut App,
+        ctx: &egui::Context,
+    ) -> Vec<(f32, crate::tempo::GridKind)> {
+        use crate::tempo::GridKind;
+        let rr = app.ruler_rect.expect("ruler rect published");
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui),
+        );
+        let mut v: Vec<(f32, GridKind)> = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::LineSegment { points, stroke } = &cs.shape {
+                let vertical = (points[0].x - points[1].x).abs() < 0.01;
+                let in_ruler = (points[0].y - rr.min.y).abs() < 0.6
+                    && (points[1].y - rr.max.y).abs() < 0.6;
+                let kind = if stroke.color == COL_BAR_LINE {
+                    Some(GridKind::Bar)
+                } else if stroke.color == COL_BEAT_LINE {
+                    Some(GridKind::Beat)
+                } else if stroke.color == COL_SNAP_LINE {
+                    Some(GridKind::Snap)
+                } else {
+                    None
+                };
+                if let (true, true, Some(k)) = (vertical, in_ruler, kind) {
+                    if !v.iter().any(|(x, kk)| (x - points[0].x).abs() < 0.3 && *kk == k) {
+                        v.push((points[0].x, k));
+                    }
+                }
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        v
+    }
+
+    /// v422 helper: a two-section map — 120 bpm 4/4 for bars 0..2, then
+    /// 90 bpm 3/4 from bar 2 — on a headless app at 48 kHz, quarter-note
+    /// snap (so only bar + beat tiers paint unless the pin raises it).
+    fn v422_two_section_app(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.sample_rate = 48_000;
+        app.snap_sub = 0;
+        app.snap_custom = None;
+        let mut m = crate::tempo::TempoMap::single(120, 4, 1);
+        let i = m.insert(2).expect("insert section at bar 2");
+        m.set(i, 90, 3, 4, 1).expect("90 bpm 3/4");
+        app.set_tempo_map(m);
+        frame(&mut app, &ctx, vec![]);
+        (app, ctx)
+    }
+
+    /// v422 AC1: with a 2-section map the bar lines change SPACING and
+    /// COUNT at the boundary — measured on the painted ruler. Section 0
+    /// (120 bpm 4/4): a beat every 0.5 s, a bar every 2.0 s. Section 1
+    /// (90 bpm 3/4, from bar 2 = 4.0 s): a beat every 2/3 s, a bar every
+    /// 2.0 s (3 beats) — same bar span but 3 beat slots, not 4, and the
+    /// beat spacing is 4/3 wider. The boundary line itself is a BAR line.
+    #[test]
+    fn v422_grid_two_sections_lines_follow_each_section() {
+        use crate::tempo::GridKind;
+        let (mut app, ctx) = v422_two_section_app("v422lines");
+        let rr = app.ruler_rect.expect("ruler");
+        let sr = 48_000.0f64;
+        let px = app.px_per_sec as f64;
+        let x0 = rr.min.x - app.hscroll;
+        let xs = |sec: f64| x0 + (sec * px) as f32;
+        let lines = v422_ruler_lines(&mut app, &ctx);
+        let near = |x: f32, k: GridKind| lines.iter().any(|(lx, lk)| (lx - x).abs() < 0.7 && *lk == k);
+        // Section 0: bars at 0 and 2 s; beats between (0.5/1.0/1.5 s).
+        for (sec, k) in [
+            (0.0, GridKind::Bar),
+            (0.5, GridKind::Beat),
+            (1.0, GridKind::Beat),
+            (1.5, GridKind::Beat),
+            (2.0, GridKind::Bar),
+            (2.5, GridKind::Beat),
+            (3.0, GridKind::Beat),
+            (3.5, GridKind::Beat),
+            // The boundary: section 1's downbeat is a bar line.
+            (4.0, GridKind::Bar),
+            // Section 1: beats every 2/3 s, a bar after 3 beats (=6.0 s).
+            (4.0 + 2.0 / 3.0, GridKind::Beat),
+            (4.0 + 4.0 / 3.0, GridKind::Beat),
+            (6.0, GridKind::Bar),
+            (6.0 + 2.0 / 3.0, GridKind::Beat),
+        ] {
+            let x = xs(sec);
+            if x > rr.max.x {
+                continue;
+            }
+            assert!(near(x, k), "expected a {k:?} line at {sec} s (x={x}); painted {lines:?}");
+        }
+        // NOT painted: section 0's 4-beat rhythm leaking past the boundary
+        // (a legacy 120-bpm grid would draw a beat at 4.5 s and a bar at 6.0
+        // only by coincidence — the beat at 4.5 s is the leak).
+        assert!(
+            !lines.iter().any(|(lx, _)| (lx - xs(4.5)).abs() < 0.7),
+            "no 120-bpm beat past the boundary at 4.5 s: {lines:?}"
+        );
+        // Spacing law, from the painted lines themselves.
+        let beats0: Vec<f32> = lines
+            .iter()
+            .filter(|(x, _)| *x > xs(0.0) - 1.0 && *x < xs(4.0) - 1.0)
+            .map(|(x, _)| *x)
+            .collect();
+        let beats1: Vec<f32> = lines
+            .iter()
+            .filter(|(x, _)| *x > xs(4.0) - 1.0 && *x < xs(6.0) + 1.0 && *x <= rr.max.x)
+            .map(|(x, _)| *x)
+            .collect();
+        assert_eq!(beats0.len(), 8, "section 0: 2 bars x 4 beats: {beats0:?}");
+        if xs(6.0) <= rr.max.x {
+            assert_eq!(beats1.len(), 4, "section 1 up to its 2nd bar edge: {beats1:?}");
+        }
+        let gap0 = beats0[1] - beats0[0];
+        let gap1 = beats1[1] - beats1[0];
+        assert!(
+            (gap0 - (0.5 * px) as f32).abs() < 0.7 && (gap1 - (2.0 / 3.0 * px) as f32).abs() < 0.7,
+            "beat gap 120 bpm {gap0} vs 90 bpm {gap1} (px/s {px}, sr {sr})"
+        );
+    }
+
+    /// v422 AC1b: the sub-beat SNAP tier follows each section too (eighth
+    /// snap: one snap line mid-beat, in BOTH sections, at each section's own
+    /// half-beat), and never lands on a beat line.
+    #[test]
+    fn v422_grid_snap_tier_follows_each_section() {
+        use crate::tempo::GridKind;
+        let (mut app, ctx) = v422_two_section_app("v422snaptier");
+        app.snap_sub = 1; // eighth note
+        frame(&mut app, &ctx, vec![]);
+        let rr = app.ruler_rect.expect("ruler");
+        let px = app.px_per_sec as f64;
+        let x0 = rr.min.x - app.hscroll;
+        let lines = v422_ruler_lines(&mut app, &ctx);
+        let snaps: Vec<f32> = lines
+            .iter()
+            .filter(|(_, k)| *k == GridKind::Snap)
+            .map(|(x, _)| *x)
+            .collect();
+        for sec in [0.25, 0.75, 3.75, 4.0 + 1.0 / 3.0, 4.0 + 1.0, 4.0 + 5.0 / 3.0] {
+            let x = x0 + (sec * px) as f32;
+            if x > rr.max.x {
+                continue;
+            }
+            assert!(
+                snaps.iter().any(|sx| (sx - x).abs() < 0.7),
+                "snap line at {sec} s (x={x}); snap lines {snaps:?}"
+            );
+        }
+        for (x, k) in &lines {
+            if *k == GridKind::Snap {
+                assert!(
+                    !lines.iter().any(|(bx, bk)| *bk != GridKind::Snap && (bx - x).abs() < 0.3),
+                    "a snap line sits on a beat/bar line at {x}"
+                );
+            }
+        }
+    }
+
+    /// v422 AC2: snap targets follow the section. At 48 kHz the section-1
+    /// quarter-note grid is 32 000 samples from its downbeat (192 000);
+    /// the legacy 120-bpm grid would snap 220 800 to 216 000 — the map
+    /// snaps it to 224 000. Section 0 and a one-section map are legacy.
+    #[test]
+    fn v422_snap_targets_follow_the_section() {
+        let (mut app, _ctx) = v422_two_section_app("v422snap");
+        assert!(app.snap_on, "rig: snap is on");
+        let legacy = |app: &App, p: u64| snap_start(p, app.snap_unit());
+        assert_eq!(app.snap_to(220_800), 224_000, "section 1 grid: 192000 + n*32000");
+        assert_ne!(legacy(&app, 220_800), 224_000, "the legacy grid is a different target");
+        assert_eq!(app.snap_to(11_000), legacy(&app, 11_000), "section 0 = legacy 24000 grid");
+        assert_eq!(app.snap_to(36_500), 48_000, "section 0 rounds to its own 24000 multiple");
+        // The boundary belongs to the NEW section and snapping never crosses it.
+        assert_eq!(app.snap_to(191_000), 192_000, "snap clamps at the section end");
+        assert_eq!(app.snap_to(192_000), 192_000);
+        // Snap OFF = one sample, map or not.
+        app.snap_on = false;
+        assert_eq!(app.snap_to(220_801), 220_801);
+        app.snap_on = true;
+        // One-section map: tempo_compiled is None and snap is the legacy law.
+        app.set_tempo_map(crate::tempo::TempoMap::single(120, 4, 1));
+        assert!(app.tempo_compiled().is_none(), "one section = legacy path");
+        assert_eq!(app.snap_to(220_800), legacy(&app, 220_800));
+    }
+
+    /// v422 AC3: a ONE-section map paints exactly the legacy line set (the
+    /// v340 formula) and publishes nothing to the engine; the two-section
+    /// map publishes its compiled form.
+    #[test]
+    fn v422_single_section_is_legacy_and_multi_publishes() {
+        let mut app = headless_app("v422single");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.sample_rate = 48_000;
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.tempo.len(), 1);
+        assert!(app.tempo_compiled().is_none());
+        assert!(app.backend.engine.tempo_map().is_none(), "nothing published for one section");
+        let xs = v340_grid_line_xs(&mut app, &ctx);
+        v340_assert_line_set(&xs, &v340_expected_line_xs(&app, 0.0), "single section");
+        let mut m = crate::tempo::TempoMap::single(120, 4, 1);
+        m.insert(2).unwrap();
+        app.set_tempo_map(m);
+        assert_eq!(app.backend.engine.tempo_map().map(|c| c.len()), Some(2));
+        let mut one = crate::tempo::TempoMap::single(120, 4, 1);
+        one.set(0, 120, 4, 4, 1).unwrap();
+        app.set_tempo_map(one);
+        assert!(app.backend.engine.tempo_map().is_none(), "back to one section clears it");
+    }
+
+    /// v422 AC4: the map persists through save/load (project JSON v4) and
+    /// section 0 stays the top-bar boxes' mirror (editing the boxes moves
+    /// section 0 only).
+    #[test]
+    fn v422_tempo_map_round_trips_and_boxes_edit_section_zero() {
+        let (mut app, _ctx) = v422_two_section_app("v422persist");
+        let pr = app.build_project("t".into());
+        assert_eq!(pr.version, project::VERSION, "multi-section stamps v4");
+        assert_eq!(pr.tempo_map().len(), 2);
+        let back: Project = serde_json::from_str(&serde_json::to_string(&pr).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join("sp-uity-v422persist");
+        let mut other = headless_app("v422persist2");
+        other.sample_rate = 48_000;
+        other.apply_load(&dir, &back, &LoadSel::all());
+        assert_eq!(other.tempo.len(), 2, "the loaded app owns the map");
+        assert_eq!(other.tempo.sections()[1].bpm, 90);
+        assert_eq!(other.tempo.sections()[1].num, 3);
+        assert!(other.backend.engine.tempo_map().is_some(), "load republishes");
+        // Boxes edit section 0 only.
+        app.metro_bpm = "100".into();
+        App::commit_grid_tempo(&mut app);
+        let now = app.tempo_now();
+        assert_eq!(now.sections()[0].bpm, 100);
+        assert_eq!(now.sections()[1].bpm, 90, "later sections untouched by the boxes");
+        // A one-section save is the unchanged v3 shape.
+        app.set_tempo_map(crate::tempo::TempoMap::single(100, 4, 1));
+        assert_eq!(app.build_project("t".into()).version, project::BASE_VERSION);
     }
 }
 
