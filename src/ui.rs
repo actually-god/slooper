@@ -24342,7 +24342,7 @@ impl App {
         // container's physical size is the plugin's px at 100 %, 150 %,
         // or after a per-monitor DPI change.
         let ppp = ui.ctx().pixels_per_point();
-        let (sw, sh) = crate::vstedit::editor_slot_points(size, ppp);
+        let (sw, sh) = crate::vstedit::editor_slot_points(size, ui.ctx().pixels_per_point());
         let want = egui::vec2(sw, sh);
         // v456: a plugin area larger than the offered slot scrolls (the
         // container stays pinned at the slot origin, the plugin child is
