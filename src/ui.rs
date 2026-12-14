@@ -37912,6 +37912,9 @@ const MIX_STRIP_COL_GAP: f32 = 3.0;
 /// v218 single-home cell widths of the strip rows (buttons reserve
 /// slots — v32 no-reflow law).
 const MIX_STRIP_NAME_W: f32 = 56.0;
+/// v475 (card t_3e12c3ce): width of the strip head's colour-chip edge tab
+/// (was a 7 px square that overlapped the centred 'Track N' label).
+const MIX_STRIP_CHIP_W: f32 = 3.0;
 const MIX_STRIP_REC_W: f32 = 40.0;
 const MIX_STRIP_SRC_W: f32 = 12.0;
 const MIX_STRIP_MUTE_W: f32 = 38.0; // mute and solo ride equal cells
@@ -38778,6 +38781,56 @@ const MIX_SB_W: f32 = 10.0;
 /// where it will be reveals it.
 const MIX_SB_W_DORMANT: f32 = 2.0;
 
+/// v475 (card t_3e12c3ce): does the strip view's vertical scrollbar paint
+/// (and sense) this frame? ONE pure home for the overflow law the bar's own
+/// painter reads (`v_max > 0.01 && bar >= 24 px`) — hoisted so the strip
+/// viewport can reserve the bar's MIX_SB_W gutter BEFORE laying strips out
+/// (flow layout, law 3): below MIX_STRIP_CONTENT_W + MIX_SB_W the bar's hit
+/// band used to sit ON the strip controls (a '+N' chip / readout / slider
+/// end lost its right 10 px to the bar). Reads the same tied / independent
+/// stack law the strips use; `grip` = the resize-grab trim the bar keeps.
+fn mixer_vbar_shown(app: &App, base: egui::Rect, tied: bool, grip: f32) -> bool {
+    let top = if tied && app.grid_anchor > 0.0 {
+        app.grid_anchor.min(base.max.y)
+    } else {
+        base.min.y
+    };
+    let view_top = top.max(base.min.y);
+    let stack_h: f32 = (0..app.n_tracks)
+        .map(|t| {
+            (if tied {
+                app.track_h(t)
+            } else {
+                LANE_H.max(TRACK_MIN_H)
+            }) + TRACK_SEP_HIT
+        })
+        .sum();
+    let strip_view_h = (base.max.y - view_top).max(1.0);
+    let v_max = if tied {
+        let gv = if app.grid_vis.height() > 0.0 {
+            app.grid_vis.height()
+        } else {
+            strip_view_h
+        };
+        (stack_h - gv).max(0.0)
+    } else {
+        (stack_h - strip_view_h).max(0.0)
+    };
+    v_max > 0.01 && (base.max.y - grip) - view_top >= 24.0
+}
+
+/// v475 (card t_3e12c3ce): the gutter the strip viewport gives the vertical
+/// scrollbar — MIX_SB_W only where the controls would otherwise run under
+/// it (panel narrower than the content floor + bar); wider docks keep the
+/// full-width strip paint byte-for-byte (their controls end at the floor).
+fn mixer_strip_gutter(panel_w: f32, bar_shown: bool) -> f32 {
+    if bar_shown && panel_w < MIX_STRIP_CONTENT_W + MIX_SB_W {
+        MIX_SB_W
+    } else {
+        0.0
+    }
+}
+
 fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // v30-batch-2: the dock/window header carries the title, so
     // the old in-panel MIXER heading is gone (it double-stacked).
@@ -38861,8 +38914,13 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // shift+wheel or trackpad-x. LINKED slides every strip together
     // under the shared `mix_scroll_x`; PER-STRIP moves only the strip
     // under the cursor (its own table) — the others freeze.
-    let content_w = base.width().max(MIX_STRIP_CONTENT_W);
-    let hover_w = (content_w - base.width()).max(0.0);
+    // v475: the strip viewport = the panel minus the scrollbar gutter (0 on
+    // wide docks / when no bar paints) — `content_w` lays out against IT.
+    let grip = ui.style().interaction.resize_grab_radius_side + 1.0;
+    let gutter = mixer_strip_gutter(base.width(), mixer_vbar_shown(app, base, tied, grip));
+    let view_w = base.width() - gutter;
+    let content_w = view_w.max(MIX_STRIP_CONTENT_W);
+    let hover_w = (content_w - view_w).max(0.0);
     if hover_w > 0.0 && ui.rect_contains_pointer(base) {
         let (d_x, pt) = ui.input(|i| {
             let s = i.smooth_scroll_delta;
@@ -38947,16 +39005,15 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     ui.scope_builder(
         egui::UiBuilder::new().id_salt("mixstrips").max_rect(base),
         |ui| {
-    ui.shrink_clip_rect(egui::Rect::from_min_max(
+    // v475: the strips clip to the viewport MINUS the bar gutter.
+    let strip_clip = egui::Rect::from_min_max(
         egui::pos2(base.min.x, band_bottom.max(base.min.y)),
-        base.max,
-    ));
+        egui::pos2(base.max.x - gutter, base.max.y),
+    );
+    ui.shrink_clip_rect(strip_clip);
     app.mix_strip_rects.clear();
     // v358: the cable viewport (the strips' clip: panel below the band).
-    app.mix_geom.mixer_view = egui::Rect::from_min_max(
-        egui::pos2(base.min.x, band_bottom.max(base.min.y)),
-        base.max,
-    );
+    app.mix_geom.mixer_view = strip_clip;
     for t in 0..app.n_tracks {
         // v52 R5: on the independent path the strips keep a UNIFORM
         // mixer-owned height — the main GUI's track heights (which follow
@@ -39098,7 +39155,6 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         (m, strip_view_h)
     };
     app.mix_sb_rect = egui::Rect::NOTHING;
-    let grip = ui.style().interaction.resize_grab_radius_side + 1.0;
     // v279: the HIT band stays the full MIX_SB_W width in EVERY state —
     // egui's floating-bar law ("we always sense interaction with the
     // full width, even if we animate it growing/shrinking"): a dormant
@@ -39881,9 +39937,14 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             );
         if let Some(sw) = chip {
             let hr = head.rect;
+            // v475 (card t_3e12c3ce): the chip is an EDGE TAB inside the
+            // name frame's leading pad — MIX_STRIP_CHIP_W x 7 at x 0.5. The
+            // v218 7x7 square at x 3 sat ON the centred 'Track N' galley
+            // (text starts x 7.5 for one digit, 3.85 for two: 2.5 / 6 px of
+            // overlap). Its right edge (3.5) clears every 2-digit label.
             let cr = egui::Rect::from_min_size(
-                hr.min + egui::vec2(3.0, (hr.height() - 7.0) * 0.5),
-                egui::vec2(7.0, 7.0),
+                hr.min + egui::vec2(0.5, (hr.height() - 7.0) * 0.5),
+                egui::vec2(MIX_STRIP_CHIP_W, 7.0),
             );
             ui.painter().rect_filled(cr, 0.0, sw);
         }
@@ -78157,11 +78218,15 @@ mod tests {
         assert_eq!(app.trk_color[0], Some(4), "track default set from the strip");
         assert_eq!(app.status, "track 1 color: teal", "status echoes");
         // Chips paint in BOTH panels: lane tag (grid side) + strip header.
-        let (r, g, b, _) = CLIP_PALETTE[4].to_tuple();
-        let chips = painted_rects(&mut app, &ctx, (r, g, b))
-            .into_iter()
-            .filter(|rq| rq.width() < 20.0)
-            .collect::<Vec<_>>();
+        // v475 RETARGET: the strip chip is now a 3 px edge tab, below
+        // `painted_rects`' 4 px floor — read it through the palette-fill
+        // census (`v475_frame`, the same 7 px-tall chip filter).
+        let (_t, _w, chips) = v475_frame(
+            &mut app,
+            &ctx,
+            egui::vec2(1440.0, 853.0),
+            egui::pos2(20.0, 18.0),
+        );
         assert!(chips.iter().any(|rq| rq.center().x < 400.0), "lane-tag chip paints");
         assert!(
             chips.iter().any(|rq| rq.center().x > 1000.0),
@@ -78193,12 +78258,14 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.trk_color[0], None, "reset clears the track default");
         assert!(app.status.contains("color reset"), "status: {}", app.status);
-        let (r, g, b, _) = CLIP_PALETTE[4].to_tuple();
-        let chips = painted_rects(&mut app, &ctx, (r, g, b))
-            .into_iter()
-            .filter(|rq| rq.width() < 20.0)
-            .count();
-        assert_eq!(chips, 0, "both chips are gone after reset");
+        // v475 RETARGET: palette-fill census (the strip chip is a 3 px tab).
+        let (_t, _w, chips) = v475_frame(
+            &mut app,
+            &ctx,
+            egui::vec2(1440.0, 853.0),
+            egui::pos2(20.0, 18.0),
+        );
+        assert_eq!(chips.len(), 0, "both chips are gone after reset: {chips:?}");
     }
 
     // ---- v61 (S12): track templates ---------------------------------------
@@ -123211,6 +123278,297 @@ mod tests {
             assert!(!vb.contains(gone), "view_buttons must not carry {gone}");
         }
         assert!(vb.contains(concat!(".button(\"Ex", "port\")")), "Export stays");
+    }
+
+    // ═════════ v475 (card t_3e12c3ce): mixer overlap sweep ═════════
+
+    /// v475 helper: one frame at `scr` hovering `hover`; returns (text
+    /// galleys cut to their own clip rect, the INTERACTIVE widget rects egui
+    /// recorded this pass, the strip head colour-chip rects) - the rect
+    /// census the sweep's pair table was built from.
+    fn v475_frame(
+        app: &mut App,
+        ctx: &egui::Context,
+        scr: egui::Vec2,
+        hover: egui::Pos2,
+    ) -> (Vec<(String, egui::Rect)>, Vec<egui::Rect>, Vec<egui::Rect>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)),
+            time: Some(test_time()),
+            events: vec![moved(hover)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        out.textures_delta.clear();
+        let shapes = std::mem::take(&mut out.shapes);
+        let mut texts = Vec::new();
+        let mut chips = Vec::new();
+        for cs in &shapes {
+            match &cs.shape {
+                egui::Shape::Text(t) => {
+                    let r = egui::Rect::from_min_size(t.pos, t.galley.size()).intersect(cs.clip_rect);
+                    if r.is_positive() && !t.galley.text().trim().is_empty() {
+                        texts.push((t.galley.text().to_string(), r));
+                    }
+                }
+                egui::Shape::Rect(rs) => {
+                    let r = rs.rect.intersect(cs.clip_rect);
+                    // the strip head's colour chip: full-strength CLIP_PALETTE
+                    // fill, 7 px tall, <= 8 px wide
+                    if r.is_positive()
+                        && r.height() > 6.5
+                        && r.height() < 7.5
+                        && r.width() <= 8.0
+                        && CLIP_PALETTE.contains(&rs.fill)
+                    {
+                        chips.push(r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut wid = Vec::new();
+        ctx.viewport(|v| {
+            for (_, ws) in v.this_pass.widgets.layers() {
+                for w in ws {
+                    if (w.sense.senses_click() || w.sense.senses_drag())
+                        && w.interact_rect.is_positive()
+                    {
+                        wid.push(w.interact_rect);
+                    }
+                }
+            }
+        });
+        (texts, wid, chips)
+    }
+
+    /// v475 helper: a docked strip mixer rig - `n` coloured tracks, 12 chain
+    /// slots on track 0 (the worst-case content), dock `edge` sized `size`.
+    fn v475_rig(tag: &str, edge: i16, size: f32, n: usize) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        for k in 0..MAX_LOOPS {
+            app.trk_color[k] = Some((k % 6) as u8);
+        }
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.show_mixer = true;
+        app.n_tracks = n;
+        for k in 0..12 {
+            app.fx_rows[0].push(ChainRow::Script {
+                stem: format!("slot{k}"),
+                params: Vec::new(),
+                bypass: false,
+                sc_srcs: 0,
+            });
+        }
+        app.side_wins.dock[3] = [1, edge, 0];
+        if edge <= 1 {
+            app.side_wins.mixer[2] = size;
+        } else {
+            app.side_wins.mixer[3] = size;
+        }
+        app.mixer_view.side = MixerView::Strip;
+        app.mixer_view.top_bottom = MixerView::Strip;
+        app.mixer_view.float = MixerView::Strip;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        (app, ctx)
+    }
+
+    /// v475 helper: settle the rig (pointer inside the panel - the v253
+    /// memo-skip law) and return the LAST frame's census. `after(i, app)`
+    /// runs before frame i (scroll extremes).
+    fn v475_settle(
+        app: &mut App,
+        ctx: &egui::Context,
+        after: impl Fn(usize, &mut App),
+    ) -> (Vec<(String, egui::Rect)>, Vec<egui::Rect>, Vec<egui::Rect>) {
+        let scr = egui::vec2(1440.0, 853.0);
+        let mut last = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..8 {
+            let r = app.dock_rects[3];
+            let p = if r[2] > 0.0 && r[3] > 0.0 {
+                egui::pos2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            } else {
+                egui::pos2(1160.0, 260.0)
+            };
+            after(i, app);
+            last = v475_frame(app, ctx, scr, p);
+        }
+        last
+    }
+
+    /// Interactive widgets (never the bar itself or a container wrapping
+    /// it) whose rect shares area with the scrollbar's band.
+    fn v475_bar_hits(wid: &[egui::Rect], bar: egui::Rect) -> Vec<egui::Rect> {
+        wid.iter()
+            .copied()
+            .filter(|w| *w != bar && !w.contains_rect(bar) && !bar.contains_rect(*w))
+            .filter(|w| {
+                let o = w.intersect(bar);
+                o.is_positive() && o.width() * o.height() > 0.5
+            })
+            .collect()
+    }
+
+    /// AC (pair: strip controls x vertical scrollbar band): with the bar
+    /// painted (8 tracks overflow the dock) no strip control shares a pixel
+    /// with it at ANY dock width - before v475 every width under 306 px
+    /// overlapped (150 px: 30 pairs; 300 px: the lane '+5' chip lost its
+    /// right 10 px). Also at the horizontal scroll extreme, and the pure
+    /// gutter law.
+    #[test]
+    fn v475_strip_controls_clear_the_scrollbar_band() {
+        for sz in [150.0f32, 250.0, 290.0, 300.0, 310.0, 373.0] {
+            for hmax in [false, true] {
+                let (mut app, ctx) = v475_rig(&format!("v475bar{sz}{hmax}"), 1, sz, 8);
+                let (_t, wid, _c) = v475_settle(&mut app, &ctx, |i, a| {
+                    if hmax && i == 5 {
+                        a.mix_scroll_x = 1.0e6;
+                    }
+                });
+                let bar = app.mix_sb_rect;
+                assert!(bar.is_positive(), "sz {sz}: 8 tracks overflow so the bar paints");
+                let hits = v475_bar_hits(&wid, bar);
+                assert!(
+                    hits.is_empty(),
+                    "sz {sz} hmax {hmax}: strip controls overlap the scrollbar band {bar:?}: {hits:?}"
+                );
+            }
+        }
+        // Pure law: the gutter exists only where controls would run under the bar.
+        assert_eq!(mixer_strip_gutter(MIX_STRIP_CONTENT_W + MIX_SB_W - 0.5, true), MIX_SB_W);
+        assert_eq!(mixer_strip_gutter(MIX_STRIP_CONTENT_W + MIX_SB_W, true), 0.0);
+        assert_eq!(mixer_strip_gutter(150.0, false), 0.0, "no bar, no gutter");
+        // Wide docks keep the full-width strip (default path byte-identical).
+        let (mut app, ctx) = v475_rig("v475wide", 1, 373.0, 8);
+        v475_settle(&mut app, &ctx, |_, _| {});
+        let strip = app.mix_geom.strip[0];
+        assert!(
+            (strip.width() - app.mix_panel_rect.width()).abs() < 0.5,
+            "373 px dock: strip {strip:?} spans the panel {:?}",
+            app.mix_panel_rect
+        );
+    }
+
+    /// AC (pair: strip head colour chip x 'Track N' label): the painted chip
+    /// and its label are disjoint for 1-digit AND 2-digit track numbers
+    /// (before v475: 2.5 px / 6 px of overlap on every coloured strip).
+    #[test]
+    fn v475_strip_colour_chip_clears_track_label() {
+        for sz in [300.0f32, 373.0] {
+            let (mut app, ctx) = v475_rig(&format!("v475chip{sz}"), 1, sz, 12);
+            app.mixer_follow_tracks = false; // independent: `mixer_scroll` drives the strips
+            let mut seen = std::collections::BTreeSet::new();
+            for pass in 0..2 {
+                let (texts, _w, chips) = v475_settle(&mut app, &ctx, |i, a| {
+                    if pass == 1 && i == 4 {
+                        a.mixer_scroll = 1.0e6; // bring Track 10-12 into view
+                    }
+                });
+                for (txt, r) in texts.iter().filter(|(t, _)| t.starts_with("Track ")) {
+                    let hit: Vec<_> = chips.iter().filter(|c| c.intersects(*r)).collect();
+                    assert!(hit.is_empty(), "sz {sz}: chip {hit:?} overlaps {txt:?} {r:?}");
+                    if chips.iter().any(|c| (c.center().y - r.center().y).abs() < 4.0) {
+                        seen.insert(txt.clone());
+                    }
+                }
+            }
+            assert!(
+                seen.iter().any(|t| t.len() == 7) && seen.iter().any(|t| t.len() == 8),
+                "sz {sz}: the pin saw coloured 1-digit AND 2-digit labels: {seen:?}"
+            );
+        }
+    }
+
+    /// Checked-pairs completeness pin: the columns view on every dock edge
+    /// and the default-width strip view hold NO text x text and NO
+    /// interactive x interactive overlap (containers excluded), so the
+    /// sweep's "none found" verdict for those pairs stays true; plus the
+    /// source needles for the two v475 fixes (concat-split, unique sites).
+    #[test]
+    fn v475_mixer_overlap_completeness_audit() {
+        fn pairs(
+            name: &str,
+            panel: egui::Rect,
+            texts: &[(String, egui::Rect)],
+            wid: &[egui::Rect],
+        ) {
+            // the MIXER panel only (the main GUI's own rows are its card's surface)
+            let texts: Vec<_> = texts.iter().filter(|t| panel.contains_rect(t.1.shrink(0.5))).cloned().collect();
+            let wid: Vec<egui::Rect> = wid.iter().copied().filter(|w| panel.contains_rect(w.shrink(0.5))).collect();
+            // skin double-paint (REC/on/solo re-label) = same string, same spot
+            let mut t3: Vec<&(String, egui::Rect)> = Vec::new();
+            for t in &texts {
+                if !t3.iter().any(|u| u.0 == t.0 && (u.1.center() - t.1.center()).length() < 2.5) {
+                    t3.push(t);
+                }
+            }
+            for i in 0..t3.len() {
+                for j in (i + 1)..t3.len() {
+                    let o = t3[i].1.intersect(t3[j].1);
+                    assert!(
+                        !(o.is_positive() && o.width() * o.height() > 2.0),
+                        "{name}: text overlap {:?} x {:?}",
+                        t3[i],
+                        t3[j]
+                    );
+                }
+            }
+            for i in 0..wid.len() {
+                for j in (i + 1)..wid.len() {
+                    let (a, b) = (wid[i], wid[j]);
+                    if a == b || a.contains_rect(b) || b.contains_rect(a) {
+                        continue;
+                    }
+                    let o = a.intersect(b);
+                    assert!(
+                        !(o.is_positive() && o.width() * o.height() > 2.0),
+                        "{name}: widget overlap {a:?} x {b:?}"
+                    );
+                }
+            }
+        }
+        // columns view at all four dock edges, 6 tracks
+        for edge in [0i16, 1, 2, 3] {
+            let (mut app, ctx) = v475_rig(&format!("v475colv{edge}"), edge, 373.0, 6);
+            v335_force_columns(&mut app);
+            let (t, w, _c) = v475_settle(&mut app, &ctx, |_, _| {});
+            let r = app.dock_rects[3];
+            let panel = egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]));
+            assert!(panel.is_positive(), "columns edge {edge}: the mixer docked");
+            pairs(&format!("columns edge {edge}"), panel, &t, &w);
+        }
+        // strip view at the default dock width on both side edges
+        for edge in [0i16, 1] {
+            let (mut app, ctx) = v475_rig(&format!("v475stv{edge}"), edge, 373.0, 4);
+            let (t, w, _c) = v475_settle(&mut app, &ctx, |_, _| {});
+            let r = app.dock_rects[3];
+            let panel = egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]));
+            assert!(panel.is_positive(), "strip edge {edge}: the mixer docked");
+            pairs(&format!("strip edge {edge}"), panel, &t, &w);
+        }
+        // source needles (UNIQUE call sites; split so this pin never matches itself)
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
+        assert_eq!(
+            prod.matches(concat!("mixer_strip_gutter(", "base.width()")).count(),
+            1,
+            "ONE gutter derivation in mixer_body"
+        );
+        assert!(
+            prod.contains(concat!("ui.shrink_clip_rect(", "strip_clip)")),
+            "the strips clip to the gutter-trimmed viewport"
+        );
+        assert!(
+            prod.contains(concat!("egui::vec2(MIX_STRIP_CHIP", "_W, 7.0)")),
+            "the strip head chip is the edge tab"
+        );
+        assert!(
+            !prod.contains(concat!("hr.min + egui::vec2(3.0, ", "(hr.height() - 7.0) * 0.5)")),
+            "the 7x7 square at x 3 (the label overlap) stays retired"
+        );
     }
 
     /// v457 (card t_d684b376, UI sweep main/header): the main GUI's stacked
