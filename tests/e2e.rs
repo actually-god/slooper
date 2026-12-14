@@ -930,28 +930,35 @@ fn e2e_transport_and_clips() {
     let p1 = b.engine.pos();
     assert!(p1 < p0, "no wrap: pos went {p0} -> {p1} with loop on");
 
-    // ---- loop off: park at the end and stop ---------------------------------
+    // ---- loop off: v474 (t_976d90b8) — NO implicit end: the transport rolls
+    // on past the project end until STOP ------------------------------------
     b.cmd(Cmd::SetLoop(false));
     b.cmd(Cmd::Seek {
         pos: total - sr as u64 / 4,
     });
-    assert!(
-        wait_for(
-            &b,
-            |e| matches!(e, Evt::Transport { on: false }),
-            Duration::from_secs(3)
-        )
-        .is_some(),
-        "non-looping transport did not stop at the project end"
+    wait_until(
+        || b.engine.pos() > total + sr as u64 / 4,
+        Duration::from_secs(3),
+        "non-looping transport rolls past the project end (v474)",
+    );
+    assert!(b.engine.transport_on(), "no end-of-project auto-stop (v474)");
+    b.cmd(Cmd::StopAll);
+    wait_until(
+        || !b.engine.transport_on(),
+        Duration::from_secs(2),
+        "STOP parks the transport",
     );
     let parked = b.engine.pos();
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(b.engine.pos(), parked, "parked playhead must hold");
-    assert!(
-        parked >= total - sr as u64 / 2,
-        "parked far before the end: {parked}"
-    );
     b.cmd(Cmd::SetLoop(true));
+    // Back to the end-of-project spot the recording section below expects.
+    b.cmd(Cmd::Seek { pos: total });
+    wait_until(
+        || b.engine.pos() == total,
+        Duration::from_secs(1),
+        "seek back to the project end",
+    );
 
     // ---- recording produces a take (Evt::Take), not loop state --------------
     let at0 = b.engine.pos();
@@ -2928,13 +2935,16 @@ fn e2e_v37_recording_suppresses_park_and_autostop() {
         "playhead runs past the project end while recording",
     );
     assert!(b.engine.transport_on(), "no auto-stop during a take");
-    // Disarm: normal behaviour resumes at the next block — the transport
-    // parks at the project end and auto-stops.
+    // Disarm: v474 — there is no end-park any more; the transport keeps
+    // rolling past the project end until STOP.
     b.engine.set_recording(false);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(b.engine.transport_on(), "v474: no auto-stop once nothing records");
+    b.cmd(Cmd::StopAll);
     wait_until(
         || !b.engine.transport_on(),
         Duration::from_secs(4),
-        "auto-stop fires once nothing records",
+        "STOP halts the transport",
     );
     drop(active);
     b.cmd(Cmd::StopAll);
