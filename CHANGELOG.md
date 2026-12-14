@@ -8,6 +8,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Custom snap fractions in the piano roll and the automation manager.**
+  The roll's snap dropdown and the automation manager's snap dropdown now
+  list the same saved `1/N` fractions as the grid header, with the same
+  `1 / [N] save` entry row. Save a fraction in any of them and it shows in
+  all the others on the next open, without restarting. The roll's steps,
+  paint and arrow-nudges follow the selected fraction; the automation
+  manager snaps and nudges its curve nodes by its own pick. The metronome
+  click subdivision keeps the six built-in rows.
 - **Piano roll: Shift+drag paints a line of notes, Shift+right-drag sweep-deletes.**
   Hold **Shift** and drag with the left button to paint one note per snap step
   along the row you pressed on (FL paint-tool style; occupied steps are
