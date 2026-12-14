@@ -7299,7 +7299,12 @@ impl Proc {
                     return RouteVerdict::Unroutable;
                 };
                 match handle.as_ref() {
-                    SynthHandle::Script(i) => i.set_param(idx, v),
+                    // v507: curve values are normalized 0..1 (the
+                    // `target_range` contract) - map onto the script's
+                    // declared native range (twin of the v500 fx arm).
+                    SynthHandle::Script(i) => {
+                        let _ = i.set_param_norm(idx, v);
+                    }
                     SynthHandle::Vst(e) => e.set_param_rt(idx, v),
                 }
                 RouteVerdict::Landed
