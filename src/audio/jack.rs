@@ -1165,8 +1165,9 @@ impl ManagerBackend for JackSession {
                     // v224: coalesced port push. Registration notifications
                     // (notify thread) only set the flag; one drain per idle
                     // tick enumerates the CURRENT graph and sends the full
-                    // list — latest-wins, so intermediate states may be
-                    // skipped and that is the documented safe contract.
+                    // list — latest-wins: intermediate states may be
+                    // skipped because every `Evt::Ports` is a full snapshot
+                    // the GUI replaces wholesale (never a delta).
                     // The enumerate + hidden-clients (pactl/pw-cli) work
                     // therefore runs HERE, on the manager thread.
                     if ports_dirty.swap(false, Ordering::Relaxed) {
@@ -1219,6 +1220,10 @@ impl ManagerBackend for JackSession {
         // that glibc reports (in whichever thread frees first) as "corrupted size
         // vs. prev_size" and aborts. Let a dozen audio cycles elapse so every
         // dispatched callback runs against still-live state, then close.
+        // TIME-BASED MITIGATION, not a proof: 250 ms ~ 12 cycles at 47
+        // blocks/s (48k/1024); the race is inside libpipewire-jack and has
+        // no deterministic repro or pin — the lib suite avoids it entirely
+        // by never opening JACK (SLOOPER_NULL_AUDIO).
         std::thread::sleep(std::time::Duration::from_millis(250));
 
             drop(client); // deactivates + closes the client
@@ -1246,8 +1251,10 @@ impl NotificationHandler for Notif {
         // old per-event `send_ports_try` cost a full remote-port enumeration
         // — 2 String allocs per port — and, on the 2 s hidden-clients cache
         // expiry, pactl + 2× pw-cli process spawns ON THE NOTIFY THREAD.
-        // Latest-wins is the documented contract: "a full list is carried
-        // in every Ports event".
+        // Latest-wins is safe because `Evt::Ports` always carries the FULL
+        // current list (never a delta) and the GUI replaces its mirror
+        // wholesale (ui.rs `Evt::Ports` arm); pinned by
+        // v224_dirty_slot_single_origin / v224_send_ports_try_retired.
         self.ports_dirty.store(true, Ordering::Relaxed);
     }
 
@@ -1396,7 +1403,7 @@ fn describe_err(e: ::jack::Error) -> String {
 //
 // The jack crate loads libjack at RUNTIME on every OS (jack-sys' DEFAULT
 // `dynamic_loading` feature dlopens `JACK_LIB` on first use — that is why
-// the Linux binary never links libjack either, cf. the W13 preamble).
+// the Linux binary never links libjack either — docs/WINDOWS-PORT.md W13a).
 // Windows has no pkg-config and no rpath, so the only thing needed to make
 // that runtime load work is making the BARE name (`libjack64.dll`)
 // resolvable: find the DLL, prove it is really a JACK library, and point
@@ -1404,8 +1411,9 @@ fn describe_err(e: ::jack::Error) -> String {
 // call (its lazy loader panics if the name lookup fails).
 //
 // The path logic is pure (explicit inputs) so Linux pins prove the rules;
-// only the cfg(windows) leaves touch the OS. Linux never calls into here
-// (JACK is THE backend), hence the blanket dead-code allow.
+// only the cfg(windows) leaves touch the OS. On Linux the only caller is the
+// `found()` stub (ui.rs Settings paint is `cfg!(windows)`-gated at runtime) —
+// JACK is THE backend — hence the blanket dead-code allow for the pure core.
 #[allow(dead_code)] // W12f: the pure core is consumed on Windows + pinned on Linux
 pub mod dll {
     use std::path::{Path, PathBuf};

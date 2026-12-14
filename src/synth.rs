@@ -25,8 +25,9 @@ pub use crate::synth_api::{
 
 pub const MAX_PARAMS: usize = SLOOPER_MAX_SYNTH_PARAMS;
 
-/// Bundled scripts. `synth_api.rs` is rewritten (and version-pinned) on
-/// every start; the synths themselves are seeded when missing or stale.
+/// Bundled scripts. `synth_api.rs` is rewritten on every start when its
+/// content differs from the embedded copy; the synths themselves are
+/// seeded when missing or stale.
 /// The repo copy under synths/ is the single source (v149): embedded from
 /// there, so this text, the crate module (lib.rs `#[path]`) and the
 /// author-facing file can never drift
@@ -74,22 +75,26 @@ fn cache_dir() -> PathBuf {
     crate::paths::cache_home().join("slooper-synth")
 }
 
-/// Write the ABI contract + bundled scripts into the folder. Bundled scripts
-/// present in the folder but stamped with an older `// slooper-synth-version`
-/// are replaced (backup `<name>.rs.bak`) — the same anti-freeze rule that
-/// keeps effect-script fixes visible.
+/// Write the ABI contract + bundled scripts into the folder. A bundled
+/// script already present that still carries OUR `// slooper-synth-version`
+/// stamp in its header and DIFFERS in content from the embedded copy is
+/// replaced (backup `<name>.bak`); an unstamped copy is the user's and is
+/// never touched — the same content-diff anti-freeze rule that keeps
+/// effect-script fixes visible.
 pub fn seed_folder(dir: &Path) {
     if std::fs::create_dir_all(dir).is_err() {
         return; // read-only folder: the registry just lists fewer synths
     }
     let api = dir.join("synth_api.rs");
-    // The shipped API file already carries the current version marker.
+    // The ABI contract is rewritten whenever its CONTENT differs from the
+    // embedded copy; scripts then recompile on the next rescan because the
+    // artifact name folds the script's content hash (W14 `stamped_artifact`).
     let want_api = API_SRC.to_string();
     let stale_api = std::fs::read_to_string(&api)
         .map(|s| s != want_api)
         .unwrap_or(true);
-    if stale_api && std::fs::write(&api, &want_api).is_ok() {
-        // Version note only; scripts recompile on next rescan by mtime.
+    if stale_api {
+        let _ = std::fs::write(&api, &want_api);
     }
     for (name, src) in BUNDLED {
         let p = dir.join(name);
@@ -162,9 +167,12 @@ impl Drop for InstGuard {
 }
 
 pub fn set_host_assets(assets: Arc<Vec<crate::assets::AssetData>>, rate: u32) {
-    if let Ok(mut t) = HOST_TABLE.write() {
-        *t = Some((assets, rate));
-    }
+    // The OUTGOING table may hold the last reference to large sample
+    // buffers; freeing them while the write guard is held blocks the
+    // audio thread's `host_load_asset` read (measured 18 ms vs 0.18 ms
+    // for a 256 MiB table), so take it out and drop after the guard.
+    let old = HOST_TABLE.write().ok().and_then(|mut t| t.replace((assets, rate)));
+    drop(old);
 }
 
 /// v187 (card t_d1583352, SAMP-LP-1): per-asset loop region as stored in
@@ -377,10 +385,12 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
 /// looping is off, the id is unknown, or the table is missing — the
 /// value is only meaningful when `load_loop` answers 1 for the same
 /// id, and 0 = linear is the safest answer anyway. The host does NOT
-/// resolve `loop_xf_name` — the custom NODE table reaches scripts
-/// through a future library transport; until then the script's 255
-/// fallback (linear) is the § 4 dangling law, never a panic, never
-/// silence. Append-only vtable field: old scripts never touch it
+/// resolve `loop_xf_name`: a 255 seam evaluates the TRACK's selected
+/// custom table (the v193 `load_xf` feed, pin
+/// `v449_seam_255_evaluates_the_track_custom_table`); per-seam NAMED
+/// selection is unimplemented, and an empty table degrades to linear —
+/// the § 4 dangling law, never a panic, never silence. Append-only
+/// vtable field: old scripts never touch it
 /// (`synth_api.rs` APPEND-ONLY law).
 extern "C" fn host_load_loop_xf(id: u32) -> u32 {
     let l = HOST_LOOPS.read().ok();
@@ -625,7 +635,10 @@ pub struct Instance {
     /// Empty = no custom table. Written by the GUI thread
     /// (`set_map_nodes`), read by the audio thread through
     /// `host_load_xf` — the same RwLock-read-on-RT pattern as
-    /// HOST_TABLE/HOST_LOOPS (writers are UI-rare).
+    /// HOST_TABLE/HOST_LOOPS (writers run on the UI/manager thread once
+    /// per edit, and this payload is <= 64 small nodes, so the write
+    /// guard is held for nanoseconds; the LARGE payload, the asset
+    /// table, swaps old-out-under-guard-free-after: `set_host_assets`).
     map_xf: RwLock<Arc<[crate::xfcurve::XfNode]>>,
     _lib: Arc<LibHandle>,
 }
@@ -1096,8 +1109,10 @@ fn stamped_artifact(build: &Path, stem: &str, src: &Path) -> Result<PathBuf, Str
 
 /// Delete older artifacts of the same stem — extra stamps from edits and
 /// the pre-W14 fixed-name file (which nothing looks up anymore).
-/// Best-effort by design: deleting a still-mapped dll fails on Windows and
-/// the file lingers until it unmaps — harmless.
+/// Best-effort: deleting a still-mapped dll fails on Windows and the file
+/// lingers (disk only, one artifact) until the next successful compile of
+/// the SAME stem re-runs this prune — it is never loaded again, since
+/// lookups key on the current content stamp.
 fn prune_stale(build: &Path, stem: &str, keep: &Path) {
     if let Ok(rd) = std::fs::read_dir(build) {
         let prefix = format!("{stem}-");
@@ -6279,7 +6294,8 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
     fn v195_seam_custom_falls_back_linear() {
         // § 4 degradation law at the seam: custom (255) and unknown ids
         // evaluate as the LINEAR seam exactly — same arithmetic, so the
-        // renders are bit-equal (until the node library transport).
+        // renders are bit-equal WHILE NO custom table is published (with
+        // one, 255 follows it: `v449_seam_255_evaluates_the_track_custom_table`).
         if !crate::fx::rustc_available() {
             return;
         }
@@ -6295,6 +6311,61 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert_eq!(custom, linear, "custom must degrade to linear bit-exact");
         assert_eq!(unknown, linear, "unknown ids must degrade to linear bit-exact");
     }
+    /// v449 (card t_33832842): a seam id of 255 evaluates the TRACK's
+    /// published custom table (the v193 `load_xf` feed) - it is NOT a
+    /// permanent linear fallback. Empty table = linear bit-exact (4);
+    /// a published S-curve must change the render.
+    #[test]
+    fn v449_seam_255_evaluates_the_track_custom_table() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
+        let render = |curve: u8, nodes: &[crate::xfcurve::XfNode]| {
+            v195_loop(true, 10.0, 30.0, curve);
+            let inst = reg
+                .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
+                .expect("sampler instance");
+            inst.set_map(&[(0, 60, 127)], 1);
+            inst.set_map_nodes(nodes);
+            let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
+            let mut out = vec![0f32; 24_000];
+            crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+            v195_hash(&out)
+        };
+        let linear = render(0, &[]);
+        let empty255 = render(255, &[]);
+        let s255 = render(255, &v193_s_curve());
+        set_host_loops(Arc::new(vec![]));
+        assert_eq!(empty255, linear, "255 + empty table degrades to linear bit-exact");
+        assert_ne!(s255, linear, "255 + a published table must follow the table");
+    }
+
+    /// v449 (card t_33832842): the outgoing asset table is freed AFTER the
+    /// HOST_TABLE write guard is released (the audio thread's
+    /// `host_load_asset` read blocked 18 ms behind a 256 MiB free).
+    #[test]
+    fn v449_set_host_assets_frees_old_table_outside_guard() {
+        let src = include_str!("synth.rs");
+        let code: String = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let i = code.find(concat!("pub fn ", "set_host_assets(")).expect("anchor");
+        let body = &code[i..i + code[i..].find("\n}\n").expect("end")];
+        assert!(
+            body.contains(concat!(".replace(", "(assets, rate))")),
+            "swap must take the old value out"
+        );
+        assert!(body.contains(concat!("drop(", "old)")), "old table dropped after the guard");
+        assert!(
+            !body.contains(concat!("*t = ", "Some((assets")),
+            "assigning under the guard drops the old table inside it"
+        );
+    }
+
     /// v193 (SAMP-XF-3): the SAMPLER-XFADE § 4 doc-example S-curve —
     /// `normalize` is a no-op on it (already endpoint-exact).
     fn v193_s_curve() -> Vec<crate::xfcurve::XfNode> {
