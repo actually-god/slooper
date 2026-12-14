@@ -14159,6 +14159,11 @@ impl App {
                     .unwrap_or(-120.0),
                 self.meter_state.as_ref().is_some_and(|m| m.clip),
             );
+            // v397 (ANALOG-S7): the `skins.meter` housing/graticule — paint[]
+            // evaluated ONCE per frame over the face AFTER the base painter.
+            // A theme without the skin returns at the first `active_skins`
+            // check (built-in = the pre-S7 pixels).
+            self.skin_seam(ui, "meter", mrect, true, Default::default());
             let mresp = m_r.on_hover_text(
                 "master meters \u{2014} level + peak hold; click to clear the clip LED",
             );
@@ -14277,6 +14282,10 @@ impl App {
                         m.borrow_mut().push(("spectrum".to_string(), r2));
                     }
                     paint_spectrum(ui, self.meter_state.as_ref(), r2, self.spectrum_line);
+                    // v397 (ANALOG-S7): the `skins.spectrum` housing/graticule,
+                    // BEFORE the inspect overlay (hold trace + probe readout
+                    // keep riding on top of the housing).
+                    self.skin_seam(ui, "spectrum", r2, false, Default::default());
                     self.spec_overlay(ui, r2);
                 });
             }
@@ -14305,6 +14314,7 @@ impl App {
                 m.borrow_mut().push(("spectrum".to_string(), r2));
             }
             paint_spectrum(ui, self.meter_state.as_ref(), r2, self.spectrum_line);
+            self.skin_seam(ui, "spectrum", r2, false, Default::default()); // v397
             self.spec_overlay(ui, r2);
         }
     }
@@ -24825,6 +24835,7 @@ impl App {
                 pan: self.trk_pan[t],
                 on: self.backend.engine.track_on(t),
                 solo: self.backend.engine.track_solo(t),
+                chain_on: self.backend.engine.chain_enabled(t), // v402
                 // v219: the per-track clip-xf mirror rides the save
                 // (custom name travels; resolution happens at publish).
                 clip_xf: self.track_xf[t].0,
@@ -25244,6 +25255,8 @@ impl App {
                 self.backend.cmd(Cmd::SetTrackOn { i: t, on: pt.on });
                 // v215: solo is mixer state too — load beside mute.
                 self.backend.engine.set_track_solo(t, pt.solo);
+                // v402: whole-chain enable is mixer state too.
+                self.backend.engine.set_chain_enabled(t, pt.chain_on);
                 // v219: clip-overlap crossfade is mixer state — the app
                 // mirror is set here; the engine publish runs AFTER the
                 // synth-setup section (below) so a `custom` name resolves
@@ -36446,6 +36459,8 @@ fn paint_stereo_meters(
     }
     let bar_w = (rect.width() * 0.34).min(16.0);
     let label_x = rect.min.x + 2.0 * bar_w + 6.0;
+    // v397 (ANALOG-S7): `skins.meter.mask = "ladder"` — read ONCE per call.
+    let ladder = crate::theme::data_fx("meter").ladder;
     for (i, (amp, hold)) in [(l, lh), (r, rh)].iter().enumerate() {
         let x = rect.min.x + 2.0 + i as f32 * (bar_w + 2.0);
         let b = egui::Rect::from_min_size(
@@ -36473,6 +36488,23 @@ fn paint_stereo_meters(
             seg(BOT_DB, -12.0, pal.meter_ok);
             seg(-12.0, -3.0, pal.meter_warn);
             seg(-3.0, TOP_DB, pal.meter_hot);
+            // v397: the LED-ladder mask — 1 px bed-coloured scan rows every
+            // SPEC_BAR_PITCH_PX over the LIT part of this bar, UNDER the
+            // hold line + the L/R letter. Paint-only: the bar rects above
+            // are untouched; a second mesh rides on top of them.
+            if ladder {
+                let mut mask = egui::epaint::Mesh::default();
+                let top = y_of(db.min(TOP_DB)).max(b.min.y);
+                let mut y = b.max.y - 1.0;
+                while y >= top {
+                    mask.add_colored_rect(
+                        egui::Rect::from_min_max(egui::pos2(b.min.x, y), egui::pos2(b.max.x, y + 1.0)),
+                        pal.meter_bed,
+                    );
+                    y -= crate::meter::SPEC_BAR_PITCH_PX;
+                }
+                p.add(egui::Shape::mesh(mask));
+            }
         }
         if *hold > BOT_DB + 0.5 {
             let y = y_of(*hold);
@@ -36718,6 +36750,15 @@ fn paint_trace_points(
     let n_bars = nbars.min(npts);
     let bar_w = (pitch - 1.0).max(1.0);
     let mut mesh = egui::epaint::Mesh::default();
+    // v397 (ANALOG-S7): `skins.spectrum.mask = "ladder"`. When on, each lit
+    // bar gets 1 px bed-coloured scan rows every SPEC_BAR_PITCH_PX INSIDE its
+    // own x-extent (so no pixel outside a lit bar — grid, axis text — is ever
+    // touched), and the pale peak caps ride a THIRD mesh pushed after the
+    // rows so the rows never strike them. When off every vertex goes where
+    // it always went (the v390 pin compares the vertex stream bit-for-bit).
+    let ladder = crate::theme::data_fx("spectrum").ladder;
+    let mut caps = egui::epaint::Mesh::default();
+    let mut mask = egui::epaint::Mesh::default();
     for j in 0..n_bars {
         let c0 = crate::meter::spec_bar_first_cell(j, npts, n_bars);
         let c1 = crate::meter::spec_bar_first_cell(j + 1, npts, n_bars);
@@ -36739,6 +36780,16 @@ fn paint_trace_points(
         }
         let x = rect.min.x + j as f32 * pitch + 0.5;
         let y = y_of(db);
+        if ladder {
+            let mut ry = rect.max.y - 1.0;
+            while ry >= y {
+                mask.add_colored_rect(
+                    egui::Rect::from_min_max(egui::pos2(x, ry), egui::pos2(x + bar_w, ry + 1.0)),
+                    pal.spec_bed,
+                );
+                ry -= crate::meter::SPEC_BAR_PITCH_PX;
+            }
+        }
         mesh.add_colored_rect(
             egui::Rect::from_min_max(egui::pos2(x, y), egui::pos2(x + bar_w, rect.max.y)),
             spec_color(&pal, db),
@@ -36746,17 +36797,26 @@ fn paint_trace_points(
         if pk > db + 1.5 {
             let yc = y_of(pk);
             if yc < y - 1.5 {
-                mesh.add_colored_rect(
-                    egui::Rect::from_min_max(
-                        egui::pos2(x, yc - 1.2),
-                        egui::pos2(x + bar_w, yc),
-                    ),
-                    pal.spec_trace,
+                let cap = egui::Rect::from_min_max(
+                    egui::pos2(x, yc - 1.2),
+                    egui::pos2(x + bar_w, yc),
                 );
+                if ladder {
+                    caps.add_colored_rect(cap, pal.spec_trace);
+                } else {
+                    mesh.add_colored_rect(cap, pal.spec_trace);
+                }
             }
         }
     }
     p.add(egui::Shape::mesh(mesh));
+    if ladder {
+        // Each lit bar reads as stacked 2 px LED segments. No x-extent of
+        // any bar moves; the rows share ONE global y grid (a scan, not a
+        // per-bar phase).
+        p.add(egui::Shape::mesh(mask));
+        p.add(egui::Shape::mesh(caps));
+    }
 }
 
 /// v163 (card t_5cf0f288) LINE mode: the trace is ONE continuous smooth
@@ -36777,6 +36837,20 @@ fn paint_trace_line(
     y_of: &dyn Fn(f32) -> f32,
 ) {
     let pal = crate::kit::active_palette(); // v390 (S6)
+    // v397 (ANALOG-S7): `skins.spectrum.trace = "phosphor"` — the scope
+    // afterglow: ONE extra batched stroke (4 px, 25 % of the core tone)
+    // UNDER the unchanged 1.6 px core. LINE mode only (POINTS never gets a
+    // stroke); the second `bezier_curve` is the SAME v329 batch, same knots.
+    if crate::theme::data_fx("spectrum").phosphor {
+        bezier_curve(
+            p,
+            rect,
+            coldb,
+            4.0,
+            &|a, b| spec_color(&pal, (a + b) * 0.5).gamma_multiply(0.25),
+            y_of,
+        );
+    }
     bezier_curve(p, rect, coldb, 1.6, &|a, b| spec_color(&pal, (a + b) * 0.5), y_of);
     bezier_curve(p, rect, colpk, 1.0, &|_a, _b| pal.spec_trace, y_of);
 }
@@ -60083,6 +60157,29 @@ mod tests {
         let out_a = v338_frame(&mut app, &ctx, vec![]);
         let ca = v338_shapes_in(&out_a, meter);
         assert!(ca > cb, "the VU needle must add paint: {ca} vs {cb}");
+        // v397 (ANALOG-S7, defect D3) retarget: the needle + dome are anchored
+        // over the BAR COLUMNS only (x < the dB tick strip at +34 px) — never
+        // the label column — and the `skins.meter` housing joins the face.
+        // The full galley-overlap proof is v397_vu_needle_clear_of_label_galleys.
+        let needle = egui::Color32::from_rgb(0xd9, 0xa4, 0x5f);
+        let tip: Vec<egui::Pos2> = out_a
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.color == needle && stroke.width == 2.0 && meter.contains(points[0]) =>
+                {
+                    Some(points[1])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tip.len(), 1, "exactly one needle line paints on the face: {tip:?}");
+        assert!(
+            tip[0].x < meter.min.x + 34.0,
+            "the needle tip {:?} must sit over the bar columns, left of the dB labels",
+            tip[0]
+        );
         // Closed: the anchors drop (row 18 — never a stale rect).
         app.show_master = false;
         let _ = v338_frame(&mut app, &ctx, vec![]);
@@ -101386,6 +101483,34 @@ mod tests {
         assert!(app.backend.engine.solo_active());
     }
 
+    /// v402 (card t_baf9fa60): the per-track whole-chain enable rides the
+    /// real save -> load path (engine flag -> ProjTrack.chain_on -> engine).
+    #[test]
+    fn v402_chain_enable_persists_project_roundtrip() {
+        let mut app = headless_app("v402persist");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.backend.engine.chain_enabled(2), "default enabled");
+        app.backend.engine.set_chain_enabled(2, false);
+        app.do_save("v402persist");
+        let p = project::project_path(&app.projects_dir(), "v402persist");
+        let txt = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            txt.contains("\"chain_on\": false"),
+            "the file carries the disabled chain"
+        );
+        app.backend.engine.set_chain_enabled(2, true);
+        app.test_load_all(&p);
+        assert!(
+            !app.backend.engine.chain_enabled(2),
+            "reload restores the bypass (engine-side)"
+        );
+        assert!(app.backend.engine.chain_enabled(0), "other tracks stay enabled");
+    }
+
     /// v219 (CLIP-XF, card t_9fa8e8ad AC2/AC4): the track-head menu's
     /// *Clip crossfade* submenu lists the six built-in arms (equal power
     /// = the sine default marked selected); picking one mirrors it into
@@ -117631,7 +117756,6 @@ mod tests {
         }
     }
 
-
     // ---- v396 (ANALOG-S5): FX param rows themed through the shared renderer ----
 
     /// v396 helper: every visible Rect fill in a frame.
@@ -117866,6 +117990,502 @@ mod tests {
         }
         let c2 = circles(&v338_frame(&mut app, &ctx, vec![]));
         assert!(c2.contains(&builtin) && !c2.contains(&pal.knob_fill), "built-in restores the kit knob");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    // ── v397 (card t_d807fa3f, analog-overhaul S7): `skins.spectrum` +
+    // `skins.meter` — housing / LED-ladder / phosphor on the MASTER OUT
+    // data surfaces, and the VU needle moved off the dB label column. Paint
+    // pins: they drive the REAL painters (and the real overlay pass) and
+    // read the shapes they emit. ──
+
+    /// v397 helper: install the BUNDLED analog theme as the ACTIVE theme (the
+    /// same read side the apply seam fills), with `tweak` applied to a COPY
+    /// of its skins doc first (the toggle matrix the pins need). Returns the
+    /// installed palette. Callers reset via `v397_reset()`.
+    fn v397_activate(tweak: impl FnOnce(&mut crate::theme::overlay::SkinsDoc)) -> crate::kit::Palette {
+        let e = crate::theme::bundled_entries().into_iter().find(|e| e.id == "analog").unwrap();
+        let t = e.theme.unwrap();
+        let pal = crate::kit::palette_from_chrome(&t.chrome);
+        crate::kit::set_active_palette(Some((pal, t.chrome.keys().copied().collect())));
+        let mut skins = t.skins.clone().expect("analog skins");
+        tweak(&mut skins);
+        crate::theme::set_active_theme(Some(crate::theme::ActiveTheme {
+            id: "analog".into(),
+            base: crate::theme::Base::Dark,
+            surfaces: Default::default(),
+            windows: Default::default(),
+            scale_interactables: false,
+            overlay: t.overlay.clone().map(std::sync::Arc::new),
+            skins: Some(std::sync::Arc::new(skins)),
+            track_tint_alpha: None,
+        }));
+        pal
+    }
+
+    fn v397_reset() {
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v397 helper: the spectrum painter's full output for a fixed two-tone
+    /// signal with hiss (a quieter second block so held peaks sit ABOVE the
+    /// live bars and the caps paint), shapes kept in order.
+    fn v397_spectrum_out(line_mode: bool, rect: egui::Rect) -> egui::FullOutput {
+        use crate::meter::{MasterMeter, FFT_WINDOW};
+        let mut mm = MasterMeter::new(48_000);
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        for i in 0..FFT_WINDOW {
+            let t = i as f32 / 48_000.0;
+            let n = ((i as u32).wrapping_mul(1664525).wrapping_add(1013904223) >> 16) as f32 / 65535.0 - 0.5;
+            let v = 0.2 * (6.2831855 * 220.0 * t).sin() + 0.1 * (6.2831855 * 3300.0 * t).sin() + 0.02 * n;
+            buf.push(v);
+            buf.push(v);
+        }
+        mm.feed(&buf);
+        mm.refresh_display(0.0);
+        let quiet: Vec<f32> = buf.iter().map(|v| v * 0.25).collect();
+        mm.feed(&quiet);
+        mm.refresh_display(0.0);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, line_mode));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// v397 helper: every Mesh shape, in paint order, as (position, color).
+    fn v397_meshes(out: &egui::FullOutput) -> Vec<Vec<(egui::Pos2, egui::Color32)>> {
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Mesh(m) => Some(m.vertices.iter().map(|v| (v.pos, v.color)).collect()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// v397 helper: the axis-aligned quads of an `add_colored_rect` mesh
+    /// (4 vertices each): (min.x, min.y, max.x, max.y, color).
+    fn v397_quads(m: &[(egui::Pos2, egui::Color32)]) -> Vec<(f32, f32, f32, f32, egui::Color32)> {
+        m.chunks(4)
+            .filter(|c| c.len() == 4)
+            .map(|c| {
+                let xs = c.iter().map(|v| v.0.x);
+                let ys = c.iter().map(|v| v.0.y);
+                (
+                    xs.clone().fold(f32::MAX, f32::min),
+                    ys.clone().fold(f32::MAX, f32::min),
+                    xs.fold(f32::MIN, f32::max),
+                    ys.fold(f32::MIN, f32::max),
+                    c[0].1,
+                )
+            })
+            .collect()
+    }
+
+    /// v397 helper: STRICT area overlap (touching edges do not count).
+    fn v397_overlap(a: egui::Rect, b: egui::Rect) -> bool {
+        a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
+    }
+
+    /// AC (law 2, paint-only): `mask: "ladder"` NEVER alters a bar rect. The
+    /// POINTS spectrum under the analog palette with the ladder OFF vs ON:
+    /// every bar quad is bit-identical (x, width, top, bottom), the scan rows
+    /// are bed-coloured 1 px rows that sit INSIDE a lit bar's own x-extent,
+    /// the peak caps are the same quads (moved to a mesh AFTER the rows so a
+    /// row never strikes one), and the built-in (no theme) paint is restored
+    /// byte-for-byte afterwards.
+    #[test]
+    fn v397_spectrum_ladder_mask_never_alters_bar_rects() {
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(450.0, 190.0));
+        v397_reset();
+        let builtin = v397_meshes(&v397_spectrum_out(false, rect));
+        let pal = v397_activate(|sk| {
+            if let Some(s) = sk.spectrum.as_mut() {
+                s.mask_ladder = false;
+            }
+        });
+        let off = v397_meshes(&v397_spectrum_out(false, rect));
+        v397_activate(|_| {});
+        assert!(crate::theme::data_fx("spectrum").ladder, "the analog skin requests the ladder");
+        let on = v397_meshes(&v397_spectrum_out(false, rect));
+        v397_reset();
+        assert_eq!(off.len(), 1, "ladder off: ONE mesh (bars + caps), the pre-S7 layout");
+        assert_eq!(on.len(), 3, "ladder on: bars, scan rows, caps");
+        let (off_q, on_bars, on_rows, on_caps) =
+            (v397_quads(&off[0]), v397_quads(&on[0]), v397_quads(&on[1]), v397_quads(&on[2]));
+        let bars_off: Vec<_> = off_q.iter().filter(|q| q.4 != pal.spec_trace).collect();
+        let caps_off: Vec<_> = off_q.iter().filter(|q| q.4 == pal.spec_trace).collect();
+        assert!(bars_off.len() > 100, "the rig paints bars ({})", bars_off.len());
+        assert!(!caps_off.is_empty(), "the rig paints peak caps");
+        // bar rects BIT-identical, in order
+        assert_eq!(bars_off.len(), on_bars.len());
+        for (a, b) in bars_off.iter().zip(on_bars.iter()) {
+            assert_eq!(
+                [a.0.to_bits(), a.1.to_bits(), a.2.to_bits(), a.3.to_bits(), a.4.r() as u32],
+                [b.0.to_bits(), b.1.to_bits(), b.2.to_bits(), b.3.to_bits(), b.4.r() as u32],
+                "a bar rect moved under the ladder mask"
+            );
+        }
+        // the caps are the same quads, just in their own (later) mesh
+        assert_eq!(caps_off.len(), on_caps.len());
+        for (a, b) in caps_off.iter().zip(on_caps.iter()) {
+            assert_eq!(
+                [a.0.to_bits(), a.1.to_bits(), a.2.to_bits(), a.3.to_bits()],
+                [b.0.to_bits(), b.1.to_bits(), b.2.to_bits(), b.3.to_bits()]
+            );
+        }
+        // scan rows: bed-coloured, 1 px tall, on ONE 3 px grid, each inside
+        // one bar's exact x-extent (nothing outside a lit bar is touched)
+        assert!(on_rows.len() > 200, "the ladder paints scan rows ({})", on_rows.len());
+        for r in &on_rows {
+            assert_eq!(r.4, pal.spec_bed, "a scan row wears the bed tone");
+            assert!((r.3 - r.1 - 1.0).abs() < 1e-3, "a scan row is 1 px tall");
+            assert!(
+                on_bars.iter().any(|b| b.0.to_bits() == r.0.to_bits() && b.2.to_bits() == r.2.to_bits() && r.1 >= b.1 - 1e-3),
+                "a scan row must sit inside a lit bar's own x-extent: {r:?}"
+            );
+        }
+        let ks: std::collections::BTreeSet<i32> =
+            on_rows.iter().map(|r| ((rect.max.y - 1.0 - r.1) * 8.0).round() as i32).collect();
+        assert!(ks.iter().all(|k| k % 24 == 0), "rows share ONE 3 px grid: {ks:?}");
+        // built-in restored exactly (no theme -> ladder off -> pre-S7 layout)
+        let back = v397_meshes(&v397_spectrum_out(false, rect));
+        assert_eq!(builtin.len(), back.len());
+        assert!(
+            builtin.iter().zip(back.iter()).all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| x.0 == y.0 && x.1 == y.1)),
+            "built-in must restore the exact pre-theme POINTS paint"
+        );
+    }
+
+    /// AC: `trace: "phosphor"` adds ONE wide dim stroke UNDER the unchanged
+    /// LINE curve — and ONLY in LINE mode: LINE meshes grow 2 -> 3 (the new
+    /// first mesh is 4 px wide at 25 % of the core tone; the core + hold
+    /// meshes are bit-identical to the phosphor-off paint), POINTS never gets
+    /// a stroke (its vertex stream is bit-identical with the toggle on).
+    #[test]
+    fn v397_spectrum_phosphor_second_stroke_only_in_line() {
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(450.0, 190.0));
+        let set = |ladder: bool, phosphor: bool| {
+            move |sk: &mut crate::theme::overlay::SkinsDoc| {
+                if let Some(s) = sk.spectrum.as_mut() {
+                    s.mask_ladder = ladder;
+                    s.trace_phosphor = phosphor;
+                }
+            }
+        };
+        v397_activate(set(false, false));
+        let line_off = v397_meshes(&v397_spectrum_out(true, rect));
+        let pts_off = v397_meshes(&v397_spectrum_out(false, rect));
+        v397_activate(set(false, true));
+        let line_on = v397_meshes(&v397_spectrum_out(true, rect));
+        let pts_on = v397_meshes(&v397_spectrum_out(false, rect));
+        v397_reset();
+        assert_eq!(line_off.len(), 2, "LINE: the core curve + the hold curve");
+        assert_eq!(line_on.len(), 3, "LINE + phosphor: exactly ONE extra batched mesh");
+        let width = |m: &[(egui::Pos2, egui::Color32)]| (m[0].0 - m[1].0).length();
+        assert!((width(&line_on[0]) - 4.0).abs() < 0.05, "afterglow is 4 px wide: {}", width(&line_on[0]));
+        assert!((width(&line_on[1]) - 1.6).abs() < 0.05, "the core stays 1.6 px: {}", width(&line_on[1]));
+        let (core, glow) = (line_on[1][0].1, line_on[0][0].1);
+        assert!(glow.a() < 80 && glow.a() > 40, "afterglow is dim ({glow:?})");
+        assert!(core.a() > 200, "the core stays opaque");
+        for (a, b) in line_off.iter().zip(line_on[1..].iter()) {
+            assert_eq!(a.len(), b.len());
+            assert!(a.iter().zip(b.iter()).all(|(x, y)| x.0 == y.0 && x.1 == y.1), "the core/hold strokes must not move");
+        }
+        assert_eq!(pts_off.len(), pts_on.len());
+        assert!(
+            pts_off.iter().zip(pts_on.iter()).all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| x.0 == y.0 && x.1 == y.1)),
+            "phosphor never touches POINTS mode"
+        );
+    }
+
+    /// AC (D3, law 8): the VU needle + dome + hub never overlap a text galley
+    /// on the meter face (the dB scale numbers, the L / R letters), at three
+    /// meter heights and at the needle's extremes (level 0 / 0.5 / 1) — and
+    /// the whole needle lives over the BAR COLUMNS (x < the tick strip).
+    /// Drives the REAL overlay pass over the REAL paint_stereo_meters galleys.
+    #[test]
+    fn v397_vu_needle_clear_of_label_galleys() {
+        use crate::theme::overlay::{paint, AnchorGeom, OverlayDoc, OverlayFrame, OverlayVm, VmMaster};
+        v397_activate(|_| {});
+        let e = crate::theme::bundled_entries().into_iter().find(|e| e.id == "analog").unwrap();
+        let full = e.theme.unwrap().overlay.expect("overlay");
+        let needle_only = OverlayDoc {
+            elements: full.elements.iter().filter(|el| el.id == "vu_needle").cloned().collect(),
+            needs_vm: true,
+        };
+        assert_eq!(needle_only.elements.len(), 1, "the bundled doc carries the vu_needle");
+        for h in [56.0f32, 120.0, 240.0] {
+            let mrect = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(58.0, h));
+            let ctx = egui::Context::default();
+            let raw = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut face = ctx.run_ui(raw(), |ui| paint_stereo_meters(ui, mrect, 0.84, 0.3, 0.9, 0.35, true));
+            face.textures_delta.clear();
+            let galleys: Vec<(String, egui::Rect)> = face
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(galleys.len() >= 8, "6 dB numbers + L + R at h={h}: {}", galleys.len());
+            for level in [0.0f32, 0.5, 1.0] {
+                let vm = OverlayVm {
+                    master: VmMaster { level, peak: level, fader: 0.5 },
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw(), |_ui| {
+                    let geom = AnchorGeom {
+                        column: &[],
+                        head: &[],
+                        fader: &[],
+                        gain: &[],
+                        pan: &[],
+                        strip: &[],
+                        strip_jack: &[],
+                        column_jack: &[],
+                        mixer_view: egui::Rect::NOTHING,
+                        master_meter: mrect,
+                        master_fader: egui::Rect::NOTHING,
+                        params: &[],
+                    };
+                    let frame = OverlayFrame {
+                        ctx: &ctx,
+                        doc: &needle_only,
+                        vm: &vm,
+                        geom,
+                        labels: None,
+                        protected: &[],
+                        edge_slots: &[],
+                    };
+                    let _ = paint(&frame);
+                });
+                out.textures_delta.clear();
+                let mut ink: Vec<egui::Rect> = Vec::new();
+                for cs in &out.shapes {
+                    match &cs.shape {
+                        egui::epaint::Shape::Path(pth) => {
+                            ink.push(egui::Rect::from_points(&pth.points).expand(pth.stroke.width * 0.5));
+                        }
+                        egui::epaint::Shape::LineSegment { points, stroke } => {
+                            ink.push(egui::Rect::from_points(points).expand(stroke.width * 0.5));
+                        }
+                        egui::epaint::Shape::Circle(c) => {
+                            ink.push(egui::Rect::from_center_size(c.center, egui::Vec2::splat(c.radius * 2.0)));
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(ink.len() >= 3, "dome + needle + hub paint at h={h} level={level}: {}", ink.len());
+                for r in &ink {
+                    assert!(mrect.contains_rect(*r), "needle ink {r:?} stays on the face {mrect:?}");
+                    assert!(
+                        r.max.x <= mrect.min.x + 34.5,
+                        "needle ink {r:?} must live over the BAR COLUMNS (x < the 34 px tick strip)"
+                    );
+                    for (txt, g) in &galleys {
+                        assert!(
+                            !v397_overlap(*r, *g),
+                            "needle ink {r:?} overlaps the {txt:?} galley {g:?} (h={h}, level={level})"
+                        );
+                    }
+                }
+            }
+        }
+        v397_reset();
+    }
+
+    /// AC: the whole themed MASTER OUT data pass — meter ladder + spectrum
+    /// with ladder/phosphor requested + both skin housings — fits the frame
+    /// budget (`FRAME_BUDGET_MS`), measured on a real-size panel in BOTH
+    /// modes (LINE + phosphor = the extra batched stroke, the worst case).
+    #[test]
+    fn v397_master_skins_frame_budget() {
+        use crate::meter::{MasterMeter, FFT_WINDOW};
+        use crate::theme::overlay::{skin_paint, SeamVars, SkinHost, FRAME_BUDGET_MS};
+        v397_activate(|_| {});
+        let mut mm = MasterMeter::new(48_000);
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        for i in 0..FFT_WINDOW {
+            let t = i as f32 / 48_000.0;
+            let n = ((i as u32).wrapping_mul(1664525).wrapping_add(1013904223) >> 16) as f32 / 65535.0 - 0.5;
+            let v = 0.2 * (6.2831855 * 220.0 * t).sin() + 0.1 * (6.2831855 * 3300.0 * t).sin() + 0.02 * n;
+            buf.push(v);
+            buf.push(v);
+        }
+        mm.feed(&buf);
+        mm.refresh_display(0.0);
+        let ctx = egui::Context::default();
+        let spec = egui::Rect::from_min_size(egui::pos2(300.0, 100.0), egui::vec2(900.0, 240.0));
+        let face = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(58.0, 240.0));
+        let run = |line: bool| -> f32 {
+            let mut best = f32::MAX;
+            for _ in 0..7 {
+                let mut ms = 0.0;
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                        time: Some(test_time()),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let host = SkinHost { layer: ui.layer_id(), clip: ui.clip_rect() };
+                        let sv = SeamVars::default();
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..4 {
+                            paint_stereo_meters(ui, face, 0.84, 0.3, 0.9, 0.35, true);
+                            skin_paint(ui.ctx(), "meter", face, true, &sv, host);
+                            paint_spectrum(ui, Some(&mm), spec, line);
+                            skin_paint(ui.ctx(), "spectrum", spec, false, &sv, host);
+                        }
+                        ms = t0.elapsed().as_secs_f32() * 1000.0 / 4.0;
+                    },
+                );
+                best = best.min(ms);
+            }
+            best
+        };
+        let (points, line) = (run(false), run(true));
+        v397_activate(|sk| {
+            if let Some(s) = sk.spectrum.as_mut() {
+                s.trace_phosphor = false;
+            }
+        });
+        let line_plain = run(true);
+        v397_reset();
+        eprintln!(
+            "DIAG v397 budget: POINTS {points:.3} ms · LINE+phosphor {line:.3} ms (plain LINE {line_plain:.3} ms; phosphor delta {:.3} ms) vs {FRAME_BUDGET_MS} ms",
+            line - line_plain
+        );
+        assert!(points < FRAME_BUDGET_MS, "POINTS+ladder master pass {points:.3} ms exceeds {FRAME_BUDGET_MS} ms");
+        assert!(line < FRAME_BUDGET_MS, "LINE+phosphor master pass {line:.3} ms exceeds {FRAME_BUDGET_MS} ms");
+    }
+
+    /// AC (law 8, "labels unobstructed"): the spectrum housing bezel is a 1 px
+    /// ring INSIDE the panel — it overlaps no axis / dB / caption galley — and
+    /// the housing is painted through the real `skin_paint` seam over the
+    /// panel rect (a call-site-free frame paints no ring).
+    #[test]
+    fn v397_housing_bezel_inside_panel_clear_of_axis_labels() {
+        use crate::theme::overlay::{skin_paint, SeamVars, SkinHost};
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(450.0, 190.0));
+        let wood = egui::Color32::from_rgb(0x4a, 0x35, 0x24);
+        let ring_of = |out: &egui::FullOutput| -> Vec<egui::Rect> {
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(r) if r.stroke.color == wood => Some(r.rect),
+                    _ => None,
+                })
+                .collect()
+        };
+        let run = |seam: bool| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                    time: Some(test_time()),
+                    ..Default::default()
+                },
+                |ui| {
+                    use crate::meter::{MasterMeter, FFT_WINDOW};
+                    let mut mm = MasterMeter::new(48_000);
+                    mm.feed(&vec![0.1f32; FFT_WINDOW * 2]);
+                    mm.refresh_display(0.0);
+                    paint_spectrum(ui, Some(&mm), rect, false);
+                    if seam {
+                        let host = SkinHost { layer: ui.layer_id(), clip: ui.clip_rect() };
+                        skin_paint(ui.ctx(), "spectrum", rect, false, &SeamVars::default(), host);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        v397_activate(|_| {});
+        let with = run(true);
+        let without = run(false);
+        v397_reset();
+        let rings = ring_of(&with);
+        assert_eq!(rings.len(), 1, "the bezel ring paints once over the panel");
+        assert_eq!(rings[0], rect, "the ring IS the panel rect (inside, rect unchanged — law 1)");
+        assert!(ring_of(&without).is_empty(), "no seam call -> no ring (zero cost, built-in path)");
+        let galleys: Vec<(String, egui::Rect)> = with
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => None,
+            })
+            .collect();
+        assert!(galleys.len() >= 5, "axis + dB galleys paint: {}", galleys.len());
+        let r = rings[0];
+        let strips = [
+            egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.min.y + 1.0)),
+            egui::Rect::from_min_max(egui::pos2(r.min.x, r.max.y - 1.0), r.max),
+            egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 1.0, r.max.y)),
+            egui::Rect::from_min_max(egui::pos2(r.max.x - 1.0, r.min.y), r.max),
+        ];
+        for (txt, g) in &galleys {
+            for s in &strips {
+                assert!(!v397_overlap(*s, *g), "the bezel strip {s:?} covers the {txt:?} galley {g:?}");
+            }
+        }
+    }
+
+    /// AC (seams wired in the REAL app frame): under the analog theme the
+    /// docked MASTER body paints the `skins.meter` housing over the meter
+    /// face; built-in paints none (zero cost) and a switch back restores it.
+    #[test]
+    fn v397_master_body_paints_housing_only_under_analog() {
+        let wood = egui::Color32::from_rgb(0x4a, 0x35, 0x24);
+        let mut app = headless_app("v397seams");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_master = true;
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let rings = |out: &egui::FullOutput| -> Vec<egui::Rect> {
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(r) if r.stroke.color == wood => Some(r.rect),
+                    _ => None,
+                })
+                .collect()
+        };
+        let base = v338_frame(&mut app, &ctx, vec![]);
+        let meter = app.mix_geom.master_meter;
+        assert!(meter.width() > 1.0, "the meter face records: {meter:?}");
+        assert!(!rings(&base).contains(&meter), "built-in: no meter housing");
+        app.ui_theme = "analog".to_string();
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(rings(&out).contains(&meter), "analog: the meter housing rides the face {meter:?}: {:?}", rings(&out));
+        app.ui_theme = String::new();
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let back = v338_frame(&mut app, &ctx, vec![]);
+        assert!(!rings(&back).contains(&meter), "built-in restores: the housing is gone");
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
     }
