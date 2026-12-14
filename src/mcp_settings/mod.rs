@@ -161,6 +161,15 @@ pub const RESTART: &[&str] = &[
     "rack_folders",
     "fx_dir",
     "vst_dirs",
+    // v391 (custom snap fractions 2/4): the shared user snap-preset list
+    // and the per-selector custom picks are resolved at boot (App::new
+    // normalizes the list + validates every pick against it); no live MCP
+    // write path exists for them yet, so a settings.set here is honest
+    // only as "applies on restart".
+    "snap_custom_presets",
+    "snap_custom",
+    "q_custom",
+    "auto_snap_custom",
     "track_fx",
     "track_chain",
     // v272 (card t_caf1b643): the master channel's chain is a slot table
