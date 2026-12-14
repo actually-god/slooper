@@ -3006,6 +3006,12 @@ pub fn set_container_rect(_handle: u64, _x: i32, _y: i32, _w: i32, _h: i32) -> b
     false
 }
 
+/// v456: no embed machinery on X11 (editors are top-level windows the
+/// WM sizes and the plugin scrolls itself) - always `false`.
+pub fn set_container_scroll(_handle: u64, _ox: i32, _oy: i32) -> bool {
+    false
+}
+
 /// The embed-parent lookup is Windows-only; `None` here, always.
 pub fn main_thread_hwnd() -> Option<u64> {
     None

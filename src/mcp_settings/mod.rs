@@ -41,6 +41,11 @@ use crate::config::{Config, McpPending};
 use crate::mcp::tools::{ToolDef, ToolError, ToolResult};
 use crate::ui::App;
 
+mod themes;
+
+#[cfg(test)]
+mod themes_tests;
+
 #[cfg(test)]
 mod tests;
 
@@ -365,6 +370,7 @@ fn entry(name: &str, value: &Value) -> Result<Value, ToolError> {
 // ── tools ─────────────────────────────────────────────────────────────────
 
 pub fn register(v: &mut Vec<ToolDef>) {
+    themes::register(v); // v472 (settings.reload_themes)
     v.push(ToolDef {
         name: "settings.list",
         description: "Every persisted setting with JSON type, current live value, \
