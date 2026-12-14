@@ -64806,7 +64806,7 @@ mod tests {
         for w in xs.windows(2) {
             let step = w[1] - w[0];
             assert!(
-                step >= MIX_STRIP_SRC_W && step <= MIX_STRIP_SRC_W + MIX_STRIP_COL_GAP + 8.0,
+                (MIX_STRIP_SRC_W..=MIX_STRIP_SRC_W + MIX_STRIP_COL_GAP + 8.0).contains(&step),
                 "remaining chips step evenly (no hole), got {xs:?}"
             );
         }
