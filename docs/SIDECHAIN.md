@@ -373,10 +373,10 @@ plugins without a SC input behave exactly as before (no bus, no key).
   sidechain-capable effect (v436) and the cable chooser paints the same
   rows. A pick sets what THIS effect listens to (the group header states
   the law: empty = the track's `SC` row; a pick makes the effect listen
-  to those tracks ALONE; toggling them all off hands the effect back to
-  the track row). Echo: `sc "<effect>" listens to track n on/off`. The
-  chain-window `SC` button that used to offer this is retired by the
-  2026-12-14 ruling (see the Removal list above).
+  to those tracks ALONE; the group's `track row` button — or toggling
+  every pick off — hands the effect back to the track row, v441). Echo:
+  `sc "<effect>" listens to track n on/off`. The chain-window `SC`
+  button that used to offer this is REMOVED (v441, ruling 2026-12-14).
 * The mixer column layout's sender-side **send rows** (v99: `send` level +
   `s-pan`) are REMOVED by v260 — they were the last sender-side surface,
   and the listen-only model (above) retires them together with the
