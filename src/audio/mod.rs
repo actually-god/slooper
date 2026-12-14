@@ -1276,6 +1276,13 @@ pub struct Engine {
     /// recording, or clip windows ("solo = mute everything except the
     /// soloed set"; mute still wins over solo).
     solo: [AtomicU8; MAX_LOOPS],
+    /// v402 (card t_baf9fa60): per-track WHOLE-CHAIN enable (1 = the
+    /// track's mixer chain processes, 0 = the chain is bypassed as a
+    /// unit). Distinct from the per-slot `FxSlot::bypass`: the chain and
+    /// its plugin state stay installed (no reset); the RT crossfades
+    /// wet<->dry across one block and, once fully off, stops driving the
+    /// chain. Offline renders mirror it (`Engine::chains_snapshot`).
+    chain_on: [AtomicU8; MAX_LOOPS],
     /// Count of currently-soloed tracks (RT reads it once per block:
     /// 0 = the solo filter is off, so the per-track loads are skipped).
     solo_n: AtomicU64,
@@ -1575,6 +1582,7 @@ impl Engine {
             proj_len: AtomicU64::new(LOOP_CAP as u64),
             track_on: core::array::from_fn(|_| AtomicU8::new(1)),
             solo: core::array::from_fn(|_| AtomicU8::new(0)),
+            chain_on: core::array::from_fn(|_| AtomicU8::new(1)),
             solo_n: AtomicU64::new(0),
             poly_voices: std::sync::Mutex::new(Arc::new(Vec::new())),
             poly_gen: AtomicU64::new(0),
@@ -2110,6 +2118,38 @@ impl Engine {
     /// v215: is track `i` soloed?
     pub fn track_solo(&self, i: usize) -> bool {
         self.solo[i].load(Ordering::Relaxed) != 0
+    }
+
+    /// v402: is track `i`'s whole mixer chain enabled? (default true;
+    /// out-of-range reads as enabled.)
+    pub fn chain_enabled(&self, i: usize) -> bool {
+        self.chain_on.get(i).is_none_or(|a| a.load(Ordering::Relaxed) != 0)
+    }
+
+    /// v402: enable / bypass track `i`'s WHOLE chain (off-RT setter; the
+    /// RT picks it up next block and ramps). Out-of-range is ignored.
+    pub fn set_chain_enabled(&self, i: usize, on: bool) {
+        if let Some(a) = self.chain_on.get(i) {
+            a.store(on as u8, Ordering::Relaxed);
+        }
+    }
+
+    /// v402: the live chain table as an export would run it — every
+    /// chain-disabled track's chain is replaced by an empty one (the
+    /// offline mirror of the RT whole-chain bypass).
+    fn chains_effective(&self) -> [TrackFx; MAX_LOOPS] {
+        let c = self.fx.lock().unwrap().clone();
+        self.mask_chain_off(&c)
+    }
+
+    fn mask_chain_off(&self, c: &[TrackFx; MAX_LOOPS]) -> [TrackFx; MAX_LOOPS] {
+        let mut out = c.clone();
+        for (t, ch) in out.iter_mut().enumerate() {
+            if !self.chain_enabled(t) {
+                *ch = TrackFx::default();
+            }
+        }
+        out
     }
 
     /// v215: does ANY track carry a solo right now? (`false` = the solo
@@ -2875,6 +2915,10 @@ impl Engine {
             }
         }
         sc_any |= sc_slot_union != 0;
+        // v402: whole-chain bypass — the export runs a chain-off track
+        // through NO chain (the union above still holds its sc taps, like
+        // the live published union).
+        let chains = self.mask_chain_off(&chains);
         // v186 (MIX-RT-1) export mirror (export-speakers-agreement law):
         // the SAME routing graph the speakers hear must shape the export —
         // mono law: OWN material carries the track's pan-fold (pdown),
@@ -3390,7 +3434,7 @@ impl Engine {
         }
         let len = (to - from) as usize;
         let mut out = vec![0.0f32; len];
-        let chains = self.fx.lock().unwrap().clone();
+        let chains = self.chains_effective();
         // v48 EXPORT IDENTITY applies inside the window too: per track all
         // selected clips sum dry (gain x fade x trim) and ONE fresh
         // full-chain pass runs over the whole selection window — tails flow
@@ -6154,6 +6198,12 @@ struct Proc {
     /// step is what the user hears as "static" at loop start/stop and on
     /// volume jumps. These hold the value at the START of each block.
     amp_env: [f32; MAX_LOOPS],
+    /// v402: per-track whole-chain wet amount at the START of the block
+    /// (1.0 = chain fully on). Ramps linearly to the flag's target across
+    /// each block — the no-click bypass.
+    chain_env: [f32; MAX_LOOPS],
+    /// v402: dry copy scratch for the block-wise chain crossfade.
+    byp_dry: Vec<f32>,
     mon_env: f32,
     g_env: f32,
 }
@@ -6336,6 +6386,8 @@ fn new_proc(
         bound_gen: engine.midi_bound_gen(),
         // v32 R7: start at the default unity controls (no boot ramp).
         amp_env: [1.0; MAX_LOOPS],
+        chain_env: [1.0; MAX_LOOPS],
+        byp_dry: Vec::new(),
         mon_env: 1.0,
         g_env: 1.0,
     }
@@ -7713,6 +7765,24 @@ impl Proc {
             }
             self.amp_env[t] = tgt;
         }
+        // v402: whole-chain bypass ramp. wet=1 -> steady-state is the
+        // untouched bit-exact path; wet=0 steady = chain not driven at all
+        // (state kept, nothing reset); in between the chain output
+        // crossfades against the dry sum across ONE block.
+        let mut ce_a = [1.0f32; MAX_LOOPS];
+        let mut ce_s = [0.0f32; MAX_LOOPS];
+        let mut chain_skip = [false; MAX_LOOPS];
+        for t in 0..MAX_LOOPS {
+            let tgt = if self.engine.chain_on[t].load(Ordering::Relaxed) != 0 {
+                1.0f32
+            } else {
+                0.0
+            };
+            ce_a[t] = self.chain_env[t];
+            ce_s[t] = (tgt - ce_a[t]) * inv_n;
+            chain_skip[t] = ce_a[t] == 0.0 && tgt == 0.0;
+            self.chain_env[t] = tgt;
+        }
 
         // Cache this cycle's input buffers (raw pointers are stable). Only
         // the connected slots are kept, compacted to the front, so the sample
@@ -7849,9 +7919,9 @@ impl Proc {
         // monitor tap) run the chain block-wise after the sample loop.
         let mut vst_mask = [false; MAX_LOOPS];
         for t in 0..MAX_LOOPS {
-            vst_mask[t] = audible[t] && self.fx_cache[t].has_vst();
+            vst_mask[t] = audible[t] && !chain_skip[t] && self.fx_cache[t].has_vst();
         }
-        let sel_vst = audible[sel] && self.fx_cache[sel].has_vst();
+        let sel_vst = audible[sel] && !chain_skip[sel] && self.fx_cache[sel].has_vst();
         let has_vst = vst_mask.iter().any(|v| *v) || sel_vst;
 
         // ---- v186 (MIX-RT-1): routing graph block setup -------------------
@@ -8087,12 +8157,15 @@ impl Proc {
         let mut mon_buf = std::mem::take(&mut self.mon_buf);
         let mut mon_buf2 = std::mem::take(&mut self.mon_buf2);
         let mut vst_tmp = std::mem::take(&mut self.vst_tmp);
+        let mut byp_dry = std::mem::take(&mut self.byp_dry);
         mix_l.clear();
         mix_l.resize(n, 0.0);
         mix_r.clear();
         mix_r.resize(n, 0.0);
         vst_tmp.clear();
         vst_tmp.resize(n, 0.0);
+        byp_dry.clear();
+        byp_dry.resize(n, 0.0);
         for (t, buf) in trk_bufs.iter_mut().enumerate() {
             buf.clear();
             if vst_mask[t] {
@@ -8331,7 +8404,18 @@ impl Proc {
                         // Tier-3: the chain returns a pair; mono-only
                         // chains return (y, y), so the pan fold is the
                         // historical mono law bit-for-bit.
-                        let (ml, mr) = self.fx_mix(t, x, scv, i, &sc_sr_apply[t]);
+                        let (ml, mr) = if chain_skip[t] {
+                            (x, x)
+                        } else {
+                            let w = self.fx_mix(t, x, scv, i, &sc_sr_apply[t]);
+                            if ce_s[t] == 0.0 && ce_a[t] == 1.0 {
+                                w
+                            } else {
+                                // v402: whole-chain bypass crossfade.
+                                let e = ce_a[t] + ce_s[t] * i as f32;
+                                (x + (w.0 - x) * e, x + (w.1 - x) * e)
+                            }
+                        };
                         let (pl, pr) = (ml * pgl[t], mr * pgr[t]);
                         // v42 "p": preview take — tap the track bus right
                         // here (post-FX, post-trim, mono fold): exactly the
@@ -8499,7 +8583,18 @@ impl Proc {
                 // ONLY writer to the chain's script instances.
                 // v189: monitor mixes keep the documented sc-silence law —
                 // empty srows = per-slot rows also read 0.0.
-                mon = self.fx_mix(sel, src_in * mon_i, 0.0, i, &[]);
+                let dry = src_in * mon_i;
+                mon = if chain_skip[sel] {
+                    (dry, dry)
+                } else {
+                    let w = self.fx_mix(sel, dry, 0.0, i, &[]);
+                    if ce_s[sel] == 0.0 && ce_a[sel] == 1.0 {
+                        w
+                    } else {
+                        let e = ce_a[sel] + ce_s[sel] * i as f32;
+                        (dry + (w.0 - dry) * e, dry + (w.1 - dry) * e)
+                    }
+                };
             }
             mon_pre = mon;
             let clickc = click * F1S2;
@@ -8533,7 +8628,21 @@ impl Proc {
                 } else {
                     &sc_empty
                 };
+                let ramping = !(ce_s[t] == 0.0 && ce_a[t] == 1.0);
+                if ramping {
+                    byp_dry[..n].copy_from_slice(&buf[..n]);
+                }
                 self.run_chain_block(t, buf, buf2, tmp, scrow, &sc_sr_apply[t]);
+                if ramping {
+                    // v402: whole-chain bypass crossfade (dry = the
+                    // pre-chain sum, identical on both sides).
+                    for i in 0..n {
+                        let e = ce_a[t] + ce_s[t] * i as f32;
+                        let d = byp_dry[i];
+                        buf[i] = d + (buf[i] - d) * e;
+                        buf2[i] = d + (buf2[i] - d) * e;
+                    }
+                }
                 // v42 "p": preview tap for plugin-bearing chains (same
                 // post-FX, post-trim mono fold as the scripted path).
                 let pvt = any_pv && pv_mask & (1u128 << t) != 0;
@@ -8564,7 +8673,19 @@ impl Proc {
                 let (buf, buf2, tmp) = (&mut mon_buf, &mut mon_buf2, &mut vst_tmp);
                 // v189: monitor chains keep the documented sc-silence
                 // law — empty srows = per-slot rows also read 0.0.
+                let ramping = !(ce_s[sel] == 0.0 && ce_a[sel] == 1.0);
+                if ramping {
+                    byp_dry[..n].copy_from_slice(&buf[..n]);
+                }
                 self.run_chain_block(sel, buf, buf2, tmp, &sc_empty, &[]);
+                if ramping {
+                    for i in 0..n {
+                        let e = ce_a[sel] + ce_s[sel] * i as f32;
+                        let d = byp_dry[i];
+                        buf[i] = d + (buf[i] - d) * e;
+                        buf2[i] = d + (buf2[i] - d) * e;
+                    }
+                }
                 for i in 0..n {
                     mix_l[i] += buf[i] * mon_l;
                     mix_r[i] += buf2[i] * mon_r;
@@ -8676,6 +8797,7 @@ impl Proc {
         self.mon_buf = mon_buf;
         self.mon_buf2 = mon_buf2;
         self.vst_tmp = vst_tmp;
+        self.byp_dry = byp_dry;
 
         // Give the clip window list back for the next block.
         self.clip_buf = entries;
@@ -13347,6 +13469,183 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         e.set_project(Arc::new(vec![a0, a1, a2]), Arc::new(arr), n as u64);
         e.set_transport(true);
         (e, n)
+    }
+
+    // ==== v402 (card t_baf9fa60): per-track WHOLE-CHAIN enable ============
+
+    /// Deterministic quarter-gain script (negative control: ON must move
+    /// the signal, else the OFF identity proves nothing).
+    const V402_QUARTER_SRC: &str = r#"include!("effect_api.rs");
+
+extern "C" fn create(_sr: f64) -> *mut core::ffi::c_void {
+    Box::into_raw(Box::new(0usize)) as *mut core::ffi::c_void
+}
+extern "C" fn destroy(_s: *mut core::ffi::c_void) {
+    if !_s.is_null() { drop(unsafe { Box::from_raw(_s as *mut usize) }); }
+}
+extern "C" fn process(_s: *mut core::ffi::c_void, input: f32, _p: *const f32) -> f32 {
+    input * 0.25
+}
+
+static PARAMS: [EffectParamV1; 0] = [];
+pub static DESC: EffectInfoV1 = EffectInfoV1 {
+abi: SLOOPER_EFFECT_ABI,
+name: c"V402 Quarter".as_ptr(),
+author: core::ptr::null(),
+description: core::ptr::null(),
+n_params: 0,
+params: PARAMS.as_ptr(),
+create,
+destroy,
+process,
+};
+#[no_mangle]
+pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
+"#;
+
+    /// Engine with track 0 playing a constant 0.8 clip through a one-slot
+    /// quarter-gain chain (`chain` = false: no chain, the dry reference).
+    fn v402_engine(reg: &crate::fx::Registry, chain: bool) -> Arc<Engine> {
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        let mat: Arc<[f32]> = Arc::from(vec![0.8f32; 8192]);
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, Clip::new(0, 0));
+        e.set_project(Arc::new(vec![mat]), Arc::new(arr), 8192);
+        if chain {
+            let desc = reg.desc("v402quarter").unwrap().clone();
+            let inst = reg.create_instance("v402quarter", 48000.0, &[]).unwrap();
+            e.set_track_fx(
+                0,
+                TrackFx {
+                    slots: Arc::new(vec![FxSlot::scripted(inst, desc)]),
+                },
+            );
+        }
+        e
+    }
+
+    /// AC1 (offline): flag off -> the project / track / selection render
+    /// equals the chain-free dry render BIT-FOR-BIT; flag on -> processed;
+    /// the slot table is untouched (no state reset: same instance Arc).
+    #[test]
+    fn v402_chain_off_offline_renders_dry_bit_exact() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v402off", "v402quarter", V402_QUARTER_SRC);
+        let e = v402_engine(&reg, true);
+        let dry = v402_engine(&reg, false);
+        assert!(e.chain_enabled(0), "default: every chain enabled");
+        let on = e.render_project().unwrap();
+        let ref_dry = dry.render_project().unwrap();
+        assert!(
+            (on[1000] - 0.2).abs() < 1e-4,
+            "chain ON processes (0.8 * 0.25): {}",
+            on[1000]
+        );
+        let slot_before = match &e.fx_table()[0].slots[0].kind {
+            FxKind::Scripted { inst, .. } => Arc::as_ptr(inst) as usize,
+            _ => panic!("scripted slot"),
+        };
+        e.set_chain_enabled(0, false);
+        let off = e.render_project().unwrap();
+        assert_eq!(
+            v186_bits(&off),
+            v186_bits(&ref_dry),
+            "chain OFF renders the dry sum bit-exactly"
+        );
+        let trk = e.render_track(0).unwrap();
+        assert_eq!(
+            v186_bits(&trk),
+            v186_bits(&dry.render_track(0).unwrap()),
+            "stem render honours the flag"
+        );
+        let (_, selr) = e.render_selection(&[(0, 0, 0)]).unwrap();
+        let (_, seld) = dry.render_selection(&[(0, 0, 0)]).unwrap();
+        assert_eq!(v186_bits(&selr), v186_bits(&seld), "selection honours the flag");
+        let slot_after = match &e.fx_table()[0].slots[0].kind {
+            FxKind::Scripted { inst, .. } => Arc::as_ptr(inst) as usize,
+            _ => panic!("scripted slot"),
+        };
+        assert_eq!(slot_before, slot_after, "the chain stays installed (state kept)");
+        e.set_chain_enabled(0, true);
+        let back = e.render_project().unwrap();
+        assert_eq!(v186_bits(&back), v186_bits(&on), "re-enable restores the chain");
+        // out-of-range reads enabled, setter ignores it (no panic).
+        assert!(e.chain_enabled(MAX_LOOPS + 5));
+        e.set_chain_enabled(MAX_LOOPS + 5, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC1 (live RT): the whole-chain flag ramps across ONE block (no
+    /// step), settles to the chain-free path bit-exactly, and ramps back
+    /// to the processed signal.
+    #[test]
+    fn v402_chain_off_rt_ramps_then_dry_bit_exact() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let (reg, dir) = v48_reg("v402rt", "v402quarter", V402_QUARTER_SRC);
+        let n = 256usize;
+        let run = |_e: &Arc<Engine>, p: &mut Proc, blocks: usize| -> Vec<f32> {
+            v117_run_blocks(p, blocks * n, n)
+        };
+        let e_dry = v402_engine(&reg, false);
+        e_dry.set_transport(true);
+        let mut p_dry = v117_proc(&e_dry);
+        let dry = run(&e_dry, &mut p_dry, 12);
+        let e_on = v402_engine(&reg, true);
+        e_on.set_transport(true);
+        let mut p_on = v117_proc(&e_on);
+        let wet = run(&e_on, &mut p_on, 12);
+        assert!(
+            wet[5 * n + 10] < dry[5 * n + 10] * 0.5,
+            "contrast: the chain quarter-gains the live mix ({} vs {})",
+            wet[5 * n + 10],
+            dry[5 * n + 10]
+        );
+        // Toggled engine: 4 blocks on, flip OFF, 4 blocks, flip ON, 4 blocks.
+        let e = v402_engine(&reg, true);
+        e.set_transport(true);
+        let mut p = v117_proc(&e);
+        let a = run(&e, &mut p, 4);
+        assert_eq!(v186_bits(&a), v186_bits(&wet[..4 * n]), "on: untouched path");
+        e.set_chain_enabled(0, false);
+        let ramp = run(&e, &mut p, 1);
+        // the ramp block starts at the wet value and ends near dry, with
+        // NO per-sample step larger than the linear slope would give.
+        let (w0, d0) = (wet[4 * n], dry[4 * n]);
+        assert!((ramp[0] - w0).abs() < 1e-5, "ramp starts wet: {} vs {}", ramp[0], w0);
+        let max_step = ((d0 - w0) / n as f32).abs() * 2.0 + 1e-6;
+        for k in 1..n {
+            assert!(
+                (ramp[k] - ramp[k - 1]).abs() <= max_step,
+                "no click: step {} at {k} > {max_step}",
+                (ramp[k] - ramp[k - 1]).abs()
+            );
+        }
+        assert!(
+            (ramp[n - 1] - d0).abs() < (d0 - w0).abs() * 0.02 + 1e-5,
+            "ramp ends at dry: {} vs {}",
+            ramp[n - 1],
+            d0
+        );
+        let off = run(&e, &mut p, 3);
+        assert_eq!(
+            v186_bits(&off),
+            v186_bits(&dry[5 * n..8 * n]),
+            "settled OFF == chain-free path, bit for bit"
+        );
+        e.set_chain_enabled(0, true);
+        let _ramp_up = run(&e, &mut p, 1);
+        let on2 = run(&e, &mut p, 3);
+        assert_eq!(
+            v186_bits(&on2),
+            v186_bits(&wet[9 * n..12 * n]),
+            "re-enabled settles back to the processed path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
