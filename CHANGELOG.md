@@ -20,6 +20,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The master spectrum's bar (POINTS) view now fills the whole panel on 4K and ultrawide screens.** Above 3072 pt wide the bars stopped short and the right 20-44 % of the panel stayed empty; the bars now widen slightly instead so every one is painted. Panels up to 3072 pt are unchanged.
 - **Non-12 EDO chords on VST2 / plain-MIDI plugins now sound every note in
   tune.** The EDO retune rides the channel pitch bend, which every note of a
   chord on one channel shared, so only the last note was exactly in tune.
