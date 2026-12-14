@@ -6,6 +6,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Non-12 EDO chords on VST2 / plain-MIDI plugins now sound every note in
+  tune.** The EDO retune rides the channel pitch bend, which every note of a
+  chord on one channel shared, so only the last note was exactly in tune.
+  Notes whose retune differs now go onto their own MIDI channel with their
+  own bend (MPE style); the note-off and any bend lane follow them. Single
+  notes, mono lines and 12-EDO are unchanged, and an in-tune note after a
+  bent one no longer inherits the old bend. A plugin that ignores MIDI
+  channels plays the exact chord; one that routes by channel plays the
+  rotated notes on other parts.
+
 ### Added
 
 - **Custom snap fractions in the piano roll and the automation manager.**

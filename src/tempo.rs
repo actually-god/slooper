@@ -255,6 +255,7 @@ impl TempoMap {
             };
             let spb_beat = spq_grid * s.beat_q();
             out.push(CSec {
+                bpm: s.bpm.max(1),
                 start_bar: s.start_bar,
                 start_q,
                 start_s_f,
@@ -276,6 +277,7 @@ impl TempoMap {
 /// One compiled section (all the numbers a lookup needs; no allocation).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CSec {
+    bpm: u32,
     start_bar: u32,
     /// Cumulative quarters at the section start (exact dyadic sum).
     start_q: f64,
@@ -514,10 +516,120 @@ impl CompiledMap {
         self.walk_ticks(clip_pos, len_ticks) - clip_pos
     }
 
+    /// v420 (design § 8): the `SyncInfoV1` triple at timeline sample `s` —
+    /// `(bpm of the playing section, bar length in quarters, continuous
+    /// quarter position)`. ABI unchanged: for den = 4 the fields mean what
+    /// they always did.
+    pub fn sync_at(&self, s: u64) -> (f64, f64, f64) {
+        let c = &self.secs[self.section_at_sample(s)];
+        (c.bpm as f64, c.bar_q, self.samples_to_q(s as f64))
+    }
+
     /// `(num, den, sub)` of section `k` (what a click/accent grid needs).
     pub fn meter_of(&self, k: usize) -> (u32, u32, u32) {
         let c = &self.secs[k.min(self.secs.len() - 1)];
         (c.num, c.den, c.sub)
+    }
+}
+
+/// v420 (card t_a5702a9a, design § 6.2/§ 8): the engine's tick->sample
+/// context for MIDI clip staging. `legacy()` (no map, or a map with ONE
+/// section) is byte-for-byte today's `Pattern::ticks_to_samples` at the
+/// pattern's own authored bpm (PRESERVE TIME). A multi-section map WALKS
+/// the clip's ticks from its start through the sections (relative-walk
+/// law): notes compress/stretch with the grid across a tempo change and the
+/// clip's wall-clock length follows. `Copy`, allocation-free (RT-safe).
+///
+/// Cut handling: `Clip.cut` is samples of pattern time; the walk starts at
+/// `cl.pos` with the cut converted to ticks at the pattern's own bpm, and
+/// every helper returns PATTERN-relative sample offsets (cut included) so
+/// the stagers' `s0 < cut` / `base + s0` laws stay untouched.
+/// The per-clip Time/Rhythm toggle (tm-toggle-midi) will gate this per clip;
+/// until `Clip.follow` exists every clip follows a multi-section map.
+#[derive(Clone, Copy)]
+pub struct TickCtx<'a> {
+    map: Option<&'a CompiledMap>,
+}
+
+impl<'a> TickCtx<'a> {
+    /// The pre-tempo-map behavior (pattern bpm only).
+    pub const fn legacy() -> Self {
+        TickCtx { map: None }
+    }
+
+    /// Context for a published map at the engine sample rate `sr`: a
+    /// missing map, a one-section map, or a map compiled for another rate
+    /// all degrade to [`Self::legacy`].
+    pub fn new(map: Option<&'a CompiledMap>, sr: u32) -> Self {
+        match map {
+            Some(m) if m.len() > 1 && m.sample_rate() == sr => TickCtx { map: Some(m) },
+            _ => TickCtx { map: None },
+        }
+    }
+
+    /// True when ticks are walked through a multi-section map.
+    pub fn follows_map(&self) -> bool {
+        self.map.is_some()
+    }
+
+    fn cut_ticks(pat: &crate::midipat::Pattern, cl: &crate::arrange::Clip, sr: u32) -> u32 {
+        if cl.cut == 0 {
+            0
+        } else {
+            pat.samples_to_ticks(cl.cut, sr)
+        }
+    }
+
+    /// Pattern-relative sample of tick `ticks` for clip `cl`; `0` for
+    /// ticks before the clip's cut (the caller's `s0 < cut` test drops
+    /// them, exactly like the legacy path).
+    pub fn at(
+        &self,
+        pat: &crate::midipat::Pattern,
+        cl: &crate::arrange::Clip,
+        ticks: u32,
+        sr: u32,
+    ) -> u64 {
+        let Some(m) = self.map else {
+            return pat.ticks_to_samples(ticks, sr);
+        };
+        let ct = Self::cut_ticks(pat, cl, sr);
+        if ticks < ct {
+            return 0;
+        }
+        cl.cut + m.walk_len(cl.pos, ticks - ct)
+    }
+
+    /// Wall-clock length of a note `len` ticks long starting at tick
+    /// `start` (a note straddling a section boundary spans both tempos).
+    pub fn len_of(
+        &self,
+        pat: &crate::midipat::Pattern,
+        cl: &crate::arrange::Clip,
+        start: u32,
+        len: u32,
+        sr: u32,
+    ) -> u64 {
+        let Some(m) = self.map else {
+            return pat.ticks_to_samples(len, sr);
+        };
+        let ct = Self::cut_ticks(pat, cl, sr);
+        let a = m.walk_ticks(cl.pos, start.saturating_sub(ct));
+        let b = m.walk_ticks(cl.pos, start.saturating_add(len).saturating_sub(ct));
+        b - a
+    }
+
+    /// Pattern-relative end sample of the whole pattern for clip `cl`
+    /// (the `avail` the clip span/fade law is built on).
+    pub fn alen(&self, pat: &crate::midipat::Pattern, cl: &crate::arrange::Clip, sr: u32) -> u64 {
+        let Some(m) = self.map else {
+            return pat.len_samples(sr);
+        };
+        let ct = Self::cut_ticks(pat, cl, sr);
+        if pat.len_ticks <= ct {
+            return pat.len_samples(sr);
+        }
+        cl.cut + m.walk_len(cl.pos, pat.len_ticks - ct)
     }
 }
 
