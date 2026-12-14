@@ -204,7 +204,6 @@ pub const SURFACES: &[Surface] = &[
     // function stays reachable elsewhere (the pins name where).
     Surface { key: "hints.inline", kind: Kind::Bool, protect: false },
     Surface { key: "mixer.strip_readout", kind: Kind::Bool, protect: false },
-    Surface { key: "roll.zoom_buttons", kind: Kind::Bool, protect: false },
     Surface { key: "fx.preset_label", kind: Kind::Bool, protect: false },
     Surface { key: "topbar.xruns", kind: Kind::Bool, protect: true },
     Surface { key: "topbar.status", kind: Kind::Bool, protect: true },
