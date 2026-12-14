@@ -137,6 +137,7 @@ troubleshooting: **[docs/INSTALL.md](docs/INSTALL.md)**.
 | [docs/INSTALL.md](docs/INSTALL.md) | install & audio-server setup, Linux + Windows |
 | [docs/USAGE.md](docs/USAGE.md) | walkthrough + reference: recording, piano roll, quantize, shortcuts, MIDI control, effect presets |
 | [docs/MCP.md](docs/MCP.md) | driving slooper from an AI agent over MCP — enable flow, token, bridge, tool reference |
+| [docs/SCRIPTING.md](docs/SCRIPTING.md) | deterministic `.slscript` automation files run with `slooper --run-script` — format, exit codes, recipes |
 | [docs/PLUGINS.md](docs/PLUGINS.md) | binary plugin hosting (VST2/VST3/CLAP): scan folders, editors, plugin patches; scripted-synth authoring |
 | [docs/EFFECT-SUITE.md](docs/EFFECT-SUITE.md) | the 23 bundled effects, and writing your own |
 | [docs/THEMING.md](docs/THEMING.md) | custom themes: writing a `<id>.theme.jsonc`, the token/surface reference, the bundled `minimal` theme |
