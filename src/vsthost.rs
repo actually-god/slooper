@@ -2803,6 +2803,11 @@ impl VstParams {
 struct RtBackend<T>(T);
 unsafe impl<T> Send for RtBackend<T> {}
 
+// v401: the VST3 runner grew one thin pointer (the per-note tuned-voice table),
+// tipping the V3/V2 size gap from exactly clippy's 200-byte threshold to 208 on
+// the windows target. One Backend lives per loaded plugin (never in a hot
+// collection), so boxing the runner buys nothing.
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     V3(RtBackend<vst3_host::realtime::RealtimePluginRunner>),
     V2(RtBackend<vst2::host::PluginInstance>),
