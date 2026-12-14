@@ -4,11 +4,19 @@
 //
 // Granular pads and textures in one engine. Like a granulator's
 // keyboard mapping, each
-// held NOTE owns a playhead through the asset buffer: the note number
-// selects its start position (0..127 spans the clip), and the `scan`
+// held NOTE owns a playhead through the asset buffer: the key selects its
+// start position (0..127 spans the clip), and the `scan`
 // slider sends playheads walking forward. Every held note spawns its own
 // grain cloud — chords are clusters. Grains are windowed fragments with
 // random pitch scatter, spray and size jitter.
+//
+// EDO (v399): the key -> position map follows the project tuning via
+// `slooper_vnote` (the key's fractional 12-EDO slot, v164 N-EDO): at
+// N != 12 a key lands where its EDO pitch sits on the 0..127 slot axis
+// (clamped to the clip), so 19-EDO keys step the playhead by EDO steps.
+// 12-EDO is bit-identical to the raw note/127 map. Grain pitch is NOT
+// note-driven here (the `pitch` slider + scatter set it), so tuning moves
+// the playhead only.
 //
 // Buffer sync mirrors the bundled sampler: the rack asset (by id) is
 // re-copied at block boundaries when its identity moves, so editing the
@@ -87,8 +95,7 @@ fn lcg(s: &mut u32) -> f64 {
 }
 
 extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_void {
-    // v164: capture the host vtable (this synth maps notes to buffer
-    // positions, not pitch, so the tuning callback stays unused here).
+    // v164: capture the host vtable (`slooper_vnote` reads the live tuning).
     unsafe { SLOOPER_HOST = host; }
     let s = Box::new(Granular {
         sr: if sr > 1.0 { sr } else { 48000.0 },
@@ -282,7 +289,13 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
         if v.pos == 0.0 && blen > 0.0 {
             // First frame of this note: place the playhead by note number
             // (granular keyboard = position mapping).
-            v.pos = (v.note as f64 / 127.0) * blen * 0.999;
+            // v399: the key's position comes from the LIVE tuning
+            // (`slooper_vnote`: the key's fractional 12-EDO slot), so at
+            // 19-EDO the keyboard walks the clip by EDO steps instead of
+            // by raw MIDI numbers. At 12-EDO vnote == note exactly (bit-
+            // identical to pre-v399); out-of-range slots clamp to the clip.
+            let slot = slooper_vnote(v.note).clamp(0.0, 127.0);
+            v.pos = (slot / 127.0) * blen * 0.999;
         }
         // v134: poly-AT raises this voice's cloud density (up to 2x).
         let every = spawn_every / (1.0 + v.at);
