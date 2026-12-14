@@ -112171,6 +112171,57 @@ mod tests {
         assert_eq!(curves, 0, "no fake wires");
     }
 
+    /// v436 (card t_01ef5755): the Routing Graph draws the non-slooper
+    /// device/client nodes (USB interface + system sink) with their ports,
+    /// the instance columns unchanged, and the empty state keeps its copy.
+    #[test]
+    fn v436_route_all_ui_devices_drawn_as_labelled_nodes() {
+        use super::igraph_view::tests::mock_snapshot;
+        use crate::igraph::{NodePort, PortKind};
+        let np = |s: &str, out: bool| NodePort { short: s.into(), is_output: out, kind: PortKind::Audio, physical: true };
+        let (mut app, ctx) = v301_app("v436-devs");
+        let mut snap = mock_snapshot();
+        // node 2 = carla (wired external, no ports -> no device column); give
+        // two NEW unwired clients ports: a USB interface and a system sink.
+        for (name, ports) in [
+            ("alsa_input.usb-MOTU_M2", vec![np("capture_FL", true), np("capture_FR", true)]),
+            ("alsa_output.pci-sink", vec![np("playback_FL", false), np("playback_FR", false)]),
+        ] {
+            snap.nodes.push(crate::igraph::GraphNode { client: name.into(), pid: None, kind: crate::igraph::NodeKind::External, version: None, backend: None, ports });
+        }
+        app.handle_evt(crate::audio::Evt::Graph(snap));
+        app.set_igraph_open(true);
+        v301_tall(&mut app, &ctx, vec![]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        for needle in ["alsa_input.usb-MOTU_M2", "alsa_output.pci-sink", "capture_FL", "capture_FR", "playback_FL", "playback_FR"] {
+            assert!(!v301_galleys(&sh, needle).is_empty(), "device node text {needle} painted");
+        }
+        assert!(!v301_galleys(&sh, "device \u{b7} 0 in \u{b7} 2 out").is_empty(), "source identity line");
+        assert!(!v301_galleys(&sh, "device \u{b7} 2 in \u{b7} 0 out").is_empty(), "sink identity line");
+        // existing instance nodes unchanged
+        assert_eq!(v301_galleys(&sh, "slooper-115").len(), 1);
+        assert!(!v301_galleys(&sh, "self \u{b7} pid 100").is_empty());
+        assert!(!v301_galleys(&sh, "carla:in_1").is_empty(), "wired external without ports keeps its stub");
+        assert!(v301_galleys(&sh, "No other slooper").is_empty());
+    }
+
+    /// v436: devices present but no sibling -> the honest empty copy AND the
+    /// device nodes (the empty state is kept, not replaced).
+    #[test]
+    fn v436_route_all_ui_empty_state_kept_with_devices() {
+        use crate::igraph::{GraphNode, GraphSnapshot, NodeKind, NodePort, PortKind};
+        let (mut app, ctx) = v301_app("v436-empty");
+        let me = GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None, ports: Vec::new() };
+        let dev = GraphNode { client: "alsa_output.usb-X".into(), pid: None, kind: NodeKind::External, version: None, backend: None,
+            ports: vec![NodePort { short: "playback_FL".into(), is_output: false, kind: PortKind::Audio, physical: true }] };
+        app.handle_evt(crate::audio::Evt::Graph(GraphSnapshot { nodes: vec![me, dev], edges: vec![], self_client: "slooper".into(), taken_at_ms: crate::instances::now_ms() }));
+        app.set_igraph_open(true);
+        v301_tall(&mut app, &ctx, vec![]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        assert!(!v301_galleys(&sh, "No other slooper instances detected on this server").is_empty());
+        assert!(!v301_galleys(&sh, "playback_FL").is_empty(), "device still drawn under the empty copy");
+    }
+
     /// AC4: the WASAPI degraded view (reached on Linux via the OS field):
     /// explanation + honest sibling list, NO graph controls, no wires.
     #[test]

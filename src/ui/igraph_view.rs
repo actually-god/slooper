@@ -40,6 +40,9 @@ const HEAD_H: f32 = 38.0;
 const ROW_H: f32 = 20.0;
 /// Gap between two neighbouring columns (wires run through it).
 const COL_GAP: f32 = 72.0;
+/// One DEVICE/CLIENT column's width (v436: wider than an instance column —
+/// hardware port names like `playback_FL` / `M2: MIDI 1 (capture)` are long).
+const DEV_W: f32 = 200.0;
 /// Reserved gutter beside a column that has external-client stubs.
 const EXT_W: f32 = 150.0;
 /// Length of the short wire to an external client's dimmed label.
@@ -175,6 +178,48 @@ pub(super) fn columns(snap: &GraphSnapshot, show_midi: bool, show_all: bool) -> 
         .collect()
 }
 
+/// v436 (card t_01ef5755): the DEVICE group — one column per non-slooper
+/// client that exposes ports (hardware, system sinks/sources, MIDI bridges,
+/// apps; the v430 snapshot lists them ALL). Audio ports always; MIDI ports
+/// follow the "MIDI wires" toggle (same rule as the instance columns);
+/// other port types are skipped unless a shown wire ends on them. A client
+/// with nothing to show gets no column (never an empty box).
+pub(super) fn device_columns(snap: &GraphSnapshot, show_midi: bool) -> Vec<Col> {
+    let wired = |node: usize, short: &str| {
+        snap.edges.iter().any(|e| {
+            edge_shown(e.kind, show_midi)
+                && ((e.src.node == node && e.src.short == short)
+                    || (e.dst.node == node && e.dst.short == short))
+        })
+    };
+    let mut out = Vec::new();
+    for (i, n) in snap.nodes.iter().enumerate() {
+        if n.kind != NodeKind::External {
+            continue;
+        }
+        let mut rows: Vec<Row> = n
+            .ports
+            .iter()
+            .filter(|p| match p.kind {
+                crate::igraph::PortKind::Audio => true,
+                crate::igraph::PortKind::Midi => show_midi,
+                crate::igraph::PortKind::Other => false,
+            } || wired(i, &p.short))
+            .map(|p| Row {
+                short: p.short.clone(),
+                is_out: p.is_output,
+                midi: p.kind == crate::igraph::PortKind::Midi,
+            })
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        rows.sort_by_key(row_key);
+        out.push(Col { node: i, rows });
+    }
+    out
+}
+
 /// Number of OTHER slooper instances in a snapshot (the empty-state test).
 pub(super) fn peer_count(snap: &GraphSnapshot) -> usize {
     snap.nodes
@@ -253,11 +298,20 @@ pub(super) fn layout(
     // which columns need an external gutter, and on which side
     let mut need_l = vec![false; snap.nodes.len()];
     let mut need_r = vec![false; snap.nodes.len()];
+    // v436: an external that owns a DEVICE column is drawn as a node, so its
+    // wires are curves to that column — no stub gutter for it.
+    let dev_nodes: std::collections::HashSet<usize> = cols
+        .iter()
+        .filter(|c| snap.nodes.get(c.node).is_some_and(|x| x.kind == NodeKind::External))
+        .map(|c| c.node)
+        .collect();
     for e in &snap.edges {
         if !edge_shown(e.kind, show_midi) {
             continue;
         }
-        let ext = |n: usize| snap.nodes.get(n).is_some_and(|x| x.kind == NodeKind::External);
+        let ext = |n: usize| {
+            snap.nodes.get(n).is_some_and(|x| x.kind == NodeKind::External) && !dev_nodes.contains(&n)
+        };
         if ext(e.src.node) && !ext(e.dst.node) {
             need_l[e.dst.node] = true; // external output feeds our INPUT (left side)
         }
@@ -268,13 +322,19 @@ pub(super) fn layout(
     let mut placed: Vec<Placed> = Vec::new();
     let mut x = PAD;
     let mut max_h = 0.0f32;
+    let mut in_devices = false;
     for c in cols {
+        let is_dev = dev_nodes.contains(&c.node);
+        if is_dev && !in_devices {
+            in_devices = true;
+            x += COL_GAP; // the group seam: twice the usual gap
+        }
         if need_l[c.node] {
             x += EXT_W;
         }
         let h = HEAD_H + c.rows.len().max(1) as f32 * ROW_H + PAD * 0.5;
         max_h = max_h.max(h);
-        let rect = Rect::from_min_size(pos2(x, PAD), vec2(COL_W, h));
+        let rect = Rect::from_min_size(pos2(x, PAD), vec2(if is_dev { DEV_W } else { COL_W }, h));
         x = rect.max.x + if need_r[c.node] { EXT_W } else { 0.0 } + COL_GAP;
         placed.push(Placed { col: c, rect });
     }
@@ -562,12 +622,17 @@ fn live(ui: &mut egui::Ui, app: &mut App) {
         ui.label(egui::RichText::new("reading the audio server\u{2026}").weak());
         return;
     };
+    let (show_midi, show_all) = (app.igraph_show_midi, app.igraph_show_all);
+    let devs = device_columns(&snap, show_midi);
     if peer_count(&snap) == 0 {
         empty_state(ui);
-        return;
+        if devs.is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
     }
-    let (show_midi, show_all) = (app.igraph_show_midi, app.igraph_show_all);
-    let cols = columns(&snap, show_midi, show_all);
+    let mut cols = columns(&snap, show_midi, show_all);
+    cols.extend(devs);
     let (placed, geos, size) = layout(&snap, cols, show_midi);
     let legend_h = ui.text_style_height(&egui::TextStyle::Small) * 3.0;
     let avail = (ui.available_height() - legend_h).max(80.0);
@@ -603,23 +668,37 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
         let n = &snap.nodes[p.col.node];
         let r = p.rect.translate(o);
         let is_self = n.kind == NodeKind::Self_;
+        let is_dev = n.kind == NodeKind::External;
         let edge = if is_self { kit::active_palette().accent } else { kit::active_palette().muted };
-        painter.rect_stroke(r, 2.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+        if is_dev {
+            // device group = DASHED outline (instances are solid) — same kit tones
+            let c = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+            for sh in Shape::dashed_line(&c, Stroke::new(1.0, edge), 6.0, 3.0) {
+                painter.add(sh);
+            }
+        } else {
+            painter.rect_stroke(r, 2.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+        }
         let clip = painter.with_clip_rect(r);
         let name_col = if is_self { kit::active_palette().accent } else { kit::active_palette().text };
         clip.text(
             r.min + vec2(8.0, 4.0),
             egui::Align2::LEFT_TOP,
-            &n.client,
+            if is_dev { elide(&n.client, 26) } else { n.client.clone() },
             body.clone(),
             name_col,
         );
-        let ident = format!(
+        let ident = if is_dev {
+            let ins = p.col.rows.iter().filter(|r| !r.is_out).count();
+            format!("device \u{b7} {ins} in \u{b7} {} out", p.col.rows.len() - ins)
+        } else {
+            format!(
             "{}pid {}{}",
             if is_self { "self \u{b7} " } else { "sibling \u{b7} " },
             n.pid.map_or("?".into(), |p| p.to_string()),
             n.version.as_deref().filter(|v| !v.is_empty()).map_or(String::new(), |v| format!(" \u{b7} v{v}")),
-        );
+        )
+        };
         clip.text(
             r.min + vec2(8.0, 4.0 + HEAD_H * 0.5),
             egui::Align2::LEFT_TOP,
@@ -628,7 +707,7 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
             kit::active_palette().caption,
         );
         painter.line_segment(
-            [r.min + vec2(0.0, HEAD_H), r.min + vec2(COL_W, HEAD_H)],
+            [r.min + vec2(0.0, HEAD_H), r.min + vec2(r.width(), HEAD_H)],
             Stroke::new(1.0, kit::active_palette().sep),
         );
         if p.col.rows.is_empty() {
@@ -647,7 +726,7 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
             } else {
                 (r.min.x + 8.0, egui::Align2::LEFT_CENTER)
             };
-            clip.text(pos2(x, y), al, &row.short, mono.clone(), kit::active_palette().text);
+            clip.text(pos2(x, y), al, if is_dev { elide(&row.short, 24) } else { row.short.clone() }, mono.clone(), if row.midi && is_dev { kit::active_palette().caption } else { kit::active_palette().text });
             let ax = if row.is_out { r.max.x } else { r.min.x };
             painter.circle_filled(pos2(ax, y), ROW_H * 0.2, if is_self { kit::active_palette().accent } else { kit::active_palette().muted });
         }
@@ -708,6 +787,14 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
     }
     if let Some(idx) = hover {
         resp.on_hover_text_at_pointer(edge_tip(snap, idx));
+    } else if let Some(p) = resp.hover_pos().map(|p| p - o) {
+        // v436: a device column's header names the FULL (elided) client
+        if let Some(pl) = placed.iter().find(|pl| {
+            snap.nodes[pl.col.node].kind == NodeKind::External
+                && Rect::from_min_size(pl.rect.min, vec2(pl.rect.width(), HEAD_H)).contains(p)
+        }) {
+            resp.on_hover_text_at_pointer(snap.nodes[pl.col.node].client.clone());
+        }
     }
 }
 
@@ -819,6 +906,53 @@ pub(crate) mod tests {
         // Inbound external: label LEFT of its stub.
         let inb = with_midi.iter().find(|g| matches!(&g.geo, Geo::Stub { label_left: true, .. }));
         assert!(inb.is_some(), "external -> our input draws a left stub");
+    }
+
+    /// v436 (card t_01ef5755): device columns — audio always, MIDI behind the
+    /// toggle, "other" ports only when wired, empty clients get no column.
+    #[test]
+    fn v436_route_all_ui_device_columns_model() {
+        use crate::igraph::{NodePort, PortKind};
+        let np = |s: &str, out: bool, kind| NodePort { short: s.into(), is_output: out, kind, physical: true };
+        let mut snap = mock_snapshot();
+        snap.nodes[3].ports = vec![np("kbd_out", true, PortKind::Midi)]; // kbd: MIDI only
+        snap.nodes[2].ports = vec![np("in_1", false, PortKind::Audio), np("cv", false, PortKind::Other)];
+        let d = device_columns(&snap, false);
+        assert_eq!(d.iter().map(|c| c.node).collect::<Vec<_>>(), [2], "kbd has only MIDI: hidden with the toggle off");
+        assert_eq!(d[0].rows.iter().map(|r| r.short.as_str()).collect::<Vec<_>>(), ["in_1"], "'other' port skipped when unwired");
+        let d = device_columns(&snap, true);
+        assert_eq!(d.iter().map(|c| c.node).collect::<Vec<_>>(), [2, 3]);
+        assert!(d[1].rows[0].midi && d[1].rows[0].is_out);
+    }
+
+    /// v436 acceptance: 60+ ports on a device never overlap its neighbours or
+    /// the canvas bounds — columns are disjoint, rows stay inside their box,
+    /// and the canvas grows (scrolls) to hold everything.
+    #[test]
+    fn v436_route_all_ui_no_overlap_at_60_plus_ports() {
+        use crate::igraph::{NodePort, PortKind};
+        let mut snap = mock_snapshot();
+        let big: Vec<NodePort> = (0..64)
+            .map(|i| NodePort { short: format!("playback_{i}"), is_output: i % 2 == 1, kind: PortKind::Audio, physical: true })
+            .collect();
+        snap.nodes[2].ports = big.clone();
+        snap.nodes[3].ports = big;
+        let mut cols = columns(&snap, true, true);
+        cols.extend(device_columns(&snap, true));
+        assert!(cols.iter().any(|c| c.rows.len() >= 64), "a 64-port device column exists");
+        let (placed, _geos, size) = layout(&snap, cols, true);
+        for (i, a) in placed.iter().enumerate() {
+            assert!(a.rect.min.x >= 0.0 && a.rect.min.y >= 0.0, "inside the canvas origin");
+            assert!(a.rect.max.x <= size.x && a.rect.max.y <= size.y, "canvas holds column {i}: {:?} vs {size:?}", a.rect);
+            let need = HEAD_H + a.col.rows.len() as f32 * ROW_H;
+            assert!(a.rect.height() >= need, "rows fit inside their own box");
+            for b in &placed[i + 1..] {
+                assert!(!a.rect.intersects(b.rect), "columns {:?} / {:?} overlap", a.rect, b.rect);
+            }
+        }
+        let (dev, inst): (Vec<_>, Vec<_>) = placed.iter().partition(|p| snap.nodes[p.col.node].kind == NodeKind::External);
+        let last_inst = inst.iter().map(|p| p.rect.max.x).fold(0.0, f32::max);
+        assert!(dev.iter().all(|p| p.rect.min.x >= last_inst + COL_GAP), "device group sits right of the instances, one seam apart");
     }
 
     /// Hover: the nearest edge within the pick radius wins; the tooltip
