@@ -9,7 +9,7 @@
 //! - play / stop  → the engine's direct transport atomics + `transport_evt`
 //!   (the SAME mirror body `Evt::Transport` runs; PlayAll semantics: at or
 //!   past the end restarts at the top, auditions clear before a real run),
-//! - position     → `Engine::seek_to` (clamped by SEEK_SLACK, the echo names
+//! - position     → `Engine::seek_to` (clamped only by SEEK_MAX (v456), the echo names
 //!   the OBSERVED position),
 //! - loop         → `set_loop_tl` (v210 ONE home),
 //! - metronome    → `toggle_metro` (v182 ONE home),
