@@ -1101,3 +1101,70 @@ fn v154_mcp_testkit_call_envelope_contract() {
         "the human failure text must ride in 'message': {e}"
     );
 }
+
+/// v400 (card t_154ad410, docs/SCRIPTING-DESIGN.md): the scripting design's
+/// audit must not rot. Every anchor row (file + needle) must still exist in
+/// the tree, every gap row carries an explicit verdict with contiguous ids,
+/// and the decision/series sections stay present. Reads files at runtime
+/// (CARGO_MANIFEST_DIR) so a rename or a deleted symbol reds this pin.
+#[test]
+fn v400_scripting_design_anchors_exist() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let doc = std::fs::read_to_string(manifest.join("docs").join("SCRIPTING-DESIGN.md"))
+        .expect("docs/SCRIPTING-DESIGN.md exists");
+    let between = |a: &str, b: &str| -> String {
+        let i = doc.find(a).unwrap_or_else(|| panic!("marker {a} missing")) + a.len();
+        let j = doc[i..].find(b).unwrap_or_else(|| panic!("marker {b} missing")) + i;
+        doc[i..j].to_string()
+    };
+    // Anchors: | `file` | `needle` | why |
+    let mut anchors = 0;
+    for line in between("<!-- anchors:begin -->", "<!-- anchors:end -->").lines() {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cells.len() < 4 || !cells[1].starts_with('`') || cells[1] == "`file`" {
+            continue;
+        }
+        let strip = |c: &str| c.trim_matches('`').to_string();
+        let (file, needle) = (strip(cells[1]), strip(cells[2]));
+        // Chained single-component joins (W14 mixed-separator law).
+        let mut path = manifest.to_path_buf();
+        for part in file.split('/') {
+            path = path.join(part);
+        }
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("anchor file {file} unreadable: {e}"));
+        assert!(src.contains(&needle), "anchor `{needle}` vanished from {file}");
+        anchors += 1;
+    }
+    assert!(anchors >= 20, "anchor table shrank to {anchors} rows");
+    // Gaps: | Gn | gap | verdict | note | - ids contiguous, verdict explicit.
+    let mut ids = Vec::new();
+    for line in between("<!-- gaps:begin -->", "<!-- gaps:end -->").lines() {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cells.len() < 5 || !cells[1].starts_with('G') {
+            continue;
+        }
+        let v = cells[3];
+        assert!(
+            ["exists", "missing", "partial"].iter().any(|w| v.starts_with(w)),
+            "gap {} has no explicit verdict: {v}",
+            cells[1]
+        );
+        ids.push(cells[1][1..].parse::<usize>().expect("gap id Gn"));
+    }
+    assert_eq!(ids, (1..=ids.len()).collect::<Vec<_>>(), "gap ids contiguous from G1");
+    assert!(ids.len() >= 18);
+    for h in [
+        "## Decision list",
+        "## 4. Execution, errors, exit codes",
+        "## 5. Determinism contract",
+        "## 7. Permission model",
+        "## 10. Series slicing",
+    ] {
+        assert!(doc.contains(h), "design section missing: {h}");
+    }
+    // The registry this design audits is still a real table with both read
+    // tools and destructive write tools (the mode model's premise).
+    let t = super::tools::table();
+    assert!(t.iter().any(|d| d.read) && t.iter().any(|d| !d.read && d.destructive));
+}
