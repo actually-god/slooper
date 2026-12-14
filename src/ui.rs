@@ -6037,6 +6037,11 @@ impl App {
             };
             // Plain/Ctrl click toggles; a Shift run is purely additive.
             let want = if shift { true } else { !cur };
+            // § 6.2 (v446): a run may span a cycle-disqualified row — skip it,
+            // never store it (the RT assumes a DAG).
+            if want && !cur && s != 0 && route_closes_cycle(self, t, (s - 1) as usize) {
+                continue;
+            }
             if want == cur {
                 continue; // no-op entries change nothing and echo nothing
             }
