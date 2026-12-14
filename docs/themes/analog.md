@@ -12,8 +12,9 @@
 > ([THEMING-DESIGN.md](../THEMING-DESIGN.md) § 11 + § 11.11/§ 11.12
 > amendments): look and decoration of EXISTING controls and surfaces. No
 > audio capability added or removed, no panel moved, no data palette
-> recolored (meters/spectrum/clip colors stay — THEMING.md "Not themable", which the
-> 2026-12-13 overhaul request amends for the MASTER OUT meter + spectrum only).
+> recolored (clip/lane/note colors stay — THEMING.md "Not themable", which the
+> 2026-12-13 overhaul request amends for the MASTER OUT meter + spectrum only;
+> v390 / S6 retones those two — see the `data` row below).
 > Patch cables (v358, ANALOG-2, card `user-feat-20261210-analog-theme-patch-wires`)
 > are documented in [§ Patch cables](#patch-cables-v358-analog-2) below.
 >
@@ -40,7 +41,8 @@ theme without the block) restores the exact pre-theme shapes (pinned:
 | `tape_strip` / `tape_head` overlay | the scribble tape: a 3 px band at the strip / column-header top edge in each track's OWN painted color (a read of the palette — the chip, the v330 wash and the label all stay authoritative), screw-head rivets on the strip tape | remove the `overlay` block — no band |
 | `cheeks` overlay | wood-grain end cheeks: 3 px walnut bands + grain lines at the mix-page column edges, clipped to the column | remove the `overlay` block |
 | `ticks` overlay | two warm ticks per mix-page vol/gain fader (four total) at the 25%/75% travel marks — the count is calibrated to the engine's 2 ms frame budget (every `$track` reference is priced per instance; the v338 budget pin tripwires it) | remove the `overlay` block |
-| `vu_needle` overlay (STRETCH) | needle + hub + scale dome on the MASTER meter face, anchored at its bottom center; reads `$vm.master.level` — the SAME published meter state the bars and numeric readouts use (one source, § 11.8 honesty); the METER_* bars keep their fixed colors underneath; the readouts are never replaced | remove the `overlay` block |
+| `data` tokens (v390, S6) | the MASTER OUT **spectrum + meter tones**: amber/cream level ramp (`#a6702f` → `#d9a45f` → `#f6e3b4`, strictly luminance-monotone) on the console groove `#16120e`, cream peak caps, coral keep-peaks hold, amber hairline grid + axis text, sage/amber/vermilion meter bands, cream peak line. TONES ONLY: bar rects (3 px pitch), the dB/frequency mapping and the −12/−3 dB band edges are the engine's and unchanged (pin `v390_spectrum_bars_unchanged_under_analog`); every tone is ≥ 3:1 vs its bed AND the panel (`v390_analog_supplies_the_data_palette`) | remove the `data` block (or built-in) — the cool gray-blue analyzer and green/yellow/red meter return byte-identically |
+| `vu_needle` overlay (STRETCH) | needle + hub + scale dome on the MASTER meter face, anchored at its bottom center; reads `$vm.master.level` — the SAME published meter state the bars and numeric readouts use (one source, § 11.8 honesty); the meter bars underneath wear the `data` tones above; the readouts are never replaced | remove the `overlay` block |
 
 Engine seams this theme rides (v338 additions, all additive — a theme
 without them behaves exactly as before): `sel(cond, a, b)` (the state-
