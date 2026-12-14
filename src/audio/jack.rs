@@ -414,6 +414,7 @@ fn observe_client(
     pid: Option<u32>,
     version: Option<String>,
     backend: Option<String>,
+    with_conns: bool,
 ) -> crate::igraph::ObsClient {
     let mut ports = Vec::new();
     for full in grouped.get(name).into_iter().flatten() {
@@ -421,15 +422,25 @@ fn observe_client(
             continue; // raced away between enumeration and lookup
         };
         let is_output = p.flags().contains(PortFlags::IS_OUTPUT);
-        let midi = p.port_type().is_ok_and(|t| t == "midi");
+        let ty = p.port_type().unwrap_or_default();
+        let midi = ty == "midi";
+        // v430: anything that is neither audio nor midi (video…) is shown
+        // as its own kind, never mislabeled audio. An unreadable type
+        // (raced away) stays audio — the next read corrects it.
+        let other_type = !ty.is_empty() && !midi && ty != "audio";
+        let physical = p.flags().contains(PortFlags::IS_PHYSICAL);
         let short = p
             .short_name()
             .unwrap_or_else(|_| crate::igraph::split_endpoint(full).map_or(full.as_str(), |x| x.1).to_string());
-        let conns = p.get_connections();
+        // v430: foreign clients skip the per-port connection IPC (wires
+        // come from the slooper side, Law 6.1).
+        let conns = if with_conns { p.get_connections() } else { Vec::new() };
         ports.push(crate::igraph::ObsPort {
             short,
             is_output,
             midi,
+            physical,
+            other_type,
             conns,
         });
     }
@@ -488,6 +499,7 @@ fn observe_graph(client: &Client) -> crate::igraph::ObsGraph {
                 Some(std::process::id()),
                 Some(env!("CARGO_PKG_VERSION").to_string()),
                 Some("jack".to_string()),
+                true,
             ));
             continue;
         }
@@ -502,6 +514,7 @@ fn observe_graph(client: &Client) -> crate::igraph::ObsGraph {
                 Some(e.pid),
                 Some(e.version.clone()),
                 Some(e.backend.clone()),
+                true,
             ));
             continue;
         }
@@ -517,6 +530,7 @@ fn observe_graph(client: &Client) -> crate::igraph::ObsGraph {
                     pid,
                     ver,
                     Some("jack".to_string()),
+                    true,
                 ));
             }
         }
@@ -547,9 +561,28 @@ fn observe_graph(client: &Client) -> crate::igraph::ObsGraph {
             }
         }
     }
+    // v430 (ROUTE-ALL-1): every OTHER client on the server — hardware
+    // system/alsa nodes, MIDI bridges, app clients — with its full port
+    // list, so the routing window shows ALL devices, not just wire
+    // endpoints. Visibility (Law 6.2) + the dummy rule are the PURE
+    // builder's job; skipping hidden here only saves the per-port IPC.
+    // `conns` stays empty: wires come from the slooper side (Law 6.1), and
+    // a `get_connections` per foreign port would multiply the IPC.
+    let slooper_names: std::collections::HashSet<String> =
+        clients.iter().map(|c| c.name.clone()).collect();
+    let mut others = Vec::new();
+    let mut other_names: Vec<&String> = grouped
+        .keys()
+        .filter(|n| !slooper_names.contains(*n) && !is_hidden(n))
+        .collect();
+    other_names.sort();
+    for name in other_names {
+        others.push(observe_client(client, name, &grouped, None, None, None, false));
+    }
     crate::igraph::ObsGraph {
         self_client: self_name,
         clients,
+        others,
         hidden,
         external_pids,
         taken_at_ms: crate::instances::now_ms(),
