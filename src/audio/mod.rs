@@ -93,10 +93,13 @@ pub const PREVIEW_TRANSIENT: u32 = u32::MAX;
 /// Per-track recording capacity: ~60 s @ 48 kHz (~30 s @ 96 kHz).
 pub const LOOP_CAP: u32 = 2_880_000;
 
-/// v35 R2: how far PAST the project end the playhead may be placed
-/// (seek/slack). The grid paints a short tail of empty measures; this cap
-/// simply keeps `pos` a sane sample count.
-pub const SEEK_SLACK: u64 = 64 * 48_000;
+/// v456: the ONLY bound on playhead placement — a numeric sanity ceiling,
+/// NOT a project-relative cap (the old v35 `proj_len + SEEK_SLACK` clamp is
+/// gone: the playhead may be parked anywhere, empty project included).
+/// 2^40 samples ≈ 265 days @ 48 kHz — far beyond any session, yet small
+/// enough that every `pos + block` / `pos + slack` sum stays far from u64
+/// overflow and the f64 pos→pixel/seconds math stays exact.
+pub const SEEK_MAX: u64 = 1 << 40;
 
 // Per-track recording states (AtomicU8 in the engine).
 pub const TR_IDLE: u8 = 0;
@@ -2110,18 +2113,15 @@ impl Engine {
     }
 
     /// Request a playhead move. RT swaps `seek` at block start, so this is
-    /// safe while the transport runs (scrubbing). v35 R2: the playhead is
-    /// placeable PAST the project end — up to [`SEEK_SLACK`] samples beyond
-    /// it — so the user can park it in the tail grid, paste clips there,
-    /// and arm recording beyond the last measure. Playing from past the end
-    /// still restarts from the top (PlayAll guard) and a non-looping run
-    /// parks at the project end.
+    /// safe while the transport runs (scrubbing). v456: the playhead is
+    /// placeable ANYWHERE (empty project or not) — bounded only by the
+    /// [`SEEK_MAX`] sanity ceiling, never by the project end — so the user
+    /// can park it in the tail grid, paste clips there, and arm recording
+    /// beyond the last measure. Playing from past the end still restarts
+    /// from the top (PlayAll guard) and a non-looping run parks at the
+    /// project end (both revisited by the transport-roll card).
     pub fn seek_to(&self, p: u64) {
-        let cap = self
-            .proj_len
-            .load(Ordering::Relaxed)
-            .saturating_add(SEEK_SLACK);
-        let p = p.min(cap);
+        let p = p.min(SEEK_MAX);
         self.pos.store(p, Ordering::Relaxed);
         self.seek.store(p, Ordering::Relaxed);
     }
@@ -2540,13 +2540,9 @@ impl Engine {
         *self.xf_table.lock().unwrap() = table;
         self.xf_table_gen.fetch_add(1, Ordering::Relaxed);
         self.proj_len.store(len.max(1), Ordering::Relaxed);
-        let pl = self.proj_len.load(Ordering::Relaxed);
-        // A project can shrink under the playhead — keep it in bounds.
-        // v37 R5: never while a take runs: the playhead is deliberately
-        // beyond the OLD content end during recording.
-        if self.pos.load(Ordering::Relaxed) > pl && !self.recording() {
-            self.seek_to(pl);
-        }
+        // v456: a project shrink (clip delete/trim) does NOT drag the
+        // playhead back — it stays where the user put it (the old v37 R5
+        // "clamp unless recording" rule is retired with the end cap).
         // Samplers read the rack through the host table; refresh it with
         // every project push (assets can change under the same gen).
         crate::synth::set_host_assets(self.assets(), self.sample_rate.load(Ordering::Relaxed));
@@ -8045,9 +8041,9 @@ impl Proc {
         // --- transport position for this block ------------------------------
         let prev_pos = self.pos;
         if let Some(p) = seek {
-            // v35 R2: the SEEK_SLACK cap matches `Engine::seek_to` — RT
-            // must not re-clamp a legal past-the-end placement.
-            self.pos = p.min(proj_len + SEEK_SLACK);
+            // v456: same SEEK_MAX sanity bound as `Engine::seek_to` — RT
+            // must not re-clamp a legal placement (no project-end cap).
+            self.pos = p.min(SEEK_MAX);
         }
         if seek.is_some() {
             // A jump in the timeline: nothing that was ringing still applies.
@@ -9713,12 +9709,13 @@ mod tests {
         assert_eq!(e.pos(), 400);
         assert_eq!(e.take_seek(), Some(400));
         assert_eq!(e.take_seek(), None);
-        // v35 R2: past the project end the playhead rides the tail grid —
-        // clamped at `SEEK_SLACK` samples BEYOND the end, not at it.
+        // v35 R2: past the project end the playhead rides the tail grid.
+        // v456 (t_c8215d99): no project-relative cap any more — only the
+        // SEEK_MAX sanity ceiling bounds placement.
         e.seek_to(5000);
         assert_eq!(e.pos(), 5000, "past-the-end placement is legal");
         e.seek_to(u64::MAX);
-        assert_eq!(e.pos(), 1000 + SEEK_SLACK, "clamped at end + slack");
+        assert_eq!(e.pos(), SEEK_MAX, "clamped at the sanity ceiling only");
     }
 
     /// v35 R2 pin: the playhead can be placed beyond the last measure.
@@ -9728,9 +9725,47 @@ mod tests {
         e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 1000);
         e.seek_to(1000 + 700);
         assert_eq!(e.pos(), 1700);
-        // A shrinking project pulls an over-tail playhead back in bounds.
+        // v456 (t_c8215d99, retargets the v35 "shrink pulls it back" law):
+        // a shrinking project leaves the playhead where it was put.
         e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 900);
-        assert_eq!(e.pos(), 900, "project shrink keeps the playhead in bounds");
+        assert_eq!(e.pos(), 1700, "project shrink keeps the playhead put");
+    }
+
+    /// v456 (t_c8215d99): the playhead is placeable ANYWHERE — 10 hours of
+    /// samples and a u64::MAX-class request on an EMPTY project and on a
+    /// project with a clip — bounded only by `SEEK_MAX`; the RT block
+    /// consumes the seek WITHOUT re-clamping a legal placement; a project
+    /// shrink / clip deletion never moves it.
+    #[test]
+    fn v456_seek_uncapped_placement_and_rt_matches() {
+        let ten_h: u64 = 10 * 3600 * 48_000;
+        assert!(ten_h < SEEK_MAX, "10 h must be inside the sanity bound");
+        // Empty project (1-bar-class length).
+        let e = Arc::new(Engine::new());
+        e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 100);
+        e.seek_to(ten_h);
+        assert_eq!(e.pos(), ten_h, "10 h on an empty project lands there");
+        e.seek_to(u64::MAX);
+        assert_eq!(e.pos(), SEEK_MAX, "u64::MAX clamps to the ceiling only");
+        e.seek_to(SEEK_MAX - 1);
+        assert_eq!(e.pos(), SEEK_MAX - 1, "just under the ceiling is exact");
+        // With a clip in the project.
+        let assets: Arc<AssetTable> = Arc::new(vec![Arc::from(vec![0.1f32; 4800])]);
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, crate::arrange::Clip::new(0, 0));
+        let arr = Arc::new(arr);
+        e.set_project(assets.clone(), arr.clone(), 4800);
+        e.seek_to(ten_h);
+        assert_eq!(e.pos(), ten_h, "10 h with clips lands there too");
+        // Shrink / clip deletion leave it alone.
+        e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 100);
+        assert_eq!(e.pos(), ten_h, "shrink does not drag the playhead back");
+        // RT consumes the (legal) seek verbatim: transport off, no re-clamp.
+        e.set_transport(false);
+        e.seek_to(ten_h);
+        let mut p = v117_proc(&e);
+        v117_run_blocks(&mut p, 256, 64);
+        assert_eq!(e.pos(), ten_h, "RT block did not re-clamp the placement");
     }
 
     /// v52 R4: two tracks can HOLD takes simultaneously and stopping one
@@ -11002,9 +11037,10 @@ mod tests {
         let e = Engine::new();
         e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 10_000);
         e.seek_to(9_000);
-        // A project can shrink under the playhead — it clamps to the new end.
+        // v456 (t_c8215d99): a project can shrink under the playhead — it
+        // STAYS (the old clamp-to-new-end law is retired); only proj_len moves.
         e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 1_000);
-        assert_eq!(e.pos(), 1_000);
+        assert_eq!(e.pos(), 9_000);
         assert_eq!(e.proj_len(), 1_000);
     }
 
@@ -11443,10 +11479,10 @@ mod tests {
         drop(e);
     }
 
-    /// v37 R5: the recording flag gates the project-end clamp — while a
-    /// take runs the playhead lives PAST the old content end on purpose
-    /// (this clamp firing mid-take was one more way the app truncated
-    /// recordings at the arrangement length).
+    /// v37 R5: a project push never drags the playhead back — while a take
+    /// runs it lives PAST the old content end on purpose (the clamp firing
+    /// mid-take truncated recordings). v456 (t_c8215d99) retargeted: the
+    /// clamp is retired for the idle case too (name kept for lineage).
     #[test]
     fn v37_recording_flag_gates_the_project_end_clamp() {
         let e = Engine::new();
@@ -11462,7 +11498,8 @@ mod tests {
         assert!(!e.recording(), "not recording by default");
         e.force_pos(5000);
         set(&e);
-        assert_eq!(e.pos(), 2000, "idle: playhead clamps back into the project");
+        // v456 (t_c8215d99): the project-end clamp is retired — idle too.
+        assert_eq!(e.pos(), 5000, "idle: playhead no longer clamps back");
         e.set_recording(true);
         assert!(e.recording());
         e.force_pos(5000);
