@@ -22,6 +22,11 @@
 //! spaces→'-', collapse runs, trim, cap 48 — `"../evil"` collapses to
 //! `"evil"` (no traversal by construction).
 //!
+//! Holdout (2026-12-14 sweep): the effect-script editor's own row
+//! (`fxgui::preset_strip`: name box, save, picker, delete, echo) is a sixth
+//! copy of this shape that does NOT render through here — only its file
+//! naming is deliberately forked (below).
+//!
 //! v142 (t_b5eb2cf3) honesty note: it is NOT the only preset sanitizer in
 //! the codebase. Effect/automation presets use `fx::sanitize_preset_name`
 //! (keeps spaces/dots/UTF-8 letters, no cap, `"preset"` empty-fallback),
