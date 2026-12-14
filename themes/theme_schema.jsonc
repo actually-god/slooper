@@ -359,7 +359,13 @@
   //                                       //   overlay primitives, <= 12/kind
   //     "replace": true                   // v392: the base widget paints
   //   },                                  //   NOTHING; the skin IS the control
-  // }                                     //   (hit-test/hover/echo untouched)
+  //   "spectrum": {                       // v397: MASTER OUT analyzer housing -
+  //     "paint": [ ...primitives... ],    //   paint[] ONLY (<= 12, over the panel
+  //     "mask": "ladder",                 //   rect, AFTER the bars); mask = 1 px
+  //     "trace": "phosphor"               //   scan rows inside each lit bar;
+  //   },                                  //   trace = LINE-mode afterglow stroke
+  //   "meter": { "paint": [...], "mask": "ladder" }  // chrome/indicator/replace
+  // }                                     //   are rejected on these two kinds
 
   // ---------------------------------------------------------------------
   // SUGGEST WINDOWS — a starting point only; the Settings ▸ Windows button
