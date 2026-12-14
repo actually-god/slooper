@@ -1202,8 +1202,9 @@ source row carries its own **receive level** so several keys mix into
 one detector — e.g. 50 % kick + 100 % bass. Individual effects can
 override the track's list: the **SC** popup's per-effect scope — or the
 drag-to-patch cable chooser — sets what THAT effect listens to alone;
-toggling the picks off hands it back to the track's list. The key is
-tapped **after** the sender's gain and
+the scope's `track row` button (or toggling the picks off) hands it
+back to the track's list. The key is tapped **after** the sender's gain
+and
 pan but **before** — and fully independent of — its volume fader, its
 mutes and solo: muting or fading a sender silences its audio and never
 its duck. Keys reach scripted effects and hosted plugins that expose a
