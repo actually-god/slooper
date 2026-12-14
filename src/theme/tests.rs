@@ -1720,9 +1720,6 @@ fn v338_analog_frame_budget() {
     );
 }
 
-/// v433: max timing batches the v358 budget gate may take (see its comment).
-const V433_MAX_BATCHES: usize = 15;
-
 /// v433: the budget gate's decision rule, clock-free so it is testable: run
 /// `batch` (returns ms/frame of one batch) up to `max` times, stop at the
 /// first batch under `budget`, return the MINIMUM seen and the batches run.
@@ -1752,11 +1749,11 @@ fn v433_cables_budget_gate_is_noise_tolerant() {
     assert_eq!(FRAME_BUDGET_MS, 2.0, "the product budget stays 2 ms");
     // Windows-runner noise: 2.054 then 2.001 then a quiet 1.4 -> green, 3 batches.
     let mut seq = [2.054f32, 2.001, 1.4, 9.9].into_iter();
-    let (ms, ran) = v433_best_batch(|| seq.next().unwrap(), FRAME_BUDGET_MS, V433_MAX_BATCHES);
+    let (ms, ran) = v433_best_batch(|| seq.next().unwrap(), FRAME_BUDGET_MS, 15);
     assert!(ms < FRAME_BUDGET_MS && ran == 3, "noisy batches then a quiet one pass: {ms} after {ran}");
     // A real regression: EVERY batch over budget -> the gate stays red.
-    let (ms, ran) = v433_best_batch(|| 2.6, FRAME_BUDGET_MS, V433_MAX_BATCHES);
-    assert!(ms >= FRAME_BUDGET_MS && ran == V433_MAX_BATCHES, "a real breach never passes: {ms} after {ran}");
+    let (ms, ran) = v433_best_batch(|| 2.6, FRAME_BUDGET_MS, 15);
+    assert!(ms >= FRAME_BUDGET_MS && ran == 15, "a real breach never passes: {ms} after {ran}");
 }
 
 /// v358 AC3: the analog CABLE pass at its worst cases stays under the
@@ -1853,7 +1850,7 @@ fn v358_cables_density_fallback_and_budget() {
                 t0.elapsed().as_secs_f32() * 1000.0 / 20.0
             },
             FRAME_BUDGET_MS,
-            V433_MAX_BATCHES,
+            15, // v433: up to 15 batches, early exit on the first under budget
         );
         assert_eq!(stats.dropped, 0, "{label}: the budget fixture drops nothing (work is bounded, not shed)");
         assert!(stats.drawn > 0 && stats.drawn <= 1024, "{label}: bounded element work: {}", stats.drawn);
