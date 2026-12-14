@@ -93045,7 +93045,6 @@ mod tests {
                 "fn mixer_strip(",
                 &[
                     "REC sources -> ",
-                    "loop linked to",
                     "\"muted\" } else { \"unmuted\"",
                     "child lane added (",
                     // v218 (MIX-DENSE): the "… more" fold popup (which owned
@@ -96267,9 +96266,13 @@ mod tests {
     /// inside its band? (The band table is panel-space and x-invariant.)
     fn v184_strip_tail(app: &mut App, ctx: &egui::Context, t: usize) -> bool {
         let band = app.mix_strip_rects[t].1;
+        // v423: the strip lost the 15pt "l" chip, so the tail's CENTRE now
+        // lands a hair inside the 198pt floor panel while its body is still
+        // clipped — "revealed" = the WHOLE button (half-width MIX_STRIP_MUTE_W)
+        // sits inside the band.
         galley_centers(app, ctx, "on", true)
             .into_iter()
-            .any(|c| band.contains(c))
+            .any(|c| band.contains(c) && c.x + MIX_STRIP_MUTE_W / 2.0 <= band.max.x)
     }
 
     /// R2: LINKED dock strips — a sideways gesture slides EVERY strip's
