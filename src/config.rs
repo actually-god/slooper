@@ -1092,6 +1092,14 @@ pub struct Config {
     /// load bars.
     #[serde(default)]
     pub vel_edit_mode: u8,
+    /// v408 (card t_63650ba8): automation-manager freehand DRAW mode —
+    /// 0 = continuous (the smart-fit multi-point curve, the v406 behaviour),
+    /// 1 = simple (every Z+drag stroke commits as ONE curve point: a
+    /// single segment start -> end with the best-fit curvature). The same
+    /// meaning as `nb_draw_mode`, its own switch; a tool preference that
+    /// lives here, never in the saved curve asset.
+    #[serde(default)]
+    pub auto_draw_mode: u8,
     /// False only in configs written before 0.3.0, where volume was
     /// MIDI-linear (127 = 0 dB). `load` converts the stored faders once.
     #[serde(default)]
@@ -1139,6 +1147,10 @@ pub struct Config {
     /// v42: per-track LOOP-record ticks (parallel to rec_src, same trick).
     #[serde(default)]
     pub rec_loop: Vec<bool>,
+    /// v411: the ONE global loop-record toggle (top bar) — while on, every
+    /// record-armed audio track records in loop mode at REC start.
+    #[serde(default)]
+    pub rec_loop_all: bool,
     /// v29 R7: session copy of the project's MIDI-value bindings (the
     /// project file is authoritative on load; this keeps a bare session).
     #[serde(default)]
@@ -1441,6 +1453,7 @@ impl Default for Config {
             vel_lane_h: default_vel_lane_h(),
             nb_draw_mode: 0,
             vel_edit_mode: 0,
+            auto_draw_mode: 0,
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
             snap_custom_presets: Vec::new(),
@@ -1471,6 +1484,7 @@ impl Default for Config {
             rec_src: vec![[true, false, false]; 8],
             rec_prev: Vec::new(),
             rec_loop: Vec::new(),
+            rec_loop_all: false,
             value_binds: Vec::new(),
             drum: None,
             drum_kits: Vec::new(),

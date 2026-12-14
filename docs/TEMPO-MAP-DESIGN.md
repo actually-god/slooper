@@ -538,7 +538,7 @@ src/fx.rs @@ pos_samples as f64 * bpm / (60.0 * sample_rate) @@ D8 SyncInfoV1 po
 src/audio/mod.rs @@ crate::automation::TARGET_MASTER_TEMPO => { @@ D9 tempo automation -> AutoOut.tempo (≈L6633)
 src/audio/mod.rs @@ pub fn apply_auto_real(&self, auto: &AutoOut) { @@ D10 automation writes metro_bpm back (≈L2073)
 src/project.rs @@ pub struct ProjMetro { @@ E1 the ONLY persisted tempo (bpm,num,sub) (≈L143)
-src/project.rs @@ pub const VERSION: u32 = 3; @@ E2 project file version (≈L29)
+src/project.rs @@ pub const VERSION: u32 = 4; @@ E2 newest READABLE project file version (v407: 4 = multi-section map; single-section saves still write BASE_VERSION 3) (≈L35)
 src/project.rs @@ if self.version == 0 || self.version > VERSION { @@ E3 newer-file guard (≈L249)
 src/ui.rs @@ bpm: self.bpm(), @@ E4 project save builds ProjMetro from the boxes (≈L9866)
 src/ui.rs @@ fn send_metro(&mut self) { @@ E5 UI -> engine metro push (≈L9598)
