@@ -1141,7 +1141,7 @@ fn snap_popup_h() -> f32 {
 /// or the save button. A rejected value (empty, zero, non-digits, > 1024,
 /// shorter than one sample, list full) echoes on `status` and leaves every
 /// selection and the preset list untouched. `fit` = (sample rate, bpm).
-/// v394: a saved row's `\u{d7}` reports its N through `deleted`; the caller
+/// v395: a saved row's `\u{d7}` reports its N through `deleted`; the caller
 /// runs `App::delete_snap_custom` (every selector falls back together).
 /// Returns true when anything persistable changed (caller saves config).
 #[allow(clippy::too_many_arguments)]
@@ -1190,7 +1190,7 @@ fn snap_selector_body(
                             changed = true;
                         }
                     }
-                    // v394: saved fractions (never the built-ins) can be deleted.
+                    // v395: saved fractions (never the built-ins) can be deleted.
                     if ui
                         .small_button("\u{d7}")
                         .on_hover_text(format!("Delete the saved 1/{n} fraction"))
@@ -8049,7 +8049,7 @@ impl App {
         })
     }
 
-    /// v394: delete saved fraction `1/n` from the ONE shared list. Every
+    /// v395: delete saved fraction `1/n` from the ONE shared list. Every
     /// selector (quantize, snap, automation snap) that had it picked falls
     /// back to its built-in row (the retained `*_sub` index, always in
     /// range) so no pick dangles; echoes on the status line and persists.
@@ -116527,7 +116527,7 @@ mod tests {
         assert_eq!(app.snap_custom_presets, vec![7], "no twin saved");
     }
 
-    fn v394_click_x(app: &mut App, ctx: &egui::Context) {
+    fn v395_click_x(app: &mut App, ctx: &egui::Context) {
         let x = galley_centers(app, ctx, "\u{d7}", true);
         assert_eq!(x.len(), 1, "one delete button per saved fraction: {x:?}");
         click_pt(app, ctx, x[0]);
@@ -116538,8 +116538,8 @@ mod tests {
     /// popup drops it from the list + Config, every selector that held it
     /// falls back to a built-in (no dangling pick) and the status echoes.
     #[test]
-    fn v394_delete_selected_falls_back_in_every_selector() {
-        let mut app = headless_app("v394del");
+    fn v395_delete_selected_falls_back_in_every_selector() {
+        let mut app = headless_app("v395del");
         let ctx = egui::Context::default();
         app.snap_custom_presets = vec![7, 9];
         app.snap_custom = Some(7);
@@ -116568,9 +116568,9 @@ mod tests {
     /// AC2 per selector: deleting a fraction picked ONLY by one selector
     /// leaves the other selectors' picks alone and never dangles.
     #[test]
-    fn v394_delete_only_resets_selectors_that_held_it() {
+    fn v395_delete_only_resets_selectors_that_held_it() {
         for which in 0..3 {
-            let mut app = headless_app("v394each");
+            let mut app = headless_app("v395each");
             app.snap_custom_presets = vec![7, 9];
             app.snap_custom = Some(9);
             app.q_custom = Some(9);
@@ -116596,8 +116596,8 @@ mod tests {
     /// AC3: built-in rows carry no delete button and a built-in
     /// denominator is never deletable; deleting an unknown N is a no-op.
     #[test]
-    fn v394_builtins_cannot_be_deleted() {
-        let mut app = headless_app("v394built");
+    fn v395_builtins_cannot_be_deleted() {
+        let mut app = headless_app("v395built");
         let ctx = egui::Context::default();
         app.snap_custom_presets = vec![];
         v393_open(&mut app, &ctx, 1);
@@ -116605,19 +116605,19 @@ mod tests {
         app.status.clear();
         app.delete_snap_custom(16); // sixteenth = built-in denominator
         assert!(app.status.is_empty(), "no-op: {}", app.status);
-        assert_eq!(app.snap_sub, headless_app("v394b2").snap_sub);
+        assert_eq!(app.snap_sub, headless_app("v395b2").snap_sub);
     }
 
     /// Delete via the real x button, then quit/relaunch: the fraction stays
     /// gone and the fallen-back pick is a built-in.
     #[test]
-    fn v394_delete_survives_relaunch() {
-        let mut app = headless_app("v394relaunch");
+    fn v395_delete_survives_relaunch() {
+        let mut app = headless_app("v395relaunch");
         let ctx = egui::Context::default();
         app.snap_custom_presets = vec![7];
         app.snap_custom = Some(7);
         v393_open(&mut app, &ctx, 1);
-        v394_click_x(&mut app, &ctx);
+        v395_click_x(&mut app, &ctx);
         let cfg = app.config_snapshot();
         assert!(cfg.snap_custom_presets.is_empty() && cfg.snap_custom.is_none());
     }
