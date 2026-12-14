@@ -2142,7 +2142,7 @@ const TRACK_SEP_HIT: f32 = 7.0;
 
 /// v35 R2: empty measures of grid painted PAST the project end — the
 /// playhead can be parked beyond the last measure (engine seek carries the
-/// matching slack, see `audio::SEEK_SLACK`).
+/// no project-relative cap since v456, see `audio::SEEK_MAX`).
 const GRID_TAIL_BARS: u64 = 4;
 /// Loop region modes (see [`App::loop_mode`]); index = config value.
 const LOOP_MODES: [&str; 3] = ["area", "current longest", "whole song"];
