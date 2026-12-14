@@ -44,11 +44,15 @@
 //     reads as pressure released, never silence.
 //
 // v137 (card t_3bd30160) tail discipline — every voice retires only after
-//   SEVEN time constants of its kind's slowest envelope component
-//   (e^-7 ≈ -61 dBFS, provably inaudible), fading linearly to EXACT zero
-//   over the last FADE_S seconds so `alive = false` lands on a silent
-//   sample. The old budgets (1.5-3.2 tau) hard-silenced a long-decay crash
-//   at ~-13 dB — an audible chop + DC step in the middle of the ring.
+//   SEVEN time constants of its kind's slowest envelope component (at the
+//   retire point that component sits at e^-7 ≈ -61 dBFS of its own start
+//   level), fading linearly to EXACT zero over the last FADE_S seconds so
+//   `alive = false` lands on a silent sample. Measured (crash, decay 1.0 s):
+//   the rendered tail at retire start is -100.9 dB below the voice's own
+//   peak and every sample after the retire is exactly 0.0 — the invariant
+//   is that level + exact zero ("inaudible" is a perceptual claim, not a
+//   measurement). The old budgets (1.5-3.2 tau) hard-silenced a long-decay
+//   crash at ~-13 dB — an audible chop + DC step in the middle of the ring.
 // ---------------------------------------------------------------------------
 
 include!("synth_api.rs");

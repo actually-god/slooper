@@ -8025,6 +8025,42 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
     }
 
     #[test]
+    fn v448_bundled_scripts_excuse_wording_replaced_with_invariants() {
+        // Card t_1340f2ac comment sweep: each EXCUSE-class phrase below was
+        // replaced by a measured-invariant rewrite (ctypes probe M1-M6, the
+        // plugin-designer scratch dir). Forbidden phrase GONE + invariant
+        // phrase PRESENT per file; the positive needles were verified ABSENT
+        // before the rewrite, so the pin cannot pass vacuously on the old
+        // text, and the scan targets are other files than this one (no
+        // self-needle match).
+        let autopan = include_str!("../effects/autopan.rs");
+        assert!(!autopan.contains("musically harmless"), "autopan: excuse wording survived");
+        assert!(autopan.contains("never a dropout"), "autopan: invariant rewrite missing");
+        let pitchshft = include_str!("../effects/pitchshft.rs");
+        assert!(!pitchshft.contains("kills the worst"), "pitchshft: excuse wording survived");
+        assert!(pitchshft.contains("sidelobe"), "pitchshft: invariant rewrite missing");
+        let granular = include_str!("../synths/granular.rs");
+        assert!(!granular.contains("granularity is fine"), "granular: excuse wording survived");
+        assert!(granular.contains("block-size invariant"), "granular: invariant rewrite missing");
+        let drums = include_str!("../synths/drums.rs");
+        assert!(!drums.contains("provably inaudible"), "drums: excuse wording survived");
+        assert!(drums.contains("-100.9"), "drums: measured invariant missing");
+        let tri = include_str!("../synths/tri_osc.rs");
+        assert!(!tri.contains("6 partials max"), "tri_osc: stale partial count survived");
+        assert!(tri.contains("folded"), "tri_osc: aliasing invariant missing");
+        let additive = include_str!("../synths/additive.rs");
+        assert!(!additive.contains("band-clean enough"), "additive: excuse wording survived");
+        assert!(additive.contains("folds"), "additive: folding invariant missing");
+        let probe = include_str!("../examples/latency_probe.rs");
+        assert!(!probe.contains("impossible in practice"), "latency_probe: excuse wording survived");
+        assert!(!probe.contains("nothing to do"), "latency_probe: hidden no-op claim survived");
+        assert!(probe.contains("serialized"), "latency_probe: thread-model invariant missing");
+        let v266 = include_str!("../examples/v266_remove_midopen.rs");
+        assert!(!v266.contains("v264_remove_midopen"), "v266: stale example name survived");
+        assert!(v266.contains("v266_remove_midopen"), "v266: cargo-run line not renamed");
+    }
+
+    #[test]
     fn v349_sidechain_duck_preset_matches_old_defaults() {
         let ps = builtin_presets("compressor");
         let (name, pairs) = ps.iter().find(|(n, _)| *n == "Sidechain duck").expect("preset");
