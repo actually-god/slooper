@@ -2935,6 +2935,10 @@ pub struct App {
     loop_area: (u64, u64),
     /// Which area-handle is being dragged on the ruler (0 = start, 1 = end).
     drag_loop_handle: Option<u8>,
+    /// v411: the ONE global loop-record toggle (top bar). While on, every
+    /// REC start that records audio feeds `set_rec_loop(i, true)` — the
+    /// per-track `loop_rec` chip stays an additional per-track opt-in.
+    loop_rec_all: bool,
     metro_on: bool,
     metro_bpm: String,
     metro_num: String,
@@ -2979,6 +2983,10 @@ pub struct App {
     /// v382 (card t_5acd5b6c): velocity-lane edit mode (Config mirror;
     /// 0 = bars, 1 = curve).
     vel_edit_mode: u8,
+    /// v408 (card t_63650ba8): automation-manager draw mode (Config
+    /// mirror; 0 = continuous smart-fit multi-point, 1 = simple single
+    /// segment).
+    auto_draw_mode: u8,
     /// v34 R1: automation manager snap selector (its own, persisted).
     auto_snap_on: bool,
     auto_snap_sub: usize,
@@ -4218,6 +4226,7 @@ impl App {
             loop_mode: cfg.loop_mode.min(2),
             loop_area: (cfg.loop_area_start, cfg.loop_area_end),
             drag_loop_handle: None,
+            loop_rec_all: cfg.rec_loop_all,
             metro_on: false,
             metro_bpm: cfg.metro_bpm.to_string(),
             metro_num: cfg.metro_num.clamp(1, 16).to_string(),
@@ -4238,6 +4247,7 @@ impl App {
             vel_lane_h: cfg.vel_lane_h,
             nb_draw_mode: cfg.nb_draw_mode,
             vel_edit_mode: cfg.vel_edit_mode,
+            auto_draw_mode: cfg.auto_draw_mode.min(1),
             auto_snap_on: cfg.auto_snap_on,
             auto_snap_sub: sub_idx(cfg.auto_snap_sub),
             last_auto_asset: None,
@@ -9701,6 +9711,22 @@ impl App {
             .clamp(1, 16)
     }
 
+    /// v411: the ONE global loop-record toggle home (top-bar button + MCP
+    /// settings land here). Takes effect at the next REC start.
+    fn set_loop_rec_all(&mut self, on: bool) {
+        self.loop_rec_all = on;
+        self.status = if on {
+            if self.loop_tl {
+                "loop record: on \u{b7} every armed track commits one take per loop pass".into()
+            } else {
+                "loop record: on \u{b7} needs the LOOP button on to wrap into takes".into()
+            }
+        } else {
+            "loop record: off \u{b7} armed tracks record one continuous take".into()
+        };
+        self.save_config();
+    }
+
     /// v182 (TS-026): the ONE metronome toggle for BOTH entry points — the
     /// top-bar button and the M shortcut (v68 mix-page idiom: one status
     /// voice, and the strip is the single source of truth whichever way the
@@ -9923,6 +9949,7 @@ impl App {
             q_sub: SUBDIVISIONS[self.q_sub].0,
             snap_sub: SUBDIVISIONS[self.snap_sub].0,
             auto_quantize: self.auto_quantize,
+            rec_loop_all: self.loop_rec_all,
             loop_tl: self.loop_tl,
             loop_mode: self.loop_mode,
             loop_area_start: self.loop_area.0,
@@ -9946,6 +9973,7 @@ impl App {
             vel_lane_h: self.vel_lane_h,
             nb_draw_mode: self.nb_draw_mode,
             vel_edit_mode: self.vel_edit_mode,
+            auto_draw_mode: self.auto_draw_mode,
             dir_memo: self.dir_memo.clone(),
             vol_scale_v2: true,
             project_dir: self.project_dir.clone(),
@@ -10124,6 +10152,7 @@ impl App {
             "auto_snap_sub" => self.auto_snap_sub = sub_idx(cfg.auto_snap_sub),
             "auto_quantize" => self.auto_quantize = cfg.auto_quantize,
             "loop_tl" => self.loop_tl = cfg.loop_tl,
+            "rec_loop_all" => self.loop_rec_all = cfg.rec_loop_all,
             "loop_mode" => self.loop_mode = cfg.loop_mode,
             "loop_area_start" => self.loop_area.0 = cfg.loop_area_start,
             "loop_area_end" => self.loop_area.1 = cfg.loop_area_end,
@@ -10148,6 +10177,8 @@ impl App {
             "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
             // v382: velocity-lane edit mode (0 bars / 1 curve).
             "vel_edit_mode" => self.vel_edit_mode = cfg.vel_edit_mode.min(1),
+            // v408: automation draw mode (0 continuous / 1 simple).
+            "auto_draw_mode" => self.auto_draw_mode = cfg.auto_draw_mode.min(1),
             "project_dir" => self.project_dir = cfg.project_dir.clone(),
             "dir_memo" => self.dir_memo = cfg.dir_memo.clone(),
             "rack_collapsed" => {
@@ -15282,6 +15313,33 @@ impl App {
             {
                 self.auto_pick_open = true;
             }
+            // v408 (card t_63650ba8): the freehand DRAW-MODE selector —
+            // the roll's v273 pair (law 3: the manager's TOP config rows,
+            // flow layout above the canvas, so it cannot overlap it at any
+            // window size). Same widget family + wording as the roll's;
+            // persisted in Config `auto_draw_mode` (its own switch).
+            ui.label(RichText::new("draw mode:").weak().small())
+                .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
+            for (m, name, tip) in [
+                (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 1% of the range, each node carrying its best curvature"),
+                (1u8, "simple", "exactly ONE curve point: the stroke becomes a single segment from start to end with the best-fit curvature"),
+            ] {
+                let active = self.auto_draw_mode == m;
+                if ui
+                    .selectable_label(active, name)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && !active
+                {
+                    self.auto_draw_mode = m;
+                    self.save_config();
+                    self.status = if m == 1 {
+                        "automation draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
+                    } else {
+                        "automation draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
+                    };
+                }
+            }
         });
 
         // ---- the curve canvas ------------------------------------
@@ -15541,11 +15599,16 @@ impl App {
             }
             if !ui.input(|i| i.pointer.primary_down()) {
                 let stroke = std::mem::take(&mut ed.stroke);
-                self.status = match auto_commit_stroke(ed, &stroke, rmin, rmax, len, |fx| {
+                self.status = match auto_commit_stroke(ed, &stroke, rmin, rmax, len, self.auto_draw_mode, |fx| {
                     t_of(rect.min.x + fx * rect.width())
                 }) {
                     Some((n, t0, t1)) => format!(
-                        "automation: freehand curve > {n} nodes {} \u{2192} {} \u{b7} Ctrl+Z undoes \u{b7} {id}",
+                        "automation: freehand curve > {} {} \u{2192} {} \u{b7} Ctrl+Z undoes \u{b7} {id}",
+                        if self.auto_draw_mode == 1 {
+                            "simple: 1 segment".to_string()
+                        } else {
+                            format!("{n} nodes")
+                        },
                         pos_label(t0),
                         pos_label(t1),
                         id = ed.target
@@ -24339,15 +24402,18 @@ impl App {
         if src.preview && src.audio {
             self.status = format!("track {}: 'a' wins over 'p' — untick 'a' to preview", i + 1);
         }
-        if src.preview && !src.audio && !src.loop_rec {
+        // v411: the global top-bar toggle OR-s into the per-track tick, but only
+        // for tracks that record audio (a MIDI/auto-only arm stays untouched).
+        let want_loop = src.loop_rec || (self.loop_rec_all && src.audio);
+        if src.preview && !src.audio && !want_loop {
             self.backend.engine.set_rec_preview(i, true);
             self.toggle_record(i);
-        } else if src.audio || src.loop_rec {
+        } else if src.audio || want_loop {
             // v42 "l": a loop take IS an audio take + the loop flag; the
             // RT commits one take per pass while the timeline wraps.
-            self.backend.engine.set_rec_loop(i, src.loop_rec);
+            self.backend.engine.set_rec_loop(i, want_loop);
             self.toggle_record(i);
-            if src.loop_rec && !self.backend.engine.loop_tl() {
+            if want_loop && !self.backend.engine.loop_tl() {
                 self.status = format!("track {}: loop record needs the LOOP button on", i + 1);
             }
         }
@@ -24900,8 +24966,11 @@ impl App {
             .collect();
         Project {
             format: project::FORMAT.into(),
-            version: project::VERSION,
+            version: project::BASE_VERSION,
             name,
+            // v407: no App-side tempo map yet (tm-model-b); a one-section
+            // save is the unchanged v3 shape.
+            tempo: None,
             // v34 R8: every picker's last folder travels with the file.
             dirs: {
                 let mut d: Vec<(String, String)> = self
@@ -28758,7 +28827,7 @@ const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
 const TOPBAR_FOLD_AVAIL: f32 = 1138.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
-const TOPBAR_TAIL_FULL: f32 = 850.0;
+const TOPBAR_TAIL_FULL: f32 = 920.0;
 const TOPBAR_TAIL_FOLD: f32 = 600.0;
 const TOPBAR_TAIL_COMPACT: f32 = 346.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
@@ -29041,6 +29110,13 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // the single source of truth whichever way it changed.
                     app.toggle_metro();
                 }
+                // v411: the ONE global loop-record toggle, right beside METRO
+                // (rides the same selectable-button family; at the fold tier
+                // it moves into the More… hub with the other grid-zone
+                // controls, so the fold/compact tail budgets stay frozen).
+                if !fold {
+                    loop_rec_button(ui, app);
+                }
                 if !fold {
                     grid_boxes(ui, app);
                 } else {
@@ -29279,7 +29355,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // survive focus (v47 trap).
                     if fold {
                         let mresp = ui.button("More\u{2026}").on_hover_text(format!(
-                            "folded controls: grid tempo / beats / REC group{} \
+                            "folded controls: grid tempo / beats / REC group / LOOP REC{} \
                              \u{b7} widen the window to show them inline",
                             if compact {
                                 ", Export / master out / drum machine"
@@ -29300,6 +29376,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 }
                                 rec_group_button(ui, app);
                                 ui.label(RichText::new(pos_label(app)).monospace());
+                                loop_rec_button(ui, app);
                                 grid_boxes(ui, app);
                             });
                     }
@@ -29316,6 +29393,28 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 });
             });
         });
+}
+
+/// v411: the global LOOP REC toggle (top bar). One button, one setter
+/// (`set_loop_rec_all`); lit while on. Hover names the contract.
+fn loop_rec_button(ui: &mut egui::Ui, app: &mut App) {
+    let btn = ui
+        .add_sized(
+            [58.0, 20.0],
+            egui::Button::selectable(
+                app.loop_rec_all,
+                RichText::new("LOOP REC").strong().small(),
+            ),
+        )
+        .on_hover_text(
+            "Loop record (all tracks): while on, every record-armed audio track \
+             commits one take per loop pass when you hit REC with the LOOP \
+             button on. Off: one continuous take.",
+        );
+    if btn.clicked() {
+        let on = !app.loop_rec_all;
+        app.set_loop_rec_all(on);
+    }
 }
 
 /// v182 (TS-026): the top bar's file row (Load / Save as) — ONE seam at the
@@ -29557,6 +29656,7 @@ fn auto_commit_stroke(
     rmin: f32,
     rmax: f32,
     len: i64,
+    mode: u8,
     t_of: impl Fn(f32) -> i64,
 ) -> Option<(usize, i64, i64)> {
     use crate::automation::Node;
@@ -29567,7 +29667,15 @@ fn auto_commit_stroke(
         .iter()
         .map(|&(x, y)| (x, y * AUTO_FIT_SCALE))
         .collect();
-    let (fit, _) = fit_pitch_stroke(&pts, AUTO_FIT_EPS);
+    // v408: SIMPLE = exactly ONE segment (start -> end, best-fit
+    // curvature) — the roll's simple mode; CONTINUOUS = the smart fit.
+    let (fit, _) = if mode == 1 {
+        let (bc, berr, _) = fit_best_segment(&pts, 0, pts.len() - 1);
+        let (p0, p1) = (pts[0], pts[pts.len() - 1]);
+        (vec![fit_node(p0, 0.0), fit_node(p1, bc)], berr)
+    } else {
+        fit_pitch_stroke(&pts, AUTO_FIT_EPS)
+    };
     let mut fresh: Vec<Node> = Vec::with_capacity(fit.len());
     for p in &fit {
         let t = t_of(p.t).clamp(0, len);
@@ -64582,6 +64690,67 @@ mod tests {
         assert!(
             !app.backend.engine.rec_loop_armed(0),
             "STOP clears the loop"
+        );
+    }
+
+    /// v411: the ONE global LOOP REC toggle (top bar, beside METRO). The
+    /// click drives the real button; REC on every armed audio track then
+    /// feeds `set_rec_loop(i, true)` without any per-track tick; a MIDI-only
+    /// track is untouched; hover + status echo + config persistence hold.
+    #[test]
+    fn v411_global_loop_rec_toggle() {
+        let mut app = headless_app("v411glr");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        app.backend.engine.set_loop_tl(true);
+        let src = |audio: bool, midi: bool| RecSrc {
+            audio,
+            preview: false,
+            loop_rec: false,
+            midi,
+            auto: false,
+        };
+        app.rec_src[0] = src(true, false);
+        app.rec_src[1] = src(true, false);
+        app.rec_src[2] = src(false, true);
+        assert!(!app.loop_rec_all, "default off");
+        let p = label_center(&mut app, &ctx, "LOOP REC").expect("LOOP REC painted");
+        click_pt(&mut app, &ctx, p);
+        assert!(app.loop_rec_all, "click turns the global toggle on");
+        assert!(
+            app.status.contains("loop record: on"),
+            "echo through the strip: {:?}",
+            app.status
+        );
+        assert!(
+            app.config_snapshot().rec_loop_all,
+            "persisted in the config snapshot"
+        );
+        app.toggle_record_all(0);
+        app.toggle_record_all(1);
+        app.toggle_record_all(2);
+        assert!(app.backend.engine.rec_loop_armed(0), "armed track 0 loops");
+        assert!(app.backend.engine.rec_loop_armed(1), "armed track 1 loops");
+        assert!(
+            !app.backend.engine.rec_loop_armed(2),
+            "MIDI-only arm stays out of loop mode"
+        );
+        assert!(
+            !app.rec_src[0].loop_rec && !app.rec_src[1].loop_rec,
+            "per-track ticks are not rewritten by the global toggle"
+        );
+        // (null engine never reaches TR_REC, so clear the flags directly.)
+        app.backend.engine.set_rec_loop(0, false);
+        app.backend.engine.set_rec_loop(1, false);
+        let p = label_center(&mut app, &ctx, "LOOP REC").expect("LOOP REC painted");
+        click_pt(&mut app, &ctx, p);
+        assert!(!app.loop_rec_all, "second click turns it off");
+        assert!(app.status.contains("loop record: off"), "{:?}", app.status);
+        app.toggle_record_all(0);
+        assert!(
+            !app.backend.engine.rec_loop_armed(0),
+            "off: one continuous take"
         );
     }
 
@@ -115404,6 +115573,83 @@ mod tests {
             prod.contains(concat!("fit_pitch_stroke(&", "pts, AUTO_FIT_EPS)")),
             "the commit reuses the pitch tool's fit — no forked simplifier"
         );
+    }
+
+    // ---- v408 (card t_63650ba8): automation draw-mode selector ----
+    #[test]
+    fn v408_selector_sits_in_the_top_config_rows_above_the_canvas() {
+        let (mut app, ctx, r) = v406_rig("v408top", false, crate::automation::TARGET_TRACK_VOL);
+        for needle in ["draw mode:", "continuous", "simple"] {
+            let g = galley_at_last(&mut app, &ctx, needle)
+                .unwrap_or_else(|| panic!("'{needle}' painted in the manager"));
+            assert!(
+                g.max.y <= r.min.y,
+                "'{needle}' {g:?} must sit ABOVE the canvas {r:?} (flow layout, no overlap)"
+            );
+        }
+        // same row as the Select-value button (the config row family)
+        let sel = galley_at_last(&mut app, &ctx, "Select value").expect("Select value painted");
+        let ms = galley_at_last(&mut app, &ctx, "simple").unwrap();
+        assert!((sel.center().y - ms.center().y).abs() < 10.0, "same config row: {sel:?} vs {ms:?}");
+    }
+
+    #[test]
+    fn v408_toggle_switches_mode_echoes_and_persists() {
+        let (mut app, ctx, _r) = v406_rig("v408tog", false, crate::automation::TARGET_TRACK_VOL);
+        assert_eq!(app.auto_draw_mode, 0, "default = continuous");
+        let sr = galley_at_last(&mut app, &ctx, "simple").expect("simple painted");
+        frame(&mut app, &ctx, vec![moved(sr.center())]);
+        frame(&mut app, &ctx, vec![btn(sr.center(), egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(sr.center(), egui::PointerButton::Primary, false)]);
+        assert_eq!(app.auto_draw_mode, 1, "click sets simple (status {})", app.status);
+        assert!(app.status.contains("simple"), "echo: {}", app.status);
+        let snap = app.config_snapshot();
+        assert_eq!(snap.auto_draw_mode, 1, "snapshot carries the mode");
+        let back: crate::config::Config =
+            serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+        assert_eq!(back.auto_draw_mode, 1, "survives the config round-trip");
+        let old: crate::config::Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.auto_draw_mode, 0, "old config = continuous");
+        let cr = galley_at_last(&mut app, &ctx, "continuous").expect("continuous painted");
+        frame(&mut app, &ctx, vec![moved(cr.center())]);
+        frame(&mut app, &ctx, vec![btn(cr.center(), egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(cr.center(), egui::PointerButton::Primary, false)]);
+        assert_eq!(app.auto_draw_mode, 0, "toggle back (status {})", app.status);
+        assert!(app.status.contains("continuous"), "echo: {}", app.status);
+    }
+
+    #[test]
+    fn v408_simple_commits_one_segment_continuous_stays_multi_point() {
+        let dome = v406_dome();
+        let (mut app, ctx, r) = v406_rig("v408cont", false, crate::automation::TARGET_TRACK_VOL);
+        v406_stroke(&mut app, &ctx, r, &dome);
+        let multi = app.auto_edit.as_ref().unwrap().nodes.len();
+        assert!(multi >= 5, "continuous keeps the smart multi-point fit: {multi}");
+        let (mut app, ctx, r) = v406_rig("v408simple", false, crate::automation::TARGET_TRACK_VOL);
+        app.auto_draw_mode = 1;
+        v406_stroke(&mut app, &ctx, r, &dome);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes.len(), 4, "outer 2 + ONE segment (2 nodes): {:?}", ed.nodes);
+        assert!(ed.nodes.windows(2).all(|w| w[0].t < w[1].t), "strictly increasing t");
+        assert!(app.status.contains("simple: 1 segment"), "echo names the mode: {}", app.status);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(app.auto_edit.as_ref().unwrap().nodes.len(), 2, "one undo step");
+    }
+
+    #[test]
+    fn v408_wiring_source_pin_and_mcp_settings_roster() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find(concat!("mod ", "tests {")).unwrap_or(src.len())];
+        assert!(
+            prod.contains(concat!("auto_commit_stroke(ed, &stroke, rmin, rmax, len, self.", "auto_draw_mode,")),
+            "the commit reads the persisted mode"
+        );
+        assert!(
+            prod.contains(concat!("\"auto_draw_mode\" => self.", "auto_draw_mode = cfg.auto_draw_mode")),
+            "the hot-reload arm exists"
+        );
+        let m = include_str!("mcp_settings/mod.rs");
+        assert!(m.contains(concat!("\"auto_draw_", "mode\" => meta(")), "settings meta registered");
     }
 
     // ---- v373 (card t_e05332b0): audio-asset snapshot memo ----
