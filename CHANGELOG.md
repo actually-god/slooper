@@ -20,6 +20,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **`slooper --run-script <file|->` runs an automation script against the running app.**
+  Start slooper with MCP ticked on in Settings > AUTOMATION, then run
+  `slooper --run-script my.slscript` from a terminal (or pipe a script in with
+  `-`). It prints a JSON-lines log and exits `0` on success, or `1`-`6` for a
+  failed call, an invalid script, no running app, the read-only latch, a
+  transport problem, or a failed check. Options: `--var name=value`,
+  `--max-mode read|write|destructive`, `--log full|calls|none`, `--out <file>`
+  (also writes the exit code to `<file>.exit`, handy on Windows), and
+  `--dry-run [--live]` to preview the plan without changing anything.
 - **Custom snap fractions in the piano roll and the automation manager.**
   The roll's snap dropdown and the automation manager's snap dropdown now
   list the same saved `1/N` fractions as the grid header, with the same
