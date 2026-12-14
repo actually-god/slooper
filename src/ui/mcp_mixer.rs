@@ -48,7 +48,8 @@ const UNITS: &str = "mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=
                      route = array of destinations (\"master\", 255, or track index; \
                      empty = master-only), persists with the PROJECT save; \
                      solo / mute / arm are booleans (mute = the track_on inverse; \
-                     arm = the REC/STOP button state)";
+                     arm = the REC/STOP button state); chain_on is a boolean (the track's \
+                     WHOLE effect chain on/off, default true; per-slot bypass is separate)";
 
 // ── registration ──────────────────────────────────────────────────────────
 
@@ -83,7 +84,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
         name: "mixer.set",
         description: "Write one mixer control through the GUI's own setter seams. \
              Controls: vol | gain | pan | color | sc_send | route | solo | mute | \
-             arm (need track) and master_vol (no track). \
+             arm | chain_on (need track) and master_vol (no track). \
              Mixer values are MIDI-range ints 0..=127 (vol: 0=-inf, 115=0 dB; gain: \
              80=0 dB; pan: 64=centre); color = palette index 0..9 or null; sc_send = \
              array of destination track indices; route = array of destinations \
@@ -95,13 +96,16 @@ pub fn register(v: &mut Vec<ToolDef>) {
              transport (v169) and arms the track's ticked sources, the audio-take \
              flag lands on the audio manager thread (a fraction of a second) while \
              MIDI/auto arming is immediate \u{2014} poll mixer.get to confirm. \
-             Echoes the observed post-change state.",
+             chain_on takes a BOOLEAN: the track's whole mixer FX chain on/off (v402; \
+             false = every slot is skipped and the dry signal passes, crossfaded \
+             click-free; plugin state and per-slot bypass untouched; persists in the \
+             project save). Echoes the observed post-change state.",
         schema: json!({
             "type": "object",
             "properties": {
                 "track": {"type": "integer", "description": "0-based track index (omit only for master_vol)"},
-                "control": {"type": "string", "description": "vol | gain | pan | color | sc_send | route | solo | mute | arm | master_vol"},
-                "value": {"description": "MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of \"master\"/255/track-index entries; solo/mute/arm: boolean"},
+                "control": {"type": "string", "description": "vol | gain | pan | color | sc_send | route | solo | mute | arm | chain_on | master_vol"},
+                "value": {"description": "MIDI 0..=127 int; color: palette int 0..9 or null; sc_send: array of destination track indices; route: array of \"master\"/255/track-index entries; solo/mute/arm/chain_on: boolean"},
             },
             "required": ["control", "value"],
         }),
@@ -451,6 +455,8 @@ fn mixer_row(app: &App, t: usize) -> Value {
         "mute": !app.backend.engine.track_on(t),
         "solo": app.backend.engine.track_solo(t),
         "arm": track_armed(app, t),
+        // v403: the v402 whole-chain enable (default true).
+        "chain_on": app.backend.engine.chain_enabled(t),
     })
 }
 
@@ -595,6 +601,17 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             app.status = format!("MCP: track {} mute = {want}", t + 1);
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
+        // ── v403 (card t_e8cd1e20): the per-track whole-chain FX toggle ──
+        "chain_on" => {
+            let t = want_track(app, args)?;
+            let want = want_bool(value, control)?;
+            // The v402 seam verbatim (Engine::set_chain_enabled — off-RT
+            // like set_track_solo; the RT crossfades wet<->dry). No
+            // save_config: it rides the PROJECT save (ProjTrack.chain_on).
+            app.backend.engine.set_chain_enabled(t, want);
+            app.status = format!("MCP: track {} fx chain = {}", t + 1, if want { "on" } else { "off" });
+            json!({"control": control, "track": t, "row": mixer_row(app, t)})
+        }
         "arm" => {
             let t = want_track(app, args)?;
             let want = want_bool(value, control)?;
@@ -640,7 +657,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
         other => {
             return Err(ToolError::invalid(format!(
                 "unknown mixer control \"{other}\" \u{2014} valid: vol, gain, pan, \
-                 color, sc_send, route, solo, mute, arm (with track) and master_vol \
+                 color, sc_send, route, solo, mute, arm, chain_on (with track) and master_vol \
                  (no track)"
             )));
         }
@@ -651,7 +668,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
     // — solo/mute ride the PROJECT save (build_project reads the engine
     // atomics) and arm changes no persisted field, so the buttons' own
     // no-save contract holds here too.
-    if !matches!(control, "solo" | "mute" | "arm") {
+    if !matches!(control, "solo" | "mute" | "arm" | "chain_on") {
         app.save_config();
     }
     let mut out = echo;
