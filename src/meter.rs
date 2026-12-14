@@ -2101,7 +2101,7 @@ mod tests {
         use crate::meter::{spec_bar_first_cell, spec_bar_geometry, DISPLAY_POINTS};
         for &w in &[3071.0f32, 3072.0, 3100.0, 3840.0, 5485.0, 7680.0] {
             let (n, pitch) = spec_bar_geometry(w);
-            assert!(n >= 1 && n <= DISPLAY_POINTS, "width {w}: {n} bars vs 1024 cells");
+            assert!((1..=DISPLAY_POINTS).contains(&n), "width {w}: {n} bars vs 1024 cells");
             assert!((pitch * n as f32 - w).abs() < 1e-2, "width {w}: bars must tile");
             for j in 0..n {
                 let c0 = spec_bar_first_cell(j, DISPLAY_POINTS, n);
