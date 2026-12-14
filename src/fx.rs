@@ -971,6 +971,30 @@ pub struct ParamDesc {
     pub labels: Vec<String>,
 }
 
+impl ParamDesc {
+    /// v500: automation / value-bind domain -> declared native units.
+    /// Curves, value-binds and the Set-value dialog speak NORMALIZED
+    /// 0..=1 for every `fx:<row>:<param>` target (what
+    /// `automation::target_range` publishes); a script's param is stored in
+    /// its declared units (Hz / dB / ms), so this maps `n` linearly onto
+    /// `min..=max` (clamped; a degenerate range collapses to `min`).
+    pub fn denorm(&self, n: f32) -> f32 {
+        if !n.is_finite() || !(self.max > self.min) {
+            return self.min;
+        }
+        self.min + (self.max - self.min) * n.clamp(0.0, 1.0)
+    }
+
+    /// v500: inverse of [`ParamDesc::denorm`] - a native value to the
+    /// normalized 0..=1 position a curve / value menu carries.
+    pub fn norm(&self, v: f32) -> f32 {
+        if !v.is_finite() || !(self.max > self.min) {
+            return 0.0;
+        }
+        ((v - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
+    }
+}
+
 /// Safe copy of the effect description shown in the GUI.
 #[derive(Clone, Debug)]
 pub struct EffectDesc {
@@ -1156,7 +1180,11 @@ impl Instance {
             .unwrap_or(0.0)
     }
 
-    /// Ride one slider (GUI thread; audio picks it up next block).
+    /// Ride one slider (GUI thread; audio picks it up next block). Takes the
+    /// param's NATIVE declared unit (Hz / dB / ms) - the automation and
+    /// value-bind routes speak normalized 0..=1 and must go through
+    /// `ParamDesc::denorm` first (v500; the RT route and the GUI apply seam
+    /// both do).
     /// Values keep their sign — many params are bipolar (EQ band gain runs
     /// -24..+24 dB) — only non-finite writes are ignored. Range clamping is
     /// the caller's job (fxgui clamps by the declared param bounds).
@@ -1168,6 +1196,17 @@ impl Instance {
             p.store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// v500: write one param from the NORMALIZED 0..=1 automation domain
+    /// (curve nodes, value-binds): maps onto the declared native range of
+    /// `desc.params[k]` first. THE one seam the RT route and any
+    /// automation-domain writer share; returns the native value written
+    /// (None = param not declared in `desc`, nothing written).
+    pub fn set_param_norm(&self, desc: &EffectDesc, k: usize, n: f32) -> Option<f32> {
+        let v = desc.params.get(k)?.denorm(n);
+        self.set_param(k, v);
+        Some(v)
     }
 
     pub fn param_gen(&self) -> u64 {
