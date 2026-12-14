@@ -974,6 +974,30 @@ pub struct ParamDesc {
     pub labels: Vec<String>,
 }
 
+impl ParamDesc {
+    /// v500: automation / value-bind domain -> declared native units.
+    /// Curves, value-binds and the Set-value dialog speak NORMALIZED
+    /// 0..=1 for every `fx:<row>:<param>` target (what
+    /// `automation::target_range` publishes); a script's param is stored in
+    /// its declared units (Hz / dB / ms), so this maps `n` linearly onto
+    /// `min..=max` (clamped; a degenerate range collapses to `min`).
+    pub fn denorm(&self, n: f32) -> f32 {
+        if !n.is_finite() || self.max.partial_cmp(&self.min) != Some(std::cmp::Ordering::Greater) {
+            return self.min;
+        }
+        self.min + (self.max - self.min) * n.clamp(0.0, 1.0)
+    }
+
+    /// v500: inverse of [`ParamDesc::denorm`] - a native value to the
+    /// normalized 0..=1 position a curve / value menu carries.
+    pub fn norm(&self, v: f32) -> f32 {
+        if !v.is_finite() || self.max.partial_cmp(&self.min) != Some(std::cmp::Ordering::Greater) {
+            return 0.0;
+        }
+        ((v - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
+    }
+}
+
 /// Safe copy of the effect description shown in the GUI.
 #[derive(Clone, Debug)]
 pub struct EffectDesc {
@@ -1163,7 +1187,11 @@ impl Instance {
             .unwrap_or(0.0)
     }
 
-    /// Ride one slider (GUI thread; audio picks it up next block).
+    /// Ride one slider (GUI thread; audio picks it up next block). Takes the
+    /// param's NATIVE declared unit (Hz / dB / ms) - the automation and
+    /// value-bind routes speak normalized 0..=1 and must go through
+    /// `ParamDesc::denorm` first (v500; the RT route and the GUI apply seam
+    /// both do).
     /// Values keep their sign — many params are bipolar (EQ band gain runs
     /// -24..+24 dB) — only non-finite writes are ignored. Range clamping is
     /// the caller's job: fxgui, `apply_preset_pairs` and the MCP
@@ -1178,6 +1206,17 @@ impl Instance {
             p.store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// v500: write one param from the NORMALIZED 0..=1 automation domain
+    /// (curve nodes, value-binds): maps onto the declared native range of
+    /// `desc.params[k]` first. THE one seam the RT route and any
+    /// automation-domain writer share; returns the native value written
+    /// (None = param not declared in `desc`, nothing written).
+    pub fn set_param_norm(&self, desc: &EffectDesc, k: usize, n: f32) -> Option<f32> {
+        let v = desc.params.get(k)?.denorm(n);
+        self.set_param(k, v);
+        Some(v)
     }
 
     pub fn param_gen(&self) -> u64 {
@@ -8095,6 +8134,127 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let v266 = include_str!("../examples/v266_remove_midopen.rs");
         assert!(!v266.contains("v264_remove_midopen"), "v266: stale example name survived");
         assert!(v266.contains("v266_remove_midopen"), "v266: cargo-run line not renamed");
+    }
+
+    /// v502 (t_92cdb109 plugin debt sweep): windowed-RMS goldens (dBFS, the
+    /// v230 idiom) from the PRE-v502 scripts (origin/staging 20a66af):
+    /// overdrive's ~35 Hz DC pole moved from a per-sample exp() to create(),
+    /// pitchshft's tone powf/exp and shift-ratio powf moved behind k_*
+    /// guards — pure functions of unchanged inputs. Locally the raw f32 bits
+    /// were IDENTICAL before/after (bench sumbits equal; FNV hashes of the
+    /// 14400-frame drive equal) — the pin uses RMS windows with a 0.05 dB
+    /// tolerance because Windows libm differs from glibc in the last ulp
+    /// (a bit-hash golden FAILED on the windows-native runner). A stale-cache
+    /// bug in either guard moves these windows by whole dB.
+    /// Measured (taskset -c 2, 9 interleaved runs, bench dlopen rig):
+    /// overdrive 26.2 -> 20.3 ns/sample, pitchshft 215 -> 204 (mode 0) and
+    /// 222 -> 205 (mode 1) ns/sample.
+    #[test]
+    fn v502_hoisted_coefficients_match_pre_change_goldens() {
+        if !rustc_available() {
+            return;
+        }
+        let capture = std::env::var("SLOOPER_V502_CAPTURE").is_ok();
+        let dir = temp_dir("v502hoist");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let mut report = String::new();
+        let cases: [(&str, Option<f32>); 4] = [
+            ("overdrive", None),
+            ("pitchshft", Some(0.0)),
+            ("pitchshft", Some(1.0)),
+            ("pitchshft", Some(2.0)),
+        ];
+        for (stem, mode) in cases {
+            let inst = reg
+                .create_instance(stem, 48000.0, &[])
+                .unwrap_or_else(|| panic!("{stem}: instance"));
+            let d = reg.desc(stem).expect("desc");
+            let mut out = Vec::with_capacity(14400);
+            let mut prev = 0.0f32;
+            let mut sd = 0x5DEECE66u64;
+            for i in 0..14400usize {
+                let ns = {
+                    sd = sd
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((sd >> 40) as f32) / 8388608.0 - 1.0
+                };
+                let x = 0.35 * (2.0 * std::f32::consts::PI * 233.0 * i as f32 / 48000.0).sin()
+                    + if i / 1200 % 2 == 0 { 0.3 * ns } else { 0.0 };
+                let mut p = v230_program(d, i);
+                if let Some(m) = mode {
+                    p[0] = m;
+                }
+                let (l, r) = unsafe { inst.process_raw((x, 0.9 * x), prev, &p) };
+                prev = x;
+                out.push([l, r]);
+            }
+            let win = v230_windows(&out);
+            if capture {
+                report.push_str(&format!(
+                    "        (\"{stem}\", {mode:?}, [{}]),\n",
+                    win.map(|v| format!("{v:.3}")).join(", ")
+                ));
+                continue;
+            }
+            let gold = &V502_GOLDS
+                .iter()
+                .find(|(n, m, _)| *n == stem && *m == mode)
+                .unwrap_or_else(|| panic!("no v502 golden for {stem} {mode:?}"))
+                .2;
+            for (w, (&got, &want)) in win.iter().zip(gold.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() <= 0.05,
+                    "{stem} mode {mode:?} window {w}: {got:+.3} dBFS vs pre-v502 golden {want:+.3}"
+                );
+            }
+        }
+        if capture {
+            println!("=== V502_GOLDS paste ===\n{report}=== END ===");
+        }
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const V502_GOLDS: &[(&str, Option<f32>, [f64; 6])] = &[
+        ("overdrive", None, [-12.696, -12.705, -8.365, -8.345, -16.310, -16.446]),
+        ("pitchshft", Some(0.0), [-17.376, -17.095, -13.380, -12.885, -19.346, -19.407]),
+        ("pitchshft", Some(1.0), [-17.377, -17.094, -13.379, -12.891, -19.302, -19.321]),
+        ("pitchshft", Some(2.0), [-11.369, -11.078, -7.840, -7.528, -17.056, -17.202]),
+    ];
+
+    /// v502 source law: dead state / redundant `unsafe` stay gone, the
+    /// hoists stay hoisted. Needles are concat!-split so this literal does
+    /// not match its own text.
+    #[test]
+    fn v502_plugin_debt_stays_retired() {
+        let enh = include_str!("../effects/enhancer.rs");
+        assert!(!enh.contains(concat!("    pre", ": f64,")), "enhancer: dead `pre` field back");
+        assert!(!enh.contains(concat!("struct St {\n    sr", ": f64,")), "enhancer: dead `sr` field back");
+        let od = include_str!("../effects/overdrive.rs");
+        assert!(od.contains(concat!("let a = s.c", "_dc;")), "overdrive: DC pole not read from state");
+        assert!(!od.contains(concat!("one_c(35.0, s", ".sr)")), "overdrive: per-sample DC exp() back");
+        assert!(od.contains(concat!("c_dc: one_c(35.0, ", "sr),")), "overdrive: create-time DC pole missing");
+        let ps = include_str!("../effects/pitchshft.rs");
+        assert!(ps.contains(concat!("if tone != s.k", "_tone")), "pitchshft: tone guard missing");
+        assert!(ps.contains(concat!("if cents != s.k", "_cents")), "pitchshft: ratio guard missing");
+        for (name, src) in [
+            ("waveshaper", include_str!("../effects/waveshaper.rs")),
+            ("space_echo", include_str!("../effects/space_echo.rs")),
+            ("parametric_eq", include_str!("../effects/parametric_eq.rs")),
+        ] {
+            // The GuiApiV1 fn-pointers are safe to call, so wrapping them in
+            // `unsafe` was dead (rustc -W unused-unsafe: 3 + 3 + 11 sites
+            // pre-v502).
+            for needle in [
+                concat!("unsafe { (api.get_param", ")"),
+                concat!("unsafe { (api.set_param", ")"),
+                concat!("unsafe { (api.text_width", ")"),
+            ] {
+                assert!(!src.contains(needle), "{name}: redundant unsafe around {needle}");
+            }
+        }
     }
 
     #[test]
