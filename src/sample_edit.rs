@@ -244,7 +244,7 @@ fn resample_to(x: &[f32], out_len: usize) -> Vec<f32> {
 
 /// Classic WSOLA: Hann-windowed overlap-add with best-continuity segment
 /// search (no FFT). `factor` = output length / input length.
-fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
+pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
     let n = x.len();
     // v63: the window must fit several times into the buffer — a 2048-px
     // window on a 100 ms one-shot left barely two frames, the analysis
@@ -326,6 +326,91 @@ fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
     out.truncate(end);
     if out.is_empty() {
         return vec![0.0];
+    }
+    out
+}
+
+/// v431 (tm-toggle-audio, docs/TEMPO-MAP-DESIGN.md § 7): piecewise
+/// time-stretch for PRESERVE RHYTHM. `segs` = `(in_len, out_len)` pairs that
+/// consume `src` front to back; segment `j` is stretched by
+/// `out_len / in_len` (pitch preserved, ~1.0 copies verbatim) and laid at
+/// the running output offset, so the result is EXACTLY `sum(out_len)`
+/// samples. Seams: each stretched piece is rendered with pre/post-roll
+/// (WSOLA's own Hann ramp lands in discarded audio), its start lag is
+/// searched (+-`D`) against the previous piece's overhang so the two are in
+/// phase, then the overlap crossfades with complementary raised-cosine
+/// weights (the pieces are coherent, so amplitudes — not powers — sum to
+/// unity: no dip, no click). Deterministic.
+pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
+    const XF: usize = 512; // seam crossfade length
+    const D: usize = 384; // lag search radius
+    const ROLL: usize = 2048; // pre/post-roll fed to WSOLA
+    let total: usize = segs.iter().map(|s| s.1 as usize).sum();
+    let mut out = vec![0.0f32; total];
+    let fade_in = |k: usize, n: usize| 0.5 - 0.5 * (std::f32::consts::PI * (k as f32 + 0.5) / n as f32).cos();
+    let (mut ai, mut oi) = (0usize, 0usize);
+    let mut prev_tail: Vec<f32> = Vec::new();
+    for (j, &(il, ol)) in segs.iter().enumerate() {
+        let (il, ol) = (il as usize, ol as usize);
+        let last = j + 1 == segs.len();
+        let xf = if last { 0 } else { XF.min(ol / 2).min(il / 2) };
+        let ident = il == 0 || il.abs_diff(ol) <= 1;
+        let factor = ol as f64 / il.max(1) as f64;
+        let ext_src = if ident { xf } else { (xf as f64 / factor).ceil() as usize };
+        let a = ai.min(src.len());
+        let pre = a.min(ROLL);
+        let b_end = (ai + il + ext_src).min(src.len()).max(a);
+        let post = (src.len() - b_end).min(ROLL);
+        let piece = &src[a - pre..b_end + post];
+        let (y, pre_out) = if ident || piece.is_empty() {
+            (piece.to_vec(), pre)
+        } else {
+            // WSOLA's Hann ramps (clip head/tail) land in ZERO padding so
+            // the clip's own first/last samples are not attenuated.
+            let zp = if a == 0 { ROLL } else { 0 };
+            let zq = if post < ROLL && b_end == src.len() { ROLL } else { 0 };
+            let mut padded = Vec::with_capacity(zp + piece.len() + zq);
+            padded.resize(zp, 0.0);
+            padded.extend_from_slice(piece);
+            padded.resize(zp + piece.len() + zq, 0.0);
+            let y = wsola(&padded, factor);
+            (y, ((zp + pre) as f64 * factor).round() as usize)
+        };
+        let mut start = pre_out;
+        let head = prev_tail.len();
+        if head > 0 {
+            let lo = pre_out.saturating_sub(D);
+            let hi = (pre_out + D).min(y.len().saturating_sub(head));
+            let mut best = f64::MAX;
+            let mut cand = lo;
+            while cand <= hi {
+                let mut err = 0.0f64;
+                for k in 0..head {
+                    let d = prev_tail[k] as f64 - y.get(cand + k).copied().unwrap_or(0.0) as f64;
+                    err += d * d;
+                }
+                let score = err + (cand.abs_diff(pre_out) as f64).powi(2) * 1e-9;
+                if score < best {
+                    best = score;
+                    start = cand;
+                }
+                cand += 1;
+            }
+        }
+        for k in 0..ol {
+            let v = y.get(start + k).copied().unwrap_or(0.0);
+            let w = if k < head { fade_in(k, head) } else { 1.0 };
+            let mut v = v * w;
+            if k < head {
+                v += prev_tail[k] * (1.0 - fade_in(k, head));
+            }
+            out[oi + k] = v;
+        }
+        prev_tail = (0..xf)
+            .map(|k| y.get(start + ol + k).copied().unwrap_or(0.0))
+            .collect();
+        ai += il;
+        oi += ol;
     }
     out
 }
@@ -578,6 +663,30 @@ mod tests {
         );
         assert!((o.len() as f32 / s.len() as f32 - 2.0).abs() < 0.02);
         assert!((zc_freq(&o, 48000) - 150.0).abs() < 6.0, "pitch halves");
+    }
+
+    /// v431: piecewise warp lays EXACT output lengths, passes ratio-1
+    /// segments through verbatim and joins stretched pieces without a step.
+    #[test]
+    fn v431_warp_exact_lengths_identity_and_seam() {
+        let x = sine(96_000, 440.0, 48_000);
+        // all-identity: byte-for-byte the source.
+        let same = warp(&x, &[(48_000, 48_000), (48_000, 48_000)]);
+        assert_eq!(same.len(), x.len());
+        assert!(same.iter().zip(&x).all(|(a, b)| a.to_bits() == b.to_bits()), "identity warp copies");
+        // identity then 4/3 stretch: exact total, bounded seam step.
+        let y = warp(&x, &[(48_000, 48_000), (48_000, 64_000)]);
+        assert_eq!(y.len(), 112_000);
+        let slope = 2.0 * std::f32::consts::PI * 440.0 / 48_000.0;
+        let worst = y[47_000..49_000].windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(worst < 2.0 * slope, "seam step {worst} vs slope {slope}");
+        let pk = y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(pk < 1.05, "no amplitude pile-up at the seam: {pk}");
+        // pitch kept in the stretched half (zero crossings per second).
+        let f = zc_freq(&y[60_000..110_000], 48_000);
+        assert!((f - 440.0).abs() < 0.08 * 440.0, "pitch {f}");
+        // compress too (3/4): exact length.
+        assert_eq!(warp(&x, &[(48_000, 48_000), (48_000, 36_000)]).len(), 84_000);
     }
 
     #[test]

@@ -1398,6 +1398,13 @@ pub struct Engine {
     /// snapshots it on a gen change with `try_lock` (the `midi` precedent).
     tempo: std::sync::Mutex<Option<Arc<crate::tempo::CompiledMap>>>,
     tempo_gen: AtomicU64,
+    /// v431 (tm-toggle-audio): the project as the GUI pushed it, BEFORE the
+    /// PRESERVE RHYTHM warp is derived. `set_project` and `set_tempo_map`
+    /// both re-derive from this, so a map edit re-warps without a GUI push.
+    src_proj: std::sync::Mutex<Option<(Arc<AssetTable>, Arc<Arrangement>, u64)>>,
+    /// v431: small FIFO of baked warps (keyed by the source Arc identity +
+    /// window + segments), so a clip drag inside one section never re-bakes.
+    bake_cache: std::sync::Mutex<Vec<BakeEntry>>,
     /// v0.11 R5: automation asset table (parallel to `assets`) + gen.
     auto: std::sync::Mutex<Arc<Vec<Option<Arc<crate::automation::Automation>>>>>,
     auto_gen: AtomicU64,
@@ -1628,6 +1635,8 @@ impl Engine {
             midi_gen: AtomicU64::new(0),
             tempo: std::sync::Mutex::new(None),
             tempo_gen: AtomicU64::new(0),
+            src_proj: std::sync::Mutex::new(None),
+            bake_cache: std::sync::Mutex::new(Vec::new()),
             auto: std::sync::Mutex::new(Arc::new(Vec::new())),
             auto_gen: AtomicU64::new(0),
             auto_miss: Arc::new(AtomicBool::new(false)),
@@ -2451,6 +2460,15 @@ impl Engine {
     /// Replace the engine's project snapshot (any thread; RT refreshes when
     /// either generation moves).
     pub fn set_project(&self, assets: Arc<AssetTable>, arr: Arc<Arrangement>, len: u64) {
+        *self.src_proj.lock().unwrap() = Some((assets.clone(), arr.clone(), len));
+        self.publish_project(assets, arr, len);
+    }
+
+    /// v431: derive the PRESERVE RHYTHM warp (identity when no clip needs
+    /// one - the same Arcs come back, so the default path is byte-for-byte
+    /// today's) and publish the result.
+    fn publish_project(&self, assets: Arc<AssetTable>, arr: Arc<Arrangement>, len: u64) {
+        let (assets, arr, len) = self.derive_rhythm(assets, arr, len);
         // v229 (OPT-R2): the clip-xf pair table is derived HERE (manager
         // thread — this runs from `manager_loop`, never in the RT
         // callback): the O(clips²) sweep + Vecs stay off the RT thread
@@ -2534,6 +2552,116 @@ impl Engine {
     pub fn set_tempo_map(&self, map: Option<Arc<crate::tempo::CompiledMap>>) {
         *self.tempo.lock().unwrap() = map;
         self.tempo_gen.fetch_add(1, Ordering::Relaxed);
+        // v431: a map edit re-warps every PRESERVE RHYTHM audio clip.
+        let src = self.src_proj.lock().unwrap().clone();
+        if let Some((a, r, l)) = src {
+            if r.tracks
+                .iter()
+                .flat_map(|t| t.lanes.iter())
+                .flat_map(|l| l.clips.iter())
+                .any(|c| !c.follow.is_time())
+            {
+                self.publish_project(a, r, l);
+            }
+        }
+    }
+
+    /// v431 (tm-toggle-audio, docs/TEMPO-MAP-DESIGN.md 6.2/7): bake
+    /// every `Follow::Rhythm` AUDIO clip that crosses a differently-tempo'd
+    /// section into a time-stretched buffer appended to the asset table and
+    /// re-point the clip at it. Native tempo = the tempo of the section the
+    /// clip's audio STARTS in (the design's `native_bpm: None` law), so a
+    /// clip plays 1:1 where it starts and warps only after it crosses a
+    /// boundary. No map / one section / no Rhythm clip / nothing crossing =
+    /// the input Arcs come straight back. Runs off the RT thread (manager
+    /// or GUI thread); the engine plays an ordinary buffer.
+    fn derive_rhythm(
+        &self,
+        assets: Arc<AssetTable>,
+        arr: Arc<Arrangement>,
+        len: u64,
+    ) -> (Arc<AssetTable>, Arc<Arrangement>, u64) {
+        let sr = self.sample_rate();
+        let Some(map) = self
+            .tempo_map()
+            .filter(|m| m.len() > 1 && sr > 0 && m.sample_rate() == sr)
+        else {
+            return (assets, arr, len);
+        };
+        let mut new_arr: Option<Arrangement> = None;
+        let mut table: Vec<Arc<[f32]>> = Vec::new();
+        for (t, track) in arr.tracks.iter().enumerate() {
+            for (l, lane) in track.lanes.iter().enumerate() {
+                for (c, cl) in lane.clips.iter().enumerate() {
+                    if cl.follow.is_time() {
+                        continue;
+                    }
+                    let Some(data) = assets.get(cl.asset as usize).filter(|d| !d.is_empty()) else {
+                        continue;
+                    };
+                    let alen = data.len() as u64;
+                    let avail = cl.avail(alen);
+                    let src_len = avail.min(cl.play_len.unwrap_or(avail));
+                    if src_len == 0 {
+                        continue;
+                    }
+                    let start = cl.data_start();
+                    let segs = map.warp_segments(start, src_len, map.bpm_at(start));
+                    if segs.iter().all(|s| s.is_identity()) {
+                        continue;
+                    }
+                    let out_len: u64 = segs.iter().map(|s| s.out_len).sum();
+                    let baked = self.bake_warp(data, cl.cut, src_len, &segs);
+                    if table.is_empty() {
+                        table = assets.as_ref().clone();
+                    }
+                    let id = table.len() as u32;
+                    table.push(baked);
+                    let a2 = new_arr.get_or_insert_with(|| (*arr).clone());
+                    let c2 = &mut a2.tracks[t].lanes[l].clips[c];
+                    c2.asset = id;
+                    c2.cut = 0;
+                    c2.play_len = cl.play_len.map(|p| p - src_len + out_len);
+                }
+            }
+        }
+        let Some(a2) = new_arr else {
+            return (assets, arr, len);
+        };
+        let tbl = Arc::new(table);
+        let end = a2.max_end(&|id| tbl.get(id as usize).map(|d| d.len() as u64).unwrap_or(0));
+        (tbl, Arc::new(a2), len.max(end))
+    }
+
+    /// v431: bake (or fetch) the warp of `data[cut..cut+src_len]`.
+    fn bake_warp(
+        &self,
+        data: &Arc<[f32]>,
+        cut: u64,
+        src_len: u64,
+        segs: &[crate::tempo::WarpSeg],
+    ) -> Arc<[f32]> {
+        let mut cache = self.bake_cache.lock().unwrap();
+        if let Some(e) = cache.iter().find(|e| {
+            Arc::ptr_eq(&e.src, data) && e.cut == cut && e.src_len == src_len && e.segs == segs
+        }) {
+            return e.out.clone();
+        }
+        let pairs: Vec<(u64, u64)> = segs.iter().map(|s| (s.in_len, s.out_len)).collect();
+        let a = (cut as usize).min(data.len());
+        let b = (a + src_len as usize).min(data.len());
+        let out: Arc<[f32]> = Arc::from(crate::sample_edit::warp(&data[a..b], &pairs));
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push(BakeEntry {
+            src: data.clone(),
+            cut,
+            src_len,
+            segs: segs.to_vec(),
+            out: out.clone(),
+        });
+        out
     }
     pub fn tempo_map(&self) -> Option<Arc<crate::tempo::CompiledMap>> {
         self.tempo.lock().unwrap().clone()
@@ -7130,6 +7258,16 @@ impl Proc {
             }
         }
     }
+}
+
+/// v431: one cached PRESERVE RHYTHM bake (`Engine::bake_warp`). Holds the
+/// source Arc so its pointer identity can never be recycled under the key.
+struct BakeEntry {
+    src: Arc<[f32]>,
+    cut: u64,
+    src_len: u64,
+    segs: Vec<crate::tempo::WarpSeg>,
+    out: Arc<[f32]>,
 }
 
 /// Per-block compact track lists for the mix loop (v0.10 / 128 tracks).
@@ -17801,4 +17939,159 @@ mod v420_tests {
         assert_eq!((s1.bpm, s1.beats_per_bar), (90.0, 3.0));
         assert!((s1.pos_beats - 9.0).abs() < 1e-9, "pos_beats {}", s1.pos_beats);
     }
+
+/// v431 (card t_6b784bc9, docs/TEMPO-MAP-DESIGN.md 6.2/7): PRESERVE RHYTHM
+/// audio clips are time-stretched across tempo sections; PRESERVE TIME (the
+/// default) is today's render, byte-identical.
+#[cfg(test)]
+mod v431_tests {
+    use super::*;
+    use crate::arrange::Clip;
+    use crate::tempo::{Follow, TempoMap};
+
+    const SR: u32 = 48_000;
+    /// 4 bars of 4/4 @ 120 bpm = 16 quarters x 24000 spq.
+    const CLIP: usize = 384_000;
+
+    /// 120 bpm for 2 bars (192 000 samples), then 90 bpm.
+    fn map() -> Arc<crate::tempo::CompiledMap> {
+        let mut m = TempoMap::single(120, 4, 1);
+        let b = m.insert(2).unwrap();
+        m.set(b, 90, 4, 4, 1).unwrap();
+        Arc::new(m.compile(SR))
+    }
+
+    fn tone() -> Arc<[f32]> {
+        (0..CLIP)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / SR as f32).sin())
+            .collect::<Vec<f32>>()
+            .into()
+    }
+
+    /// Engine holding ONE 4-bar tone clip at 0 with the given mode/map.
+    fn engine(follow: Follow, m: Option<Arc<crate::tempo::CompiledMap>>) -> Arc<Engine> {
+        let e = Engine::new();
+        e.set_sample_rate(SR);
+        e.set_tempo_map(m);
+        let mut cl = Clip::new(0, 0);
+        cl.follow = follow;
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, cl);
+        e.set_project(Arc::new(vec![tone()]), Arc::new(arr), CLIP as u64);
+        e
+    }
+
+    fn render(e: &Engine) -> Vec<f32> {
+        e.render_project().expect("project renders")
+    }
+
+    /// Index one past the last non-silent sample.
+    fn sounding_len(v: &[f32]) -> usize {
+        v.iter().rposition(|x| x.abs() > 1e-4).map(|i| i + 1).unwrap_or(0)
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The definition at the 120 -> 90 boundary: 8 quarters play in the
+    /// 120 section, 8 more in the 90 section (32 000 spq).
+    #[test]
+    fn v431_warp_segments_follow_the_definition() {
+        let segs = map().warp_segments(0, CLIP as u64, 120);
+        let v: Vec<(u64, u64)> = segs.iter().map(|s| (s.in_len, s.out_len)).collect();
+        assert_eq!(v, vec![(192_000, 192_000), (192_000, 256_000)]);
+        // A clip wholly inside the 90 section whose native tempo is the
+        // section's own: nothing to stretch.
+        let inside = map().warp_segments(192_000, 64_000, 90);
+        assert!(inside.iter().all(|s| s.is_identity()), "{inside:?}");
+        // Native 120 audio laid wholly inside 90: ratio 4/3 over one segment.
+        let one = map().warp_segments(192_000, 48_000, 120);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].in_len, one[0].out_len), (48_000, 64_000));
+    }
+
+    /// PRESERVE RHYTHM: rendered length = the stretched definition.
+    #[test]
+    fn v431_rhythm_render_length_matches_the_definition() {
+        let e = engine(Follow::Rhythm, Some(map()));
+        let out = render(&e);
+        let n = sounding_len(&out);
+        assert!(n.abs_diff(448_000) <= 8, "rhythm length {n}, want 448000 (192000 + 256000)");
+        assert!(e.proj_len() >= 448_000, "project grew to hold the stretched clip");
+    }
+
+    /// PRESERVE TIME: plays at native speed whatever the map says.
+    #[test]
+    fn v431_time_render_length_is_native() {
+        let e = engine(Follow::Time, Some(map()));
+        let out = render(&e);
+        assert!(sounding_len(&out).abs_diff(CLIP) <= 8, "time length {}", sounding_len(&out));
+    }
+
+    /// No clicks at the seam: peak stays at the source's, and the largest
+    /// sample-to-sample step around the boundary stays within ~2x the
+    /// source's own maximum slope (a raw concatenation of two phases of a
+    /// 440 Hz tone jumps by far more).
+    #[test]
+    fn v431_rhythm_seam_has_no_click() {
+        let e = engine(Follow::Rhythm, Some(map()));
+        let out = render(&e);
+        let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!((0.45..=0.56).contains(&peak), "peak {peak}");
+        let slope = 0.5 * 2.0 * std::f32::consts::PI * 440.0 / SR as f32; // ~0.0288
+        let seam = 192_000usize;
+        let mut worst = 0.0f32;
+        for i in (seam - 2048)..(seam + 2048) {
+            worst = worst.max((out[i + 1] - out[i]).abs());
+        }
+        assert!(worst < 2.0 * slope, "seam step {worst} vs source slope {slope}");
+        // And nowhere else in the clip either.
+        let all = out[..440_000].windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(all < 2.0 * slope, "max step {all} vs {slope}");
+    }
+
+    /// DEFAULT = today's render, byte-identical: a Time clip under a
+    /// multi-section map renders the same bits as with no map at all, and a
+    /// Rhythm clip with no map / one section is identical too.
+    #[test]
+    fn v431_default_mode_render_is_byte_identical() {
+        let none = bits(&render(&engine(Follow::Time, None)));
+        assert_eq!(none, bits(&render(&engine(Follow::Time, Some(map())))));
+        assert_eq!(none, bits(&render(&engine(Follow::Rhythm, None))));
+        let one = Arc::new(TempoMap::single(120, 4, 1).compile(SR));
+        assert_eq!(none, bits(&render(&engine(Follow::Rhythm, Some(one)))));
+        // Anti-vacuity: the Rhythm render under the 2-section map differs.
+        assert_ne!(none, bits(&render(&engine(Follow::Rhythm, Some(map())))));
+    }
+
+    /// A map edit AFTER the project push re-warps (and clearing the map
+    /// restores the native render) without a second set_project.
+    #[test]
+    fn v431_map_edit_rewarps_published_clip() {
+        let e = engine(Follow::Rhythm, None);
+        let native = sounding_len(&render(&e));
+        assert!(native.abs_diff(CLIP) <= 8);
+        e.set_tempo_map(Some(map()));
+        assert!(sounding_len(&render(&e)).abs_diff(448_000) <= 8);
+        e.set_tempo_map(None);
+        assert!(sounding_len(&render(&e)).abs_diff(CLIP) <= 8);
+    }
+
+    /// Warp bake is cached: the same source/segments hit one buffer.
+    #[test]
+    fn v431_bake_is_cached_per_source_and_segments() {
+        let e = engine(Follow::Rhythm, Some(map()));
+        let a1 = e.assets();
+        e.set_project(
+            e.src_proj.lock().unwrap().as_ref().unwrap().0.clone(),
+            e.src_proj.lock().unwrap().as_ref().unwrap().1.clone(),
+            CLIP as u64,
+        );
+        let a2 = e.assets();
+        assert_eq!(a1.len(), 2, "source + one baked buffer");
+        assert!(Arc::ptr_eq(&a1[1], &a2[1]), "re-publish reuses the bake");
+        assert_eq!(e.bake_cache.lock().unwrap().len(), 1);
+    }
 }
+
