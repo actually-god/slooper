@@ -29806,6 +29806,7 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
         for n in crate::config::COUNT_IN_CHOICES.into_iter().filter(|n| *n > 0) {
             if ui
                 .selectable_label(on && app.count_in_bars == n, bar_s(n))
+                .on_hover_text(format!("Count-in length: {}", bar_s(n)))
                 .clicked()
             {
                 app.set_count_in(n);
