@@ -581,6 +581,7 @@ data, bounded (≤ 512 edges, truncated-with-diagnostic above that).
 `{ "chrome": { "fill" | "src" | "stroke" | "stroke_width" | "radius", "fit" },
 "indicator": "cap" | "pointer", "hide_base_indicator": bool,
 "paint": [ …primitives… ], "replace": bool }`.
+(`skins.spectrum|meter` take a narrower shape — see *Data-surface skins* below.)
 A skin re-paints ONLY: the base widget keeps hit-testing, ranges, hover
 text, keyboard/MIDI-learn behavior and cursor. `hide_base_indicator`
 requires an indicator AND a chrome (a rejection otherwise — never a hole).
@@ -614,6 +615,24 @@ read false, so a plate never shows another control's state); `$norm`
 rides the slider's own value, `$color` the track's painted color. State-
 driven chrome colors bind through `sel` (the bundled `analog` theme is
 the worked example).
+
+**Data-surface skins (v397): `skins.spectrum` and `skins.meter`.** The two
+MASTER OUT painters take a skin that carries ONLY `"paint": [ …primitives… ]`
+(≤ 12, the same grammar and `$rect.*` names; evaluated ONCE per frame over the
+panel / meter-face rect AFTER the base painter, so a housing bezel or graticule
+rides on top of the bars) and two engine toggles: `"mask": "ladder"` (on
+`spectrum` and `meter`) lays 1 px bed-coloured scan rows every 3 px
+(`SPEC_BAR_PITCH_PX`) **inside each lit bar's own x-extent** so the bars read as
+stacked LED segments, and `"trace": "phosphor"` (on `spectrum` only) adds ONE
+wide dim stroke (4 px, 25 % alpha) under the LINE-mode curve — POINTS mode never
+gets a stroke. Both toggles default off. A `chrome`, `indicator`,
+`hide_base_indicator` or `replace` on these two kinds is rejected with a stated
+warning (a chrome would cover the bars; there is no base widget to replace), and
+a bad `mask` / `trace` value drops that skin, the rest of the block lives. Paint
+only: bar rects, the dB / frequency mapping, the −12 / −3 dB band edges, hit
+tests, hover text and the status echo are the engine's and unchanged
+(`v397_spectrum_ladder_mask_never_alters_bar_rects`); a theme without the skins
+paints the pre-S7 pixels byte-for-byte.
 
 Skin seam names (v390): `$norm $mute $solo $rec $selected $color` plus
 `$hover` (the base widget reports hovered), `$active` (pressed / dragging),
@@ -650,8 +669,8 @@ pass is paint-tier: it never requests a repaint (v251/v269 law).
   floor stay engine-owned, and a level scale must stay readable without hue
   (ramp stops strictly luminance-monotone). **v390 (slice S6) ships the TONE
   seam: the `data.*` tokens** ([above](#data--master-out-spectrum--meter-tones-v390-kitpalette));
-  the housing seams (`skins.spectrum` / `skins.meter`) are slice S7 and not yet
-  available. A theme without a `data` block paints the meter and spectrum
+  **v397 (slice S7) ships the HOUSING seams: `skins.spectrum` / `skins.meter`**
+  ([below](#skins--paint-only-widget-recipes)). A theme without a `data` block paints the meter and spectrum
   exactly as before. Everything else in this bullet stays fixed.
 - **Fonts** — only `text.scale` / `text.mono_scale` (0.9–1.05 ×).
 - **Layout** — panel arrangement, dock order and window templates are user
