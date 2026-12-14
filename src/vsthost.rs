@@ -4105,7 +4105,8 @@ fn open_v3(
             v.iter()
                 .any(|i| i.kind == vst3_host::midi::NoteExpressionType::Tuning)
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && probe_note_tuning(&mut plugin, out_ch, sc_ch, sample_rate as f64);
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
     let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
@@ -4135,6 +4136,71 @@ fn open_v3(
         patch.map(|p| p.chunk.clone()).filter(|v| !v.is_empty()),
         bend_cell,
     ))
+}
+
+/// v401 (card t_8497ae2e): BEHAVIOURAL check that a plugin advertising
+/// `kTuningTypeID` actually MOVES its pitch with it. Advertising is not
+/// honouring: OneTrick CHONK (the only hosted VST3 here that advertises it)
+/// ignores the expression entirely, and routing its EDO notes per-note would
+/// leave every non-12 note on the nearest 12-EDO key — worse than the bend
+/// path it replaces. Plays note 69 untuned and +12 st (norm 0.55; VST3
+/// plain tuning = 240 * (norm - 0.5) st) and requires the sounding
+/// frequency ratio to read an octave (1.7..2.3 by zero-crossing). A silent,
+/// deaf or erroring plugin reports `false` => today's bend path, unchanged.
+/// Control thread, before the runner takes the plugin (setup-time only).
+fn probe_note_tuning(
+    plugin: &mut vst3_host::Plugin,
+    out_ch: usize,
+    sc_ch: usize,
+    sample_rate: f64,
+) -> bool {
+    use vst3_host::{
+        audio::AudioBuffers,
+        midi::{MidiChannel, NoteExpressionType},
+    };
+    let mut bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate);
+    let mut hz = [0.0f64; 2];
+    for (slot, norm) in [0.5f64, 0.55].into_iter().enumerate() {
+        let Ok(id) = plugin.note_on_at(MidiChannel::Ch1, 69, 100, 0) else {
+            return false;
+        };
+        if plugin
+            .send_note_expression_at(id, NoteExpressionType::Tuning, norm, 0)
+            .is_err()
+        {
+            return false;
+        }
+        let mut seg: Vec<f32> = Vec::new();
+        let blocks = (0.5 * sample_rate / VST_BLOCK as f64) as usize + 1;
+        for b in 0..blocks {
+            if plugin.process_audio(&mut bufs).is_err() {
+                return false;
+            }
+            if b >= blocks / 3 {
+                seg.extend_from_slice(&bufs.outputs[0][..VST_BLOCK.min(bufs.outputs[0].len())]);
+            }
+        }
+        let _ = plugin.note_off_at(id, 0);
+        for _ in 0..((0.25 * sample_rate / VST_BLOCK as f64) as usize + 1) {
+            if plugin.process_audio(&mut bufs).is_err() {
+                return false;
+            }
+        }
+        let peak = seg.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        if peak < 1e-3 {
+            return false; // silent: cannot verify, keep the safe path
+        }
+        let (mut crossings, mut prev) = (0u32, 0.0f32);
+        for &v in &seg {
+            if prev <= 0.0 && v > 0.0 {
+                crossings += 1;
+            }
+            prev = v;
+        }
+        hz[slot] = crossings as f64 / (seg.len() as f64 / sample_rate);
+    }
+    let _ = plugin.midi_panic();
+    hz[0] > 20.0 && (1.7..=2.3).contains(&(hz[1] / hz[0]))
 }
 
 fn open_v2(
@@ -10151,6 +10217,21 @@ mod v401_tests {
         }
     }
 
+    impl Obs {
+        /// Events recorded after `base` (counts subtracted, record tables
+        /// shifted past the base's entries).
+        fn since(self, base: &Obs) -> Obs {
+            Obs {
+                n_on: self.n_on - base.n_on,
+                n_off: self.n_off - base.n_off,
+                n_expr: self.n_expr - base.n_expr,
+                n_bend: self.n_bend - base.n_bend,
+                vox: self.vox.into_iter().skip(base.n_on as usize).collect(),
+                offs: self.offs.into_iter().skip(base.n_off as usize).collect(),
+            }
+        }
+    }
+
     /// Independent derivation of the EDO target (NOT `tune::residual`):
     /// exact semitone offset of physical key `k` vs the nearest 12-EDO key.
     fn want(n: f64, root: f64, k: f64) -> (u8, f64) {
@@ -10181,6 +10262,9 @@ mod v401_tests {
         let inp = vec![0.0f32; VST_BLOCK];
         let mut outp = vec![0.0f32; VST_BLOCK];
         entry.process(&inp, &mut outp); // init block (RPN0 burst etc.)
+        // The open-time capability probe leaves its own 2 voices in the
+        // fixture's recorder — every pin reads DELTAS against this base.
+        let base = parse(&rt.save_state().expect("fixture state"));
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
         let mut res = [0.0f32; 16];
         for &k in keys {
@@ -10196,7 +10280,8 @@ mod v401_tests {
             entry.process_with_midi(&inp, &mut outp, &evq);
             entry.process(&inp, &mut outp);
         }
-        parse(&rt.save_state().expect("fixture state"))
+        let after = parse(&rt.save_state().expect("fixture state"));
+        after.since(&base)
     }
 
     /// THE acceptance pin: a 19-EDO chord on a plugin that advertises
@@ -10285,15 +10370,16 @@ mod v401_tests {
         )
         .expect("v401 fixture opens");
         let e = &load.entry;
+        let rt = e.as_any().downcast_ref::<RtStageEntry>().unwrap();
         let o0 = run(e.as_ref(), &[61, 64, 67], true, &[]);
         assert_eq!(o0.n_off, 0);
+        let base = parse(&rt.save_state().unwrap());
         e.all_notes_off();
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().unwrap();
         let inp = vec![0.0f32; VST_BLOCK];
         let mut outp = vec![0.0f32; VST_BLOCK];
         e.process(&inp, &mut outp);
         e.process(&inp, &mut outp);
-        let o = parse(&rt.save_state().unwrap());
+        let o = parse(&rt.save_state().unwrap()).since(&base);
         assert_eq!(o.n_off, 3, "panic released every tuned voice");
         let mut on: Vec<i32> = o0.vox[..3].iter().map(|v| v.id).collect();
         let mut off: Vec<i32> = o.offs[..3].iter().map(|x| x.0).collect();
@@ -10378,5 +10464,114 @@ mod v401_tests {
             assert!((tune_mark_st(m) - st).abs() < 1.5e-4, "{st}");
         }
         assert!(TUNE_MARK >= 0xF0 && TUNE_KEY >= 0xF0 && TUNE_PANIC >= 0xF0);
+    }
+
+    /// Goertzel power (Hann) of `x` at `f` Hz, 48 kHz.
+    fn g_pow(x: &[f32], f: f64) -> f64 {
+        let n = x.len() as f64;
+        let c = 2.0 * (2.0 * std::f64::consts::PI * f / 48_000.0).cos();
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for (i, &v) in x.iter().enumerate() {
+            let h = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n).cos();
+            let s = v as f64 * h + c * s1 - s2;
+            s2 = s1;
+            s1 = s;
+        }
+        s1 * s1 + s2 * s2 - c * s1 * s2
+    }
+
+    /// Spectral peak offset in cents (0.25-cent scan, +-60 c) around `f0`.
+    fn peak_cents(x: &[f32], f0: f64) -> f64 {
+        let (mut best, mut bp) = (0.0f64, -1.0f64);
+        for s in -240..=240 {
+            let c = s as f64 / 4.0;
+            let p = g_pow(x, f0 * 2f64.powf(c / 1200.0));
+            if p > bp {
+                bp = p;
+                best = c;
+            }
+        }
+        best
+    }
+
+    fn render_chord(entry: &dyn StageEntry, keys: &[u8], tuned: bool) -> Vec<f32> {
+        let sil = vec![0.0f32; VST_BLOCK];
+        let mut out = vec![0.0f32; VST_BLOCK];
+        for _ in 0..4 {
+            entry.process(&sil, &mut out);
+        }
+        let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+        let mut res = [0.0f32; 16];
+        for &k in keys {
+            stage_edo(&mut evq, 8, 3, 0, k, 110, &mut res, tuned);
+        }
+        let mut all = Vec::new();
+        for b in 0..90 {
+            let ev: &[(usize, [u8; 3])] = if b == 0 { &evq } else { &[] };
+            entry.process_with_midi(&sil, &mut out, ev);
+            all.extend_from_slice(&out);
+        }
+        all[(0.5 * 48_000.0) as usize..].to_vec()
+    }
+
+    /// AUDIO acceptance (the user's complaint, end to end): a 19-EDO chord
+    /// through the real host + a plugin that honours kTuningTypeID sounds
+    /// EVERY note on its exact EDO pitch, measured spectrally per note.
+    /// The same chord on the legacy shared-bend path (tuned=false) is the
+    /// negative control: at least one note lands > 20 cents off.
+    #[test]
+    fn v401_vst3_chord_audio_is_in_tune_per_note_and_bend_path_is_not() {
+        let _t = Tune::set(19, 60);
+        let load = open(
+            fixture("v401", "v401-vst3").as_path(),
+            VstKind::V3,
+            48_000,
+            None,
+        )
+        .expect("v401 fixture opens");
+        let e = &load.entry;
+        let keys = [61u8, 64, 67];
+        let hz = |k: u8| 440.0 * 2f64.powf((k as f64 - 60.0) * 12.0 / 19.0 / 12.0 - 9.0 / 12.0);
+        let x = render_chord(e.as_ref(), &keys, true);
+        for &k in &keys {
+            let c = peak_cents(&x, hz(k));
+            println!("v401 audio per-note key {k}: {:.3} Hz error {c:+.2} cents", hz(k));
+            assert!(c.abs() <= 1.0, "key {k}: {c} cents off with per-note tuning");
+        }
+        // Negative control: the SAME fixture stream via the channel-bend
+        // path (the fixture has no wheel handling, so any note whose
+        // residual is non-zero reads off by that residual).
+        let e2 = open(
+            fixture("v401", "v401-vst3").as_path(),
+            VstKind::V3,
+            48_000,
+            None,
+        )
+        .expect("reopen");
+        let y = render_chord(e2.entry.as_ref(), &keys, false);
+        let worst = keys
+            .iter()
+            .map(|&k| peak_cents(&y, hz(k)).abs())
+            .fold(0.0f64, f64::max);
+        assert!(worst > 20.0, "control must be audibly out of tune (worst {worst})");
+    }
+
+    /// A plugin that ADVERTISES kTuningTypeID but ignores it (the deaf
+    /// fixture; OneTrick CHONK behaves exactly so on the dev host) must NOT
+    /// take the per-note path — it would strand every non-12 note on its
+    /// nearest 12-EDO key.
+    #[test]
+    fn v401_vst3_advertised_but_deaf_tuning_keeps_the_bend_path() {
+        let load = open(
+            fixture("v401", "v401-deaf-vst3").as_path(),
+            VstKind::V3,
+            48_000,
+            None,
+        )
+        .expect("deaf fixture opens");
+        assert!(
+            !load.entry.note_tuning(),
+            "advertises but never honours -> behavioural probe must say no"
+        );
     }
 }
