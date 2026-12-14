@@ -415,4 +415,106 @@ mod tests {
             "floor_start retired (v345)"
         );
     }
+
+    // ---- v401 (card t_e6b58301): docs/TEMPO-MAP-DESIGN.md stays true ----
+
+    /// Parsed `file @@ needle @@ role` rows of the doc's § 13 anchors block.
+    fn v401_anchor_rows() -> Vec<(String, String, String)> {
+        let doc = include_str!("../docs/TEMPO-MAP-DESIGN.md");
+        let body = doc
+            .split("```anchors")
+            .nth(1)
+            .expect("§ 13 has an anchors block")
+            .split("```")
+            .next()
+            .unwrap();
+        body.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let p: Vec<&str> = l.split(" @@ ").collect();
+                assert!(p.len() == 3, "malformed anchor row: {l}");
+                (p[0].trim().to_string(), p[1].to_string(), p[2].to_string())
+            })
+            .collect()
+    }
+
+    /// Every anchor the design names still resolves in the tree (the
+    /// migration cards retire anchors by editing § 13 in the same commit).
+    /// Paths are built scan-form with single-component pushes (Windows
+    /// mixed-separator law).
+    #[test]
+    fn v401_tempo_design_anchors_resolve() {
+        let rows = v401_anchor_rows();
+        assert!(rows.len() >= 60, "anchor table shrank: {}", rows.len());
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut missing = Vec::new();
+        for (file, needle, _) in &rows {
+            let mut p = root.clone();
+            for comp in file.split('/') {
+                p.push(comp);
+            }
+            let src = std::fs::read_to_string(&p).unwrap_or_default();
+            if !src.contains(needle.as_str()) {
+                missing.push(format!("{file} :: {needle}"));
+            }
+        }
+        assert!(missing.is_empty(), "dangling anchors: {missing:#?}");
+    }
+
+    /// Every anchor id (A1..F8) is claimed by a migration card in § 10 or
+    /// explicitly deferred there, and the demanded sections exist.
+    #[test]
+    fn v401_tempo_design_sections_and_ownership() {
+        let doc = include_str!("../docs/TEMPO-MAP-DESIGN.md");
+        for h in [
+            "## 2. Data model",
+            "## 3. The seam",
+            "## 4. Call-site inventory",
+            "## 5. Project JSON and back-compat",
+            "## 6. PRESERVE RHYTHM vs PRESERVE TIME",
+            "### 6.6 Per clip or project-wide? (READING CHECK",
+            "## 7. Audio time-stretch need",
+            "## 10. Series slicing",
+            "## 12. Open questions",
+        ] {
+            assert!(doc.contains(h), "missing section: {h}");
+        }
+        let s10 = doc
+            .split("## 10. Series slicing")
+            .nth(1)
+            .unwrap()
+            .split("## 11.")
+            .next()
+            .unwrap();
+        let unclaimed: Vec<String> = v401_anchor_rows()
+            .iter()
+            .filter_map(|(_, _, role)| role.split_whitespace().next().map(str::to_string))
+            .filter(|id| {
+                // whole-token match: `C1` must not be satisfied by `C10`.
+                !s10.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok == id)
+            })
+            .collect();
+        assert!(unclaimed.is_empty(), "anchors no card owns: {unclaimed:?}");
+    }
+
+    /// The doc's numeric claim: the two legacy "samples per beat" formulas
+    /// (`quantize::beat_samples` vs `Pattern::spb`) differ in the last ulp
+    /// for 213 of 843 (sr, bpm) pairs, so the seam must keep BOTH.
+    #[test]
+    fn v401_tempo_design_two_spb_formulas_claim() {
+        let (mut diff, mut total) = (0, 0);
+        for sr in [44_100u32, 48_000, 96_000] {
+            for bpm in 20u32..=300 {
+                total += 1;
+                let tick = 60.0 / bpm as f64 * sr as f64; // Pattern::spb's law
+                if beat_samples(sr, bpm).to_bits() != tick.to_bits() {
+                    diff += 1;
+                }
+            }
+        }
+        assert_eq!((diff, total), (213, 843), "update § 1.1 finding 2");
+        let doc = include_str!("../docs/TEMPO-MAP-DESIGN.md");
+        assert!(doc.contains("**213 of 843**"), "doc states the measured count");
+    }
 }

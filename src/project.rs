@@ -26,7 +26,15 @@ pub const FORMAT: &str = "slooper-project";
 /// to the -inf..=+6 dB MIDI scale (115 = 0 dB, was 127 = 0 dB); v1 files are
 /// migrated on load. v3 (0.6.0) adds non-destructive clip trims
 /// (`cut`/`play_len`, defaulted when absent) and the configured track count.
-pub const VERSION: u32 = 3;
+///
+/// v407 (card t_f9fc30c5, docs/TEMPO-MAP-DESIGN.md § 5): `VERSION` is the
+/// newest format this build can READ (4 = a multi-section tempo map);
+/// [`BASE_VERSION`] is what a single-section project WRITES — byte-identical
+/// to every pre-v407 save. [`Project::file_version`] picks between them.
+pub const VERSION: u32 = 4;
+/// Version stamped on a project whose tempo map has ONE section (today's
+/// format, unchanged).
+pub const BASE_VERSION: u32 = 3;
 
 /// v34 R8: the folder a picker should open at, remembered per picker
 /// ("export", "rack", ...). Stored as pairs so an old file simply has
@@ -78,6 +86,10 @@ pub struct ProjClip {
     /// then the kind default). The palette lives with the painters.
     #[serde(default)]
     pub color: Option<u8>,
+    /// v422: tempo-section behavior (absent = `Time`; `Time` is never
+    /// written, so legacy files re-save byte-identical).
+    #[serde(default, skip_serializing_if = "crate::tempo::Follow::is_time")]
+    pub follow: crate::tempo::Follow,
 }
 
 fn unity_gain() -> f32 {
@@ -158,6 +170,19 @@ pub struct ProjMetro {
     pub sub: u32,
 }
 
+/// v407: the persisted tempo map (`Project.tempo`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjTempo {
+    /// Saved sections; EMPTY = "one section from `metro`" (the object is
+    /// then present only to carry `follow_default`).
+    #[serde(default)]
+    pub sections: Vec<crate::tempo::TempoSection>,
+    /// v422: the project default tempo-follow mode new clips inherit (the
+    /// visible toggle). Absent = `Time`, never written when `Time`.
+    #[serde(default, skip_serializing_if = "crate::tempo::Follow::is_time")]
+    pub follow_default: crate::tempo::Follow,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ProjQuantize {
     /// Quantize grid: evenly-spaced steps per beat (SUBDIVISIONS table).
@@ -176,7 +201,16 @@ pub struct Project {
     pub format: String,
     pub version: u32,
     pub name: String,
+    /// Section 0's tempo — ALWAYS mirrors `tempo`'s first section so a
+    /// reader that ignores `tempo` still sees a coherent single tempo.
     pub metro: ProjMetro,
+    /// v407 (docs/TEMPO-MAP-DESIGN.md § 5): the multi-section tempo map.
+    /// Written ONLY when the map has more than one section (absent = one
+    /// section from `metro` = every pre-v407 file, byte-identical on
+    /// re-save). A multi-section file is stamped version 4 so an older build
+    /// refuses it instead of silently dropping the sections on re-save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo: Option<ProjTempo>,
     pub quantize: ProjQuantize,
     /// v34 R8: last-opened folder per picker, saved with the project.
     #[serde(default)]
@@ -251,6 +285,87 @@ pub struct Project {
 }
 
 impl Project {
+    /// v407: the project's tempo map — the saved sections (repaired, never
+    /// rejected: clamped, sorted, section 0 pinned to bar 0) or, when the
+    /// file carries none, ONE section built from `metro` (today's behavior).
+    pub fn tempo_map(&self) -> crate::tempo::TempoMap {
+        let base = crate::tempo::TempoSection {
+            start_bar: 0,
+            bpm: self.metro.bpm,
+            num: self.metro.num,
+            den: 4,
+            sub: self.metro.sub,
+        }
+        .clamped();
+        match &self.tempo {
+            Some(t) if !t.sections.is_empty() => {
+                crate::tempo::TempoMap::from_sections(t.sections.clone(), base)
+            }
+            _ => crate::tempo::TempoMap::from_sections(vec![base], base),
+        }
+    }
+
+    /// v407: store `map` — `metro` mirrors section 0, `tempo` is written only
+    /// for >1 section, and `version` follows [`Self::file_version`].
+    pub fn set_tempo_map(&mut self, map: &crate::tempo::TempoMap) {
+        let s0 = map.sections()[0];
+        self.metro = ProjMetro {
+            bpm: s0.bpm,
+            num: s0.num,
+            sub: s0.sub,
+        };
+        let follow_default = self.follow_default();
+        self.tempo = Self::pack_tempo(
+            if map.len() > 1 { map.sections().to_vec() } else { Vec::new() },
+            follow_default,
+        );
+        self.version = self.file_version();
+    }
+
+    /// v422: `tempo` is present iff it carries something — a multi-section
+    /// map or a non-default follow mode — so legacy-shaped projects stay
+    /// byte-identical.
+    pub(crate) fn pack_tempo(
+        sections: Vec<crate::tempo::TempoSection>,
+        follow_default: crate::tempo::Follow,
+    ) -> Option<ProjTempo> {
+        (sections.len() > 1 || !follow_default.is_time()).then_some(ProjTempo {
+            sections,
+            follow_default,
+        })
+    }
+
+    /// v422: the project default tempo-follow mode (`Time` when the file
+    /// carries none — every pre-v422 project).
+    pub fn follow_default(&self) -> crate::tempo::Follow {
+        self.tempo.as_ref().map(|t| t.follow_default).unwrap_or_default()
+    }
+
+    /// v422: set the project default tempo-follow mode, keeping the sections.
+    pub fn set_follow_default(&mut self, f: crate::tempo::Follow) {
+        let secs = self.tempo.take().map(|t| t.sections).unwrap_or_default();
+        self.tempo = Self::pack_tempo(secs, f);
+    }
+
+    /// v407: the version a save must stamp — 4 iff the map has more than one
+    /// section (or, v422, any non-default follow mode), else the unchanged [`BASE_VERSION`].
+    pub fn file_version(&self) -> u32 {
+        // v422: a non-default follow mode (project default or any clip) is
+        // new state an older build would silently drop on re-save, so it
+        // stamps 4 too; an all-`Time` single-section project stays 3.
+        let multi = matches!(&self.tempo, Some(t) if t.sections.len() > 1);
+        let follows = !self.follow_default().is_time()
+            || self
+                .tracks
+                .iter()
+                .any(|t| t.lanes.iter().flatten().any(|c| !c.follow.is_time()));
+        if multi || follows {
+            VERSION
+        } else {
+            BASE_VERSION
+        }
+    }
+
     /// Magic + version check (v1 is accepted and migrated by [`load`]).
     fn validate(&self) -> Result<(), String> {
         if self.format != FORMAT {
@@ -306,7 +421,16 @@ pub fn save(path: &Path, pr: &Project) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let s = serde_json::to_string_pretty(pr).map_err(|e| e.to_string())?;
+    // v407: the stamped version always follows the tempo map (a hand-built
+    // `Project` cannot write a v3 file that holds a v4 section list).
+    let s = if pr.version == pr.file_version() || pr.version < BASE_VERSION {
+        serde_json::to_string_pretty(pr)
+    } else {
+        let mut fixed = pr.clone();
+        fixed.version = fixed.file_version();
+        serde_json::to_string_pretty(&fixed)
+    }
+    .map_err(|e| e.to_string())?;
     std::fs::write(path, s).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -377,7 +501,8 @@ mod tests {
             n_tracks: Some(16),
             master_chain: Vec::new(),
             format: FORMAT.into(),
-            version: VERSION,
+            version: BASE_VERSION,
+            tempo: None,
             name: "demo".into(),
             metro: ProjMetro {
                 bpm: 96,
@@ -422,6 +547,7 @@ mod tests {
                         fade_in: 0,
                         fade_out: 0,
                         color: None,
+                        follow: crate::tempo::Follow::Time,
                     }],
                     vec![],
                 ],
@@ -680,10 +806,12 @@ mod tests {
             fade_in: 0,
             fade_out: 0,
             color: Some(7),
+            follow: crate::tempo::Follow::Time,
         };
         let pr = Project {
             format: FORMAT.into(),
-            version: VERSION,
+            version: BASE_VERSION,
+            tempo: None,
             name: "colors".into(),
             master_chain: Vec::new(),
             metro: ProjMetro {
@@ -769,7 +897,8 @@ mod tests {
     fn v62_project_program_roundtrip() {
         let pr = Project {
             format: FORMAT.into(),
-            version: VERSION,
+            version: BASE_VERSION,
+            tempo: None,
             name: "programs".into(),
             master_chain: Vec::new(),
             metro: ProjMetro {
@@ -986,6 +1115,93 @@ mod tests {
             .contains("\"clip_xf\":1"));
     }
 
+    /// v407 (card t_f9fc30c5, docs/TEMPO-MAP-DESIGN.md § 5): a pre-v407 file
+    /// (no `tempo` key, version 3) loads as ONE section built from `metro`,
+    /// and re-saves BYTE-IDENTICAL: no `tempo`, still version 3.
+    #[test]
+    fn v407_legacy_project_loads_as_one_section_and_resaves_identical() {
+        let dir = std::env::temp_dir().join(format!("v407-legacy-{}", std::process::id()));
+        let pth = project_path(&dir, "legacy");
+        let pr = sample();
+        save(&pth, &pr).unwrap();
+        let before = std::fs::read_to_string(&pth).unwrap();
+        assert!(!before.contains("\"tempo\""), "single section writes no tempo key");
+        assert!(before.contains("\"version\": 3"));
+        let back = load(&pth).unwrap();
+        assert!(back.tempo.is_none());
+        let m = back.tempo_map();
+        assert_eq!(m.len(), 1);
+        let s = m.sections()[0];
+        assert_eq!((s.start_bar, s.bpm, s.num, s.den, s.sub), (0, 96, 6, 4, 3));
+        save(&pth, &back).unwrap();
+        assert_eq!(std::fs::read_to_string(&pth).unwrap(), before, "byte-identical re-save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v407: a multi-section map round-trips through the file bytes, stamps
+    /// version 4, `metro` mirrors section 0 — and the version guard of an
+    /// OLDER reader (max 3) refuses it rather than dropping the sections.
+    #[test]
+    fn v407_multi_section_roundtrip_stamps_v4_and_old_reader_refuses() {
+        use crate::tempo::{TempoMap, TempoSection};
+        let mut pr = sample();
+        let mut m = TempoMap::single(120, 4, 3);
+        let i = m.insert(16).unwrap();
+        m.set(i, 90, 6, 8, 2).unwrap();
+        m.insert(32).unwrap();
+        pr.set_tempo_map(&m);
+        assert_eq!(pr.version, 4);
+        assert_eq!((pr.metro.bpm, pr.metro.num, pr.metro.sub), (120, 4, 3), "metro mirrors section 0");
+        let dir = std::env::temp_dir().join(format!("v407-multi-{}", std::process::id()));
+        let pth = project_path(&dir, "multi");
+        // Even a stale hand-stamped version cannot write a v3 multi file.
+        pr.version = BASE_VERSION;
+        save(&pth, &pr).unwrap();
+        let txt = std::fs::read_to_string(&pth).unwrap();
+        assert!(txt.contains("\"version\": 4"), "save re-stamps v4: {txt}");
+        let back = load(&pth).unwrap();
+        assert_eq!(back.version, 4);
+        assert_eq!(back.tempo_map(), m, "map round-trips");
+        assert_eq!(
+            back.tempo_map().sections()[1],
+            TempoSection { start_bar: 16, bpm: 90, num: 6, den: 8, sub: 2 }
+        );
+        // Old reader: the unchanged guard with a ceiling of BASE_VERSION.
+        assert!(back.version > BASE_VERSION, "an old build's `version > VERSION` guard fires");
+        // Collapsing back to one section returns to the legacy shape.
+        let mut one = back.clone();
+        one.set_tempo_map(&TempoMap::single(120, 4, 3));
+        assert!(one.tempo.is_none());
+        assert_eq!(one.version, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v407: an invalid `tempo` object is repaired on read, never rejected
+    /// (unsorted, section 0 off bar 0, out-of-range fields).
+    #[test]
+    fn v407_invalid_tempo_object_repairs() {
+        let pr = sample();
+        let mut v: serde_json::Value = serde_json::to_value(&pr).unwrap();
+        v["version"] = serde_json::json!(4);
+        v["tempo"] = serde_json::json!({"sections": [
+            {"start_bar": 12, "bpm": 5000, "num": 0},
+            {"start_bar": 3, "bpm": 80, "num": 5, "den": 3, "sub": 99}
+        ]});
+        let back: Project = serde_json::from_value(v).unwrap();
+        back.validate().unwrap();
+        let m = back.tempo_map();
+        assert_eq!(m.len(), 2);
+        let s = m.sections();
+        assert_eq!((s[0].start_bar, s[0].bpm, s[0].num, s[0].den, s[0].sub), (0, 80, 5, 4, 16));
+        assert_eq!((s[1].start_bar, s[1].bpm, s[1].num, s[1].den, s[1].sub), (12, 300, 1, 4, 1));
+        // An empty section list falls back to metro.
+        let mut v2: serde_json::Value = serde_json::to_value(&pr).unwrap();
+        v2["tempo"] = serde_json::json!({"sections": []});
+        let b2: Project = serde_json::from_value(v2).unwrap();
+        assert_eq!(b2.tempo_map().len(), 1);
+        assert_eq!(b2.tempo_map().sections()[0].bpm, 96);
+    }
+
     /// v272 (card t_caf1b643, docs/MIXER-ROUTING.md § 13.4): the master
     /// channel's chain is an ADDITIVE key — a pre-v272 file (no
     /// `master_chain`) loads with the EMPTY chain (the bit-exact legacy
@@ -1026,5 +1242,135 @@ mod tests {
             }
             other => panic!("expected a scripted master row, got {other:?}"),
         }
+    }
+
+    /// v422 (card t_fca05c83, docs/TEMPO-MAP-DESIGN.md D7): the default is
+    /// `Time` everywhere (= today's behavior), and a project with no
+    /// non-default state writes NO follow key and stays version 3.
+    #[test]
+    fn v422_follow_default_is_time_and_writes_nothing() {
+        use crate::tempo::Follow;
+        assert_eq!(Follow::default(), Follow::Time);
+        assert_eq!(crate::arrange::Clip::new(0, 0).follow, Follow::Time);
+        let pr = sample();
+        assert_eq!(pr.follow_default(), Follow::Time);
+        let txt = serde_json::to_string_pretty(&pr).unwrap();
+        assert!(!txt.contains("follow"), "all-Time project writes no follow key");
+        assert_eq!(pr.file_version(), BASE_VERSION);
+    }
+
+    /// v422: a pre-v422 file (no `follow` anywhere, version 3) loads with
+    /// every clip `Time` and the project default `Time`, and re-saves
+    /// byte-identical.
+    #[test]
+    fn v422_legacy_project_loads_with_time_defaults() {
+        use crate::tempo::Follow;
+        let dir = std::env::temp_dir().join(format!("v422-legacy-{}", std::process::id()));
+        let pth = project_path(&dir, "legacy");
+        let mut pr = sample();
+        pr.tracks[0].lanes = vec![vec![ProjClip {
+            asset: 0,
+            pos: 10,
+            cut: 0,
+            pre_pad: 0,
+            play_len: None,
+            gain: 1.0,
+            fade_in: 0,
+            fade_out: 0,
+            color: None,
+            follow: Follow::Time,
+        }]];
+        save(&pth, &pr).unwrap();
+        let before = std::fs::read_to_string(&pth).unwrap();
+        assert!(!before.contains("follow") && before.contains("\"version\": 3"));
+        let back = load(&pth).unwrap();
+        assert_eq!(back.follow_default(), Follow::Time);
+        assert_eq!(back.tracks[0].lanes[0][0].follow, Follow::Time);
+        save(&pth, &back).unwrap();
+        assert_eq!(std::fs::read_to_string(&pth).unwrap(), before, "byte-identical re-save");
+        // A hand-written legacy clip object without the key parses to Time.
+        let pc: ProjClip = serde_json::from_str(r#"{"asset":1,"pos":5}"#).unwrap();
+        assert_eq!(pc.follow, Follow::Time);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v422: Rhythm survives a save/load for BOTH the project default and a
+    /// single clip, independently of the section count; the stamped version
+    /// becomes 4 (an older build refuses instead of dropping the mode), the
+    /// sections of a multi-section map are untouched, and flipping back to
+    /// `Time` returns to the byte-identical v3 shape.
+    #[test]
+    fn v422_follow_roundtrip_default_and_clip_stamps_v4() {
+        use crate::tempo::{Follow, TempoMap, TempoSection};
+        let dir = std::env::temp_dir().join(format!("v422-rt-{}", std::process::id()));
+        let pth = project_path(&dir, "rt");
+        let clip = |f| ProjClip {
+            asset: 0,
+            pos: 10,
+            cut: 0,
+            pre_pad: 0,
+            play_len: None,
+            gain: 1.0,
+            fade_in: 0,
+            fade_out: 0,
+            color: None,
+            follow: f,
+        };
+        // (a) project default only, single section.
+        let mut pr = sample();
+        let v3 = serde_json::to_string_pretty(&pr).unwrap();
+        pr.set_follow_default(Follow::Rhythm);
+        assert_eq!(pr.file_version(), VERSION);
+        pr.version = pr.file_version();
+        save(&pth, &pr).unwrap();
+        let back = load(&pth).unwrap();
+        assert_eq!(back.follow_default(), Follow::Rhythm);
+        assert_eq!(back.version, VERSION);
+        assert_eq!(back.tempo_map().len(), 1, "no sections invented");
+        assert_eq!(back.tempo_map().sections()[0].bpm, 96, "section 0 still from metro");
+        // (b) back to Time: the exact legacy bytes.
+        let mut pr_b = back.clone();
+        pr_b.set_follow_default(Follow::Time);
+        pr_b.version = pr_b.file_version();
+        assert!(pr_b.tempo.is_none());
+        assert_eq!(serde_json::to_string_pretty(&pr_b).unwrap(), v3);
+        // (c) one Rhythm clip, default Time.
+        let mut pc = sample();
+        pc.tracks[0].lanes = vec![vec![clip(Follow::Time), clip(Follow::Rhythm)]];
+        assert_eq!(pc.file_version(), VERSION);
+        pc.version = pc.file_version();
+        save(&pth, &pc).unwrap();
+        let back = load(&pth).unwrap();
+        assert_eq!(back.tracks[0].lanes[0][0].follow, Follow::Time);
+        assert_eq!(back.tracks[0].lanes[0][1].follow, Follow::Rhythm);
+        assert_eq!(back.follow_default(), Follow::Time);
+        // (d) multi-section map + Rhythm default keep each other intact.
+        let mut pm = sample();
+        let mut m = TempoMap::single(96, 6, 3);
+        m.insert(8).unwrap();
+        pm.set_tempo_map(&m);
+        pm.set_follow_default(Follow::Rhythm);
+        save(&pth, &pm).unwrap();
+        let back = load(&pth).unwrap();
+        assert_eq!(back.follow_default(), Follow::Rhythm);
+        assert_eq!(back.tempo_map(), m);
+        // set_tempo_map back to one section keeps the follow default.
+        let mut p1 = back.clone();
+        let s0 = TempoSection { start_bar: 0, bpm: 90, num: 4, den: 4, sub: 1 };
+        p1.set_tempo_map(&TempoMap::from_sections(vec![s0], s0));
+        assert_eq!(p1.follow_default(), Follow::Rhythm);
+        assert_eq!(p1.version, VERSION);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v422: wire names are lowercase ("time"/"rhythm"), and a `tempo`
+    /// object carrying only `follow_default` (no sections) parses.
+    #[test]
+    fn v422_follow_wire_names() {
+        use crate::tempo::Follow;
+        assert_eq!(serde_json::to_string(&Follow::Rhythm).unwrap(), "\"rhythm\"");
+        assert_eq!(serde_json::from_str::<Follow>("\"time\"").unwrap(), Follow::Time);
+        let t: ProjTempo = serde_json::from_str(r#"{"follow_default":"rhythm"}"#).unwrap();
+        assert!(t.sections.is_empty() && t.follow_default == Follow::Rhythm);
     }
 }

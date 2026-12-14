@@ -46,3 +46,16 @@ this host's DPF (Nekobi) and bespoke-wrapper (js80p) plugins.
   `validate_midi_event` for LegacyMidiCcOut input policy first; if
   upstream fixed it properly, upstream the raw-always law as a feature
   request instead of patching.
+
+## v401 patch (card t_8497ae2e) — per-note tuning voices in the RT runner
+
+Patched file: `src/realtime.rs` (search `SLOOPER PATCH (v401)`).
+Upstream's `RtControl` carries only `MidiEvent` (note id -1), so the per-voice
+`Plugin::note_on_at` + `send_note_expression_at(Tuning)` pair that the crate
+already implements was unreachable from the lock-free runner. New commands:
+`RtControl::note_on_tuned_at(ch, note, vel, slot, tuning, offset)` (starts a voice and
+queues a `kTuningTypeID` expression at the SAME offset; the runner remembers the minted
+`NoteId` under the caller's `slot` < `TUNED_SLOTS`), `note_off_tuned_at(slot, offset)`,
+`note_off_all_tuned()`. Pins: `v401_rt_*` in src/vsthost.rs (fixture
+tests/fixtures/v401). On rebase to a newer upstream, check whether it grew an
+id-bearing RT note API first.

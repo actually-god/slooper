@@ -60,6 +60,33 @@ pub struct GraphNode {
     pub version: Option<String>,
     /// Registry only ("jack" | "wasapi").
     pub backend: Option<String>,
+    /// v430 (ROUTE-ALL-1, additive): EVERY port this client owns, in the
+    /// server's enumeration order — hardware playback/capture, MIDI
+    /// bridges, app clients. Empty for an edge-only external the reader
+    /// did not enumerate. The window draws the port columns from this.
+    pub ports: Vec<NodePort>,
+}
+
+/// v430: what a port carries. `Other` = a server port type that is
+/// neither audio nor MIDI (e.g. a PipeWire-JACK video port) — shown, never
+/// mislabeled as audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortKind {
+    Audio,
+    Midi,
+    Other,
+}
+
+/// v430: one enumerated port of a node (additive — [`GraphPort`] stays the
+/// edge-endpoint shape). `short` is the SAME label an edge endpoint uses
+/// for this port, so the UI can join them by (node, short).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodePort {
+    pub short: String,
+    pub is_output: bool,
+    pub kind: PortKind,
+    /// `PortFlags::IS_PHYSICAL` — a hardware system port.
+    pub physical: bool,
 }
 
 /// One port endpoint of an edge: a node index + the port's SHORT name
@@ -107,6 +134,10 @@ pub struct ObsPort {
     pub is_output: bool,
     /// Port type is midi.
     pub midi: bool,
+    /// v430: `IS_PHYSICAL` (hardware system port).
+    pub physical: bool,
+    /// v430: neither audio nor midi (video etc.) — see [`PortKind::Other`].
+    pub other_type: bool,
     /// Remote endpoint FULL names ("client:port"), from
     /// `Port::get_connections`.
     pub conns: Vec<String>,
@@ -134,6 +165,11 @@ pub struct ObsGraph {
     pub self_client: String,
     /// Self + verified siblings, in ANY order (the builder sorts).
     pub clients: Vec<ObsClient>,
+    /// v430 (ROUTE-ALL-1): every OTHER client on the server with its full
+    /// port list (hardware, MIDI bridges, apps) — enumeration only
+    /// (`conns` stays empty: wires are derived from the slooper side).
+    /// Hidden clients may be present; the builder re-applies Law 6.2.
+    pub others: Vec<ObsClient>,
     pub hidden: Option<HashSet<String>>,
     pub external_pids: HashMap<String, u32>,
     pub taken_at_ms: u64,
@@ -185,6 +221,30 @@ pub fn parse_marker(value: &str) -> Option<(u32, String)> {
 // ── the pure builder (§ 6) ────────────────────────────────────────────────
 
 type EdgeKey = (String, String, String, String);
+
+/// v430: observation port -> model port (one place decides the kind).
+/// Port lists are sorted (inputs first, then name) so enumeration order
+/// never leaks into the snapshot (same determinism law as the nodes).
+fn node_ports(ports: &[ObsPort]) -> Vec<NodePort> {
+    let mut v: Vec<NodePort> = ports.iter().map(node_port).collect();
+    v.sort_by(|a, b| (a.is_output, &a.short).cmp(&(b.is_output, &b.short)));
+    v
+}
+
+fn node_port(p: &ObsPort) -> NodePort {
+    NodePort {
+        short: p.short.clone(),
+        is_output: p.is_output,
+        kind: if p.midi || p.short == MIDI_PORT_SHORT {
+            PortKind::Midi
+        } else if p.other_type {
+            PortKind::Other
+        } else {
+            PortKind::Audio
+        },
+        physical: p.physical,
+    }
+}
 
 /// Laws 8.1/8.2 as ONE pure decision (so the pins prove the cadence
 /// without a server): should the manager read the graph on this idle
@@ -280,6 +340,35 @@ pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
         }
     }
 
+    // v430: which OTHER clients get a node even with no wire. Law 6.2
+    // first (hidden never appears); then the dummy rule — null/dummy
+    // clients (`ports::is_dummy_client`) are noise while a real device
+    // exists, but when they are ALL the host offers, showing them is the
+    // honest picture (mirrors `io_dummy_only`), so the window is never
+    // blank on a fully-disabled host.
+    let other_vis: Vec<&ObsClient> = obs
+        .others
+        .iter()
+        .filter(|c| visible(&c.name) && !slooper_names.contains(c.name.as_str()))
+        .collect();
+    let any_real = other_vis
+        .iter()
+        .any(|c| !crate::ports::is_dummy_client(&c.name));
+    let other_shown: Vec<&ObsClient> = other_vis
+        .iter()
+        .copied()
+        .filter(|c| !any_real || !crate::ports::is_dummy_client(&c.name))
+        .collect();
+    let other_ports = |name: &str| -> Vec<NodePort> {
+        // Searches ALL visible others: a wired-but-dummy client is still
+        // an edge node and keeps its ports.
+        other_vis
+            .iter()
+            .find(|c| c.name == name)
+            .map(|c| node_ports(&c.ports))
+            .unwrap_or_default()
+    };
+
     // Phase 2 — nodes: self/siblings in the normalized order, then
     // externals (name-sorted) discovered from the edge keys.
     let mut nodes: Vec<GraphNode> = Vec::new();
@@ -297,6 +386,7 @@ pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
             kind,
             version: c.version.clone(),
             backend: c.backend.clone(),
+            ports: node_ports(&c.ports),
         });
         for p in &c.ports {
             node_of.insert((c.name.as_str(), p.short.as_str()), idx);
@@ -310,6 +400,11 @@ pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
             }
         }
     }
+    for c in &other_shown {
+        if !externals.iter().any(|e| e == &c.name) {
+            externals.push(c.name.clone());
+        }
+    }
     externals.sort();
     for name in &externals {
         nodes.push(GraphNode {
@@ -318,6 +413,7 @@ pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
             kind: NodeKind::External,
             version: None,
             backend: None,
+            ports: other_ports(name),
         });
     }
     // External endpoint labels: every (external client, short) pair the
@@ -381,6 +477,154 @@ pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
     }
 }
 
+// ── v438 (ROUTE-ALL-W): the Windows endpoint feed ─────────────────────────
+//
+// WASAPI shared mode has no server graph (docs/INTER-INSTANCE.md § 10), so
+// there are no wires to read — but the devices Windows reports ARE a fact
+// the window can show. `wasapi_obs` turns the endpoint/WinMM enumeration
+// (plain strings + channel counts, pure) into the SAME [`ObsGraph`] the JACK
+// reader fills, so `build_snapshot` and the one snapshot transport stay the
+// only path. Wiring is not observable here: the snapshot carries zero edges
+// and the window says so.
+
+/// Node-name prefixes of the four endpoint classes (a render and a capture
+/// endpoint can share one friendly name, node names must stay unique).
+pub const EP_PLAYBACK: &str = "Out: ";
+pub const EP_CAPTURE: &str = "In: ";
+pub const EP_MIDI_IN: &str = "MIDI in: ";
+pub const EP_MIDI_OUT: &str = "MIDI out: ";
+
+/// Port short names of one endpoint: mono -> `["ch1"]`, stereo ->
+/// `["L","R"]` (the labels the AUDIO PORTS list uses), wider -> `ch1..chN`.
+fn endpoint_shorts(ch: u16) -> Vec<String> {
+    match ch {
+        0 | 1 => vec!["ch1".to_string()],
+        2 => vec!["L".to_string(), "R".to_string()],
+        n => (1..=n).map(|i| format!("ch{i}")).collect(),
+    }
+}
+
+/// What one Windows enumeration yields (pure strings; the WinMM/WASAPI
+/// calls that fill it live in `audio/wasapi.rs`).
+#[derive(Debug, Clone, Default)]
+pub struct WinEndpoints {
+    /// `(label, channels)` per ACTIVE render endpoint.
+    pub render: Vec<(String, u16)>,
+    /// `(label, channels)` per ACTIVE capture endpoint.
+    pub capture: Vec<(String, u16)>,
+    /// WinMM MIDI input device labels.
+    pub midi_in: Vec<String>,
+    /// WinMM MIDI output device labels.
+    pub midi_out: Vec<String>,
+}
+
+/// Build one observation from the Windows enumeration. A playback endpoint
+/// is a SINK (its ports are inputs); a capture endpoint / MIDI input device
+/// is a SOURCE (outputs).
+pub fn wasapi_obs(
+    self_client: &str,
+    pid: u32,
+    version: &str,
+    ep: &WinEndpoints,
+    taken_at_ms: u64,
+) -> ObsGraph {
+    let audio = |pfx: &str, label: &str, ch: u16, is_output: bool| ObsClient {
+        name: format!("{pfx}{label}"),
+        pid: None,
+        version: None,
+        backend: None,
+        ports: endpoint_shorts(ch)
+            .into_iter()
+            .map(|short| ObsPort {
+                short,
+                is_output,
+                midi: false,
+                physical: true,
+                other_type: false,
+                conns: Vec::new(),
+            })
+            .collect(),
+    };
+    let midi = |pfx: &str, label: &str, is_output: bool| ObsClient {
+        name: format!("{pfx}{label}"),
+        pid: None,
+        version: None,
+        backend: None,
+        ports: vec![ObsPort {
+            short: "midi".to_string(),
+            is_output,
+            midi: true,
+            physical: true,
+            other_type: false,
+            conns: Vec::new(),
+        }],
+    };
+    let mut others: Vec<ObsClient> = Vec::new();
+    others.extend(ep.render.iter().map(|(l, c)| audio(EP_PLAYBACK, l, *c, false)));
+    others.extend(ep.capture.iter().map(|(l, c)| audio(EP_CAPTURE, l, *c, true)));
+    others.extend(ep.midi_in.iter().map(|l| midi(EP_MIDI_IN, l, true)));
+    others.extend(ep.midi_out.iter().map(|l| midi(EP_MIDI_OUT, l, false)));
+    ObsGraph {
+        self_client: self_client.to_string(),
+        clients: vec![ObsClient {
+            name: self_client.to_string(),
+            pid: Some(pid),
+            version: Some(version.to_string()),
+            backend: Some("wasapi".to_string()),
+            ports: Vec::new(),
+        }],
+        others,
+        hidden: None,
+        external_pids: HashMap::new(),
+        taken_at_ms,
+    }
+}
+
+/// One heading of the Windows device list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceGroup {
+    pub title: &'static str,
+    /// `(display name, detail)` — detail is "2 ch" for audio, "" for MIDI.
+    pub items: Vec<(String, String)>,
+}
+
+/// Group a snapshot's external (device) nodes by what they ARE, from their
+/// ports — never from a name guess: audio sinks, audio sources, MIDI
+/// sources (inputs to slooper), MIDI sinks. Always four groups in a fixed
+/// order, empty ones included, so the window can say "none" per class.
+pub fn device_groups(snap: &GraphSnapshot) -> Vec<DeviceGroup> {
+    let mut g = [
+        DeviceGroup { title: "Playback devices (audio out)", items: Vec::new() },
+        DeviceGroup { title: "Capture devices (audio in)", items: Vec::new() },
+        DeviceGroup { title: "MIDI inputs", items: Vec::new() },
+        DeviceGroup { title: "MIDI outputs", items: Vec::new() },
+    ];
+    for n in snap.nodes.iter().filter(|n| n.kind == NodeKind::External) {
+        let Some(first) = n.ports.first() else {
+            continue;
+        };
+        let idx = match (first.kind, first.is_output) {
+            (PortKind::Audio, false) => 0,
+            (PortKind::Audio, true) => 1,
+            (PortKind::Midi, true) => 2,
+            (PortKind::Midi, false) => 3,
+            (PortKind::Other, _) => continue,
+        };
+        let name = [EP_PLAYBACK, EP_CAPTURE, EP_MIDI_IN, EP_MIDI_OUT]
+            .iter()
+            .find_map(|p| n.client.strip_prefix(p))
+            .unwrap_or(&n.client)
+            .to_string();
+        let detail = if first.kind == PortKind::Audio {
+            format!("{} ch", n.ports.len())
+        } else {
+            String::new()
+        };
+        g[idx].items.push((name, detail));
+    }
+    g.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +634,8 @@ mod tests {
             short: short.to_string(),
             is_output,
             midi,
+            physical: false,
+            other_type: false,
             conns: conns.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -408,6 +654,7 @@ mod tests {
         ObsGraph {
             self_client: self_client.to_string(),
             clients,
+            others: Vec::new(),
             hidden: None,
             external_pids: HashMap::new(),
             taken_at_ms: 1234,
@@ -812,6 +1059,208 @@ mod tests {
             .join("\n")
     }
 
+    fn oport(short: &str, is_output: bool, midi: bool, physical: bool) -> ObsPort {
+        ObsPort {
+            short: short.to_string(),
+            is_output,
+            midi,
+            physical,
+            other_type: false,
+            conns: Vec::new(),
+        }
+    }
+
+    /// v430 (ROUTE-ALL-1) fixture: 1 slooper + 2 hardware cards + 1 app
+    /// client + a MIDI bridge, NONE of them wired to slooper — all appear
+    /// as External nodes with every port, correct direction / kind.
+    fn route_all_fixture() -> ObsGraph {
+        let mut o = obs(
+            "slooper",
+            vec![client(
+                "slooper",
+                Some(7),
+                vec![port("out0", true, false, &[]), port("in0", false, false, &[])],
+            )],
+        );
+        o.others = vec![
+            client(
+                "alsa_output.usb-MOTU_M2.Line",
+                None,
+                vec![
+                    oport("playback_FL", false, false, true),
+                    oport("playback_FR", false, false, true),
+                    oport("monitor_FL", true, false, true),
+                ],
+            ),
+            client(
+                "alsa_input.usb-Scarlett.Mic1",
+                None,
+                vec![oport("capture_FL", true, false, true)],
+            ),
+            client(
+                "Firefox",
+                None,
+                vec![oport("out_0", true, false, false), oport("in_0", false, false, false)],
+            ),
+            client(
+                "Midi-Bridge",
+                None,
+                vec![
+                    oport("M2: MIDI 1 (capture)", true, true, true),
+                    oport("M2: MIDI 1 (playback)", false, true, true),
+                ],
+            ),
+        ];
+        o
+    }
+
+    #[test]
+    fn v430_route_all_every_client_and_port_appears() {
+        let snap = build_snapshot(&route_all_fixture());
+        let names: Vec<(&str, NodeKind)> =
+            snap.nodes.iter().map(|n| (n.client.as_str(), n.kind)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("slooper", NodeKind::Self_),
+                ("Firefox", NodeKind::External),
+                ("Midi-Bridge", NodeKind::External),
+                ("alsa_input.usb-Scarlett.Mic1", NodeKind::External),
+                ("alsa_output.usb-MOTU_M2.Line", NodeKind::External),
+            ],
+            "unwired devices/apps are nodes too, externals name-sorted"
+        );
+        assert!(snap.edges.is_empty(), "display only: no wire invented");
+        let find = |c: &str| snap.nodes.iter().find(|n| n.client == c).unwrap();
+        let line = find("alsa_output.usb-MOTU_M2.Line");
+        assert_eq!(line.ports.len(), 3);
+        let fl = line.ports.iter().find(|p| p.short == "playback_FL").unwrap();
+        assert!(!fl.is_output && fl.kind == PortKind::Audio && fl.physical);
+        let mon = line.ports.iter().find(|p| p.short == "monitor_FL").unwrap();
+        assert!(mon.is_output, "a sink's monitor is an OUTPUT port");
+        let mic = find("alsa_input.usb-Scarlett.Mic1");
+        assert!(mic.ports[0].is_output && mic.ports[0].physical);
+        let app = find("Firefox");
+        assert_eq!(app.ports.len(), 2);
+        assert!(app.ports.iter().all(|p| !p.physical && p.kind == PortKind::Audio));
+        let midi = find("Midi-Bridge");
+        assert!(midi.ports.iter().all(|p| p.kind == PortKind::Midi));
+        assert_eq!(midi.ports.iter().filter(|p| p.is_output).count(), 1);
+        // The slooper node carries its own ports too.
+        assert_eq!(find("slooper").ports.len(), 2);
+        // Video-ish ports are their own kind, never mislabeled audio.
+        let mut o = route_all_fixture();
+        o.others[2].ports[0].other_type = true; // out_0 (Firefox)
+        let s2 = build_snapshot(&o);
+        let ff = s2.nodes.iter().find(|n| n.client == "Firefox").unwrap();
+        let od = ff.ports.iter().find(|p| p.short == "out_0").unwrap();
+        assert_eq!(od.kind, PortKind::Other);
+        assert!(ff.ports.iter().filter(|p| p.kind == PortKind::Audio).count() == 1);
+    }
+
+    #[test]
+    fn v430_route_all_hidden_device_law_6_2_holds() {
+        let mut o = route_all_fixture();
+        // A disabled card's client is in `others` (the reader may pass it)
+        // and ALSO the far end of a slooper wire.
+        o.others.push(client(
+            "alsa_output.pci-Disabled.Hdmi",
+            None,
+            vec![oport("playback_FL", false, false, true)],
+        ));
+        o.clients[0].ports[0]
+            .conns
+            .push("alsa_output.pci-Disabled.Hdmi:playback_FL".into());
+        o.hidden = Some(["alsa_output.pci-Disabled.Hdmi".to_string()].into());
+        let snap = build_snapshot(&o);
+        assert!(
+            snap.nodes.iter().all(|n| !n.client.contains("Disabled")),
+            "hidden client never appears as a node"
+        );
+        assert!(snap.edges.is_empty(), "nor as a wire end");
+        // Cannot-determine (None) shows everything.
+        o.hidden = None;
+        let all = build_snapshot(&o);
+        assert!(all.nodes.iter().any(|n| n.client.contains("Disabled")));
+        assert_eq!(all.edges.len(), 1);
+    }
+
+    #[test]
+    fn v430_route_all_dummy_clients_only_when_nothing_real() {
+        // Real hardware present -> the null sink is noise and stays out.
+        let mut o = route_all_fixture();
+        o.others.push(client(
+            "auto_null",
+            None,
+            vec![oport("playback_FL", false, false, false)],
+        ));
+        let snap = build_snapshot(&o);
+        assert!(snap.nodes.iter().all(|n| n.client != "auto_null"));
+        // Fully-disabled host: the dummy is ALL there is -> shown.
+        let mut o2 = obs("slooper", vec![client("slooper", Some(7), vec![])]);
+        o2.others = vec![client(
+            "auto_null",
+            None,
+            vec![oport("playback_FL", false, false, false)],
+        )];
+        let s2 = build_snapshot(&o2);
+        assert_eq!(s2.nodes.len(), 2);
+        assert_eq!(s2.nodes[1].client, "auto_null");
+        // A dummy that IS wired to slooper stays (edge endpoint rule).
+        let mut o3 = route_all_fixture();
+        o3.others.push(client(
+            "auto_null",
+            None,
+            vec![oport("playback_FL", false, false, false)],
+        ));
+        o3.clients[0].ports[0].conns.push("auto_null:playback_FL".into());
+        let s3 = build_snapshot(&o3);
+        let n = s3.nodes.iter().find(|n| n.client == "auto_null").unwrap();
+        assert_eq!(n.ports.len(), 1, "wired dummy keeps its enumerated ports");
+        assert_eq!(s3.edges.len(), 1);
+    }
+
+    #[test]
+    fn v430_route_all_wired_external_gets_ports_and_no_dup_node() {
+        let mut o = route_all_fixture();
+        o.clients[0].ports[0].conns.push("Firefox:in_0".into());
+        let snap = build_snapshot(&o);
+        assert_eq!(
+            snap.nodes.iter().filter(|n| n.client == "Firefox").count(),
+            1,
+            "an enumerated client that is ALSO an edge endpoint is ONE node"
+        );
+        let ff = snap.nodes.iter().position(|n| n.client == "Firefox").unwrap();
+        assert_eq!(snap.nodes[ff].ports.len(), 2);
+        assert_eq!(snap.edges.len(), 1);
+        assert_eq!(snap.edges[0].dst.node, ff);
+        // A slooper client also listed in `others` is never duplicated.
+        let mut o2 = route_all_fixture();
+        o2.clients
+            .push(client("slooper-2", Some(8), vec![port("out0", true, false, &[])]));
+        o2.others
+            .push(client("slooper-2", None, vec![oport("out0", true, false, false)]));
+        let s2 = build_snapshot(&o2);
+        assert_eq!(s2.nodes.iter().filter(|n| n.client == "slooper-2").count(), 1);
+        assert_eq!(
+            s2.nodes.iter().find(|n| n.client == "slooper-2").unwrap().kind,
+            NodeKind::Sibling
+        );
+    }
+
+    /// v430: the Linux reader fills `others` from the server-wide port
+    /// enumeration (unique call site; needles concat-split).
+    #[test]
+    fn v430_route_all_reader_fills_others() {
+        let jack = active(include_str!("audio/jack.rs"));
+        assert_eq!(
+            jack.matches(concat!("others.push(observe_", "client(")).count(),
+            1,
+            "the reader enumerates non-slooper clients through observe_client"
+        );
+        assert!(jack.contains(concat!("PortFlags::IS_", "PHYSICAL")));
+    }
+
     /// R11 / Law 8.4: the graph reader is MANAGER-THREAD ONLY. Its entry
     /// points are called from exactly the idle tick and never from the
     /// RT process callback (`impl ProcessHandler for JackProc`), the
@@ -926,5 +1375,80 @@ mod tests {
             !j.contains(concat!("slooper.app/", "ns#instance")),
             "the marker key is never a literal copy in the transport"
         );
+    }
+
+    // ---------------- v438 (ROUTE-ALL-W) ----------------
+
+    fn v438_endpoints() -> WinEndpoints {
+        WinEndpoints {
+            render: vec![("Speakers (Realtek)".into(), 2), ("Headset (X)".into(), 1)],
+            capture: vec![("Headset (X)".into(), 1), ("Mic Array".into(), 4)],
+            midi_in: vec!["KeyLab".into(), "KeyLab [2]".into()],
+            midi_out: vec!["Microsoft GS Wavetable Synth".into()],
+        }
+    }
+
+    fn v438_fixture() -> GraphSnapshot {
+        build_snapshot(&wasapi_obs("slooper", 42, "0.1", &v438_endpoints(), 9))
+    }
+
+    /// Endpoint -> node mapping, exact: every endpoint is ONE node with the
+    /// right direction/kind/ports, same-named render+capture endpoints stay
+    /// two nodes, no wire is ever fabricated, and self leads.
+    #[test]
+    fn v438_route_all_windows_endpoints_map_to_nodes() {
+        let s = v438_fixture();
+        assert_eq!(s.nodes[0].kind, NodeKind::Self_);
+        assert_eq!(s.nodes[0].backend.as_deref(), Some("wasapi"));
+        assert!(s.edges.is_empty(), "WASAPI exposes no wires - never fabricate one");
+        let names: Vec<&str> = s.nodes[1..].iter().map(|n| n.client.as_str()).collect();
+        assert_eq!(names.len(), 7, "{names:?}");
+        for want in [
+            "Out: Speakers (Realtek)",
+            "Out: Headset (X)",
+            "In: Headset (X)",
+            "In: Mic Array",
+            "MIDI in: KeyLab",
+            "MIDI in: KeyLab [2]",
+            "MIDI out: Microsoft GS Wavetable Synth",
+        ] {
+            assert!(names.contains(&want), "missing {want}: {names:?}");
+        }
+        let get = |n: &str| s.nodes.iter().find(|x| x.client == n).unwrap();
+        let sp = get("Out: Speakers (Realtek)");
+        assert_eq!(sp.kind, NodeKind::External);
+        let shorts: Vec<_> = sp.ports.iter().map(|p| (p.short.as_str(), p.is_output, p.kind)).collect();
+        assert_eq!(shorts, vec![("L", false, PortKind::Audio), ("R", false, PortKind::Audio)]);
+        assert_eq!(get("In: Headset (X)").ports.len(), 1);
+        assert!(get("In: Headset (X)").ports[0].is_output, "a capture endpoint is a SOURCE");
+        let mic: Vec<_> = get("In: Mic Array").ports.iter().map(|p| p.short.as_str()).collect();
+        assert_eq!(mic, ["ch1", "ch2", "ch3", "ch4"]);
+        let k = get("MIDI in: KeyLab");
+        assert_eq!((k.ports[0].kind, k.ports[0].is_output), (PortKind::Midi, true));
+        let o = get("MIDI out: Microsoft GS Wavetable Synth");
+        assert_eq!((o.ports[0].kind, o.ports[0].is_output), (PortKind::Midi, false));
+    }
+
+    /// Grouping reads the PORTS (never the name) and keeps four fixed
+    /// groups; an empty enumeration yields four empty groups and just self.
+    #[test]
+    fn v438_route_all_windows_device_groups_and_empty() {
+        let g = device_groups(&v438_fixture());
+        assert_eq!(g.len(), 4);
+        let names = |i: usize| g[i].items.iter().map(|x| x.0.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(0), ["Headset (X)", "Speakers (Realtek)"]);
+        assert_eq!(g[0].items[1].1, "2 ch");
+        assert_eq!(names(1), ["Headset (X)", "Mic Array"]);
+        assert_eq!(g[1].items[1].1, "4 ch");
+        assert_eq!(names(2), ["KeyLab", "KeyLab [2]"]);
+        assert_eq!(g[2].items[0].1, "");
+        assert_eq!(names(3), ["Microsoft GS Wavetable Synth"]);
+        let empty = build_snapshot(&wasapi_obs("slooper", 1, "0", &WinEndpoints::default(), 1));
+        assert_eq!(empty.nodes.len(), 1, "only self when Windows reports nothing");
+        assert!(device_groups(&empty).iter().all(|g| g.items.is_empty()));
+        // grouping is by ports: a foreign-named external still lands in a group
+        let mut s = v438_fixture();
+        s.nodes[1].client = "weird".into();
+        assert!(device_groups(&s).iter().flat_map(|g| g.items.iter()).any(|i| i.0 == "weird"));
     }
 }

@@ -1393,6 +1393,18 @@ pub struct Engine {
     /// hold `None`); pushed together with the project by the GUI.
     midi: std::sync::Mutex<Arc<Vec<Option<Arc<crate::midipat::Pattern>>>>>,
     midi_gen: AtomicU64,
+    /// v420 (tm-engine-timeline): the published compiled tempo map. `None`
+    /// (or one section) = legacy single-tempo maths everywhere; the RT
+    /// snapshots it on a gen change with `try_lock` (the `midi` precedent).
+    tempo: std::sync::Mutex<Option<Arc<crate::tempo::CompiledMap>>>,
+    tempo_gen: AtomicU64,
+    /// v431 (tm-toggle-audio): the project as the GUI pushed it, BEFORE the
+    /// PRESERVE RHYTHM warp is derived. `set_project` and `set_tempo_map`
+    /// both re-derive from this, so a map edit re-warps without a GUI push.
+    src_proj: std::sync::Mutex<Option<SrcProject>>,
+    /// v431: small FIFO of baked warps (keyed by the source Arc identity +
+    /// window + segments), so a clip drag inside one section never re-bakes.
+    bake_cache: std::sync::Mutex<Vec<BakeEntry>>,
     /// v0.11 R5: automation asset table (parallel to `assets`) + gen.
     auto: std::sync::Mutex<Arc<Vec<Option<Arc<crate::automation::Automation>>>>>,
     auto_gen: AtomicU64,
@@ -1431,6 +1443,14 @@ pub struct Engine {
     // ---- metronome ---------------------------------------------------------
     /// Metronome: 0 = off, 1 = on; tempo (BPM); clicks per beat; beats per
     /// measure (time-signature numerator, default 4).
+    /// v439 (count-in): bars of lead-in requested for the NEXT transport
+    /// start (0 = none). Written by the GUI's recorder-arm seam
+    /// (`request_count_in`), consumed (swapped to 0) by the RT on the
+    /// transport's rising edge.
+    count_in_req: AtomicU32,
+    /// v439: lead-in samples still to play (0 = not counting in). RT-written
+    /// every block; the GUI reads it to gate MIDI/automation capture.
+    count_in_left: AtomicU64,
     metro_on: AtomicU8,
     metro_bpm: AtomicU32,
     metro_sub: AtomicU32,
@@ -1621,6 +1641,10 @@ impl Engine {
             clip_xf_gen: AtomicU64::new(0),
             midi: std::sync::Mutex::new(Arc::new(Vec::new())),
             midi_gen: AtomicU64::new(0),
+            tempo: std::sync::Mutex::new(None),
+            tempo_gen: AtomicU64::new(0),
+            src_proj: std::sync::Mutex::new(None),
+            bake_cache: std::sync::Mutex::new(Vec::new()),
             auto: std::sync::Mutex::new(Arc::new(Vec::new())),
             auto_gen: AtomicU64::new(0),
             auto_miss: Arc::new(AtomicBool::new(false)),
@@ -1631,6 +1655,8 @@ impl Engine {
             vst_refreshed: AtomicU64::new(0),
             vst_held: std::sync::Mutex::new(Vec::new()),
             sample_rate: AtomicU32::new(0),
+            count_in_req: AtomicU32::new(0),
+            count_in_left: AtomicU64::new(0),
             metro_on: AtomicU8::new(0),
             metro_bpm: AtomicU32::new(120),
             metro_sub: AtomicU32::new(1),
@@ -1930,7 +1956,48 @@ impl Engine {
     }
 
     pub fn set_transport(&self, on: bool) {
+        // v439: a stop drops a never-consumed lead-in request (no RT ran
+        // between arm and stop - a stale request must not gate MIDI capture).
+        if !on {
+            self.count_in_req.store(0, Ordering::Relaxed);
+        }
         self.transport_on.store(on as u8, Ordering::Relaxed);
+    }
+
+    /// v439: ask for `bars` bars of metronome lead-in on the NEXT transport
+    /// start (only {1,2,4} count; 0 / anything else = none). The RT consumes
+    /// the request on the transport's rising edge: the playhead and every
+    /// recorder hold for the lead-in, then the take begins on the exact
+    /// downbeat sample. Call BEFORE the transport flag goes on — the fence
+    /// pairs with the RT's (see `Proc::cin_begin`) so an RT that saw the
+    /// transport on also sees this request.
+    pub fn request_count_in(&self, bars: u32) {
+        self.count_in_req
+            .store(crate::config::sanitize_count_in(bars), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// v439: the pending (not yet consumed) lead-in request, in bars.
+    pub fn count_in_request(&self) -> u32 {
+        self.count_in_req.load(Ordering::Relaxed)
+    }
+
+    /// v439: lead-in samples still to play (0 = not counting in).
+    pub fn count_in_remaining(&self) -> u64 {
+        self.count_in_left.load(Ordering::Relaxed)
+    }
+
+    /// v439: true while the count-in lead-in is playing — the playhead is
+    /// held and no recorder captures; GUI-side MIDI/automation capture must
+    /// wait for the downbeat too.
+    pub fn counting_in(&self) -> bool {
+        self.count_in_remaining() != 0 || self.count_in_request() != 0
+    }
+
+    /// v439 test seam (NULL_AUDIO never runs the RT): publish a lead-in
+    /// remainder exactly the way the RT does.
+    pub fn publish_count_in_left(&self, samples: u64) {
+        self.count_in_left.store(samples, Ordering::Relaxed);
     }
 
     /// v37 R5: mirror of "some recorder is armed" (UI publishes whenever
@@ -2444,6 +2511,15 @@ impl Engine {
     /// Replace the engine's project snapshot (any thread; RT refreshes when
     /// either generation moves).
     pub fn set_project(&self, assets: Arc<AssetTable>, arr: Arc<Arrangement>, len: u64) {
+        *self.src_proj.lock().unwrap() = Some((assets.clone(), arr.clone(), len));
+        self.publish_project(assets, arr, len);
+    }
+
+    /// v431: derive the PRESERVE RHYTHM warp (identity when no clip needs
+    /// one - the same Arcs come back, so the default path is byte-for-byte
+    /// today's) and publish the result.
+    fn publish_project(&self, assets: Arc<AssetTable>, arr: Arc<Arrangement>, len: u64) {
+        let (assets, arr, len) = self.derive_rhythm(assets, arr, len);
         // v229 (OPT-R2): the clip-xf pair table is derived HERE (manager
         // thread — this runs from `manager_loop`, never in the RT
         // callback): the O(clips²) sweep + Vecs stay off the RT thread
@@ -2520,6 +2596,129 @@ impl Engine {
     }
     pub fn midi(&self) -> Arc<Vec<Option<Arc<crate::midipat::Pattern>>>> {
         self.midi.lock().unwrap().clone()
+    }
+    /// v420: publish the compiled tempo map (compile it for THIS engine's
+    /// sample rate; a rate mismatch degrades to the legacy maths). GUI-rate
+    /// only. `None` clears it.
+    pub fn set_tempo_map(&self, map: Option<Arc<crate::tempo::CompiledMap>>) {
+        *self.tempo.lock().unwrap() = map;
+        self.tempo_gen.fetch_add(1, Ordering::Relaxed);
+        // v431: a map edit re-warps every PRESERVE RHYTHM audio clip.
+        let src = self.src_proj.lock().unwrap().clone();
+        if let Some((a, r, l)) = src {
+            if r.tracks
+                .iter()
+                .flat_map(|t| t.lanes.iter())
+                .flat_map(|l| l.clips.iter())
+                .any(|c| !c.follow.is_time())
+            {
+                self.publish_project(a, r, l);
+            }
+        }
+    }
+
+    /// v431 (tm-toggle-audio, docs/TEMPO-MAP-DESIGN.md 6.2/7): bake
+    /// every `Follow::Rhythm` AUDIO clip that crosses a differently-tempo'd
+    /// section into a time-stretched buffer appended to the asset table and
+    /// re-point the clip at it. Native tempo = the tempo of the section the
+    /// clip's audio STARTS in (the design's `native_bpm: None` law), so a
+    /// clip plays 1:1 where it starts and warps only after it crosses a
+    /// boundary. No map / one section / no Rhythm clip / nothing crossing =
+    /// the input Arcs come straight back. Runs off the RT thread (manager
+    /// or GUI thread); the engine plays an ordinary buffer.
+    fn derive_rhythm(
+        &self,
+        assets: Arc<AssetTable>,
+        arr: Arc<Arrangement>,
+        len: u64,
+    ) -> (Arc<AssetTable>, Arc<Arrangement>, u64) {
+        let sr = self.sample_rate();
+        let Some(map) = self
+            .tempo_map()
+            .filter(|m| m.len() > 1 && sr > 0 && m.sample_rate() == sr)
+        else {
+            return (assets, arr, len);
+        };
+        let mut new_arr: Option<Arrangement> = None;
+        let mut table: Vec<Arc<[f32]>> = Vec::new();
+        for (t, track) in arr.tracks.iter().enumerate() {
+            for (l, lane) in track.lanes.iter().enumerate() {
+                for (c, cl) in lane.clips.iter().enumerate() {
+                    if cl.follow.is_time() {
+                        continue;
+                    }
+                    let Some(data) = assets.get(cl.asset as usize).filter(|d| !d.is_empty()) else {
+                        continue;
+                    };
+                    let alen = data.len() as u64;
+                    let avail = cl.avail(alen);
+                    let src_len = avail.min(cl.play_len.unwrap_or(avail));
+                    if src_len == 0 {
+                        continue;
+                    }
+                    let start = cl.data_start();
+                    let segs = map.warp_segments(start, src_len, map.bpm_at(start));
+                    if segs.iter().all(|s| s.is_identity()) {
+                        continue;
+                    }
+                    let out_len: u64 = segs.iter().map(|s| s.out_len).sum();
+                    let baked = self.bake_warp(data, cl.cut, src_len, &segs);
+                    if table.is_empty() {
+                        table = assets.as_ref().clone();
+                    }
+                    let id = table.len() as u32;
+                    table.push(baked);
+                    let a2 = new_arr.get_or_insert_with(|| (*arr).clone());
+                    let c2 = &mut a2.tracks[t].lanes[l].clips[c];
+                    c2.asset = id;
+                    c2.cut = 0;
+                    c2.play_len = cl.play_len.map(|p| p - src_len + out_len);
+                }
+            }
+        }
+        let Some(a2) = new_arr else {
+            return (assets, arr, len);
+        };
+        let tbl = Arc::new(table);
+        let end = a2.max_end(&|id| tbl.get(id as usize).map(|d| d.len() as u64).unwrap_or(0));
+        (tbl, Arc::new(a2), len.max(end))
+    }
+
+    /// v431: bake (or fetch) the warp of `data[cut..cut+src_len]`.
+    fn bake_warp(
+        &self,
+        data: &Arc<[f32]>,
+        cut: u64,
+        src_len: u64,
+        segs: &[crate::tempo::WarpSeg],
+    ) -> Arc<[f32]> {
+        let mut cache = self.bake_cache.lock().unwrap();
+        if let Some(e) = cache.iter().find(|e| {
+            Arc::ptr_eq(&e.src, data) && e.cut == cut && e.src_len == src_len && e.segs == segs
+        }) {
+            return e.out.clone();
+        }
+        let pairs: Vec<(u64, u64)> = segs.iter().map(|s| (s.in_len, s.out_len)).collect();
+        let a = (cut as usize).min(data.len());
+        let b = (a + src_len as usize).min(data.len());
+        let out: Arc<[f32]> = Arc::from(crate::sample_edit::warp(&data[a..b], &pairs));
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push(BakeEntry {
+            src: data.clone(),
+            cut,
+            src_len,
+            segs: segs.to_vec(),
+            out: out.clone(),
+        });
+        out
+    }
+    pub fn tempo_map(&self) -> Option<Arc<crate::tempo::CompiledMap>> {
+        self.tempo.lock().unwrap().clone()
+    }
+    pub fn tempo_gen(&self) -> u64 {
+        self.tempo_gen.load(Ordering::Relaxed)
     }
     pub fn midi_gen(&self) -> u64 {
         self.midi_gen.load(Ordering::Relaxed)
@@ -2883,6 +3082,8 @@ impl Engine {
             return None;
         }
         let sr = self.sample_rate().max(1);
+        let tmap = self.tempo_map();
+        let tc = crate::tempo::TickCtx::new(tmap.as_deref(), sr);
         let chains = self.fx.lock().unwrap().clone();
         let mut out = vec![0.0f32; len.max(1)];
         let mut any = false;
@@ -2994,7 +3195,7 @@ impl Engine {
                         let mut lev: Vec<(u64, u8, u8, u8, u8)> = Vec::new();
                         for cl in &lane.clips {
                             if let Some(Some(pat)) = midi.get(cl.asset as usize) {
-                                stage_midi_events(pat, cl, sr, &mut lev);
+                                stage_midi_events(pat, cl, sr, tc, &mut lev);
                             }
                         }
                         if lev.is_empty() {
@@ -3011,7 +3212,7 @@ impl Engine {
                     for lane in &arr.tracks[t].lanes {
                         for cl in &lane.clips {
                             if let Some(Some(pat)) = midi.get(cl.asset as usize) {
-                                stage_midi_events(pat, cl, sr, &mut ev);
+                                stage_midi_events(pat, cl, sr, tc, &mut ev);
                             }
                         }
                     }
@@ -3404,6 +3605,8 @@ impl Engine {
         let assets = self.assets();
         let midi = self.midi();
         let sr = self.sample_rate().max(1);
+        let tmap = self.tempo_map();
+        let tc = crate::tempo::TickCtx::new(tmap.as_deref(), sr);
         let clips: Vec<(usize, u32, crate::arrange::Clip)> = items
             .iter()
             .filter_map(|(t, k, c)| {
@@ -3420,7 +3623,7 @@ impl Engine {
             .collect();
         let alen = |c: &crate::arrange::Clip| -> u64 {
             match midi.get(c.asset as usize) {
-                Some(Some(pat)) => pat.len_samples(sr),
+                Some(Some(pat)) => tc.alen(pat, c, sr),
                 _ => assets
                     .get(c.asset as usize)
                     .map(|d| d.len() as u64)
@@ -3459,7 +3662,7 @@ impl Engine {
             for (_, cl) in &tclips {
                 if let Some(Some(pat)) = midi.get(cl.asset as usize) {
                     has_midi = true;
-                    stage_midi_events(pat, cl, sr, &mut ev);
+                    stage_midi_events(pat, cl, sr, tc, &mut ev);
                 }
             }
             if has_midi {
@@ -3685,6 +3888,33 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &EvtTx
             preview,
             device: None,
         });
+    }
+}
+
+/// v439: an offset VIEW of a block's buffers - the post-downbeat sub-block
+/// of a count-in boundary block reads/writes the same slot buffers `off`
+/// frames in, so the take starts on the exact downbeat sample.
+struct CinIo<'a> {
+    io: &'a dyn crate::backend::BlockIo,
+    off: usize,
+}
+
+impl crate::backend::BlockIo for CinIo<'_> {
+    fn in_buf(&self, slot: usize) -> *const f32 {
+        let p = self.io.in_buf(slot);
+        if p.is_null() {
+            p
+        } else {
+            unsafe { p.add(self.off) }
+        }
+    }
+    fn out_buf(&self, slot: usize) -> *mut f32 {
+        let p = self.io.out_buf(slot);
+        if p.is_null() {
+            p
+        } else {
+            unsafe { p.add(self.off) }
+        }
     }
 }
 
@@ -4154,6 +4384,10 @@ pub fn spawn_synth_copy(h: &SynthHandle, sr: u32) -> Option<Arc<SynthHandle>> {
 /// (per-clip passes are fed the clip's own start, whole-project renders 0).
 /// Scripts self-advance between pushes, so one push covers the whole pass.
 fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
+    if let Some(m) = engine.tempo_map().filter(|m| m.len() > 1 && m.sample_rate() == sr) {
+        let (mb, bq, pq) = m.sync_at(pos0.max(0) as u64);
+        return crate::fx::SyncInfoV1::block_at(pos0, true, mb, bq, sr.max(1) as f64, pq);
+    }
     crate::fx::SyncInfoV1::block(
         pos0,
         true,
@@ -4318,7 +4552,7 @@ fn render_midi_vst(
     let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
     // v164: this offline bounce feeds a plugin too — it gets its OWN EDO
     // residual currency (a bounce never shares state with the live feeds).
-    let mut res = [0.0f32; 16];
+    let mut res = EdoRes::default();
     let mut i = 0usize;
     let mut done = 0usize;
     while done < out.len() {
@@ -4334,7 +4568,7 @@ fn render_midi_vst(
                 // for kind 2 — a bend bounced as a note-on at key=LSB.
                 // v164: stage_edo wraps the mapper (EDO residual + key
                 // remap, byte-identical at the default 12-EDO tuning).
-                stage_edo(&mut evq, off - done, kind, ch, d1, d2, &mut res);
+                stage_edo(&mut evq, off - done, kind, ch, d1, d2, &mut res, e.tune_mode());
             }
             i += 1;
         }
@@ -4348,13 +4582,14 @@ fn stage_midi_events(
     pat: &crate::midipat::Pattern,
     cl: &crate::arrange::Clip,
     sr: u32,
+    tc: crate::tempo::TickCtx,
     ev: &mut Vec<(u64, u8, u8, u8, u8)>,
 ) {
-    let avail = pat.len_samples(sr);
+    let avail = tc.alen(pat, cl, sr);
     let span = cl.span(avail);
     let base = cl.pos.saturating_sub(cl.cut);
     for note in pat.notes.iter() {
-        let s0 = pat.ticks_to_samples(note.start, sr);
+        let s0 = tc.at(pat, cl, note.start, sr);
         if s0 < cl.cut || s0 - cl.cut >= span {
             continue;
         }
@@ -4366,18 +4601,18 @@ fn stage_midi_events(
             continue;
         }
         ev.push((on, 3, note.ch, note.note, vel));
-        let len_s = pat.ticks_to_samples(note.len, sr).max(1);
+        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
         ev.push((on + len_s, 0, note.ch, note.note, 0));
     }
     for m in pat.ccs.iter() {
-        let s = pat.ticks_to_samples(m.at, sr);
+        let s = tc.at(pat, cl, m.at, sr);
         if s < cl.cut || s - cl.cut >= span {
             continue;
         }
         ev.push((base + s, 1, m.ch, m.num, m.val));
     }
     for m in pat.press.iter() {
-        let s = pat.ticks_to_samples(m.at, sr);
+        let s = tc.at(pat, cl, m.at, sr);
         if s < cl.cut || s - cl.cut >= span {
             continue;
         }
@@ -4394,7 +4629,7 @@ fn stage_midi_events(
         if crate::midipat::Pattern::in_curve_region(&regs, m.at) {
             continue;
         }
-        let s = pat.ticks_to_samples(m.at, sr);
+        let s = tc.at(pat, cl, m.at, sr);
         if s < cl.cut || s - cl.cut >= span {
             continue;
         }
@@ -4407,12 +4642,12 @@ fn stage_midi_events(
         ));
     }
     if pat.has_note_bends() {
-        materialize_curves(pat, cl, sr, cl.pos, cl.pos + span, |s, ch, lo, hi| {
+        materialize_curves(pat, cl, sr, cl.pos, cl.pos + span, tc, |s, ch, lo, hi| {
             ev.push((s, KIND_CURVE, ch, lo, hi))
         });
     }
     for m in pat.polys.iter() {
-        let s = pat.ticks_to_samples(m.at, sr);
+        let s = tc.at(pat, cl, m.at, sr);
         if s < cl.cut || s - cl.cut >= span {
             continue;
         }
@@ -4518,9 +4753,10 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
     sr: u32,
     w0: u64,
     w1: u64,
+    tc: crate::tempo::TickCtx,
     mut push: F,
 ) {
-    let avail = pat.len_samples(sr);
+    let avail = tc.alen(pat, cl, sr);
     let span = cl.span(avail);
     let base = cl.pos.saturating_sub(cl.cut);
     // v214: notes this pass actually renders (same trim law as below), so
@@ -4532,11 +4768,11 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
         if !nb.active() {
             continue;
         }
-        let s0 = pat.ticks_to_samples(note.start, sr);
+        let s0 = tc.at(pat, cl, note.start, sr);
         if s0 < cl.cut || s0 - cl.cut >= span {
             continue;
         }
-        let len_s = pat.ticks_to_samples(note.len, sr).max(1);
+        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
         owned.push((note.ch, base + s0, base + s0 + len_s));
     }
     for note in pat.notes.iter() {
@@ -4545,12 +4781,12 @@ fn materialize_curves<F: FnMut(u64, u8, u8, u8)>(
         if !nb.active() {
             continue;
         }
-        let s0 = pat.ticks_to_samples(note.start, sr);
+        let s0 = tc.at(pat, cl, note.start, sr);
         if s0 < cl.cut || s0 - cl.cut >= span {
             continue; // same trim law as the note staging above
         }
         let on = base + s0;
-        let len_s = pat.ticks_to_samples(note.len, sr).max(1);
+        let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
         let allow = !curve_owner_at(&owned, note.ch, on + len_s);
         note_curve_events(nb, note.ch, on, len_s, w0, w1, allow, &mut push);
     }
@@ -4766,6 +5002,15 @@ pub(crate) fn midi3_raw(kind: u8, ch: u8, d1: u8, d2: u8) -> [u8; 3] {
         // roll writers always mask d2 to 7 bits, so bit 7 can only ever
         // originate here. THIS arm is the sole 0xE0 curve constructor
         // (v150 byte-map doctrine); `curve_wire` wraps it.
+        // v400 (card t_fa75827a): per-note TUNING carrier for hosted
+        // plugins that take an exact per-note pitch (CLAP note-expression
+        // TUNING). Status 0xF5 (an undefined system-common byte: no host
+        // path, VST or CLAP, ever receives it from any other writer);
+        // d1/d2 = the 14-bit offset-binary `tune_raw` value (lsb, msb).
+        // `claphost::fill_events` turns it into a NOTE_EXPRESSION event
+        // for the note-on queued right behind it. Only `stage_edo`
+        // constructs it, only for entries reporting `per_note_tuning`.
+        8 => [0xF5, d1 & 0x7F, d2 & 0x7F],
         7 => {
             let q = (curve_st(d1, d2) * 250.0).round().clamp(-8191.0, 8191.0) as i16;
             let raw = (q + 8192) as u16;
@@ -4773,6 +5018,203 @@ pub(crate) fn midi3_raw(kind: u8, ch: u8, d1: u8, d2: u8) -> [u8; 3] {
         }
         _ => [0x90 | ch & 0x0F, d1 & 0x7F, d2.clamp(1, 127)],
     }
+}
+
+/// v400: 14-bit offset-binary encoding of a per-note tuning offset in
+/// SEMITONES for the [`midi3_raw`] kind-8 carrier (8192 = 0 st, +-1 st
+/// full scale: 0.0122 cent per step, far finer than the +-0.5 st
+/// residual the EDO pass ever needs). RT-safe.
+#[inline]
+pub(crate) fn tune_raw(st: f32) -> u16 {
+    (8192.0 + st * 8192.0).round().clamp(0.0, 16383.0) as u16
+}
+
+/// Decode [`tune_raw`] (callers pass the carrier's d1 = lsb, d2 = msb).
+#[inline]
+pub(crate) fn tune_st(d1: u8, d2: u8) -> f64 {
+    ((((d2 & 0x7F) as i32) << 7 | (d1 & 0x7F) as i32) - 8192) as f64 / 8192.0
+}
+
+/// v401 (card t_8497ae2e): status byte of the PRIVATE per-note key marker
+/// `[TUNE_KEY, physical_key, 0]` that [`stage_edo`] places before a VST3
+/// per-note-tuned note-on / note-off — the per-voice token (two physical keys
+/// can share one nearest 12-EDO key at N > 12, so the sounded key alone cannot
+/// pair an off with its on). 0xF4 is an undefined system-common status: no
+/// real channel-voice stream carries it, and only entries whose
+/// [`TuneMode`] is `Vst3` ever receive one. The residual itself rides the
+/// shared v400 kind-8 (0xF5) carrier ([`tune_raw`]).
+pub(crate) const TUNE_KEY: u8 = 0xF4;
+/// v401: `[TUNE_PANIC, 0, 0]` — release every per-note-tuned VST3 voice.
+pub(crate) const TUNE_PANIC: u8 = 0xF6;
+
+/// How a hosted plugin takes the EDO residual (see [`stage_edo`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuneMode {
+    /// Channel-wide pitch bend (VST2, scripts, non-advertising plugins).
+    Off,
+    /// v400: CLAP note-expression TUNING — kind-8 carrier + note-on.
+    Clap,
+    /// v401: VST3 `kTuningTypeID` — kind-8 carrier + [`TUNE_KEY`] + note-on.
+    Vst3,
+}
+
+/// `true` = the v400 CLAP-style carrier target (the pre-v401 `tuned: bool`
+/// meaning); VST3 callers pass [`TuneMode::Vst3`] explicitly.
+impl From<bool> for TuneMode {
+    fn from(b: bool) -> Self {
+        if b { TuneMode::Clap } else { TuneMode::Off }
+    }
+}
+
+/// v416 (card t_12453b40): voice-table capacity of one [`EdoRes`]. A chord
+/// rarely holds more than a dozen notes per track; a full table degrades to
+/// the legacy shared-channel path (never drops a note).
+pub(crate) const EDO_VOICES: usize = 24;
+
+/// Two residuals closer than this (semitones, 0.01 cent) are the SAME pitch
+/// offset: such notes may share one channel wheel.
+const EDO_RES_EPS: f32 = 1e-4;
+
+/// One sounding hosted note staged by [`stage_edo`]'s bend path: the
+/// physical key as written (`src` channel + `phys`), and what actually went
+/// on the wire (`wire` channel + `key`).
+#[derive(Clone, Copy, Default)]
+struct EdoVoice {
+    src: u8,
+    phys: u8,
+    wire: u8,
+    key: u8,
+}
+
+/// Per-(track, feed-context) EDO staging state for [`stage_edo`].
+///
+/// * `res[w]` — the EDO residual (semitones) currently on WIRE channel `w`'s
+///   pitch wheel (v164: lane/curve bends compose with it).
+/// * v416: `voices` — every sounding note staged through the pitch-bend
+///   path. Raw MIDI pitch bend is CHANNEL-wide, so a non-12 EDO chord whose
+///   notes need DIFFERENT residuals cannot share a channel: the conflicting
+///   note is rotated onto a free wire channel (MPE-style, one bend per
+///   note) and its note-off follows it. `src_seen` = channels that have
+///   carried a note as SOURCE (rotation prefers channels that never did).
+#[derive(Clone, Copy)]
+pub struct EdoRes {
+    res: [f32; 16],
+    /// Residual last INJECTED on each wire channel's wheel (what the plugin
+    /// latched): a note needing a different one re-sends, an in-tune note
+    /// after a bent one re-centers.
+    wheel: [f32; 16],
+    voices: [EdoVoice; EDO_VOICES],
+    n: u8,
+    src_seen: u16,
+}
+
+impl Default for EdoRes {
+    fn default() -> Self {
+        EdoRes {
+            res: [0.0; 16],
+            wheel: [0.0; 16],
+            voices: [EdoVoice::default(); EDO_VOICES],
+            n: 0,
+            src_seen: 0,
+        }
+    }
+}
+
+impl std::ops::Index<usize> for EdoRes {
+    type Output = f32;
+    fn index(&self, c: usize) -> &f32 {
+        &self.res[c]
+    }
+}
+
+impl EdoRes {
+    /// Forget every tracked voice (their synth was `all_off`ed / seeked).
+    pub(crate) fn clear_voices(&mut self) {
+        self.n = 0;
+        self.src_seen = 0;
+    }
+
+    /// Test/inspection: the residual currently on `c`'s wheel bookkeeping.
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> usize {
+        self.n as usize
+    }
+
+    fn live(&self) -> &[EdoVoice] {
+        &self.voices[..self.n as usize]
+    }
+
+    /// Oldest voice staged for `(src, phys)`.
+    fn find(&self, src: usize, phys: u8) -> Option<usize> {
+        self.live().iter().position(|v| v.src as usize == src && v.phys == phys)
+    }
+
+    fn remove(&mut self, i: usize) -> EdoVoice {
+        let v = self.voices[i];
+        let n = self.n as usize;
+        self.voices.copy_within(i + 1..n, i);
+        self.n -= 1;
+        v
+    }
+
+    fn push(&mut self, v: EdoVoice) {
+        if (self.n as usize) < EDO_VOICES {
+            self.voices[self.n as usize] = v;
+            self.n += 1;
+        }
+    }
+
+    fn busy(&self, w: usize) -> bool {
+        self.live().iter().any(|v| v.wire as usize == w)
+    }
+
+    /// Wire channels OTHER than `c` carrying notes sourced from `c`
+    /// (bit per channel): lane/CC/pressure follow their notes there.
+    fn mirror_mask(&self, c: usize) -> u16 {
+        self.live()
+            .iter()
+            .filter(|v| v.src as usize == c && v.wire as usize != c)
+            .fold(0u16, |m, v| m | 1 << v.wire)
+    }
+
+    /// Wire channel for a new note on source channel `c` needing residual
+    /// `r`: `c` itself unless it already carries notes at a DIFFERENT
+    /// residual, then a free channel (never-a-source first, high to low),
+    /// else None (table/channels exhausted -> caller shares `c`, legacy).
+    fn pick_wire(&self, c: usize, r: f32) -> Option<usize> {
+        if !self.busy(c) || (self.res[c] - r).abs() <= EDO_RES_EPS {
+            return Some(c);
+        }
+        for pass in 0..2 {
+            for w in (0..16usize).rev() {
+                if pass == 0 && self.src_seen >> w & 1 != 0 {
+                    continue;
+                }
+                if !self.busy(w) {
+                    return Some(w);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// v401: public re-export of [`stage_edo`] for the acceptance probe
+/// (`examples/v401_note_tuning_probe.rs`) — drives the EXACT live mapper.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn stage_edo_probe(
+    evq: &mut Vec<(usize, [u8; 3])>,
+    off: usize,
+    kind: u8,
+    ch: u8,
+    d1: u8,
+    d2: u8,
+    res: &mut EdoRes,
+    tuned: bool,
+) {
+    let mode = if tuned { TuneMode::Vst3 } else { TuneMode::Off };
+    stage_edo(evq, off, kind, ch, d1, d2, res, mode)
 }
 
 /// v164 (card t_0c73850c): EDO-aware MIDI staging — the single source in
@@ -4792,16 +5234,36 @@ pub(crate) fn midi3_raw(kind: u8, ch: u8, d1: u8, d2: u8) -> [u8; 3] {
 /// into the track's announced bend range and fires the RPN0 burst on its
 /// own; the v164 spike (since retired; live arbiter `examples/v165_bend_probe.rs`, ADLplug) proved
 /// plugins LATCH that pre-note bend from the note's first sample. Lane
-/// bends (kind 5) compose with the track's last-note residual kept in
+/// bends (kind 5) compose with the wire channel's residual kept in
 /// `res[ch]`, so a glide moves RELATIVE to the EDO offset instead of
-/// erasing it.
+/// erasing it. Because the wheel LATCHES, an in-tune note after a bent one
+/// re-centers it first (v416; the pre-v416 stream left the old bend on).
 ///
-/// Documented limits (raw-MIDI physics): pitch bend is CHANNEL-wide, so
-/// mono/legato lines retune exactly while chords on one channel share the
-/// last injected residual; two physical keys that share a nearest key play
-/// one voice (the later note-off stops it). A track bend range of 0 parks
-/// the injected wheel at center — residuals are then lost and the nearest
-/// key alone decides the pitch.
+/// v416 (card t_12453b40): pitch bend is CHANNEL-wide, so chord notes that
+/// need DIFFERENT residuals cannot share one channel. On this (bend) path
+/// each note is therefore MPE-rotated: a note whose residual differs from
+/// the notes already sounding on its channel goes to a FREE channel with its
+/// own bend, its note-off follows it (voice table in [`EdoRes`]), and lane /
+/// CC / pressure for the source channel are mirrored to the channels its
+/// notes occupy. Mono lines, single notes and chords whose notes share one
+/// residual stay on the source channel — byte-identical to before. Limits:
+/// a plugin that ignores MIDI channels (omni, the usual VST2) sounds the
+/// exact chord; a plugin that routes by channel (multitimbral parts) hears
+/// the rotated notes on other parts; when all 16 channels / the voice table
+/// are exhausted the legacy shared-bend behavior applies (never a dropped
+/// note). A track bend range of 0 parks the wheel at center — residuals are
+/// then lost and the nearest key alone decides the pitch.
+///
+/// v400 (card t_fa75827a): `tuned` = the target entry takes an EXACT
+/// per-note tuning (`StageEntry::per_note_tuning` — a CLAP that
+/// advertises the CLAP note dialect, i.e. `clap_event_note_expression`).
+/// Then NO channel bend is injected at all: each note-on is preceded
+/// (same offset, stable queue order) by ONE kind-8 tuning carrier holding
+/// that note's own residual, so a chord's notes each sound at their exact
+/// EDO pitch instead of sharing the last note's bend. `res[c]` stays 0 on
+/// this path, so lane/curve bends compose to the plain lane value. At
+/// N == 12 the fast path returns first: bytes identical either way.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_edo(
     evq: &mut Vec<(usize, [u8; 3])>,
     off: usize,
@@ -4809,43 +5271,83 @@ pub(crate) fn stage_edo(
     ch: u8,
     d1: u8,
     d2: u8,
-    res: &mut [f32; 16],
+    res: &mut EdoRes,
+    mode: impl Into<TuneMode>,
 ) {
+    let mode: TuneMode = mode.into();
     let (n, root) = crate::tune::get();
-    if n == 12 {
+    if n == 12 && res.n == 0 {
         // Bit-identical fast path for every unretuned session.
         evq.push((off, midi3_raw(kind, ch, d1, d2)));
         return;
     }
     let c = (ch & 0x0F) as usize;
+    // Bend-wire writer: one roll-space bend (the ONE emitter, v150) on `w`.
+    let bend = |evq: &mut Vec<(usize, [u8; 3])>, at: usize, w: usize, st: f32| {
+        let raw = crate::midipat::st_to_bend(st);
+        evq.push((at, midi3_raw(5, w as u8, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8)));
+    };
     match kind {
         3 => {
             let (key, r) = crate::tune::residual(n, root, d1);
-            res[c] = r;
-            if r != 0.0 {
+            if mode != TuneMode::Off {
+                // v400 (t_fa75827a) CLAP / v401 (t_8497ae2e) VST3: exact
+                // per-note pitch — the residual rides WITH the note, never on
+                // the shared channel wheel (res stays 0 so lane/curve bends
+                // compose with a zero residual). Always emitted (even r == 0)
+                // so a stale tuning can never leak between notes. VST3 adds
+                // the physical-key voice token between carrier and note-on.
+                res.res[c] = 0.0;
+                let raw = tune_raw(r);
+                evq.push((off, midi3_raw(8, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8)));
+                if mode == TuneMode::Vst3 {
+                    evq.push((off, [TUNE_KEY, d1 & 0x7F, 0]));
+                }
+                evq.push((off, midi3_raw(3, ch, key, d2)));
+                return;
+            }
+            res.src_seen |= 1 << c;
+            // A retrigger of a still-held (src, phys) replaces its entry
+            // (the plugin retriggers that key; one voice per physical key).
+            if let Some(i) = res.find(c, d1) {
+                res.remove(i);
+            }
+            let w = res.pick_wire(c, r).unwrap_or(c);
+            res.res[w] = r;
+            if (r - res.wheel[w]).abs() > 0.0 {
                 // The injected residual travels THROUGH midi3_raw too
                 // (kind 5 = the one bend emitter, v150 single-map doctrine).
-                let raw = crate::midipat::st_to_bend(r);
-                evq.push((
-                    off.saturating_sub(1),
-                    midi3_raw(5, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8),
-                ));
+                // v416: the wheel LATCHES, so an in-tune note after a bent
+                // one (or onto a recycled channel) re-centers (r = 0).
+                bend(evq, off.saturating_sub(1), w, r);
+                res.wheel[w] = r;
             }
-            evq.push((off, midi3_raw(3, ch, key, d2)));
+            evq.push((off, midi3_raw(3, w as u8, key, d2)));
+            res.push(EdoVoice { src: c as u8, phys: d1, wire: w as u8, key });
         }
         0 => {
-            // Stop the key we ACTUALLY played, not the physical one.
-            let (key, _) = crate::tune::residual(n, root, d1);
-            evq.push((off, midi3_raw(0, ch, key, d2)));
+            // v401: a per-note-tuned VST3 voice is keyed by the PHYSICAL key
+            // (see TUNE_KEY); tuned notes never enter the v416 voice table.
+            // Stop the voice we ACTUALLY played, where we played it.
+            let tracked = res.find(c, d1).filter(|_| mode != TuneMode::Vst3);
+            if let Some(i) = tracked {
+                let v = res.remove(i);
+                evq.push((off, midi3_raw(0, v.wire, v.key, d2)));
+            } else {
+                if mode == TuneMode::Vst3 {
+                    evq.push((off, [TUNE_KEY, d1 & 0x7F, 0]));
+                }
+                let (key, _) = crate::tune::residual(n, root, d1);
+                evq.push((off, midi3_raw(0, ch, key, d2)));
+            }
         }
         5 => {
-            let st =
-                crate::midipat::bend_to_st(((d2 as u16) << 7) | (d1 as u16)) + res[c];
-            let raw = crate::midipat::st_to_bend(st);
-            evq.push((
-                off,
-                midi3_raw(5, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8),
-            ));
+            let lane = crate::midipat::bend_to_st(((d2 as u16) << 7) | (d1 as u16));
+            bend(evq, off, c, lane + res.res[c]);
+            let m = res.mirror_mask(c);
+            for w in (0..16usize).filter(|w| m >> w & 1 != 0) {
+                bend(evq, off, w, lane + res.res[w]);
+            }
         }
         // v167 (pbc-1): curve bends (decicent tuple payload) compose the
         // same v164 residual law as lane bends above — the channel already
@@ -4853,13 +5355,45 @@ pub(crate) fn stage_edo(
         // RELATIVE to the EDO offset instead of erasing it. Re-encoded to
         // the hosted wire form (see `curve_wire`) for the queue choke point.
         7 => {
-            let st = crate::audio::curve_st(d1, d2) + res[c];
-            evq.push((off, curve_wire(ch, st)));
+            let lane = crate::audio::curve_st(d1, d2);
+            evq.push((off, curve_wire(ch, lane + res.res[c])));
+            let m = res.mirror_mask(c);
+            for w in (0..16usize).filter(|w| m >> w & 1 != 0) {
+                evq.push((off, curve_wire(w as u8, lane + res.res[w])));
+            }
         }
+        // Channel-wide controllers follow the source channel's notes onto
+        // their rotated channels (sustain pedal, mod wheel, pressure).
+        1 | 2 => {
+            evq.push((off, midi3_raw(kind, ch, d1, d2)));
+            let m = res.mirror_mask(c);
+            for w in (0..16usize).filter(|w| m >> w & 1 != 0) {
+                evq.push((off, midi3_raw(kind, w as u8, d1, d2)));
+            }
+            // CC 120 / 123 end every note of the channel: the table follows.
+            if kind == 1 && (d1 == 120 || d1 == 123) {
+                let mut i = 0;
+                while i < res.n as usize {
+                    if res.voices[i].src as usize == c {
+                        res.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        // Per-note aftertouch names the key: aim it at the voice's own wire
+        // and SOUNDED key when one is tracked.
+        4 => match res.find(c, d1) {
+            Some(i) => {
+                let v = res.voices[i];
+                evq.push((off, midi3_raw(4, v.wire, v.key, d2)));
+            }
+            None => evq.push((off, midi3_raw(kind, ch, d1, d2))),
+        },
         _ => evq.push((off, midi3_raw(kind, ch, d1, d2))),
     }
 }
-
 
 /// Render staged absolute-sample events through `inst` into `len` samples
 /// of `out` (starting at timeline `from`). Events outside the window are
@@ -4942,6 +5476,7 @@ fn stage_track_events(
     span_end: u64,
     block_n: usize,
     sr: u32,
+    tc: crate::tempo::TickCtx,
     ev: &mut Vec<(usize, u8, u8, u8, u8)>,
     ring: &mut u64,
     only_lane: Option<usize>,
@@ -4957,7 +5492,7 @@ fn stage_track_events(
             let Some(Some(pat)) = midi_cache.get(cl.asset as usize) else {
                 continue;
             };
-            let avail = pat.len_samples(sr);
+            let avail = tc.alen(pat, cl, sr);
             let span = cl.span(avail);
             // Clip timeline window vs this block.
             if cl.end(avail) <= p0 || cl.pos >= span_end {
@@ -4965,12 +5500,12 @@ fn stage_track_events(
             }
             let base = cl.pos.saturating_sub(cl.cut);
             for note in pat.notes.iter() {
-                let s0 = pat.ticks_to_samples(note.start, sr);
+                let s0 = tc.at(pat, cl, note.start, sr);
                 if s0 < cl.cut || s0 - cl.cut >= span {
                     continue; // head trimmed away or past clip end
                 }
                 let on = base + s0;
-                let len_s = pat.ticks_to_samples(note.len, sr).max(1);
+                let len_s = tc.len_of(pat, cl, note.start, note.len, sr).max(1);
                 if on >= p0 && on < span_end {
                     let vel = (note.vel as f32 * cl.gain * cl.fade_at(on, avail))
                         .clamp(0.0, 127.0)
@@ -4990,7 +5525,7 @@ fn stage_track_events(
                 }
             }
             for m in pat.ccs.iter() {
-                let s = pat.ticks_to_samples(m.at, sr);
+                let s = tc.at(pat, cl, m.at, sr);
                 if s < cl.cut || s - cl.cut >= span {
                     continue;
                 }
@@ -5000,7 +5535,7 @@ fn stage_track_events(
                 }
             }
             for m in pat.press.iter() {
-                let s = pat.ticks_to_samples(m.at, sr);
+                let s = tc.at(pat, cl, m.at, sr);
                 if s < cl.cut || s - cl.cut >= span {
                     continue;
                 }
@@ -5021,7 +5556,7 @@ fn stage_track_events(
                 if crate::midipat::Pattern::in_curve_region(regs, m.at) {
                     continue;
                 }
-                let s = pat.ticks_to_samples(m.at, sr);
+                let s = tc.at(pat, cl, m.at, sr);
                 if s < cl.cut || s - cl.cut >= span {
                     continue;
                 }
@@ -5037,12 +5572,12 @@ fn stage_track_events(
                 }
             }
             if pat.has_note_bends() {
-                materialize_curves(pat, cl, sr, p0, span_end, |s, ch, lo, hi| {
+                materialize_curves(pat, cl, sr, p0, span_end, tc, |s, ch, lo, hi| {
                     ev.push(((s - p0) as usize, KIND_CURVE, ch, lo, hi))
                 });
             }
             for m in pat.polys.iter() {
-                let s = pat.ticks_to_samples(m.at, sr);
+                let s = tc.at(pat, cl, m.at, sr);
                 if s < cl.cut || s - cl.cut >= span {
                     continue;
                 }
@@ -5110,6 +5645,7 @@ impl Proc {
                         }
                     }
                 }
+                self.edo_res[t].clear_voices();
             }
         }
         // Clear last block's scratch first (only rows that actually sounded).
@@ -5130,6 +5666,7 @@ impl Proc {
             {
                 if self.live_notes[t] != 0 {
                     h.all_off();
+                    self.edo_res[t].clear_voices();
                 }
             }
             if self.live_notes.iter().enumerate().any(|(t, n)| {
@@ -5142,6 +5679,7 @@ impl Proc {
             }) {
                 if let Some(d) = &self.dflt_synth {
                     d.all_off();
+                    self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
                 }
             }
             self.live_notes = [0i32; MAX_LOOPS];
@@ -5149,7 +5687,10 @@ impl Proc {
             // either — whatever was staged belongs to the OFF gate.
             self.live_ev.clear();
         }
-        let pattern_run = self.engine.transport_on() && !self.midi_cache.is_empty() && block_n != 0;
+        let pattern_run = self.engine.transport_on()
+            && !self.cin_mode
+            && !self.midi_cache.is_empty()
+            && block_n != 0;
         if !pattern_run {
             // Transport stopped (or the pattern table went away) while
             // pattern voices were sounding: silence them once so nothing
@@ -5168,6 +5709,7 @@ impl Proc {
                     // to kill — the voice owns its note-offs.
                     if self.live_notes[t].max(0) == 0 && self.aud_held[t] <= 0 {
                         h.all_off();
+                        self.edo_res[t].clear_voices();
                     }
                 }
                 if let Some(d) = &self.dflt_synth {
@@ -5181,6 +5723,7 @@ impl Proc {
                     });
                     if !held_on_default {
                         d.all_off();
+                        self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
                     }
                 }
             }
@@ -5260,6 +5803,7 @@ impl Proc {
             synth_pg,
             synths_cache,
             midi_cache,
+            tempo_cache,
             curve_regions,
             sil,
             evq,
@@ -5397,6 +5941,7 @@ impl Proc {
                     span_end,
                     block_n,
                     sr,
+                    crate::tempo::TickCtx::new(tempo_cache.as_deref(), sr),
                     midi_ev,
                     &mut ring,
                     None,
@@ -5473,7 +6018,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(_off, kind, ch, d1, d2) in midi_ev.iter() {
-                        stage_edo(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t]);
+                        stage_edo(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t], e.tune_mode());
                     }
                     e.process_with_midi(&sil[..block_n], &mut row[..block_n], evq);
                 }
@@ -5596,6 +6141,7 @@ impl Proc {
                             span_end,
                             block_n,
                             sr,
+                            crate::tempo::TickCtx::new(tempo_cache.as_deref(), sr),
                             midi_ev,
                             &mut cring,
                             Some(li),
@@ -5606,7 +6152,9 @@ impl Proc {
                     if live_t {
                         stage_track_events(
                             t, &arr, midi_cache, curve_regions, live_ev, true, false, p0,
-                            span_end, block_n, sr, midi_ev, &mut cring, None,
+                            span_end, block_n, sr,
+                            crate::tempo::TickCtx::new(tempo_cache.as_deref(), sr),
+                            midi_ev, &mut cring, None,
                         );
                     }
                     if !aud_block[t].is_empty() {
@@ -5663,6 +6211,7 @@ impl Proc {
                                 d1,
                                 d2,
                                 &mut edo_res[t],
+                                e.tune_mode(),
                             );
                         }
                         e.process_with_midi(&sil[..block_n], &mut mono2[..block_n], evq);
@@ -5731,7 +6280,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(off, kind, ch, d1, d2) in ev.iter() {
-                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t]);
+                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t], e.tune_mode());
                     }
                     e.process_with_midi(&sil[..block_n], &mut mono[..block_n], evq);
                 }
@@ -5800,6 +6349,7 @@ impl Proc {
                                     d1,
                                     d2,
                                     &mut *aud_p_res,
+                                    e.tune_mode(),
                                 );
                             }
                             e.process_with_midi(&sil[..block_n], &mut aud_pv_row[..block_n], evq);
@@ -5928,6 +6478,21 @@ struct Proc {
     metro_clock: f64,
     /// Absolute sample counter (click envelope clock).
     sample_no: u64,
+    /// v439 (count-in): lead-in samples still to play (0 = idle), its total,
+    /// the grid it clicks on, the last click key emitted (-1 = none), the
+    /// lead-in offset of the CURRENT sub-block's first sample, whether the
+    /// core is running a lead-in sub-block (transport treated as OFF,
+    /// recorders held, clicks forced on), the wrapper's own transport-edge
+    /// memory, and the scratch the block-boundary MIDI split moves the
+    /// post-downbeat events through (capacity seeded: no RT allocation).
+    cin_left: u64,
+    cin_total: u64,
+    cin_lead: crate::tempo::metro::LeadIn,
+    cin_key: i64,
+    cin_off: u64,
+    cin_mode: bool,
+    cin_prev_on: bool,
+    cin_midi: Vec<(u32, Vec<u8>)>,
     /// Cached effect-chain table; refreshed from the engine when fx_gen
     /// moves (rare, user-driven — the only allocation left on this thread).
     fx_cache: Arc<[TrackFx; MAX_LOOPS]>,
@@ -6077,6 +6642,9 @@ struct Proc {
     /// MIDI pattern table (parallel to `assets`; refreshed on `midi_gen`).
     midi_cache: Arc<Vec<Option<Arc<crate::midipat::Pattern>>>>,
     midi_cache_gen: u64,
+    /// v420: RT snapshot of the published tempo map (`tempo_gen` swap).
+    tempo_cache: Option<Arc<crate::tempo::CompiledMap>>,
+    tempo_cache_gen: u64,
     /// v167 (pbc-1): per-asset-index owned-curve tick windows (derived
     /// from `Pattern::curve_regions`, rebuilt on the same `midi_gen`
     /// swap) — playback staging skips baked-lane bends inside them.
@@ -6092,9 +6660,9 @@ struct Proc {
     /// `aud_i_res` the headless audition copies (separate instances — a
     /// preview must not poison the live currency and vice versa),
     /// `aud_p_res` the default-audition pseudo-slot.
-    edo_res: [[f32; 16]; MAX_LOOPS],
-    aud_i_res: [[f32; 16]; MAX_LOOPS],
-    aud_p_res: [f32; 16],
+    edo_res: [EdoRes; MAX_LOOPS],
+    aud_i_res: [EdoRes; MAX_LOOPS],
+    aud_p_res: EdoRes,
     midi_live: [bool; MAX_LOOPS],
     /// Latest staged note-off per track (timeline samples): the synth keeps
     /// rendering while the schedule is still ringing. The note sounds
@@ -6257,6 +6825,14 @@ fn new_proc(
         metro_tone: 0,
         metro_clock: 0.0,
         sample_no: 0,
+        cin_left: 0,
+        cin_total: 0,
+        cin_lead: crate::tempo::metro::LeadIn::none(),
+        cin_key: -1,
+        cin_off: 0,
+        cin_mode: false,
+        cin_prev_on: false,
+        cin_midi: Vec::with_capacity(512),
         fx_cache: engine.fx_table(),
         fx_cache_gen: engine.fx_gen(),
         master_fx_cache: Arc::new(mfx0.clone()),
@@ -6323,6 +6899,8 @@ fn new_proc(
         dflt_synth: engine.default_synth(),
         midi_cache: engine.midi(),
         midi_cache_gen: engine.midi_gen(),
+        tempo_cache: engine.tempo_map(),
+        tempo_cache_gen: engine.tempo_gen(),
         // v167: derived windows must match the constructor's midi() snapshot
         // (the gen check below only refreshes on CHANGE).
         curve_regions: engine
@@ -6340,9 +6918,9 @@ fn new_proc(
         // empty vector there aborted the RT thread (v0.6/v0.7 MIDI crash).
         midi_scratch: vec![Vec::new(); MAX_LOOPS],
         // v164: EDO residual currency tables (see the Proc field doc).
-        edo_res: [[0.0f32; 16]; MAX_LOOPS],
-        aud_i_res: [[0.0f32; 16]; MAX_LOOPS],
-        aud_p_res: [0.0f32; 16],
+        edo_res: [EdoRes::default(); MAX_LOOPS],
+        aud_i_res: [EdoRes::default(); MAX_LOOPS],
+        aud_p_res: EdoRes::default(),
         midi_live: [false; MAX_LOOPS],
         midi_ring_to: [0u64; MAX_LOOPS],
         midi_sustain: [false; MAX_LOOPS],
@@ -6541,8 +7119,18 @@ impl Proc {
     fn refresh_sync(&mut self, p0: u64, playing: bool) {
         let bpm = self.engine.metro_bpm.load(Ordering::Relaxed) as f64;
         let bpb = self.engine.metro_num.load(Ordering::Relaxed).max(1) as f64;
-        self.sync =
-            crate::fx::SyncInfoV1::block(p0 as i64, playing, bpm, bpb, self.sr.max(1) as f64);
+        self.sync = match self.tempo_cache.as_deref().filter(|m| m.len() > 1) {
+            // v420: multi-section map — playing section's tempo + bar
+            // length, CONTINUOUS quarter position (a single-section map
+            // keeps the legacy derivation byte-for-byte).
+            Some(m) => {
+                let (mb, bq, pq) = m.sync_at(p0);
+                crate::fx::SyncInfoV1::block_at(p0 as i64, playing, mb, bq, self.sr.max(1) as f64, pq)
+            }
+            None => {
+                crate::fx::SyncInfoV1::block(p0 as i64, playing, bpm, bpb, self.sr.max(1) as f64)
+            }
+        };
         self.sync_gen = self.sync_gen.wrapping_add(1);
     }
 
@@ -6838,6 +7426,19 @@ impl Proc {
     }
 }
 
+/// v431: the project exactly as pushed (assets, arrangement, length).
+type SrcProject = (Arc<AssetTable>, Arc<Arrangement>, u64);
+
+/// v431: one cached PRESERVE RHYTHM bake (`Engine::bake_warp`). Holds the
+/// source Arc so its pointer identity can never be recycled under the key.
+struct BakeEntry {
+    src: Arc<[f32]>,
+    cut: u64,
+    src_len: u64,
+    segs: Vec<crate::tempo::WarpSeg>,
+    out: Arc<[f32]>,
+}
+
 /// Per-block compact track lists for the mix loop (v0.10 / 128 tracks).
 ///
 /// `entry_mask` marks tracks holding clip windows, `has_midi` + `midi_live`
@@ -6898,7 +7499,98 @@ impl Proc {
     /// `try_lock` table refreshes, no IO, no panics, no allocation beyond
     /// moving each event's bytes into the GUI channel. The backend calls
     /// this from its realtime callback, once per cycle.
+    ///
+    /// v439: this is the thin COUNT-IN wrapper over `process_block_core`
+    /// (the pre-v439 body; with no lead-in pending it is ONE delegating
+    /// call, byte-identical output).
     pub fn process_block(
+        &mut self,
+        n: usize,
+        midi: &mut Vec<(u32, Vec<u8>)>,
+        io: &dyn crate::backend::BlockIo,
+    ) {
+        // v439 (count-in): the transport's rising edge consumes a pending
+        // lead-in request; its falling edge cancels a running one.
+        let on = self.engine.transport_on();
+        if on != self.cin_prev_on {
+            self.cin_prev_on = on;
+            if on {
+                self.cin_begin();
+            } else {
+                self.cin_abort();
+            }
+        } else if on && self.cin_left == 0 && self.engine.count_in_req.load(Ordering::Relaxed) != 0 {
+            // A request raised while the transport was already rolling
+            // (arm mid-playback) never counts in — drop it.
+            self.engine.count_in_req.store(0, Ordering::Relaxed);
+        }
+        if self.cin_left == 0 || n == 0 {
+            return self.process_block_core(n, midi, io);
+        }
+        // Lead-in sub-block: the first `head` samples of this block are
+        // lead-in (transport held off, clicks on, recorders gated); when the
+        // downbeat lands mid-block the REST runs as a normal sub-block over
+        // an offset view of the same buffers — the take's first sample is the
+        // exact downbeat sample, never rounded to a block edge.
+        let head = self.cin_left.min(n as u64) as usize;
+        self.cin_midi.clear();
+        if head < n {
+            // Events arrive time-sorted; the tail leaves `midi` for the
+            // second core call below (moved, never reallocated).
+            let split = midi.partition_point(|e| (e.0 as usize) < head);
+            self.cin_midi.extend(midi.drain(split..));
+        }
+        self.cin_mode = true;
+        self.cin_off = self.cin_total - self.cin_left;
+        self.process_block_core(head, midi, io);
+        self.cin_mode = false;
+        self.cin_left -= head as u64;
+        self.engine.count_in_left.store(self.cin_left, Ordering::SeqCst);
+        if head < n {
+            let h = head as u32;
+            midi.extend(self.cin_midi.drain(..).map(|(t, b)| (t - h, b)));
+            let tail = CinIo { io, off: head };
+            self.process_block_core(n - head, midi, &tail);
+        }
+    }
+
+    /// v439: transport rose - turn a pending count-in request into a lead-in
+    /// on the grid (tempo + meter) of the section the playhead sits in.
+    fn cin_begin(&mut self) {
+        let bars = self.engine.count_in_req.load(Ordering::SeqCst);
+        if bars == 0 {
+            return;
+        }
+        let lead = crate::tempo::metro::MetroGrid::lead_in_for(
+            self.tempo_cache.as_deref(),
+            self.sr,
+            self.engine.metro_bpm.load(Ordering::Relaxed),
+            self.engine.metro_sub.load(Ordering::Relaxed),
+            self.engine.metro_num.load(Ordering::Relaxed),
+            self.engine.pos(),
+            bars,
+        );
+        self.cin_lead = lead;
+        self.cin_total = lead.len_samples();
+        self.cin_left = self.cin_total;
+        self.cin_key = -1;
+        // Publish the lead-in BEFORE clearing the request: a GUI reader
+        // always sees one of them set (no gap for a stamped note).
+        self.engine.count_in_left.store(self.cin_left, Ordering::SeqCst);
+        self.engine.count_in_req.store(0, Ordering::SeqCst);
+    }
+
+    /// v439: transport fell - a running lead-in dies with it.
+    fn cin_abort(&mut self) {
+        self.engine.count_in_req.store(0, Ordering::Relaxed);
+        if self.cin_left != 0 {
+            self.cin_left = 0;
+            self.engine.count_in_left.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// The per-block body (pre-v439 `process_block`); see the wrapper above.
+    fn process_block_core(
         &mut self,
         n: usize,
         midi: &mut Vec<(u32, Vec<u8>)>,
@@ -6991,7 +7683,9 @@ impl Proc {
         let out_mask_r = self.mask_out_r.load(Ordering::Relaxed);
 
         // --- engine snapshot for this cycle (atomics read once per block) ---
-        let transport = self.engine.transport_on();
+        // v439: a count-in sub-block runs with the transport held OFF (the
+        // playhead and every clip stand still) while its clicks play.
+        let transport = self.engine.transport_on() && !self.cin_mode;
         let seek = self.engine.take_seek();
         let proj_len = self.engine.proj_len().max(1);
         // v37 R5: while ANY recorder is armed the transport runs straight
@@ -7071,6 +7765,13 @@ impl Proc {
             if let Ok(p) = self.engine.poly_voices.try_lock() {
                 self.poly_cache = p.clone();
                 self.poly_cache_gen = pg;
+            }
+        }
+        let tg = self.engine.tempo_gen();
+        if tg != self.tempo_cache_gen {
+            if let Ok(m) = self.engine.tempo.try_lock() {
+                self.tempo_cache = m.clone();
+                self.tempo_cache_gen = tg;
             }
         }
         let mg = self.engine.midi_gen();
@@ -7269,7 +7970,7 @@ impl Proc {
         let any_rec = nrec > 0;
         // v42: a loop take ends with the transport — the last pass commits
         // like any other take and the loop flags are cleared for good.
-        if loop_mask != 0 && !transport {
+        if loop_mask != 0 && !transport && !self.cin_mode {
             for t in 0..MAX_LOOPS {
                 if loop_mask & (1u128 << t) != 0 {
                     self.engine.stop_rec_loop(t);
@@ -7329,6 +8030,7 @@ impl Proc {
             && !clip_sound
             && !env_held
             && !metro_on
+            && !self.cin_mode
             && !self.preview_live
             && !self.aud_pv_any
             // v50 R3: a pending seek must still run one block even with
@@ -7349,6 +8051,10 @@ impl Proc {
         }
         if seek.is_some() {
             // A jump in the timeline: nothing that was ringing still applies.
+            // v416: every EDO voice table forgets its (now dead) notes.
+            self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
+            self.aud_i_res.iter_mut().for_each(EdoRes::clear_voices);
+            self.aud_p_res.clear_voices();
             for inst in self.synths_cache.iter().flatten() {
                 inst.all_off();
             }
@@ -7455,11 +8161,13 @@ impl Proc {
                     // synth — all_off kills the held notes on the copy.
                     (Some(h), true) => {
                         h.all_off();
+                        self.aud_i_res[req.track].clear_voices();
                         let t = req.track;
                         self.aud_iheld[t] -= pend.min(self.aud_iheld[t].max(0));
                     }
                     (Some(h), false) => {
                         h.all_off();
+                        self.aud_p_res.clear_voices();
                         self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
                     }
                     // Legacy live-route voice (v38): the track synth gets
@@ -7472,6 +8180,7 @@ impl Proc {
                         if let Some(h) = &self.aud_pv_inst {
                             h.all_off();
                         }
+                        self.aud_p_res.clear_voices();
                         self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
                     }
                 }
@@ -7508,6 +8217,7 @@ impl Proc {
                         if let Some(h) = &self.aud_iinst[t] {
                             h.all_off();
                         }
+                        self.aud_i_res[t].clear_voices();
                         self.aud_iinst[t] = None;
                         self.aud_iheld[t] = 0;
                         self.aud_isus[t] = false;
@@ -7518,6 +8228,7 @@ impl Proc {
                     if let Some(h) = &self.aud_pv_inst {
                         h.all_off();
                     }
+                    self.aud_p_res.clear_voices();
                 }
                 self.aud_pv_held = 0;
                 self.aud_pv_sus = false;
@@ -7858,18 +8569,22 @@ impl Proc {
         // emitted so playhead crossings — while playing OR while scrubbing —
         // fire exactly one click each. Re-anchored on transport starts and
         // seeks (the position jump itself must not burst-fire).
-        let metro_bpm = auto
-            .tempo
-            .or_else(|| {
-                let b = self.engine.metro_bpm.load(Ordering::Relaxed);
-                Some(b)
-            })
-            .unwrap_or(120)
-            .clamp(20, 300)
-            .max(1);
-        let metro_sub = self.engine.metro_sub.load(Ordering::Relaxed).clamp(1, 16);
-        let metro_num = self.engine.metro_num.load(Ordering::Relaxed).clamp(1, 16);
-        let sub_len = (60.0 * self.sr as f64 / metro_bpm as f64) / metro_sub as f64;
+        // v422: the click grid is the pure `tempo::metro::MetroGrid` seam —
+        // one tempo (legacy, byte-identical) or the published map's sections
+        // (clicks + accents restart at every section downbeat). The tempo
+        // curve (`auto.tempo`) still overrides the playing section's spacing.
+        let metro_bpm = self.engine.metro_bpm.load(Ordering::Relaxed);
+        let metro_sub = self.engine.metro_sub.load(Ordering::Relaxed);
+        let metro_num = self.engine.metro_num.load(Ordering::Relaxed);
+        let metro_map = self.tempo_cache.clone(); // refcount bump, no alloc
+        let metro_grid = crate::tempo::metro::MetroGrid::new(
+            metro_map.as_deref(),
+            self.sr,
+            metro_bpm,
+            auto.tempo,
+            metro_sub,
+            metro_num,
+        );
         // The next click is the first grid line at or after the playhead.
         // Re-anchor on transport starts and backward seeks; a forward seek
         // keeps the old anchor so crossing grid lines while scrubbing still
@@ -7883,7 +8598,7 @@ impl Proc {
             // Activating the click (or starting/seeking back into a run)
             // drops the anchor one grid line behind the playhead, so the
             // very first block fires the click at the current line.
-            self.metro_idx = (self.pos as f64 / sub_len).ceil() as i64 - 1;
+            self.metro_idx = metro_grid.anchor_before(self.pos as f64);
             self.metro_clock = self.pos as f64;
         } else if seek.is_some() {
             // Forward seek: keep the grid anchor (scrub crossings still
@@ -8244,7 +8959,8 @@ impl Proc {
             // Take capture (raw input; independent of the mix and of the
             // transport — an armed track records whenever there is input,
             // even while the transport is parked at the project end).
-            if any_rec {
+            // v439: no recorder captures during a count-in sub-block.
+            if any_rec && !self.cin_mode {
                 for &ti in &rec_tracks[..nrec] {
                     let t = ti as usize;
                     // v172: plain audio takes capture per-device below;
@@ -8480,31 +9196,29 @@ impl Proc {
             // grid INTO the preview audio (two phase-unsynced metros at
             // once was unusable for composing).
             let mut click = 0.0f32;
-            if live && metro_on && !self.preview_live {
+            if live && self.cin_mode {
+                // v439: the lead-in click rides the metronome voice (so the
+                // tone/envelope are the live click's) on the lead-in grid -
+                // forced on even when the metronome is off.
+                let key = self.cin_lead.key_at((self.cin_off + i as u64) as i64);
+                if key > self.cin_key {
+                    self.cin_key = key;
+                    self.metro_start = self.sample_no as i64;
+                    self.metro_tone = self.cin_lead.tone(key);
+                }
+            } else if live && metro_on && !self.preview_live {
                 let p = if advance {
                     (p0 + i as u64) as f64
                 } else {
                     metro_base + i as f64
                 };
-                let idx = (p / sub_len) as i64;
+                let idx = metro_grid.key_at(p);
                 if idx > self.metro_idx {
                     self.metro_idx = idx;
                     self.metro_start = self.sample_no as i64;
-                    // Tone of this click: the first quarter note of the
-                    // measure is the downbeat, the other quarter notes get
-                    // the plain quarter tone, everything in between gets the
-                    // subdivision tone.
-                    let beat = (idx / metro_sub as i64) % metro_num as i64;
-                    let k = idx % metro_sub as i64;
-                    self.metro_tone = if k == 0 {
-                        if beat == 0 {
-                            0
-                        } else {
-                            1
-                        }
-                    } else {
-                        2
-                    };
+                    // Tone of this click (downbeat / beat / subdivision) —
+                    // decided by the grid seam, per section under a map.
+                    self.metro_tone = metro_grid.tone(idx);
                 }
             }
             if self.metro_start >= 0 {
@@ -8811,7 +9525,7 @@ impl Proc {
                 if let Some(wrapped) = wrap_pos(pos_now, ls, le) {
                     pos_now = wrapped;
                     // Wrap re-anchors the metronome grid without a burst.
-                    self.metro_idx = (pos_now as f64 / sub_len).ceil() as i64 - 1;
+                    self.metro_idx = metro_grid.anchor_before(pos_now as f64);
                     // v42: loop record — every pass commits as its own take
                     // and capture resumes ~50 ms after the wrap; passes
                     // stack as child clips, so the loop ADDS up by playback.
@@ -9835,7 +10549,7 @@ mod tests {
     #[test]
     fn v172_rt_fan_capture_wired() {
         let src = include_str!("mod.rs").replace("\r\n", "\n");
-        let body = super::w4_tests::extract_fn(&src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(&src, "fn process_block_core(");
         // Plain audio takes must NOT get the summed dry sample any more…
         assert!(
             body.contains("if fan_now & (1u128 << t) != 0 {"),
@@ -10014,7 +10728,7 @@ mod tests {
         let mut cl = Clip::new(0, 0);
         cl.fade_in = 4800; // 100 ms
         let mut ev = Vec::new();
-        stage_midi_events(&pat, &cl, 48_000, &mut ev);
+        stage_midi_events(&pat, &cl, 48_000, crate::tempo::TickCtx::legacy(), &mut ev);
         let ons: Vec<_> = ev.iter().filter(|e| e.1 == 3).cloned().collect();
         assert_eq!(ons.len(), 1, "note inside the silent fade start drops");
         assert_eq!(ons[0].0, 24000);
@@ -10023,14 +10737,14 @@ mod tests {
         let mut cl2 = Clip::new(0, 0);
         cl2.gain = 0.5;
         ev.clear();
-        stage_midi_events(&pat, &cl2, 48_000, &mut ev);
+        stage_midi_events(&pat, &cl2, 48_000, crate::tempo::TickCtx::legacy(), &mut ev);
         let ons: Vec<_> = ev.iter().filter(|e| e.1 == 3).cloned().collect();
         assert_eq!(ons.len(), 2);
         assert!(ons.iter().all(|e| e.4 == 50), "gain 0.5: {ons:?}");
         let mut cl3 = Clip::new(0, 0);
         cl3.gain = 4.0;
         ev.clear();
-        stage_midi_events(&pat, &cl3, 48_000, &mut ev);
+        stage_midi_events(&pat, &cl3, 48_000, crate::tempo::TickCtx::legacy(), &mut ev);
         let ons: Vec<_> = ev.iter().filter(|e| e.1 == 3).cloned().collect();
         assert!(ons.iter().all(|e| e.4 == 127), "gain clamps: {ons:?}");
     }
@@ -10090,7 +10804,7 @@ mod tests {
         const BLOCK: usize = 512;
         let mut ev: Vec<(usize, u8, u8, u8, u8)> = Vec::new();
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
-        let mut res = [0.0f32; 16];
+        let mut res = EdoRes::default();
         let sil = vec![0.0f32; BLOCK];
         let mut out = vec![0.0f32; BLOCK];
         let mut ring = 0u64;
@@ -10111,6 +10825,7 @@ mod tests {
                 span_end,
                 BLOCK,
                 48_000,
+                crate::tempo::TickCtx::legacy(),
                 &mut ev,
                 &mut ring,
                 None,
@@ -10120,7 +10835,7 @@ mod tests {
             // The exact live mapper + the queue choke point.
             evq.clear();
             for &(off, kind, ch, d1, d2) in ev.iter() {
-                stage_edo(&mut evq, off.min(BLOCK), kind, ch, d1, d2, &mut res);
+                stage_edo(&mut evq, off.min(BLOCK), kind, ch, d1, d2, &mut res, false);
             }
             e.process_with_midi(&sil, &mut out, &evq);
         }
@@ -10619,11 +11334,11 @@ mod tests {
         let mut ev = Vec::new();
         let mut ring = 0u64;
         stage_track_events(
-            0, &arr, &cache, &[], &live_ev, true, true, 0, 512, 512, 48_000, &mut ev, &mut ring,
+            0, &arr, &cache, &[], &live_ev, true, true, 0, 512, 512, 48_000, crate::tempo::TickCtx::legacy(), &mut ev, &mut ring,
             None,
         );
         stage_track_events(
-            1, &arr, &cache, &[], &live_ev, true, false, 0, 512, 512, 48_000, &mut ev, &mut ring,
+            1, &arr, &cache, &[], &live_ev, true, false, 0, 512, 512, 48_000, crate::tempo::TickCtx::legacy(), &mut ev, &mut ring,
             None,
         );
         ev.sort_unstable();
@@ -10642,7 +11357,7 @@ mod tests {
         let held = vec![(9usize, 3u8, 2u8, 70u8, 90u8)];
         let mut ev = Vec::new();
         stage_track_events(
-            4, &arr, &cache, &[], &held, true, false, 0, 512, 512, 48_000, &mut ev, &mut ring,
+            4, &arr, &cache, &[], &held, true, false, 0, 512, 512, 48_000, crate::tempo::TickCtx::legacy(), &mut ev, &mut ring,
             None,
         );
         assert_eq!(ev, vec![(9, 3, 2, 70, 90)]);
@@ -11748,7 +12463,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     #[test]
     fn v117_live_edge_table_has_no_truncation_guard() {
         let src = include_str!("mod.rs").replace("\r\n", "\n");
-        let body = super::w4_tests::extract_fn(&src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(&src, "fn process_block_core(");
         // Full-body sanity anchor (same pattern as w4_rt_core): the SC tap
         // consumption must be inside the extracted body.
         assert!(
@@ -12480,7 +13195,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         // topo stage sit INSIDE process_block, and the grow-once table size
         // lives in the routing core.
         let src = include_str!("mod.rs");
-        let body = super::w4_tests::extract_fn(src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(src, "fn process_block_core(");
         assert!(
             body.contains("routing::RouteGraph::build(&self.rt_mask"),
             "process_block must materialize the routing graph from the atomics"
@@ -13157,7 +13872,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     #[test]
     fn v189_slot_edge_table_has_no_truncation_guard() {
         let src = include_str!("mod.rs").replace("\r\n", "\n");
-        let body = super::w4_tests::extract_fn(&src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(&src, "fn process_block_core(");
         // The slot taps must be consumed inside the extracted body
         // (full-body sanity anchor, v117 pattern).
         assert!(
@@ -14221,7 +14936,7 @@ mod w4_tests {
         // core.autocrlf), which would hide the "\n    }\n" closing-brace
         // anchor. .gitattributes pins eol=lf; this is defense in depth.
         let src = include_str!("mod.rs").replace("\r\n", "\n");
-        let body = extract_fn(&src, "pub fn process_block(");
+        let body = extract_fn(&src, "fn process_block_core(");
         // Full-body sanity: the playhead/peak publish must be inside.
         assert!(body.contains("self.peak.store(peak_val"), "body truncated");
         // No JACK-specific identifier may appear in the engine core again.
@@ -15692,9 +16407,11 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         );
         assert_eq!(
             src.matches(concat!("mi", "di3_raw(")).count(),
-            13,
+            19,
             "one definition + six stage_edo sites + curve_wire wrapper + \
-             five v167 wire-law pin sites (v164: the EDO pass owns every \
+             five v167 wire-law pin sites + four v416 voice-rotation emits \
+             inside stage_edo (bend writer, off-on-wire, aftertouch-on-wire, \
+             channel-controller mirror) (v164: the EDO pass owns every \
              mapper call; feed sites call only the wrapper)"
         );
         assert_eq!(
@@ -16156,8 +16873,8 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         ];
         for (kind, ch, d1, d2, want) in cases {
             let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
-            let mut res = [0.0f32; 16];
-            stage_edo(&mut evq, 7, *kind, *ch, *d1, *d2, &mut res);
+            let mut res = EdoRes::default();
+            stage_edo(&mut evq, 7, *kind, *ch, *d1, *d2, &mut res, false);
             assert_eq!(evq.len(), 1, "kind {kind} injected extra events");
             assert_eq!(evq[0], (7, *want), "kind {kind} drifted");
         }
@@ -16177,8 +16894,8 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         let raw = crate::midipat::st_to_bend(0.5);
         let bend50 = [0xE1, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8];
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
-        let mut res = [0.0f32; 16];
-        stage_edo(&mut evq, 10, 3, 1, 61, 99, &mut res);
+        let mut res = EdoRes::default();
+        stage_edo(&mut evq, 10, 3, 1, 61, 99, &mut res, false);
         assert_eq!(
             evq,
             vec![(9, bend50), (10, [0x91, 60, 99])],
@@ -16186,14 +16903,20 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         );
         assert_eq!(res[1], 0.5, "residual remembered for the bend lane");
         evq.clear();
-        stage_edo(&mut evq, 10, 0, 1, 61, 0, &mut res);
+        stage_edo(&mut evq, 10, 0, 1, 61, 0, &mut res, false);
         assert_eq!(evq, vec![(10, [0x81, 60, 0])], "off stops the played key");
         evq.clear();
-        stage_edo(&mut evq, 4, 3, 1, 62, 99, &mut res);
-        assert_eq!(evq, vec![(4, [0x91, 61, 99])], "key 62 sits on key 61");
+        stage_edo(&mut evq, 4, 3, 1, 62, 99, &mut res, false);
+        // v416: the wheel LATCHES (key 61 left +50c on it), so the in-tune
+        // note re-centers it first - pre-v416 the +50c leaked into key 62.
+        assert_eq!(
+            evq,
+            vec![(3, [0xE1, 0x00, 0x40]), (4, [0x91, 61, 99])],
+            "key 62 sits on key 61, on a re-centered wheel"
+        );
         assert_eq!(res[1], 0.0, "in-tune note clears the remembered residual");
         evq.clear();
-        stage_edo(&mut evq, 2, 3, 1, 84, 90, &mut res);
+        stage_edo(&mut evq, 2, 3, 1, 84, 90, &mut res, false);
         assert_eq!(
             evq,
             vec![(2, [0x91, 72, 90])],
@@ -16210,8 +16933,8 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         let back = crate::tune::get();
         crate::tune::set(24, 60);
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
-        let mut res = [0.0f32; 16];
-        stage_edo(&mut evq, 0, 3, 1, 61, 99, &mut res); // installs res=+0.5
+        let mut res = EdoRes::default();
+        stage_edo(&mut evq, 0, 3, 1, 61, 99, &mut res, false); // installs res=+0.5
         assert_eq!(evq[0].0, 0, "offset 0 saturates (never wraps)");
         evq.clear();
         let lane = crate::midipat::st_to_bend(1.0);
@@ -16223,6 +16946,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             (lane & 0x7F) as u8,
             ((lane >> 7) & 0x7F) as u8,
             &mut res,
+            false,
         );
         assert_eq!(evq.len(), 1);
         let got = evq[0].1;
@@ -16233,6 +16957,252 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             "lane bend + EDO residual compose into ONE message"
         );
         crate::tune::set(back.0, back.1);
+    }
+
+    // ---- v416 (card t_12453b40): per-note channel rotation (bend path) ----
+
+    /// Decode a staged roll-space bend message to semitones.
+    fn v416_bend_st(m: [u8; 3]) -> f32 {
+        crate::midipat::bend_to_st(((m[2] as u16) << 7) | m[1] as u16)
+    }
+
+    /// (channel, sounded key, wheel in effect) per note-on, replaying the
+    /// stream in order.
+    fn v416_sounded(evq: &[(usize, [u8; 3])]) -> Vec<(u8, u8, f32)> {
+        let mut wheel = [0.0f32; 16];
+        let mut out = Vec::new();
+        for (_, m) in evq {
+            let ch = (m[0] & 0x0F) as usize;
+            match m[0] & 0xF0 {
+                0xE0 => wheel[ch] = v416_bend_st(*m),
+                0x90 => out.push((ch as u8, m[1], wheel[ch])),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn v416_chord_19edo_rotates_notes_onto_distinct_channels() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        let keys = [60u8, 65, 69, 74];
+        for k in keys {
+            stage_edo(&mut evq, 10, 3, 1, k, 99, &mut res, false);
+        }
+        let sounded = v416_sounded(&evq);
+        assert_eq!(sounded.len(), 4);
+        // Every sounding note carries ITS OWN exact residual: pitch error
+        // (nearest key + wheel vs the exact EDO pitch) is sub-cent.
+        for (k, (_, key, wheel)) in keys.iter().zip(&sounded) {
+            let want = crate::tune::key(19, 60, *k) as f32 + 69.0;
+            let got = *key as f32 + wheel;
+            assert!((got - want).abs() < 0.005, "key {k}: sounds {got} want {want}");
+        }
+        // Notes with DIFFERENT residuals never share a channel.
+        for i in 0..sounded.len() {
+            for j in i + 1..sounded.len() {
+                if (sounded[i].2 - sounded[j].2).abs() > 1e-3 {
+                    assert_ne!(sounded[i].0, sounded[j].0, "notes {i}/{j} share a wheel");
+                }
+            }
+        }
+        assert_eq!(sounded[0].0, 1, "first note stays on its own channel");
+        let chans: std::collections::HashSet<u8> = sounded.iter().map(|s| s.0).collect();
+        assert!(chans.len() >= 3, "a 4-note 19-EDO chord uses >=3 channels: {sounded:?}");
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v416_note_off_follows_the_rotated_channel() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        let keys = [60u8, 65, 69];
+        for k in keys {
+            stage_edo(&mut evq, 0, 3, 1, k, 99, &mut res, false);
+        }
+        let ons: Vec<(u8, u8)> = evq
+            .iter()
+            .filter(|(_, m)| m[0] & 0xF0 == 0x90)
+            .map(|(_, m)| (m[0] & 0x0F, m[1]))
+            .collect();
+        // Release in a DIFFERENT order than pressed.
+        for i in [2usize, 0, 1] {
+            evq.clear();
+            stage_edo(&mut evq, 5, 0, 1, keys[i], 0, &mut res, false);
+            assert_eq!(evq.len(), 1);
+            let m = evq[0].1;
+            assert_eq!(m[0] & 0xF0, 0x80);
+            assert_eq!((m[0] & 0x0F, m[1]), ons[i], "off of key {} hits its on", keys[i]);
+        }
+        assert_eq!(res.tracked(), 0, "table empties with the chord");
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v416_mono_and_in_tune_chords_stay_on_the_source_channel() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        // A mono run (each note released before the next): never rotates.
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        for k in [60u8, 65, 69, 74] {
+            stage_edo(&mut evq, 4, 3, 2, k, 90, &mut res, false);
+            stage_edo(&mut evq, 8, 0, 2, k, 0, &mut res, false);
+        }
+        assert!(evq.iter().all(|(_, m)| m[0] & 0x0F == 2), "mono line leaves ch 2: {evq:?}");
+        // Two keys sharing one residual (an octave apart) share the channel.
+        evq.clear();
+        let mut res = EdoRes::default();
+        stage_edo(&mut evq, 0, 3, 3, 60, 90, &mut res, false);
+        stage_edo(&mut evq, 0, 3, 3, 79, 90, &mut res, false); // 19 steps = one octave
+        assert!(evq.iter().all(|(_, m)| m[0] & 0x0F == 3), "same residual shares: {evq:?}");
+        // 12-EDO is byte-identical, tracked or not.
+        crate::tune::set(12, 60);
+        evq.clear();
+        let mut res = EdoRes::default();
+        for k in [60u8, 64, 67] {
+            stage_edo(&mut evq, 0, 3, 5, k, 90, &mut res, false);
+        }
+        assert_eq!(evq, vec![(0, [0x95, 60, 90]), (0, [0x95, 64, 90]), (0, [0x95, 67, 90])]);
+        assert_eq!(res.tracked(), 0, "12-EDO tracks nothing");
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v416_lane_bend_follows_every_rotated_voice() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        for k in [60u8, 65, 69] {
+            stage_edo(&mut evq, 0, 3, 1, k, 99, &mut res, false);
+        }
+        let live = v416_sounded(&evq);
+        evq.clear();
+        let lane = crate::midipat::st_to_bend(1.0);
+        stage_edo(&mut evq, 9, 5, 1, (lane & 0x7F) as u8, ((lane >> 7) & 0x7F) as u8, &mut res, false);
+        let by_ch: std::collections::HashMap<u8, f32> =
+            evq.iter().map(|(_, m)| (m[0] & 0x0F, v416_bend_st(*m))).collect();
+        assert_eq!(by_ch.len(), 3, "one bend per occupied channel: {evq:?}");
+        for (ch, _, wheel) in live {
+            let got = by_ch[&ch];
+            assert!((got - (1.0 + wheel)).abs() < 0.003, "ch {ch}: lane+own residual, got {got}");
+        }
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v416_exhaustion_degrades_to_shared_channel_never_drops_a_note() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        // 40 distinct keys held at once: far beyond 16 channels / 24 voices.
+        for k in 30u8..70 {
+            stage_edo(&mut evq, 0, 3, 0, k, 99, &mut res, false);
+        }
+        let ons = evq.iter().filter(|(_, m)| m[0] & 0xF0 == 0x90).count();
+        assert_eq!(ons, 40, "every note-on still staged");
+        // An off of an untracked key falls back to source channel + nearest key.
+        evq.clear();
+        stage_edo(&mut evq, 1, 0, 0, 69, 0, &mut res, false);
+        assert_eq!(evq.len(), 1);
+        assert_eq!(evq[0].1[0] & 0xF0, 0x80);
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v416_tuned_path_never_rotates() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        for k in [60u8, 65, 69] {
+            stage_edo(&mut evq, 0, 3, 1, k, 99, &mut res, true);
+        }
+        assert!(evq.iter().all(|(_, m)| m[0] & 0x0F == 1 || m[0] == 0xF5), "{evq:?}");
+        assert_eq!(res.tracked(), 0, "per-note-tuned entries keep no voice table");
+        crate::tune::set(back.0, back.1);
+    }
+
+    // ---- v400 (card t_fa75827a): exact per-note tuning staging ----
+
+    #[test]
+    fn v400_stage_tuned_chord_carries_one_tuning_per_note_and_no_bend() {
+        // 19-EDO chord on ONE channel, capable target: every note-on is
+        // preceded by ITS OWN tuning carrier; no 0xE0 bend anywhere.
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+        let mut res = EdoRes::default();
+        let keys = [60u8, 65, 69];
+        for k in keys {
+            stage_edo(&mut evq, 10, 3, 1, k, 99, &mut res, true);
+        }
+        assert_eq!(evq.len(), 6, "one carrier + one note-on per chord note");
+        assert!(
+            evq.iter().all(|(_, m)| m[0] & 0xF0 != 0xE0),
+            "capable path injects NO channel pitch bend: {evq:?}"
+        );
+        assert_eq!(res[1], 0.0, "no shared channel residual state");
+        for (i, k) in keys.iter().enumerate() {
+            let (key, r) = crate::tune::residual(19, 60, *k);
+            let (car, on) = (evq[2 * i].1, evq[2 * i + 1].1);
+            assert_eq!(car[0], 0xF5, "carrier precedes its own note-on");
+            assert_eq!(on, [0x91, key, 99]);
+            let got = tune_st(car[1], car[2]);
+            let err_cents = (got - r as f64).abs() * 100.0;
+            assert!(err_cents < 0.02, "key {k}: carrier {got} vs residual {r} ({err_cents} c)");
+        }
+        // The chord really does have DIFFERENT per-note offsets (the bug:
+        // one shared bend could only represent one of them).
+        let r0 = tune_st(evq[0].1[1], evq[0].1[2]);
+        let r1 = tune_st(evq[2].1[1], evq[2].1[2]);
+        assert!((r0 - r1).abs() > 0.05, "chord residuals differ ({r0} vs {r1})");
+        // Off stops the key that played; lane bends compose to the bare lane.
+        evq.clear();
+        stage_edo(&mut evq, 3, 0, 1, 65, 0, &mut res, true);
+        assert_eq!(evq.len(), 1);
+        assert_eq!(evq[0].1[0], 0x81);
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v400_stage_incapable_target_keeps_the_bend_path_and_n12_is_identical() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let (mut ra, mut rb) = (EdoRes::default(), EdoRes::default());
+        stage_edo(&mut a, 10, 3, 1, 65, 99, &mut ra, false);
+        assert_eq!(a.len(), 2, "legacy: bend + note-on");
+        assert_eq!(a[0].1[0], 0xE1, "legacy residual rides the channel wheel");
+        assert!(ra[1] != 0.0, "legacy keeps the channel residual");
+        // N=12: tuned true/false are BYTE-identical (no carrier at all).
+        crate::tune::set(12, 60);
+        for k in [60u8, 61, 77] {
+            a.clear();
+            b.clear();
+            stage_edo(&mut a, 4, 3, 2, k, 90, &mut ra, false);
+            stage_edo(&mut b, 4, 3, 2, k, 90, &mut rb, true);
+            assert_eq!(a, b, "12-EDO must not depend on the capability");
+            assert_eq!(a, vec![(4, [0x92, k, 90])]);
+        }
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v400_tune_carrier_roundtrip_is_sub_cent() {
+        for st in [-0.5f32, -0.263, -0.0001, 0.0, 0.1, 0.4999, 0.5] {
+            let raw = tune_raw(st);
+            let back = tune_st((raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8);
+            assert!((back - st as f64).abs() * 100.0 < 0.02, "{st} -> {back}");
+        }
+        assert_eq!(tune_raw(0.0), 8192, "zero offset = offset-binary center");
     }
 
     // ---- v167 (card t_879a77ef): drawn-curve carrier laws ----
@@ -16841,7 +17811,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             "the sweep builder is called exactly once — in set_project"
         );
         // PLACEMENT law: the table Arc-swap precedes clip-window build.
-        let body = super::w4_tests::extract_fn(src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(src, "fn process_block_core(");
         let swap = body
             .find(concat!("if xf_table_swap", "_ok("))
             .expect("pair-table swap guard missing from process_block");
@@ -17023,5 +17993,824 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             !src.contains(concat!("Gate on the RT thread ", "via")),
             "the false monitor_on doc claim must stay retired (v345)"
         );
+    }
+}
+
+
+/// v420 (card t_a5702a9a, docs/TEMPO-MAP-DESIGN.md § 6.2/§ 8): the engine's
+/// MIDI staging follows the published tempo map.
+#[cfg(test)]
+mod v420_tests {
+    use super::*;
+    use crate::arrange::{Arrangement, Clip};
+    use crate::midipat::{Note, Pattern, PPQ};
+    use crate::tempo::{TempoMap, TickCtx};
+
+    const SR: u32 = 48_000;
+
+    /// 120 bpm 4/4 for 2 bars, then 90 bpm 3/4 onward.
+    fn two_sections() -> TempoMap {
+        let mut m = TempoMap::single(120, 4, 1);
+        let b = m.insert(2).unwrap();
+        m.set(b, 90, 3, 4, 1).unwrap();
+        m
+    }
+
+    fn note(start: u32, len: u32) -> Note {
+        Note { ch: 0, note: 60, vel: 100, press: 0, start, len, bend: None }
+    }
+
+    /// v429: only `Rhythm` clips walk the map — the v420 map pins use these.
+    fn rhythm_clip(pos: u64) -> Clip {
+        let mut c = Clip::new(0, pos);
+        c.follow = crate::tempo::Follow::Rhythm;
+        c
+    }
+
+    /// Notes at every quarter of a 12-quarter pattern (bar 0-1 = 8 quarters
+    /// at 120, then 4 quarters at 90).
+    fn pat12() -> Pattern {
+        let mut p = Pattern::new(120);
+        p.len_ticks = 12 * PPQ as u32;
+        for q in 0..12u32 {
+            p.notes.push(note(q * PPQ as u32, PPQ as u32 / 2));
+        }
+        p
+    }
+
+    fn ons(ev: &[(u64, u8, u8, u8, u8)]) -> Vec<u64> {
+        let mut v: Vec<u64> = ev.iter().filter(|e| e.1 == 3).map(|e| e.0).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// ACCEPTANCE 1: a 2-section map (120 bpm 4/4 then 90 bpm 3/4) renders
+    /// note-on sample positions EXACTLY per the conversion seam — pinned
+    /// against both the seam's walk and hand-computed constants.
+    #[test]
+    fn v420_two_section_note_ons_follow_the_seam() {
+        let c = two_sections().compile(SR);
+        let (b1, _) = c.section_bounds(1);
+        assert_eq!(b1, 192_000, "2 bars x 4 q x 24000 spq");
+        let pat = pat12();
+        let cl = rhythm_clip(0);
+        let mut ev = Vec::new();
+        stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
+        let got = ons(&ev);
+        let want: Vec<u64> = (0..12u64)
+            .map(|q| {
+                if q < 8 {
+                    q * 24_000
+                } else {
+                    192_000 + (q - 8) * 32_000 // 90 bpm = 32000 samples/quarter
+                }
+            })
+            .collect();
+        assert_eq!(got, want, "hand constants");
+        for (q, g) in got.iter().enumerate() {
+            assert_eq!(*g, c.walk_ticks(0, q as u32 * PPQ as u32), "seam walk q={q}");
+        }
+        // A legacy (no map) stage of the same clip must DIFFER after the
+        // boundary — the pin really exercises the map.
+        let mut lev = Vec::new();
+        stage_midi_events(&pat, &cl, SR, TickCtx::legacy(), &mut lev);
+        assert_ne!(ons(&lev), got);
+        assert_eq!(ons(&lev)[..8], got[..8], "section 0 is untouched");
+    }
+
+    /// A note straddling the boundary: its note-off lands where the SEAM
+    /// says (the tail of the note runs at the new tempo).
+    #[test]
+    fn v420_note_straddling_a_boundary_spans_both_tempos() {
+        let c = two_sections().compile(SR);
+        let mut pat = Pattern::new(120);
+        pat.len_ticks = 12 * PPQ as u32;
+        // starts 1 quarter before the boundary, 3 quarters long
+        pat.notes.push(note(7 * PPQ as u32, 3 * PPQ as u32));
+        let mut ev = Vec::new();
+        stage_midi_events(&pat, &rhythm_clip(0), SR, TickCtx::new(Some(&c), SR), &mut ev);
+        let on = ev.iter().find(|e| e.1 == 3).unwrap().0;
+        let off = ev.iter().find(|e| e.1 == 0).unwrap().0;
+        assert_eq!(on, 7 * 24_000);
+        // 1 quarter at 120 (to 192000) + 2 quarters at 90 (64000)
+        assert_eq!(off, 192_000 + 64_000);
+    }
+
+    /// A clip placed INSIDE section 1 plays at that section's tempo (the
+    /// walk starts at the clip, not at bar 0).
+    #[test]
+    fn v420_clip_inside_a_later_section_uses_its_tempo() {
+        let c = two_sections().compile(SR);
+        let mut pat = Pattern::new(120); // authored at 120, plays at 90
+        pat.notes.push(note(PPQ as u32, 120));
+        let cl = rhythm_clip(200_000);
+        let mut ev = Vec::new();
+        stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
+        assert_eq!(ons(&ev), vec![200_000 + 32_000]);
+    }
+
+    /// `Clip.cut` (head trim) stays pattern-relative: the surviving notes
+    /// keep their walked positions measured from the clip start.
+    #[test]
+    fn v420_cut_head_walks_from_the_clip_start() {
+        let c = two_sections().compile(SR);
+        let pat = pat12();
+        let mut cl = rhythm_clip(100_000);
+        cl.cut = 48_000; // 2 quarters of pattern time at 120 bpm
+        let mut ev = Vec::new();
+        stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
+        let got = ons(&ev);
+        assert_eq!(got.len(), 10, "quarters 0,1 trimmed away");
+        // quarter 2 sits at the clip start; quarter q at walk((q-2)*PPQ).
+        for (i, g) in got.iter().enumerate() {
+            let q = i as u32 + 2;
+            assert_eq!(*g, 100_000 + c.walk_len(100_000, (q - 2) * PPQ as u32), "q={q}");
+        }
+    }
+
+    /// ACCEPTANCE 2: a single-section map (or none, or a wrong-rate one) is
+    /// BYTE-IDENTICAL to the legacy path for every staged lane, over the
+    /// bpm x clip-offset x cut sweep.
+    #[test]
+    fn v420_single_section_is_byte_identical_to_legacy() {
+        let mut base = pat12();
+        base.ccs.push(crate::midipat::Cc { at: 100, ch: 0, num: 1, val: 5 });
+        for bpm in [20u32, 77, 90, 120, 133, 300] {
+            let one = TempoMap::single(bpm, 4, 1).compile(SR);
+            let other_rate = TempoMap::single(bpm, 4, 1).compile(44_100);
+            let mut p = base.clone();
+            p.bpm = bpm as u16;
+            for (pos, cut) in [(0u64, 0u64), (12_345, 0), (7, 4_321)] {
+                let mut cl = Clip::new(0, pos);
+                cl.cut = cut;
+                let mut a = Vec::new();
+                stage_midi_events(&p, &cl, SR, TickCtx::legacy(), &mut a);
+                for ctx in [
+                    TickCtx::new(Some(&one), SR),
+                    TickCtx::new(None, SR),
+                    TickCtx::new(Some(&other_rate), SR),
+                ] {
+                    assert!(!ctx.follows_map());
+                    let mut b = Vec::new();
+                    stage_midi_events(&p, &cl, SR, ctx, &mut b);
+                    assert_eq!(a, b, "bpm {bpm} pos {pos} cut {cut}");
+                }
+            }
+        }
+    }
+
+    /// The RT stager (`stage_track_events`) follows the map block by block:
+    /// every note-on lands at the seam sample, offsets are block-relative.
+    #[test]
+    fn v420_rt_stager_follows_the_map_across_blocks() {
+        let c = two_sections().compile(SR);
+        let pat = pat12();
+        let mut arr = Arrangement::default();
+        arr.insert(0, 0, rhythm_clip(0));
+        let cache: Vec<Option<Arc<Pattern>>> = vec![Some(Arc::new(pat))];
+        const BLOCK: usize = 512;
+        let mut abs = Vec::new();
+        let mut ring = 0u64;
+        for p0 in (0..300_000usize).step_by(BLOCK) {
+            let mut ev = Vec::new();
+            stage_track_events(
+                0, &arr, &cache, &[], &[], false, true, p0 as u64, (p0 + BLOCK) as u64, BLOCK,
+                SR, TickCtx::new(Some(&c), SR), &mut ev, &mut ring, None,
+            );
+            for e in ev.iter().filter(|e| e.1 == 3) {
+                abs.push(p0 as u64 + e.0 as u64);
+            }
+        }
+        let want: Vec<u64> = (0..12u32).map(|q| c.walk_ticks(0, q * PPQ as u32)).collect();
+        assert_eq!(abs, want);
+    }
+
+    /// Engine publish seam: `set_tempo_map` bumps the gen, round-trips the
+    /// Arc, and clears with `None`.
+    #[test]
+    fn v420_engine_publishes_the_tempo_map() {
+        let e = Engine::new();
+        assert!(e.tempo_map().is_none());
+        let g0 = e.tempo_gen();
+        let m = Arc::new(two_sections().compile(SR));
+        e.set_tempo_map(Some(m.clone()));
+        assert_eq!(e.tempo_gen(), g0 + 1);
+        assert_eq!(e.tempo_map().unwrap().len(), 2);
+        e.set_tempo_map(None);
+        assert!(e.tempo_map().is_none());
+        assert_eq!(e.tempo_gen(), g0 + 2);
+    }
+
+    /// Offline sync push: a multi-section map reports the playing section's
+    /// tempo, its bar length in quarters and the CONTINUOUS quarter
+    /// position; a single-section map (or none) keeps the legacy numbers.
+    #[test]
+    fn v420_sync_push_follows_the_map() {
+        let e = Engine::new();
+        let legacy = offline_sync(&e, SR, 96_000);
+        e.set_tempo_map(Some(Arc::new(TempoMap::single(120, 4, 1).compile(SR))));
+        let one = offline_sync(&e, SR, 96_000);
+        assert_eq!(legacy.bpm.to_bits(), one.bpm.to_bits());
+        assert_eq!(legacy.pos_beats.to_bits(), one.pos_beats.to_bits());
+        let c = Arc::new(two_sections().compile(SR));
+        e.set_tempo_map(Some(c.clone()));
+        let s0 = offline_sync(&e, SR, 96_000); // 4 quarters in, section 0
+        assert_eq!((s0.bpm, s0.beats_per_bar, s0.pos_beats), (120.0, 4.0, 4.0));
+        let s1 = offline_sync(&e, SR, 192_000 + 32_000); // 1 quarter into 3/4 @ 90
+        assert_eq!((s1.bpm, s1.beats_per_bar), (90.0, 3.0));
+        assert!((s1.pos_beats - 9.0).abs() < 1e-9, "pos_beats {}", s1.pos_beats);
+    }
+}
+
+/// v431 (card t_6b784bc9, docs/TEMPO-MAP-DESIGN.md 6.2/7): PRESERVE RHYTHM
+/// audio clips are time-stretched across tempo sections; PRESERVE TIME (the
+/// default) is today's render, byte-identical.
+#[cfg(test)]
+mod v431_tests {
+    use super::*;
+    use crate::arrange::Clip;
+    use crate::tempo::{Follow, TempoMap};
+
+    const SR: u32 = 48_000;
+    /// 4 bars of 4/4 @ 120 bpm = 16 quarters x 24000 spq.
+    const CLIP: usize = 384_000;
+
+    /// 120 bpm for 2 bars (192 000 samples), then 90 bpm.
+    fn map() -> Arc<crate::tempo::CompiledMap> {
+        let mut m = TempoMap::single(120, 4, 1);
+        let b = m.insert(2).unwrap();
+        m.set(b, 90, 4, 4, 1).unwrap();
+        Arc::new(m.compile(SR))
+    }
+
+    fn tone() -> Arc<[f32]> {
+        (0..CLIP)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / SR as f32).sin())
+            .collect::<Vec<f32>>()
+            .into()
+    }
+
+    /// Engine holding ONE 4-bar tone clip at 0 with the given mode/map.
+    fn engine(follow: Follow, m: Option<Arc<crate::tempo::CompiledMap>>) -> Arc<Engine> {
+        let e = Engine::new();
+        e.set_sample_rate(SR);
+        e.set_tempo_map(m);
+        let mut cl = Clip::new(0, 0);
+        cl.follow = follow;
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, cl);
+        e.set_project(Arc::new(vec![tone()]), Arc::new(arr), CLIP as u64);
+        e
+    }
+
+    fn render(e: &Engine) -> Vec<f32> {
+        e.render_project().expect("project renders")
+    }
+
+    /// Index one past the last non-silent sample.
+    fn sounding_len(v: &[f32]) -> usize {
+        v.iter().rposition(|x| x.abs() > 1e-4).map(|i| i + 1).unwrap_or(0)
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The definition at the 120 -> 90 boundary: 8 quarters play in the
+    /// 120 section, 8 more in the 90 section (32 000 spq).
+    #[test]
+    fn v431_warp_segments_follow_the_definition() {
+        let segs = map().warp_segments(0, CLIP as u64, 120);
+        let v: Vec<(u64, u64)> = segs.iter().map(|s| (s.in_len, s.out_len)).collect();
+        assert_eq!(v, vec![(192_000, 192_000), (192_000, 256_000)]);
+        // A clip wholly inside the 90 section whose native tempo is the
+        // section's own: nothing to stretch.
+        let inside = map().warp_segments(192_000, 64_000, 90);
+        assert!(inside.iter().all(|s| s.is_identity()), "{inside:?}");
+        // Native 120 audio laid wholly inside 90: ratio 4/3 over one segment.
+        let one = map().warp_segments(192_000, 48_000, 120);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].in_len, one[0].out_len), (48_000, 64_000));
+    }
+
+    /// PRESERVE RHYTHM: rendered length = the stretched definition.
+    #[test]
+    fn v431_rhythm_render_length_matches_the_definition() {
+        let e = engine(Follow::Rhythm, Some(map()));
+        let out = render(&e);
+        let n = sounding_len(&out);
+        assert!(n.abs_diff(448_000) <= 8, "rhythm length {n}, want 448000 (192000 + 256000)");
+        assert!(e.proj_len() >= 448_000, "project grew to hold the stretched clip");
+    }
+
+    /// PRESERVE TIME: plays at native speed whatever the map says.
+    #[test]
+    fn v431_time_render_length_is_native() {
+        let e = engine(Follow::Time, Some(map()));
+        let out = render(&e);
+        assert!(sounding_len(&out).abs_diff(CLIP) <= 8, "time length {}", sounding_len(&out));
+    }
+
+    /// No clicks at the seam: peak stays at the source's, and the largest
+    /// sample-to-sample step around the boundary stays within ~2x the
+    /// source's own maximum slope (a raw concatenation of two phases of a
+    /// 440 Hz tone jumps by far more).
+    #[test]
+    fn v431_rhythm_seam_has_no_click() {
+        let e = engine(Follow::Rhythm, Some(map()));
+        let out = render(&e);
+        let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!((0.45..=0.56).contains(&peak), "peak {peak}");
+        let slope = 0.5 * 2.0 * std::f32::consts::PI * 440.0 / SR as f32; // ~0.0288
+        let seam = 192_000usize;
+        let mut worst = 0.0f32;
+        for i in (seam - 2048)..(seam + 2048) {
+            worst = worst.max((out[i + 1] - out[i]).abs());
+        }
+        assert!(worst < 2.0 * slope, "seam step {worst} vs source slope {slope}");
+        // And nowhere else in the clip either.
+        let all = out[..440_000].windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(all < 2.0 * slope, "max step {all} vs {slope}");
+    }
+
+    /// DEFAULT = today's render, byte-identical: a Time clip under a
+    /// multi-section map renders the same bits as with no map at all, and a
+    /// Rhythm clip with no map / one section is identical too.
+    #[test]
+    fn v431_default_mode_render_is_byte_identical() {
+        let none = bits(&render(&engine(Follow::Time, None)));
+        assert_eq!(none, bits(&render(&engine(Follow::Time, Some(map())))));
+        assert_eq!(none, bits(&render(&engine(Follow::Rhythm, None))));
+        let one = Arc::new(TempoMap::single(120, 4, 1).compile(SR));
+        assert_eq!(none, bits(&render(&engine(Follow::Rhythm, Some(one)))));
+        // Anti-vacuity: the Rhythm render under the 2-section map differs.
+        assert_ne!(none, bits(&render(&engine(Follow::Rhythm, Some(map())))));
+    }
+
+    /// A map edit AFTER the project push re-warps (and clearing the map
+    /// restores the native render) without a second set_project.
+    #[test]
+    fn v431_map_edit_rewarps_published_clip() {
+        let e = engine(Follow::Rhythm, None);
+        let native = sounding_len(&render(&e));
+        assert!(native.abs_diff(CLIP) <= 8);
+        e.set_tempo_map(Some(map()));
+        assert!(sounding_len(&render(&e)).abs_diff(448_000) <= 8);
+        e.set_tempo_map(None);
+        assert!(sounding_len(&render(&e)).abs_diff(CLIP) <= 8);
+    }
+
+    /// Warp bake is cached: the same source/segments hit one buffer.
+    #[test]
+    fn v431_bake_is_cached_per_source_and_segments() {
+        let e = engine(Follow::Rhythm, Some(map()));
+        let a1 = e.assets();
+        let (sa, sr, _) = e.src_proj.lock().unwrap().clone().unwrap();
+        e.set_project(sa, sr, CLIP as u64);
+        let a2 = e.assets();
+        assert_eq!(a1.len(), 2, "source + one baked buffer");
+        assert!(Arc::ptr_eq(&a1[1], &a2[1]), "re-publish reuses the bake");
+        assert_eq!(e.bake_cache.lock().unwrap().len(), 1);
+    }
+}
+
+/// v429 (tm-toggle-midi, t_4f26892d): MIDI clips honor the per-clip
+/// preserve-rhythm / preserve-time toggle across a tempo change.
+#[cfg(test)]
+mod v429_tests {
+    use super::*;
+    use crate::arrange::{Arrangement, Clip};
+    use crate::midipat::{Note, Pattern, PPQ};
+    use crate::tempo::{Follow, TempoMap, TickCtx};
+
+    const SR: u32 = 48_000;
+
+    /// 120 bpm for 2 bars of 4/4, then 60 bpm.
+    fn map() -> TempoMap {
+        let mut m = TempoMap::single(120, 4, 1);
+        let b = m.insert(2).unwrap();
+        m.set(b, 60, 4, 4, 1).unwrap();
+        m
+    }
+
+    fn pat() -> Pattern {
+        let mut p = Pattern::new(120);
+        p.len_ticks = 12 * PPQ as u32;
+        for q in 0..12u32 {
+            p.notes.push(Note { ch: 0, note: 60, vel: 100, press: 0, start: q * PPQ as u32, len: 120, bend: None });
+        }
+        p
+    }
+
+    fn ons(ev: &[(u64, u8, u8, u8, u8)]) -> Vec<u64> {
+        let mut v: Vec<u64> = ev.iter().filter(|e| e.1 == 3).map(|e| e.0).collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn stage(mode: Follow) -> Vec<u64> {
+        let c = map().compile(SR);
+        let mut cl = Clip::new(0, 0);
+        cl.follow = mode;
+        let mut ev = Vec::new();
+        stage_midi_events(&pat(), &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
+        ons(&ev)
+    }
+
+    /// RHYTHM: beat positions kept, wall-time stretches - notes after the
+    /// boundary (bar 2 = 192000) sit 48000 samples apart (60 bpm).
+    #[test]
+    fn v429_rhythm_clip_keeps_beats_and_stretches_wall_time() {
+        let got = stage(Follow::Rhythm);
+        let want: Vec<u64> = (0..12u64)
+            .map(|q| if q < 8 { q * 24_000 } else { 192_000 + (q - 8) * 48_000 })
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// TIME: wall-time positions kept (pattern's own 120 bpm), beats shift
+    /// - the map's tempo change never moves a note.
+    #[test]
+    fn v429_time_clip_keeps_wall_time_across_the_change() {
+        let got = stage(Follow::Time);
+        let want: Vec<u64> = (0..12u64).map(|q| q * 24_000).collect();
+        assert_eq!(got, want);
+    }
+
+    /// DEFAULT = today: a fresh clip is `Time` and stages byte-identical to
+    /// the legacy (map-less) path, for the whole event list.
+    #[test]
+    fn v429_default_mode_is_todays_behavior_exactly() {
+        assert_eq!(Clip::new(0, 0).follow, Follow::Time);
+        let c = map().compile(SR);
+        for (pos, cut) in [(0u64, 0u64), (150_000, 0), (30_000, 24_000)] {
+            let mut cl = Clip::new(0, pos);
+            cl.cut = cut;
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            stage_midi_events(&pat(), &cl, SR, TickCtx::legacy(), &mut a);
+            stage_midi_events(&pat(), &cl, SR, TickCtx::new(Some(&c), SR), &mut b);
+            assert_eq!(a, b, "pos {pos} cut {cut}");
+        }
+    }
+
+    /// The RT block stager honors the toggle per clip.
+    #[test]
+    fn v429_rt_stager_gates_the_walk_per_clip() {
+        let c = map().compile(SR);
+        let mut abs: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+        for (i, mode) in [Follow::Time, Follow::Rhythm].into_iter().enumerate() {
+            let mut cl = Clip::new(0, 0);
+            cl.follow = mode;
+            let mut arr = Arrangement::default();
+            arr.insert(0, 0, cl);
+            let cache: Vec<Option<Arc<Pattern>>> = vec![Some(Arc::new(pat()))];
+            let mut ring = 0u64;
+            const BLOCK: usize = 512;
+            for p0 in (0..700_000usize).step_by(BLOCK) {
+                let mut ev = Vec::new();
+                stage_track_events(
+                    0, &arr, &cache, &[], &[], false, true, p0 as u64, (p0 + BLOCK) as u64, BLOCK,
+                    SR, TickCtx::new(Some(&c), SR), &mut ev, &mut ring, None,
+                );
+                for e in ev.iter().filter(|e| e.1 == 3) {
+                    abs[i].push(p0 as u64 + e.0 as u64);
+                }
+            }
+        }
+        assert_eq!(abs[0], (0..12u64).map(|q| q * 24_000).collect::<Vec<_>>());
+        assert_eq!(abs[1][8], 192_000);
+        assert_eq!(abs[1][9], 240_000);
+        assert_ne!(abs[0], abs[1]);
+    }
+
+    /// Clip length follows the mode: a Rhythm clip's `alen` is the walked
+    /// span (2 bars at 120 + 4 quarters at 60), a Time clip's the pattern's.
+    #[test]
+    fn v429_clip_length_follows_the_mode() {
+        let c = map().compile(SR);
+        let tc = TickCtx::new(Some(&c), SR);
+        let p = pat();
+        let mut cl = Clip::new(0, 0);
+        assert_eq!(tc.alen(&p, &cl, SR), p.len_samples(SR));
+        cl.follow = Follow::Rhythm;
+        assert_eq!(tc.alen(&p, &cl, SR), 192_000 + 4 * 48_000);
+    }
+}
+
+// ---- v439 (card t_7474aac2): COUNT-IN before a recording starts ------------
+// The RT half is driven through `process_block` (new_proc + stub BlockIo, the
+// v117/v281 idiom): 120 bpm 4/4 @ 48k = 24000 samples per beat, so a 2-bar
+// count-in is 8 clicks and a 192000-sample lead-in.
+#[cfg(test)]
+mod v439_tests {
+    use super::*;
+
+    const SR: u32 = 48_000;
+    const BEAT: usize = 24_000;
+
+    /// Slot 0 serves both directions; the input is a unique ramp
+    /// (`base + i + 1`) so a take's first sample names its source frame.
+    struct Io {
+        inp: Vec<f32>,
+        out: Vec<f32>,
+    }
+    impl crate::backend::BlockIo for Io {
+        fn in_buf(&self, slot: usize) -> *const f32 {
+            if slot == 0 {
+                self.inp.as_ptr()
+            } else {
+                std::ptr::null()
+            }
+        }
+        fn out_buf(&self, slot: usize) -> *mut f32 {
+            if slot == 0 {
+                self.out.as_ptr() as *mut f32
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    fn rig() -> (Arc<Engine>, Proc, std::sync::mpsc::Receiver<Evt>) {
+        let e = Engine::new();
+        e.set_sample_rate(SR);
+        // Output capture must be the CLICK only (the input monitor would
+        // pass the ramp straight through).
+        e.set_monitor_on(false);
+        e.ensure_dev_bufs();
+        let (h, rx) = std::sync::mpsc::sync_channel::<Evt>(4096);
+        let p = new_proc(
+            EvtTx(h),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(crate::meter::MeterRing::new()),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(1)), // slot 0 connected as input
+            Arc::new(AtomicU64::new(1)), // mono-fold output (v117 idiom)
+            Arc::new(AtomicU64::new(1)),
+            e.clone(),
+            SR,
+        );
+        (e, p, rx)
+    }
+
+    /// Run `total` frames in blocks of `n` (event offsets per block via
+    /// `midi_at`), returning the output stream.
+    fn run(p: &mut Proc, total: usize, n: usize, midi_at: &dyn Fn(usize) -> Vec<(u32, Vec<u8>)>) -> Vec<f32> {
+        run_from(p, 0, total, n, midi_at)
+    }
+
+    /// `base` = absolute frame of the first block (keeps the input ramp and
+    /// the MIDI schedule continuous across calls).
+    fn run_from(
+        p: &mut Proc,
+        base: usize,
+        total: usize,
+        n: usize,
+        midi_at: &dyn Fn(usize) -> Vec<(u32, Vec<u8>)>,
+    ) -> Vec<f32> {
+        let mut out = Vec::with_capacity(total);
+        let mut done = 0usize;
+        while done < total {
+            let inp: Vec<f32> = (0..n).map(|i| (base + done + i + 1) as f32).collect();
+            let io = Io { inp, out: vec![0.0; n] };
+            let mut evs = midi_at(base + done);
+            p.process_block(n, &mut evs, &io);
+            let take = n.min(total - done);
+            out.extend_from_slice(&io.out[..take]);
+            done += n;
+        }
+        out
+    }
+
+    fn no_midi(_: usize) -> Vec<(u32, Vec<u8>)> {
+        Vec::new()
+    }
+
+    /// Onsets of the click stream: first non-silent sample after >= 2000
+    /// silent ones, with the click's peak.
+    fn onsets(out: &[f32]) -> Vec<(usize, f32)> {
+        let mut v = Vec::new();
+        let mut quiet = 100_000usize;
+        let mut cur: Option<(usize, f32)> = None;
+        for (i, s) in out.iter().enumerate() {
+            if s.abs() > 1e-6 {
+                if quiet >= 2000 {
+                    if let Some(c) = cur.take() {
+                        v.push(c);
+                    }
+                    cur = Some((i, 0.0));
+                }
+                if let Some(c) = cur.as_mut() {
+                    c.1 = c.1.max(s.abs());
+                }
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+        if let Some(c) = cur {
+            v.push(c);
+        }
+        v
+    }
+
+    fn arm_audio_take(e: &Engine) {
+        e.set_recording(true);
+        e.start_rec(0);
+        assert_eq!(e.rec_state_of(0), TR_REC);
+    }
+
+    #[test]
+    fn v439_two_bar_count_in_eight_clicks_then_take_on_the_downbeat() {
+        let (e, mut p, _rx) = rig();
+        arm_audio_take(&e);
+        e.request_count_in(2);
+        e.set_transport(true);
+        // 777-frame blocks: the downbeat (192000) lands MID-block, so the
+        // sample-exact split is what is under test, not block alignment.
+        let blocks = (192_000 + 6_000) / 777 + 1;
+        let total = blocks * 777;
+        let after = total - 192_000; // frames past the downbeat
+        let out = run(&mut p, total, 777, &no_midi);
+        // metronome is OFF (default) yet the lead-in clicked: 8 clicks, on
+        // the beat grid, bar accent (tone 0 = loudest) on 0 and 4.
+        assert!(!e.metro().0, "metronome stays off");
+        let on = onsets(&out[..192_000]);
+        assert_eq!(on.len(), 8, "8 clicks precede the downbeat: {on:?}");
+        for (k, (at, _)) in on.iter().enumerate() {
+            assert!(
+                (k * BEAT..=k * BEAT + 2).contains(at),
+                "click {k} at {at}, wanted {}",
+                k * BEAT
+            );
+        }
+        assert!(on[0].1 > on[1].1 * 1.2 && on[4].1 > on[5].1 * 1.2, "bar accents: {on:?}");
+        assert_eq!(onsets(&out[192_000..]).len(), 0, "no clicks after the downbeat (metro off)");
+        // The playhead held for the whole lead-in and runs from the
+        // downbeat: 6000 frames after it.
+        assert_eq!(e.pos(), after as u64, "playhead = frames since the downbeat");
+        assert_eq!(e.rec_at(0), 0, "take lands at the playhead it was armed on");
+        assert!(!e.counting_in(), "lead-in finished");
+        // The take: its FIRST sample is input frame 192000 (value 192001),
+        // contiguous after, exactly 6000 long — no extra latency.
+        let n = e.fan_frames_of(0) as usize;
+        assert_eq!(n, after, "capture ran only from the downbeat");
+        let take = e.copy_dev_take(0, 0);
+        assert_eq!(take[0], 192_001.0, "take's first sample = the downbeat frame");
+        assert_eq!(take[after - 1], (192_000 + after) as f32);
+        assert!(take.windows(2).all(|w| w[1] == w[0] + 1.0), "contiguous, no gap");
+    }
+
+    #[test]
+    fn v439_count_in_zero_is_byte_identical_to_no_count_in() {
+        let run_one = |poke: bool| {
+            let (e, mut p, _rx) = rig();
+            e.metro_on.store(1, Ordering::Relaxed);
+            arm_audio_take(&e);
+            if poke {
+                e.request_count_in(0);
+            }
+            e.set_transport(true);
+            let out = run(&mut p, 50_560, 640, &no_midi);
+            let take = e.copy_dev_take(0, 0).to_vec();
+            (out, take, e.pos())
+        };
+        let a = run_one(false);
+        let b = run_one(true);
+        assert_eq!(a.0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.0.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.2, b.2);
+        assert_eq!(a.1[0], 1.0, "no lead-in: the take starts on input frame 0");
+        assert_eq!(a.2, 50_560);
+        // anything outside {0,1,2,4} sanitizes to off
+        let (e, _p, _rx) = rig();
+        e.request_count_in(3);
+        assert_eq!(e.count_in_request(), 0);
+        e.request_count_in(4);
+        assert_eq!(e.count_in_request(), 4);
+    }
+
+    #[test]
+    fn v439_loop_record_starts_on_the_downbeat_and_wraps_after() {
+        let (e, mut p, rx) = rig();
+        e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 96_000);
+        e.set_loop_region(0, 96_000);
+        e.set_loop_tl(true);
+        e.set_rec_loop(0, true);
+        arm_audio_take(&e);
+        e.request_count_in(1);
+        e.set_transport(true);
+        // 1 bar = 96000 samples = the whole loop region: the lead-in must
+        // NOT wrap/commit anything, the take starts clean at the downbeat.
+        run(&mut p, 96_000, 1000, &no_midi);
+        assert_eq!(e.claim_takes(), 0, "no pass committed during the lead-in");
+        assert_eq!(e.rec_len_of(0), 0, "nothing captured during the lead-in");
+        assert!(e.rec_is_loop(0));
+        // First loop pass: capture from the downbeat, wrap commits it.
+        run_from(&mut p, 96_000, 96_000, 1000, &no_midi);
+        let got = e.claim_takes();
+        assert_eq!(got & 1, 1, "the first loop pass committed at the wrap");
+        assert_eq!(e.rec_at(0), 0);
+        let first = e.rec_read(0, 0);
+        assert_eq!(first, 96_001.0, "loop pass starts on the downbeat frame");
+        drop(rx);
+    }
+
+    #[test]
+    fn v439_arming_while_rolling_never_counts_in() {
+        // "Punch" style: the transport is already running when the recorder
+        // arms — the request is dropped and the take starts right there.
+        let (e, mut p, _rx) = rig();
+        e.set_transport(true);
+        run(&mut p, 5_000, 500, &no_midi);
+        assert_eq!(e.pos(), 5_000);
+        arm_audio_take(&e);
+        e.request_count_in(2);
+        let out = run(&mut p, 4_000, 500, &no_midi);
+        assert!(!e.counting_in());
+        assert_eq!(e.count_in_request(), 0, "stale request dropped");
+        assert_eq!(onsets(&out).len(), 0, "no clicks");
+        assert_eq!(e.pos(), 9_000, "playhead never held");
+        assert_eq!(e.rec_at(0), 5_000);
+        assert_eq!(e.copy_dev_take(0, 0)[0], 1.0 + 0.0, "take begins on the first block after arming");
+    }
+
+    #[test]
+    fn v439_midi_events_survive_the_downbeat_split() {
+        let (e, mut p, rx) = rig();
+        e.set_transport(false);
+        e.request_count_in(1); // 96000-sample lead-in
+        e.set_transport(true);
+        // Block 96 (frames 95808..96000+...) with n=1000: downbeat at 96000
+        // sits at offset 192 of the block starting at 95808? use n=1000
+        // blocks: block 95 covers 95000..96000 (pure lead-in); use n=777.
+        let ev = |done: usize| -> Vec<(u32, Vec<u8>)> {
+            if done == 95_571 {
+                // offset 10 = lead-in side, offset 500 = past the downbeat
+                vec![(10, vec![0x90, 60, 100]), (500, vec![0x80, 60, 0])]
+            } else {
+                Vec::new()
+            }
+        };
+        run(&mut p, 97_000, 777, &ev);
+        let mut seen = 0;
+        while let Ok(m) = rx.try_recv() {
+            if matches!(m, Evt::Midi(_)) {
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2, "events either side of the downbeat both reach the GUI");
+    }
+
+    #[test]
+    fn v439_stop_cancels_a_running_count_in() {
+        let (e, mut p, _rx) = rig();
+        e.request_count_in(2);
+        e.set_transport(true);
+        run(&mut p, 10_000, 500, &no_midi);
+        assert!(e.counting_in(), "lead-in running");
+        assert_eq!(e.pos(), 0, "playhead held");
+        e.set_transport(false);
+        run(&mut p, 1_000, 500, &no_midi);
+        assert!(!e.counting_in(), "stop ended the lead-in");
+        assert_eq!(e.pos(), 0);
+    }
+
+    #[test]
+    fn v439_config_roundtrip_and_sanitize() {
+        use crate::config::Config;
+        assert_eq!(Config::default().count_in_bars, 0, "default off");
+        for ok in [0u32, 1, 2, 4] {
+            let c = Config { count_in_bars: ok, ..Config::default() };
+            let j = serde_json::to_string(&c).unwrap();
+            let back: Config = serde_json::from_str(&j).unwrap();
+            assert_eq!(back.count_in_bars, ok);
+        }
+        let bad: Config = serde_json::from_str(r#"{"count_in_bars": 3}"#).unwrap();
+        assert_eq!(bad.count_in_bars, 0, "an unoffered length loads as off");
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.count_in_bars, 0, "pre-v439 files load as off");
+    }
+
+    /// Source pins (unique active call sites): the wrapper delegates with no
+    /// lead-in, the core gates capture/transport on `cin_mode`.
+    #[test]
+    fn v439_rt_wiring_is_pinned() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let active = |needle: &str| {
+            src.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| l.contains(needle))
+                .count()
+        };
+        for needle in [
+            concat!("return self.process_block_core", "(n, midi, io);"),
+            concat!("let transport = self.engine.transport_on() ", "&& !self.cin_mode;"),
+            concat!("if any_rec ", "&& !self.cin_mode {"),
+            concat!("if live ", "&& self.cin_mode {"),
+        ] {
+            assert_eq!(active(needle), 1, "unique active site: {needle}");
+        }
     }
 }

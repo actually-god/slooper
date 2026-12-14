@@ -2258,6 +2258,11 @@ pub struct OverlayFrame<'a> {
     /// `dst` that listens to `src`. Names NEVER enter the VM (§ 11.3 label
     /// rule); the labeller reads them here, the same way `labels` rides.
     pub edge_slots: &'a [(u16, u16, String)],
+    /// v421: the egui `Id` of the mixer's own floating window (None = the
+    /// frame has no such window). Floating windows stacked ABOVE it (or,
+    /// while it is docked / hidden, every visible floating window) occlude
+    /// the Foreground canvas layer — `covering_window_rects`.
+    pub mixer_win: Option<Id>,
 }
 
 /// One edge label queued for the declutter pass (v383).
@@ -2369,6 +2374,11 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
     // back; every other cable — and the pick that was just made — paints
     // on the very next frame.
     stats.popups = open_popup_rects(frame.ctx);
+    // v421: floating windows stacked over the mixer occlude the cables the
+    // same way a popup does (the Foreground canvas paints ABOVE every
+    // `Order::Middle` window, so without this a cable/label showed THROUGH
+    // a subwindow). Same geometric yield + drop path as the popups.
+    stats.popups.extend(covering_window_rects(frame.ctx, frame.mixer_win));
     stats.labels_open = !frame.vm.dense
         || frame
             .vm
@@ -2404,6 +2414,36 @@ fn open_popup_rects(ctx: &Context) -> Vec<Rect> {
             .filter_map(|l| m.area_rect(l.id))
             .filter(|r| r.is_finite() && r.width() > 1.0 && r.height() > 1.0)
             .collect()
+    })
+}
+
+/// v421: the area rects of the visible floating windows (`Order::Middle`)
+/// that sit ABOVE the mixer in egui's layer stack. `mixer_win` = the
+/// mixer's own window layer id: it and every window below it are skipped
+/// (the mixer's own chrome and lower windows cannot occlude the cables the
+/// Foreground layer paints over them by design); when the mixer window is
+/// not visible (docked / hidden) EVERY visible floating window is above
+/// the docked panel and counts. Back-to-front order = `Memory::layer_ids`.
+fn covering_window_rects(ctx: &Context, mixer_win: Option<Id>) -> Vec<Rect> {
+    ctx.memory(|m| {
+        let vis = m.areas().visible_layer_ids();
+        let mut out = Vec::new();
+        for l in m.layer_ids() {
+            if l.order != Order::Middle || !vis.contains(&l) {
+                continue;
+            }
+            if mixer_win == Some(l.id) {
+                // Everything collected so far sits BELOW the mixer.
+                out.clear();
+                continue;
+            }
+            if let Some(r) = m.area_rect(l.id) {
+                if r.is_finite() && r.width() > 1.0 && r.height() > 1.0 {
+                    out.push(r);
+                }
+            }
+        }
+        out
     })
 }
 
@@ -2799,8 +2839,14 @@ fn paint_prim(
     let c = |ex: &expr::Ex| eval_col(ex, ctx).map(col32);
     match prim {
         Prim::Rect { x, y, w, h, radius, fill, stroke_w, stroke } => {
-            let (Ok(x), Ok(y), Ok(w), Ok(h)) = (n(x), n(y), n(w), n(h)) else { return false };
-            if !(w > 0.0 && h > 0.0) || !x.is_finite() || !y.is_finite() {
+            // v419: size first (`sel($is_slot, 8*kc, 0.0)` zero-width plugs
+            // bail before the position expressions run).
+            let (Ok(w), Ok(h)) = (n(w), n(h)) else { return false };
+            if !(w > 0.0 && h > 0.0) {
+                return false;
+            }
+            let (Ok(x), Ok(y)) = (n(x), n(y)) else { return false };
+            if !x.is_finite() || !y.is_finite() {
                 return false;
             }
             let Ok(fill) = c(fill) else { return false };
@@ -2836,8 +2882,16 @@ fn paint_prim(
             true
         }
         Prim::Circle { cx, cy, r, fill, stroke_w, stroke } => {
-            let (Ok(x), Ok(y), Ok(rr)) = (n(cx), n(cy), n(r)) else { return false };
-            if rr <= 0.0 || !rr.is_finite() || !x.is_finite() || !y.is_finite() {
+            // v419: the radius is the cheap early-out — the cable theme's
+            // `sel($is_sc, r, 0.0)` zero-radius circles (most of every
+            // cable's 12 plug prims) bail BEFORE the two centre
+            // expressions are evaluated.
+            let Ok(rr) = n(r) else { return false };
+            if rr <= 0.0 || !rr.is_finite() {
+                return false;
+            }
+            let (Ok(x), Ok(y)) = (n(cx), n(cy)) else { return false };
+            if !x.is_finite() || !y.is_finite() {
                 return false;
             }
             let center = Pos2::new(x as f32, y as f32);
@@ -2871,22 +2925,25 @@ fn paint_prim(
             true
         }
         Prim::Bezier { x0, y0, cx0, cy0, cx1, cy1, x1, y1, width, color } => {
+            // v358: the width is a binding — a failed/non-finite eval
+            // drops THIS prim (the finite guard family), the stroke clamps
+            // to a sane 0.25..=16 px band. v419: evaluated FIRST so the
+            // hot-only halo (width 0 when not hot) skips its 8 coordinate
+            // expressions.
+            let Ok(wv) = n(width) else { return false };
+            if !wv.is_finite() {
+                return false;
+            }
+            if wv <= 0.0 {
+                // A width of 0 = "not drawn" (the hot-only halo idiom).
+                return false;
+            }
             let vals = (n(x0), n(y0), n(cx0), n(cy0), n(cx1), n(cy1), n(x1), n(y1), c(color));
             let (Ok(a), Ok(b), Ok(cx0v), Ok(cy0v), Ok(cx1v), Ok(cy1v), Ok(d), Ok(e), Ok(col)) = vals
             else {
                 return false;
             };
-            // v358: the width is a binding — a failed/non-finite eval
-            // drops THIS prim (the finite guard family), the stroke clamps
-            // to a sane 0.25..=16 px band.
-            let Ok(wv) = n(width) else { return false };
-            if !wv.is_finite()
-                || ![a, b, cx0v, cy0v, cx1v, cy1v, d, e].iter().all(|v| v.is_finite())
-            {
-                return false;
-            }
-            if wv <= 0.0 {
-                // A width of 0 = "not drawn" (the hot-only halo idiom).
+            if ![a, b, cx0v, cy0v, cx1v, cy1v, d, e].iter().all(|v| v.is_finite()) {
                 return false;
             }
             let wv = wv.clamp(0.25, 16.0) as f32;
@@ -3363,6 +3420,7 @@ pub fn skin_paint(
             labels: None,
             protected: &[],
             edge_slots: &[],
+            mixer_win: None,
         };
         let mut stats = PaintStats::default();
         for prim in &skin.paint {
