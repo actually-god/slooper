@@ -2293,7 +2293,8 @@ pub enum ChainRow {
         bypass: bool,
         /// v189 (MIX-SC-1): per-consumer sidechain sources for this slot
         /// (see `ChainRow::Script::sc_srcs`). Plugin slots STORE the pick;
-        /// the audible plugin SC bus is future work (docs/SIDECHAIN.md).
+        /// it reaches the plugin's SC bus (v261) and the mixer offers the
+        /// picker only when the open entry `has_sc_bus` (v435).
         sc_srcs: u128,
     },
 }
@@ -2352,6 +2353,21 @@ fn chain_row_label(row: &ChainRow) -> String {
     match row {
         ChainRow::Script { stem, .. } => stem.clone(),
         ChainRow::Vst { name, .. } => name.clone(),
+    }
+}
+
+/// v435 (card t_6aad5b7c): the per-slot SC pick of a row that can take one
+/// — a script row, or a hosted plugin row whose open entry exposes a
+/// side-chain input bus (`StageEntry::has_sc_bus`). None = no picker on
+/// this row (VST2, SC-less plugin, still-loading plugin): the ONE read the
+/// popup, the cable chooser, the toggle seam and the mixer badges share.
+fn chain_row_sc_pick(row: &ChainRow) -> Option<u128> {
+    match row {
+        ChainRow::Script { sc_srcs, .. } => Some(*sc_srcs),
+        ChainRow::Vst { sc_srcs, entry, .. } => entry
+            .as_ref()
+            .is_some_and(|e| e.has_sc_bus())
+            .then_some(*sc_srcs),
     }
 }
 
@@ -6143,8 +6159,8 @@ impl App {
                     match entry {
                         Some(e) => {
                             // v189: plugin slots STORE the pick (round-trip
-                            // + union); the audible plugin SC bus is future
-                            // work (docs/SIDECHAIN.md § per-consumer).
+                            // + union); v261 feeds the plugin SC bus and
+                            // v435 lets the mixer pick for it.
                             slots.push(
                                 FxSlot::vst(e.clone())
                                     .with_bypass(*bypass)
@@ -6420,9 +6436,9 @@ impl App {
         if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
             return;
         }
-        let cur = match self.fx_rows.get(t).and_then(|v| v.get(k)) {
-            Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
-            _ => return, // no such slot (and VST rows offer no picker)
+        let Some(cur) = self.fx_rows.get(t).and_then(|v| v.get(k)).and_then(chain_row_sc_pick)
+        else {
+            return; // no such slot, or one with no SC bus (v80 honesty)
         };
         // v353: the anchor match is site glue (this seam's anchor carries
         // the slot too); the run math lives in `sc_mask_run`.
@@ -6451,9 +6467,9 @@ impl App {
     /// listens to the track's sidechain row again (the v189 legacy
     /// default, bit-exact). Same seam, same echo family.
     fn sc_slot_reset(&mut self, t: usize, k: usize) {
-        let cur = match self.fx_rows.get(t).and_then(|v| v.get(k)) {
-            Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
-            _ => return,
+        let Some(cur) = self.fx_rows.get(t).and_then(|v| v.get(k)).and_then(chain_row_sc_pick)
+        else {
+            return;
         };
         if cur == 0 {
             return; // already on the default feed — echo nothing
@@ -39135,9 +39151,9 @@ fn sc_src_text(m: u128) -> String {
         .join(" + ")
 }
 
-/// v204: the script slots of track `t` that listen on their own sources
-/// (the per-instance (SC) tag's data). Plugin rows are EXCLUDED: their SC
-/// bus is future work (v189), so a deaf slot must never be advertised.
+/// v204: the slots of track `t` that listen on their own sources (the
+/// per-instance (SC) tag's data). v435: plugin rows count ONLY when their
+/// open entry has an SC bus — a deaf slot is never advertised.
 fn sc_slot_listeners(app: &App, t: usize) -> Vec<(String, u128)> {
     app.fx_rows
         .get(t)
@@ -39151,6 +39167,11 @@ fn sc_slot_listeners(app: &App, t: usize) -> Vec<(String, u128)> {
                             .unwrap_or_else(|| stem.clone()),
                         *sc_srcs,
                     )),
+                    // v435: a plugin row listens only when its bus exists.
+                    ChainRow::Vst { name, .. } => match chain_row_sc_pick(r) {
+                        Some(m) if m != 0 => Some((name.clone(), m)),
+                        _ => None,
+                    },
                     _ => None,
                 })
                 .collect()
@@ -39359,9 +39380,8 @@ fn sc_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
 /// EXCLUSIVE list (docs/SIDECHAIN.md § per-consumer) — the header and the
 /// footer reset state that law in words.
 fn sc_slot_items(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize) {
-    let cur = match app.fx_rows.get(t).and_then(|v| v.get(k)) {
-        Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
-        _ => return,
+    let Some(cur) = app.fx_rows.get(t).and_then(|v| v.get(k)).and_then(chain_row_sc_pick) else {
+        return;
     };
     let name = app.fx_slot_name(t, k);
     ui.label(
@@ -39402,9 +39422,8 @@ fn sc_slot_row(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize, s: usize, l
     if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
         return false; // a track cannot key itself
     }
-    let cur = match app.fx_rows.get(t).and_then(|v| v.get(k)) {
-        Some(ChainRow::Script { sc_srcs, .. }) => *sc_srcs,
-        _ => return false,
+    let Some(cur) = app.fx_rows.get(t).and_then(|v| v.get(k)).and_then(chain_row_sc_pick) else {
+        return false;
     };
     let on = cur & (1u128 << s) != 0;
     let hover = if on {
@@ -44819,11 +44838,16 @@ fn chain_row_ident(ui: &egui::Ui, resp: &egui::Response, row: &ChainRow, label: 
 /// sidechain key" predicate — the chain window's per-slot SC button and
 /// the cable-drag chooser's per-effect list both read it, so a deaf slot
 /// is never advertised by either (v80 honesty doctrine: scripted slots
-/// with the ABI-v2 sidechain flag only; plugin rows have no SC bus yet).
+/// with the ABI-v2 sidechain flag, and hosted plugins whose open entry
+/// exposes an SC input bus — v435 `StageEntry::has_sc_bus`).
 fn fx_row_sc_capable(app: &App, row: &ChainRow) -> bool {
     match row {
         ChainRow::Script { stem, .. } => app.fx_registry.desc(stem).is_some_and(|d| d.sidechain),
-        ChainRow::Vst { .. } => false,
+        // v435: a hosted plugin is keyable exactly when its open entry
+        // exposes a side-chain input bus (VST3 SideChain bus / CLAP
+        // non-main port); VST2, SC-less plugins and still-loading rows
+        // stay deaf and unadvertised.
+        ChainRow::Vst { entry, .. } => entry.as_ref().is_some_and(|e| e.has_sc_bus()),
     }
 }
 
@@ -44962,10 +44986,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                     // a deaf slot).
                     let sc_cap = loop_i != FX_MASTER && loaded && fx_row_sc_capable(app, row);
                     if sc_cap {
-                        let cur = match row {
-                            ChainRow::Script { sc_srcs, .. } => *sc_srcs,
-                            _ => 0,
-                        };
+                        let cur = chain_row_sc_pick(row).unwrap_or(0);
                         let lbl = if cur == 0 {
                             "SC".to_string()
                         } else {
@@ -118540,6 +118561,159 @@ mod tests {
         assert!(doc.contains("2026-12-13") && doc.contains("OVERRULES"), "analog.md records the overruling");
         let des = include_str!("../docs/THEMING-DESIGN.md");
         assert!(des.contains("v387 amendment (2026-12-13"), "THEMING-DESIGN § 11.13 records the overruling");
+    }
+
+    // ── v435 (card t_6aad5b7c): hosted plugin rows with a side-chain bus are
+    // pickable in the mixer SC scope (StageEntry::has_sc_bus). ──
+
+    /// v435 helper: a minimal hosted entry whose SC-bus answer is injected.
+    struct V435Entry {
+        sc: bool,
+    }
+    impl crate::vsthost::StageEntry for V435Entry {
+        fn name(&self) -> &str {
+            "v435-entry"
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("/")
+        }
+        fn spec(&self) -> &(std::path::PathBuf, crate::vsthost::VstKind) {
+            static S: std::sync::OnceLock<(std::path::PathBuf, crate::vsthost::VstKind)> =
+                std::sync::OnceLock::new();
+            S.get_or_init(|| (std::path::PathBuf::from("/"), crate::vsthost::VstKind::V3))
+        }
+        fn kind(&self) -> crate::vsthost::VstKind {
+            crate::vsthost::VstKind::V3
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn descs(&self) -> &[crate::vsthost::VstParamDesc] {
+            &[]
+        }
+        fn params(&self) -> &std::sync::Arc<crate::vsthost::VstParams> {
+            static P: std::sync::OnceLock<std::sync::Arc<crate::vsthost::VstParams>> =
+                std::sync::OnceLock::new();
+            P.get_or_init(|| crate::vsthost::VstParams::new(&[]))
+        }
+        fn has_editor(&self) -> bool {
+            false
+        }
+        fn has_sc_bus(&self) -> bool {
+            self.sc
+        }
+        fn set_param(&self, _i: usize, _v: f32) {}
+        fn set_param_rt(&self, _i: usize, _v: f32) {}
+        fn process(&self, _i: &[f32], _o: &mut [f32]) {}
+        fn process_with_midi(&self, _i: &[f32], _o: &mut [f32], _e: &[(usize, [u8; 3])]) {}
+        fn all_notes_off(&self) {}
+        fn flush(&self) {}
+        fn midi_drops(&self) -> u64 {
+            0
+        }
+    }
+
+    /// v435 helper: a hosted-plugin chain row around an injected entry
+    /// (`None` entry = a row still loading).
+    fn v435_row(name: &str, entry: Option<bool>) -> ChainRow {
+        ChainRow::Vst {
+            path: format!("/v435/{name}.vst3"),
+            kind: crate::vsthost::VstKind::V3,
+            plugin_id: None,
+            name: name.to_string(),
+            params: Vec::new(),
+            entry: entry.map(|sc| {
+                std::sync::Arc::new(V435Entry { sc }) as std::sync::Arc<dyn crate::vsthost::StageEntry>
+            }),
+            open_rx: None,
+            state: None,
+            program: None,
+            bypass: false,
+            sc_srcs: 0,
+        }
+    }
+
+    /// The predicate: an OPEN plugin row with an SC bus is capable; the
+    /// same row without a bus (VST2 / SC-less VST3) and a still-loading
+    /// row are not (v80 honesty - NEGATIVE CONTROLS).
+    #[test]
+    fn v435_vst_row_capable_iff_open_entry_has_sc_bus() {
+        let app = headless_app("v435cap");
+        assert!(fx_row_sc_capable(&app, &v435_row("keyed", Some(true))), "bus => capable");
+        assert!(!fx_row_sc_capable(&app, &v435_row("deaf", Some(false))), "no bus => deaf");
+        assert!(!fx_row_sc_capable(&app, &v435_row("loading", None)), "loading => deaf");
+        assert_eq!(chain_row_sc_pick(&v435_row("keyed", Some(true))), Some(0));
+        assert_eq!(chain_row_sc_pick(&v435_row("deaf", Some(false))), None);
+        done();
+    }
+
+    /// The gesture, end to end: the cable chooser lists ONLY the plugin
+    /// with a bus, the pick lands in that row's mask through the one
+    /// seam, persists as ChainSave::Vst sc_srcs, and the per-effect
+    /// listener read (SC+ badge source) now names the plugin.
+    #[test]
+    fn v435_chooser_offers_keyed_plugin_pick_persists() {
+        let (mut app, ctx) = rig("v435ch", false);
+        let v = vis(&app, false);
+        let (a, b) = (v[0], v[1]);
+        app.fx_rows[b].push(v435_row("Deafplug", Some(false)));
+        app.fx_rows[b].push(v435_row("Keyedplug", Some(true)));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (out_a, _) = halves(&app, false, a);
+        let (_, in_b) = halves(&app, false, b);
+        drag(&mut app, &ctx, out_a, in_b, true);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            galley_at_last(&mut app, &ctx, "effect 1 \u{b7} Deafplug").is_none(),
+            "a plugin WITHOUT an SC bus is never offered"
+        );
+        let it = galley_at_last(&mut app, &ctx, "effect 2 \u{b7} Keyedplug")
+            .expect("the plugin WITH an SC bus is offered");
+        click_pt(&mut app, &ctx, it.center());
+        let masks: Vec<u128> = app.fx_rows[b]
+            .iter()
+            .map(|r| match r {
+                ChainRow::Vst { sc_srcs, .. } => *sc_srcs,
+                _ => u128::MAX,
+            })
+            .collect();
+        assert_eq!(masks, vec![0, 1u128 << a], "exactly the keyed plugin listens");
+        assert_eq!(app.sc_send[b], 0, "the track-level key row is untouched");
+        assert!(app.status.contains("Keyedplug"), "echo names the plugin: {}", app.status);
+        match chain_row_to_save(&app.fx_rows[b][1]) {
+            ChainSave::Vst { sc_srcs, .. } => assert_eq!(sc_srcs, vec![a as u8], "pick persists"),
+            _ => panic!("plugin row saves as ChainSave::Vst"),
+        }
+        let l = sc_slot_listeners(&app, b);
+        assert_eq!(l, vec![("Keyedplug".to_string(), 1u128 << a)], "listener read names it");
+        done();
+    }
+
+    /// Negative control at the WRITE seam: a toggle aimed at a deaf plugin
+    /// row (or a loading one) changes nothing and echoes nothing, and a
+    /// stored pick on a row whose bus is gone is not advertised.
+    #[test]
+    fn v435_toggle_on_deaf_or_loading_plugin_is_a_noop() {
+        let mut app = headless_app("v435deaf");
+        let (a, b) = (0usize, 1usize);
+        app.fx_rows[b].push(v435_row("Deafplug", Some(false)));
+        app.fx_rows[b].push(v435_row("Loadplug", None));
+        app.status.clear();
+        app.sc_slot_apply_toggle(b, 0, a, false);
+        app.sc_slot_apply_toggle(b, 1, a, false);
+        for r in &app.fx_rows[b] {
+            assert!(matches!(r, ChainRow::Vst { sc_srcs: 0, .. }), "no pick written");
+        }
+        assert!(app.status.is_empty(), "nothing echoed: {}", app.status);
+        if let ChainRow::Vst { sc_srcs, .. } = &mut app.fx_rows[b][0] {
+            *sc_srcs = 1u128 << a;
+        }
+        assert!(sc_slot_listeners(&app, b).is_empty(), "deaf slot not advertised");
+        done();
     }
 
     // ── v390 (card t_3300c7c1, analog-overhaul S6): `data.*` palette tokens
