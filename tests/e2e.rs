@@ -5843,3 +5843,72 @@ fn v298_igraph_live_sibling_detection_and_edges() {
     }
     assert!(!leaked, "Law 8.1: a closed window must not read the graph");
 }
+
+// ---- v430 (ROUTE-ALL-1): the graph snapshot lists EVERY server port ------
+//
+// Live probe against the real server. pw-link prints PipeWire NODE names
+// while the JACK client name is the node DESCRIPTION, so names cannot be
+// joined — the pin compares per-direction PORT COUNTS (`pw-link -o` /
+// `-i`) with the snapshot's, ignoring our own client, dummy clients, and
+// `v4l2` video nodes (PipeWire ports the JACK server never exposes).
+// Skips without JACK / pw-link, and when a disabled-device filter is
+// active (its client names are descriptions and cannot be mapped).
+
+#[test]
+fn v430_route_all_live_snapshot_matches_pw_link() {
+    let Some((_g, a, name_a, _sr)) = e2e_backend() else {
+        eprintln!("skipping: no JACK server");
+        return;
+    };
+    let count = |flag: &str| -> Option<usize> {
+        let out = std::process::Command::new("pw-link").arg(flag).output().ok()?;
+        Some(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| {
+                    let c = l.split(':').next().unwrap_or("");
+                    !l.is_empty()
+                        && !l.starts_with(&format!("{name_a}:"))
+                        && !c.starts_with("v4l2")
+                        && !slooper::ports::is_dummy_client(c)
+                })
+                .count(),
+        )
+    };
+    let (Some(want_out), Some(want_in)) = (count("-o"), count("-i")) else {
+        eprintln!("skipping: no pw-link");
+        return;
+    };
+    if slooper::ports::hidden_clients().is_some_and(|h| !h.is_empty()) {
+        eprintln!("skipping: a disabled-device filter is active (names unmappable)");
+        return;
+    }
+    a.cmd(Cmd::SetGraphWatch(true));
+    let snap = wait_for(&a, |e| matches!(e, Evt::Graph(_)), Duration::from_secs(5))
+        .and_then(|e| match e {
+            Evt::Graph(s) => Some(s),
+            _ => None,
+        })
+        .expect("graph snapshot");
+    let (mut got_out, mut got_in) = (0, 0);
+    for n in snap
+        .nodes
+        .iter()
+        .filter(|n| n.client != name_a && !slooper::ports::is_dummy_client(&n.client))
+    {
+        for p in &n.ports {
+            if p.is_output {
+                got_out += 1;
+            } else {
+                got_in += 1;
+            }
+        }
+    }
+    eprintln!(
+        "DIAG v430 pw-link out/in {want_out}/{want_in} snapshot out/in {got_out}/{got_in} nodes {}",
+        snap.nodes.len()
+    );
+    assert!(got_out + got_in > 0, "a live server shows at least one foreign port");
+    assert_eq!((got_out, got_in), (want_out, want_in));
+}
