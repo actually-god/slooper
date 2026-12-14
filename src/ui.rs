@@ -93491,7 +93491,8 @@ mod tests {
             "roll intermediate tint is the kit token"
         );
         assert_eq!(
-            roll.matches("from_gray(225)").count(),
+            // v540: the two literals became the ONE COL_ROLL_KEY_LBL home (gray 225).
+            roll.matches("COL_ROLL_KEY_LBL").count(),
             2,
             "both label branches reuse today's anchor brightness"
         );
