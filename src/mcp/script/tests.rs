@@ -677,25 +677,29 @@ fn v417_script_runner_source_sleeps_only_through_the_injected_sleeper() {
 // through the real dispatcher on a headless app. A doc snippet that stops
 // matching the runner reds this pin instead of shipping as prose.
 
-/// The ```slscript fenced blocks of docs/SCRIPTING.md, in document order.
-fn scripting_doc_blocks() -> Vec<(usize, String)> {
+/// Every fenced block of docs/SCRIPTING.md as `(line, kind, body)`, in
+/// document order. `kind` is the fence info string (`slscript`, `sh`, `json`).
+fn scripting_doc_blocks() -> Vec<(usize, String, String)> {
     let md = include_str!("../../../docs/SCRIPTING.md");
-    let mut out: Vec<(usize, String)> = Vec::new();
-    let mut cur: Option<(usize, String)> = None;
+    let mut out: Vec<(usize, String, String)> = Vec::new();
+    let mut cur: Option<(usize, String, String)> = None;
     for (i, line) in md.lines().enumerate() {
         match cur.take() {
             None => {
-                if line.trim_end() == "```slscript" {
-                    cur = Some((i + 1, String::new()));
+                let t = line.trim_end();
+                if let Some(kind) = t.strip_prefix("```") {
+                    if !kind.is_empty() {
+                        cur = Some((i + 1, kind.to_string(), String::new()));
+                    }
                 }
             }
-            Some((start, mut body)) => {
+            Some((start, kind, mut body)) => {
                 if line.trim_end() == "```" {
-                    out.push((start, body));
+                    out.push((start, kind, body));
                 } else {
                     body.push_str(line);
                     body.push('\n');
-                    cur = Some((start, body));
+                    cur = Some((start, kind, body));
                 }
             }
         }
@@ -703,28 +707,90 @@ fn scripting_doc_blocks() -> Vec<(usize, String)> {
     out
 }
 
+
 #[test]
 fn v427_scripting_doc_every_slscript_block_parses_and_plans() {
     let blocks = scripting_doc_blocks();
-    assert!(blocks.len() >= 4, "quick start + 3 recipes are fenced: {}", blocks.len());
+    let slscript: Vec<_> = blocks.iter().filter(|(_, k, _)| k == "slscript").collect();
+    assert_eq!(slscript.len(), 3, "quick start + batch-mute + render-stems are the slscript blocks");
     let tools = crate::mcp::tools::table();
-    for (line, text) in &blocks {
+    for (line, _, text) in &slscript {
         let script = parse(text).unwrap_or_else(|e| panic!("doc block at line {line} must parse: {e:?}"));
         plan(&script, &tools, &no_vars(), Mode::Destructive)
             .unwrap_or_else(|e| panic!("doc block at line {line} must plan: {e:?}"));
     }
 }
 
+/// Every `sh` block in the guide: each `slooper --run-script` line must parse
+/// through the REAL CLI grammar (`script_cli::parse_args`), so a documented
+/// flag that does not exist reds this pin. Comment-only and `echo` lines are
+/// shell glue and are skipped; every other line is accepted or refused on
+/// its own merits.
+#[test]
+fn v427_scripting_doc_every_sh_block_flags_parse_through_cli() {
+    use crate::mcp::script_cli::parse_args;
+    let mut checked = 0usize;
+    for (line, kind, text) in scripting_doc_blocks() {
+        if kind != "sh" {
+            continue;
+        }
+        for raw in text.lines() {
+            let cmd = raw.split('#').next().unwrap_or("").trim();
+            if !cmd.starts_with("slooper --run-script") {
+                continue;
+            }
+            // Skip the synopsis: placeholders (`<file|->`), optional groups
+            // (`[...]`) and the `...` marker are grammar, not invocations.
+            if cmd.contains('<') || cmd.contains('[') || cmd.contains("...") {
+                continue;
+            }
+            let argv: Vec<String> = cmd.split_whitespace().skip(1).map(str::to_string).collect();
+            parse_args(&argv).unwrap_or_else(|e| panic!("doc sh block at line {line}: `{cmd}` must parse: {e}"));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2, "the two real --run-script invocations in the quick start are parsed (the synopsis is skipped)");
+}
+
+/// The `json` block of the guide is the real `done` record: parse it and
+/// compare its shape with what `Report::render` emits for a 3-step run.
+#[test]
+fn v427_scripting_doc_done_record_matches_the_runner_shape() {
+    let doc = include_str!("../../../docs/SCRIPTING.md");
+    let mut found = None;
+    let mut in_block = false;
+    for line in doc.lines() {
+        if line.trim_end() == "```json" {
+            in_block = true;
+            continue;
+        }
+        if in_block && line.trim_end() == "```" {
+            break;
+        }
+        if in_block && found.is_none() {
+            found = Some(line.to_string());
+        }
+    }
+    let rec: serde_json::Value = serde_json::from_str(&found.expect("the guide has a json done example"))
+        .expect("the done example is valid JSON");
+    assert_eq!(rec["done"], json!(true));
+    assert_eq!(rec["exit"], json!(0));
+    assert!(rec["steps"].is_u64(), "steps is a count: {rec}");
+    // The runner emits exactly these keys on the done line.
+    let keys: std::collections::BTreeSet<&str> = rec.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["done", "exit", "steps"].into_iter().collect());
+}
+
 #[test]
 fn v427_scripting_doc_quick_start_and_batch_mute_run_through_dispatcher() {
     let blocks = scripting_doc_blocks();
     let mut app = headless_app("v427doc");
-    let (qs_line, qs) = &blocks[0];
+    let (qs_line, _, qs) = &blocks[0];
     let r = go(&mut app, qs, &no_vars(), Mode::Write);
     assert_eq!(r.exit, ExitCode::Ok, "quick start (doc line {qs_line}) must run: {:?}", r.error);
-    let (mute_line, mute) = blocks
+    let (mute_line, _, mute) = blocks
         .iter()
-        .find(|(_, t)| t.contains("\"name\":\"batch-mute\""))
+        .find(|(_, _, t)| t.contains("\"name\":\"batch-mute\""))
         .expect("batch-mute recipe is in the doc");
     let r = go(&mut app, mute, &no_vars(), Mode::Write);
     assert_eq!(r.exit, ExitCode::Ok, "batch-mute recipe (doc line {mute_line}) must run: {:?}", r.error);
