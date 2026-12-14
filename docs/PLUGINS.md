@@ -116,6 +116,15 @@ and a binding id carries the plugin id: `clap:/path/to/file.clap#com.vendor.plug
   advertising `instrument` / `note-effect` can bind to a track's synth
   slot and is played by that track's MIDI clips; the rest load into
   effect chains beside VSTs and scripted effects.
+- **Exact microtonal chords (v400).** A CLAP that advertises the CLAP note
+  dialect on its input `clap.note-ports` gets per-note tuning at non-12 EDO:
+  each note-on is followed by its own `CLAP_NOTE_EXPRESSION_TUNING` event
+  (the note's exact residual in semitones, bound to that note's id), so a
+  19-EDO chord sounds every note at its exact pitch (fixture-measured
+  worst error 0.006 cents) instead of sharing one channel pitch bend. A
+  CLAP without that dialect keeps the pitch-bend residual path (chord
+  notes share the last note's bend — see the VST note above); 12-EDO
+  sessions emit the same bytes as before on both paths.
 - **The plugin's own window opens when it has one (v259).** A CLAP that
   exposes the `clap.gui` extension with embedded windowing (X11 on
   Linux/wayland-via-XWayland, Win32 on Windows) gets its real editor
