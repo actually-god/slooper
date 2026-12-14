@@ -6518,4 +6518,125 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         inst.set_map_curve(&[(0, 60, 127)], 1, 0);
         assert_eq!(inst.map_bits(), 0x8000_0001);
     }
+    /// v489 (card t_079965f2) tri_osc low-pass gain sweep, measured through
+    /// the real SynthInfoV1 process(): a sustained pure sine (sine wave, sub 0,
+    /// detune 0 -> both oscillators in phase, env pinned at 0.75) at each
+    /// MIDI key; amplitude by Hann-windowed single-bin DFT at the exact key
+    /// frequency, referred to the unfiltered level (1.7 * 0.75 * vel * 0.22).
+    /// The pre-fix chain (4 identical Chamberlin stages at Q = 0.5 + 7.5 res)
+    /// measured +23.8 dB at the 4 kHz default cutoff, +50 dB at res 0.5 and
+    /// leaked back UP above 16 kHz (-24.7 dB at 16k, +0.3 at 20k).
+    fn v489_gain_db(
+        inst: &Arc<Instance>,
+        p: &[f32; MAX_PARAMS],
+        note: u8,
+        oct: i32,
+    ) -> f64 {
+        let sr = 48_000.0f64;
+        inst.all_off();
+        inst.note_on(0, note, 100);
+        let (settle, win) = (9_600usize, 9_600usize);
+        let mut out = vec![0.0f32; settle + win];
+        let mut at = 0usize;
+        while at < out.len() {
+            let end = (at + 1024).min(out.len());
+            let mut blk = vec![0.0f32; end - at];
+            unsafe { inst.process_into(&mut blk, p) };
+            out[at..end].copy_from_slice(&blk);
+            at = end;
+        }
+        inst.all_off();
+        let f = 440.0 * 2.0f64.powf((note as f64 - 69.0) / 12.0) * 2.0f64.powi(oct);
+        let (mut re, mut im, mut ws) = (0.0f64, 0.0f64, 0.0f64);
+        for n in 0..win {
+            let w = 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / win as f64).cos();
+            let ph = std::f64::consts::TAU * f * (settle + n) as f64 / sr;
+            let x = out[settle + n] as f64;
+            re += x * w * ph.cos();
+            im += x * w * ph.sin();
+            ws += w;
+        }
+        let amp = 2.0 * (re * re + im * im).sqrt() / ws;
+        let vel = (100.0f64 / 127.0).powf(0.7);
+        let unity = 1.7 * 0.75 * vel * 0.22 * p[0] as f64;
+        20.0 * (amp / unity).max(1e-12).log10()
+    }
+
+    fn v489_params(inst: &Arc<Instance>, cutoff: f32, res: f32, fenv: f32, oct: f32) -> [f32; MAX_PARAMS] {
+        let reg_desc = inst.n_params;
+        assert_eq!(reg_desc, 11, "tri_osc param layout moved: re-derive the v489 sweep indices");
+        let mut p = [0.0f32; MAX_PARAMS];
+        // gain, waveform(sine), octave, sub, detune, cutoff, res, fenv, attack, release, glide
+        p[..11].copy_from_slice(&[0.8, 0.0, oct, 0.0, 0.0, cutoff, res, fenv, 0.001, 0.35, 0.0]);
+        p
+    }
+
+    #[test]
+    fn v489_tri_osc_filter_is_a_lowpass_no_resonant_blowup() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v489tri");
+        let inst = reg
+            .create_instance("tri_osc", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("tri_osc — errors: {:?}", reg.errors()));
+        let desc = reg.desc("tri_osc").unwrap().clone();
+
+        // (1) DEFAULTS (every param at its default incl. cutoff 4000, res 0.2,
+        // filter env 0.5), sine for a clean measurement: passband ~0 dB and
+        // NO peak above +1 dB at any key (pre-fix: +23.8 dB at 4 kHz).
+        let mut d = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            d[k] = pd.default;
+        }
+        d[1] = 0.0; // sine
+        d[3] = 0.0; // sub off
+        d[4] = 0.0; // detune off
+        let mut peak = f64::MIN;
+        for note in (36u8..=119).step_by(1) {
+            peak = peak.max(v489_gain_db(&inst, &d, note, 0));
+        }
+        assert!(peak <= 1.0, "default tri_osc low-pass peaks +{peak:.2} dB (a low-pass must not)");
+        let pass = v489_gain_db(&inst, &d, 48, 0); // 130.8 Hz
+        assert!(pass.abs() <= 0.5, "passband must sit ~0 dB, got {pass:.2} dB at 131 Hz");
+
+        // (2) fixed cutoff (filter env off) 4000 Hz, default res 0.2: -3 dB
+        // class at the cutoff, then strictly falling past it (notes 108..=127).
+        let c4 = v489_params(&inst, 4000.0, 0.2, 0.0, 0.0);
+        let mut prev = f64::MAX;
+        let mut tail = Vec::new();
+        for note in 108u8..=127 {
+            let g = v489_gain_db(&inst, &c4, note, 0);
+            assert!(g < prev - 0.05, "stopband must fall monotonically: note {note} {g:.2} dB !< {prev:.2}");
+            prev = g;
+            tail.push(g);
+        }
+        assert!(tail[0] < 1.0 && tail[tail.len() - 1] < -30.0, "past-cutoff roll-off too shallow: {tail:?}");
+
+        // (3) the stopband must not LEAK UP near Nyquist (pre-fix: -24.7 dB
+        // at 16 kHz, +0.3 dB at 20 kHz): cutoff 16 kHz, res 0, octave +1 =>
+        // keys 119..=122 sit at 15.8 / 16.7 / 17.7 / 18.8 kHz.
+        let c16 = v489_params(&inst, 16_000.0, 0.0, 0.0, 1.0);
+        let mut prev = f64::MAX;
+        for note in 119u8..=122 {
+            let g = v489_gain_db(&inst, &c16, note, 1);
+            assert!(g < prev - 0.05, "16 kHz-cutoff stopband leaks up: note {note} {g:.2} dB !< {prev:.2}");
+            prev = g;
+        }
+        assert!(prev < -3.0, "18.8 kHz must be well below passband at a 16 kHz cutoff, got {prev:.2}");
+
+        // (4) the resonance knob must stay MEANINGFUL but bounded: res 0.5
+        // peaks a few dB (pre-fix +50 dB), res 1 peaks well above res 0.
+        let peak_of = |res: f32| -> f64 {
+            let q = v489_params(&inst, 4000.0, res, 0.0, 0.0);
+            (96u8..=112).map(|n| v489_gain_db(&inst, &q, n, 0)).fold(f64::MIN, f64::max)
+        };
+        let (p0, p5, p10) = (peak_of(0.0), peak_of(0.5), peak_of(1.0));
+        assert!(p0 <= 0.5, "res 0 is the flat Butterworth: peak {p0:.2}");
+        assert!(p5 <= 4.0, "res 0.5 must not blow up (was +50 dB): {p5:.2}");
+        assert!(p10 > p5 + 6.0 && p10 < 20.0, "res 1 must resonate audibly yet bounded: {p10:.2} vs {p5:.2}");
+        crate::tune::set(back.0, back.1);
+    }
 }
