@@ -165,24 +165,24 @@ const SEAM_XF_MIN_FRAMES: f64 = 16.0;
 
 /// v444 (card t_534717e9): the per-recording amplitude ENVELOPE. Each
 /// voice snapshots the asset's `SynthEnvV1` at note_on (`resolve_env`);
-/// an UNSET field takes the AUTO_* constant below (the `-default` card
-/// owns these values — they are the identity here, so a recording with
-/// no env_* set renders byte-identically to v442). Shape law, all times
+/// an UNSET attack/release takes the v445 AUTO declick ramp
+/// (`slooper_auto_env` in synth_api.rs: the shortest ramp that hides the
+/// start/end step, 0 ms for a recording that already starts/ends near 0 —
+/// such a recording renders byte-identically to v442); the other unset
+/// fields take the AUTO_* identity constants below. Shape law, all times
 /// in OUTPUT samples, every ramp runs through `xf_weights(curve)`:
 ///   attack  : level = hi(age / A)                    (0 -> 1)
 ///   decay   : level = 1 - (1 - S) * hi((age-A) / D)  (1 -> S, then holds S)
 ///   release : level = lvl_at_off * lo(rel_age / R)   (to 0, then voice off)
 ///   tail    : the last R output samples before the tail-cut / buffer-end
 ///             hard stop fade by lo(1 - rem / R) — release_ms ALSO sizes
-///             this ramp-out (AUTO_TAIL_MS when release is unset), so a
+///             this ramp-out (the v445 AUTO release when release is unset), so a
 ///             sample that does not end at 0 no longer steps at its end.
 /// The envelope clock is per NOTE (`age` never resets at a loop wrap) and a
 /// looping voice has no tail ramp (it never reaches the end). A release_ms
 /// that is SET replaces the v183 exponential ramp; unset keeps it.
-const AUTO_ATTACK_MS: f64 = 0.0;
 const AUTO_DECAY_MS: f64 = 0.0;
 const AUTO_SUSTAIN: f64 = 1.0;
-const AUTO_TAIL_MS: f64 = 0.0;
 const AUTO_CURVE: u32 = 0;
 /// A decay toward sustain < 1 never shorter than this (a 0 ms decay is a
 /// step — the very click this series removes).
@@ -204,9 +204,9 @@ struct EnvR {
 
 const ENV_OFF: EnvR = EnvR { on: false, a: 0.0, d: 0.0, s: 1.0, r_set: false, r: 0.0, tail: 0.0, curve: 0 };
 
-fn resolve_env(e: &SynthEnvV1, sr: f64) -> EnvR {
+fn resolve_env(e: &SynthEnvV1, sr: f64, auto: (f64, f64)) -> EnvR {
     let ms = |bit: u32, v: f32, auto: f64| if e.mask & bit != 0 { v as f64 } else { auto };
-    let a = ms(1, e.attack_ms, AUTO_ATTACK_MS).max(0.0) * 0.001 * sr;
+    let a = ms(1, e.attack_ms, auto.0).max(0.0) * 0.001 * sr;
     let mut d = ms(2, e.decay_ms, AUTO_DECAY_MS).max(0.0) * 0.001 * sr;
     let s = if e.mask & 4 != 0 { (e.sustain as f64).clamp(0.0, 1.0) } else { AUTO_SUSTAIN };
     if s < 1.0 {
@@ -214,7 +214,7 @@ fn resolve_env(e: &SynthEnvV1, sr: f64) -> EnvR {
     }
     let r_set = e.mask & 8 != 0;
     let r = if r_set { (e.release_ms as f64).max(0.0) * 0.001 * sr } else { 0.0 };
-    let tail = if r_set { r } else { AUTO_TAIL_MS * 0.001 * sr };
+    let tail = if r_set { r } else { auto.1 * 0.001 * sr };
     let curve = if e.mask & 16 != 0 { e.curve } else { AUTO_CURVE };
     let on = a > 0.0 || s < 1.0 || r_set || tail > 0.0;
     if !on {
@@ -728,7 +728,20 @@ fn start_voice(s: &mut Sampler, idx: usize, ch: u8, note: u8, vel: u8, w: f64, p
         0.0
     };
     v.seam_curve = lxf;
-    v.env = resolve_env(&env, s.sr);
+    // v445: the AUTO declick ramp is measured on the PLAYABLE window
+    // (attack-offset start .. tail-cut stop) — the samples that will
+    // actually sound at the edges. O(8) reads, no allocation.
+    let auto = {
+        let blen = buf.len() as f64 - 1.0;
+        let end = if te > 0.0 && te < blen { te } else { blen };
+        let (a, b) = (ts as usize, end as usize);
+        if a < b && b <= buf.len() {
+            slooper_auto_env(&buf[a..b], brate)
+        } else {
+            (0.0, 0.0)
+        }
+    };
+    v.env = resolve_env(&env, s.sr, auto);
     v.age = 0.0;
     v.lvl = 1.0;
     v.rel_age = 0.0;
