@@ -539,7 +539,7 @@ fn knob_seam(ui: &Ui, row: Rect, norm: f32, resp: &egui::Response) -> bool {
 /// v396: normalized 0..=1 position of `v` on a slider (log or linear — the
 /// SAME mapping the egui `Slider` uses for the handle).
 fn slider_norm(v: f32, min: f32, max: f32, log: bool) -> f32 {
-    if !(max > min) {
+    if max.partial_cmp(&min) != Some(std::cmp::Ordering::Greater) {
         return 0.0;
     }
     let v = v.clamp(min, max);
