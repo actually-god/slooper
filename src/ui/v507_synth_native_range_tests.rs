@@ -4,8 +4,10 @@
 //! `plugin.param.set` keeps native units.
 use super::*;
 
-/// additive param 11 = 'formant Hz', declared 0..5000.
-const FORMANT: usize = 11;
+/// additive param 7 = 'formant Hz', declared 0..5000.
+fn formant() -> usize {
+    7
+}
 
 fn synth_app(tag: &str) -> App {
     let mut app = headless_app(tag);
@@ -21,11 +23,11 @@ fn inst(app: &App) -> std::sync::Arc<crate::synth::Instance> {
 }
 
 fn live(app: &App) -> f32 {
-    inst(app).values()[FORMANT]
+    inst(app).values()[formant()]
 }
 
 fn pd(app: &App) -> crate::synth::SynthParamDesc {
-    let d = app.synth_registry.desc("additive").expect("additive desc").params[FORMANT].clone();
+    let d = app.synth_registry.desc("additive").expect("additive desc").params[formant()].clone();
     assert_eq!((d.min, d.max), (0.0, 5000.0), "fixture drifted: formant Hz range");
     d
 }
@@ -37,7 +39,7 @@ fn v507_value_bind_knob_lands_in_declared_native_range() {
     let mut app = synth_app("v507vb");
     let d = pd(&app);
     let vb = crate::config::ValueBind {
-        target: format!("synth:{FORMANT}"),
+        target: format!("synth:{}", formant()),
         track: 0,
         bind: crate::midi::MidiBind { ty: 1, ch: 0, d1: 21 },
         kind: 0,
@@ -53,14 +55,14 @@ fn v507_value_bind_knob_lands_in_declared_native_range() {
     let want = d.max * (64.0 / 127.0);
     assert!((live(&app) - want).abs() < 1.0, "mid knob {} != {want}", live(&app));
     assert!(live(&app) > 1000.0, "must not be the raw 0..1 value: {}", live(&app));
-    assert_eq!(app.track_synth_params[0][FORMANT], live(&app), "persist table mirrors live");
+    assert_eq!(app.track_synth_params[0][formant()], live(&app), "persist table mirrors live");
 }
 
 /// AC1b: the Set-value dialog parses percent -> normalized -> native.
 #[test]
 fn v507_set_value_dialog_percent_lands_at_declared_mid() {
     let mut app = synth_app("v507dlg");
-    assert!(app.apply_user_value(0, &format!("synth:{FORMANT}"), "50"));
+    assert!(app.apply_user_value(0, &format!("synth:{}", formant()), "50"));
     assert!((live(&app) - 2500.0).abs() < 0.01, "{}", live(&app));
 }
 
@@ -72,14 +74,14 @@ fn v507_rt_route_denormalises_curve_value() {
     let app = synth_app("v507rt");
     let d = pd(&app);
     let i = inst(&app);
-    assert_eq!(i.set_param_norm(FORMANT, 1.0), Some(d.max));
-    assert_eq!(i.values()[FORMANT], d.max, "curve node 1.0 reaches declared max");
-    assert_eq!(i.set_param_norm(FORMANT, 0.0), Some(d.min));
-    assert_eq!(i.values()[FORMANT], d.min);
+    assert_eq!(i.set_param_norm(formant(), 1.0), Some(d.max));
+    assert_eq!(i.values()[formant()], d.max, "curve node 1.0 reaches declared max");
+    assert_eq!(i.set_param_norm(formant(), 0.0), Some(d.min));
+    assert_eq!(i.values()[formant()], d.min);
     assert_eq!(i.set_param_norm(999, 0.5), None, "undeclared idx writes nothing");
     // spawn_fresh (offline bounce copy) keeps the declared range.
     let f = i.spawn_fresh().expect("fresh");
-    assert_eq!(f.set_param_norm(FORMANT, 1.0), Some(d.max), "fresh copy keeps range");
+    assert_eq!(f.set_param_norm(formant(), 1.0), Some(d.max), "fresh copy keeps range");
     let src = include_str!("../audio/mod.rs");
     let at = src.find(concat!("fn route_plugin", "_param(")).expect("route fn");
     let body = &src[at..at + 2600];
@@ -104,9 +106,9 @@ fn v507_rt_route_denormalises_curve_value() {
 #[test]
 fn v507_mcp_setter_stays_native() {
     let mut app = synth_app("v507mcp");
-    assert!(app.mcp05_synth_set_param(0, FORMANT, 1234.0));
+    assert!(app.mcp05_synth_set_param(0, formant(), 1234.0));
     assert_eq!(live(&app), 1234.0, "native Hz, no rescale");
-    assert_eq!(app.track_synth_params[0][FORMANT], 1234.0);
+    assert_eq!(app.track_synth_params[0][formant()], 1234.0);
     assert!(!app.mcp05_synth_set_param(0, 999, 1.0), "undeclared idx refused");
 }
 
@@ -114,10 +116,10 @@ fn v507_mcp_setter_stays_native() {
 #[test]
 fn v507_read_seam_is_normalized() {
     let mut app = synth_app("v507rd");
-    assert!(app.mcp05_synth_set_param(0, FORMANT, 2500.0));
-    let f = target_preview_frac(&app, 0, &format!("synth:{FORMANT}"));
+    assert!(app.mcp05_synth_set_param(0, formant(), 2500.0));
+    let f = target_preview_frac(&app, 0, &format!("synth:{}", formant()));
     assert!((f - 0.5).abs() < 1e-4, "preview frac {f}");
     let i = inst(&app);
-    assert_eq!(i.norm_of(FORMANT, 5000.0), Some(1.0));
+    assert_eq!(i.norm_of(formant(), 5000.0), Some(1.0));
     assert_eq!(i.norm_of(999, 1.0), None);
 }
