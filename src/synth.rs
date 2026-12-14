@@ -4434,6 +4434,178 @@ pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 { &DESC }
         );
     }
 
+    // ---- v490 (card t_22b41d99): granular grain scheduling is block-size
+    // invariant. The v448 comment sweep measured "lag 0 / RMS 0.5%" on the
+    // MIXED cloud, which conflated spawn timing with what the grains READ.
+    // Clean measurement (isolated grains: density 12 / 30 ms -> no overlap,
+    // exact-zero silence between bursts -> onset = first |x|>1e-9 run start,
+    // no threshold on mixed grains): spawn timing was already invariant
+    // (+/-1 sample = ceil quantization of `pre`), but the scan playhead
+    // advanced once per block AFTER the spawn loop, so every grain of a long
+    // block read the block-head position (pre-fix: 3.3% relative-energy diff
+    // between 1 s and 256-sample blocks at scan 0.1). v490 samples the
+    // playhead at each grain's exact spawn offset. These pins drive the REAL
+    // bundled script through Instance::process_into at different block sizes
+    // (fresh instance per render: the grain RNG re-seeds at create).
+
+    /// Isolated-grain asset: pure LCG noise (no tone), so a burst never dips
+    /// below the onset threshold mid-grain (a windowed sine crosses zero).
+    fn v490_noise_asset() -> Arc<[f32]> {
+        let mut s: u32 = 12345;
+        (0..120_000)
+            .map(|_| {
+                s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7FFF_FFFF;
+                ((s as f64 / 0x3FFF_FFFF as f64) * 2.0 - 1.0) as f32
+            })
+            .collect()
+    }
+
+    /// One granular render: FRESH instance, one held note, `block`-sized
+    /// process_into calls (the engine's own drive path, primed like
+    /// render_midi_events). Returns the render, its onset list (first index
+    /// of each |x| > 1e-9 run) and the f64 total energy.
+    fn v490_render(
+        reg: &Registry,
+        params: &[f32],
+        block: usize,
+        total: usize,
+    ) -> (Vec<f32>, Vec<usize>, f64) {
+        let inst = reg
+            .create_instance("granular", 48_000.0, params)
+            .expect("granular instance");
+        let mut p = [0f32; crate::synth::MAX_PARAMS];
+        inst.read_params(&mut p);
+        unsafe { inst.process_into(&mut [], &p) }; // prime, like render_midi_events
+        inst.note_on(0, 60, 127);
+        let mut out = vec![0f32; total];
+        for chunk in out.chunks_mut(block) {
+            unsafe { inst.process_into(chunk, &p) };
+        }
+        inst.note_off(0, 60);
+        inst.all_off();
+        let (mut ons, mut run, mut e) = (Vec::new(), false, 0f64);
+        for (i, &v) in out.iter().enumerate() {
+            let a = v.abs() as f64;
+            e += a * a;
+            if a > 1e-9 {
+                if !run {
+                    ons.push(i);
+                    run = true;
+                }
+            } else {
+                run = false;
+            }
+        }
+        (out, ons, e)
+    }
+
+    /// Per-burst peak amplitude — shift-invariant: a +-1-sample onset jitter
+    /// moves samples, not values.
+    fn v490_peaks(x: &[f32], ons: &[usize]) -> Vec<f64> {
+        ons.iter()
+            .map(|&o| {
+                let (mut pk, mut run) = (0f64, false);
+                for &v in &x[o..] {
+                    let a = v.abs() as f64;
+                    if a > 1e-9 {
+                        run = true;
+                        pk = pk.max(a);
+                    } else if run {
+                        break;
+                    }
+                }
+                pk
+            })
+            .collect()
+    }
+
+    /// Onset-count + timing + content equality of two renders of one cloud.
+    fn v490_assert_same_cloud(
+        label: &str,
+        (xa, oa, ea): &(Vec<f32>, Vec<usize>, f64),
+        (xb, ob, eb): &(Vec<f32>, Vec<usize>, f64),
+    ) {
+        assert_eq!(ob.len(), oa.len(), "{label}: onset count differs");
+        let dmax = ob
+            .iter()
+            .zip(oa)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            dmax <= 1,
+            "{label}: spawn onsets diverge by {dmax} samples (> 1 breaks the ceil quantization of `pre`)"
+        );
+        let rel = (eb - ea).abs() / ea.max(*eb).max(1e-30);
+        assert!(rel < 1e-9, "{label}: total energy rel diff {rel:.3e} >= 1e-9");
+        let (pa, pb) = (v490_peaks(xa, oa), v490_peaks(xb, ob));
+        let pk = pa
+            .iter()
+            .zip(&pb)
+            .map(|(a, b)| (a - b).abs() / a.max(*b).max(1e-30))
+            .fold(0f64, f64::max);
+        assert!(pk < 1e-9, "{label}: per-grain peak rel diff {pk:.3e} >= 1e-9");
+    }
+
+    #[test]
+    fn v490_granular_scheduling_block_size_invariance() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v490_noise_asset()]), 48_000);
+        // asset, gain, grain ms, density, spray, pitch, scatter, scan, shape
+        let iso = [0.0f32, 0.8, 30.0, 12.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+        // (A) spawn timing: every block size gives the SAME onsets (+/-1
+        // sample ceil quantization) and the SAME grain content. This leg held
+        // pre-v490 too; it keeps the `pre` mechanism honest.
+        let big = v490_render(&reg, &iso, 48_000, 96_000);
+        assert!(big.2 > 1e-6, "control render must actually sound: {}", big.2);
+        assert_eq!(big.1.len(), 24, "2 s at 12 grains/s = 24 spawns");
+        for &blk in &[1024usize, 512, 256] {
+            let x = v490_render(&reg, &iso, blk, 96_000);
+            v490_assert_same_cloud(&format!("A scan=0 block {blk}"), &big, &x);
+        }
+
+        // (B) the v490 fix: with scan, the playhead is sampled per spawn, so
+        // block size no longer changes WHAT the grains read. Embedded control:
+        // scan must actually move the cloud (else this leg is vacuous).
+        // Pre-fix measurement: 3.3% rel-energy / 6.6% peak diff between the
+        // two block sizes — reverting the fix turns this leg red.
+        let scan = [0.0f32, 0.8, 30.0, 12.0, 0.0, 0.0, 0.0, 0.1, 1.0];
+        let s_big = v490_render(&reg, &scan, 48_000, 96_000);
+        let s_small = v490_render(&reg, &scan, 256, 96_000);
+        let ctrl = (s_big.2 - big.2).abs() / big.2.max(1e-30);
+        assert!(
+            ctrl > 1e-3,
+            "control: scan=0.1 must move the cloud vs scan=0 (rel {ctrl:.3e} <= 1e-3 — leg vacuous)"
+        );
+        v490_assert_same_cloud("B scan=0.1 block 256 vs 48000", &s_big, &s_small);
+
+        // (C) documented NON-invariance: the 32-grain pool caps spawns per
+        // block. density 120 + 2 ms grains keep bursts isolated (spacing 400
+        // samples >> len <= 125), so the onset count IS the spawn count:
+        // 256-sample blocks spawn the full 120/s; a 1 s block caps at 32.
+        // Skipped spawns consume NO RNG draws, so the starved block's draw
+        // stream also desyncs (len/amp jitter rides it) — see the granular.rs
+        // contract comment.
+        let starv = [0.0f32, 0.8, 2.0, 120.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let c_big = v490_render(&reg, &starv, 48_000, 48_000);
+        let c_small = v490_render(&reg, &starv, 256, 48_000);
+        eprintln!(
+            "v490 starvation: 1s-block {} grains vs 256-block {} (density 120, pool 32)",
+            c_big.1.len(),
+            c_small.1.len()
+        );
+        assert_eq!(c_small.1.len(), 120, "256-sample blocks must spawn the full 120/s");
+        assert_eq!(c_big.1.len(), 32, "a 1 s block must cap at the 32-grain pool");
+        assert!(
+            c_big.1.len() * 3 < c_small.1.len(),
+            "starvation must be severe (documented contract)"
+        );
+    }
+
     // v164 (card t_0c73850c): the script-facing host callback answers at
     // the LIVE tuning, and the default tuning is bit-exact pre-v164 math.
     #[test]
