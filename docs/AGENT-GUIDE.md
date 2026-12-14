@@ -348,6 +348,11 @@ examples/       live dev probes run via `cargo run --example <name>`.
                   examples/v165_bend_probe v165 bend-audibility audio arbiter
                   examples/latency_probe   v281 latency audit rig (two-client
                                   impulse loopback; methodology of docs/LATENCY.md)
+                  examples/scripts/        NOT probes: five runnable .slscript
+                                  automation scripts (mixer, sections, clip
+                                  arrange, automation lane, export stems);
+                                  pin v426 in src/mcp/script/tests.rs runs
+                                  every file in the dir (header, tool names)
 tests/e2e.rs    end-to-end tests that drive a LIVE JACK server
 tests/packaging.sh  packaging regression test (needs a PKGBUILD; see below)
 assets/icon.png 256x256 app icon (artist-made — see the README
