@@ -55,6 +55,16 @@ fn main() -> eframe::Result {
             }
         });
     }
+    // v410/SCRIPT: `slooper --run-script <file|->` = the headless script
+    // runner (docs/SCRIPTING-DESIGN.md §2). Like the bridge above it is a
+    // pure client of the LIVE instance's loopback endpoint: handled before
+    // any GL/JACK/config init, never a second DAW. Exit codes 0–6 = §4.
+    {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        if argv.iter().any(|a| a == "--run-script") {
+            std::process::exit(slooper::mcp::script_cli::main_entry(&argv));
+        }
+    }
     // v45 GL policy (crash forensics attempt #4): run the WHOLE process on
     // software GL by default. Rationale in `gl_force_software`; the kill
     // chain we are removing: kernel rejects one Mesa command stream over a
