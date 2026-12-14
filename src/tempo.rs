@@ -710,6 +710,30 @@ mod tests {
         assert!(c.denominator_fits_at(b2, 16));
     }
 
+    /// The grid is anchored at the section's OWN downbeat: with a boundary
+    /// that is NOT a whole multiple of the new section's unit (1 bar of 4/4
+    /// @120 then @100: 88200 / 6615 = 13.33 units), snapping must land on
+    /// `boundary + i*unit`, not on a multiple of the unit from sample 0.
+    #[test]
+    fn v407_tempo_snap_anchors_at_unaligned_downbeat() {
+        let sr = 44_100u32;
+        let mut m = TempoMap::single(120, 4, 1);
+        let i = m.insert(1).unwrap();
+        m.set(i, 100, 4, 4, 1).unwrap();
+        let c = m.compile(sr);
+        let (b1, _) = c.section_bounds(1);
+        let u = c.unit_at(b1, 16);
+        assert!((b1 as f64 / u).fract().abs() > 0.1, "boundary must be unaligned");
+        let want = b1 + (u * 3.0).round() as u64;
+        assert_eq!(c.snap(want + 2, 16), want);
+        assert_eq!(c.snap(b1 + 1, 16), b1);
+        assert_ne!(
+            quantize::snap_start(want + 2, u),
+            want,
+            "a from-zero grid would miss the section-local line"
+        );
+    }
+
     /// Relative walk: a clip crossing a boundary changes tempo mid-clip; one
     /// that never crosses matches the legacy conversion.
     #[test]
