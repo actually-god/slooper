@@ -66,6 +66,9 @@ pub(crate) mod mcp_windows;
 /// t_515ece15). A child module for the same reason as mcp_windows: the
 /// tools ride the App's private transport/save/load seams, one authority.
 pub(crate) mod mcp_transport;
+/// v436 (card t_a8287948): `tempo.sections.list/add/set/remove` — the tempo
+/// map's MCP twin of the '+ time' button / marker popover (one seam).
+pub(crate) mod mcp_tempo;
 
 /// v306 (card t_e6a5b12f): the `backend.stats` audio-health tool — the
 /// programmatic seam for the xrun count + DSP/RT load (before this, a
