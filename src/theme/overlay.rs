@@ -1901,6 +1901,35 @@ pub fn cable_count(edges: &[VmEdge]) -> usize {
 /// `unity`/`rect.{x,y,w,h}` (seam). Anything else is
 /// an error (the element/seam degrades with a diag — never a panic).
 pub fn vm_lookup(name: &str, ctx: &BindCtx) -> Result<expr::Value, String> {
+    // v392 (ANALOG-S3): the SEAM fast path — a skin paint evaluates ~10
+    // bindings per primitive x up to 12 primitives x 6 controls x 64
+    // strips, and the seam names are the whole vocabulary there (no
+    // iteration / track context, no anchors). Resolving them FIRST skips
+    // the `vm.` / `a[i]` prefix probes; with iter + track_idx both None the
+    // fall-through order could never have reached them earlier, so this is
+    // behavior-identical (a non-seam name still falls through below).
+    if let (Some(s), None, None) = (ctx.seam, ctx.iter, ctx.track_idx) {
+        let v = match name {
+            "norm" => Some(expr::Value::Num(s.norm as f64)),
+            "hover" => Some(expr::Value::Bool(s.hover)),
+            "active" => Some(expr::Value::Bool(s.active)),
+            "mute" => Some(expr::Value::Bool(s.mute)),
+            "solo" => Some(expr::Value::Bool(s.solo)),
+            "rec" => Some(expr::Value::Bool(s.rec)),
+            "selected" => Some(expr::Value::Bool(s.selected)),
+            "color" => Some(expr::Value::Color(s.color)),
+            "kind" => Some(expr::Value::Num(s.kind as f64)),
+            "unity" => Some(expr::Value::Num(s.unity as f64)),
+            "rect.x" => Some(expr::Value::Num(s.rect[0] as f64)),
+            "rect.y" => Some(expr::Value::Num(s.rect[1] as f64)),
+            "rect.w" => Some(expr::Value::Num(s.rect[2] as f64)),
+            "rect.h" => Some(expr::Value::Num(s.rect[3] as f64)),
+            _ => None,
+        };
+        if let Some(v) = v {
+            return Ok(v);
+        }
+    }
     let vm = ctx.vm;
     if let Some(rest) = name.strip_prefix("vm.") {
         if let Some((idx, tail)) = bracket(rest, "track") {
@@ -3134,6 +3163,16 @@ pub fn skin_paint(
 ) -> bool {
     let Some(doc) = crate::theme::active_skins() else { return false };
     let Some(skin) = doc.get(kind) else { return false };
+    // v392 (ANALOG-S3): a skin whose rect lies wholly outside its host's
+    // clip (a strip scrolled out of the mixer) has no visible pixel — skip
+    // every expression/shape. "A skin painted" stays true: the base widget
+    // has a skin; the callers' label re-paint is clipped by the same host
+    // clip. This is what keeps 64 strips x 6 controls x 12 prims inside the
+    // frame budget: only the on-screen controls evaluate.
+    let vis = rect.intersect(host.clip);
+    if !(vis.width() > 0.0 && vis.height() > 0.0) {
+        return true;
+    }
     let empty = OverlayVm::default();
     // v390: `$rect.*` is the skin's own widget rect (pre-clip, absolute).
     let mut sv = *vars;
@@ -3149,7 +3188,7 @@ pub fn skin_paint(
         seam: Some(sv),
     };
     let mut p = ctx.layer_painter(host.layer);
-    p.set_clip_rect(rect.intersect(host.clip));
+    p.set_clip_rect(vis);
     // chrome
     if let Some(chrome) = &skin.chrome {
         match chrome {
