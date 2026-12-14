@@ -478,7 +478,7 @@ pub enum Cmd {
         pos: u64,
     },
     /// Timeline loop toggle: wrap the playhead at the loop region's end vs.
-    /// park at the project end.
+    /// roll on past the project end until STOP (v474).
     SetLoop(bool),
     /// The active loop region in samples: wrap from `start` to `end`. The
     /// GUI computes `end` from the loop mode (area handles, current-longest
@@ -488,7 +488,8 @@ pub enum Cmd {
     /// only — levels, recording, playback and the meter keep working.
     SetMonitor(bool),
     /// "wrap at the project end". Only consulted while [`Cmd::SetLoop`] is
-    /// on — with the loop off the transport still parks at the project end.
+    /// on — with the loop off the transport rolls on past the project end
+    /// until STOP (v474).
     SetLoopRegion {
         start: u64,
         end: u64,
@@ -4057,10 +4058,8 @@ fn manager_loop(
                 engine.set_track_solo(i, on);
             }
             Ok(Cmd::PlayAll) => {
-                // Playing at (or past) the end starts over from the top.
-                if engine.pos() >= engine.proj_len() {
-                    engine.seek_to(0);
-                }
+                // v474: play starts exactly where the playhead is — a
+                // parked-past-the-end playhead no longer jumps to 0.
                 // v0.10: starting the transport clears pending auditions.
                 // A leftover rack preview kept playing OVER the real
                 // playback — the "something else is processing my audio"
@@ -8099,8 +8098,10 @@ impl Proc {
         // End handling: looping clips the block at the region end (wrapped
         // after the sample loop); non-looping clips at the project end and
         // parks there (auto-stop).
+        // v474 (t_976d90b8): a non-looping transport has NO implicit end —
+        // it rolls on past the project end (silence from clips, the
+        // metronome keeps clicking) until the user presses STOP.
         let mut block_n = n;
-        let mut auto_stop = false;
         if advance && looping {
             // Playhead outside the region (a handle dragged under it, or a
             // seek beyond it): re-enter at the region start.
@@ -8111,9 +8112,6 @@ impl Proc {
             if p0.saturating_add(n as u64) > le {
                 block_n = (le - p0) as usize;
             }
-        } else if advance && p0.saturating_add(n as u64) > proj_len && !rec_open {
-            block_n = (proj_len - p0.min(proj_len)) as usize;
-            auto_stop = true;
         }
 
         // Build this block's clip windows over [p0, p0 + block_n). The list
@@ -9513,9 +9511,9 @@ impl Proc {
         self.clip_buf = entries;
 
         // Continuous loop: at the loop region end the playhead wraps back to
-        // the region start; a non-looping transport parks at the project end
-        // and auto-stops (an event wakes the GUI so its button mirrors
-        // reality). The block was clipped at `le`, so one wrap per block.
+        // the region start; a non-looping transport rolls on past the
+        // project end (v474) and only STOP parks it. The block was clipped
+        // at `le`, so one wrap per block.
         if advance {
             if looping {
                 if let Some(wrapped) = wrap_pos(pos_now, ls, le) {
@@ -9540,14 +9538,9 @@ impl Proc {
                 }
                 self.pos = pos_now;
             } else {
-                // v37 R5: a running take runs the playhead PAST the
-                // project end (the arrangement grows when the take
-                // bounces); only the parked/idle transport clamps.
-                self.pos = if rec_open {
-                    pos_now
-                } else {
-                    pos_now.min(proj_len)
-                };
+                // v474: no project-end clamp — any running transport
+                // (take or plain play) carries the playhead past the end.
+                self.pos = pos_now;
             }
         }
         // Keep the free-running click clock glued to the playhead while the
@@ -9558,11 +9551,6 @@ impl Proc {
             self.metro_clock = self.pos as f64;
         } else if metro_on {
             self.metro_clock = metro_base + block_n as f64;
-        }
-        if auto_stop && transport {
-            self.engine.set_transport(false);
-            self.prev_transport = false;
-            let _ = self.tx.try_send(Evt::Transport { on: false });
         }
         // Publish the playhead for the GUI (display resolution is far
         // coarser than the block rate).
@@ -14578,20 +14566,19 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// v203 (t_c47c97f4): the end-park law the record-roll depends on.
-    /// RT parks the playhead AND switches the transport off at the
-    /// project end — UNLESS `recording()` (the v37 R5 exemption) says a
-    /// recorder owns the timeline. The UI arm must therefore publish the
-    /// exemption synchronously with the transport start: if it lands a
-    /// frame late, the first block here kills the fresh transport
-    /// (the user's "playback does not roll with the record pass").
+    /// v203 (t_c47c97f4) → RETARGETED by v474 (t_976d90b8): the old end-park
+    /// law is GONE. A non-looping transport has no implicit end whether or
+    /// not a recorder is armed — the exemption (`recording()`) is now
+    /// redundant for parking and both variants roll past `proj_len`.
+    /// The synchronous publish-before-start in the UI arm (v203) stays as
+    /// harmless belt-and-braces (it also guards LOOP-mode degenerate regions).
     /// Same rig as v117: new_proc + stub BlockIo, driven blocks.
     /// `new_proc` seeds pos at 0 and the engine defaults LOOP ON, so the
-    /// pins set the loop off explicitly (the park law is the non-loop
-    /// branch) and enter the tail via the seek slot RT consumes.
+    /// pins set the loop off explicitly and enter the tail via the seek
+    /// slot RT consumes.
     #[test]
     fn v203_rt_transport_parks_at_end_unless_recorder_exempt() {
-        // (a) No exemption: the transport auto-stops at proj_len.
+        // (a) No exemption: v474 — the transport KEEPS rolling past proj_len.
         let e = Arc::new(Engine::new());
         e.set_project(
             Arc::new(vec![]),
@@ -14604,8 +14591,8 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
         e.seek_to(90);
         let mut p = v117_proc(&e);
         v117_run_blocks(&mut p, 128, 64);
-        assert!(!e.transport_on(), "transport must park at the project end");
-        assert!(e.pos() <= e.proj_len(), "parked at/before the end: pos {}", e.pos());
+        assert!(e.transport_on(), "v474: no end-of-project auto-stop");
+        assert!(e.pos() > e.proj_len(), "v474: playhead rolls past the end: pos {}", e.pos());
         // (b) Exemption armed: same tail position, the transport KEEPS
         // running past the end (the take owns the timeline; proj_len
         // grows when the take bounces).
@@ -14623,6 +14610,59 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
         v117_run_blocks(&mut p2, 128, 64);
         assert!(e2.transport_on(), "an armed recorder exempts the end-park");
         assert!(e2.pos() > 100, "playhead runs past the old content end: {}", e2.pos());
+    }
+
+    /// v474 (t_976d90b8): a non-looping transport has NO implicit end. From
+    /// before the end it rolls >= 10 s of engine time past `proj_len` and
+    /// only STOP parks it; started parked PAST the end it advances from
+    /// exactly there (no jump to 0, no auto-stop). The loop wrap is
+    /// unchanged (control: loop ON keeps the playhead inside the region).
+    #[test]
+    fn v474_transport_rolls_past_project_end_until_stop() {
+        let sr = 48_000u64;
+        let mk = |loop_on: bool| {
+            let e = Arc::new(Engine::new());
+            e.set_project(
+                Arc::new(vec![]),
+                Arc::new(crate::arrange::Arrangement::new()),
+                1_000,
+            );
+            e.set_loop_tl(loop_on);
+            e.set_recording(false);
+            e
+        };
+        // (a) from before the end: >= 10 s of engine time, past proj_len.
+        let e = mk(false);
+        e.seek_to(900);
+        e.set_transport(true);
+        let mut p = v117_proc(&e);
+        v117_run_blocks(&mut p, (sr * 10 + 4_096) as usize, 512);
+        assert!(e.transport_on(), "no auto-stop at the project end");
+        assert!(
+            e.pos() >= 900 + sr * 10,
+            "playhead advanced >= 10 s past proj_len: {}",
+            e.pos()
+        );
+        // STOP parks it: position holds across further blocks.
+        e.set_transport(false);
+        v117_run_blocks(&mut p, 1_024, 512);
+        let parked = e.pos();
+        v117_run_blocks(&mut p, 1_024, 512);
+        assert_eq!(e.pos(), parked, "STOP parks the playhead");
+        // (b) started parked past the end: rolls from THERE, not from 0.
+        let e2 = mk(false);
+        e2.seek_to(50_000);
+        e2.set_transport(true);
+        let mut p2 = v117_proc(&e2);
+        v117_run_blocks(&mut p2, 2_048, 512);
+        assert!(e2.transport_on(), "starts and keeps running past the end");
+        assert!(e2.pos() >= 50_000 + 2_048, "advances from the parked spot: {}", e2.pos());
+        // (c) control: loop ON still wraps inside the project region.
+        let e3 = mk(true);
+        e3.set_transport(true);
+        let mut p3 = v117_proc(&e3);
+        v117_run_blocks(&mut p3, 8_192, 512);
+        assert!(e3.pos() <= 1_000, "loop on keeps wrapping: {}", e3.pos());
     }
 
     // ---- v239 (OPT-R2 sweep finding #5): offline render reads the ----

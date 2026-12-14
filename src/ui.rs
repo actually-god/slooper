@@ -5779,7 +5779,7 @@ impl App {
         self.status = if on {
             "loop: on \u{b7} playhead wraps at the loop region end".into()
         } else {
-            "loop: off \u{b7} playhead parks at the project end".into()
+            "loop: off \u{b7} playhead rolls on until STOP".into()
         };
         self.backend.cmd(Cmd::SetLoop(self.loop_tl));
         self.send_loop_region();
@@ -24708,9 +24708,6 @@ impl App {
             return;
         }
         let e = &self.backend.engine;
-        if e.pos() >= e.proj_len() {
-            e.seek_to(0);
-        }
         e.stop_preview();
         e.stop_audition();
         // v439: a recorder-armed transport START plays the configured
@@ -66670,7 +66667,7 @@ mod tests {
             "starts from the current position, not the top"
         );
         assert!(app.status.contains("recording"), "arm echo: {}", app.status);
-        // A past-the-end position restarts at the top — PlayAll semantics.
+        // v474: a past-the-end position STARTS THERE (no restart at 0).
         app.backend.engine.force_pos(100_000);
         app.backend.engine.set_transport(false);
         app.backend.engine.set_rec_loop(0, false);
@@ -66685,8 +66682,8 @@ mod tests {
         app.toggle_record_all(2);
         assert!(app.midi_rec[2].armed, "MIDI armed");
         assert!(
-            app.backend.engine.transport_on() && app.backend.engine.pos() == 0,
-            "MIDI arm also plays, past-the-end restarts at the top"
+            app.backend.engine.transport_on() && app.backend.engine.pos() == 100_000,
+            "MIDI arm also plays, from the past-the-end position (v474)"
         );
         // STOP (GUI-visible MIDI arm): v203 CHANGED THE CONTRACT — record
         // stop ends the pass, playback halts with it (was: "stop does NOT
