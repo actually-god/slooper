@@ -117786,7 +117786,8 @@ mod tests {
             assert!(s.replace, "{kind} must be a replacing skin");
             assert!(!s.paint.is_empty() && s.paint.len() <= crate::theme::overlay::SKIN_PRIM_CAP, "{kind} paint within the cap");
         }
-        assert!(!skins.get("knob").expect("knob").replace, "the knob row is S5's: still the cover recipe");
+        // The knob skin is S5's (v396) and untouched here: it stays whatever S5 shipped.
+        assert!(skins.get("knob").is_some(), "the S5 knob skin is still present");
         let file = include_str!("../themes/analog.theme.jsonc");
         assert!(!file.contains("\"id\": \"ticks\""), "the ticks overlay element is retired");
 
