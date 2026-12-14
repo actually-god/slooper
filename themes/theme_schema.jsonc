@@ -254,8 +254,6 @@
   //       snap toggle + loop handles themselves, echoed in the status strip)
   //   "mixer.strip_readout": false             — hide the strip's "0c/1L" counter
   //       (still reachable: the arrangement's own lane rows)
-  //   "roll.zoom_buttons": false               — hide the roll's − / + zoom pair
-  //       (still reachable: Ctrl+wheel and the "zoom time" slider)
   //   "fx.preset_label": false                 — hide the plugin editor's
   //       "user preset" caption (still reachable: the combo + Load/Save/Delete)
   //   // PROTECTED (refuse false): topbar.xruns, topbar.status,
