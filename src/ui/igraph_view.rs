@@ -724,6 +724,7 @@ pub(crate) mod tests {
             kind,
             version: Some("0.1.0".into()),
             backend: Some("jack".into()),
+            ports: Vec::new(),
         }
     }
     fn edge(sn: usize, ss: &str, dn: usize, ds: &str, kind: EdgeKind) -> GraphEdge {
