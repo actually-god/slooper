@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
-use midir::{MidiInput, MidiInputConnection};
+use midir::{MidiInput, MidiInputConnection, MidiOutput};
 
 use windows::core::{w, BSTR, GUID, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -836,6 +836,9 @@ pub fn run(
         rt_spawn: None,
         fault: Arc::new(AtomicU32::new(rt_recovery::FAULT_NONE)),
         cur_in_names: Vec::new(),
+        graph_watch: false,
+        graph_due: false,
+        graph_sig: String::new(),
     };
     session.publish_ports();
     session.publish_midi();
@@ -882,9 +885,52 @@ struct WasapiSession {
     /// v172: slot-major device names from the last `apply` — the per-device
     /// take fan-out labels (slot order matches the JACK input slots).
     cur_in_names: Vec<Option<String>>,
+    /// v438: the routing-graph window is open (Cmd::SetGraphWatch).
+    graph_watch: bool,
+    /// v438: a read was forced (window opened / Refresh) - fires next tick.
+    graph_due: bool,
+    /// v438: fingerprint of the last endpoint snapshot sent (hot-plug
+    /// republish only on change; a forced read always sends).
+    graph_sig: String,
 }
 
 impl WasapiSession {
+    /// v438 (ROUTE-ALL-W): feed the routing-graph window from the SAME
+    /// enumeration the AUDIO PORTS list uses (render/capture endpoints +
+    /// WinMM MIDI in/out). WASAPI has no server graph, so the snapshot
+    /// carries devices as nodes and ZERO edges (docs/INTER-INSTANCE.md
+    /// § 10). Pure mapping lives in `igraph::wasapi_obs`.
+    fn publish_graph(&mut self, force: bool) {
+        if !self.graph_watch {
+            return;
+        }
+        let Some(en) = self.en.as_ref().cloned() else {
+            return;
+        };
+        let ch = |d: &DevInfo| (d.label.clone(), d.mix.map(|m| m.ch).unwrap_or(1));
+        let ep = crate::igraph::WinEndpoints {
+            render: enumerate(&en, true).iter().map(ch).collect(),
+            capture: enumerate(&en, false).iter().map(ch).collect(),
+            midi_in: midi_labels().unwrap_or_default(),
+            midi_out: midi_out_labels().unwrap_or_default(),
+        };
+        let sig = format!("{ep:?}");
+        if !force && sig == self.graph_sig {
+            return;
+        }
+        self.graph_sig = sig;
+        let obs = crate::igraph::wasapi_obs(
+            "slooper",
+            std::process::id(),
+            env!("CARGO_PKG_VERSION"),
+            &ep,
+            crate::instances::now_ms(),
+        );
+        let _ = self
+            .evt_tx
+            .try_send(Evt::Graph(crate::igraph::build_snapshot(&obs)));
+    }
+
     fn publish_ports(&mut self) {
         let Some(en) = self.en.as_ref().cloned() else {
             return;
@@ -992,6 +1038,18 @@ fn midi_labels() -> Result<Vec<String>, String> {
         .ports()
         .iter()
         .filter_map(|p| mi.port_name(p).ok())
+        .collect();
+    Ok(midiin::dedupe_labels(raw))
+}
+
+/// v438: deduplicated WinMM MIDI OUTPUT device labels (display only - slooper
+/// opens no WinMM outputs; the routing window lists them honestly).
+fn midi_out_labels() -> Result<Vec<String>, String> {
+    let mo = MidiOutput::new("slooper-midi-out-enum").map_err(|e| e.to_string())?;
+    let raw: Vec<String> = mo
+        .ports()
+        .iter()
+        .filter_map(|p| mo.port_name(p).ok())
         .collect();
     Ok(midiin::dedupe_labels(raw))
 }
@@ -1291,6 +1349,9 @@ impl ManagerBackend for WasapiSession {
         // Newly-appearing SELECTED devices are not opened automatically —
         // same re-Apply discipline as the audio ports.
         self.publish_midi();
+        // v438: forced read (window opened / Refresh) or hot-plug change.
+        let due = std::mem::take(&mut self.graph_due);
+        self.publish_graph(due);
         if self.rt.as_ref().map(|t| t.is_finished()).unwrap_or(false) {
             self.stop_rt();
             let fault = self.fault.swap(rt_recovery::FAULT_NONE, Ordering::SeqCst);
@@ -1331,6 +1392,19 @@ impl ManagerBackend for WasapiSession {
                     ));
                 }
             }
+        }
+    }
+
+    /// v438: the routing window opened/closed - closed = zero enumeration.
+    fn set_graph_watch(&mut self, on: bool, _tx: &EvtTx) {
+        self.graph_watch = on;
+        if on {
+            self.graph_due = true;
+        }
+    }
+    fn graph_read(&mut self, _tx: &EvtTx) {
+        if self.graph_watch {
+            self.graph_due = true;
         }
     }
 
@@ -1440,5 +1514,23 @@ mod w12a_boost_tests {
                 .is_empty(),
             "message rides the Evt"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v438 (ROUTE-ALL-W) pins: the real enumeration feeds the routing window's
+// model. A headless runner may report zero devices - the contract is that
+// the feed degrades honestly (self node only, zero edges), never panics, and
+// stays silent while the window is closed.
+#[cfg(all(test, windows))]
+mod v438_graph_tests {
+    use super::*;
+
+    #[test]
+    fn v438_route_all_windows_midi_out_enumeration_is_clean() {
+        let labels = midi_out_labels().expect("WinMM output enumeration must work with zero devices");
+        for (i, a) in labels.iter().enumerate() {
+            assert!(!a.is_empty() && !labels[i + 1..].contains(a), "unique, non-empty: {a:?}");
+        }
     }
 }
