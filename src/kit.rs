@@ -106,6 +106,16 @@ pub(crate) const SPEC_TRACE: Color32 = Color32::from_rgb(220, 220, 220);
 /// own diagnostic layer. Palette home per TS-028 (kit.rs is the audit-
 /// exempt color home; the design-audit tripwire never scans this file).
 pub(crate) const SPEC_PK_HOLD: Color32 = Color32::from_rgb(255, 190, 80);
+/// v390 (card t_3300c7c1, analog-overhaul S6): the built-in spectrum level
+/// ramp's three stops — hoisted VERBATIM out of `ui::spec_color` (teal →
+/// cyan → warm cream) so `Palette::BUILTIN` carries the ramp as data and
+/// the compiled-in look stays byte-identical (v390 pins).
+pub(crate) const SPEC_RAMP_LO: Color32 = Color32::from_rgb(46, 130, 120);
+pub(crate) const SPEC_RAMP_MID: Color32 = Color32::from_rgb(70, 220, 200);
+pub(crate) const SPEC_RAMP_HI: Color32 = Color32::from_rgb(240, 235, 170);
+/// v390: the master meter's peak-hold line (was a bare `Color32::WHITE`
+/// in `paint_stereo_meters`).
+pub(crate) const METER_PEAK: Color32 = Color32::WHITE;
 
 /// THEME-2 (v302): the themable CHROME palette — one field per `chrome.*`
 /// theme token (docs/THEMING-DESIGN.md § 3.1). `Palette::BUILTIN` is built
@@ -134,6 +144,25 @@ pub struct Palette {
     pub knob_fill_hover: Color32,
     pub knob_ring: Color32,
     pub knob_ring_hover: Color32,
+    // v390 (card t_3300c7c1, analog-overhaul S6): the `data.*` group — the
+    // MASTER OUT spectrum + meter TONES (docs/themes/analog-overhaul.md
+    // § 3.2). Tones only: the bar geometry, the dB/frequency mapping and the
+    // band thresholds stay engine-owned.
+    pub spec_bed: Color32,
+    pub spec_grid: Color32,
+    pub spec_txt: Color32,
+    pub spec_lo: Color32,
+    pub spec_mid: Color32,
+    pub spec_hi: Color32,
+    pub spec_trace: Color32,
+    pub spec_hold: Color32,
+    pub meter_bed: Color32,
+    pub meter_track: Color32,
+    pub meter_ok: Color32,
+    pub meter_warn: Color32,
+    pub meter_hot: Color32,
+    pub meter_hold: Color32,
+    pub meter_peak: Color32,
 }
 
 impl Palette {
@@ -158,6 +187,21 @@ impl Palette {
         knob_fill_hover: Color32::from_rgb(60, 64, 74),
         knob_ring: MUTED,
         knob_ring_hover: TEXT,
+        spec_bed: SPEC_BG,
+        spec_grid: SPEC_GRID,
+        spec_txt: SPEC_TXT,
+        spec_lo: SPEC_RAMP_LO,
+        spec_mid: SPEC_RAMP_MID,
+        spec_hi: SPEC_RAMP_HI,
+        spec_trace: SPEC_TRACE,
+        spec_hold: SPEC_PK_HOLD,
+        meter_bed: METER_BG,
+        meter_track: METER_TRACK,
+        meter_ok: METER_GREEN,
+        meter_warn: METER_YELLOW,
+        meter_hot: METER_HOT,
+        meter_hold: METER_HOLD,
+        meter_peak: METER_PEAK,
     };
 }
 
@@ -183,7 +227,7 @@ pub(crate) fn set_active_palette(p: Option<(Palette, Vec<&'static str>)>) {
     });
 }
 
-/// A `Palette` = `BUILTIN` + the theme-supplied `chrome.*` overlay (law 7:
+/// A `Palette` = `BUILTIN` + the theme-supplied `chrome.*` / `data.*` overlay (law 7:
 /// the consts stay the defaults; a theme value never becomes a second
 /// constant anywhere). `chrome` maps token key → unmultiplied RGBA.
 pub fn palette_from_chrome(chrome: &std::collections::BTreeMap<&'static str, [u8; 4]>) -> Palette {
@@ -249,6 +293,29 @@ pub fn palette_from_chrome(chrome: &std::collections::BTreeMap<&'static str, [u8
     if let Some(v) = c("chrome.knob_ring_hover") {
         p.knob_ring_hover = v;
     }
+    // v390: the `data.*` group rides the SAME map (keys are disjoint).
+    let fields: [(&str, &mut Color32); 15] = [
+        ("data.spec_bed", &mut p.spec_bed),
+        ("data.spec_grid", &mut p.spec_grid),
+        ("data.spec_txt", &mut p.spec_txt),
+        ("data.spec_lo", &mut p.spec_lo),
+        ("data.spec_mid", &mut p.spec_mid),
+        ("data.spec_hi", &mut p.spec_hi),
+        ("data.spec_trace", &mut p.spec_trace),
+        ("data.spec_hold", &mut p.spec_hold),
+        ("data.meter_bed", &mut p.meter_bed),
+        ("data.meter_track", &mut p.meter_track),
+        ("data.meter_ok", &mut p.meter_ok),
+        ("data.meter_warn", &mut p.meter_warn),
+        ("data.meter_hot", &mut p.meter_hot),
+        ("data.meter_hold", &mut p.meter_hold),
+        ("data.meter_peak", &mut p.meter_peak),
+    ];
+    for (k, slot) in fields {
+        if let Some(v) = c(k) {
+            *slot = v;
+        }
+    }
     p
 }
 
@@ -270,11 +337,10 @@ fn active_supplied(key: &str) -> Option<Palette> {
     })
 }
 
-/// WCAG 2.x contrast ratio between two opaque colors
-/// ((L1+0.05)/(L2+0.05), sRGB-linearized; alpha is ignored). The ONE
-/// formula behind law 8's 3:1 floor: the theme resolver, `ensure_contrast`
-/// and the v280 pins all call this (hoisted from the v280 test helper).
-pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+/// WCAG 2.x relative luminance (sRGB-linearized, alpha ignored) — the ONE
+/// luminance formula behind [`contrast_ratio`] and the v390 spectrum-ramp
+/// monotonicity rule (`data.spec_lo < spec_mid < spec_hi`).
+pub fn rel_luminance(c: Color32) -> f32 {
     let lin = |c: u8| {
         let c = c as f32 / 255.0;
         if c <= 0.04045 {
@@ -283,8 +349,15 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
-    let lum = |c: Color32| 0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b());
-    let (l1, l2) = (lum(a), lum(b));
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG 2.x contrast ratio between two opaque colors
+/// ((L1+0.05)/(L2+0.05), sRGB-linearized; alpha is ignored). The ONE
+/// formula behind law 8's 3:1 floor: the theme resolver, `ensure_contrast`
+/// and the v280 pins all call this (hoisted from the v280 test helper).
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (l1, l2) = (rel_luminance(a), rel_luminance(b));
     let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
     (hi + 0.05) / (lo + 0.05)
 }

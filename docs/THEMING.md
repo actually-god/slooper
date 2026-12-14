@@ -104,6 +104,7 @@ how to turn it off.
   "base": "dark",            // the built-in variant patched: "dark" | "light"
   "vars": { "hi": "#ffb86b" },          // named values, referenced "$hi"
   "chrome":  { "accent": "$hi" },       // app chrome colors (kit::Palette)
+  "data":    { "spec_mid": "#d9a45f" },  // MASTER OUT spectrum + meter tones (v390)
   "visuals": { "panel_fill": "#14161a" }, // egui surfaces, rounding, strokes
   "spacing": { "item_spacing": [4, 3] },  // px
   "text":    { "scale": 1.0 },           // text-size multiplier
@@ -196,6 +197,40 @@ without a row here fails CI.
 | `chrome.knob_fill_hover` | knob face, hovered | `rgb(60,64,74)` | — |
 | `chrome.knob_ring` | knob ring stroke | gray 110 `#6e6e6e` | — |
 | `chrome.knob_ring_hover` | knob ring, hovered | gray 170 `#aaaaaa` | — |
+
+### `data.*` — MASTER OUT spectrum + meter tones (v390, `kit::Palette`)
+
+The one data surface a theme may retone (see *Not themable* below). **Tones
+only** — the equal-width bar geometry, the dB / frequency mapping and the meter
+band edges (−12 / −3 dB) stay engine-owned, so a theme can change what the
+analyzer *looks like* but never what it *says*. Absent keys keep the built-in
+tone byte for byte.
+
+| key | paints | built-in default | floor vs |
+| --- | --- | --- | --- |
+| `data.spec_bed` | spectrum panel bed | `rgb(24,24,29)` | — (the surface the floors measure against) |
+| `data.spec_grid` | decade / dB hairlines | `rgb(58,58,66)` | — (decorative) |
+| `data.spec_txt` | axis labels, "no audio" | `rgb(120,120,128)` | spec_bed, panel |
+| `data.spec_lo` | level ramp, quietest stop | `rgb(46,130,120)` | spec_bed, panel |
+| `data.spec_mid` | level ramp, middle stop | `rgb(70,220,200)` | spec_bed, panel |
+| `data.spec_hi` | level ramp, loudest stop | `rgb(240,235,170)` | spec_bed, panel |
+| `data.spec_trace` | peak caps, LINE peak line, hold-click cursor | `rgb(220,220,220)` | spec_bed, panel |
+| `data.spec_hold` | "keep peaks" hold trace + its readout line | `rgb(255,190,80)` | spec_bed, panel |
+| `data.meter_bed` | meter well | `rgb(30,30,34)` | — (surface) |
+| `data.meter_track` | the L / R letters over the bars | `rgb(20,20,24)` | — |
+| `data.meter_ok` | band below −12 dB | `rgb(60,200,90)` | meter_bed, panel |
+| `data.meter_warn` | band −12 … −3 dB | `rgb(224,204,70)` | meter_bed, panel |
+| `data.meter_hot` | band above −3 dB | `rgb(232,84,60)` | meter_bed, panel |
+| `data.meter_hold` | dB scale ticks + numbers | `rgb(130,130,138)` | meter_bed, panel |
+| `data.meter_peak` | peak-hold line | white | meter_bed, panel |
+
+Two STRUCTURAL rules on top of the 3:1 floor (a level scale must read without
+hue; the two peak layers must stay distinguishable): the ramp stops must be
+**strictly luminance-monotone** (`spec_lo` < `spec_mid` < `spec_hi`, judged on
+the final stops incl. inherited built-in ones) and `data.spec_trace` must
+differ from `data.spec_hold`. A violation rejects the supplied stop group /
+tone with a warning (`data.spec_lo … ramp not strictly luminance-monotone …`)
+and the built-in value returns.
 
 ### `visuals.*` — egui surfaces, rounding, strokes
 
@@ -294,11 +329,13 @@ constants stand (the [validate-fall-back contract](#validation-and-fallback)
 
 Every text/indicator color token is checked ≥ 3:1 against BOTH surfaces it sits
 on (`visuals.panel_fill`, `visuals.window_fill`, and — for `chrome.text` /
-`chrome.muted` — `visuals.selection_bg`) at resolve time, against whatever the
+`chrome.muted` — `visuals.selection_bg`; the `data.*` tones against their own
+bed AND `visuals.panel_fill`) at resolve time, against whatever the
 theme supplied for the surfaces. A violating tone is REJECTED with the measured
 ratio and the built-in value takes over; nothing is silently dimmed. Decorative
-hairlines (`chrome.sep`, `chrome.sep_soft`, `chrome.edge`), the knob family and
-`chrome.sb_track` are exempt.
+hairlines (`chrome.sep`, `chrome.sep_soft`, `chrome.edge`), the knob family,
+`chrome.sb_track` and the `data.*` surfaces / hairlines (`spec_bed`,
+`spec_grid`, `meter_bed`, `meter_track`) are exempt.
 
 Practical consequences:
 
@@ -581,10 +618,11 @@ pass is paint-tier: it never requests a repaint (v251/v269 law).
   restyle their *tones* and housing — the equal-width bar geometry
   (`SPEC_BAR_PITCH_PX`, law 2), the dB/frequency mapping and the 3:1 readability
   floor stay engine-owned, and a level scale must stay readable without hue
-  (ramp stops strictly luminance-monotone). The seams (`data.*` tokens,
-  `skins.spectrum` / `skins.meter`) land in the analog-overhaul slices S6/S7; until
-  they ship the meter and spectrum behave exactly as before. Everything else in
-  this bullet stays fixed.
+  (ramp stops strictly luminance-monotone). **v390 (slice S6) ships the TONE
+  seam: the `data.*` tokens** ([above](#data--master-out-spectrum--meter-tones-v390-kitpalette));
+  the housing seams (`skins.spectrum` / `skins.meter`) are slice S7 and not yet
+  available. A theme without a `data` block paints the meter and spectrum
+  exactly as before. Everything else in this bullet stays fixed.
 - **Fonts** — only `text.scale` / `text.mono_scale` (0.9–1.05 ×).
 - **Layout** — panel arrangement, dock order and window templates are user
   data a theme must never own; `suggest.windows` covers "start with fewer
