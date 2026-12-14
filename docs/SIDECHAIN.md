@@ -1,5 +1,102 @@
 # Sidechain routing (v32 R5; tap semantics v95; per-send levels v97; sender send gain/pan v99 RETIRED by v260; LISTEN-ONLY model + hosted plugin SC bus v260)
 
+> **RULING 2026-12-14 (user, intake ask 9) supersedes the per-effect `SC`
+> button and the chain-window readout described below. Read
+> [`## Ruling 2026-12-14`](#ruling-2026-12-14) first; paragraphs below that
+> disagree with it are history until the removal cards land.**
+
+## Ruling 2026-12-14
+
+*User, verbatim:* "Sidechain is still confusingly present on both the main
+GUI and on each plugin. Based on current functionality and intended
+features, decide on keeping one and remove the other system."
+
+**READING CHECK (what "on each plugin" means here).** slooper never had
+source selection INSIDE a plugin's own window: a hosted VST3/CLAP plugin
+only has an audio input bus and a scripted effect only has an `ext sc`
+amount slider. What the user sees "on each plugin" is therefore the
+chain-window ROW of every effect/plugin: the per-effect `SC` button
+(`ui.rs` ~44654), the read-only "Sidechain in" line under the chain
+(`ui.rs` ~44812), and the `ext sc` / `duck` sliders on stock effects. If
+the user meant the plugins' *own* sidechain input pins, those are the
+thing that must stay (they are how a keyed compressor hears anything).
+
+### Decision
+
+* **ONE source-selection system = the MIXER (listener-side, main GUI).**
+  Every "which tracks key THIS chain / THIS effect" choice is made in the
+  mixer: the strip `SC` popup and the drag-to-patch cable chooser (law 6:
+  one renderer, `sc_track_row` / `sc_slot_row`). Both already speak the
+  same multi-select language and the cable chooser already offers
+  "whole track" plus one row group per sidechain-capable effect.
+* **REMOVED = every source-picking control on the chain/effect row.** A
+  plugin/effect row never again lets you choose sources.
+* **What STAYS on the plugin side is amount-only:** the stock effects'
+  `ext sc` (0..1 detector blend) and Compressor `duck`, the script ABI
+  `sc` argument, and the hosted plugin's SC input bus (VST3 busType-1
+  SideChain bus, CLAP non-main audio port) which must stay FED from the
+  slot's row exactly as v260/v261 do. No param, ABI or bus is removed.
+* **Per-effect keys are an intended feature and are kept** — as DATA
+  (`FxSlot::sc_srcs`, `ChainSave::{Fx,Vst}::sc_srcs`, engine
+  `set_sc_slot_src`) and as a mixer-side *scope*, not as a second
+  surface: the strip `SC` popup gains the cable chooser's "whole track /
+  effect k" scope, so per-effect keying is reachable from the one
+  surface.
+
+### Why this side and not the other
+
+| intended feature | mixer-only | in-plugin-only |
+|---|---|---|
+| multi-source keying (several tracks mixed, per-pair receive level) | yes, already (u128 rows + v97 levels) | would need a track picker inside every effect AND every hosted plugin; hosted plugins have NO slooper UI to carry one |
+| per-effect keys | yes, as a scope in the mixer popup/chooser | yes, but only for effects slooper draws |
+| hosted VST3/CLAP SC input | source choice is host-side by nature (the plugin only sees a bus) | impossible: plugin windows are vendor GUIs |
+| analog-theme patch cables (v331/v358/v387 overlay, `EDGE_KIND_SC/SLOT`) | cables ARE the mixer; the chooser is the cable's drop menu | a per-row picker cannot be a cable endpoint |
+| keyboard/MCP/automation parity | `mixer.set(sc_send)` already exists | per-plugin pickers are not scriptable |
+
+### Removal list
+
+Each line: surface — anchor — fate. "Card" keys are filed as
+`user-req-20261214-sc-*` on the slooper board.
+
+* REMOVE chain-row per-effect `SC` button + `sc_slot_popup` call — `src/ui.rs` `chain_win_body` ~44654-44693 — card `sc-remove-chainrow-button` (after `sc-strip-effect-scope`).
+* REMOVE chain window "Sidechain in — set on the mixer" readout — `src/ui.rs` ~44812-44838 — card `sc-remove-chainwin-readout` (after `sc-strip-effect-scope`).
+* REMOVE `sc_slot_items` / `sc_slot_popup` as popup bodies once nothing calls them (the `sc_slot_row` renderer SURVIVES: strip scope + cable chooser use it) — `src/ui.rs` ~39176-39255 — same card as the button.
+* REMOVE stale "plugin SC bus is future work / plugin rows have no SC bus yet" comments and doc lines (they contradict v260/v261) — `src/ui.rs` 2296, 44513-44518; `docs/EFFECT-SUITE.md` 22-26 ("or in the effect's own chain-row SC override"); this file's "Per-effect overrides (v189) get their OWN picker" bullet — card `sc-remove-docs-stale`.
+* RETARGET pins that click the chain-row SC button: `v204_sc_slot_pick_badge_decoupled`, `v204_sc_slot_pick_persists`, `v204_sc_slot_shift_run_and_reset` (`src/ui.rs`), the `v353_sc_mask_run_single_home` slot-site needle, and the `v387` chooser pins stay as is — each removal card owns its retargets in the same commit.
+* ADD (prerequisite, not a removal): strip `SC` popup per-effect scope — `src/ui.rs` `sc_popup`/`sc_items` ~39019-39145 reusing `chooser_items`' layout (`src/ui/cable_drag.rs` 267-296) — card `sc-strip-effect-scope`.
+* ADD (prerequisite): `StageEntry::has_sc_bus()` (VST3 `sc_channels>0`, CLAP non-main input port) and `fx_row_sc_capable` returning true for such plugin rows, so a hosted keyed plugin is listed in the mixer scope; today `fx_row_sc_capable` is false for every `ChainRow::Vst`, so v260's audible plugin bus can only be reached through the track-level row — `src/vsthost.rs` `StageEntry` ~206 + `sc_channels` 2853/3721, `src/claphost.rs`, `src/ui.rs` 44518 — card `sc-plugin-bus-capable`.
+* KEEP strip `SC` row, badge, hover, v97 receive slider — `sc_row`/`sc_row_in`/`sc_items`/`sc_track_row`/`sc_badge`/`sc_hover`, `src/ui.rs` 38979-39175.
+* KEEP drag-to-patch Route/Sidechain chooser — `src/ui/cable_drag.rs` (`chooser_items`).
+* KEEP data model and engine: `Config::sc_send`, `Config::sc_recv_gain`, `ChainSave::{Fx,Vst}::sc_srcs`, `FxSlot::sc_srcs`, `Engine::set_sc_send/set_sc_slot_src/sc_has_incoming`, tap law v95, per-pair levels v97, offline mirror — `src/config.rs` 329-420/1196-1205, `src/audio/mod.rs` 2211-2373.
+* KEEP plugin-side amount controls and ABI: `ext sc` + `duck` (`effects/compressor.rs` 200-201), limiter/multiband/vfilter/delay `ext sc`, script ABI `process_sc` (v2/v3/v4), the sidechain-capable flag (`src/fx.rs` 983/2058).
+* KEEP hosted plugin SC bus feed: VST3 `activateBus`+`[main|sc]` frame (`src/vsthost.rs` ~4047-4103, 4694, 5059) and CLAP `audio_inputs[1]` (`src/claphost.rs`).
+* KEEP deprecated Sidechain Compressor script LOADABLE, not pickable (v349) — `effects/sidechain_comp.rs`, `fx::DEPRECATED_EXAMPLES`; saved chains using it load and sound as before.
+* KEEP `mixer.set(sc_send)` MCP control and the `sidechain` flag in the plugin catalog — `src/ui/mcp_mixer.rs` 553, `src/mcp_plugins/mod.rs` 553/658.
+* KEEP master chain hearing no sidechain (v272) — no picker is ever offered there (`src/ui.rs` `chain_win_body`, `loop_i != FX_MASTER` gate).
+
+### Migration / back-compat (no silent loss)
+
+This ruling removes CONTROLS, never data: no field in
+`Config`/`ChainSave`/project files is renamed, dropped or reinterpreted, so
+every saved project loads bit-exact and every stored per-effect pick keeps
+keying that effect. A pick that used to be editable on the chain row is
+edited from the strip popup scope instead; the strip badge reads `SC+`
+(per-effect-only) / `SC<n>` and its hover names every effect and source, so
+the user can always see and change what the removed button used to show.
+Ordering guarantees it: the removal cards depend (native parent link) on
+`sc-strip-effect-scope`, so the replacement lands BEFORE the old control
+goes. Plugin slots that stored a pick but whose plugin has no SC bus stay
+inert exactly as today. The sidechain-comp script and every stock effect's
+`ext sc` slider are untouched, so saved presets (incl. "Sidechain duck")
+sound identical. Pin `v432_sc_ruling_*` (`src/ui/design_audit.rs`) asserts
+this doc section and that the persisted fields above still exist.
+
+### Non-goals
+
+No engine change, no ABI change, no new MCP tool (per-effect MCP keying is a
+possible later card), no removal of `ext sc`.
+
+
 ## What sidechaining is
 
 Sidechain (dynamic) processing lets *one* signal control a *different*
@@ -80,7 +177,8 @@ Everything runs on the realtime thread with zero allocations and no locks:
   The user ruling of 2026-12-03 ("a SC send AND a SC listen is redundant;
   sidechain should be the LISTENING selection") overrides that design:
   source selection lives ONLY on the consumer side (the listener's mixer
-  `SC` popup + the per-effect `SC` override), and per-key level shaping
+  `SC` popup — track-level row plus the per-effect scope — and the
+  drag-to-patch cable chooser), and per-key level shaping
   lives ONLY on the receiver's side (the v97 per-pair receive level).
   The sender-side sliders, the engine `sc_out_*` atomics, and the
   `sc_out_scale` fold are REMOVED from both the live bus and the offline
@@ -170,22 +268,34 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   pre-v207 path bit-exact: **compressor / limiter / multiband** (all
   detectors) duck on the chosen sources, **vfilter** becomes a keyed
   wah (its follower rides the row), and **delay** ducks its wet tail on
-  it. vocoder and sidechain_comp consumed the row already. Picker
-  visibility follows the loader's EXACT-v2 flag: the three dynamics +
-  wah show the "listen" button; the v3-shape scripts (delay, vocoder,
-  space_echo…) receive the row through `process_st`'s `sc` argument but
-  their picker surfacing is future work (their masks stay inert until
-  then — default-feed behavior unchanged).
+  it. vocoder and sidechain_comp consumed the row already. Per-effect
+  picker visibility follows the loader's EXACT-v2 flag: the three
+  dynamics + wah — plus hosted plugins whose open entry exposes an SC
+  bus (v435) — are listed in the mixer's per-effect scope (strip `SC`
+  popup + cable chooser); the v3-shape scripts (delay, vocoder,
+  space_echo…) receive the key row through `process_st`'s `sc` argument
+  but surface no per-effect picker yet (their masks stay inert —
+  default-feed behavior unchanged).
+
+**Hosted plugins (v435).** A hosted VST3/CLAP row whose OPEN entry
+exposes a side-chain input bus (`StageEntry::has_sc_bus`: VST3 activated
+SideChain bus, CLAP non-main input port) joins the same per-effect scope
+(strip `SC` popup + cable chooser) and stores its pick in
+`ChainSave::Vst.sc_srcs`; VST2, SC-less plugins and still-loading rows are
+never offered (v80 honesty).
 
 ## LISTEN-ONLY model (v260)
 
 Source selection is a LISTENER's decision and nothing else. The only
-sidechain selectors in the whole app are consumer-side:
+sidechain selectors in the whole app are consumer-side, and after the
+2026-12-14 ruling they all live in the mixer:
 
-* the `SC` popup on the LISTENING track's mixer strip (track-level row —
-  "what keys THIS chain"), and
-* the per-effect `SC` override on a chain row (per-slot row — "what keys
-  THIS effect"; empty = fall back to the track row).
+* the `SC` popup on the LISTENING track's mixer strip, which carries BOTH
+  rows — the track-level row ("what keys THIS chain") and, since v436,
+  one scope group per sidechain-capable effect (per-slot row — "what
+  keys THIS effect"; empty = fall back to the track row), and
+* the drag-to-patch cable chooser, which edits the same rows (one
+  renderer, `sc_track_row` / `sc_slot_row`).
 
 Both speak the t_d4479e3d multi-select language. There is NO sender-side
 surface: v32's send-mask framing, v97's MIX-page relocation, and v99's
@@ -255,14 +365,18 @@ plugins without a SC input behave exactly as before (no bus, no key).
   `nnn %`
   readout, hover explains it and the status line echoes the pair +
   percent on release. The chain window's old **Sidechain in** editor is
-  REMOVED — it now shows a read-only deference line ("Sidechain in —
-  set on the mixer (SC)") listing live track-level and per-slot keys.
-* Per-effect overrides (v189) get their OWN picker: each chain row of a
-  sidechain-capable effect carries an `SC` button (badge-in-button:
-  reads `SC<n>` while the slot listens alone); the popup picks what
-  THIS effect listens to (empty = the track's `SC` row; a pick flips the
-  slot to its exclusive list; `track row` resets). Echo:
-  `sc "<effect>" listens to track n on/off`.
+  REMOVED (v204), and its read-only replacement line went with it
+  (v437, 2026-12-14 ruling) — the chain window offers no sidechain
+  surface at all.
+* Per-effect overrides (v189) are edited from the MIXER, never on the
+  effect row: the strip `SC` popup carries one scope group per
+  sidechain-capable effect (v436) and the cable chooser paints the same
+  rows. A pick sets what THIS effect listens to (the group header states
+  the law: empty = the track's `SC` row; a pick makes the effect listen
+  to those tracks ALONE; the group's `track row` button — or toggling
+  every pick off — hands the effect back to the track row, v441). Echo:
+  `sc "<effect>" listens to track n on/off`. The chain-window `SC`
+  button that used to offer this is REMOVED (v441, ruling 2026-12-14).
 * The mixer column layout's sender-side **send rows** (v99: `send` level +
   `s-pan`) are REMOVED by v260 — they were the last sender-side surface,
   and the listen-only model (above) retires them together with the

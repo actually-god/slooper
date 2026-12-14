@@ -96,6 +96,10 @@ pub const LIVE: &[&str] = &[
     // v382 (card t_5acd5b6c): velocity-lane edit mode (0=bars, 1=curve) —
     // pure UI gate read at the next lane press, live is correct.
     "vel_edit_mode",
+    // v408 (card t_63650ba8): automation-manager draw mode (0=continuous,
+    // 1=simple) — pure UI gate read at the next stroke commit, live is
+    // correct.
+    "auto_draw_mode",
     "project_dir",
     "dir_memo",
     "rack_collapsed",
@@ -104,7 +108,7 @@ pub const LIVE: &[&str] = &[
     "rack_group_by_dir",
     "rec_src",
     "rec_prev",
-    "rec_loop",
+    "rec_loop_all",
     "value_binds",
     "drum",
     "show_drums",
@@ -148,6 +152,9 @@ pub const LIVE: &[&str] = &[
     // the published registry), so `domain_check` needs the meta hook.
     "ui_theme",
     "mpe",
+    // v439 (card t_7474aac2): count-in bars - the GUI mirror pushes the
+    // request at every recorder arm, so a live write is honest.
+    "count_in_bars",
     "win_editor_embed",
     "mcp_enabled",
     "mcp_port",
@@ -246,6 +253,8 @@ fn meta(name: &str) -> Value {
         "nb_draw_mode" => meta(Some("draw mode 0=cont 1=simple"), Some(0), Some(1), None),
         // v382: velocity-lane edit mode — u8 enum (0=bars, 1=curve).
         "vel_edit_mode" => meta(Some("vel lane 0=bars 1=curve"), Some(0), Some(1), None),
+        // v408: automation draw mode — u8 enum (0=continuous, 1=simple).
+        "auto_draw_mode" => meta(Some("auto draw 0=cont 1=simple"), Some(0), Some(1), None),
         "n_tracks" => meta(Some("tracks"), Some(1), Some(16), None), // Config doc
         "q_sub" | "snap_sub" | "auto_snap_sub" | "metro_sub" => {
             meta(Some("steps/beat"), None, None, Some(json!(subs)))

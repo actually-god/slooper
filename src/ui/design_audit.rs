@@ -508,6 +508,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("vstedit/x11.rs", "const DEAD_TICKS_PATIENCE: u32 = 8;", 1), // non-UI file vstedit/x11.rs: ABI/plumbing const
     ("claphost.rs", "const DISCOVERY_MAX_FILES: usize = 512;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("claphost.rs", "pub const CLAP_AUDIO_PORT_IS_MAIN: u32 = 1 << 0;", 1), // non-UI file claphost.rs: CLAP ABI flag (v261 SC bus detection)
+    ("claphost.rs", "pub const CLAP_NOTE_DIALECT_CLAP: u32 = 1 << 0;", 1), // non-UI file claphost.rs: CLAP ABI flag (v400 note-ports dialect probe; card t_fa75827a)
+    ("claphost.rs", "pub const CLAP_NOTE_EXPRESSION_TUNING: i32 = 2;", 1), // non-UI file claphost.rs: CLAP ABI id (v400 per-note tuning expression; card t_fa75827a)
     ("claphost.rs", "const DISCOVERY_MAX_PRESETS: usize = 1024;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("claphost.rs", "const DISCOVERY_MAX_PROVIDERS: u32 = 8;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("ui.rs", "const DRUM_MAX_PADS: usize = 16;", 1), // geometry single-home declaration
@@ -565,12 +567,12 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const STATUS_FADE_START_S: f64 = 6.0;", 1), // v182 ts-026: echo-strip lifetime home
     ("ui.rs", "const STATUS_TTL_S: f64 = 12.0;", 1), // v182 ts-026: echo-strip lifetime home
     ("ui.rs", "const TOPBAR_COMPACT_AVAIL: f32 = 700.0;", 1), // v182 ts-026: topbar fold-tier single home (v182_topbar_narrow_floor)
-    ("ui.rs", "const TOPBAR_FOLD_AVAIL: f32 = 1138.0;", 1), // v182 ts-026: topbar fold-tier single home
+    ("ui.rs", "const TOPBAR_FOLD_AVAIL: f32 = 1168.0;", 1), // v182 ts-026: topbar fold-tier single home; v444: 1138->1168 = TAIL_FULL 1072 + the 96 status floor, so the grown full row (COUNT-IN toggle + bars picker) never squeezes the status strip below its floor; the 1440 default pin tier stays full
     ("ui.rs", "const TOPBAR_STATUS_MAX_W: f32 = 300.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOPBAR_STATUS_MIN_W: f32 = 96.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOPBAR_TAIL_COMPACT: f32 = 346.0;", 1), // v182 ts-026: topbar fold-tier single home
     ("ui.rs", "const TOPBAR_TAIL_FOLD: f32 = 600.0;", 1), // v182 ts-026: topbar fold-tier single home
-    ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 850.0;", 1), // v182 ts-026: topbar fold-tier single home
+    ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 1072.0;", 1), // v444: 972->1072 = +the COUNT-IN toggle (58px) + bars picker (24px) + gaps; v182 ts-026: topbar fold-tier single home; v411: 850->920 = +the 58px LOOP REC button + gap in the full-tier row; v424: 920->972 = +the '+ time' add-time-section button + gap
     ("ui.rs", "const TOPBAR_TITLE_H: f32 = 25.75;", 1), // v182 ts-026: topbar title block home (probe-measured)
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("claphost.rs", "const OUT_RING: usize = 256;", 1), // non-UI file claphost.rs: ABI/plumbing const
@@ -675,7 +677,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("quantize.rs", "pub const TRIM_FLOOR_DB: f32 = -60.0;", 1), // non-UI file quantize.rs: ABI/plumbing const
     ("quantize.rs", "pub const BEATS_PER_WHOLE: u32 = 4;", 1), // v389 (t_fff2e221): non-UI grid math const, 1/N whole-note denominators
     ("quantize.rs", "pub const MAX_DENOMINATOR: u32 = 1024;", 1), // v389 (t_fff2e221): non-UI parse bound for custom 1/N
-    ("project.rs", "pub const VERSION: u32 = 3;", 1), // non-UI file project.rs: ABI/plumbing const
+    ("project.rs", "pub const VERSION: u32 = 4;", 1), // non-UI file project.rs: ABI/plumbing const
+    ("project.rs", "pub const BASE_VERSION: u32 = 3;", 1), // v407 (card t_f9fc30c5): the version a single-section project still WRITES — format constant (zero geometry), single home read by Project::file_version
     ("vsthost.rs", "pub const VST_BLOCK: usize = 512;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub const VST_MAX_PARAMS: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub(crate) const MIDI_QUEUE_CAP: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
@@ -691,6 +694,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_SB_W_DORMANT: f32 = 2.0;", 1), // v279 (card t_b3777f34): the mixer bar's DORMANT width — the main GUI's egui floating_width; invisible until pointer-near, hit rect stays the full MIX_SB_W band; card comment on t_2076e182
     ("ui.rs", "const GRID_HSB_W: f32 = 10.0;", 1), // v340 (card t_7915a9b0): the main GUI's horizontal-scrollbar band thickness at FULL reveal — the v279 floating bar_width idiom made horizontal; ONE home read only by central_panels (hit band + chrome paint); overlay at the grid's bottom edge (no layout change — the v240 measurement ordering is untouched); card comment on t_7915a9b0
     ("ui.rs", "const GRID_HSB_W_DORMANT: f32 = 2.0;", 1), // v340 (card t_7915a9b0): the grid bar's DORMANT thickness — invisible until pointer-near, hit band stays the full GRID_HSB_W (egui floating-bar law); card comment on t_7915a9b0
+    ("ui.rs", "const AUTO_FIT_SCALE: f32 = 100.0;", 1), // v406 (card t_cc79bf38): automation freehand stroke -> fit_pitch_stroke unit lift (canvas y fraction x100 = percent of range) — fit-law const (zero geometry), read only by auto_commit_stroke; mirrors the NB_FIT_EPS row
+    ("ui.rs", "const AUTO_FIT_EPS: f32 = 1.0;", 1), // v406 (card t_cc79bf38): automation freehand fit tolerance = 1 % of the target range — fit-law const (zero geometry), single home in auto_commit_stroke; pinned by v406_z_drag_draws_a_simplified_curve_and_undo_removes_it_in_one_step
     ("ui.rs", "const NB_FIT_EPS: f32 = 4.0;", 1), // v268 (card t_91a42416): pitch-curve SMART FIT tolerance in cents — fit-law const (zero geometry), single home read only by fit_pitch_stroke + the SIMPLE commit branch; tolerance contract pinned by v268_fit_dome_fewer_nodes_than_rdp_within_band + docs/SAMPLER-PITCH.md § 4 (v268_fit_contract_doc_is_the_spec); card comment on t_2076e182
     ("meter.rs", "pub const SPEC_BAR_PITCH_PX: f32 = 3.0;", 1), // v274 (card t_eeed80df): THE bar-width law home — fixed pixel pitch (2 px bar + 1 px gap) of the master spectrum's equal-width bars; single home, mirrored by the parametric EQ analyser const (pinned equal by v274_eq_bars_mirror_width_law), tiling law pinned by v274_bar_geometry_equal_width; card comment on t_2076e182
     ("assets.rs", "pub const RACK_SCAN_BATCH: usize = 256;", 1), // v286 (card t_8fc836c2): files per streamed rack-index batch — throughput const (zero geometry), single home read only by scan_into's flush; progressive-count contract pinned by v286_rack_folder_import_never_blocks_the_frame_loop (the cfg(test) permit gate is one-permit-per-batch); card comment on t_2076e182
@@ -704,18 +709,27 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MSG_BUDGET: usize = 16;", 1), // v286 (card t_8fc836c2): index messages drained per job per frame by poll_rack_index — frame-budget const (zero geometry), single home inside the landing fn (bounded-drain law pinned by v286_rack_folder_import_never_blocks_the_frame_loop); card comment on t_2076e182
     ("ui/igraph_view.rs", "const COL_GAP: f32 = 72.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("ui/igraph_view.rs", "const COL_W: f32 = 168.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const DEV_W: f32 = 200.0;", 1), // v437 (card t_01ef5755): routing-graph DEVICE column width — ONE home in ui/igraph_view.rs read only by layout() (wider than COL_W for hardware port names); pinned by v437_route_all_ui_no_overlap_at_60_plus_ports; card comment on t_01ef5755
     ("ui/igraph_view.rs", "const EXT_W: f32 = 150.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("ui/igraph_view.rs", "const HEAD_H: f32 = 38.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("ui/igraph_view.rs", "const PAD: f32 = 12.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("ui/igraph_view.rs", "const ROW_H: f32 = 20.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("ui/igraph_view.rs", "const STUB_LEN: f32 = 24.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("tune.rs", "pub const BUNDLED_PACK_EDO: u32 = 24;", 1), // v336 (card t_76bb6854): NOT geometry — the bundled 24-EDO pack's default-binding EDO number, caught by the mechanical const scan; ONE home for the default binding (tune::ensure_bundled_default); pinned by v336_default_binding_law; card comment on t_2076e182
+    ("mcp/script.rs", "const MAX_STEPS: usize = 10_000;", 1), // v405 (card t_187e5ab5): .slscript whole-script step cap — a DoS bound on parsed script text (zero geometry), single home read only by script::parse; card comment on t_187e5ab5
+    ("mcp/script_cli.rs", "const BUSY_RETRIES: usize = 5;", 1), // v410 (card t_68f91f62): -32001 retry cap, a transport pacing bound (zero geometry), single home read only by send_with_retry; design §4
+    ("mcp/script.rs", "const MAX_LOOP_ITERS: usize = 4096;", 1), // v417 (card t_3f1c49a6): .slscript loop/poll DoS bound — iterations per for; zero geometry, single home read only by script::parse
+    ("mcp/script.rs", "const MAX_LOOP_DEPTH: usize = 4;", 1), // v417 (card t_3f1c49a6): .slscript loop/poll DoS bound — loop nesting depth; zero geometry, single home read only by script::parse
     ("config.rs", "pub const DOCK_HIST_PER_WINDOW: usize = 32;", 1), // v337 (card t_5c1e5f9c): dock-geometry-history LRU cap — persistence bound (zero geometry), single home read only by DockHist::trim; card comment on t_5c1e5f9c
     ("config.rs", "pub const DOCK_HIST_PER_EDGE: usize = 6;", 1), // v337 (card t_5c1e5f9c): per-(window,edge) history cap — persistence bound (zero geometry), single home read only by DockHist::trim; card comment on t_5c1e5f9c
     ("config.rs", "pub const DOCK_HIST_GLOBAL_CAP: usize = 512;", 1), // v337 (card t_5c1e5f9c): hard global record cap so a config cannot grow unbounded — persistence bound (zero geometry), single home read only by DockHist::trim; card comment on t_5c1e5f9c
     ("config.rs", "pub const DOCK_HIST_MAX_PX: f32 = 16384.0;", 1), // v337 (card t_5c1e5f9c): hostile-input clamp ceiling for a hand-edited history rect — persistence bound (not layout geometry), single home read by DockGeomRec::new + the restore lookup; card comment on t_5c1e5f9c
     ("config.rs", "pub const SNAP_CUSTOM_CAP: usize = 32;", 1), // v391 (card t_d0a73f9f): cap on the shared custom snap-preset list — persistence bound (zero geometry), single home read by normalize_snap_presets + pinned in v391_normalize_dedupe_sort_cap; card comment on t_d0a73f9f
+    ("tempo.rs", "pub const MAX_SECTIONS: usize = 64;", 1), // v407 (card t_f9fc30c5): cap on tempo-map sections — persistence/lookup bound (zero geometry), single home read by TempoMap edit fns + from_sections; pinned in v407_tempo_edit_ops_and_repair
     ("ui.rs", "const SNAP_SAVED_BAND_H: f32 = 150.0;", 1), // v393 (card t_d91d2384): max height of the saved-fractions list inside a snap selector POPUP (scroll band keeps the entry row on screen at SNAP_CUSTOM_CAP entries) — popup-internal, single home read only by snap_selector_body; card comment on t_d91d2384
+    ("audio/mod.rs", "pub(crate) const EDO_VOICES: usize = 24;", 1), // v416 (card t_12453b40): NOT geometry - capacity of the per-track EDO voice table (hosted-note rotation bookkeeping), caught by the mechanical const scan; single home read only by EdoRes; pinned by v416_exhaustion_degrades_to_shared_channel_never_drops_a_note
+    ("audio/mod.rs", "const EDO_RES_EPS: f32 = 1e-4;", 1), // v416 (card t_12453b40): NOT geometry - two EDO residuals closer than 0.01 cent are one pitch (may share a channel wheel); single home read only by EdoRes::pick_wire; pinned by v416_mono_and_in_tune_chords_stay_on_the_source_channel
+    ("synth.rs", "pub const ENV_MAX_MS: f32 = 5000.0;", 1), // v442 (card t_64880107): NOT geometry - upper clamp (ms) of the per-recording sampler envelope times, caught by the mechanical const scan; single home read only by synth::env_params
 ];
 
 
@@ -794,4 +808,59 @@ fn v378_computed_alpha_wash_blind_spot_closed() {
     let body = &ui[r..r + 700];
     assert!(body.contains("COL_SKIP_WASH_PRESS") && body.contains("COL_SKIP_WASH_HOVER"));
     assert!(!body.contains("from_white_alpha"));
+}
+
+/// v432 (card t_84e5c38e): the sidechain RULING (docs/SIDECHAIN.md
+/// `## Ruling 2026-12-14`) is law. The mixer is the ONE source-selection
+/// surface; the chain-row picker goes; the plugin side keeps amount-only
+/// controls and the SC bus feed. This pin keeps the doc honest (reading
+/// check, removal list, migration) and proves the data the ruling promises
+/// not to touch still exists, so a removal card can never silently drop a
+/// saved routing.
+#[test]
+fn v432_sc_ruling_doc_and_persistence_contract() {
+    let doc = include_str!("../../docs/SIDECHAIN.md");
+    let at = doc.find("\n## Ruling 2026-12-14").expect("ruling section present") + 1;
+    let ruling = &doc[at..];
+    let end = ruling[3..].find("\n## ").map_or(ruling.len(), |e| e + 3);
+    let ruling = &ruling[..end];
+    for needle in [
+        "READING CHECK",
+        "### Decision",
+        "### Removal list",
+        "### Migration / back-compat",
+        "ONE source-selection system = the MIXER",
+        "no silent loss",
+        "REMOVE chain-row per-effect `SC` button",
+        "KEEP hosted plugin SC bus feed",
+    ] {
+        assert!(ruling.contains(needle), "ruling lost its `{needle}` line");
+    }
+    let lines = ruling.lines().filter(|l| l.starts_with("* ")).collect::<Vec<_>>();
+    for kind in ["REMOVE", "KEEP", "ADD", "RETARGET"] {
+        assert!(lines.iter().any(|l| l[2..].starts_with(kind)), "no {kind} line in the removal list");
+    }
+    for l in lines.iter().filter(|l| l[2..].starts_with("REMOVE") || l[2..].starts_with("KEEP")) {
+        assert!(l.contains('`') || l.contains("src/"), "removal-list line without a file anchor: {l}");
+    }
+    // The data model the migration promise rests on: nothing is dropped.
+    let cfg = include_str!("../config.rs");
+    for (needle, why) in [
+        ("pub sc_send: Vec<u128>", "track-level listen rows persist"),
+        ("pub sc_recv_gain: Vec<ScRecvGain>", "per-pair receive levels persist"),
+        ("sc_srcs: Vec<u8>", "per-effect picks persist (ChainSave)"),
+    ] {
+        assert!(cfg.contains(needle), "persisted field gone ({why}): {needle}");
+    }
+    // The ONE surviving selection surface still exists in code.
+    let ui = include_str!("../ui.rs");
+    let cd = include_str!("cable_drag.rs");
+    for (hay, needle) in [
+        (ui, concat!("fn sc_row_", "in(")),
+        (ui, concat!("fn sc_slot_", "row(")),
+        (ui, concat!("fn sc_track_", "row(")),
+        (cd, concat!("fn chooser_", "items(")),
+    ] {
+        assert!(hay.contains(needle), "surviving SC surface missing: {needle}");
+    }
 }

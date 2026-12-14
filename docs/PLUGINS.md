@@ -116,6 +116,26 @@ and a binding id carries the plugin id: `clap:/path/to/file.clap#com.vendor.plug
   advertising `instrument` / `note-effect` can bind to a track's synth
   slot and is played by that track's MIDI clips; the rest load into
   effect chains beside VSTs and scripted effects.
+- **Exact microtonal chords (v400).** A CLAP that advertises the CLAP note
+  dialect on its input `clap.note-ports` gets per-note tuning at non-12 EDO:
+  each note-on is followed by its own `CLAP_NOTE_EXPRESSION_TUNING` event
+  (the note's exact residual in semitones, bound to that note's id), so a
+  19-EDO chord sounds every note at its exact pitch (fixture-measured
+  worst error 0.006 cents) instead of sharing one channel pitch bend. A
+  CLAP without that dialect keeps the pitch-bend residual path (see the
+  next bullet); 12-EDO sessions emit the same bytes as before on both paths.
+- **Microtonal chords on plugins without per-note tuning (v416).** VST2 and
+  other plain-MIDI plugins can only retune with the channel pitch bend, which
+  is channel-wide. At non-12 EDO slooper therefore rotates each chord note
+  whose residual differs from the notes already sounding on its channel onto
+  a free MIDI channel (MPE style) with its own bend; the note-off, per-note
+  aftertouch, lane/curve bends, CCs and pressure follow it. Single notes,
+  mono lines and chords whose notes share one residual stay on their own
+  channel, byte-identical to before; 12-EDO is unchanged. Limits: a plugin
+  that ignores MIDI channels (omni, the usual case) sounds the exact chord; a
+  multitimbral plugin that routes by channel plays the rotated notes on other
+  parts; past 16 simultaneous channels the notes share the last bend as
+  before (no note is ever dropped).
 - **The plugin's own window opens when it has one (v259).** A CLAP that
   exposes the `clap.gui` extension with embedded windowing (X11 on
   Linux/wayland-via-XWayland, Win32 on Windows) gets its real editor
@@ -441,6 +461,44 @@ does open viewable in normal mode) and the real-binary `v23_probe_child…` e2e.
 `drain_param_edits3` (superseded by the inline drain + model-sync); the v23
 whole-model param snapshot. `open_vst3_editor` gained a `writable` cell map;
 `harvest3` takes the edited set and filters the patch to it.
+
+## Non-12 EDO on hosted plugins (v401)
+
+Slooper plays a hosted plugin at the session's N-EDO tuning by mapping each
+physical key to the **nearest 12-EDO key** plus a residual (`audio::stage_edo`).
+How the residual reaches the plugin depends on what the plugin supports:
+
+| Plugin | Residual carrier | Chords at N != 12 |
+|---|---|---|
+| **VST3 that advertises `kTuningTypeID` note expression AND moves its pitch with it** | one VST3 voice per note (its own `noteId`) + a per-note tuning expression at the same sample offset; the pitch wheel is never touched | every note on its exact EDO pitch |
+| VST2, CLAP, any other VST3 | one channel-wide pitch bend injected before the note-on (v164) | notes on one MIDI channel **share the last residual** — mono lines are exact, chords drift (known limit of raw MIDI) |
+
+"Advertises *and* honours": at open, slooper plays a test note twice (untuned
+and +12 st) and only takes the per-note path when the sounding pitch really
+moves an octave (VST3 plain tuning = 240 x (normalized - 0.5) semitones). A
+plugin that lists the expression but ignores it (OneTrick CHONK on the
+maintainer's box) stays on the bend path — per-note routing it would strand
+every non-12 note on the nearest 12-EDO key. A silent plugin cannot be
+verified and also keeps the bend path.
+
+At 12-EDO nothing changes: the event stream is byte-identical for every plugin
+(`v164_stage_n12_is_byte_identical`, `v401_stage_n12_passthrough_with_tuned_flag`).
+Note-offs are matched to their voice by the **physical key**, because two keys
+can share one nearest 12-EDO key at N > 12 (24-EDO keys 60 and 61 both sound
+60). Transport stop / seek releases every tuned voice.
+
+Verify a plugin yourself (reports measured cents error per note, solo and as a
+chord, plus a 12-EDO control):
+
+```
+cargo run --release --example v401_note_tuning_probe -- ~/.vst3/Plugin.vst3 19 61,64,67
+FORCE_BEND=1 ...   # same plugin on the legacy channel-bend path (A/B)
+```
+
+Pins: `v401_*` in `src/vsthost.rs` (fixtures `tests/fixtures/v401`, built by
+`scripts/porting/v401_build_fixtures.sh`; the `deaf` twin advertises tuning but
+ignores it). Vendored-crate change: `vendor/vst3-host/SLOOPER-PATCH.md` § v401.
+CLAP (`clap.note-expression/tuning`) is a separate follow-up card.
 
 ---
 
