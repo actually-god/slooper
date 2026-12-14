@@ -999,6 +999,9 @@ fn v427_scripting_agent_section_pins_the_skeleton_file() {
     let agent = std::fs::read_to_string(root.join("docs/AGENT-GUIDE.md")).expect("docs/AGENT-GUIDE.md");
     assert!(guide.contains("docs/scripting/skeleton.slscript"), "agent section must name the skeleton file");
     assert!(agent.contains("SCRIPTING.md"), "AGENT-GUIDE docs map must list SCRIPTING.md");
+    assert!(agent.contains("## Writing slooper scripts (for agents)"), "AGENT-GUIDE lost its agent scripting section");
+    assert!(agent.contains("docs/scripting/skeleton.slscript"), "AGENT-GUIDE section must name the same skeleton file");
+    assert!(agent.contains("mcp_tool_dump") && agent.contains("--dry-run"), "AGENT-GUIDE section must cover discovery + dry-run");
     for line in skel.lines().filter(|l| l.starts_with('{')) {
         assert!(guide.contains(line), "SCRIPTING.md lost skeleton line: {line}");
     }
