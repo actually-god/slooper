@@ -925,7 +925,7 @@ pub(crate) mod tests {
         assert!(d[1].rows[0].midi && d[1].rows[0].is_out);
     }
 
-    /// v436 acceptance: 60+ ports on a device never overlap its neighbours or
+    /// v437 acceptance: 60+ ports on a device never overlap its neighbours or
     /// the canvas bounds — columns are disjoint, rows stay inside their box,
     /// and the canvas grows (scrolls) to hold everything.
     #[test]
