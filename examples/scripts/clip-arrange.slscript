@@ -1,0 +1,24 @@
+# clip-arrange.slscript
+# what:        takes the first clip of one lane, splits it in two, moves the
+#              right half later on the timeline and trims the end of the left
+#              half. The clip addresses come from the `clips.list` read, not
+#              from guesses, because indices shift after a split.
+# inputs:      vars track (0-based), lane (0-based), split_at (sample strictly
+#              inside the first clip), move_to (new start of the right half,
+#              samples), trim_end (new right edge of the left half, samples,
+#              <= split_at). The target lane needs one clip at index 0 that
+#              is longer than split_at samples.
+# determinism: every address is computed from vars and the observed list; no
+#              clock or RNG is read, so the same project gives the same edits.
+{"slscript":1,"mode":"write","name":"clip-arrange","vars":{"track":0,"lane":0,"split_at":400,"move_to":2000,"trim_end":300}}
+{"call":"clips.list","args":{"track":"$track","lane":"$lane"},"as":"before"}
+{"assert":[{"ref":"$before.tracks.0.track","eq":"$track"}]}
+# split: left half keeps index 0, right half becomes index 1
+{"call":"clips.split","args":{"track":"$track","lane":"$lane","index":0,"position":"$split_at"},"as":"sp","expect":[{"path":"left.index","eq":0},{"path":"right.index","eq":1},{"path":"right.position","eq":"$split_at"}]}
+# move the right half (index 1), guarded against a stale address
+{"call":"clips.move","args":{"track":"$track","lane":"$lane","index":1,"position":"$move_to","expect_pos":"$split_at"},"as":"mv","expect":[{"path":"clip.position","eq":"$move_to"}]}
+# trim the left half's right edge
+{"call":"clips.trim","args":{"track":"$track","lane":"$lane","index":0,"end":"$trim_end"},"as":"tr"}
+# final state, observed through the read tool
+{"call":"clips.list","args":{"track":"$track","lane":"$lane"},"as":"after"}
+{"assert":[{"ref":"$after.tracks.0.lanes.0.clips.0.position","eq":0}]}

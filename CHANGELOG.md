@@ -20,6 +20,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Five example automation scripts in `examples/scripts/`.** Mixer levels,
+  song sections (bar positions), clip split/move/trim, an automation lane and
+  per-track stem export, each a small `.slscript` with a header saying what it
+  does, which `--var` inputs it takes and why it is deterministic. A test runs
+  every file in the folder against a headless app and fails if one names a tool
+  that does not exist.
 - **`slooper --run-script <file|->` runs an automation script against the running app.**
   Start slooper with MCP ticked on in Settings > AUTOMATION, then run
   `slooper --run-script my.slscript` from a terminal (or pipe a script in with
