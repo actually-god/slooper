@@ -45218,51 +45218,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     }
     ui.separator();
 
-    // --- sidechain in (v32 R5 \u2192 v204 MIX-SC-2) -------------------------
-    // The EDIT moved to the mixer: the track key row is edited by the
-    // strip's `SC` popup, every effect picks its own sources on its chain
-    // row. What remains here is a read-only readout (live state, incl.
-    // per-instance picks) pointing at the editor's home — the deference
-    // that removed the effects-window editor (MIX-SC-2 removal list,
-    // card t_fa57df56).
-    if loop_i == FX_MASTER {
-        // v272 (D5): no SC on the master bus — say so instead of
-        // reading a track table slot that does not exist.
-        ui.label(
-            RichText::new(
-                "Sidechain in \u{2014} the master chain reads silence (the \
-                 master bus has no sidechain source)",
-            )
-            .weak()
-            .small(),
-        );
-    } else {
-    ui.label(RichText::new("Sidechain in \u{2014} set on the mixer (SC):").strong().small());
-    {
-        let m = app.sc_send[loop_i];
-        let slots = sc_slot_listeners(app, loop_i);
-        if m == 0 && slots.is_empty() {
-            ui.label(
-                RichText::new(
-                    "nothing keys this chain \u{b7} the mixer's SC control picks source tracks",
-                )
-                .weak()
-                .small(),
-            );
-        } else {
-            let mut parts: Vec<String> = Vec::new();
-            if m != 0 {
-                parts.push(format!("keyed on the mixer: {}", sc_src_text(m)));
-            }
-            for (name, sm) in &slots {
-                parts.push(format!("\"{name}\" listens to {}", sc_src_text(*sm)));
-            }
-            ui.label(RichText::new(parts.join(" \u{b7} ")).weak().small());
-        }
-    }
-    }
-    ui.separator();
-
+    // v437: the read-only "Sidechain in" readout is gone (SIDECHAIN.md ruling
+    // 2026-12-14) — the mixer strip's SC badge/hover/popup is the one surface.
     // --- add ------------------------------------------------------
     ui.horizontal(|ui| {
         // v349: deprecated stock scripts stay loadable but are not offered.
@@ -100515,37 +100472,35 @@ mod tests {
         );
     }
 
-    /// AC2: the effects window defers — a read-only live readout (track
-    /// row AND per-slot picks) pointing at the mixer's `SC` control; the
-    /// old editor header is retired for good (source-scanned).
+    /// v437: the chain window paints NO sidechain readout (the mixer strip
+    /// SC badge/hover/popup is the one surface); the old editor header is
+    /// retired for good (source-scanned). Retargeted from v204 AC2.
     #[test]
-    fn v204_chain_window_defers_sc() {
+    fn v437_chain_window_no_sc_readout() {
         let (mut app, ctx) = v204_chain("v204defer");
         app.set_sc_send_mask(0, 1u128 << 1);
         app.set_slot_sc_src(0, 0, 1u128 << 2);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(
-            painted_text_rect(&ctx, &mut app, "Sidechain in \u{2014} set on the mixer").is_some(),
-            "the deference header paints"
-        );
-        assert!(
-            painted_text_rect(&ctx, &mut app, "keyed on the mixer: T2").is_some(),
-            "the track-level readout reflects live state"
-        );
-        assert!(
-            painted_text_rect(&ctx, &mut app, "\"Sidechain Compressor\" listens to T3").is_some(),
-            "the per-instance readout reflects live state"
-        );
-        // Fresh rig: the empty state also points at the mixer.
+        for needle in [
+            "Sidechain in",
+            "keyed on the mixer: T2",
+            "listens to T3",
+            "nothing keys this chain",
+        ] {
+            assert!(
+                painted_text_rect(&ctx, &mut app, needle).is_none(),
+                "v437: the chain window paints no readout line: {needle}"
+            );
+        }
         let (mut app2, ctx2) = v204_chain("v204defer0");
         for _ in 0..2 {
             frame(&mut app2, &ctx2, vec![]);
         }
         assert!(
-            painted_text_rect(&ctx2, &mut app2, "nothing keys this chain").is_some(),
-            "an empty chain says so and points at the mixer"
+            painted_text_rect(&ctx2, &mut app2, "Sidechain in").is_none(),
+            "v437: the empty chain window paints none either"
         );
         // Removal audit (source): the old effects-window editor copy is dead.
         let srcs = include_str!("ui.rs");
