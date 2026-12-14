@@ -289,3 +289,30 @@ fields; no project-format bump beyond adding them):
 - pb-3 done when: vNN_ pins drive draw/edit/land-on-target/audition
   through `frame()`, v52 lane pins re-targeted, boot probe clicks
   through, CI green incl. windows-native full suite.
+
+## 8. Key map × N-EDO tuning (v396, card t_377c8451)
+
+User report 2026-12-14 claimed the sampler plays incorrect pitches /
+samples under non-12 EDO. Audit + the contract pins (`v396_edo_sampler_*`,
+src/synth.rs) found NO engine defect — the laws are affine-invariant and
+hold at every tuning:
+
+- The ROOT key always sounds its own sample NATIVELY (rate 1.0), at any
+  EDO and any EDO root — the root cancels in
+  `semis = vnote(note) − vnote(slot_root) = (note − slot_root)·12/N`.
+- Pitch fans by 12/N semitones per physical step; N steps close exactly
+  one sounded octave (2x); the 12-EDO answer is a different frequency
+  and the pins reject it.
+- The zone law IS the 12-EDO law — nearest root wins, the exact midpoint
+  plays the LOWER sample — because `vnote` is affine in the physical key:
+  the physical midpoint is the pitch midpoint, and the crossfade fraction
+  (and every blend weight) is identical in both spaces.
+- The EDO remap (`stage_edo`: nearest 12-EDO key + residual bend) fires
+  ONLY on hosted-plugin feeds. A scripted synth always receives raw
+  physical keys and tunes itself — it can never be double-tuned.
+
+12-EDO stays bit-identical by construction (v164 pins). If a future
+report claims EDO wrongness on the sampler, suspect the INPUT surface
+first (which physical key the gesture actually sent) — the engine law
+above is pinned at 19- and 24-EDO, roots 60 and 69, cutoff + crossfade
++ velocity layers.
