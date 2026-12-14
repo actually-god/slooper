@@ -15944,9 +15944,11 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         );
         assert_eq!(
             src.matches(concat!("mi", "di3_raw(")).count(),
-            15,
+            19,
             "one definition + six stage_edo sites + curve_wire wrapper + \
-             five v167 wire-law pin sites (v164: the EDO pass owns every \
+             five v167 wire-law pin sites + four v416 voice-rotation emits \
+             inside stage_edo (bend writer, off-on-wire, aftertouch-on-wire, \
+             channel-controller mirror) (v164: the EDO pass owns every \
              mapper call; feed sites call only the wrapper)"
         );
         assert_eq!(
