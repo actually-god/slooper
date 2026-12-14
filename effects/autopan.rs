@@ -263,10 +263,12 @@ extern "C" fn process_st(
 
     // v130: sample & hold re-latches exactly once per vol-LFO cycle.
     // Wrap detection covers both clocks (free accumulators and the
-    // host-sync fract); a transport seek/loop may re-latch early —
-    // musically harmless, a fresh step on arrival. Fixed-seed LCG:
-    // the same step sequence every instance, replayable pins, no
-    // std::rand on the audio thread.
+    // host-sync fract); a transport seek/loop re-anchors the phase and
+    // may re-latch once when the new fraction lands lower — measured
+    // (ctypes 48k, six seek/loop offsets): the cost is one bounded gain
+    // step (at most one full hold-range step), never a dropout, NaN,
+    // or stall. Fixed-seed LCG: the same step sequence every instance,
+    // replayable pins, no std::rand on the audio thread.
     if th2 < s.prev_th2 {
         s.sh_state = s.sh_state.wrapping_mul(1664525).wrapping_add(1013904223);
         s.hold = ((s.sh_state >> 8) as f32) * (1.0 / 16777216.0);
