@@ -31,6 +31,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use crate::hosttransport::HostTransport;
+use crate::hosttransport::{V2Time, V3Sent};
+
 /// Fixed processing granularity handed to plugins (samples).
 pub const VST_BLOCK: usize = 512;
 /// Upper bound on tracked parameters per plugin. Surge XT alone
@@ -322,6 +325,17 @@ pub trait StageEntry: Send + Sync {
     fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         let _ = sc;
         self.process(input, output);
+    }
+    /// v520 (card t_d2de8ad2): the host transport the NEXT `process*` call
+    /// runs under — playing flag, tempo, time signature and timeline
+    /// position at `input[0]` of that call. Hosted plugins render
+    /// tempo-synced LFOs / delays / arps from it (VST2 `getTime`, VST3
+    /// `ProcessContext` via the runner ring, CLAP `clap_event_transport`);
+    /// before v520 nothing pushed it and every plugin ran at a fixed
+    /// 120 BPM 4/4. Audio thread only, like `process`. Default no-op:
+    /// entries with no transport consumer (mocks, scripts) ignore it.
+    fn set_transport(&self, t: &HostTransport) {
+        let _ = t;
     }
     /// v401 (card t_8497ae2e): true when this hosted plugin tunes PER NOTE
     /// (a VST3 plugin advertising `kTuningTypeID` note expression). The EDO
@@ -875,6 +889,14 @@ impl StageEntry for RtStageEntry {
     }
     fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         RtStageEntry::process_sc(self, input, sc, output)
+    }
+    fn set_transport(&self, t: &HostTransport) {
+        if !t.valid() {
+            return;
+        }
+        // SAFETY: audio-thread-only access to `state` (see `flush`).
+        let s = unsafe { &mut *self.state.get() };
+        s.tp = Some(*t);
     }
     fn note_tuning(&self) -> bool {
         self.note_tuning
@@ -2003,7 +2025,12 @@ fn probe_vst2_inner(path: &Path) -> VstEntry {
     if let Some(cached) = cached_entry(path) {
         return cached;
     }
-    let probed = vst2::host::PluginLoader::load(path, Arc::new(Mutex::new(StubHost)))
+    let probed = vst2::host::PluginLoader::load(
+        path,
+        Arc::new(Mutex::new(StubHost {
+            time: Arc::new(V2Time::default()),
+        })),
+    )
         .map(|mut l| l.instance());
     match probed {
         Ok(Ok(inst)) => {
@@ -2921,6 +2948,13 @@ struct RtState {
     /// Input samples fed / plugin-rendered since load (the MIDI clock).
     abs_fed: i64,
     abs_processed: i64,
+    /// v520: engine transport pushed for the current call (None until the
+    /// engine first pushes one — then plugins see no time info, as before).
+    tp: Option<HostTransport>,
+    /// v520: VST2 `getTime` cell shared with the loader's StubHost.
+    v2_time: Option<Arc<V2Time>>,
+    /// v520: what the VST3 runner has already been told.
+    v3_sent: V3Sent,
     /// Messages discarded because the queue was full (never silent again:
     /// surfaced through `RtStageEntry::midi_drops`).
     midi_drops: Arc<AtomicU64>,
@@ -3777,6 +3811,8 @@ struct RtParts {
     program_param: Option<usize>,
     /// v401: VST3 plugin advertises `kTuningTypeID` per-note tuning.
     note_tuning: bool,
+    /// v520: VST2 only — the cell the loader's StubHost answers `getTime` from.
+    v2_time: Option<Arc<V2Time>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3816,6 +3852,9 @@ fn assemble(
         midi_retries: 0,
         abs_fed: 0,
         abs_processed: 0,
+        tp: None,
+        v2_time: parts.v2_time,
+        v3_sent: V3Sent::default(),
         midi_drops: midi_drops.clone(),
         ev_pool: Vec::new(),
         ev_batch: Vec::new(),
@@ -4171,6 +4210,7 @@ fn open_v3(
             program_param: program_param_id
                 .and_then(|pid| descs.iter().position(|d| d.id == pid)),
             note_tuning,
+            v2_time: None,
         },
         params,
         descs,
@@ -4269,8 +4309,16 @@ fn open_v2(
         }
         *last = now;
     };
-    let mut loader = PluginLoader::load(path, Arc::new(Mutex::new(StubHost)))
-        .map_err(|e| format!("load: {e}"))?;
+    // v520: the loader's host answers getTime from this cell; the entry's
+    // RtState holds the other end (the engine pushes via set_transport).
+    let v2_time = Arc::new(V2Time::default());
+    let mut loader = PluginLoader::load(
+        path,
+        Arc::new(Mutex::new(StubHost {
+            time: v2_time.clone(),
+        })),
+    )
+    .map_err(|e| format!("load: {e}"))?;
     lap("dlopen", &mut last);
     let mut inst = loader.instance().map_err(|e| format!("instance: {e}"))?;
     lap("createInstance", &mut last);
@@ -4419,6 +4467,7 @@ fn open_v2(
             program0,
             program_param: None,
             note_tuning: false,
+            v2_time: Some(v2_time),
         },
         params,
         descs,
@@ -4873,6 +4922,10 @@ impl RtStageEntry {
             // v33: deliver this block's due events FIRST — with their true
             // offset inside this block (see `deliver_midi`) — then render.
             self.deliver_midi(s);
+            // v520: this internal block's host transport (the call's pushed
+            // snapshot advanced to the block start — same alignment law as
+            // the side-chain window above).
+            self.apply_transport(s, s.abs_processed - (s.abs_fed - n as i64));
             self.process_block(s);
             s.abs_processed += VST_BLOCK as i64;
             let got = s.stage_ol.len().min(VST_BLOCK);
@@ -5224,6 +5277,31 @@ impl RtStageEntry {
         }
     }
 
+    /// v520: hand the plugin this internal block's host transport. VST2:
+    /// publish to the `getTime` cell. VST3: diff-push through the runner's
+    /// command ring (`try_lock` ONLY — the v227 RT rule; a lost race just
+    /// retries next block). No pushed transport = untouched historic path.
+    fn apply_transport(&self, s: &mut RtState, rel: i64) {
+        let Some(base) = s.tp else {
+            return;
+        };
+        let t = base.at_rel(rel);
+        match &s.backend {
+            Backend::V2(_) => {
+                if let Some(cell) = &s.v2_time {
+                    cell.store(&t);
+                }
+            }
+            Backend::V3(_) => {
+                if let Ok(mut g) = self.control.try_lock() {
+                    if let Some(ctl) = g.as_mut() {
+                        s.v3_sent.push(ctl, &t);
+                    }
+                }
+            }
+        }
+    }
+
     /// One VST_BLOCK-sized plugin call; the mono result lands in
     /// `stage_ol` (downmixed from the plugin's output bus). On error the
     /// block passes silence (and `errors` accumulates for diagnostics).
@@ -5339,11 +5417,19 @@ impl RtStageEntry {
     }
 }
 
-/// Minimal VST2 host: the crate calls back for identity, time info
-/// (ignored) and automation (ignored — slooper's transport is the master).
-struct StubHost;
+/// Minimal VST2 host: the crate calls back for identity, time info and
+/// automation (ignored — slooper's transport is the master). v520: time
+/// info is answered from the engine's pushed transport (`V2Time`); the
+/// pre-v520 stub returned None, so every VST2 ran at a fixed 120 BPM.
+struct StubHost {
+    time: Arc<V2Time>,
+}
 
 impl vst2::host::Host for StubHost {
+    fn get_time_info(&self, _mask: i32) -> Option<vst2::api::TimeInfo> {
+        self.time.read()
+    }
+
     fn get_info(&self) -> (isize, String, String) {
         (
             1,
@@ -8612,6 +8698,135 @@ mod tests {
         e.process_with_midi(&inp, &mut outp, &[(8, [0xE3, lo, hi])]);
         assert_eq!(rt.v2_probe(9000), 3, "per-channel announce on ch3");
         assert_eq!(e.midi_drops(), 0, "the burst never overflows the queue");
+    }
+
+    /// v520 (card t_d2de8ad2): the transport the engine pushes through
+    /// `StageEntry::set_transport` for a given tempo / signature.
+    fn v520_tp(playing: bool, bpm: f64, num: u32, den: u32) -> HostTransport {
+        HostTransport {
+            playing,
+            bpm,
+            num,
+            den,
+            sample_rate: 48_000.0,
+            pos_samples: 0,
+            pos_q: 0.0,
+            bar_start_q: 0.0,
+            bar_number: 0,
+        }
+    }
+
+    fn v520_open_vst2(tag: &str) -> VstLoad {
+        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
+        let dir = w6_temp_dir(tag);
+        let fixture = dir.join(file);
+        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        open(&fixture, VstKind::V2, 48_000, None).unwrap_or_else(|e| panic!("{file} opens: {e}"))
+    }
+
+    /// Parse the v520 transport fixture's state payload (envelope as v261:
+    /// component_len == 64, then 8 x i64 at offset 28): [tempo_milli,
+    /// sig_num, sig_den, playing, ppq_milli, blocks, null_ctx, state].
+    fn v520_state(save: &[u8]) -> Option<[i64; 8]> {
+        if save.len() < 92 || &save[0..16] != b"VST3HOST_STATE\0\0" {
+            return None;
+        }
+        if u32::from_le_bytes(save[20..24].try_into().ok()?) != 64 {
+            return None;
+        }
+        let mut o = [0i64; 8];
+        for (k, v) in o.iter_mut().enumerate() {
+            *v = i64::from_le_bytes(save[28 + 8 * k..36 + 8 * k].try_into().ok()?);
+        }
+        Some(o)
+    }
+
+    fn v520_vst3_obs(e: &Arc<dyn StageEntry>) -> [i64; 8] {
+        let save = e
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry")
+            .save_state()
+            .expect("fixture state save");
+        v520_state(&save).expect("v520 observer payload")
+    }
+
+    /// v520 VST3: the runner's `ProcessContext` kept AudioConfig's 120 BPM
+    /// 4/4 (RtControl::set_tempo / set_time_signature / set_playing had
+    /// ZERO callers). Pushed transport must land in the plugin's context:
+    /// tempo, signature, playing, and a ppq that advances per block.
+    /// Negative control first: before any push the plugin sees the vendor
+    /// default (120 BPM 4/4) — the exact bug.
+    #[test]
+    fn v520_vst3_host_tempo_reaches_plugin() {
+        let file = if cfg!(windows) { "v520-tp-vst3.dll" } else { "v520-tp-vst3.so" };
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v520").join(file);
+        assert!(p.is_file(), "v520 fixture missing: {} (run scripts/porting/v520_build_fixtures.sh)", p.display());
+        let load = open(p.as_path(), VstKind::V3, 48_000, None).expect("v520 fixture opens");
+        let e = &load.entry;
+        let inp = vec![0.0f32; 1024]; // two VST_BLOCKs
+        let mut outp = vec![0.0f32; 1024];
+        e.process(&inp, &mut outp);
+        let o = v520_vst3_obs(e);
+        assert!(o[5] >= 2, "fixture processed blocks (vacuity guard) {o:?}");
+        assert_eq!(o[0], 120_000, "no push = the vendor default 120 BPM (the bug)");
+        assert_eq!((o[1], o[2]), (4, 4), "no push = 4/4");
+        // Push 90 BPM 3/4 playing from timeline 0.
+        e.set_transport(&v520_tp(true, 90.0, 3, 4));
+        e.process(&inp, &mut outp);
+        let o = v520_vst3_obs(e);
+        assert_eq!(o[0], 90_000, "tempo 90 BPM reached the plugin (not 120) {o:?}");
+        assert_eq!((o[1], o[2]), (3, 4), "signature reached the plugin");
+        assert_eq!(o[3], 1, "playing flag");
+        assert_eq!(o[4], 16, "ppq at the 2nd internal block = 512 samples @ 90 BPM");
+        // A tempo + signature change + stop reaches the plugin next call.
+        e.set_transport(&v520_tp(false, 137.0, 7, 8));
+        e.process(&inp, &mut outp);
+        let o = v520_vst3_obs(e);
+        assert_eq!(o[0], 137_000, "tempo change reached the plugin {o:?}");
+        assert_eq!((o[1], o[2]), (7, 8));
+        assert_eq!(o[3], 0, "stopped transport reads not-playing");
+        // Idle placeholder is refused: tempo unchanged.
+        e.set_transport(&HostTransport::idle());
+        e.process(&inp, &mut outp);
+        assert_eq!(v520_vst3_obs(e)[0], 137_000, "idle never overwrites a real tempo");
+    }
+
+    /// v520 VST2: a hosted plugin asking `getTime` must read the PROJECT
+    /// tempo / signature / playing flag the engine pushed — not the
+    /// pre-v520 null (every plugin fell back to 120 BPM). Negative
+    /// control first: with NO push the fixture's getTime answers null.
+    #[test]
+    fn v520_vst2_host_tempo_reaches_plugin() {
+        let load = v520_open_vst2("v520v2");
+        let e = &load.entry;
+        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let inp = vec![0.0f32; 1024]; // two VST_BLOCKs
+        let mut outp = vec![0.0f32; 1024];
+        e.process(&inp, &mut outp);
+        assert!(rt.v2_probe(9015) >= 2, "fixture processed blocks (vacuity guard)");
+        assert!(rt.v2_probe(9014) >= 2, "unpushed transport = getTime null (historic)");
+        assert_eq!(rt.v2_probe(9009), 0, "no tempo ever observed before a push");
+        // Push 90 BPM 3/4 playing: the plugin must see exactly that.
+        e.set_transport(&v520_tp(true, 90.0, 3, 4));
+        e.process(&inp, &mut outp);
+        assert_eq!(rt.v2_probe(9009), 90_000, "tempo 90 BPM reached the plugin (not 120)");
+        assert_eq!(rt.v2_probe(9010), 3, "signature numerator");
+        assert_eq!(rt.v2_probe(9011), 4, "signature denominator");
+        assert_eq!(rt.v2_probe(9012), 1, "playing flag");
+        // Second internal block starts 512 samples in: 512*90/(60*48000) q.
+        assert_eq!(rt.v2_probe(9013), 16, "ppq advanced to the internal block start");
+        // A tempo change reaches the plugin on the next call.
+        e.set_transport(&v520_tp(false, 137.0, 7, 8));
+        e.process(&inp, &mut outp);
+        assert_eq!(rt.v2_probe(9009), 137_000, "tempo change reached the plugin");
+        assert_eq!(rt.v2_probe(9010), 7);
+        assert_eq!(rt.v2_probe(9011), 8);
+        assert_eq!(rt.v2_probe(9012), 0, "stopped transport reads not-playing");
+        // The idle snapshot (bpm 0) is refused: tempo stays 137.
+        e.set_transport(&HostTransport::idle());
+        e.process(&inp, &mut outp);
+        assert_eq!(rt.v2_probe(9009), 137_000, "idle placeholder never overwrites a real tempo");
     }
 
     /// Range changes must RE-ANNOUNCE: eager ch0 burst at the next block
