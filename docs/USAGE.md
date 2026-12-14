@@ -220,7 +220,7 @@ either **docked** into a screen edge or a **free-floating** window:
   rect the same way.
 - **Windows shrink as small as you drag them.** A window never holds a
   minimum size dictated by its contents — panels fold instead (the MIDI
-  monitor drops the hex tail then the log, master out folds its meter
+  monitor drops the hex tail first and truncates or stacks its rows, master out folds its meter
   column, headers shorten their titles) and whatever is left clips
   inside. Tiny windows stay usable, and the bottom bar can hold every
   window at once.
@@ -1022,6 +1022,15 @@ instead — `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note edits (the roll k
 slooper exposes a JACK MIDI input port, **`slooper:midi_in`**. Every
 incoming event is parsed and shown in the bottom monitor panel (and on
 stdout), so you can verify a controller before binding anything.
+
+**Narrow monitor**: the panel stays readable at any width. Each row keeps
+its timestamp and event name; the description is cut with `…` to the space
+left, and when a row is too narrow for its timestamp and name on one line,
+the row wraps to two (timestamp + name, then the description). The raw hex
+bytes are dropped first, and the source list hides below the wide width
+(PR #339). The status line tells you which state you are in: *no MIDI source
+linked* (nothing is being received), *waiting — N source(s) linked, no
+message yet*, or *live — N message(s) logged from M source(s)*.
 
 **Binding**: Settings → **MIDI + KEYBOARD BINDINGS** (search `bindings`) →
 click an action's cell (it turns blue, *listening…*) → send a
