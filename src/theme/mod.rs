@@ -1482,6 +1482,22 @@ pub fn active_skins() -> Option<Arc<overlay::SkinsDoc>> {
     ACTIVE_THEME.with(|a| a.borrow().as_ref().and_then(|t| t.skins.clone()))
 }
 
+/// v397 (ANALOG-S7): the engine toggles the active theme's `skins.<kind>`
+/// (`spectrum` | `meter`) requests — `mask: "ladder"` / `trace: "phosphor"`.
+/// Default (no theme, no skin, built-in) = both off. Read ONCE per painter
+/// call; a thread-local borrow, no clone, no allocation (the v163
+/// paint-path law).
+pub fn data_fx(kind: &str) -> overlay::DataFx {
+    ACTIVE_THEME.with(|a| {
+        a.borrow()
+            .as_ref()
+            .and_then(|t| t.skins.as_ref())
+            .and_then(|d| d.get(kind))
+            .map(|s| overlay::DataFx { ladder: s.mask_ladder, phosphor: s.trace_phosphor })
+            .unwrap_or_default()
+    })
+}
+
 /// v330 (card t_61687f01): the active theme's `tint.track_alpha` explicit
 /// whole-track wash. `None` — the built-in base pair AND every pre-v330
 /// theme — lets the built-in per-(base, surface) constants in ui.rs rule;

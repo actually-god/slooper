@@ -409,7 +409,26 @@ impl OverlayDoc {
 // ---------------------------------------------------------------------------
 
 /// The v1 skin families (§ 11.4): one seam per control kind.
-pub const SKIN_KINDS: &[&str] = &["fader", "knob", "toggle", "led"];
+pub const SKIN_KINDS: &[&str] = &["fader", "knob", "toggle", "led", "spectrum", "meter"];
+
+/// v397 (ANALOG-S7): the two MASTER OUT data-surface skin kinds. They take
+/// ONLY `paint[]` (housing / graticule, evaluated once per frame at the
+/// `master_out_body` seam, AFTER the base painter, against `$rect.*`) plus
+/// the engine toggles below — never a chrome/indicator/replace (a chrome
+/// would cover the bars; a replace has no base widget to hide).
+pub const DATA_SKIN_KINDS: &[&str] = &["spectrum", "meter"];
+
+/// v397: the engine toggles a data skin may request. `mask: "ladder"` =
+/// a 1 px bed-coloured scan row every `SPEC_BAR_PITCH_PX` over the LIT
+/// part of each bar (POINTS spectrum + master meter); `trace: "phosphor"`
+/// = a second, wide dim stroke under the LINE spectrum curve. Both are
+/// PAINT ONLY — no bar rect, mapping or hit-test moves. Default = both off
+/// (a theme without them paints the pre-S7 pixels byte-for-byte).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataFx {
+    pub ladder: bool,
+    pub phosphor: bool,
+}
 
 /// What rides the value: a fader CAP at the value position, or a knob
 /// POINTER at `angle(value)` — both computed by the engine from the SAME
@@ -458,6 +477,10 @@ pub struct Skin {
     /// the base rail/handle/fill are not painted at all (Sense, hit-test,
     /// ranges, hover text untouched). False = the v331 cover-up, unchanged.
     pub replace: bool,
+    /// v397 (ANALOG-S7): `"mask": "ladder"` on `skins.spectrum` / `skins.meter`.
+    pub mask_ladder: bool,
+    /// v397 (ANALOG-S7): `"trace": "phosphor"` on `skins.spectrum`.
+    pub trace_phosphor: bool,
 }
 
 /// The resolved `skins` block.
@@ -467,6 +490,9 @@ pub struct SkinsDoc {
     pub knob: Option<Skin>,
     pub toggle: Option<Skin>,
     pub led: Option<Skin>,
+    /// v397 (ANALOG-S7): the MASTER OUT spectrum / meter housing skins.
+    pub spectrum: Option<Skin>,
+    pub meter: Option<Skin>,
     /// True when ANY skin binding references `$vm.*`.
     pub needs_vm: bool,
 }
@@ -478,11 +504,18 @@ impl SkinsDoc {
             "knob" => self.knob.as_ref(),
             "toggle" => self.toggle.as_ref(),
             "led" => self.led.as_ref(),
+            "spectrum" => self.spectrum.as_ref(),
+            "meter" => self.meter.as_ref(),
             _ => None,
         }
     }
     pub fn is_empty(&self) -> bool {
-        self.fader.is_none() && self.knob.is_none() && self.toggle.is_none() && self.led.is_none()
+        self.fader.is_none()
+            && self.knob.is_none()
+            && self.toggle.is_none()
+            && self.led.is_none()
+            && self.spectrum.is_none()
+            && self.meter.is_none()
     }
     /// v392: does the skin for `kind` replace (suppress) the base paint?
     pub fn replaces(&self, kind: &str) -> bool {
@@ -1343,6 +1376,8 @@ fn resolve_skins_block(
                     "knob" => doc.knob = Some(s),
                     "toggle" => doc.toggle = Some(s),
                     "led" => doc.led = Some(s),
+                    "spectrum" => doc.spectrum = Some(s),
+                    "meter" => doc.meter = Some(s),
                     _ => unreachable!(),
                 }
             }
@@ -1523,6 +1558,50 @@ fn resolve_skin(
             }
         },
     };
+    // v397 (ANALOG-S7): the data-surface kinds (spectrum / meter) take only
+    // paint[] + the engine toggles. A chrome would cover the bars, an
+    // indicator / replace / hide has no base widget to act on — each is a
+    // stated rejection of THAT skin (never a silent hole; the block lives).
+    let is_data = DATA_SKIN_KINDS.contains(&kind);
+    if is_data && (chrome.is_some() || indicator.is_some() || hide || replace) {
+        warn(
+            diags,
+            km.node.pos,
+            "spectrum/meter skins take only paint, mask and trace (no chrome, indicator, hide_base_indicator or replace) — ignored"
+                .into(),
+        );
+        return Ok(None);
+    }
+    let mask_ladder = match get("mask") {
+        None => false,
+        Some(n) => match &n.val {
+            jsonc::Val::Str(s) if s == "ladder" && is_data => true,
+            jsonc::Val::Null => false,
+            _ => {
+                warn(
+                    diags,
+                    n.pos,
+                    "mask must be \"ladder\" and only exists on skins.spectrum / skins.meter — ignored".into(),
+                );
+                return Ok(None);
+            }
+        },
+    };
+    let trace_phosphor = match get("trace") {
+        None => false,
+        Some(n) => match &n.val {
+            jsonc::Val::Str(s) if s == "phosphor" && kind == "spectrum" => true,
+            jsonc::Val::Null => false,
+            _ => {
+                warn(
+                    diags,
+                    n.pos,
+                    "trace must be \"phosphor\" and only exists on skins.spectrum — ignored".into(),
+                );
+                return Ok(None);
+            }
+        },
+    };
     // A replaced base needs SOMETHING to draw the control in its place —
     // a skin that hides everything and paints nothing is a silent hole.
     if replace && chrome.is_none() && paint.is_empty() && indicator.is_none() {
@@ -1539,6 +1618,8 @@ fn resolve_skin(
         hide_base_indicator: hide,
         paint,
         replace,
+        mask_ladder,
+        trace_phosphor,
     }))
 }
 
