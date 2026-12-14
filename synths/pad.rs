@@ -50,11 +50,11 @@ struct Voice {
     p1: f64,
     p2: f64,
     p3: f64,
-    // Chamberlin SVF state (low-pass outputs).
-    lp1: f64,
-    bp1: f64,
-    lp2: f64,
-    bp2: f64,
+    // v546: TPT-SVF integrator states of the two 2-pole low-pass stages.
+    ic1a: f64,
+    ic2a: f64,
+    ic1b: f64,
+    ic2b: f64,
     age: f64,
 }
 
@@ -70,7 +70,7 @@ impl Voice {
     const DEAD: Voice = Voice {
         alive: false, note: 0, stage: Stage::Dead, pedal_held: false,
         env: 0.0, vel: 0.0, press: 0.0, freq: 0.0, p1: 0.0, p2: 0.0, p3: 0.0,
-        lp1: 0.0, bp1: 0.0, lp2: 0.0, bp2: 0.0, age: 0.0,
+        ic1a: 0.0, ic2a: 0.0, ic1b: 0.0, ic2b: 0.0, age: 0.0,
     };
 }
 
@@ -194,8 +194,13 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
 
     let k_att = 1.0 / (attack * sr);
     let k_rel = 1.0 / (release * sr);
-    let q = 1.8; // gentle SVF resonance (Chamberlin d = 1/Q)
-    let dcoef = 1.0 / q;
+    // v546: 4th-order (24 dB/oct) low-pass = two cascaded TPT-SVF 2-pole
+    // stages at the 4th-order BUTTERWORTH pole Qs (0.5412, 1.3066): flat
+    // passband, -3 dB at the cutoff, no peak. The old chain cascaded two
+    // IDENTICAL Chamberlin stages at Q = 1.8 (gain Q^2 = +10 dB at the
+    // cutoff) and its sin() coefficient folded back above sr/6.
+    let inv_q1 = 1.0 / 0.5412;
+    let inv_q2 = 1.0 / 1.3066;
 
     let bend_ratio = (p.bend_st * (1.0 / 12.0)).exp2(); // v100: glide lane
     for k in 0..n {
@@ -237,17 +242,29 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
             v.p3 += TAU * f * 0.5 / sr;
             let osc = v.p1.sin() + 0.7 * v.p2.sin() + 0.35 * v.p3.sin();
 
-            // --- Chamberlin low-pass, cutoff swept by env & velocity ---
+            // --- 24 dB low-pass (v546: Butterworth TPT-SVF pair), cutoff swept by env & velocity ---
             let fcut = (cutoff * (0.25 + 0.75 * v.env) * (0.6 + 0.4 * v.vel * bright.max(0.5))
                 + 120.0)
                 .min(sr * 0.45);
-            let fnk = (TAU * fcut / sr).sin().min(0.85);
-            v.bp1 += fnk * (osc - v.lp1 - dcoef * v.bp1);
-            v.lp1 += fnk * v.bp1;
-            v.bp2 += fnk * (v.lp1 - v.lp2 - dcoef * v.bp2);
-            v.lp2 += fnk * v.bp2;
+            let g = (core::f64::consts::PI * fcut / sr).tan();
+            // stage A
+            let a1 = 1.0 / (1.0 + g * (g + inv_q1));
+            let (a2, a3) = (g * a1, g * g * a1);
+            let v3 = osc - v.ic2a;
+            let v1 = a1 * v.ic1a + a2 * v3;
+            let v2 = v.ic2a + a2 * v.ic1a + a3 * v3;
+            v.ic1a = 2.0 * v1 - v.ic1a;
+            v.ic2a = 2.0 * v2 - v.ic2a;
+            // stage B
+            let b1 = 1.0 / (1.0 + g * (g + inv_q2));
+            let (b2, b3) = (g * b1, g * g * b1);
+            let w3 = v2 - v.ic2b;
+            let w1 = b1 * v.ic1b + b2 * w3;
+            let w2 = v.ic2b + b2 * v.ic1b + b3 * w3;
+            v.ic1b = 2.0 * w1 - v.ic1b;
+            v.ic2b = 2.0 * w2 - v.ic2b;
 
-            let smp = v.lp2 * v.env * v.vel * (1.0 + 0.5 * v.press) * gain * 0.35;
+            let smp = w2 * v.env * v.vel * (1.0 + 0.5 * v.press) * gain * 0.35;
             if smp.is_finite() {
                 unsafe { *out.add(k) += smp as f32 };
             }

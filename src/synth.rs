@@ -6695,4 +6695,95 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert!(sibling.exists() && keep.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// v546 (card t_f6309b03) pad low-pass gain sweep through the real
+    /// SynthInfoV1 process(): sustained in-phase sine pair (detune 0; env
+    /// settled at 0.8 after a 10 ms attack), Hann-windowed single-bin DFT at
+    /// the key frequency, referred to the unfiltered level (1.7 * 0.8 * vel *
+    /// 0.35 * gain). Pre-fix (two identical Chamberlin stages at Q 1.8):
+    /// +10 dB at the cutoff.
+    fn v546_pad_gain_db(inst: &Arc<Instance>, p: &[f32; MAX_PARAMS], note: u8) -> f64 {
+        let sr = 48_000.0f64;
+        inst.all_off();
+        inst.note_on(0, note, 100);
+        let (settle, win) = (9_600usize, 9_600usize);
+        let mut out = vec![0.0f32; settle + win];
+        let mut at = 0usize;
+        while at < out.len() {
+            let end = (at + 1024).min(out.len());
+            let mut blk = vec![0.0f32; end - at];
+            unsafe { inst.process_into(&mut blk, p) };
+            out[at..end].copy_from_slice(&blk);
+            at = end;
+        }
+        inst.all_off();
+        let f = 440.0 * 2.0f64.powf((note as f64 - 69.0) / 12.0);
+        let (mut re, mut im, mut ws) = (0.0f64, 0.0f64, 0.0f64);
+        for n in 0..win {
+            let w = 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / win as f64).cos();
+            let ph = std::f64::consts::TAU * f * (settle + n) as f64 / sr;
+            let x = out[settle + n] as f64;
+            re += x * w * ph.cos();
+            im += x * w * ph.sin();
+            ws += w;
+        }
+        let amp = 2.0 * (re * re + im * im).sqrt() / ws;
+        let vel = (100.0f64 / 127.0).powf(0.8);
+        let unity = 1.7 * 0.8 * vel * 0.35 * p[0] as f64;
+        20.0 * (amp / unity).max(1e-12).log10()
+    }
+
+    #[test]
+    fn v546_pad_filter_is_a_lowpass_no_resonant_blowup() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v546pad");
+        let inst = reg
+            .create_instance("pad", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("pad - errors: {:?}", reg.errors()));
+        let desc = reg.desc("pad").unwrap().clone();
+        assert_eq!(desc.params.len(), 6, "pad param layout moved: re-derive the v546 indices");
+        // gain, attack, release, cutoff, detune, bright
+        let mk = |cutoff: f32| -> [f32; MAX_PARAMS] {
+            let mut p = [0.0f32; MAX_PARAMS];
+            p[..6].copy_from_slice(&[0.8, 0.01, 1.4, cutoff, 0.0, 0.6]);
+            p
+        };
+        // actual swept cutoff at env 0.8, vel(100), bright 0.6 (mirrors process())
+        let vel = (100.0f64 / 127.0).powf(0.8);
+        let fc_of = |c: f64| c * (0.25 + 0.75 * 0.8) * (0.6 + 0.4 * vel * 0.6) + 120.0;
+        let key_hz = |n: u8| 440.0 * 2.0f64.powf((n as f64 - 69.0) / 12.0);
+
+        // (1) defaults + a spread of cutoffs: no key peaks above +3 dB.
+        let mut d = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            d[k] = pd.default;
+        }
+        d[4] = 0.0; // detune off (keep the pair in phase)
+        for p in [d, mk(800.0), mk(2400.0), mk(4000.0), mk(9000.0)] {
+            let peak = (36u8..=115).map(|n| v546_pad_gain_db(&inst, &p, n)).fold(f64::MIN, f64::max);
+            assert!(peak <= 3.0, "pad low-pass peaks +{peak:.2} dB (a low-pass must not)");
+        }
+        let pass = v546_pad_gain_db(&inst, &mk(4000.0), 48);
+        assert!(pass.abs() <= 0.5, "passband must sit ~0 dB, got {pass:.2} dB at 131 Hz");
+
+        // (2) cutoff 2400: -3 dB class at the cutoff, strictly falling past it.
+        let c = mk(2400.0);
+        let fc = fc_of(2400.0);
+        let first = (36u8..=127).find(|&n| key_hz(n) > fc * 1.0).unwrap();
+        let mut prev = f64::MAX;
+        let mut tail = Vec::new();
+        for note in first..=127 {
+            let g = v546_pad_gain_db(&inst, &c, note);
+            assert!(g < prev + 0.05, "stopband must fall monotonically: note {note} {g:.2} dB !< {prev:.2}");
+            prev = g;
+            tail.push(g);
+        }
+        assert!(tail[0] > -8.0 && tail[0] < 1.0, "gain just past the cutoff should be a few dB down: {tail:?}");
+        assert!(prev < -30.0, "past-cutoff roll-off too shallow: {tail:?}");
+        crate::tune::set(back.0, back.1);
+    }
 }
