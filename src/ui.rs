@@ -33985,8 +33985,13 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             // like the dock button's. Label + copy are the ONE homes shared
             // with the docked widget (`mixer_link_label` / `MIX_LINK_HOVER`),
             // the hit-test rides `win_link_chip_rect` (the same fn).
-            if idx == 3 && !win_chip_occluded(ui.ctx(), &r, win_link_chip_rect(&r)) {
+            if idx == 3 {
                 let cr = win_link_chip_rect(&r);
+                // v418: covered by a window stacked above -> paint nothing
+                // (last item of the loop body, so `continue` skips only this).
+                if win_chip_occluded(ui.ctx(), &r, cr) {
+                    continue;
+                }
                 let chip_hot = hover.map(|h| cr.expand(2.0).contains(h)).unwrap_or(false);
                 // v335: EFFECTIVE state + forced-off hover (the ONE
                 // state helper shared with the docked widget).
