@@ -117164,13 +117164,20 @@ mod tests {
             hov.iter().any(|(r, c)| *c == egui::Color32::from_rgb(0x20, 0x1c, 0x17) && (r.min - row.min).length() < 0.6),
             "knob face shows hover feedback"
         );
-        let _ = v338_frame(&mut app, &ctx, vec![moved(egui::pos2(5.0, 5.0))]);
+        let _ = v338_frame(&mut app, &ctx, vec![egui::Event::PointerGone]);
         app.ui_theme = crate::theme::BUILTIN_ID.to_string();
         for _ in 0..3 {
             let _ = v338_frame(&mut app, &ctx, vec![]);
         }
         let back = v338_shape_dump(&v338_frame(&mut app, &ctx, vec![]));
-        assert_eq!(base, back, "built-in restores byte-identical shapes");
+        if base != back {
+            let (a, b): (Vec<&str>, Vec<&str>) = (base.split(';').collect(), back.split(';').collect());
+            let at = a.iter().zip(b.iter()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+            panic!(
+                "built-in must restore byte-identical shapes: {} vs {} segments, first diff at {at}:\n base: {:?}\n back: {:?}",
+                a.len(), b.len(), a.get(at), b.get(at)
+            );
+        }
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
     }
