@@ -3199,7 +3199,7 @@ impl Engine {
                             continue;
                         }
                         let mut lbuf = vec![0.0f32; len.max(1)];
-                        render_midi_any(&hh, &mut lev, 0, len.max(1), &mut lbuf, sr);
+                        render_midi_any(&hh, &mut lev, 0, len.max(1), &mut lbuf, sr, &offline_host_tp(self, sr, 0));
                         for (k, x) in lbuf.into_iter().enumerate() {
                             buf[k] += x;
                         }
@@ -3213,7 +3213,7 @@ impl Engine {
                             }
                         }
                     }
-                    render_midi_any(&h, &mut ev, 0, len.max(1), &mut buf, sr);
+                    render_midi_any(&h, &mut ev, 0, len.max(1), &mut buf, sr, &offline_host_tp(self, sr, 0));
                 }
                 for (k, x) in buf.into_iter().enumerate() {
                     trk[k] += x * scale;
@@ -3579,7 +3579,7 @@ impl Engine {
         let sr = self.sample_rate().max(1);
         let n = len.max(1);
         let mut buf = vec![0.0f32; n];
-        render_midi_any(&h, ev, 0, n, &mut buf, sr);
+        render_midi_any(&h, ev, 0, n, &mut buf, sr, &offline_host_tp(self, sr, 0));
         let tamp = self.loop_vol(t) * self.loop_gain(t);
         if (tamp - 1.0).abs() > f32::EPSILON {
             for x in buf.iter_mut() {
@@ -3665,7 +3665,7 @@ impl Engine {
             if has_midi {
                 if let Some(h) = self.synth_for(t) {
                     let mut buf = vec![0.0f32; len];
-                    render_midi_any(&h, &mut ev, from, len, &mut buf, sr);
+                    render_midi_any(&h, &mut ev, from, len, &mut buf, sr, &offline_host_tp(self, sr, from as i64));
                     for (k, x) in buf.into_iter().enumerate() {
                         trk[k] += x * tamp;
                     }
@@ -4392,6 +4392,20 @@ fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
     )
 }
 
+/// v520 (card t_d2de8ad2): the hosted-plugin transport for an offline pass
+/// whose first sample sits at timeline `pos0` — [`offline_sync`] widened
+/// with the exact signature / bar edge from the tempo map (same map gate).
+fn offline_host_tp(engine: &Engine, sr: u32, pos0: i64) -> crate::vsthost::HostTransport {
+    let map = engine
+        .tempo_map()
+        .filter(|m| m.len() > 1 && m.sample_rate() == sr);
+    crate::vsthost::HostTransport::live(
+        &offline_sync(engine, sr, pos0),
+        map.as_deref(),
+        engine.metro_num.load(Ordering::Relaxed),
+    )
+}
+
 /// Run the whole chain (scripted + plugins, in order) over a full render
 /// buffer using fresh private copies. Plugin slots consume the buffer
 /// block-wise; scripted slots run sample-wise like the live path, fed the
@@ -4491,6 +4505,9 @@ fn run_chain_over(
                     } else {
                         sc
                     };
+                    // v520: the offline pass's transport (tempo map at the
+                    // pass origin, "playing") reaches the private copy.
+                    pv.set_transport(&crate::vsthost::HostTransport::from_sync(sync));
                     vst_chunk(Some(pv.as_ref()), buf, scol);
                 }
             }
@@ -4508,6 +4525,7 @@ fn render_midi_any(
     len: usize,
     out: &mut [f32],
     sr: u32,
+    tp: &crate::vsthost::HostTransport,
 ) {
     match h {
         SynthHandle::Script(inst) => {
@@ -4517,7 +4535,7 @@ fn render_midi_any(
         }
         SynthHandle::Vst(e) => {
             if let Some(pv) = spawn_entry_private(&**e, sr) {
-                render_midi_vst(&*pv, ev, from, len, out);
+                render_midi_vst(&*pv, ev, from, len, out, tp);
             }
         }
     }
@@ -4529,6 +4547,7 @@ fn render_midi_vst(
     from: u64,
     len: usize,
     out: &mut [f32],
+    tp: &crate::vsthost::HostTransport,
 ) {
     let mut ev: Vec<(usize, u8, u8, u8, u8)> = ev
         .iter()
@@ -4567,6 +4586,8 @@ fn render_midi_vst(
             }
             i += 1;
         }
+        // v520: offline transport — the pass origin advanced to this chunk.
+        e.set_transport(&tp.at_rel(done as i64));
         e.process_with_midi(&sil[..n], &mut out[done..done + n], &evq);
         done += n;
     }
@@ -5779,6 +5800,7 @@ impl Proc {
         }
         let sr = self.sr.max(1);
         let span_end = p0 + block_n as u64;
+        let htp = self.host_tp_instr;
         let arr = self.arr.clone();
         let dflt = self.dflt_synth.clone();
         let engine = &self.engine;
@@ -6015,6 +6037,7 @@ impl Proc {
                     for &(_off, kind, ch, d1, d2) in midi_ev.iter() {
                         stage_edo(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t], e.tune_mode());
                     }
+                    e.set_transport(&htp);
                     e.process_with_midi(&sil[..block_n], &mut row[..block_n], evq);
                 }
             }
@@ -6209,6 +6232,7 @@ impl Proc {
                                 e.tune_mode(),
                             );
                         }
+                        e.set_transport(&htp);
                         e.process_with_midi(&sil[..block_n], &mut mono2[..block_n], evq);
                         for (r, m) in row[..block_n].iter_mut().zip(mono2[..block_n].iter()) {
                             *r += *m;
@@ -6277,6 +6301,7 @@ impl Proc {
                     for &(off, kind, ch, d1, d2) in ev.iter() {
                         stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t], e.tune_mode());
                     }
+                    e.set_transport(&htp);
                     e.process_with_midi(&sil[..block_n], &mut mono[..block_n], evq);
                 }
             }
@@ -6347,6 +6372,7 @@ impl Proc {
                                     e.tune_mode(),
                                 );
                             }
+                            e.set_transport(&htp);
                             e.process_with_midi(&sil[..block_n], &mut aud_pv_row[..block_n], evq);
                         }
                     }
@@ -6504,6 +6530,13 @@ struct Proc {
     /// RT block after the automation pass — the automation tempo rides
     /// `metro_bpm`, so read it AFTER that pass baked the value in).
     sync: crate::fx::SyncInfoV1,
+    /// v520 (card t_d2de8ad2): the same block snapshot as hosted plugins
+    /// see it (VST2 getTime / VST3 ProcessContext / CLAP transport).
+    host_tp: crate::vsthost::HostTransport,
+    /// v520: the same transport for the INSTRUMENT pass, which runs before
+    /// `refresh_sync` (so it is built from the block start with the tempo
+    /// the engine holds then; automation tempo lands one block later).
+    host_tp_instr: crate::vsthost::HostTransport,
     /// Bumped on every `sync` refresh; per-slot `sync_seen` lags it, so
     /// each scripted instance gets exactly one push per block, lazily.
     sync_gen: u64,
@@ -6838,6 +6871,8 @@ fn new_proc(
             .unwrap_or_default(),
         master_active: !mfx0.is_empty(),
         sync: crate::fx::SyncInfoV1::idle(),
+        host_tp: crate::vsthost::HostTransport::idle(),
+        host_tp_instr: crate::vsthost::HostTransport::idle(),
         sync_gen: 0,
         // Seed from the engine's current chains: a launch that restores
         // chains from config never bumps fx_gen, so waiting for a refresh
@@ -7009,6 +7044,7 @@ fn run_chain_refs(
     chain: &TrackFx,
     fx_rt: &mut [FxRt],
     sync: &crate::fx::SyncInfoV1,
+    host_tp: &crate::vsthost::HostTransport,
     sync_gen: u64,
     buf: &mut [f32],
     buf2: &mut [f32],
@@ -7065,6 +7101,11 @@ fn run_chain_refs(
                 } else {
                     sc
                 };
+                // v520 (card t_d2de8ad2): the block's host transport rides
+                // into the plugin BEFORE its process call (tempo-synced
+                // LFOs / delays read it); the idle snapshot (bpm 0) is
+                // refused inside set_transport.
+                e.set_transport(host_tp);
                 e.process_with_sc(&buf[..n], scol, &mut tmp[..n]);
                 buf[..n].copy_from_slice(&tmp[..n]);
                 buf2[..n].copy_from_slice(&tmp[..n]);
@@ -7112,9 +7153,16 @@ impl Proc {
     /// Scripts get their push on first use of the block (`sync_seen` vs
     /// `sync_gen`), so tracks that stay silent cost nothing.
     fn refresh_sync(&mut self, p0: u64, playing: bool) {
+        self.sync = self.sync_for(p0, playing);
+        self.host_tp = self.host_tp_for(&self.sync);
+        self.sync_gen = self.sync_gen.wrapping_add(1);
+    }
+
+    /// The scripted-FX transport snapshot for a block starting at `p0`.
+    fn sync_for(&self, p0: u64, playing: bool) -> crate::fx::SyncInfoV1 {
         let bpm = self.engine.metro_bpm.load(Ordering::Relaxed) as f64;
         let bpb = self.engine.metro_num.load(Ordering::Relaxed).max(1) as f64;
-        self.sync = match self.tempo_cache.as_deref().filter(|m| m.len() > 1) {
+        match self.tempo_cache.as_deref().filter(|m| m.len() > 1) {
             // v420: multi-section map — playing section's tempo + bar
             // length, CONTINUOUS quarter position (a single-section map
             // keeps the legacy derivation byte-for-byte).
@@ -7125,8 +7173,17 @@ impl Proc {
             None => {
                 crate::fx::SyncInfoV1::block(p0 as i64, playing, bpm, bpb, self.sr.max(1) as f64)
             }
-        };
-        self.sync_gen = self.sync_gen.wrapping_add(1);
+        }
+    }
+
+    /// v520: [`Self::sync_for`] widened to what hosted plugins read — the
+    /// exact signature + bar edge come from the tempo map when there is one.
+    fn host_tp_for(&self, sync: &crate::fx::SyncInfoV1) -> crate::vsthost::HostTransport {
+        crate::vsthost::HostTransport::live(
+            sync,
+            self.tempo_cache.as_deref(),
+            self.engine.metro_num.load(Ordering::Relaxed),
+        )
     }
 
     /// Run one track-output sample through the track's effect chain (the
@@ -7200,6 +7257,7 @@ impl Proc {
             fx_cache,
             fx_rt,
             sync,
+            host_tp,
             sync_gen,
             ..
         } = self;
@@ -7211,6 +7269,7 @@ impl Proc {
             &fx_cache[t],
             &mut fx_rt[t],
             sync,
+            host_tp,
             *sync_gen,
             buf,
             buf2,
@@ -8364,6 +8423,7 @@ impl Proc {
         // A voice whose every event is staged can already have retired
         // while its tail decays; aud_on stays true until the pool drains,
         // then the roll's stop button flips back on the next UI frame.
+        self.host_tp_instr = self.host_tp_for(&self.sync_for(p0, transport));
         let has_midi = self.render_midi_block(p0, block_n, live_mask, midi_live_on);
         if has_midi {
             // A track whose synth is sounding is audible even when the
@@ -9418,6 +9478,7 @@ impl Proc {
                 master_fx_cache,
                 master_fx_rt,
                 sync,
+                host_tp,
                 sync_gen,
                 ..
             } = self;
@@ -9425,6 +9486,7 @@ impl Proc {
                 master_fx_cache,
                 &mut master_fx_rt[..],
                 sync,
+                host_tp,
                 *sync_gen,
                 &mut mix_l,
                 &mut mix_r,
@@ -16861,7 +16923,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             (700, 3, 2, 62, 0),  // note-on with vel 0 -> must clamp to 1
         ];
         let mut out = vec![0f32; 1024];
-        render_midi_vst(e, &ev, 0, 1024, &mut out);
+        render_midi_vst(e, &ev, 0, 1024, &mut out, &crate::vsthost::HostTransport::idle());
         let msgs = rec.got.lock().unwrap().1.clone();
         let status = |m: [u8; 3]| m[0] & 0xF0;
         let by = |st: u8| -> Vec<(usize, [u8; 3])> {
@@ -18889,5 +18951,213 @@ mod v439_tests {
         ] {
             assert_eq!(active(needle), 1, "unique active site: {needle}");
         }
+    }
+}
+
+/// v520 (card t_d2de8ad2): hosted plugins receive the engine transport.
+/// Seam pins — the format pins (vsthost/claphost `v520_*`) prove the
+/// host->plugin hop per format; these prove the ENGINE hands the right
+/// snapshot to every plugin call site (chain slot, instrument, offline).
+#[cfg(test)]
+mod v520_tests {
+    use super::*;
+    use crate::tempo::TempoMap;
+    use crate::vsthost::HostTransport;
+
+    const SR: u32 = 48_000;
+
+    /// Records every transport pushed before a process call.
+    #[derive(Default)]
+    struct Rec {
+        tp: std::sync::Mutex<Vec<HostTransport>>,
+    }
+    impl crate::vsthost::StageEntry for Rec {
+        fn name(&self) -> &str {
+            "v520-rec"
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("v520-rec")
+        }
+        fn spec(&self) -> &(std::path::PathBuf, crate::vsthost::VstKind) {
+            static S: std::sync::OnceLock<(std::path::PathBuf, crate::vsthost::VstKind)> =
+                std::sync::OnceLock::new();
+            S.get_or_init(|| (std::path::PathBuf::from("v520-rec"), crate::vsthost::VstKind::V2))
+        }
+        fn kind(&self) -> crate::vsthost::VstKind {
+            crate::vsthost::VstKind::V2
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn descs(&self) -> &[crate::vsthost::VstParamDesc] {
+            &[]
+        }
+        fn params(&self) -> &std::sync::Arc<crate::vsthost::VstParams> {
+            static P: std::sync::OnceLock<std::sync::Arc<crate::vsthost::VstParams>> =
+                std::sync::OnceLock::new();
+            P.get_or_init(|| crate::vsthost::VstParams::new(&[]))
+        }
+        fn has_editor(&self) -> bool {
+            false
+        }
+        fn set_param(&self, _i: usize, _v: f32) {}
+        fn set_param_rt(&self, _i: usize, _v: f32) {}
+        fn set_transport(&self, t: &HostTransport) {
+            self.tp.lock().unwrap().push(*t);
+        }
+        fn process(&self, i: &[f32], o: &mut [f32]) {
+            let n = i.len().min(o.len());
+            o[..n].copy_from_slice(&i[..n]);
+        }
+        fn process_with_midi(&self, i: &[f32], o: &mut [f32], _e: &[(usize, [u8; 3])]) {
+            self.process(i, o);
+        }
+        fn all_notes_off(&self) {}
+        fn flush(&self) {}
+        fn midi_drops(&self) -> u64 {
+            0
+        }
+    }
+
+    fn proc_for(e: &Arc<Engine>) -> Proc {
+        let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
+        new_proc(
+            EvtTx(h),
+            Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            Arc::new(crate::meter::MeterRing::new()),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            e.clone(),
+            SR,
+        )
+    }
+
+    /// Run one chain block with the engine's current transport and return
+    /// what the plugin slot was handed.
+    fn chain_tp(e: &Arc<Engine>, p0: u64, playing: bool) -> HostTransport {
+        let rec = Arc::new(Rec::default());
+        e.set_track_fx(
+            0,
+            TrackFx {
+                slots: Arc::new(vec![FxSlot::vst(rec.clone())]),
+            },
+        );
+        let mut p = proc_for(e);
+        p.refresh_sync(p0, playing);
+        let n = 8usize;
+        let (mut buf, mut buf2, mut tmp) = (vec![0.5f32; n], vec![0.5f32; n], vec![0.0f32; n]);
+        p.run_chain_block(0, &mut buf, &mut buf2, &mut tmp, &[], &[]);
+        let got = rec.tp.lock().unwrap();
+        assert_eq!(got.len(), 1, "the plugin slot got exactly one transport push per block");
+        got[0]
+    }
+
+    /// Legacy single-tempo project: the plugin slot sees the ENGINE tempo
+    /// (not the 120 BPM default), metro_num as the numerator, the playing
+    /// flag and the playhead's quarter position.
+    #[test]
+    fn v520_chain_slot_sees_engine_tempo_signature_playing() {
+        let e = Engine::new();
+        e.metro_bpm.store(77, Ordering::Relaxed);
+        e.metro_num.store(3, Ordering::Relaxed);
+        // 77 BPM @ 48k: 4 quarters in.
+        let at = (4.0 * 60.0 * SR as f64 / 77.0).round() as u64;
+        let t = chain_tp(&e, at, true);
+        assert_eq!(t.bpm, 77.0, "project tempo, not 120");
+        assert_eq!((t.num, t.den), (3, 4));
+        assert!(t.playing);
+        assert!((t.pos_q - 4.0).abs() < 1e-3, "pos_q {}", t.pos_q);
+        assert_eq!(t.pos_samples, at as i64);
+        assert_eq!(t.sample_rate, SR as f64);
+        // Stopped transport is pushed too (plugins react to a paused host).
+        let s = chain_tp(&e, at, false);
+        assert!(!s.playing, "stopped flag reaches the plugin");
+        // A tempo change between blocks reaches the plugin on the next block.
+        e.metro_bpm.store(133, Ordering::Relaxed);
+        assert_eq!(chain_tp(&e, at, true).bpm, 133.0, "tempo change reaches the plugin");
+    }
+
+    /// Multi-section tempo map: at a playhead inside the 3/4 @ 90 section
+    /// the plugin reads that SECTION's tempo + exact signature + bar edge
+    /// (the engine's "tempo map at the playhead").
+    #[test]
+    fn v520_chain_slot_follows_the_tempo_map_at_the_playhead() {
+        let e = Engine::new();
+        let mut m = TempoMap::single(120, 4, 1);
+        let b = m.insert(2).unwrap();
+        m.set(b, 90, 3, 4, 1).unwrap();
+        e.set_tempo_map(Some(Arc::new(m.compile(SR))));
+        // Section 1 starts at bar 2 = 8 quarters @ 120 = 192_000 samples;
+        // +32_000 = one quarter into it @ 90 BPM (32_000 samples/quarter).
+        let t = chain_tp(&e, 192_000 + 32_000, true);
+        assert_eq!((t.bpm, t.num, t.den), (90.0, 3, 4));
+        assert!((t.pos_q - 9.0).abs() < 1e-9, "continuous quarters {}", t.pos_q);
+        assert_eq!(t.bar_number, 2, "bar counter continues across the boundary");
+        assert!((t.bar_start_q - 8.0).abs() < 1e-9, "bar edge {}", t.bar_start_q);
+        let first = chain_tp(&e, 96_000, true);
+        assert_eq!((first.bpm, first.num, first.den), (120.0, 4, 4), "section 0 unchanged");
+    }
+
+    /// Offline passes (export / bounce / audition render) hand private
+    /// plugin copies the SAME tempo the live path would: `offline_host_tp`
+    /// follows the map at the pass origin, and `render_midi_vst` advances
+    /// it per internal chunk.
+    #[test]
+    fn v520_offline_pass_transport_follows_map_and_chunks() {
+        let e = Engine::new();
+        e.metro_bpm.store(77, Ordering::Relaxed);
+        assert_eq!(offline_host_tp(&e, SR, 0).bpm, 77.0, "legacy offline tempo");
+        let mut m = TempoMap::single(120, 4, 1);
+        let b = m.insert(2).unwrap();
+        m.set(b, 90, 3, 4, 1).unwrap();
+        e.set_tempo_map(Some(Arc::new(m.compile(SR))));
+        let t = offline_host_tp(&e, SR, 224_000);
+        assert_eq!((t.bpm, t.num, t.den), (90.0, 3, 4), "offline pass at the 90 BPM section");
+        let rec = Rec::default();
+        let mut out = vec![0.0f32; 1024];
+        render_midi_vst(&rec, &[], 0, 1024, &mut out, &t);
+        let got = rec.tp.lock().unwrap();
+        assert_eq!(got.len(), 2, "one push per internal VST_BLOCK chunk");
+        assert_eq!(got[0].pos_samples, 224_000);
+        assert_eq!(got[1].pos_samples, 224_000 + 512, "second chunk advanced one block");
+        assert!(got[1].pos_q > got[0].pos_q, "playing transport advances");
+    }
+
+    /// Source pins (active lines only): every live instrument arm pushes
+    /// the transport right before its process call, the chain Vst arm
+    /// does, and the offline chain pass does. Comment lines are skipped
+    /// (a commented-out call must not satisfy).
+    #[test]
+    fn v520_every_plugin_call_site_pushes_the_transport() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let cut = src.find("\n#[cfg(test)]").unwrap_or(src.len());
+        let src = &src[..cut];
+        let active: Vec<&str> = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        let mut instr = 0;
+        for (i, l) in active.iter().enumerate() {
+            if l.contains(concat!("e.process_with_midi(&sil[", "..block_n]")) {
+                instr += 1;
+                assert!(
+                    i > 0 && active[i - 1].contains(concat!("e.set_transport(", "&htp);")),
+                    "instrument arm #{instr} must push the transport right before process_with_midi"
+                );
+            }
+        }
+        assert_eq!(instr, 4, "four live VSTi arms (clips, poly, audition, audition-preview)");
+        assert!(
+            active.iter().any(|l| l.contains(concat!("e.set_transport(", "host_tp);"))),
+            "chain Vst arm pushes the block transport"
+        );
+        assert!(
+            active.iter().any(|l| l
+                .contains(concat!("pv.set_transport(&crate::vsthost::", "HostTransport::from_sync(sync));"))),
+            "offline chain pass pushes the pass transport"
+        );
     }
 }
