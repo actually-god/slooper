@@ -4792,6 +4792,7 @@ pub(crate) fn tune_st(d1: u8, d2: u8) -> f64 {
 /// EDO pitch instead of sharing the last note's bend. `res[c]` stays 0 on
 /// this path, so lane/curve bends compose to the plain lane value. At
 /// N == 12 the fast path returns first: bytes identical either way.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_edo(
     evq: &mut Vec<(usize, [u8; 3])>,
     off: usize,
