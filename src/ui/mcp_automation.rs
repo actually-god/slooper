@@ -26,7 +26,9 @@
 //! 0..2 linear, `track.gain` 0..3.162 linear, `track.pan` -1..1,
 //! `track.mute` 0..1, `master.tempo` 20..300 bpm, plugin params
 //! (`synth:<param>` / `fx:<row>:<param>`) normalized 0..1 — exactly
-//! `automation::target_range`; out-of-range is REFUSED (the manager clamps
+//! `automation::target_range` (v500: a script FX/synth param maps 0..1 onto its
+//! declared min..max at the write seam; hosted plugins are natively normalized);
+//! out-of-range is REFUSED (the manager clamps
 //! silently, an agent deserves the honest error). `c` = segment curvature
 //! −1..1 (0 = linear; the v27/v264 single continuous storage).
 //! Length: `len_samples` | `len_seconds` | `len_bars`, default = the last

@@ -4,8 +4,9 @@
 //! (contract: [`effect_api.rs`], embedded below and also written next to the
 //! scripts as `effect_api.rs`, which the scripts `include!`). The registry
 //! enumerates the folder, compiles each script with `rustc --crate-type
-//! cdylib` into a `.build/` cache (recompiling only when the source is newer
-//! than its artifact), loads the result with libloading and validates the
+//! cdylib` into a `.build/` cache (recompiling only when the artifact stamped
+//! with the source's size+mtime hash is absent), loads the result with
+//! libloading and validates the
 //! exported `slooper_effect_info` description.
 //!
 //! Instances ([`Instance`]) are created on the GUI thread, ref-counted with
@@ -511,7 +512,10 @@ pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)
         // the script copy lives in effects/space_echo.rs `PRESETS`.)
         "space_echo" => vec![
             // The classic dub-style echo: 380 ms slap, moderate feedback,
-            // no wobble; verb barely open. This is the old default sound.
+            // no wobble; verb barely open. This was the pre-tier-5 default
+            // tuning; today's descriptor defaults open verb (1.0) and width
+            // (1.0) wider than this preset (0.5 / 0.6), so loading it is NOT
+            // a reset-to-defaults.
             (
                 "Echo",
                 se([
@@ -852,9 +856,8 @@ fn seed_api(dir: &Path) {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("rs.bak"));
         if let Ok(rd) = std::fs::read_dir(dir.join(".build")) {
-            let prefix = format!("{retired}-");
             for e in rd.flatten() {
-                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                if is_artifact_of(&e.file_name().to_string_lossy(), retired) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -971,6 +974,30 @@ pub struct ParamDesc {
     pub labels: Vec<String>,
 }
 
+impl ParamDesc {
+    /// v500: automation / value-bind domain -> declared native units.
+    /// Curves, value-binds and the Set-value dialog speak NORMALIZED
+    /// 0..=1 for every `fx:<row>:<param>` target (what
+    /// `automation::target_range` publishes); a script's param is stored in
+    /// its declared units (Hz / dB / ms), so this maps `n` linearly onto
+    /// `min..=max` (clamped; a degenerate range collapses to `min`).
+    pub fn denorm(&self, n: f32) -> f32 {
+        if !n.is_finite() || self.max.partial_cmp(&self.min) != Some(std::cmp::Ordering::Greater) {
+            return self.min;
+        }
+        self.min + (self.max - self.min) * n.clamp(0.0, 1.0)
+    }
+
+    /// v500: inverse of [`ParamDesc::denorm`] - a native value to the
+    /// normalized 0..=1 position a curve / value menu carries.
+    pub fn norm(&self, v: f32) -> f32 {
+        if !v.is_finite() || self.max.partial_cmp(&self.min) != Some(std::cmp::Ordering::Greater) {
+            return 0.0;
+        }
+        ((v - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
+    }
+}
+
 /// Safe copy of the effect description shown in the GUI.
 #[derive(Clone, Debug)]
 pub struct EffectDesc {
@@ -1043,7 +1070,11 @@ struct LibHandle(std::mem::ManuallyDrop<libloading::Library>);
 // entries and lazy pool bookkeeping while the process's own teardown
 // destructors are still running — dangling references land as
 // `corrupted size vs. prev_size` heap aborts at shutdown (reproduced in the
-// headless EQ test). Effects are few and small; keep them mapped for good.
+// headless EQ test). So every loaded artifact stays mapped until exit:
+// re-scanning an UNCHANGED folder re-opens the same paths and adds nothing
+// (pin `v461_rescan_unchanged_adds_no_mappings`), but each recompile of an
+// EDITED script adds a new stamped artifact (measured 2026-12-14: +4
+// mappings, ~324 KB per edit of one script) that lives for the session.
 unsafe impl Send for LibHandle {}
 unsafe impl Sync for LibHandle {}
 
@@ -1156,10 +1187,17 @@ impl Instance {
             .unwrap_or(0.0)
     }
 
-    /// Ride one slider (GUI thread; audio picks it up next block).
+    /// Ride one slider (GUI thread; audio picks it up next block). Takes the
+    /// param's NATIVE declared unit (Hz / dB / ms) - the automation and
+    /// value-bind routes speak normalized 0..=1 and must go through
+    /// `ParamDesc::denorm` first (v500; the RT route and the GUI apply seam
+    /// both do).
     /// Values keep their sign — many params are bipolar (EQ band gain runs
     /// -24..+24 dB) — only non-finite writes are ignored. Range clamping is
-    /// the caller's job (fxgui clamps by the declared param bounds).
+    /// the caller's job: fxgui, `apply_preset_pairs` and the MCP
+    /// `validate_value` clamp/validate to the declared bounds; the value-
+    /// bind and automation routes (`apply_target_value`, `route_plugin_param`)
+    /// write their value as-is.
     pub fn set_param(&self, k: usize, v: f32) {
         if let Some(p) = self.params.get(k) {
             if !v.is_finite() {
@@ -1168,6 +1206,17 @@ impl Instance {
             p.store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// v500: write one param from the NORMALIZED 0..=1 automation domain
+    /// (curve nodes, value-binds): maps onto the declared native range of
+    /// `desc.params[k]` first. THE one seam the RT route and any
+    /// automation-domain writer share; returns the native value written
+    /// (None = param not declared in `desc`, nothing written).
+    pub fn set_param_norm(&self, desc: &EffectDesc, k: usize, n: f32) -> Option<f32> {
+        let v = desc.params.get(k)?.denorm(n);
+        self.set_param(k, v);
+        Some(v)
     }
 
     pub fn param_gen(&self) -> u64 {
@@ -1332,9 +1381,11 @@ impl Instance {
         unsafe { self.call_sample(input, &p) }
     }
 
-    /// `process_private` on the (typically mid, mid) pair — used by the
-    /// offline chain pass for v3 scripts, whose REAL processing lives in
-    /// `process_st` (the v1 `process` of a v3 script is only a fallback).
+    /// `process_private` on the (typically mid, mid) pair for v3 scripts,
+    /// whose REAL processing lives in `process_st` (the v1 `process` of a
+    /// v3 script is only a fallback). No production caller: the offline
+    /// chain pass uses `process_private_st_sc_frozen`; only the MCP plugin
+    /// pins drive this one.
     pub fn process_private_st(&self, l: f32, r: f32) -> (f32, f32) {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1364,8 +1415,10 @@ impl Instance {
     }
 
     /// `process_private_st_sc` driven by the pass's frozen row (see
-    /// [`Self::frozen_params`]) — the offline chain hot loop. The legacy
-    /// helper stays for one-shot private calls (tests, MCP probes).
+    /// [`Self::frozen_params`]) — the offline chain hot loop. The
+    /// per-call-read helper `process_private_st_sc` has no production
+    /// caller left; it survives as the bit-parity oracle of
+    /// `audio::tests::v239_frozen_params_snapshot_law`.
     ///
     /// # Safety
     /// Same contract as [`Self::call_sample_st`]: this thread owns the
@@ -1485,15 +1538,13 @@ pub struct EffectEntry {
 }
 
 /// The effects folder plus everything loaded from it. Lives on the GUI
-/// thread; Send/Sync is asserted for the engine handoff of its Arcs (the
-/// registry itself is not shared across threads in practice, but the
-/// wrapper types must be Send for the Arcs it produces).
+/// thread only; the engine receives clones of its `Arc<Instance>`s, never
+/// the registry (it carries no Send/Sync impl, and everything compiles
+/// without one — checked 2026-12-14 with `cargo check --all-targets`).
 pub struct Registry {
     dir: PathBuf,
     items: Vec<EffectEntry>,
 }
-unsafe impl Send for Registry {}
-unsafe impl Sync for Registry {}
 
 impl Registry {
     pub fn open(dir: PathBuf) -> Self {
@@ -1716,11 +1767,14 @@ impl Registry {
     /// Delete older artifacts of the same stem (best-effort; deleting a
     /// still-mapped file is safe on Linux; on Windows the remove simply
     /// fails while the dll is still loaded and the stale file lingers
-    /// until it unmaps — harmless, nothing looks it up by name).
+    /// until it unmaps — nothing looks it up by name). Matching is EXACT
+    /// (`{stem}-{16 hex}.{ext}[.sidecar]`): a bare `{stem}-` prefix also
+    /// matched the artifacts of a sibling stem `{stem}-b`, deleting its
+    /// fresh build before it loaded (pin
+    /// `v461_prune_stale_spares_hyphen_sibling_stem`).
     fn prune_stale(&self, stem: &str, keep: &Path) {
         let Some(dir) = keep.parent() else { return };
         if let Ok(rd) = std::fs::read_dir(dir) {
-            let prefix = format!("{stem}-");
             for ent in rd.flatten() {
                 let p = ent.path();
                 let name = p
@@ -1728,7 +1782,7 @@ impl Registry {
                     .unwrap_or_else(|| OsStr::new(""))
                     .to_string_lossy()
                     .into_owned();
-                if name.starts_with(&prefix) && p != keep {
+                if is_artifact_of(&name, stem) && p != keep {
                     let _ = std::fs::remove_file(p);
                 }
             }
@@ -1832,6 +1886,21 @@ fn rejected_effect(stem: String, error: String) -> EffectEntry {
         error: Some(error),
         _lib: None,
     }
+}
+
+/// True when `name` is a stamped build artifact (or its `.tmp`/`.failed`
+/// sidecar) of EXACTLY this stem: `{stem}-{16 hex}.{dylib ext}[.tag]`.
+fn is_artifact_of(name: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_prefix('-')) else {
+        return false;
+    };
+    let Some((stamp, ext)) = rest.split_once('.') else {
+        return false;
+    };
+    let dy = crate::paths::dylib_ext();
+    stamp.len() == 16
+        && stamp.bytes().all(|b| b.is_ascii_hexdigit())
+        && (ext == dy || ext.strip_prefix(dy).is_some_and(|t| t.starts_with('.')))
 }
 
 /// rustc crate names are `[a-z0-9_]`, cannot be empty or a keyword prefix
@@ -2264,7 +2333,10 @@ mod tests {
             std::fs::write(dir.join(format!("{r}.rs")), v88_banner_copy(r)).unwrap();
             std::fs::write(dir.join(format!("{r}.rs.bak")), v88_banner_copy(r)).unwrap();
             std::fs::write(
-                dir.join(".build").join(format!("{r}-00000000000000ff.so")),
+                dir.join(".build").join(format!(
+                    "{r}-00000000000000ff.{}",
+                    crate::paths::dylib_ext()
+                )),
                 b"stub",
             )
             .unwrap();
@@ -2307,14 +2379,15 @@ mod tests {
         std::fs::write(&mine, mine_txt).unwrap();
         let foreign = dir.join("mydelay.rs");
         std::fs::write(&foreign, "// a user effect under its own name\n").unwrap();
-        std::fs::write(dir.join(".build").join("echo3-00000000000000aa.so"), b"stub").unwrap();
+        let user_art = format!("echo3-00000000000000aa.{}", crate::paths::dylib_ext());
+        std::fs::write(dir.join(".build").join(&user_art), b"stub").unwrap();
         seed_api(&dir);
         assert_eq!(std::fs::read_to_string(&mine).unwrap(), mine_txt);
         assert_eq!(
             std::fs::read_to_string(&foreign).unwrap(),
             "// a user effect under its own name\n"
         );
-        assert!(dir.join(".build").join("echo3-00000000000000aa.so").exists());
+        assert!(dir.join(".build").join(&user_art).exists());
         assert!(!dir.join("echo3.rs.bak").exists(), "user file must not be backed up");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2711,7 +2784,9 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: diagnostic probe, not a gate"]
     fn diag_whine_probe() {
-        // TEMPORARY diagnostic — high-pitched whine report. Removed before ship.
+        // Hand-run diagnostic from the v0.1.1 whine report: prints SUSTAIN /
+        // LATE / TONE numbers, asserts nothing, never a gate (slow-tier
+        // ignored). The v0.1.1 fix is pinned by the asserting tests below.
         if !rustc_available() {
             return;
         }
@@ -2857,8 +2932,9 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: diagnostic probe, not a gate"]
     fn diag_sine_adds_nothing() {
-        // TEMPORARY diagnostic - sine in, anything else out? A whine is energy
-        // the plugin invents away from the input. Removed before ship.
+        // Hand-run diagnostic from the v0.1.1 whine report: sine in, anything
+        // else out? (A whine is energy the plugin invents away from the
+        // input.) Prints only, asserts nothing, never a gate.
         if !rustc_available() {
             return;
         }
@@ -8060,6 +8136,127 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert!(v266.contains("v266_remove_midopen"), "v266: cargo-run line not renamed");
     }
 
+    /// v502 (t_92cdb109 plugin debt sweep): windowed-RMS goldens (dBFS, the
+    /// v230 idiom) from the PRE-v502 scripts (origin/staging 20a66af):
+    /// overdrive's ~35 Hz DC pole moved from a per-sample exp() to create(),
+    /// pitchshft's tone powf/exp and shift-ratio powf moved behind k_*
+    /// guards — pure functions of unchanged inputs. Locally the raw f32 bits
+    /// were IDENTICAL before/after (bench sumbits equal; FNV hashes of the
+    /// 14400-frame drive equal) — the pin uses RMS windows with a 0.05 dB
+    /// tolerance because Windows libm differs from glibc in the last ulp
+    /// (a bit-hash golden FAILED on the windows-native runner). A stale-cache
+    /// bug in either guard moves these windows by whole dB.
+    /// Measured (taskset -c 2, 9 interleaved runs, bench dlopen rig):
+    /// overdrive 26.2 -> 20.3 ns/sample, pitchshft 215 -> 204 (mode 0) and
+    /// 222 -> 205 (mode 1) ns/sample.
+    #[test]
+    fn v502_hoisted_coefficients_match_pre_change_goldens() {
+        if !rustc_available() {
+            return;
+        }
+        let capture = std::env::var("SLOOPER_V502_CAPTURE").is_ok();
+        let dir = temp_dir("v502hoist");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let mut report = String::new();
+        let cases: [(&str, Option<f32>); 4] = [
+            ("overdrive", None),
+            ("pitchshft", Some(0.0)),
+            ("pitchshft", Some(1.0)),
+            ("pitchshft", Some(2.0)),
+        ];
+        for (stem, mode) in cases {
+            let inst = reg
+                .create_instance(stem, 48000.0, &[])
+                .unwrap_or_else(|| panic!("{stem}: instance"));
+            let d = reg.desc(stem).expect("desc");
+            let mut out = Vec::with_capacity(14400);
+            let mut prev = 0.0f32;
+            let mut sd = 0x5DEECE66u64;
+            for i in 0..14400usize {
+                let ns = {
+                    sd = sd
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((sd >> 40) as f32) / 8388608.0 - 1.0
+                };
+                let x = 0.35 * (2.0 * std::f32::consts::PI * 233.0 * i as f32 / 48000.0).sin()
+                    + if i / 1200 % 2 == 0 { 0.3 * ns } else { 0.0 };
+                let mut p = v230_program(d, i);
+                if let Some(m) = mode {
+                    p[0] = m;
+                }
+                let (l, r) = unsafe { inst.process_raw((x, 0.9 * x), prev, &p) };
+                prev = x;
+                out.push([l, r]);
+            }
+            let win = v230_windows(&out);
+            if capture {
+                report.push_str(&format!(
+                    "        (\"{stem}\", {mode:?}, [{}]),\n",
+                    win.map(|v| format!("{v:.3}")).join(", ")
+                ));
+                continue;
+            }
+            let gold = &V502_GOLDS
+                .iter()
+                .find(|(n, m, _)| *n == stem && *m == mode)
+                .unwrap_or_else(|| panic!("no v502 golden for {stem} {mode:?}"))
+                .2;
+            for (w, (&got, &want)) in win.iter().zip(gold.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() <= 0.05,
+                    "{stem} mode {mode:?} window {w}: {got:+.3} dBFS vs pre-v502 golden {want:+.3}"
+                );
+            }
+        }
+        if capture {
+            println!("=== V502_GOLDS paste ===\n{report}=== END ===");
+        }
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const V502_GOLDS: &[(&str, Option<f32>, [f64; 6])] = &[
+        ("overdrive", None, [-12.696, -12.705, -8.365, -8.345, -16.310, -16.446]),
+        ("pitchshft", Some(0.0), [-17.376, -17.095, -13.380, -12.885, -19.346, -19.407]),
+        ("pitchshft", Some(1.0), [-17.377, -17.094, -13.379, -12.891, -19.302, -19.321]),
+        ("pitchshft", Some(2.0), [-11.369, -11.078, -7.840, -7.528, -17.056, -17.202]),
+    ];
+
+    /// v502 source law: dead state / redundant `unsafe` stay gone, the
+    /// hoists stay hoisted. Needles are concat!-split so this literal does
+    /// not match its own text.
+    #[test]
+    fn v502_plugin_debt_stays_retired() {
+        let enh = include_str!("../effects/enhancer.rs");
+        assert!(!enh.contains(concat!("    pre", ": f64,")), "enhancer: dead `pre` field back");
+        assert!(!enh.contains(concat!("struct St {\n    sr", ": f64,")), "enhancer: dead `sr` field back");
+        let od = include_str!("../effects/overdrive.rs");
+        assert!(od.contains(concat!("let a = s.c", "_dc;")), "overdrive: DC pole not read from state");
+        assert!(!od.contains(concat!("one_c(35.0, s", ".sr)")), "overdrive: per-sample DC exp() back");
+        assert!(od.contains(concat!("c_dc: one_c(35.0, ", "sr),")), "overdrive: create-time DC pole missing");
+        let ps = include_str!("../effects/pitchshft.rs");
+        assert!(ps.contains(concat!("if tone != s.k", "_tone")), "pitchshft: tone guard missing");
+        assert!(ps.contains(concat!("if cents != s.k", "_cents")), "pitchshft: ratio guard missing");
+        for (name, src) in [
+            ("waveshaper", include_str!("../effects/waveshaper.rs")),
+            ("space_echo", include_str!("../effects/space_echo.rs")),
+            ("parametric_eq", include_str!("../effects/parametric_eq.rs")),
+        ] {
+            // The GuiApiV1 fn-pointers are safe to call, so wrapping them in
+            // `unsafe` was dead (rustc -W unused-unsafe: 3 + 3 + 11 sites
+            // pre-v502).
+            for needle in [
+                concat!("unsafe { (api.get_param", ")"),
+                concat!("unsafe { (api.set_param", ")"),
+                concat!("unsafe { (api.text_width", ")"),
+            ] {
+                assert!(!src.contains(needle), "{name}: redundant unsafe around {needle}");
+            }
+        }
+    }
+
     #[test]
     fn v349_sidechain_duck_preset_matches_old_defaults() {
         let ps = builtin_presets("compressor");
@@ -8124,6 +8321,80 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert!(d.description.as_deref().unwrap_or("").contains("DEPRECATED"), "the hover text says so");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- v461 (t_e835ca38): FX comment sweep pins ----------------------
+
+    /// `prune_stale` / the retired-name purge match EXACT artifact names.
+    /// The old bare `{stem}-` prefix deleted a hyphen-sibling stem's fresh
+    /// build (`crush-b-<stamp>.so` when pruning stem `crush`), so the
+    /// sibling failed with "cannot open shared object file". Sabotage:
+    /// revert `is_artifact_of` to `name.starts_with(&format!("{stem}-"))`
+    /// and the sibling assert goes red.
+    #[test]
+    fn v461_prune_stale_spares_hyphen_sibling_stem() {
+        let dir = temp_dir("v461prune");
+        let b = dir.join(".build");
+        std::fs::create_dir_all(&b).unwrap();
+        let ext = crate::paths::dylib_ext();
+        let old = b.join(format!("a-0000000000000001.{ext}"));
+        let keep = b.join(format!("a-0000000000000002.{ext}"));
+        let side = b.join(format!("a-0000000000000001.{ext}.failed"));
+        let sib = b.join(format!("a-b-0000000000000003.{ext}"));
+        let other = b.join(format!("ab-0000000000000004.{ext}"));
+        for f in [&old, &keep, &side, &sib, &other] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        Registry::open(dir.clone()).prune_stale("a", &keep);
+        assert!(!old.exists(), "own older stamp is pruned");
+        assert!(!side.exists(), "own older stamp's sidecar is pruned");
+        assert!(keep.exists(), "the kept artifact survives");
+        assert!(sib.exists(), "stem `a-b` artifact must survive pruning stem `a`");
+        assert!(other.exists(), "stem `ab` artifact must survive pruning stem `a`");
+        assert!(is_artifact_of(&format!("a-00000000000000ff.{ext}"), "a"));
+        assert!(!is_artifact_of(&format!("a-b-00000000000000ff.{ext}"), "a"));
+        assert!(!is_artifact_of(&format!("a-xyz.{ext}"), "a"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The leaked-library note in `LibHandle`: re-scanning an UNCHANGED
+    /// folder re-opens the same stamped paths (dlopen refcount), so the
+    /// process's `.build` mapping count must not grow; an EDIT adds a new
+    /// artifact. Linux-only (`/proc/self/maps`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v461_rescan_unchanged_adds_no_mappings() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v461maps");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("effects");
+        std::fs::copy(root.join("crush.rs"), dir.join("crush.rs")).unwrap();
+        let mine = dir.join(".build").to_string_lossy().into_owned();
+        let maps = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains(&mine))
+                .count()
+        };
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        assert!(reg.desc("crush").is_some(), "crush must load");
+        let n1 = maps();
+        assert!(n1 > 0, "the loaded artifact is mapped");
+        reg.rescan();
+        reg.rescan();
+        assert_eq!(maps(), n1, "an unchanged rescan must not add mappings");
+        let p = dir.join("crush.rs");
+        let mut t = std::fs::read_to_string(&p).unwrap();
+        t.push_str("\n// v461 edit\n");
+        std::fs::write(&p, t).unwrap();
+        reg.rescan();
+        assert!(maps() > n1, "an edited script maps a new stamped artifact");
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
 
 #[cfg(test)]

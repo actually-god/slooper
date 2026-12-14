@@ -465,6 +465,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_STRIP_LANE_W: f32 = 16.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_MUTE_W: f32 = 38.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_NAME_W: f32 = 56.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
+    ("ui.rs", "const MIX_STRIP_CHIP_W: f32 = 3.0;", 1), // v475 card t_3e12c3ce: strip head colour-chip EDGE TAB width (was a 7 px square overlapping the centred 'Track N' label by 2.5-6 px); right edge 0.5+3 < the 3.85 px text start of a 2-digit label; paint-only, no row budget change
     ("ui.rs", "const MIX_STRIP_POLY_W: f32 = 38.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_REC_W: f32 = 40.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
     ("ui.rs", "const MIX_STRIP_RESET_W: f32 = 15.0;", 1), // v218 card t_53082dbc MIX-DENSE: strip-row single home (probe budget: widest row fits the 296pt floor; v32 no-reflow reserved slots)
@@ -613,6 +614,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TRACK_TINT_LANE_LIGHT: f32 = 0.055;", 1), // v330 tint alpha home (IDENTICAL to dark by design — the lane canvas is dark SPEC_BG in both variants)
     ("ui.rs", "const TRACK_TINT_STRIP_DARK: f32 = 0.09;", 1), // v330 tint alpha home (built-in dark strip)
     ("ui.rs", "const TRACK_TINT_STRIP_LIGHT: f32 = 0.04;", 1), // v330 tint alpha home (built-in light strip — capped by the fixed gray(140) level caption at 3.17:1)
+    ("ui.rs", "const LANE_X_HINT_SLOT: f32 = 12.0;", 1), // v492 card t_5c721033: lane clip-name elision reserves the selection x slot (13 px glyph ~7 + 3 inset + 2 air); single home, no color
     ("ui.rs", "const VEL_LANE_H: f32 = 30.0;", 1), // lane geometry home (filed to ts-022 follow-up)
     // v271 (t_e1e33b3c): the lane-resize clamp bounds — set_vel_lane_h and
     // the frame read share these homes; mcp_settings/meta mirrors the domain.
