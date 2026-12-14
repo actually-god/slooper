@@ -25,6 +25,7 @@ pub mod bridge;
 pub(crate) mod http;
 pub mod rpc;
 pub mod script;
+pub mod script_cli;
 pub mod tools;
 
 #[cfg(test)]
