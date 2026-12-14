@@ -40063,7 +40063,7 @@ fn paint_grid(
             let hi = ((rect.max.x - x0).max(0.0) as f64 / (beat_px * unit_beats)) as u64 + 2;
             for j in lo..hi.min(lo + 8192) {
                 // multiples of a whole beat are the beat/bar lines' own
-                if (j * quantize::BEATS_PER_WHOLE as u64) % n.max(1) as u64 == 0 {
+                if (j * quantize::BEATS_PER_WHOLE as u64).is_multiple_of(n.max(1) as u64) {
                     continue;
                 }
                 let sx = x0 + (j as f64 * unit_beats * beat_px) as f32;
