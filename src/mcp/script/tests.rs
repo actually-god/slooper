@@ -517,8 +517,8 @@ fn v417_script_loop_caps_refused_at_validation_exit_2() {
         (nest(5), "nest at most 4", 6),
         // 4096 x 3 body steps = 12 288 > 10 000 expanded steps (caught BEFORE cloning).
         (format!("{hdr}{{\"for\":\"i\",\"range\":[0,4096]}}\n{body}{body}{body}{{\"end\":true}}\n"), "exceeds 10000 steps", 2),
-        // nested: each loop is within 4096 but the product explodes.
-        (format!("{hdr}{{\"for\":\"a\",\"range\":[0,4096]}}\n{{\"for\":\"b\",\"range\":[0,4096]}}\n{body}{{\"end\":true}}\n{{\"end\":true}}\n"), "exceeds 10000 steps", 3),
+        // nested: each loop is within 4096 but the product explodes (reported on the OUTER for).
+        (format!("{hdr}{{\"for\":\"a\",\"range\":[0,4096]}}\n{{\"for\":\"b\",\"range\":[0,4096]}}\n{body}{{\"end\":true}}\n{{\"end\":true}}\n"), "exceeds 10000 steps", 2),
         (format!("{hdr}{body}{{\"end\":true}}\n"), "without a matching `for`", 3),
         (format!("{hdr}{{\"for\":\"i\",\"range\":[0,2]}}\n{body}"), "never closed", 2),
         (format!("{hdr}{{\"for\":\"i\",\"range\":[2,0]}}\n{body}{{\"end\":true}}\n"), "start <= end", 2),
@@ -582,7 +582,7 @@ fn v417_script_poll_write_tool_refused_at_validation() {
 "##;
     let r = go(&mut app, text, &no_vars(), Mode::Write);
     assert_eq!(r.exit, ExitCode::Invalid);
-    let e = r.error.unwrap();
+    let e = r.error.clone().unwrap();
     assert_eq!(e.line, 3);
     assert!(e.message.contains("only accepts READ tools"), "{}", e.message);
     assert!(r.calls().is_empty(), "validation failed before the first call (the earlier write never ran)");
