@@ -1,0 +1,192 @@
+# Scripting slooper
+
+A `.slscript` file is a list of steps. Each step calls one of the same
+tools the MCP server exposes (see [MCP.md](MCP.md) for the full tool
+reference). slooper runs the steps in order against the live app, stops at
+the first failure, and exits with a code that says why.
+
+Scripts are data, not code. There are no loops over arbitrary expressions,
+no functions, no clock or random numbers, and no file or network access from
+inside a script. The same script on the same project makes the same calls in
+the same order.
+
+The runner is `slooper --run-script`. It works on Linux and Windows the same
+way. On Windows it attaches to the console you launched it from, so run it
+from `cmd` or PowerShell, not from a double-click.
+
+## Quick start
+
+Enable MCP in slooper first ([MCP.md](MCP.md#enable-it)), then save this as
+`hello.slscript`:
+
+```slscript
+{"slscript":1,"mode":"write","name":"hello"}
+# Set track 0 to 0 dB and centre the pan, then check the level.
+{"call":"mixer.set","args":{"track":0,"control":"vol","value":115}}
+{"call":"mixer.set","args":{"track":0,"control":"pan","value":64}}
+{"call":"mixer.get","args":{"track":0},"expect":[{"path":"vol","eq":115}]}
+```
+
+Check it without touching the project, then run it:
+
+```sh
+slooper --run-script hello.slscript --dry-run
+slooper --run-script hello.slscript
+echo "exit $?"
+```
+
+`--dry-run` prints the plan and exits 0 if the script is valid. It needs no
+running instance. Add `--live` to also check the script against the running
+app's own tool list.
+
+## Format
+
+- UTF-8, one JSON object per line. `\n` or `\r\n` line endings both work.
+- Blank lines and lines starting with `#` are ignored. They still count for
+  line numbers in error messages.
+- The first non-comment line is the header. `mode` is required and is
+  `read`, `write` or `destructive`. It is the highest kind of tool the
+  script may call. `vars` declares defaults you can override with `--var`.
+
+| Step | Shape | What it does |
+| --- | --- | --- |
+| call | `{"call":"tool","args":{…},"as":"name","expect":[…]}` | One tool call. `as` keeps the result under `$name`. `expect` checks it. |
+| poll | `{"poll":"tool","args":{…},"until":[…],"every_ms":250,"max":240}` | Repeats a **read** tool until `until` holds. Fails if `max` is reached. |
+| set | `{"set":"n","value":"$name.path"}` | Stores a value in a variable. |
+| assert | `{"assert":[{"ref":"$name.path","eq":3}]}` | Checks a captured value without a call. |
+| for | `{"for":"i","range":[0,16]}` … `{"end":true}` | Runs the lines in between once per value. `range` is `[start, end)`. `in` takes a list. |
+| note | `{"note":"text"}` | A comment that shows in the stderr trace only. |
+
+Conditions in `expect`, `until` and `assert` use `path` or `ref` and one of
+`eq ne gt gte lt lte exists`.
+
+Variables: a JSON string that is exactly `"$name"` or `"$name.path"` is
+replaced by the typed value, so numbers stay numbers. `"${name}"` inside a
+longer string inserts the value as text. `"$$"` is a literal `$`.
+
+## Modes
+
+A tool's kind decides which mode it needs. A `read` script can only call
+read tools. A `write` script can also change state. A `destructive` script
+can also remove things, such as `clips.delete` or `project.load`. A script
+that calls a tool above its declared mode is refused before anything runs.
+
+The CLI can lower the cap further with `--max-mode read|write|destructive`.
+
+Scripts cannot change the MCP settings themselves. `settings.set` on
+`mcp_enabled`, `mcp_port` or `mcp_read_only` is refused.
+
+## Command reference
+
+```sh
+slooper --run-script <file|->      # `-` reads the script from stdin
+    [--dry-run [--live]]           # plan only; --live also checks the running app
+    [--var name=value]...          # override a header var (value is JSON if it parses)
+    [--max-mode read|write|destructive]
+    [--log full|calls|none]        # what goes to stdout (default full)
+    [--out <file>]                 # also write the log to <file>, and the exit code to <file>.exit
+    [--endpoint <file>]            # use this endpoint file instead of the default one
+```
+
+Output is one JSON line per step, then a final line:
+
+```json
+{"done":true,"exit":0,"steps":3}
+```
+
+`--log calls` keeps only the ordered call stream, with no results. Use it when
+you want to compare two runs. `--log none` prints only the final line.
+
+On Windows, `--out` is the reliable way to get the exit code into a script:
+read `<file>.exit` after the run.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Every step ran and passed. |
+| 1 | A call failed (the tool reported an error). |
+| 2 | The script or the arguments are invalid. Nothing was run. |
+| 3 | No running slooper with MCP on. |
+| 4 | The app's read-only setting refused a write. |
+| 5 | The app did not answer in time. The command may still run, so check the project before you retry. |
+| 6 | An `expect`, `assert` or `poll` condition was not met. |
+
+On any non-zero exit, the stderr line gives the script line, for example
+`error: hello.slscript:4: …`.
+
+## Determinism
+
+- The same script with the same `--var`s on the same project gives
+  byte-identical output with `--log full`.
+- Steps run one at a time, in file order. Loops run in index order.
+- Validation runs before the first call. A typo in line 40 changes nothing.
+- A `poll` is one step in the log, however many times it checked. How many
+  attempts it used goes to stderr only, so timing never changes the log.
+- Some reads change with time: `backend.stats` counters and `export.status`
+  progress. A script that compares them will see different values from run to
+  run. Compare call streams with `--log calls` instead.
+
+## Errors
+
+- A failed call stops the script with exit 1. Use `"optional":true` on a call
+  to keep going past that one failure.
+- A `expect` mismatch stops with exit 6.
+- Some calls return immediately but finish later (for example
+  `export.render`). Follow them with a `poll` on the matching status tool.
+- Exit 5 means the app is busy or did not reply in time. The command may
+  still run. Look at the project before you run the script again.
+
+## Recipes
+
+### 1. Batch-mute tracks
+
+Mute tracks 2 through 5. A `for` loop keeps the list in one place.
+
+```slscript
+{"slscript":1,"mode":"write","name":"batch-mute"}
+{"for":"t","in":[2,3,4,5]}
+{"call":"mixer.set","args":{"track":"$t","control":"mute","value":true}}
+{"end":true}
+{"call":"mixer.get","args":{"track":2},"expect":[{"path":"mute","eq":true}]}
+```
+
+### 2. Set the grid tempo for a section
+
+slooper's tempo is one grid tempo for the whole project. `transport.set`
+changes it. Per-section tempo is not available through MCP yet, so this
+recipe changes the single grid tempo.
+
+```slscript
+{"slscript":1,"mode":"write","name":"set-tempo","vars":{"bpm":120}}
+{"call":"transport.set","args":{"bpm":"$bpm"},"expect":[{"path":"transport.bpm","eq":120}]}
+```
+
+Run it with a different tempo:
+
+```sh
+slooper --run-script set-tempo.slscript --var bpm=96
+```
+
+### 3. Render stems
+
+Render every track that has clips to its own file. `export.render` returns at
+once, so a `poll` waits for the job to finish.
+
+```slscript
+{"slscript":1,"mode":"write","name":"render-stems","vars":{"dir":"/tmp/stems"}}
+{"call":"export.render","args":{"scope":"tracks","format":"wav","path":"$dir","overwrite":true},"as":"r"}
+{"poll":"export.status","args":{},"until":[{"path":"state","eq":"done"}],"every_ms":500,"max":240,"as":"st"}
+{"assert":[{"ref":"$st.ok","eq":true}]}
+```
+
+On Windows, pass a Windows path for `dir`, for example
+`--var dir=C:\\stems` in `cmd`. Quote it so the shell keeps the backslashes.
+
+## Writing scripts with an agent
+
+An agent can write `.slscript` text and pipe it in with `-`. Ask it to
+follow the format above, then run `--dry-run` before a real run. The exit
+code and the stdout log are the contract to check.
+
+Design and open questions: [SCRIPTING-DESIGN.md](SCRIPTING-DESIGN.md).
