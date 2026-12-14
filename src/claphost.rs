@@ -326,6 +326,83 @@ mod ffi {
         pub data: [u8; 3],
     }
 
+    /// v520 (card t_d2de8ad2): `clap_event_transport` (CLAP_EVENT_TRANSPORT
+    /// = 9; byte-exact vs vendor/clap-headers events.h — pinned by
+    /// `v520_clap_transport_event_layout`). Handed to the plugin as
+    /// `clap_process.transport`.
+    #[repr(C)]
+    pub struct ClapEventTransport {
+        pub header: ClapEventHeader,
+        pub flags: u32,
+        pub song_pos_beats: i64,
+        pub song_pos_seconds: i64,
+        pub tempo: f64,
+        pub tempo_inc: f64,
+        pub loop_start_beats: i64,
+        pub loop_end_beats: i64,
+        pub loop_start_seconds: i64,
+        pub loop_end_seconds: i64,
+        pub bar_start: i64,
+        pub bar_number: i32,
+        pub tsig_num: u16,
+        pub tsig_denom: u16,
+    }
+
+    pub const CLAP_EVENT_TRANSPORT: u16 = 9;
+    pub const CLAP_TRANSPORT_HAS_TEMPO: u32 = 1 << 0;
+    pub const CLAP_TRANSPORT_HAS_BEATS_TIMELINE: u32 = 1 << 1;
+    pub const CLAP_TRANSPORT_HAS_SECONDS_TIMELINE: u32 = 1 << 2;
+    pub const CLAP_TRANSPORT_HAS_TIME_SIGNATURE: u32 = 1 << 3;
+    pub const CLAP_TRANSPORT_IS_PLAYING: u32 = 1 << 4;
+    /// `CLAP_BEATTIME_FACTOR` / `CLAP_SECTIME_FACTOR` (1 << 31 fixed point).
+    pub const CLAP_TIME_FACTOR: f64 = (1u64 << 31) as f64;
+
+    impl ClapEventTransport {
+        pub const fn zeroed() -> Self {
+            ClapEventTransport {
+                header: ClapEventHeader {
+                    size: std::mem::size_of::<ClapEventTransport>() as u32,
+                    time: 0,
+                    space_id: 0,
+                    type_: CLAP_EVENT_TRANSPORT,
+                    flags: 0,
+                },
+                flags: 0,
+                song_pos_beats: 0,
+                song_pos_seconds: 0,
+                tempo: 0.0,
+                tempo_inc: 0.0,
+                loop_start_beats: 0,
+                loop_end_beats: 0,
+                loop_start_seconds: 0,
+                loop_end_seconds: 0,
+                bar_start: 0,
+                bar_number: 0,
+                tsig_num: 0,
+                tsig_denom: 0,
+            }
+        }
+    }
+
+    /// Pure `HostTransport` -> `clap_event_transport` mapping.
+    pub fn transport_event(t: &crate::vsthost::HostTransport) -> ClapEventTransport {
+        let mut e = ClapEventTransport::zeroed();
+        e.flags = CLAP_TRANSPORT_HAS_TEMPO
+            | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+            | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE
+            | CLAP_TRANSPORT_HAS_TIME_SIGNATURE
+            | if t.playing { CLAP_TRANSPORT_IS_PLAYING } else { 0 };
+        e.song_pos_beats = (t.pos_q * CLAP_TIME_FACTOR).round() as i64;
+        e.song_pos_seconds =
+            ((t.pos_samples.max(0) as f64 / t.sample_rate) * CLAP_TIME_FACTOR).round() as i64;
+        e.tempo = t.bpm;
+        e.bar_start = (t.bar_start_q * CLAP_TIME_FACTOR).round() as i64;
+        e.bar_number = t.bar_number;
+        e.tsig_num = t.num.min(u16::MAX as u32) as u16;
+        e.tsig_denom = t.den as u16;
+        e
+    }
+
     /// Host -> plugin event list (the host implements size/get).
     #[repr(C)]
     pub struct ClapInputEvents {
@@ -1841,6 +1918,14 @@ struct RtState {
     deliver: Vec<QueuedMidi>,
     abs_fed: i64,
     abs_processed: i64,
+    /// v520: engine transport pushed for the current call (None until the
+    /// engine first pushes one — `clap_process.transport` stays NULL, as
+    /// before) and the stable event storage the plugin reads it from.
+    tp: Option<crate::vsthost::HostTransport>,
+    /// v520: length of the call in flight (`abs_fed - call_n` = the call's
+    /// first input sample on the absolute clock).
+    call_n: i64,
+    transport_ev: ffi::ClapEventTransport,
     /// Param mirror: last delivered normalized values + param generation.
     last_vals: Vec<f32>,
     last_pg: u64,
@@ -2308,10 +2393,21 @@ impl ClapStageEntry {
         } else {
             1
         };
+        // v520: this block's host transport (the call's pushed snapshot
+        // advanced to the block start — the side-chain alignment law).
+        // Unpushed = NULL, the historic "host has no transport" answer.
+        let transport: *const std::ffi::c_void = match s.tp {
+            Some(base) => {
+                let rel = s.abs_processed - (s.abs_fed - s.call_n);
+                s.transport_ev = ffi::transport_event(&base.at_rel(rel));
+                &s.transport_ev as *const ffi::ClapEventTransport as *const std::ffi::c_void
+            }
+            None => std::ptr::null(),
+        };
         let mut proc = ffi::ClapProcess {
             steady_time: s.abs_processed,
             frames_count: frames,
-            transport: std::ptr::null(),
+            transport,
             audio_inputs: if ninputs > 0 { in_arr.as_ptr() } else { std::ptr::null() },
             audio_outputs: &mut s.out_buf,
             audio_inputs_count: ninputs,
@@ -2726,6 +2822,15 @@ impl StageEntry for ClapStageEntry {
     fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         self.process_sc(input, sc, output)
     }
+    fn set_transport(&self, t: &crate::vsthost::HostTransport) {
+        if !t.valid() {
+            return;
+        }
+        // SAFETY: audio-thread-only access to `state` (same contract as
+        // `process`).
+        let s = unsafe { &mut *self.state.get() };
+        s.tp = Some(*t);
+    }
     fn process_with_midi(&self, input: &[f32], output: &mut [f32], events: &[(usize, [u8; 3])]) {
         ClapStageEntry::process_with_midi(self, input, output, events)
     }
@@ -2746,6 +2851,7 @@ impl ClapStageEntry {
         let dropped = s.in_ring.push_slice(&input[..n]);
         s.echo.push_slice(&input[..n]);
         s.abs_fed += n as i64;
+        s.call_n = n as i64;
         if dropped > 0 {
             s.echo.drop_front(dropped);
         }
@@ -3322,6 +3428,9 @@ fn open_inner(
         deliver: Vec::new(),
         abs_fed: 0,
         abs_processed: 0,
+        tp: None,
+        call_n: 0,
+        transport_ev: ffi::ClapEventTransport::zeroed(),
         last_vals: vec![0.0; descs.len()],
         last_pg: u64::MAX, // force first-block sync of every cell
         started: false,
@@ -3963,6 +4072,92 @@ pub(crate) mod tests {
         assert!(worst < 1e-5, "un-fed SC port must leave a pure echo (worst {worst})");
         assert_eq!(e.plug_value(11), Some(0.0), "no non-null SC energy presented");
         assert_eq!(e.plug_value(10), Some(0.0), "sc_sum must stay exactly zero");
+    }
+
+    /// v520 (card t_d2de8ad2): the committed transport-recording CLAP
+    /// (id 20 tempo_milli, 21/22 signature, 23 playing, 24 beats_milli,
+    /// 25 null_blocks, 26 blocks).
+    fn v520_fixture() -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v520")
+            .join(if cfg!(windows) { "v520-tp-win.clap" } else { "v520-tp.clap" });
+        assert!(p.is_file(), "v520 fixture missing: {} (run scripts/porting/v520_build_fixtures.sh)", p.display());
+        p
+    }
+
+    fn v520_tp(playing: bool, bpm: f64, num: u32, den: u32) -> crate::vsthost::HostTransport {
+        crate::vsthost::HostTransport {
+            playing,
+            bpm,
+            num,
+            den,
+            sample_rate: 48_000.0,
+            pos_samples: 0,
+            pos_q: 0.0,
+            bar_start_q: 0.0,
+            bar_number: 0,
+        }
+    }
+
+    /// v520 CLAP: `clap_process.transport` was NULL for every plugin; it
+    /// must now carry the project tempo / signature / playing flag / beat
+    /// position. Negative control: with NO push the plugin sees NULL (the
+    /// historic behavior, and proof the observer counts it).
+    #[test]
+    fn v520_clap_host_tempo_reaches_plugin() {
+        use crate::vsthost::StageEntry;
+        let e = open(&v520_fixture(), Some("com.slooper.fixture-tp"), 48_000, None, None)
+            .expect("v520 transport clap opens");
+        let inp = vec![0.0f32; 1024]; // two VST_BLOCKs
+        let mut outp = vec![0.0f32; 1024];
+        e.process(&inp, &mut outp);
+        assert!(e.plug_value(26).unwrap_or(0.0) >= 2.0, "fixture processed blocks (vacuity guard)");
+        assert!(e.plug_value(25).unwrap_or(0.0) >= 2.0, "unpushed transport = NULL (historic)");
+        assert_eq!(e.plug_value(20), Some(0.0), "no tempo observed before a push");
+        e.set_transport(&v520_tp(true, 90.0, 3, 4));
+        e.process(&inp, &mut outp);
+        assert_eq!(e.plug_value(20), Some(90_000.0), "tempo 90 BPM reached the plugin (not 120)");
+        assert_eq!(e.plug_value(21), Some(3.0), "signature numerator");
+        assert_eq!(e.plug_value(22), Some(4.0), "signature denominator");
+        assert_eq!(e.plug_value(23), Some(1.0), "playing flag");
+        // 2nd internal block = 512 samples in: 512*90/(60*48000) q = 0.016.
+        assert_eq!(e.plug_value(24), Some(16.0), "beat position advanced to the block start");
+        e.set_transport(&v520_tp(false, 137.0, 7, 8));
+        e.process(&inp, &mut outp);
+        assert_eq!(e.plug_value(20), Some(137_000.0), "tempo change reached the plugin");
+        assert_eq!(e.plug_value(21), Some(7.0));
+        assert_eq!(e.plug_value(22), Some(8.0));
+        assert_eq!(e.plug_value(23), Some(0.0), "stopped transport reads not-playing");
+        e.set_transport(&crate::vsthost::HostTransport::idle());
+        e.process(&inp, &mut outp);
+        assert_eq!(e.plug_value(20), Some(137_000.0), "idle placeholder never overwrites a real tempo");
+    }
+
+    /// `clap_event_transport` byte layout vs vendor/clap-headers events.h
+    /// (offsets from the C struct on LP64 / Win64 alike: no long, no
+    /// pointers — all fixed-width fields).
+    #[test]
+    fn v520_clap_transport_event_layout() {
+        use std::mem::{offset_of, size_of};
+        type T = ffi::ClapEventTransport;
+        assert_eq!(size_of::<T>(), 104, "clap_event_transport size");
+        assert_eq!(offset_of!(T, flags), 16);
+        assert_eq!(offset_of!(T, song_pos_beats), 24);
+        assert_eq!(offset_of!(T, song_pos_seconds), 32);
+        assert_eq!(offset_of!(T, tempo), 40);
+        assert_eq!(offset_of!(T, tempo_inc), 48);
+        assert_eq!(offset_of!(T, bar_start), 88);
+        assert_eq!(offset_of!(T, bar_number), 96);
+        assert_eq!(offset_of!(T, tsig_num), 100);
+        assert_eq!(offset_of!(T, tsig_denom), 102);
+        let e = ffi::transport_event(&v520_tp(true, 90.0, 3, 4));
+        assert_eq!(e.header.type_, ffi::CLAP_EVENT_TRANSPORT);
+        assert_eq!(e.header.size as usize, size_of::<T>());
+        assert_eq!(e.tempo, 90.0);
+        assert_ne!(e.flags & ffi::CLAP_TRANSPORT_IS_PLAYING, 0);
+        assert_ne!(e.flags & ffi::CLAP_TRANSPORT_HAS_TEMPO, 0);
+        let st = ffi::transport_event(&v520_tp(false, 90.0, 3, 4));
+        assert_eq!(st.flags & ffi::CLAP_TRANSPORT_IS_PLAYING, 0);
     }
 
     /// v435 (card t_6aad5b7c): `has_sc_bus` is true for the non-main-port
