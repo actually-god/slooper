@@ -1104,5 +1104,5 @@ pub fn run(
     report
 }
 
-#[cfg(test)]
-mod tests;
+// Pins live in `src/mcp/script/tests.rs`, declared from `ui.rs` (they seed
+// private App fields): `v405_script_pins`.

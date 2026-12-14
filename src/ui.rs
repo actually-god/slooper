@@ -84,6 +84,10 @@ pub(crate) mod igraph_view;
 /// rides the grid's own private mutation seams (delete_clips /
 /// split_clips_at / apply_clip_edge / arr.move_clip*).
 pub(crate) mod mcp_clips;
+// v405: the `.slscript` runner pins seed private App fields, so they live under ui.
+#[cfg(test)]
+#[path = "../mcp/script/tests.rs"]
+mod v405_script_pins;
 
 /// v293/MCP-09: `export.render` / `export.status` (card t_48c356ad, slice 4a)
 /// — drives the EXPORT window's own bools + `do_export`, async job state.
