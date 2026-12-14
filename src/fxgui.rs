@@ -422,7 +422,9 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
         }
         // v29/v53 contract: fixed-width slider, kit tooltip, raw click
         // gestures instead of the drag-killing same-id click union.
-        let r = ui.add_sized(Vec2::new(150.0, 0.0), sl.text(spec.label));
+        let r = crate::ui::App::skin_scope_readout(ui, "knob", |ui| {
+            ui.add_sized(Vec2::new(150.0, 0.0), sl.text(spec.label))
+        });
         probe_record(spec.label, r.rect);
         let tip = if spec.gestures {
             kit_tip(spec.label, *v, spec.v_min, spec.v_max, spec.unit)
@@ -469,6 +471,9 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
         let secondary = r.secondary_clicked() || rmb;
         let dbl = r.double_clicked() || dbl;
         let readout = readout_of(*v);
+        // v396 (ANALOG-S5): the ONE knob seam (paint-only, after every
+        // response/gesture above has been read).
+        knob_seam(ui, r.rect, slider_norm(*v, spec.v_min, spec.v_max, spec.log_scale), &r);
         ui.label(RichText::new(readout.clone()).monospace().small());
         ParamRowOut {
             secondary,
@@ -476,6 +481,72 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
             readout,
             r,
         }
+    }
+}
+
+/// v396 (ANALOG-S5, law 6): THE knob seam — the one place a `knob` skin
+/// is bound for every parameter row (hosted `params_body`, the stock auto
+/// grid, `fxauto-row`: all render through [`param_row`]) AND the script
+/// `tr_slider` widget. Paint-only: the base widget keeps its hit-test,
+/// range, hover text, gestures and echo. `row` is the widget Response rect
+/// (slider + value box + label); the slider's OWN rect is its start,
+/// `slider_width x thickness` (exactly egui's `allocate_slider_space`). The
+/// knob skin paints a SQUARE zone (`$rect.w/.h` = the zone, `thickness x
+/// thickness`) at the left end of that rect — no layout change. When the
+/// skin `replace`s, the slider handle is transparent (the
+/// `skin_scope_readout` scope) and the 3 px value track runs from the zone
+/// to the slider's right end in the theme's ring/accent tokens, the fill
+/// riding the TRUE handle position (the drag mapping is unchanged). No skin
+/// = an early return: nothing runs, built-in is byte-identical.
+fn knob_seam(ui: &Ui, row: Rect, norm: f32, resp: &egui::Response) -> bool {
+    if crate::theme::active_skins().is_none() {
+        return false;
+    }
+    let thick = ui
+        .text_style_height(&egui::TextStyle::Body)
+        .max(ui.spacing().interact_size.y);
+    let sl = Rect::from_min_size(
+        row.min,
+        Vec2::new(ui.spacing().slider_width.min(row.width()), thick.min(row.height())),
+    );
+    let side = sl.height().min(sl.width());
+    if side < 4.0 {
+        return false;
+    }
+    let zone = Rect::from_min_size(sl.min, Vec2::splat(side));
+    let norm = if norm.is_finite() { norm.clamp(0.0, 1.0) } else { 0.0 };
+    let vars = crate::theme::overlay::SeamVars { norm, ..Default::default() }.with_response(resp);
+    let painted = crate::ui::App::skin_seam_in(ui, "knob", zone, false, vars);
+    if painted && crate::theme::active_skins().is_some_and(|d| d.replaces("knob")) {
+        let pal = crate::kit::active_palette();
+        let left = zone.max.x;
+        if sl.max.x > left + 2.0 {
+            let y = sl.center().y;
+            let p = ui.painter();
+            let track = Rect::from_min_max(Pos2::new(left, y - 1.5), Pos2::new(sl.max.x, y + 1.5));
+            p.rect_filled(track, 1.5, pal.knob_ring);
+            let hr = sl.height() / 2.5;
+            let x = sl.min.x + hr + norm * (sl.width() - 2.0 * hr).max(0.0);
+            if x > left + 0.5 {
+                let x = x.min(sl.max.x);
+                p.rect_filled(Rect::from_min_max(track.min, Pos2::new(x, track.max.y)), 1.5, pal.accent);
+            }
+        }
+    }
+    painted
+}
+
+/// v396: normalized 0..=1 position of `v` on a slider (log or linear — the
+/// SAME mapping the egui `Slider` uses for the handle).
+fn slider_norm(v: f32, min: f32, max: f32, log: bool) -> f32 {
+    if !(max > min) {
+        return 0.0;
+    }
+    let v = v.clamp(min, max);
+    if log && min > 0.0 {
+        ((v / min).ln() / (max / min).ln()).clamp(0.0, 1.0)
+    } else {
+        ((v - min) / (max - min)).clamp(0.0, 1.0)
     }
 }
 
@@ -698,7 +769,7 @@ extern "C" fn tr_slider(
     // mapping drag to value ("sliders fixed in place"). Click gestures
     // come from raw input under the hover guard instead; the slider
     // never senses clicks, so neither gesture can double-fire.
-    let r = br.ui.put(rect, sl);
+    let r = crate::ui::App::skin_scope_readout(br.ui, "knob", |ui| ui.put(rect, sl));
     let (rmb, dbl) = if r.hovered() {
         br.ui.input(|i| {
             (
@@ -730,6 +801,9 @@ extern "C" fn tr_slider(
     let hovered = r.hovered();
     let unit = br.param_by_label(&label).map_or(0, |k| br.params[k].unit);
     probe_record(&label, r.rect);
+    // v396 (ANALOG-S5): the shared knob seam (one renderer for param rows
+    // and script sliders) — paint-only, after the gestures.
+    knob_seam(br.ui, r.rect, slider_norm(v, min, max, curve <= 0.0 && min > 0.0), &r);
     let _ = r.on_hover_text(kit_tip(&label, v, min, max, unit));
     if hovered {
         br.ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
