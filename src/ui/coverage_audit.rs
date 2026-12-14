@@ -919,6 +919,7 @@ const EXEMPTIONS: &[Ex] = &[
     // deletes the row in the same PR (the pin goes RED on a stale row).
     Ex { kind: "fn", site: "ui.rs\thistory_apply\thistory_apply", n: 1, why: "skip:internal-flag — v377 (card t_ab112cd0) snapshot-restore helper; its only callers undo_project/redo_project echo (\"undo · N step(s) left\" / \"nothing to undo\")" },
     Ex { kind: "fn", site: "ui.rs\ttoggle_palette\ttoggle_palette", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*; v210 palette seam extraction from the Ctrl+K branch)" },
+    Ex { kind: "blk", site: "ui.rs\ttempo_markers\tapp.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());", n: 1, why: "skip:window-open — v424 (card t_8009db5f): seeds + opens the ruler marker's editor popover; the popover is the feedback (its edits echo through set_tempo_section)" },
     Ex { kind: "blk", site: "ui.rs\tauto_inner\tself.auto_pick_open = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tdocked_head\tapp.side_dirty = true;", n: 1, why: "skip:internal-flag — repaint/pending-save plumbing, not user-visible state" },
     // v337 (card t_5c1e5f9c): the dock-geometry-history WRITE is
