@@ -526,7 +526,7 @@ src/ui.rs @@ pat.samples_to_ticks(at.saturating_sub(start), self.sample_rate.max
 src/ui.rs @@ let base = pat.ticks_to_samples(from_tick, sr); @@ C11 MIDI audition/preview render (≈L16255)
 src/ui.rs @@ let sec_per_beat = 60.0 / roll.pat.bpm.max(20) as f64; @@ C12 piano-roll time axis (≈L16811)
 src/ui.rs @@ * (roll.pat.bpm.max(20) as f64 / 60.0) @@ C13 roll playhead -> tick (x2) (≈L16931)
-src/ui.rs @@ roll.pat.bpm = self.bpm().clamp(20, 999) as u16; @@ C14 roll mirrors project tempo every frame (≈L16806)
+src/ui.rs @@ None => self.bpm().clamp(20, 999) as u16, @@ C14 roll mirrors project tempo every frame; v443: the start-section bpm under a multi-section map (≈L17350)
 src/audio/mod.rs @@ metro_bpm: AtomicU32, @@ D1 engine tempo atomic (section-0 mirror) (≈L1428)
 src/audio/mod.rs @@ Ok(Cmd::SetMetro { on, bpm, sub, num }) => { @@ D2 SetMetro command (≈L3909)
 src/audio/mod.rs @@ let metro_grid = crate::tempo::metro::MetroGrid::new( @@ D3 RT click grid = `tempo::metro::MetroGrid` (v422, per-section spacing) (≈L7948)
