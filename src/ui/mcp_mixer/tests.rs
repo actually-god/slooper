@@ -950,7 +950,6 @@ fn v292_mcp_arm_guards() {
     let src3 = &mut app.rec_src[3];
     src3.audio = false;
     src3.preview = false;
-    src3.loop_rec = false;
     src3.midi = false;
     src3.auto = false;
     let s4 = structured(&mut app, "mixer.set", json!({"track": 3, "control": "arm", "value": true}));
