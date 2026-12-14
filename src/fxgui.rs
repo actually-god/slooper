@@ -12,7 +12,7 @@
 //!   ([`Bridge`]), and call the effect's `draw`. No egui type ever crosses
 //!   the C boundary — only floats, pointers and u32s.
 //!
-//! One editor window at a time (slooper.s per-track effects window and
+//! One editor window at a time (slooper's per-track effects window and
 //! the loop rows both route through it). The editor holds an `Arc<Instance>`
 //! clone for its whole lifetime, so the audio instance (and the dlopen'd
 //! library) cannot die under a live GUI.
@@ -1058,8 +1058,17 @@ const API_FNS: GuiApiV1 = GuiApiV1 {
 /// changes accumulate in `ed.pending` (and ride the live instance
 /// immediately); the caller persists them.
 pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
-    // Live effects GUIs (spectrum meters, animated curves) repaint always.
-    ui.ctx().request_repaint();
+    // Only a custom GUI (spectrum meters, animated curves) animates on its
+    // own; it repaints at the app's active paint tier. The auto slider grid
+    // moves only on input (which wakes the loop itself), so it requests
+    // nothing. An unconditional `request_repaint()` here measured a ZERO
+    // repaint delay every frame for BOTH flavours (pin
+    // `v461_fx_editor_body_repaint_is_capped`).
+    if ed.is_custom() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(
+            crate::ui::PAINT_MS_ACTIVE,
+        ));
+    }
     preset_strip(ui, ed);
     ui.separator();
     if ed.is_custom() {
@@ -1452,6 +1461,77 @@ mod drop_order_tests {
             "the warning comment must survive (it is the only in-code \
              explanation of WHY the order matters)"
         );
+    }
+}
+
+#[cfg(test)]
+mod v461_repaint_tests {
+    use super::*;
+
+    /// `body()` used to call a bare `request_repaint()` every frame (repaint
+    /// delay 0 = uncapped redraw while any effect editor is open, measured
+    /// for BOTH flavours). Now: the auto slider grid requests nothing
+    /// (input wakes the loop itself), a custom GUI asks for the app's
+    /// active paint tier. Sabotage: restore the bare call and both asserts
+    /// go red (delay 0).
+    #[test]
+    fn v461_fx_editor_body_repaint_is_capped() {
+        if !fx::rustc_available() {
+            eprintln!("skipping: rustc not on PATH");
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("effects");
+        for (stem, want_custom) in [("chorus", false), ("autopan", true)] {
+            let dir = std::env::temp_dir().join(format!("v461rp-{}-{stem}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::copy(root.join(format!("{stem}.rs")), dir.join(format!("{stem}.rs"))).unwrap();
+            let mut reg = fx::Registry::open(dir.clone());
+            reg.rescan();
+            let desc = reg.desc(stem).expect("desc").clone();
+            let inst = reg.create_instance(stem, 48_000.0, &[]).expect("instance");
+            let gui = reg.gui(stem);
+            let mut ed = FxEditor::new(0, 0, stem.into(), desc, inst, gui, 48_000.0, dir.clone());
+            assert_eq!(ed.is_custom(), want_custom, "{stem} flavour");
+            let ctx = egui::Context::default();
+            for k in 0..6 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 700.0),
+                    )),
+                    time: Some(k as f64 * 0.5),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(raw, |ui| body(ui, &mut ed));
+                let delay = out
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.repaint_delay)
+                    .expect("root viewport output");
+                if k < 2 {
+                    // frames 0-1 carry egui's own first-layout relayout requests
+                    continue;
+                }
+                if want_custom {
+                    // egui reports the REMAINING wait (<= the requested tier),
+                    // so assert a bounded, non-zero delay, never equality.
+                    assert!(
+                        delay > std::time::Duration::ZERO
+                            && delay <= std::time::Duration::from_millis(crate::ui::PAINT_MS_ACTIVE),
+                        "{stem}: a custom GUI repaints within the active paint tier, not uncapped (delay {delay:?})"
+                    );
+                } else {
+                    assert!(
+                        delay >= std::time::Duration::from_secs(1),
+                        "{stem}: the auto slider grid must not request repaints (delay {delay:?})"
+                    );
+                }
+            }
+            drop(ed);
+            drop(reg);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 

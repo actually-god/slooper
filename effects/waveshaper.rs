@@ -62,7 +62,7 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     let out = unsafe { *params.add(P_OUT) } as f64;
     let dc = unsafe { *params.add(P_DC) } as f64;
 
-    let mut x = input as f64;
+    let x = input as f64;
     if !x.is_finite() {
         s.dc_x = 0.0;
         s.dc_y = 0.0;
@@ -150,8 +150,8 @@ extern "C" fn gui_draw(
     let fr = unsafe { &*frame };
     let api = unsafe { &*api };
     let c = api.ctx;
-    let gp = |k: u32| unsafe { (api.get_param)(c, k) };
-    let sp = |k: u32, v: f32| unsafe { (api.set_param)(c, k, v) };
+    let gp = |k: u32| (api.get_param)(c, k);
+    let sp = |k: u32, v: f32| (api.set_param)(c, k, v);
 
     let w = fr.width;
     let h = fr.height;
@@ -164,7 +164,7 @@ extern "C" fn gui_draw(
     let py = |y: f32| mid_y - y * plot_h * 0.5;
     let iy = |p: f32| ((mid_y - p) / (plot_h * 0.5)).clamp(-1.0, 1.0);
 
-    unsafe {
+    {
         // canvas + grid
         (api.rect_filled)(c, 8.0, 8.0, w - 16.0, h - 16.0, 0.09, 0.10, 0.13, 1.0);
         for gi in 0..=8 {
@@ -206,7 +206,7 @@ extern "C" fn gui_draw(
             for i in 0..9 {
                 let x = -0.8 + i as f32 * 0.2;
                 let y = gp(i as u32);
-                let d = (((fr.mouse_x - px(x)).powi(2) + (fr.mouse_y - py(y)).powi(2)).sqrt());
+                let d = ((fr.mouse_x - px(x)).powi(2) + (fr.mouse_y - py(y)).powi(2)).sqrt();
                 if d < bd {
                     bd = d;
                     best = i as i32;

@@ -7312,7 +7312,13 @@ impl Proc {
                     return RouteVerdict::Unroutable;
                 };
                 match &slot.kind {
-                    FxKind::Scripted { inst, .. } => inst.set_param(idx, v),
+                    // v500: curve values are normalized 0..1 (the
+                    // `target_range` contract) - map onto the script's
+                    // declared native range (an undeclared idx is ignored by
+                    // `set_param` itself).
+                    FxKind::Scripted { inst, desc } => {
+                        let _ = inst.set_param_norm(desc, idx, v);
+                    }
                     FxKind::Vst(e) => e.set_param_rt(idx, v),
                 }
                 RouteVerdict::Landed
