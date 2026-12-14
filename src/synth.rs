@@ -3940,6 +3940,78 @@ pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 { &DESC }
         );
     }
 
+    // ---- v399 (card t_c0136f03): granular keys follow the EDO tuning ----
+    // The bundled granular maps each held key to a playhead position in
+    // the clip; it used the raw MIDI number, so at non-12 EDO the keys
+    // landed on the wrong pitch slots. Now `slooper_vnote(note)`.
+
+    /// Granular render of ONE held key at the live tuning: ramp asset
+    /// (value = position in the clip, so the cloud's level IS the
+    /// playhead), scan 0 / spray 0 / scatter 0 so nothing but the key
+    /// moves the read position. FRESH instance => same RNG stream.
+    fn v399_render(reg: &Registry, note: u8) -> Vec<f32> {
+        let ramp: Arc<[f32]> = (0..120_000).map(|i| 0.05 + 0.9 * i as f32 / 120_000.0).collect();
+        set_host_assets(Arc::new(vec![ramp]), 48_000);
+        // asset, gain, grain ms, density, spray, pitch, scatter, scan, shape
+        let params = [0.0, 0.8, 40.0, 30.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let inst = reg.create_instance("granular", 48_000.0, &params).expect("granular instance");
+        let mut ev: Vec<(u64, u8, u8, u8, u8)> =
+            vec![(0u64, 3u8, 0u8, note, 110u8), (47_000, 0, 0, note, 0)];
+        let mut out = vec![0f32; 48_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
+        out
+    }
+
+    #[test]
+    fn v399_granular_playhead_follows_edo_tuning() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let n79_12 = v399_render(&reg, 79);
+        let n72_12 = v399_render(&reg, 72);
+        crate::tune::set(19, 60);
+        // 19-EDO, root C4: 19 steps = one octave = +12 st over the root,
+        // so key 79 sits on 12-EDO slot 72.
+        let n79_19 = v399_render(&reg, 79);
+        crate::tune::set(back.0, back.1);
+        let pw = |x: &[f32]| v134_power(x, 14_400, 48_000);
+        let (p72, p79, p79e) = (pw(&n72_12), pw(&n79_12), pw(&n79_19));
+        eprintln!("v399 granular power: 12edo@72 {p72:.6} 12edo@79 {p79:.6} 19edo@79 {p79e:.6}");
+        assert!(p72 > 1e-4 && p79 > 1e-4, "ramp control renders must sound");
+        // negative control: the ramp makes the two 12-EDO playheads differ.
+        assert!(
+            (p79 / p72 - 1.0).abs() > 0.05,
+            "control: keys 72 and 79 must sit at distinguishable clip positions"
+        );
+        let dmax = n79_19
+            .iter()
+            .zip(&n72_12)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            dmax < 1e-4,
+            "19-EDO key 79 must read the clip where 12-EDO key 72 does (max diff {dmax})"
+        );
+        assert!(
+            (p79e / p79 - 1.0).abs() > 0.05,
+            "19-EDO key 79 must NOT read the raw-note position (p {p79e} vs raw {p79})"
+        );
+    }
+
+    #[test]
+    fn v399_granular_header_states_edo_behavior() {
+        let src = include_str!("../synths/granular.rs");
+        assert!(src.contains("EDO (v399)"), "header lost the EDO behavior paragraph");
+        assert!(
+            src.lines()
+                .any(|l| !l.trim_start().starts_with("//") && l.contains("slooper_vnote(v.note)")),
+            "the playhead map must call slooper_vnote on an active line"
+        );
+    }
+
     // v164 (card t_0c73850c): the script-facing host callback answers at
     // the LIVE tuning, and the default tuning is bit-exact pre-v164 math.
     #[test]
