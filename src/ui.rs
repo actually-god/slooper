@@ -39296,6 +39296,10 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
         }
         sc_track_row(ui, app, t, s, &format!("Track {}", s + 1), 86.0);
     }
+    // v436 (ruling 2026-12-14, one SC surface): per-effect key scopes live
+    // here too — one `sc_slot_row` group per sidechain-capable slot, the
+    // same rows the cable chooser paints (law 6).
+    sc_effect_scopes(ui, app, t);
     if m != 0 {
         ui.separator();
         ui.horizontal(|ui| {
@@ -39322,6 +39326,50 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
     }
 }
 
+
+/// v436: the per-effect scope of the strip SC popup — for every
+/// sidechain-capable slot of track `t`, a header plus one `sc_slot_row` per
+/// source track (toggle / Shift-run language of the chain-row popup).
+fn sc_effect_scopes(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    let slots: Vec<(usize, String)> = app
+        .fx_rows
+        .get(t)
+        .map(|rows| {
+            rows.iter()
+                .enumerate()
+                .filter(|(_, r)| fx_row_sc_capable(app, r))
+                .map(|(k, _)| (k, app.fx_slot_name(t, k)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (k, name) in slots {
+        ui.separator();
+        ui.label(
+            RichText::new(format!("effect {} \u{b7} {name} \u{b7} keys (empty = track row)", k + 1))
+                .weak()
+                .small(),
+        );
+        for s in 0..app.n_tracks.min(MAX_LOOPS) {
+            if s != t {
+                sc_slot_row(ui, app, t, k, s, &format!("Track {}", s + 1));
+            }
+        }
+        // v441: the reset moved here with the retired chain-row popup.
+        let picked = app.fx_rows.get(t).and_then(|v| v.get(k)).and_then(chain_row_sc_pick).unwrap_or(0);
+        if picked != 0
+            && ui
+                .small_button("track row")
+                .on_hover_text(format!(
+                    "stop listening on its own \u{b7} \"{name}\" follows track {}'s sidechain row again",
+                    t + 1
+                ))
+                .clicked()
+        {
+            app.sc_slot_reset(t, k);
+            ui.close(); // v47 self-close
+        }
+    }
+}
 
 /// v387 (card t_b470fb82, law 6): the ONE track-level key row (receiver
 /// `t` listens to source `s`) — shared by the SC popup (`sc_items`) and the
@@ -39440,49 +39488,9 @@ fn sc_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
 // v218 (MIX-DENSE): `sc_compact` RETIRED — the SC row is unconditional
 // on every strip (route_compact precedent, same law).
 
-/// v204 (MIX-SC-2): contents of a per-instance (chain-slot) SC popup —
-/// what THIS effect listens to. Empty = the track's sidechain row (the
-/// v189 legacy default, bit-exact); any pick flips the slot to its OWN
-/// EXCLUSIVE list (docs/SIDECHAIN.md § per-consumer) — the header and the
-/// footer reset state that law in words.
-fn sc_slot_items(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize) {
-    let Some(cur) = app.fx_rows.get(t).and_then(|v| v.get(k)).and_then(chain_row_sc_pick) else {
-        return;
-    };
-    let name = app.fx_slot_name(t, k);
-    ui.label(
-        RichText::new(format!(
-            "sidechain keys for \"{name}\" \u{b7} empty = track {}'s key row \u{b7} a pick makes this effect listen to these tracks ALONE",
-            t + 1
-        ))
-        .weak()
-        .small(),
-    );
-    for s in 0..app.n_tracks.min(MAX_LOOPS) {
-        if s == t {
-            continue; // a track cannot key itself
-        }
-        sc_slot_row(ui, app, t, k, s, &format!("Track {}", s + 1));
-    }
-    if cur != 0 {
-        ui.separator();
-        if ui
-            .small_button("track row")
-            .on_hover_text(format!(
-                "stop listening on its own \u{b7} \"{name}\" follows track {}'s sidechain row again",
-                t + 1
-            ))
-            .clicked()
-        {
-            app.sc_slot_reset(t, k);
-            ui.close(); // v47 self-close (see the `none` button)
-        }
-    }
-}
-
 /// v387 (card t_b470fb82, law 6): the ONE per-effect key row (slot `k` of
-/// track `t` listens to source track `s`) — shared by the per-slot SC
-/// popup (`sc_slot_items`) and the cable-drag chooser. Returns true when a
+/// track `t` listens to source track `s`) — shared by the strip SC
+/// popup's per-effect scope and the cable-drag chooser. Returns true when a
 /// click was applied.
 fn sc_slot_row(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize, s: usize, label: &str) -> bool {
     if t >= MAX_LOOPS || s >= MAX_LOOPS || s == t {
@@ -39513,13 +39521,6 @@ fn sc_slot_row(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize, s: usize, l
         return true;
     }
     false
-}
-
-/// v204: the per-slot popup wrapper (same close behavior as `sc_popup`).
-fn sc_slot_popup(resp: &egui::Response, app: &mut App, t: usize, k: usize) {
-    egui::Popup::menu(resp)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| sc_slot_items(ui, app, t, k));
 }
 
 fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
@@ -45071,50 +45072,9 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                     if mb.clicked() {
                         act = Some((4, k));
                     }
-                    // v204 (MIX-SC-2): per-instance sidechain listen picker
-                    // — what THIS effect listens to (docs/MIXER-ROUTING.md
-                    // § 10: the picker lives on the effect instance rows).
-                    // Only slots that can HEAR a key get it: scripted slots
-                    // with the ABI-v2 sidechain flag (plugin slots are
-                    // future work — a live-looking control on a deaf slot
-                    // would be dishonest, v80 honesty doctrine).
-                    // v272 (D5): the master chain reads NO sidechain —
-                    // its slots hear silence, so the picker never shows
-                    // (v80 honesty doctrine: no live-looking control on
-                    // a deaf slot).
-                    let sc_cap = loop_i != FX_MASTER && loaded && fx_row_sc_capable(app, row);
-                    if sc_cap {
-                        let cur = chain_row_sc_pick(row).unwrap_or(0);
-                        let lbl = if cur == 0 {
-                            "SC".to_string()
-                        } else {
-                            format!("SC{}", cur.count_ones())
-                        };
-                        let sb = ui
-                            .add(
-                                egui::Button::new({
-                                    let txt = RichText::new(lbl).small();
-                                    if cur != 0 {
-                                        txt.color(crate::kit::Kit::of(ui.visuals()).accent)
-                                    } else {
-                                        txt.weak()
-                                    }
-                                })
-                                .min_size(egui::vec2(38.0, 0.0)), // v32 reserved slot (label swap)
-                            )
-                            .on_hover_text(if cur == 0 {
-                                format!(
-                                    "sidechain: listens to track {}'s key row \u{b7} click to pick sources for THIS effect only",
-                                    loop_i + 1
-                                )
-                            } else {
-                                format!(
-                                    "sidechain: listens to {} \u{b7} click to edit (excludes the track's key row)",
-                                    sc_src_text(cur)
-                                )
-                            });
-                        sc_slot_popup(&sb, app, loop_i, k); // every frame (popup law)
-                    }
+                    // v441: the per-effect SC button is RETIRED (docs/SIDECHAIN.md
+                    // Ruling 2026-12-14) — the mixer strip's SC popup is the one
+                    // surface (per-effect scope, v436); data/persistence unchanged.
                     if matches!(
                         row,
                         ChainRow::Vst {
@@ -100301,6 +100261,26 @@ mod tests {
         }
     }
 
+    /// v441: rig for the per-effect pins — track 0 = [Sidechain Compressor
+    /// (capable), Overdrive (deaf)] on the MIXER (the chain-row SC button is
+    /// retired; the strip SC popup's per-effect scope is the one surface).
+    fn v441_strip(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        clear_canvas(&mut app);
+        v335_float_columns(&mut app, [560.0, 60.0, 620.0, 700.0]);
+        app.show_master = false;
+        app.n_tracks = 4;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v80_chain_with(&mut app, &ctx, &["sidechain_comp", "overdrive"]);
+        app.fx_window = None;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        (app, ctx)
+    }
+
     /// Rig: chain window open over the grid (mixer dock closed — the ONLY
     /// "SC" galleys then live in the window), track 0 =
     /// [Sidechain Compressor (SC-capable), Overdrive (deaf v1)], 4 tracks.
@@ -100329,12 +100309,8 @@ mod tests {
     /// non-capable row wears no button (a deaf slot gets no control).
     #[test]
     fn v204_sc_slot_pick_badge_decoupled() {
-        let (mut app, ctx) = v204_chain("v204slot");
-        let pts = v204_sc_pts(&mut app, &ctx, "SC");
-        assert_eq!(pts.len(), 1, "ONLY the sidechain-capable row carries a button: {pts:?}");
-        click_pt(&mut app, &ctx, pts[0]);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
+        let (mut app, ctx) = v441_strip("v204slot");
+        v204_open_sc(&mut app, &ctx, 0);
         let it = galley_at_last(&mut app, &ctx, "Track 2").expect("popup lists Track 2");
         click_pt(&mut app, &ctx, it.center());
         frame(&mut app, &ctx, vec![]);
@@ -100367,8 +100343,8 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(
-            !v204_sc_pts(&mut app, &ctx, "SC1").is_empty(),
-            "the row badge reflects the actual per-instance source"
+            !v204_sc_pts(&mut app, &ctx, "SC+").is_empty(),
+            "the strip badge reflects the per-instance source (SC+)"
         );
     }
 
@@ -100377,11 +100353,8 @@ mod tests {
     /// bit-exact default feed — both echoed, badge follows the count.
     #[test]
     fn v204_sc_slot_shift_run_and_reset() {
-        let (mut app, ctx) = v204_chain("v204shift");
-        let pts = v204_sc_pts(&mut app, &ctx, "SC");
-        click_pt(&mut app, &ctx, pts[0]);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
+        let (mut app, ctx) = v441_strip("v204shift");
+        v204_open_sc(&mut app, &ctx, 0);
         let it = galley_at_last(&mut app, &ctx, "Track 2").expect("popup open");
         click_pt(&mut app, &ctx, it.center());
         assert_eq!(
@@ -100409,15 +100382,9 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        let b3 = v204_sc_pts(&mut app, &ctx, "SC3");
-        assert!(!b3.is_empty(), "badge follows the run");
-        // The popup is STILL open (CloseOnClickOutside) — a click on the
-        // badge-button would only dismiss it (the v47 close law). Close
-        // with Escape first, then the badge doubles as the button.
-        frame(&mut app, &ctx, vec![key_ev(egui::Key::Escape, Default::default())]);
-        click_pt(&mut app, &ctx, b3[0]);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
+        assert!(!v204_sc_pts(&mut app, &ctx, "SC+").is_empty(), "strip badge follows the pick");
+        // The popup is STILL open (CloseOnClickOutside): the reset row is
+        // in the per-effect scope.
         let r = galley_at_last(&mut app, &ctx, "track row").expect("reset action paints");
         click_pt(&mut app, &ctx, r.center());
         frame(&mut app, &ctx, vec![]);
@@ -100434,29 +100401,26 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(!v204_sc_pts(&mut app, &ctx, "SC").is_empty(), "the button reads plain SC again");
+        assert!(v204_sc_pts(&mut app, &ctx, "SC+").is_empty(), "no per-effect pick left: SC+ gone");
     }
 
     /// AC3: the pick rides the chain row (v189 storage law): it survives
     /// the window cycle AND a Config reload.
     #[test]
     fn v204_sc_slot_pick_persists() {
-        let (mut app, ctx) = v204_chain("v204persist");
-        let pts = v204_sc_pts(&mut app, &ctx, "SC");
-        click_pt(&mut app, &ctx, pts[0]);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
+        let (mut app, ctx) = v441_strip("v204persist");
+        v204_open_sc(&mut app, &ctx, 0);
         let it = galley_at_last(&mut app, &ctx, "Track 3").expect("popup open");
         click_pt(&mut app, &ctx, it.center());
         frame(&mut app, &ctx, vec![]);
-        app.fx_window = None;
-        frame(&mut app, &ctx, vec![]);
         app.fx_window = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        app.fx_window = None;
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         assert!(
-            !v204_sc_pts(&mut app, &ctx, "SC1").is_empty(),
-            "the reopened window still paints the pick"
+            !v204_sc_pts(&mut app, &ctx, "SC+").is_empty(),
+            "the window cycle still paints the pick"
         );
         let cfg = crate::config::Config::load();
         let saved = cfg.track_chain.first().and_then(|c| c.first()).map(|s| match s {
@@ -100506,6 +100470,75 @@ mod tests {
             app.status
         );
         assert_eq!(app.sc_send[1], 0);
+    }
+
+    /// v441: the chain row paints NO `SC` button for any slot (ruling
+    /// 2026-12-14: the strip popup is the one surface) while a saved
+    /// per-effect pick still keys; the retired popup fns stay gone.
+    #[test]
+    fn v441_chain_row_has_no_sc_button() {
+        let (mut app, ctx) = v204_chain("v441neg");
+        assert!(
+            v204_sc_pts(&mut app, &ctx, "SC").is_empty(),
+            "no chain-row SC galley"
+        );
+        app.set_slot_sc_src(0, 0, 1u128 << 1);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(v204_sc_pts(&mut app, &ctx, "SC").is_empty(), "a saved pick adds no button");
+        assert!(v204_sc_pts(&mut app, &ctx, "SC1").is_empty(), "nor a row badge");
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 1u128 << 1, "the pick still keys"),
+            _ => panic!("script row expected"),
+        }
+        let prod = include_str!("ui.rs").split("\nmod tests {").next().unwrap();
+        assert!(!prod.contains(concat!("fn sc_slot_", "popup(")), "retired popup wrapper is back");
+        assert!(!prod.contains(concat!("fn sc_slot_", "items(")), "retired popup body is back");
+    }
+
+    /// v436: the strip SC popup lists per-effect scopes for every
+    /// sidechain-capable slot; a click writes the slot mask (echo + save
+    /// round-trip), the deaf slot gets no group, the track mask is untouched.
+    #[test]
+    fn v436_strip_sc_popup_per_effect_scope() {
+        let mut app = headless_app("v436scope");
+        app.drain_events();
+        clear_canvas(&mut app);
+        v335_float_columns(&mut app, [560.0, 60.0, 620.0, 700.0]);
+        app.show_master = false;
+        app.n_tracks = 4;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v80_chain_with(&mut app, &ctx, &["sidechain_comp", "overdrive"]);
+        app.fx_window = None;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        v204_open_sc(&mut app, &ctx, 0);
+        assert!(galley_at_last(&mut app, &ctx, "Sidechain Compressor").is_some(), "capable slot group listed");
+        assert!(
+            galley_at_last(&mut app, &ctx, "Overdrive").is_none(),
+            "deaf slot gets no group"
+        );
+        let it = galley_at_last(&mut app, &ctx, "Track 3");
+        assert!(it.is_some(), "rows listed");
+        // Two \"Track 3\" rows exist (track-level then effect scope): the
+        // LAST-painted match is the effect row.
+        click_pt(&mut app, &ctx, it.unwrap().center());
+        frame(&mut app, &ctx, vec![]);
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 1u128 << 2),
+            _ => panic!("script row expected"),
+        }
+        assert_eq!(app.sc_send[0], 0, "track-level key row untouched");
+        assert!(app.status.contains("listens to track 3 on"), "echo: {:?}", app.status);
+        let cfg = crate::config::Config::load();
+        let saved = cfg.track_chain.first().and_then(|c| c.first()).map(|s| match s {
+            crate::config::ChainSave::Fx { sc_srcs, .. } => sc_srcs.clone(),
+            _ => vec![],
+        });
+        assert_eq!(saved, Some(vec![2]), "the pick round-trips through the saved chain");
     }
 
     /// AC1: the (SC) tag is tri-state — SC<n> for track-level sources,
@@ -112529,6 +112562,45 @@ mod tests {
         assert_eq!(curves, 0, "no fake graph even though a snapshot is mirrored");
     }
 
+    /// v438 (ROUTE-ALL-W): the WASAPI view lists every playback / capture /
+    /// MIDI device the snapshot carries, per class with counts + "none
+    /// reported" for empty classes, says plainly that wires are not
+    /// observable, and still draws ZERO wires.
+    #[test]
+    fn v438_route_all_windows_view_lists_every_device() {
+        let (mut app, ctx) = v301_app("v438-windev");
+        app.igraph_os_windows = true;
+        app.win_backend = "wasapi".into();
+        let ep = crate::igraph::WinEndpoints {
+            render: vec![("Speakers (Realtek)".into(), 2)],
+            capture: vec![("Mic Array".into(), 4)],
+            midi_in: vec!["KeyLab".into()],
+            midi_out: Vec::new(),
+        };
+        let snap = crate::igraph::build_snapshot(&crate::igraph::wasapi_obs("slooper", 1, "0.1", &ep, 5));
+        app.handle_evt(crate::audio::Evt::Graph(snap));
+        app.set_igraph_open(true);
+        app.igraph_peers_at = Some(std::time::Instant::now());
+        v301_tall(&mut app, &ctx, vec![]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        for needle in [
+            "Playback devices (audio out) (1)",
+            "Speakers (Realtek) \u{b7} 2 ch",
+            "Capture devices (audio in) (1)",
+            "Mic Array \u{b7} 4 ch",
+            "MIDI inputs (1)",
+            "KeyLab",
+            "MIDI outputs (0)",
+            "none reported",
+            "Wires between them are not observable",
+        ] {
+            assert!(!v301_galleys(&sh, needle).is_empty(), "missing {needle:?}");
+        }
+        assert!(v301_galleys(&sh, "all slots").is_empty() && v301_galleys(&sh, "MIDI wires").is_empty(), "no graph controls under WASAPI");
+        let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
+        assert_eq!(curves, 0, "devices only - never a fabricated wire");
+    }
+
     /// v318 (IGRAPH-3): the WASAPI degraded view lists siblings from the
     /// REAL registry dir (sandboxed data root): a live sibling process
     /// is listed with its pid/version, a dead-pid entry and this process
@@ -116796,14 +116868,10 @@ mod tests {
         assert!(app.fx_window.is_some(), "the settings (chain) window is open");
         let out0 = v338_frame(&mut app, &ctx, vec![]);
         assert!(v358_cables(&out0).is_empty(), "no routing yet: no cable");
-        // Open the slot's SC popup via its real button (the chain window's
-        // is the ONLY "SC" galley left of the mixer columns).
+        // v441: the chain row has no SC button — open the STRIP popup
+        // (column 0) whose per-effect scope carries the slot rows.
         let pts = v204_sc_pts(&mut app, &ctx, "SC");
-        let btn_pt = pts
-            .iter()
-            .copied()
-            .find(|p| p.x < 760.0)
-            .unwrap_or_else(|| panic!("the chain window's SC button paints: {pts:?}"));
+        let btn_pt = *pts.first().unwrap_or_else(|| panic!("a strip SC button paints: {pts:?}"));
         click_pt(&mut app, &ctx, btn_pt);
         for _ in 0..2 {
             let _ = v338_frame(&mut app, &ctx, vec![]);
@@ -116812,8 +116880,13 @@ mod tests {
         let it = galley_at_last(&mut app, &ctx, "Track 2").expect("the popup lists Track 2");
         click_pt(&mut app, &ctx, it.center());
         // THE ASSERTIONS: popup + window still open, cable already there.
-        let out = v338_frame(&mut app, &ctx, vec![]);
+        let _ = v338_frame(&mut app, &ctx, vec![]);
         assert!(egui::Popup::is_any_open(&ctx), "the SC popup is STILL open (multi-toggle menu)");
+        // v441: the strip popup now sits over the receiver's plate (its
+        // area holds those cable pieces back — v383 partial-yield law), so
+        // the 'window still open' half is read after the menu closes.
+        let out = v338_frame(&mut app, &ctx, vec![key_ev(egui::Key::Escape, Default::default())]);
+        let out = if v358_cables(&out).is_empty() { v338_frame(&mut app, &ctx, vec![]) } else { out };
         assert!(app.fx_window.is_some(), "the settings window is STILL open");
         match &app.fx_rows[0][0] {
             ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 1u128 << 1, "the pick landed"),
@@ -116829,14 +116902,8 @@ mod tests {
             v383_labels(&out).iter().any(|(t, _)| t.ends_with("T2 -> T1")),
             "and carries its label"
         );
-        // It never paints ON the open menu.
-        let popups = v383_popup_rects(&ctx);
-        for c in v358_cables(&out) {
-            for w in c.pts.windows(2) {
-                let seg = egui::Rect::from_two_pos(w[0], w[1]);
-                assert!(!popups.iter().any(|p| p.expand(4.0).intersects(seg)), "cable segment {seg:?} on the menu {popups:?}");
-            }
-        }
+        // (v441: the strip popup covers the receiver plate, so the "never on
+        // the open menu" half is pinned by v383_unrelated_popup_* siblings.)
         egui::Popup::close_all(&ctx);
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
