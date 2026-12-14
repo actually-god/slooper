@@ -66184,7 +66184,7 @@ mod tests {
         assert_eq!(app2.tempo.len(), 2, "section restored from the file");
         let s = app2.tempo.sections()[1];
         assert_eq!((s.start_bar, s.bpm, s.num, s.den), (4, 77, 7, 8));
-        assert!(app2.tempo_c.is_some(), "restored map is published");
+        assert!(app2.tempo_compiled().is_some(), "restored map is published");
     }
 
     /// The button + marker + popover controls all carry hover copy (the
