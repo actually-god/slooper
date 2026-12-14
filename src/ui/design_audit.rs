@@ -567,12 +567,12 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const STATUS_FADE_START_S: f64 = 6.0;", 1), // v182 ts-026: echo-strip lifetime home
     ("ui.rs", "const STATUS_TTL_S: f64 = 12.0;", 1), // v182 ts-026: echo-strip lifetime home
     ("ui.rs", "const TOPBAR_COMPACT_AVAIL: f32 = 700.0;", 1), // v182 ts-026: topbar fold-tier single home (v182_topbar_narrow_floor)
-    ("ui.rs", "const TOPBAR_FOLD_AVAIL: f32 = 1138.0;", 1), // v182 ts-026: topbar fold-tier single home
+    ("ui.rs", "const TOPBAR_FOLD_AVAIL: f32 = 1168.0;", 1), // v182 ts-026: topbar fold-tier single home; v444: 1138->1168 = TAIL_FULL 1072 + the 96 status floor, so the grown full row (COUNT-IN toggle + bars picker) never squeezes the status strip below its floor; the 1440 default pin tier stays full
     ("ui.rs", "const TOPBAR_STATUS_MAX_W: f32 = 300.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOPBAR_STATUS_MIN_W: f32 = 96.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOPBAR_TAIL_COMPACT: f32 = 346.0;", 1), // v182 ts-026: topbar fold-tier single home
     ("ui.rs", "const TOPBAR_TAIL_FOLD: f32 = 600.0;", 1), // v182 ts-026: topbar fold-tier single home
-    ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 972.0;", 1), // v182 ts-026: topbar fold-tier single home; v411: 850->920 = +the 58px LOOP REC button + gap in the full-tier row; v424: 920->972 = +the '+ time' add-time-section button + gap
+    ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 1072.0;", 1), // v444: 972->1072 = +the COUNT-IN toggle (58px) + bars picker (24px) + gaps; v182 ts-026: topbar fold-tier single home; v411: 850->920 = +the 58px LOOP REC button + gap in the full-tier row; v424: 920->972 = +the '+ time' add-time-section button + gap
     ("ui.rs", "const TOPBAR_TITLE_H: f32 = 25.75;", 1), // v182 ts-026: topbar title block home (probe-measured)
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("claphost.rs", "const OUT_RING: usize = 256;", 1), // non-UI file claphost.rs: ABI/plumbing const
