@@ -184,7 +184,10 @@ impl RouteGraph {
             }
         }
         if g.n_topo < n_involved {
-            // Cycle residue: impossible through the setter/loader law.
+            // Cycle residue: unreachable while EVERY writer refuses cycles —
+            // loader breaker, MCP `route_set`, popup/chooser `route_track_row`
+            // and the Shift-run (`route_apply_toggle`, pin
+            // v446_route_shift_run_skips_cycle_closing_dest).
             debug_assert!(false, "routing cycle reached RT materialization");
             // Deterministic best-effort append so no node silently vanishes
             // from the pass (release builds keep sounding whatever the order
