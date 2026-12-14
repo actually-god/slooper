@@ -85,8 +85,8 @@ track's [instrument](#instruments--synths) (**sliders** edits its
 parameters). **vol** and **master volume** both run −∞…+6 dB (0 dB = unity
 at three-quarters of the slider).
 
-**solo** (mixer strip, MIX column, or the track-head menu ▸ **Solo** /
-**Unsolo all**) is additive: solo one track or several and the mix plays
+**solo** (mixer strip or MIX column button; the track-head menu ▸
+**Unsolo all** clears every solo) is additive: solo one track or several and the mix plays
 their union. Mute still wins over solo, a soloed-away track keeps keying its
 sidechain targets, recordings are never filtered, per-track stem exports stay
 complete, and a project export renders what you hear. Solos are saved with
