@@ -11,7 +11,7 @@
 // Then the process keeps living like the app would (a few seconds of
 // frames). If the process aborts during that window, the seam is proven.
 //
-//   cargo run --release --example v264_remove_midopen -- <path> [V2|V3|CLAP] [plugin_id]
+//   cargo run --release --example v266_remove_midopen -- <path> [V2|V3|CLAP] [plugin_id]
 //   KEEP=1 ... = baseline: never remove (drain the verdict) — must stay alive.
 //   GRACE_MS     = how long to show "loading" before the removal (default 5).
 use std::path::Path;

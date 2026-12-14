@@ -10,7 +10,7 @@
 // v207 (MIX-SC-3): `ext sc` (0..1) blends this slot's sidechain key row
 // into EVERY band detector: det = (1-amt)*|band| + amt*|key| — a single
 // external key ducks/maximises all three bands (standard ext-SC
-// multiband). Sources are picked per slot (chain window: listen,
+// multiband). Sources are picked per slot (mixer SC popup,
 // docs/SIDECHAIN.md § per-consumer); amt = 0 is bit-exact pre-v207.
 // Pure v2 SC shape (process_sc, no process_st) so the loader flags this
 // script sidechain-capable and the slot picker appears.
@@ -290,7 +290,7 @@ static PARAMS: [EffectParamV1; NPARAMS] = [
 ];
 
 const DESC_TXT: &core::ffi::CStr =
-    c"Three-band dynamics (LR crossovers): independent compressor or maximiser per band with per-band gain. ext sc keys all band detectors from this slot's sidechain sources (chain window: listen).";
+    c"Three-band dynamics (LR crossovers): independent compressor or maximiser per band with per-band gain. ext sc keys all band detectors from this slot's sidechain sources (mixer SC popup).";
 
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
     abi: SLOOPER_EFFECT_ABI,

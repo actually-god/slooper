@@ -613,6 +613,9 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     // v271 (t_e1e33b3c): the lane-resize clamp bounds — set_vel_lane_h and
     // the frame read share these homes; mcp_settings/meta mirrors the domain.
     ("ui.rs", "const VEL_LANE_MIN_H: f32 = 12.0;", 1),
+    // v463 (t_bc486faa, roll overlap sweep): the label-collision floors - min y-gap between velocity-lane ppp/mf/fff labels, and the min row height that carries 19-EDO intermediate key labels (8 px font, 9 px galley box). Both only SUPPRESS a label that would overprint a neighbour; the lane/row geometry is untouched.
+    ("ui.rs", "const VEL_REF_LABEL_MIN_GAP: f32 = 6.0;", 1),
+    ("ui.rs", "const EDO_INTERMEDIATE_MIN_ROW_H: f32 = 9.0;", 1),
     ("ui.rs", "const VEL_LANE_MAX_H: f32 = 240.0;", 1),
     ("ui.rs", "const VEL_PAD: f32 = 2.0;", 1), // lane geometry home (filed to ts-022 follow-up)
     ("ui.rs", "const WAVE_CACHE_MAX: usize = 8;", 1), // v245: cache cap (bytes bound ≤256 KB), not layout geometry

@@ -158,7 +158,7 @@ pub struct EffectInfoV1 {
 //     render block (one block of detection latency, ~21 ms at 1024/48k;
 //     standard practice, inaudible on any envelope). Since v189/v207
 //     the row is PER-CONSUMER: sources picked on the effect itself
-//     (chain window "listen") feed it EXCLUSIVELY; with no pick on the
+//     (mixer SC popup, per-effect scope) feed it EXCLUSIVELY; with no pick on the
 //     slot it is the strip's track-level sidechain sum (default law).
 //   * SC never loops within a block, so mutual sends can never self-oscillate.
 //   * Silence on the SC bus is a hard 0.0 — gate on `sc != 0.0` only if a
