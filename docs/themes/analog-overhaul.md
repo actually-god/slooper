@@ -290,6 +290,7 @@ contract). Every slice: `cargo test design_audit` before pixel changes, both-OS 
 - **Pins:** `v<NN>_skin_hover_active_vars`, `v<NN>_skin_unity_matches_helpers` (reads
   `VOL_UNITY_MIDI` / `GAIN_UNITY_MIDI`, no literals), extend `v331_skin_values_identical`.
 - **Cost:** negligible (bools/floats on an existing struct).
+- **SHIPPED v390 (2026-12-13):** `SeamVars` gains `hover`/`active`/`kind`/`unity`/`rect` (`SEAM_KIND_*`, `seam_unity()`, `PAN_CENTRE_MIDI`; `App::seam_vars_for` + `SeamVars::with_response` at every call site). Pins `v390_skin_hover_active_vars`, `v390_skin_unity_matches_helpers`; `v331_skin_values_identical` now carries a `sel($active,…$hover…)` chrome.
 
 ### S3 — skin `paint[]` primitives + `replace` scope *(MUST)*
 - **Change:** (a) `skins.<kind>.paint: [primitives]` — the SAME closed primitive grammar as

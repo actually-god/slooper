@@ -595,6 +595,16 @@ rides the slider's own value, `$color` the track's painted color. State-
 driven chrome colors bind through `sel` (the bundled `analog` theme is
 the worked example).
 
+Skin seam names (v390): `$norm $mute $solo $rec $selected $color` plus
+`$hover` (the base widget reports hovered), `$active` (pressed / dragging),
+`$kind` (0 volume · 1 gain · 2 pan · 3 master fader · 4 anything else),
+`$unity` (0..1 slider-travel fraction of the 0 dB notch for vol / gain /
+master and of the centre notch for pan; 0 for kind 4) and the skin's own
+widget rect `$rect.x $rect.y $rect.w $rect.h` (screen points). All are
+read-only: the base widget keeps hit-testing, hover text, cursor and
+value echo, so a `sel($hover, …)` chrome fill gives a skinned control its
+hover / pressed feedback back without changing what the control does.
+
 ### Budgets and the failure model (design § 11.5)
 
 Caps: 256 elements, 64 primitives per element, 1024 primitives total,

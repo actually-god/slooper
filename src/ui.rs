@@ -257,6 +257,26 @@ pub fn vol_midi(db: f32) -> u8 {
     }
 }
 
+/// v390: the pan MIDI value that sits dead centre (0 on the -100..=100
+/// readout) — the ONE home the skin seam's `$unity` and the config default
+/// read.
+pub const PAN_CENTRE_MIDI: u8 = 64;
+
+/// v390: the slider-travel fraction (0..1, i.e. MIDI/127) of a control's
+/// unity / centre notch — the `$unity` skin-seam value. Vol → 0 dB, gain →
+/// 0 dB, pan → centre; the master fader rides the vol scale; every other
+/// kind has no scale (0).
+pub fn seam_unity(kind: u8) -> f32 {
+    use crate::theme::overlay::{SEAM_KIND_GAIN, SEAM_KIND_MASTER, SEAM_KIND_PAN, SEAM_KIND_VOL};
+    let midi = match kind {
+        SEAM_KIND_VOL | SEAM_KIND_MASTER => VOL_UNITY_MIDI,
+        SEAM_KIND_GAIN => GAIN_UNITY_MIDI,
+        SEAM_KIND_PAN => PAN_CENTRE_MIDI,
+        _ => return 0.0,
+    };
+    midi as f32 / 127.0
+}
+
 /// Gain-trim mapping: 0 = silence, 80 = 0 dB, 127 = +10 dB
 /// (~0.215 dB per step; below 80 it attenuates toward -inf at 1).
 pub fn gain_amp(v: u8) -> f32 {
@@ -3777,7 +3797,7 @@ impl App {
             core::array::from_fn(|i| cfg.trk_vol.get(i).copied().unwrap_or(VOL_UNITY_MIDI));
         let trk_gain =
             core::array::from_fn(|i| cfg.trk_gain.get(i).copied().unwrap_or(GAIN_UNITY_MIDI));
-        let trk_pan = core::array::from_fn(|i| cfg.trk_pan.get(i).copied().unwrap_or(64));
+        let trk_pan = core::array::from_fn(|i| cfg.trk_pan.get(i).copied().unwrap_or(PAN_CENTRE_MIDI));
         // v58: per-track clip colors (None = built-in kind colors).
         let trk_color = core::array::from_fn(|i| cfg.trk_color.get(i).copied().flatten());
         // v32 R5: sidechain routes (mixer SC picker) → engine atomics.
@@ -7036,7 +7056,7 @@ impl App {
                         let norm = ((v - spec.v_min)
                             / (spec.v_max - spec.v_min).max(1e-9))
                             .clamp(0.0, 1.0);
-                        self.skin_seam(ui, "knob", out.r.rect, false, self.seam_vars(0, norm));
+                        self.skin_seam(ui, "knob", out.r.rect, false, self.seam_vars(0, norm).with_response(&out.r));
                     }
                     if p_changed(&out.r, before, &mut v) {
                         entry.set_param(k, v);
@@ -9787,7 +9807,7 @@ impl App {
             }
             "trk_pan" => {
                 for i in 0..MAX_LOOPS {
-                    let v = cfg.trk_pan.get(i).copied().unwrap_or(64);
+                    let v = cfg.trk_pan.get(i).copied().unwrap_or(PAN_CENTRE_MIDI);
                     self.set_trk_pan(i, v);
                 }
             }
@@ -26856,7 +26876,23 @@ impl App {
             rec: self.midi_rec.get(t).is_some_and(|s| s.armed),
             selected: self.is_track_sel(t),
             color: [c.r(), c.g(), c.b(), c.a()],
+            ..Default::default()
         }
+    }
+
+    /// v390: `seam_vars` + the control's `$kind`/`$unity` scale values and
+    /// its base Response's `$hover`/`$active` (read-only).
+    fn seam_vars_for(
+        &self,
+        t: usize,
+        norm: f32,
+        kind: u8,
+        resp: &egui::Response,
+    ) -> crate::theme::overlay::SeamVars {
+        let mut sv = self.seam_vars(t, norm);
+        sv.kind = kind;
+        sv.unity = seam_unity(kind);
+        sv.with_response(resp)
     }
 
     /// v331 (THEME-7): paint-only skin seam — the base widget keeps
@@ -35728,8 +35764,11 @@ fn master_volume_controls(ui: &mut egui::Ui, app: &mut App) {
             false,
             crate::theme::overlay::SeamVars {
                 norm,
+                kind: crate::theme::overlay::SEAM_KIND_MASTER,
+                unity: seam_unity(crate::theme::overlay::SEAM_KIND_MASTER),
                 ..Default::default()
-            },
+            }
+            .with_response(&msl),
         );
     }
     let mut mvr = ui
@@ -36824,7 +36863,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             sv.mute = false;
             sv.solo = false;
             sv.rec = any_rec;
-            sv
+            sv.with_response(&rec_resp)
         }) {
             app.skin_label(ui, rec_resp.rect, rec_lbl);
         }
@@ -36861,7 +36900,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             let mut sv = app.seam_vars(t, 0.0);
             sv.solo = false;
             sv.rec = false;
-            sv
+            sv.with_response(&mute_resp)
         }) {
             app.skin_label(ui, mute_resp.rect, if on { "on" } else { "mute" });
         }
@@ -36899,7 +36938,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         let mut sv = app.seam_vars(t, 0.0);
         sv.mute = false;
         sv.rec = false;
-        sv
+        sv.with_response(&solo_resp)
     }) {
         app.skin_label(ui, solo_resp.rect, "solo");
     }
@@ -37067,7 +37106,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // already ride it above; paint-only per the v331 AC4 contract).
     if crate::theme::active_skins().is_some() {
         let norm = (pv as f32 / 127.0).clamp(0.0, 1.0);
-        app.skin_seam(ui, "fader", rp.rect, false, app.seam_vars(t, norm));
+        app.skin_seam(ui, "fader", rp.rect, false, app.seam_vars_for(t, norm, crate::theme::overlay::SEAM_KIND_PAN, &rp));
     }
     ui.horizontal(|ui| {
         ui.add_sized(
@@ -37129,8 +37168,8 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         let gain_max = gain_amp(127);
         let vol_n = vol_amp(app.trk_vol[t]);
         let gn = (gain_amp(app.trk_gain[t]) / gain_max).clamp(0.0, 1.0);
-        app.skin_seam(ui, "fader", rv.rect, true, app.seam_vars(t, vol_n));
-        app.skin_seam(ui, "fader", rg.rect, true, app.seam_vars(t, gn));
+        app.skin_seam(ui, "fader", rv.rect, true, app.seam_vars_for(t, vol_n, crate::theme::overlay::SEAM_KIND_VOL, &rv));
+        app.skin_seam(ui, "fader", rg.rect, true, app.seam_vars_for(t, gn, crate::theme::overlay::SEAM_KIND_GAIN, &rg));
     }
 }
 
@@ -38311,7 +38350,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             sv.mute = false;
             sv.solo = false;
             sv.rec = any_rec; // the button's OWN state (v218: rec || midi || auto)
-            sv
+            sv.with_response(&rec_resp)
         }) {
             app.skin_label(ui, rec_resp.rect, rec_lbl);
         }
@@ -38472,7 +38511,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             let mut sv = app.seam_vars(t, 0.0);
             sv.solo = false;
             sv.rec = false;
-            sv
+            sv.with_response(&mute_resp)
         }) {
             app.skin_label(ui, mute_resp.rect, if on { "on" } else { "mute" });
         }
@@ -38510,7 +38549,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             let mut sv = app.seam_vars(t, 0.0);
             sv.mute = false;
             sv.rec = false;
-            sv
+            sv.with_response(&solo_resp)
         }) {
             app.skin_label(ui, solo_resp.rect, "solo");
         }
@@ -42461,7 +42500,12 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
         // hit-testing, drag, ranges and hover text (v331 AC4 extended).
         if crate::theme::active_skins().is_some() {
             let norm = (v as f32 / 127.0).clamp(0.0, 1.0);
-            app.skin_seam(ui, "fader", r.rect, false, app.seam_vars(i, norm));
+            let skind = match kind {
+                KIND_VOL => crate::theme::overlay::SEAM_KIND_VOL,
+                KIND_GAIN => crate::theme::overlay::SEAM_KIND_GAIN,
+                _ => crate::theme::overlay::SEAM_KIND_PAN,
+            };
+            app.skin_seam(ui, "fader", r.rect, false, app.seam_vars_for(i, norm, skind, &r));
         }
         // v20 R3: right-click the slider OR its readout and the automation
         // asset appears directly (vol/pan; double-click sets an exact
@@ -58755,7 +58799,7 @@ mod tests {
       "anchors": [ { "surface": "mixer.fader", "track": 0 } ],
       "primitives": [ { "kind": "rect", "x": "=$a[0].x", "y": "=$a[0].y",
                         "w": 18, "h": 4, "fill": "#ff0000" } ] } ] },
-  "skins": { "fader": { "chrome": { "fill": "#2a2c33" },
+  "skins": { "fader": { "chrome": { "fill": "=sel($active, #2a2c33, sel($hover, #2a2c33, #2a2c33))" },
                         "indicator": "cap", "hide_base_indicator": true } }
 }"##;
 
@@ -59684,6 +59728,136 @@ mod tests {
         }
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
+    }
+
+    /// v390 (ANALOG-S2) rig: boot a sandboxed theme named "skin" carrying
+    /// `skins_json`, run `body`, restore the process state (v331 recipe).
+    fn v390_with_skin(tag: &str, skins_json: &str, body: impl FnOnce(&mut App, &egui::Context)) {
+        let dir = std::env::temp_dir().join(format!("sp-v390-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let theme = format!(
+            r#"{{ "slooper-theme": 1, "name": "V390 Skin", "skins": {skins_json} }}"#
+        );
+        std::fs::write(dir.join("skin.theme.jsonc"), theme).unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+        let mut app = headless_app(&format!("v390{tag}"));
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "skin".to_string();
+        v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
+        app.show_mixer = true;
+        app.mixer_scroll_linked = true;
+        body(&mut app, &ctx);
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v390 (ANALOG-S2, defect D4): `$hover` / `$active` come from the BASE
+    /// widget's own Response. A chrome fill bound to them changes under the
+    /// pointer / while pressed, and back at rest — while hit rect, value and
+    /// status echo stay exactly what the un-skinned control does.
+    #[test]
+    fn v390_skin_hover_active_vars() {
+        let skins = r##"{ "fader": { "chrome": {
+            "fill": "=sel($active, #00ff00, sel($hover, #ff0000, #2a2c33))" } } }"##;
+        v390_with_skin("hov", skins, |app, ctx| {
+            for _ in 0..4 {
+                let _ = v331_overlay_frame(app, ctx); // layout warm-up
+            }
+            let rect = app.mix_geom.fader.first().copied().unwrap_or(egui::Rect::NOTHING);
+            assert!(rect.width() > 0.0, "the fader must be recorded");
+            let (red, green, rest) = (
+                t3_pack(egui::Color32::from_rgb(255, 0, 0)),
+                t3_pack(egui::Color32::from_rgb(0, 255, 0)),
+                t3_pack(egui::Color32::from_rgb(0x2a, 0x2c, 0x33)),
+            );
+            let vol0 = app.trk_vol[0];
+            // At rest: the resting fill only.
+            let c0 = frame_color_census(app, ctx, rect);
+            assert!(c0.contains(&rest) && !c0.contains(&red) && !c0.contains(&green), "{c0:?}");
+            // Pointer on the control: hover fill, not active.
+            let mid = rect.center();
+            frame(app, ctx, vec![moved(mid)]);
+            let c1 = frame_color_census(app, ctx, rect);
+            assert!(c1.contains(&red), "$hover must paint under the pointer");
+            assert!(!c1.contains(&green) && !c1.contains(&rest), "hover replaces the rest fill");
+            // Pressed: active wins.
+            frame(app, ctx, vec![btn(mid, egui::PointerButton::Primary, true)]);
+            let c2 = frame_color_census(app, ctx, rect);
+            assert!(c2.contains(&green) && !c2.contains(&red), "$active must paint while pressed");
+            // Released and parked elsewhere: back to rest.
+            let away = egui::pos2(rect.max.x + 300.0, rect.max.y + 40.0);
+            frame(app, ctx, vec![btn(mid, egui::PointerButton::Primary, false), moved(away)]);
+            let c3 = frame_color_census(app, ctx, rect);
+            assert!(c3.contains(&rest) && !c3.contains(&red) && !c3.contains(&green), "{c3:?}");
+            // The seam never changed behavior: same rect, a bare press/release
+            // is not a value change.
+            let rect2 = app.mix_geom.fader.first().copied().unwrap();
+            assert_eq!(rect, rect2, "the skin must not move the hit rect");
+            // (A press on the base slider sets its value — base behavior; the
+            // skin only paints. v331_skin_values_identical pins value parity.)
+            assert_ne!(vol0, app.trk_vol[0], "the base slider still takes the press (value moved)");
+        });
+        // Source: the read is `Response::hovered()` / the pointer-down state,
+        // via the ONE helper — the seam registers no interaction.
+        let ov = include_str!("theme/overlay.rs");
+        let needle = concat!("r.hov", "ered()");
+        assert!(ov.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(needle)));
+    }
+
+    /// v390 (ANALOG-S2, defect D2): `$kind` / `$unity` reach the paint at
+    /// EVERY level-control call site, and `$unity` equals the value the
+    /// shipped helpers define (0 dB for vol/gain/master, centre for pan) —
+    /// read from the helpers, never re-typed.
+    #[test]
+    fn v390_skin_unity_matches_helpers() {
+        use crate::theme::overlay::{SEAM_KIND_GAIN, SEAM_KIND_MASTER, SEAM_KIND_PAN, SEAM_KIND_VOL};
+        // (a) the helper semantics the notch stands for.
+        assert!((vol_amp(VOL_UNITY_MIDI) - 1.0).abs() < 1e-6, "vol unity is 0 dB");
+        assert!((gain_amp(GAIN_UNITY_MIDI) - 1.0).abs() < 1e-6, "gain unity is 0 dB");
+        assert_eq!(pan_text(PAN_CENTRE_MIDI), 0, "pan centre reads 0");
+        let want = |m: u8| m as f32 / 127.0;
+        assert_eq!(seam_unity(SEAM_KIND_VOL), want(VOL_UNITY_MIDI));
+        assert_eq!(seam_unity(SEAM_KIND_GAIN), want(GAIN_UNITY_MIDI));
+        assert_eq!(seam_unity(SEAM_KIND_PAN), want(PAN_CENTRE_MIDI));
+        assert_eq!(seam_unity(SEAM_KIND_MASTER), want(VOL_UNITY_MIDI), "master rides the vol scale");
+        assert_eq!(seam_unity(crate::theme::overlay::SEAM_KIND_OTHER), 0.0, "no scale, no notch");
+        // (b) through the REAL frame: the chrome color encodes (unity, kind).
+        let skins = r##"{ "fader": { "chrome": {
+            "fill": "=rgb($unity * 255, $kind * 40 + 10, 77)" } } }"##;
+        v390_with_skin("uni", skins, |app, ctx| {
+            app.show_master = true;
+            for _ in 0..3 {
+                let _ = v331_overlay_frame(app, ctx);
+            }
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0));
+            let census = frame_color_census(app, ctx, screen);
+            for (name, kind, midi) in [
+                ("vol", SEAM_KIND_VOL, VOL_UNITY_MIDI),
+                ("gain", SEAM_KIND_GAIN, GAIN_UNITY_MIDI),
+                ("pan", SEAM_KIND_PAN, PAN_CENTRE_MIDI),
+                ("master", SEAM_KIND_MASTER, VOL_UNITY_MIDI),
+            ] {
+                let r = (want(midi) * 255.0).round() as u8;
+                let c = egui::Color32::from_rgb(r, kind * 40 + 10, 77);
+                assert!(census.contains(&t3_pack(c)), "{name}: no chrome with unity {midi}/127 + kind {kind}");
+            }
+        });
+        // (c) source: no level-control fader seam bypasses the kind/unity pack.
+        let whole = include_str!("ui.rs");
+        let prod = whole.split("\nmod tests {").next().unwrap();
+        let bare = concat!("app.skin_seam(ui, \"fader\", ", "");
+        for l in prod.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(bare)) {
+            assert!(l.contains("seam_vars_for"), "fader seam without kind/unity: {l}");
+        }
     }
 
     /// v388 (ANALOG-S1): z-order = paint order. A skin lands in its HOST's
