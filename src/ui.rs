@@ -18118,6 +18118,10 @@ impl App {
         // v443: the start-section axis (None = one section = legacy).
         let roll_axis = self.roll_start_section(roll.edit_asset);
         // ---- toolbar ----
+        // v52 R6: numeric start/end/curve edits for the selected glide
+        // ("easy start and end point edits and curvature amounts").
+        let mut rbake = false;
+        let sel_si = roll.sel_bend.filter(|i| *i < roll.pat.bend_segs.len());
         ui.horizontal(|ui| {
                     // DAW-style routing: pick the TRACK whose instrument AND
                     // mixer chain previews this pattern.
@@ -18450,41 +18454,13 @@ impl App {
                     {
                         *save = true;
                     }
-                    ui.label(
-                        RichText::new(format!(
-                            "{} notes \u{b7} {}s \u{b7} {} bpm \u{b7} Z+drag a note = pitch curve",
-                            roll.pat.notes.len(),
-                            roll.pat.len_samples(sr) as f64 / sr.max(1) as f64,
-                            roll.pat.bpm
-                        ))
-                        .weak()
-                        .small(),
-                    );
-                });
-        // Pure time conversions (closures over roll.pat would fight
-        // the borrow checker while editing notes).
-        let t_of = |tk: u32| -> f64 { tk as f64 * sec_per_beat / PPQ as f64 };
-        let tick_of = |t: f64| -> u32 { (t.max(0.0) * PPQ as f64 / sec_per_beat).round() as u32 };
-        let snap = |t: f64| (t / step_sec).floor() * step_sec;
-        let snap_up = |t: f64| (t / step_sec).ceil() * step_sec;
-        // v386: the Shift-paint stroke lays ONE note per snap step; with snap
-        // OFF (a one-sample step would be thousands of notes) the step falls
-        // back to a sixteenth so the stroke stays musical.
-        let paint_step_sec = if self.snap_on {
-            step_sec
-        } else {
-            sec_per_beat / 4.0
-        };
-
-        // v52 R6: numeric start/end/curve edits for the selected glide
-        // ("easy start and end point edits and curvature amounts").
-        let mut rbake = false;
-        // The row ALWAYS exists: an appearing/disappearing row shifts the
-        // canvas allocation one item over, and the canvas response id
-        // changing mid-drag silently kills in-flight gestures.
-        let sel_si = roll.sel_bend.filter(|i| *i < roll.pat.bend_segs.len());
-        ui.horizontal(|ui| {
-            if let Some(si) = sel_si {
+                    // v452 (card t_4c811326, UI sweep roll-header): the glide
+                    // numeric row MERGED into this toolbar row (was a 2nd stacked
+                    // header row, always present). A selected glide's t0/st/t1/st/
+                    // curv controls take the TRAILING slot of the info readout
+                    // (which already carries the `Z+drag` hint); no glide selected
+                    // = the readout. Same widgets, same bake + echo.
+                    if let Some(si) = sel_si {
                 let g = roll.pat.bend_segs[si];
                 let mut t0 = g.t0 as i32;
                 let mut v0 = g.v0;
@@ -18557,16 +18533,34 @@ impl App {
                     roll.pat.bake_bends();
                     roll.changed = true;
                 }
-            } else {
-                ui.label(
-                    RichText::new(
-                        "glide \u{b7} legacy orphan \u{b7} drag its dots \u{b7} new curves: Z+drag a note",
-                    )
+                    } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} notes \u{b7} {}s \u{b7} {} bpm \u{b7} Z+drag a note = pitch curve",
+                            roll.pat.notes.len(),
+                            roll.pat.len_samples(sr) as f64 / sr.max(1) as f64,
+                            roll.pat.bpm
+                        ))
                         .weak()
                         .small(),
-                );
-            }
-        });
+                    );
+                    }
+                });
+        // Pure time conversions (closures over roll.pat would fight
+        // the borrow checker while editing notes).
+        let t_of = |tk: u32| -> f64 { tk as f64 * sec_per_beat / PPQ as f64 };
+        let tick_of = |t: f64| -> u32 { (t.max(0.0) * PPQ as f64 / sec_per_beat).round() as u32 };
+        let snap = |t: f64| (t / step_sec).floor() * step_sec;
+        let snap_up = |t: f64| (t / step_sec).ceil() * step_sec;
+        // v386: the Shift-paint stroke lays ONE note per snap step; with snap
+        // OFF (a one-sample step would be thousands of notes) the step falls
+        // back to a sixteenth so the stroke stays musical.
+        let paint_step_sec = if self.snap_on {
+            step_sec
+        } else {
+            sec_per_beat / 4.0
+        };
+
         // ---- canvas (fills the rest of the window; the manual
         // scrollbars painted on its edges own their pixels) ----
         let avail = ui.available_size();
@@ -96302,6 +96296,50 @@ mod tests {
             app.piano_roll.as_ref().unwrap().px_per_beat > before,
             "Ctrl+wheel (twin) still zooms the roll"
         );
+    }
+
+    /// v452 (card t_4c811326, UI sweep roll-header): the roll's header is ONE
+    /// toolbar row - the numeric glide row (a 2nd stacked row, always present)
+    /// merged into it. With a glide selected its DragValues share the toolbar's
+    /// y; with none selected no orphan-glide row exists. The height between the
+    /// window frame top and the canvas top is pinned so a row cannot regrow.
+    #[test]
+    fn v452_roll_header_single_toolbar_row() {
+        let (mut app, ctx) = v166_open_roll("v452hdr");
+        let measure = |app: &mut App, ctx: &egui::Context| {
+            let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
+            let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas");
+            let vc = galley_centers(app, ctx, "vel curve", false)
+                .into_iter()
+                .find(|p| wr.contains(*p))
+                .expect("toolbar row paints");
+            (wr, cv, vc)
+        };
+        let (wr, cv, vc) = measure(&mut app, &ctx);
+        let hdr_none = cv.min.y - wr.min.y;
+        eprintln!("v452 DIAG none hdr={hdr_none} win={wr:?} canvas={cv:?} vc={vc:?}");
+        assert!(
+            galley_centers(&mut app, &ctx, "legacy orphan", false).is_empty(),
+            "the orphan-glide hint row is gone"
+        );
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.bend_segs.push(crate::midipat::BendSeg { t0: 480, v0: 0.0, t1: 1440, v1: 3.0, curve: 0.0 });
+            r.pat.bake_bends();
+            r.sel_bend = Some(0);
+        }
+        frame(&mut app, &ctx, vec![]);
+        let (wr2, cv2, vc2) = measure(&mut app, &ctx);
+        let t0 = galley_centers(&mut app, &ctx, " t0", false)
+            .into_iter()
+            .find(|p| wr2.contains(*p))
+            .expect("glide t0 DragValue paints");
+        eprintln!("v452 DIAG glide hdr={} t0={t0:?} vc={vc2:?} win={wr2:?}", cv2.min.y - wr2.min.y);
+        assert!((t0.y - vc2.y).abs() < 4.0, "glide controls ride the toolbar row: {t0:?} vs {vc2:?}");
+        assert!(t0.x < wr2.max.x - 2.0, "glide controls stay inside the window");
+        let hdr_glide = cv2.min.y - wr2.min.y;
+        assert!((hdr_glide - hdr_none).abs() < 1.5, "selecting a glide never grows the header");
+        assert!(hdr_none <= 70.0, "roll header regrew: {hdr_none}px");
     }
 
     /// v447 (source): the retired controls are absent from production code and
