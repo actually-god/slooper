@@ -1139,6 +1139,10 @@ pub struct Config {
     /// v42: per-track LOOP-record ticks (parallel to rec_src, same trick).
     #[serde(default)]
     pub rec_loop: Vec<bool>,
+    /// v411: the ONE global loop-record toggle (top bar) — while on, every
+    /// record-armed audio track records in loop mode at REC start.
+    #[serde(default)]
+    pub rec_loop_all: bool,
     /// v29 R7: session copy of the project's MIDI-value bindings (the
     /// project file is authoritative on load; this keeps a bare session).
     #[serde(default)]
@@ -1471,6 +1475,7 @@ impl Default for Config {
             rec_src: vec![[true, false, false]; 8],
             rec_prev: Vec::new(),
             rec_loop: Vec::new(),
+            rec_loop_all: false,
             value_binds: Vec::new(),
             drum: None,
             drum_kits: Vec::new(),
