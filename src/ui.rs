@@ -122413,7 +122413,7 @@ mod tests {
         assert!(vb.contains(concat!(".button(\"Ex", "port\")")), "Export stays");
     }
 
-    /// v451 (card t_d684b376, UI sweep main/header): the main GUI's stacked
+    /// v457 (card t_d684b376, UI sweep main/header): the main GUI's stacked
     /// header rows are top bar -> grid toolbar -> (clip-props strip while one
     /// clip is selected) -> ruler. The `ui.separator()` rule that used to sit
     /// between the strip and the ruler (a 4th stacked row of pure chrome:
@@ -122423,7 +122423,7 @@ mod tests {
     /// the 780x480 floor and the 853-px fold, with every strip control still
     /// painted (reachable).
     #[test]
-    fn v451_main_header_rows_consolidated_no_overlap() {
+    fn v457_main_header_rows_consolidated_no_overlap() {
         // Scan one frame at `size`; returns (text, rect) of every galley.
         fn scan(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<(String, egui::Rect)> {
             let raw = egui::RawInput {
@@ -122448,7 +122448,7 @@ mod tests {
             out.textures_delta.clear();
             hits
         }
-        let mut app = headless_app("v451hdr");
+        let mut app = headless_app("v457hdr");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         frame(&mut app, &ctx, vec![]);
