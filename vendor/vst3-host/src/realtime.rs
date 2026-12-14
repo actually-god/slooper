@@ -180,7 +180,9 @@ pub struct RealtimePluginRunner {
     rx: Consumer<RtCommand>,
     teardown_tx: SyncSender<ManuallyDrop<Plugin>>,
     /// SLOOPER PATCH (v401): per-voice ids of live tuned notes, by caller token.
-    tuned: Box<[Option<crate::midi::NoteId>]>,
+    /// Thin box (8 bytes, not a 16-byte fat slice) — keeps the runner's size, and
+    /// slooper's `Backend` enum variant gap, unchanged for clippy::large_enum_variant.
+    tuned: Box<[Option<crate::midi::NoteId>; TUNED_SLOTS]>,
 }
 
 /// A `Send` handle for pushing MIDI and parameter changes to a [`RealtimePluginRunner`]
@@ -269,7 +271,7 @@ impl RealtimePluginRunner {
                 plugin: Some(plugin),
                 rx,
                 teardown_tx,
-                tuned: vec![None; TUNED_SLOTS].into_boxed_slice(),
+                tuned: Box::new([None; TUNED_SLOTS]),
             },
             RtControl {
                 tx,
