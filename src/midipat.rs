@@ -205,8 +205,9 @@ impl From<(f32, f32)> for NBPt {
     }
 }
 
-/// Point cap the engine enforces on top of the UI's (RDP simplification
-/// is pb-3's; the engine still refuses to evaluate runaway tables).
+/// Point cap the engine enforces on top of the UI's (the freehand-stroke
+/// RDP simplification lives in `ui::rdp_simplify`; the engine still
+/// refuses to evaluate runaway tables).
 pub const NB_MAX_PTS: usize = 16;
 /// Full deflection of a note curve in cents (spec range decision).
 pub const NB_MAX_CENTS: f32 = 2400.0;
@@ -386,9 +387,12 @@ pub struct Pattern {
     /// gaps); owned glides live on their note as [`Pattern::note_bends`].
     pub bend_segs: Vec<BendSeg>,
     /// v101 (pb-2): in-roll per-note pitch curves (spec § 5). Table is
-    /// INDEXED BY `Note::bend`; entries unowned after a note removal are
-    /// harmless (bake iterates notes) and compact away at save/load
-    /// (see [`Pattern::compact_note_bends`]).
+    /// INDEXED BY `Note::bend`; an entry left unowned by a note removal
+    /// never sounds or exports (bake/export/save all iterate NOTES, pin
+    /// `v449_unowned_note_bend_entry_is_inert_and_compacts`). The roll's
+    /// delete sites compact immediately ([`Pattern::compact_note_bends`]);
+    /// the toolbar CLEAR does not, so the residue lingers in RAM only
+    /// until the next delete/overlap-fix/save-load.
     pub note_bends: Vec<NoteBend>,
 }
 
@@ -2676,6 +2680,49 @@ mod tests {
         // The EXPORT lane sounds the shape (it differs from unshaped):
         let lane_plain = mk(None).bake_bends_for_export();
         assert_ne!(lane_shaped, lane_plain, "shape must reach the audible bake");
+    }
+
+    /// v449 (card t_33832842): the claim on `Pattern::note_bends` - an entry
+    /// left unowned by a note removal is INERT (not baked, not exported,
+    /// not written) and compaction only reclaims the slot.
+    #[test]
+    fn v449_unowned_note_bend_entry_is_inert_and_compacts() {
+        let mut raw = Pattern::new(120);
+        raw.note_bends.push(NoteBend::new(vec![(0.0, -600.0), (1.0, -600.0)]));
+        raw.note_bends.push(NoteBend::new(vec![(0.0, 900.0), (1.0, 900.0)]));
+        for (i, start) in [0u32, 480].into_iter().enumerate() {
+            raw.notes.push(Note {
+                ch: 0,
+                note: 60 + i as u8 * 4,
+                vel: 90,
+                press: 0,
+                start,
+                len: 240,
+                bend: Some(i as u32),
+            });
+        }
+        raw.notes.remove(0); // a bare removal / the toolbar CLEAR leaves the entry behind
+        assert_eq!(raw.note_bends.len(), 2, "residue is still in the table");
+        let mut compacted = raw.clone();
+        compacted.compact_note_bends();
+        assert_eq!(compacted.note_bends.len(), 1, "compaction reclaims the slot");
+        compacted.bake_bends();
+        raw.bake_bends();
+        assert_eq!(raw.bends, compacted.bends, "audible lane identical with residue");
+        assert_eq!(
+            raw.bake_bends_for_export(),
+            compacted.bake_bends_for_export(),
+            "export lane identical with residue"
+        );
+        let pid = std::process::id();
+        let fa = std::env::temp_dir().join(format!("sp-v449a-{pid}.mid"));
+        let fb = std::env::temp_dir().join(format!("sp-v449b-{pid}.mid"));
+        raw.save_mid(&fa).unwrap();
+        compacted.save_mid(&fb).unwrap();
+        let (ba, bb) = (std::fs::read(&fa).unwrap(), std::fs::read(&fb).unwrap());
+        std::fs::remove_file(&fa).ok();
+        std::fs::remove_file(&fb).ok();
+        assert_eq!(ba, bb, "an unowned entry never reaches the file");
     }
 
     /// v345 (card t_096e194e) dead-pub-surface pin: `cents_to_freq_mult` is
