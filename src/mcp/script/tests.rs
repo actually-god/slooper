@@ -371,3 +371,301 @@ fn v405_script_runner_source_never_pokes_state_around_the_dispatcher() {
         assert!(!joined.contains(banned), "script.rs must not use `{banned}`");
     }
 }
+
+// ── v417: `for…end` loops + `poll` steps (card t_3f1c49a6) ──────────────
+
+const LOOP16: &str = r##"{"slscript":1,"mode":"write","name":"loop16"}
+{"for":"i","range":[0,16]}
+{"call":"mixer.set","args":{"track":0,"control":"vol","value":"$i"},"expect":[{"path":"row.vol","eq":"$i"}]}
+{"end":true}
+"##;
+
+/// Records every request and returns canned structured replies: the poll
+/// target answers `{"state":"busy"}` until `ready_after` attempts, then
+/// `{"state":"done"}`.
+struct Canned {
+    reqs: Vec<String>,
+    polls: u64,
+    ready_after: u64,
+}
+
+impl Transport for Canned {
+    fn send(&mut self, req: &Value) -> Result<Value, TransportError> {
+        self.reqs.push(req.to_string());
+        let state = if req["params"]["name"] == "mixer.get" {
+            self.polls += 1;
+            if self.polls >= self.ready_after { "done" } else { "busy" }
+        } else {
+            "n/a"
+        };
+        Ok(json!({"jsonrpc":"2.0","id":req["id"],"result":{"content":[{"type":"text","text":"ok"}],"structuredContent":{"state":state}}}))
+    }
+}
+
+#[derive(Default)]
+struct Naps(Vec<u64>);
+
+impl Sleeper for Naps {
+    fn sleep_ms(&mut self, ms: u64) {
+        self.0.push(ms);
+    }
+}
+
+const POLL: &str = r##"{"slscript":1,"mode":"read","name":"pollit"}
+{"call":"core.echo","args":{"text":"before"}}
+{"poll":"mixer.get","args":{"track":0},"until":[{"path":"state","eq":"done"}],"every_ms":250,"max":8,"as":"st"}
+{"assert":[{"ref":"$st.state","eq":"done"}]}
+{"call":"core.echo","args":{"text":"after"}}
+"##;
+
+fn run_canned(text: &str, ready_after: u64) -> (Report, Canned, Naps) {
+    let app = headless_app("v417canned");
+    let script = parse(text).unwrap();
+    let mut t = Canned { reqs: Vec::new(), polls: 0, ready_after };
+    let mut naps = Naps::default();
+    let r = run_with_sleeper(&script, &app.mcp_tools, &no_vars(), Mode::Write, &mut t, &mut naps);
+    (r, t, naps)
+}
+
+#[test]
+fn v417_script_loop_range_expands_to_16_ordered_calls() {
+    // Through the REAL dispatcher: i = 0..15 each sets the strip volume.
+    let mut app = five_app("v417loop");
+    let r = go(&mut app, LOOP16, &no_vars(), Mode::Write);
+    assert_eq!(r.exit, ExitCode::Ok, "{:?}", r.error);
+    let calls = r.calls();
+    assert_eq!(calls.len(), 16, "0..16 = 16 calls");
+    assert!(calls.iter().all(|(line, tool)| *line == 3 && tool == "mixer.set"), "body line is the SOURCE line");
+    let vals: Vec<i64> = r
+        .render(LogMode::Full)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["call"] == "mixer.set")
+        .map(|v| v["args"]["value"].as_i64().unwrap())
+        .collect();
+    assert_eq!(vals, (0..16).collect::<Vec<i64>>(), "index order");
+    let seqs: Vec<u64> = r
+        .render(LogMode::Calls)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| v["seq"].as_u64())
+        .collect();
+    assert_eq!(seqs, (1..=16).collect::<Vec<u64>>(), "loop binds are silent: seq counts only real steps");
+    let g = crate::mcp::testkit::structured(&mut app, "mixer.get", json!({"track": 0}));
+    assert_eq!(g["vol"], json!(15), "final state = last iteration");
+    assert!(r.render(LogMode::None).contains("\"steps\":16"));
+}
+
+#[test]
+fn v417_script_loop_in_list_nested_and_var_substitution() {
+    let text = r##"{"slscript":1,"mode":"read"}
+{"for":"t","in":[2,0,1]}
+{"for":"k","range":[0,2]}
+{"call":"mixer.get","args":{"track":"$t"},"expect":[{"path":"vol","gte":0}]}
+{"call":"core.echo","args":{"text":"t${t}k${k}"},"expect":[{"path":"echo","eq":"t${t}k${k}"}]}
+{"end":true}
+{"end":true}
+{"for":"z","range":[3,3]}
+{"call":"core.echo","args":{"text":"never"}}
+{"end":true}
+"##;
+    let mut app = five_app("v417nest");
+    let r = go(&mut app, text, &no_vars(), Mode::Read);
+    assert_eq!(r.exit, ExitCode::Ok, "{:?}", r.error);
+    assert_eq!(r.calls().len(), 12, "3 x 2 x (get + echo); the empty range runs nothing");
+    let echoes: Vec<String> = r
+        .render(LogMode::Full)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["call"] == "core.echo")
+        .map(|v| v["args"]["text"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(echoes, ["t2k0", "t2k1", "t0k0", "t0k1", "t1k0", "t1k1"], "`in` keeps list order; inner loop fastest");
+    // The plan (dry-run) shows the expansion too, offline.
+    let p = plan(&parse(text).unwrap(), &app.mcp_tools, &no_vars(), Mode::Read).unwrap();
+    assert_eq!(p.steps.len(), 12);
+    assert_eq!(p.steps[0].args["track"], json!(2));
+    // Loop var does not leak a shadow: reuse of a header var / enclosing var is refused.
+    for bad in [
+        "{\"slscript\":1,\"mode\":\"read\",\"vars\":{\"i\":1}}\n{\"for\":\"i\",\"range\":[0,2]}\n{\"end\":true}\n",
+        "{\"slscript\":1,\"mode\":\"read\"}\n{\"for\":\"i\",\"range\":[0,2]}\n{\"for\":\"i\",\"range\":[0,2]}\n{\"end\":true}\n{\"end\":true}\n",
+    ] {
+        assert_eq!(parse(bad).unwrap_err().exit, ExitCode::Invalid, "{bad}");
+    }
+}
+
+#[test]
+fn v417_script_loop_caps_refused_at_validation_exit_2() {
+    let mut app = five_app("v417caps");
+    let before = crate::mcp::testkit::structured(&mut app, "mixer.get", json!({"track": 0}));
+    let hdr = "{\"slscript\":1,\"mode\":\"write\"}\n";
+    let body = "{\"call\":\"mixer.set\",\"args\":{\"track\":0,\"control\":\"vol\",\"value\":1}}\n";
+    let nest = |d: usize| {
+        let mut s = String::from(hdr);
+        for k in 0..d {
+            s += &format!("{{\"for\":\"v{k}\",\"range\":[0,1]}}\n");
+        }
+        s += body;
+        s += &"{\"end\":true}\n".repeat(d);
+        s
+    };
+    assert!(parse(&nest(4)).is_ok(), "depth 4 is allowed");
+    // (script, expected message fragment, expected line)
+    let cases: Vec<(String, &str, usize)> = vec![
+        (format!("{hdr}{{\"for\":\"i\",\"range\":[0,4097]}}\n{body}{{\"end\":true}}\n"), "at most 4096 iterations", 2),
+        (format!("{hdr}{{\"for\":\"i\",\"in\":{}}}\n{body}{{\"end\":true}}\n", json!(vec![0; 4097])), "at most 4096 iterations", 2),
+        (nest(5), "nest at most 4", 6),
+        // 4096 x 3 body steps = 12 288 > 10 000 expanded steps (caught BEFORE cloning).
+        (format!("{hdr}{{\"for\":\"i\",\"range\":[0,4096]}}\n{body}{body}{body}{{\"end\":true}}\n"), "exceeds 10000 steps", 2),
+        // nested: each loop is within 4096 but the product explodes.
+        (format!("{hdr}{{\"for\":\"a\",\"range\":[0,4096]}}\n{{\"for\":\"b\",\"range\":[0,4096]}}\n{body}{{\"end\":true}}\n{{\"end\":true}}\n"), "exceeds 10000 steps", 3),
+        (format!("{hdr}{body}{{\"end\":true}}\n"), "without a matching `for`", 3),
+        (format!("{hdr}{{\"for\":\"i\",\"range\":[0,2]}}\n{body}"), "never closed", 2),
+        (format!("{hdr}{{\"for\":\"i\",\"range\":[2,0]}}\n{body}{{\"end\":true}}\n"), "start <= end", 2),
+        (format!("{hdr}{{\"for\":\"i\"}}\n{body}{{\"end\":true}}\n"), "exactly one of", 2),
+    ];
+    for (text, frag, line) in &cases {
+        let e = parse(text).expect_err(frag);
+        assert_eq!((e.exit, e.line), (ExitCode::Invalid, *line), "{frag}: {}", e.message);
+        assert!(e.message.contains(frag), "{frag}: {}", e.message);
+    }
+    // 10 000 expanded steps exactly is the ceiling (the body + the bind each count).
+    let ok = format!("{hdr}{{\"for\":\"i\",\"range\":[0,2500]}}\n{body}{body}{body}{{\"end\":true}}\n");
+    assert_eq!(parse(&ok).unwrap().steps.len(), 10_000);
+    // Nothing executed on the caught cases, and a runner-level invalid script exits 2.
+    let r = go_text_err(&mut app, &cases[0].0);
+    assert_eq!(r, ExitCode::Invalid);
+    let after = crate::mcp::testkit::structured(&mut app, "mixer.get", json!({"track": 0}));
+    assert_eq!(before, after, "no half-applied project");
+}
+
+/// parse → exit code of the failure (parse errors never reach `run`).
+fn go_text_err(_app: &mut App, text: &str) -> ExitCode {
+    parse(text).unwrap_err().exit
+}
+
+#[test]
+fn v417_script_poll_attempts_not_in_log_byte_identical() {
+    let (r1, t1, n1) = run_canned(POLL, 1);
+    let (r2, t2, n2) = run_canned(POLL, 5);
+    assert_eq!((r1.exit, r2.exit), (ExitCode::Ok, ExitCode::Ok), "{:?} {:?}", r1.error, r2.error);
+    // Different attempt counts (timing)…
+    assert_eq!((t1.polls, t2.polls), (1, 5));
+    assert_eq!(r1.poll_attempts, vec![(3, 1)]);
+    assert_eq!(r2.poll_attempts, vec![(3, 5)]);
+    assert_eq!((n1.0.len(), n2.0.len()), (0, 4), "slept between attempts only, never after the last");
+    assert!(n2.0.iter().all(|ms| *ms == 250), "fixed every_ms pacing");
+    // …byte-identical stdout log in every shape.
+    for m in [LogMode::Full, LogMode::Calls, LogMode::None] {
+        assert_eq!(r1.render(m), r2.render(m), "log shape {m:?}");
+    }
+    assert!(!r1.render(LogMode::Full).contains("attempt"), "attempts never in the log");
+    // One logical step = one request id: the attempt count never shifts later ids.
+    let ids = |t: &Canned| -> Vec<u64> {
+        t.reqs.iter().map(|q| serde_json::from_str::<Value>(q).unwrap()["id"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(ids(&t1), vec![1, 2, 3]);
+    assert_eq!(ids(&t2), vec![1, 2, 2, 2, 2, 2, 3]);
+    // The poll's final response is what the log records, and `as` captured it.
+    let log = r2.render(LogMode::Full);
+    let rec: Value = serde_json::from_str(log.lines().nth(2).unwrap()).unwrap();
+    assert_eq!((rec["call"].clone(), rec["poll"].clone(), rec["result"]["state"].clone()), (json!("mixer.get"), json!(true), json!("done")));
+}
+
+#[test]
+fn v417_script_poll_write_tool_refused_at_validation() {
+    let mut app = five_app("v417pw");
+    let before = crate::mcp::testkit::structured(&mut app, "mixer.get", json!({"track": 0}));
+    let text = r##"{"slscript":1,"mode":"write"}
+{"call":"mixer.set","args":{"track":0,"control":"vol","value":3}}
+{"poll":"mixer.set","args":{"track":0,"control":"vol","value":4},"until":[{"path":"row.vol","eq":4}],"every_ms":10,"max":3}
+"##;
+    let r = go(&mut app, text, &no_vars(), Mode::Write);
+    assert_eq!(r.exit, ExitCode::Invalid);
+    let e = r.error.unwrap();
+    assert_eq!(e.line, 3);
+    assert!(e.message.contains("only accepts READ tools"), "{}", e.message);
+    assert!(r.calls().is_empty(), "validation failed before the first call (the earlier write never ran)");
+    assert_eq!(before, crate::mcp::testkit::structured(&mut app, "mixer.get", json!({"track": 0})));
+    // Malformed polls are parse errors with their line; an unbounded one is refused.
+    for (tail, frag) in [
+        (r#"{"poll":"mixer.get","args":{"track":0},"until":[{"path":"vol","gte":0}]}"#, "explicit \"max\""),
+        (r#"{"poll":"mixer.get","args":{"track":0},"until":[{"path":"vol","gte":0}],"max":0}"#, "1..=1000"),
+        (r#"{"poll":"mixer.get","args":{"track":0},"until":[{"path":"vol","gte":0}],"max":1001}"#, "1..=1000"),
+        (r#"{"poll":"mixer.get","args":{"track":0},"until":[{"path":"vol","gte":0}],"max":3,"every_ms":10001}"#, "every_ms"),
+        (r#"{"poll":"mixer.get","args":{"track":0},"until":[],"max":3}"#, "at least one condition"),
+        (r#"{"poll":"mixer.get","args":{"track":0},"max":3}"#, "needs \"until\""),
+        (r#"{"poll":"mixer.get","args":{"track":0},"until":[{"path":"vol","gte":0}],"max":3,"optional":true}"#, "unknown key"),
+    ] {
+        let e = parse(&format!("{{\"slscript\":1,\"mode\":\"read\"}}\n{tail}\n")).unwrap_err();
+        assert_eq!((e.exit, e.line), (ExitCode::Invalid, 2), "{tail}");
+        assert!(e.message.contains(frag), "{tail}: {}", e.message);
+    }
+    // A read poll still passes schema validation of its args (unknown tool refused).
+    let e = go(&mut app, "{\"slscript\":1,\"mode\":\"read\"}\n{\"poll\":\"nope.tool\",\"until\":[{\"path\":\"a\",\"exists\":true}],\"max\":2}\n", &no_vars(), Mode::Read);
+    assert_eq!((e.exit, e.error.unwrap().line), (ExitCode::Invalid, 2));
+    // The plan marks polls.
+    let p = plan(&parse(POLL).unwrap(), &app.mcp_tools, &no_vars(), Mode::Read).unwrap();
+    assert!(p.render().contains("\"poll\":true"));
+}
+
+#[test]
+fn v417_script_poll_exhaustion_exit_6_with_the_polls_line() {
+    let (r, t, naps) = run_canned(POLL, 99);
+    assert_eq!(r.exit, ExitCode::Expect);
+    assert_eq!(r.exit.code(), 6);
+    let e = r.error.clone().unwrap();
+    assert_eq!(e.line, 3, "the poll's source line");
+    assert!(e.message.contains("never held within max=8"), "{}", e.message);
+    assert_eq!(t.polls, 8, "exactly `max` attempts");
+    assert_eq!(naps.0.len(), 7, "no nap after the last attempt");
+    assert_eq!(r.poll_attempts, vec![(3, 8)]);
+    assert_eq!(e.render("p.slscript"), format!("error: p.slscript:3: {}", e.message));
+    // Stopped there: the trailing echo never ran; the log carries the poll record + exit 6.
+    assert_eq!(r.calls().len(), 2);
+    let log = r.render(LogMode::Full);
+    assert!(log.contains("poll_exhausted") && log.lines().last().unwrap().contains("\"exit\":6"), "{log}");
+    assert!(!log.contains("\"attempts\"") && !log.contains("8 attempts"), "attempt count stays out of the log");
+    // A transport failure mid-poll keeps its own exit code (never retried).
+    struct Dead(u32);
+    impl Transport for Dead {
+        fn send(&mut self, _r: &Value) -> Result<Value, TransportError> {
+            self.0 += 1;
+            Err(TransportError::Failed("reset".into()))
+        }
+    }
+    let app = headless_app("v417dead");
+    let mut d = Dead(0);
+    let r = run(&parse(POLL).unwrap(), &app.mcp_tools, &no_vars(), Mode::Read, &mut d);
+    assert_eq!((r.exit, d.0), (ExitCode::Transport, 1));
+}
+
+#[test]
+fn v417_script_poll_through_real_dispatcher_and_in_loop() {
+    // A real read tool satisfied on attempt 1, polled once per loop iteration.
+    let text = r##"{"slscript":1,"mode":"read"}
+{"for":"t","range":[0,3]}
+{"poll":"mixer.get","args":{"track":"$t"},"until":[{"path":"vol","gte":0}],"every_ms":5,"max":3,"as":"g"}
+{"assert":[{"ref":"$g.vol","gte":0}]}
+{"end":true}
+"##;
+    let mut app = five_app("v417real");
+    let tools = app.mcp_tools.clone();
+    let mut naps = Naps::default();
+    let r = run_with_sleeper(&parse(text).unwrap(), &tools, &no_vars(), Mode::Read, &mut InProcess(&mut app), &mut naps);
+    assert_eq!(r.exit, ExitCode::Ok, "{:?}", r.error);
+    assert_eq!(r.calls().len(), 3);
+    assert_eq!(r.poll_attempts, vec![(3, 1), (3, 1), (3, 1)]);
+    assert!(naps.0.is_empty(), "a poll that holds immediately never sleeps");
+}
+
+#[test]
+fn v417_script_runner_source_sleeps_only_through_the_injected_sleeper() {
+    let src = include_str!("../script.rs");
+    let code = src.split("#[cfg(test)]").next().unwrap();
+    let joined: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    assert_eq!(joined.matches("sleeper.sleep_ms(").count(), 1, "exactly one pacing site");
+    for banned in ["thread::sleep", "Instant::now", "SystemTime"] {
+        assert!(!joined.contains(banned), "script.rs must not use `{banned}`");
+    }
+}
