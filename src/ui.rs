@@ -1530,6 +1530,10 @@ const COL_ROLL_BAR: Color32 = Color32::from_rgb(90, 220, 120);
 /// v296: height of the roll's ruler band (the bar-number strip at the top
 /// of the grid) — click/drag here moves the preview start marker.
 const ROLL_RULER_H: f32 = 16.0;
+/// v463 (card t_bc486faa): intermediate EDO key labels (8 px font, 9 px galley box)
+/// need a row at least this tall; at the old 6 px floor every 19-EDO row
+/// overprinted its neighbour (98 colliding pairs measured). Anchors always paint.
+const EDO_INTERMEDIATE_MIN_ROW_H: f32 = 9.0;
 const COL_CLIP: Color32 = Color32::from_rgb(72, 118, 196);
 const COL_CLIP_SEL: Color32 = Color32::from_rgb(128, 200, 255);
 const COL_GHOST: Color32 = Color32::from_rgb(120, 160, 120);
@@ -1663,6 +1667,10 @@ const COL_VEL_HOVER_TXT: Color32 = Color32::from_rgb(230, 230, 170);
 // MIN/MAX are the setter's sane clamps.
 const VEL_LANE_H: f32 = 30.0;
 const VEL_LANE_MIN_H: f32 = 12.0;
+/// v463 (card t_bc486faa): minimum y-gap between two velocity-lane reference
+/// LABELS (ppp/mf/fff). The 8 px font's ink is ~6 px tall; closer labels
+/// overprint. Default lane (30 px) gaps are 7.4 / 21.7 -> all three paint.
+const VEL_REF_LABEL_MIN_GAP: f32 = 6.0;
 const VEL_LANE_MAX_H: f32 = 240.0;
 
 // v273 (t_001da578): the velocity-lane VIEW LAW is ALWAYS 0..127. The
@@ -18108,6 +18116,23 @@ impl App {
         // ("easy start and end point edits and curvature amounts").
         let mut rbake = false;
         let sel_si = roll.sel_bend.filter(|i| *i < roll.pat.bend_segs.len());
+        // v463 (card t_bc486faa, UI sweep roll-overlap): the per-point curve
+        // TYPE strip (selected curve point's straight/settle/rush + amount)
+        // used to FLOAT as an overlay band on the canvas bottom, painted over
+        // the velocity lane's own label + bars (strip y697-712 vs lane label
+        // y699-708 at the default size). It now rides the toolbar's trailing
+        // slot like the glide controls (law 3: flow layout, never a floating
+        // band) - `None` when no point with an arriving segment is selected.
+        let sel_nb_c: Option<f32> = roll.sel_nb_pt.and_then(|(ni, pi)| {
+            roll.pat
+                .notes
+                .get(ni)
+                .and_then(|n| n.bend)
+                .and_then(|ci| roll.pat.note_bends.get(ci as usize))
+                .and_then(|nb| nb.pts.get(pi))
+                .map(|p| p.c.unwrap_or(0.0))
+        });
+        let mut nb_picked: Option<(&'static str, f32)> = None;
         ui.horizontal(|ui| {
                     // DAW-style routing: pick the TRACK whose instrument AND
                     // mixer chain previews this pattern.
@@ -18519,6 +18544,28 @@ impl App {
                     roll.pat.bake_bends();
                     roll.changed = true;
                 }
+                    } else if let Some(cur) = sel_nb_c {
+                        let w = crate::automation::shape_word(cur);
+                        ui.label(RichText::new("curve type:").weak().small())
+                            .on_hover_text("shape of the segment arriving at the selected curve point");
+                        for (name, val) in crate::automation::CURVE_TYPES.iter() {
+                            let tip = match *name {
+                                "straight" => "straight line into this point (amount 0.00)",
+                                "settle" => "rush away from the previous point, arrive SOFT here (+0.75)",
+                                _ => "ease away from the previous point, RUSH in here (-0.75)",
+                            };
+                            if ui
+                                .selectable_label(w == *name, *name)
+                                .on_hover_text(format!(
+                                    "{tip} \u{b7} amount: wheel over the point, or HOLD it and wheel (\u{b1}0.1 per notch, \u{b1}1 = strongest)"
+                                ))
+                                .clicked()
+                            {
+                                nb_picked = Some((*name, *val));
+                            }
+                        }
+                        ui.label(RichText::new(format!("amount {:+.2}", cur)).weak().small())
+                            .on_hover_text("curvature of the segment arriving at this point");
                     } else {
                     ui.label(
                         RichText::new(format!(
@@ -18532,6 +18579,34 @@ impl App {
                     );
                     }
                 });
+        // v463: apply the toolbar strip's pick (was the canvas-bottom band's
+        // body; same write + bake + echo, verbatim).
+        if let (Some((name, val)), Some((ni, pi))) = (nb_picked, roll.sel_nb_pt) {
+            let ci = roll.pat.notes.get(ni).and_then(|n| n.bend);
+            let mut done = false;
+            if let Some(ci) = ci {
+                if let Some(nb) = roll.pat.note_bends.get_mut(ci as usize) {
+                    if let Some(p) = nb.pts.get_mut(pi) {
+                        p.c = Some(val);
+                        roll.changed = true;
+                        roll.pat.bake_bends();
+                        done = true;
+                    }
+                }
+            }
+            if done {
+                let nm = roll
+                    .pat
+                    .notes
+                    .get(ni)
+                    .map(|n| note_name(n.note))
+                    .unwrap_or_default();
+                self.status = format!(
+                    "pitch curve: segment into point #{} > {name} ({val:+.2}) \u{b7} {nm}",
+                    pi + 1
+                );
+            }
+        }
         // Pure time conversions (closures over roll.pat would fight
         // the borrow checker while editing notes).
         let t_of = |tk: u32| -> f64 { tk as f64 * sec_per_beat / PPQ as f64 };
@@ -18726,7 +18801,7 @@ impl App {
                 }
             } else {
                 let lab = crate::tune::label(edo_n, edo_root, n.clamp(0, 127) as u8);
-                if lab.anchor || roll.row_h >= 6.0 {
+                if lab.anchor || roll.row_h >= EDO_INTERMEDIATE_MIN_ROW_H {
                     // v172: paint through the single EDO-label seam (a
                     // bound font pack composes glyph parts there; the
                     // anchor/intermediate tint stays the v166 law).
@@ -19226,8 +19301,18 @@ impl App {
             // three landmarks are always in-window — the v232 furniture
             // paints unconditionally (the v266 in-window gating died
             // with the scaled window).
+            // v463 (card t_bc486faa): the reference LINES always paint; a LABEL
+            // yields when it would sit closer than VEL_REF_LABEL_MIN_GAP to the
+            // previous painted one (a short lane stacked ppp/mf/fff on top of
+            // each other: 12 px lane = all three within 6 px). The default 30 px
+            // lane keeps all three (gaps 7.4 / 21.7 px).
+            let mut last_tag_y = f32::NEG_INFINITY;
             for (rv, tag) in [(21.0f32, "ppp"), (85.0, "mf"), (121.0, "fff")] {
                 let y = vel_bar_top(rv);
+                let tag_ok = (y - last_tag_y).abs() >= VEL_REF_LABEL_MIN_GAP;
+                if tag_ok {
+                    last_tag_y = y;
+                }
                 painter.line_segment(
                     [
                         egui::pos2(vel_lane.min.x, y),
@@ -19235,13 +19320,15 @@ impl App {
                     ],
                     egui::Stroke::new(1.0, COL_VEL_REF_LINE),
                 );
-                painter.text(
-                    egui::pos2(vel_lane.max.x - 3.0, y + 1.0),
-                    egui::Align2::RIGHT_TOP,
-                    tag,
-                    egui::FontId::proportional(8.0),
-                    COL_VEL_REF_TXT,
-                );
+                if tag_ok {
+                    painter.text(
+                        egui::pos2(vel_lane.max.x - 3.0, y + 1.0),
+                        egui::Align2::RIGHT_TOP,
+                        tag,
+                        egui::FontId::proportional(8.0),
+                        COL_VEL_REF_TXT,
+                    );
+                }
             }
             // Lane name (the legacy-glide strip's label language).
             // v273 (t_001da578): the view law is ALWAYS 0..127 — the
@@ -19989,7 +20076,7 @@ impl App {
                     roll.sel_nb_pt = Some((idx, pi));
                     self.status =
                         "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents \
-                         \u{b7} wheel = amount \u{b7} strip below = type"
+                         \u{b7} wheel = amount \u{b7} toolbar = type"
                             .into();
                     } else if mods.shift && !mods.command {
                         // v386 (card t_e3392369): Shift+LMB = PAINT (the FL
@@ -20955,13 +21042,16 @@ impl App {
                     )
                     .on_hover_text("Vertical zoom (pixels per semitone row) \u{b7} alt+wheel over the grid does this too");
                     let _ = p_changed(&rr, br0, &mut roll.row_h);
-                    ui.label(
+                    // v463 (card t_bc486faa): the hint TRUNCATES in flow (full text
+                    // stays in the hover) - at 827 px wide it ran 90 px past the
+                    // window's right edge at the default size.
+                    ui.add(egui::Label::new(
                         RichText::new(
                             "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} Ctrl+drag = box select \u{b7} Shift+drag = paint a row of notes \u{b7} right-click = menu \u{b7} Shift+RMB (drag) = sweep delete \u{b7} Z+drag in the velocity lane = curve",
                         )
                         .weak()
                         .small(),
-                    )
+                    ).truncate())
                     .on_hover_text(
                         "Shift+drag PAINTS a line of notes along the row you pressed (one per snap step) \
                          \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away \
@@ -20997,107 +21087,11 @@ impl App {
             }
             _ => {}
         }
-        // ---- v264 (card t_0dc36e26): per-point curve TYPE strip -------
-        // Identical interaction law as the automation manager: select a
-        // curve point and the named presets pop up on a band at the
-        // window's bottom. The roll body is ONE full-size canvas that
-        // cannot host a layout row, so the band is a translucent overlay
-        // at the canvas bottom edge just above the scrollbar — the
-        // strategic blank spot, visible only while a point is selected.
-        // TYPE = the documented c presets (automation::CURVE_TYPES —
-        // exactly the automation values); AMOUNT = wheel over the point
-        // (or HOLD it and wheel). Widgets paint AFTER the canvas
-        // interaction, so they win the hit-test overlap.
-        if let Some((ni, pi)) = roll.sel_nb_pt {
-            if rect.height() > 90.0 {
-                let info = roll
-                    .pat
-                    .notes
-                    .get(ni)
-                    .and_then(|n| n.bend)
-                    .and_then(|ci| roll.pat.note_bends.get(ci as usize))
-                    .and_then(|nb| nb.pts.get(pi))
-                    .map(|p| p.c);
-                if let Some(c_opt) = info {
-                    let cur = c_opt.unwrap_or(0.0);
-                    let w = crate::automation::shape_word(cur);
-                    let band = egui::Rect::from_min_max(
-                        egui::pos2(rect.min.x + 62.0, rect.max.y - SB - 30.0),
-                        egui::pos2(
-                            (rect.min.x + 620.0).min(rect.max.x - 4.0),
-                            rect.max.y - SB - 6.0,
-                        ),
-                    );
-                    ui.painter().rect_filled(band, 4.0, crate::kit::SB_STRIP_BED);
-                    let mut picked: Option<(&'static str, f32)> = None;
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(band), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("curve type:").weak().small())
-                                .on_hover_text("shape of the segment arriving at the selected curve point");
-                            for (name, val, tip) in
-                                crate::automation::CURVE_TYPES.iter().map(|(n, v)| {
-                                    (
-                                        *n,
-                                        *v,
-                                        match *n {
-                                            "straight" => {
-                                                "straight line into this point (amount 0.00)"
-                                            }
-                                            "settle" => {
-                                                "rush away from the previous point, arrive SOFT here (+0.75)"
-                                            }
-                                            _ => {
-                                                "ease away from the previous point, RUSH in here (-0.75)"
-                                            }
-                                        },
-                                    )
-                                })
-                            {
-                                if ui
-                                    .selectable_label(w == name, name)
-                                    .on_hover_text(format!(
-                                        "{tip} \u{b7} amount: wheel over the point, or HOLD it and wheel (\u{b1}0.1 per notch, \u{b1}1 = strongest)"
-                                    ))
-                                    .clicked()
-                                {
-                                    picked = Some((name, val));
-                                }
-                            }
-                            ui.label(RichText::new(format!("amount {:+.2}", cur)).weak().small())
-                                .on_hover_text(
-                                    "curvature of the segment arriving at this point",
-                                );
-                        });
-                    });
-                    if let Some((name, val)) = picked {
-                        let ci = roll.pat.notes.get(ni).and_then(|n| n.bend);
-                        let mut done = false;
-                        if let Some(ci) = ci {
-                            if let Some(nb) = roll.pat.note_bends.get_mut(ci as usize) {
-                                if let Some(p) = nb.pts.get_mut(pi) {
-                                    p.c = Some(val);
-                                    roll.changed = true;
-                                    roll.pat.bake_bends();
-                                    done = true;
-                                }
-                            }
-                        }
-                        if done {
-                            let nm = roll
-                                .pat
-                                .notes
-                                .get(ni)
-                                .map(|n| note_name(n.note))
-                                .unwrap_or_default();
-                            self.status = format!(
-                                "pitch curve: segment into point #{} > {name} ({val:+.2}) \u{b7} {nm}",
-                                pi + 1
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        // ---- v264 (card t_0dc36e26): per-point curve TYPE strip ------
+        // v463 (card t_bc486faa): MOVED to the toolbar's trailing slot (see
+        // `sel_nb_c` above) - the canvas-bottom overlay band painted over the
+        // velocity lane. Same presets (automation::CURVE_TYPES), same wheel
+        // amount law, same echo.
 
         // v273 (t_001da578): the draw-MODE band that lived here is MOVED
         // to the roll's TOP config row (the v266 picker's old toolbar
@@ -40931,7 +40925,6 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {
             clip_props_strip(ui, app);
         });
-        ui.separator();
         // v335 (card t_a4c0609e): the v68 center-area mix-page takeover
         // is RETIRED — the grid is never replaced; both mixer layouts
         // live inside the mixer subwindow (`mixer_window_body`).
@@ -49765,12 +49758,17 @@ mod tests {
             .expect("master registered");
         let dr = app.dock_rects[mi];
         let r = if dr[2] > 8.0 { dr } else { win_rect(&app, mi) };
+        // v457: the zeroize "0" is the LEFTMOST "0" inside the master rect
+        // (its left gutter). A first-match find went fragile once the header
+        // lost its rule row: a mixer-column "0" 9 px higher slid into the
+        // rect's top edge and won the probe.
         let z = galley_centers(&mut app, &ctx, "0", true)
             .into_iter()
-            .find(|c| {
+            .filter(|c| {
                 egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
                     .contains(*c)
             })
+            .min_by(|a, b| a.x.total_cmp(&b.x))
             .expect("MASTER OUT's \"0\" zeroize button is painted");
         frame(
             &mut app,
@@ -96440,6 +96438,184 @@ mod tests {
         assert!(hdr_none <= 70.0, "roll header regrew: {hdr_none}px");
     }
 
+    /// v463 probe helper: every painted text galley at a given screen size,
+    /// as (text, galley rect, clip rect).
+    fn v463_roll_texts(
+        app: &mut App,
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+    ) -> Vec<(String, egui::Rect, egui::Rect)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let from = out
+            .shapes
+            .iter()
+            .position(|cs| matches!(&cs.shape, egui::epaint::Shape::Text(t) if t.galley.text().contains("Piano roll")))
+            .unwrap_or(0);
+        let v = out
+            .shapes
+            .iter()
+            .skip(from)
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    Some((t.galley.text().trim().to_string(), r, cs.clip_rect))
+                }
+                _ => None,
+            })
+            .collect();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v
+    }
+
+    #[test]
+    fn v463_roll_curve_type_strip_rides_toolbar_not_lane() {
+        // The selected curve point's type strip is a TOOLBAR item (flow layout,
+        // law 3), disjoint from the velocity lane at every size, and still
+        // writes + echoes.
+        for (label, sz) in [
+            ("default", egui::vec2(1440.0, 853.0)),
+            ("fold853", egui::vec2(853.0, 600.0)),
+            ("min", egui::vec2(560.0, 380.0)),
+        ] {
+            let mut app = headless_app("v463strip");
+            let ctx = egui::Context::default();
+            app.piano_roll = Some(Box::new(v166_roll_rig()));
+            {
+                let r = app.piano_roll.as_mut().unwrap();
+                r.vscroll_px = 600.0;
+                r.pat.notes.push(crate::midipat::Note { ch: 0, note: 60, vel: 127, press: 0, start: 0, len: 240, bend: None });
+                r.pat.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, -150.0)]));
+                r.pat.notes[0].bend = Some(0);
+                r.pat.bake_bends();
+                r.sel_notes = vec![0];
+                r.sel_nb_pt = Some((0, 1));
+            }
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                texts = v463_roll_texts(&mut app, &ctx, sz);
+            }
+            let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas");
+            // lane = [bot - 30, bot], bot = canvas.max.y - 10 (no glide lane).
+            let lane = egui::Rect::from_min_max(
+                egui::pos2(cv.min.x, cv.max.y - 10.0 - VEL_LANE_H),
+                egui::pos2(cv.max.x, cv.max.y - 10.0),
+            );
+            // The toolbar's trailing slot is past the window edge at the fold
+            // and minimum sizes (clip = no galley; reaching it is the scroll
+            // card's ask), so the strip's presence is asserted at the default
+            // size only; the DISJOINT-from-lane claim holds at all three.
+            for word in ["curve type:", "straight", "settle", "rush", "amount"] {
+                let hits: Vec<_> = texts
+                    .iter()
+                    .filter(|(t, r, _)| t.starts_with(word) && r.min.y < cv.min.y)
+                    .collect();
+                if label == "default" {
+                    assert_eq!(hits.len(), 1, "{label}: toolbar paints {word:?} once: {hits:?}");
+                }
+                for h in &hits {
+                    assert!(!h.1.intersects(lane), "{label}: {word:?} {:?} overlaps the velocity lane {lane:?}", h.1);
+                }
+            }
+            // nothing of the old floating band remains over the canvas
+            assert!(
+                !texts.iter().any(|(t, r, _)| t.starts_with("curve type:") && r.min.y >= cv.min.y),
+                "{label}: no canvas-bottom curve-type band"
+            );
+        }
+        // Behavior survives the move (default size, real click).
+        let mut app = headless_app("v463stripclick");
+        let ctx = egui::Context::default();
+        app.piano_roll = Some(Box::new(v166_roll_rig()));
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note { ch: 0, note: 60, vel: 100, press: 0, start: 0, len: 480, bend: None });
+            r.pat.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, 300.0)]));
+            r.pat.notes[0].bend = Some(0);
+            r.pat.bake_bends();
+            r.sel_notes = vec![0];
+            r.sel_nb_pt = Some((0, 1));
+        }
+        frame(&mut app, &ctx, vec![]);
+        let br = galley_at_last(&mut app, &ctx, "rush").expect("rush preset painted");
+        click_pt(&mut app, &ctx, br.center());
+        frame(&mut app, &ctx, vec![]);
+        let c = app.piano_roll.as_ref().unwrap().pat.note_bends[0].pts[1].c;
+        assert_eq!(c, Some(-0.75), "rush writes c = -0.75 (status {})", app.status);
+        assert!(app.status.contains("rush"), "echo: {}", app.status);
+    }
+
+    #[test]
+    fn v463_roll_lane_and_key_labels_disjoint() {
+        // Velocity-lane ppp/mf/fff labels: painted ones never closer than
+        // VEL_REF_LABEL_MIN_GAP; the default 30 px lane keeps all three.
+        for (lane_h, want_all) in [(12.0f32, false), (30.0, true), (240.0, true)] {
+            let mut app = headless_app("v463lane");
+            let ctx = egui::Context::default();
+            app.piano_roll = Some(Box::new(v166_roll_rig()));
+            app.vel_lane_h = lane_h;
+            frame(&mut app, &ctx, vec![]);
+            let texts = v463_roll_texts(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+            let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas");
+            let mut ys: Vec<f32> = ["ppp", "mf", "fff"]
+                .iter()
+                .filter_map(|w| texts.iter().find(|(t, r, _)| t == w && cv.contains_rect(*r)).map(|(_, r, _)| r.min.y))
+                .collect();
+            if want_all {
+                assert_eq!(ys.len(), 3, "lane {lane_h}: all three reference labels paint");
+            }
+            assert!(!ys.is_empty(), "lane {lane_h}: at least one label paints");
+            ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            for w in ys.windows(2) {
+                assert!(w[1] - w[0] >= VEL_REF_LABEL_MIN_GAP - 0.01, "lane {lane_h}: labels {ys:?} overprint");
+            }
+        }
+        // EDO intermediate key labels: no two stacked labels overlap at any row zoom.
+        let back = crate::tune::get();
+        for row_h in [6.0f32, 8.0, 9.0, 11.0, 22.0] {
+            let mut app = headless_app("v463edo");
+            let ctx = egui::Context::default();
+            crate::tune::set(19, 0);
+            app.piano_roll = Some(Box::new(v166_roll_rig()));
+            app.piano_roll.as_mut().unwrap().row_h = row_h;
+            frame(&mut app, &ctx, vec![]);
+            let texts = v463_roll_texts(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+            let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas");
+            let keys: Vec<_> = texts
+                .iter()
+                .filter(|(_, r, _)| cv.contains_rect(*r) && r.min.x < cv.min.x + 30.0 && r.min.y > cv.min.y + 20.0 && r.min.y < cv.max.y - 12.0)
+                .collect();
+            assert!(keys.len() >= 3, "row_h {row_h}: key labels paint ({})", keys.len());
+            for a in 0..keys.len() {
+                for b in a + 1..keys.len() {
+                    let ov = keys[a].1.intersect(keys[b].1);
+                    assert!(!(ov.width() > 1.0 && ov.height() > 1.0), "row_h {row_h}: key labels {:?} x {:?} overprint", keys[a], keys[b]);
+                }
+            }
+        }
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v463_roll_footer_hint_stays_inside_window() {
+        let (mut app, ctx) = v166_open_roll("v463hint");
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let texts = v463_roll_texts(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+        let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
+        let hint = texts.iter().find(|(t, _, _)| t.starts_with("drag empty = draw")).expect("hint paints");
+        assert!(hint.1.max.x <= wr.max.x + 0.5, "hint {:?} runs past the window {wr:?}", hint.1);
+    }
+
     /// v447 (source): the retired controls are absent from production code and
     /// the schema; their single-home twins remain.
     #[test]
@@ -122995,6 +123171,100 @@ mod tests {
             assert!(!vb.contains(gone), "view_buttons must not carry {gone}");
         }
         assert!(vb.contains(concat!(".button(\"Ex", "port\")")), "Export stays");
+    }
+
+    /// v457 (card t_d684b376, UI sweep main/header): the main GUI's stacked
+    /// header rows are top bar -> grid toolbar -> (clip-props strip while one
+    /// clip is selected) -> ruler. The `ui.separator()` rule that used to sit
+    /// between the strip and the ruler (a 4th stacked row of pure chrome:
+    /// ~9 px of dead height at every window size) is retired - the ruler is
+    /// itself the boundary. Pins the consolidated geometry at the default
+    /// frame (ruler top, header height) and overlap-freeness at the default,
+    /// the 780x480 floor and the 853-px fold, with every strip control still
+    /// painted (reachable).
+    #[test]
+    fn v457_main_header_rows_consolidated_no_overlap() {
+        // Scan one frame at `size`; returns (text, rect) of every galley.
+        fn scan(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<(String, egui::Rect)> {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let hits = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        egui::Rect::from_min_size(t.pos + t.galley.rect.min.to_vec2(), t.galley.rect.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            hits
+        }
+        let mut app = headless_app("v457hdr");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        for w in 0..win_count(&app) {
+            set_visible(&mut app, w, false);
+        }
+        frame(&mut app, &ctx, vec![]);
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        // (a) nothing selected: topbar + toolbar only -> ruler hugs the toolbar.
+        app.sel_clips.clear();
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let rr = app.ruler_rect.expect("ruler painted");
+        assert!(rr.min.y <= 78.0, "2-row header: ruler top {:.1} must stay <= 78 (was 86 with the rule)", rr.min.y);
+        // (b) one clip selected: the strip is the third (and last) header row.
+        app.select_one((0, 0, 0));
+        for (w, h) in [(1440.0f32, 853.0f32), (1440.0, 2600.0), (780.0, 480.0), (900.0, 853.0)] {
+            for _ in 0..3 {
+                scan(&mut app, &ctx, egui::vec2(w, h));
+            }
+            let hits = scan(&mut app, &ctx, egui::vec2(w, h));
+            let rr = app.ruler_rect.expect("ruler painted");
+            let tool = hits.iter().find(|(t, _)| t == "Automation").expect("toolbar row paints").1;
+            assert!(tool.max.y <= rr.min.y, "{w}x{h}: toolbar {tool:?} clear of the ruler {rr:?}");
+            let mut strip_bottom = tool.max.y;
+            for needle in ["gain", "fade in", "fade out"] {
+                let r = hits
+                    .iter()
+                    .filter(|(t, r)| t.contains(needle) && r.min.y > tool.max.y)
+                    .map(|(_, r)| *r)
+                    .next();
+                let r = r.unwrap_or_else(|| panic!("{w}x{h}: strip control {needle:?} must stay painted (reachable)"));
+                assert!(r.max.y <= rr.min.y + 0.5, "{w}x{h}: {needle:?} {r:?} overlaps the ruler {rr:?}");
+                strip_bottom = strip_bottom.max(r.max.y);
+            }
+            // Header height: strip bottom -> ruler top is the item gap only (no rule row).
+            assert!(
+                rr.min.y - strip_bottom <= 8.0,
+                "{w}x{h}: {:.1} px between the strip and the ruler - a stacked rule/row crept back",
+                rr.min.y - strip_bottom
+            );
+            if (w, h) == (1440.0, 853.0) {
+                assert!(rr.min.y <= 99.0, "3-row header: ruler top {:.1} must stay <= 99 (was 105.8)", rr.min.y);
+            }
+        }
+        // Source polarity (needles split so this pin never matches itself):
+        // no ui.separator() between the strip call and the timeline math.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").unwrap_or(src.len())];
+        let cp = &prod[prod.find(concat!("fn central_", "panels(")).unwrap()..];
+        let seam = &cp[cp.find(concat!("clip_props_", "strip(ui, app);")).unwrap()
+            ..cp.find(concat!("let sr = app.", "sample_rate.max(1) as f64;")).unwrap()];
+        assert!(!seam.contains(concat!("ui.sepa", "rator()")), "no rule row between the clip strip and the ruler");
     }
 }
 
