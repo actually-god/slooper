@@ -24,6 +24,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   release each bar under the stroke takes the curve's height at its horizontal
   midpoint (selected notes only when a selection exists), as one undo step.
   Bars mode is unchanged.
+- **Arrow keys nudge on every editing surface.** In the grid, Left/Right move
+  the selected clips by the snap unit (one sample with snap off; Shift = one
+  bar) and Up/Down do nothing. In the piano roll, Left/Right move note starts
+  by one snap step and Up/Down by one semitone (Shift = a beat or an octave).
+  Over the automation curve, the arrows move the selected node in time and
+  value. The keys are rebindable in Settings ▸ editing. (PR #367)
+- **Piano roll: Ctrl+X cuts the selected notes.** The roll's clipboard menu
+  gains a *Cut notes (Ctrl+X)* row. (PR #360)
+- **Delete and Backspace reach more items.** With the pointer over a bound
+  MIDI or key control row, an automation node, a drum step or a roll pitch
+  glide, Delete/Backspace removes that item — the same action as its remove
+  button or right-click. Asset rack rows are unchanged. (PR #369)
 
 ### Fixed
 
@@ -31,6 +43,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   The resolver's panic guard was unreachable in the shipped build (the process
   panic hook aborted first); it now stands down for the guard, so a hostile or
   malformed theme degrades to the built-in look with a stated error.
+- **Project assets no longer empty themselves after a take.** A committed
+  take dropped out of the pinned project-assets section about two seconds
+  after it was recorded. Membership is now stored on the asset, not inferred
+  from the rack. (PR #337)
+- **The MIDI monitor shows what fits in a narrow panel.** Rows stack their
+  parts when the panel is too narrow instead of clipping to blank, so the
+  timestamp and event name stay visible at the stock dock width. (PR #339)
+- **Confirmation dialogs block the shortcuts behind them.** While a confirm
+  dialog is open, Space, Delete, Backspace, Ctrl+S and the clipboard keys no
+  longer act on the project behind it. Escape still cancels. (PR #358)
 - **Pressing a tab or header control no longer flashes the dock ghost.**
   A header press is now a pending tap: the blue dock preview appears only
   once the pointer travels a few pixels or the press is held briefly.
@@ -45,6 +67,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Settings no longer lists theme issues.** The per-theme "theme issues"
+  list is gone from Settings. A theme file that fails to load is reported
+  instead in the status line as `<file>:<line>:<col>: <message>`, on
+  `reload` and when you select that theme.
 - **Sidechain Compressor folded into Compressor.** The stock Compressor
   gains a **duck** slider (how much of the computed gain reduction is
   applied; 100% = the old behavior, so existing chains and presets sound
