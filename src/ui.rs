@@ -24922,17 +24922,17 @@ impl App {
         if self.sample_rate == 0 {
             return;
         }
-        // v203: publish the RT end-park exemption BEFORE the transport
-        // opens. RT parks AND switches off a transport running at the
-        // project end unless Engine::recording() is set (v37 R5); the
-        // per-frame mirror at the top of logic() publishes it a frame
-        // late and the recorder arms later still, so in that window the
-        // first RT block kills the transport we are about to start —
-        // and in LOOP mode the transport wraps a degenerate 1-sample
-        // region (empty project: proj_len floored to 1), i.e. a frozen
-        // playhead that reads as "playback does not roll". logic()'s
-        // mirror stays the OWNER: it clears this pre-set on the next
-        // frame if no recorder actually armed.
+        // v203: publish the RT recording exemption BEFORE the transport
+        // opens. (The v474 transport no longer parks at the project end,
+        // so the end-park half of the original reason is gone.) What
+        // remains load-bearing: in LOOP mode an empty project wraps a
+        // degenerate 1-sample region (proj_len floored to 1) - a frozen
+        // playhead that reads as "playback does not roll" - unless
+        // Engine::recording() is set (v37 R5) before the first RT block;
+        // the per-frame mirror at the top of logic() publishes it a frame
+        // late. Pinned by audio::tests::v545_loop_on_empty_project_rolls_
+        // only_with_recording_exemption. logic()'s mirror stays the OWNER:
+        // it clears this pre-set on the next frame if no recorder armed.
         self.backend.engine.set_recording(true);
         if self.backend.engine.transport_on() {
             return;
@@ -101433,12 +101433,12 @@ mod tests {
         }
     }
 
-    /// v203: the arm ACTION must publish the RT end-park exemption
+    /// v203: the arm ACTION must publish the RT recording exemption
     /// (`Engine::recording()`, v37 R5) synchronously — the per-frame
-    /// mirror at the top of `logic()` lands up to a frame late, and RT
-    /// blocks park a transport running (near) the project end without the
-    /// exemption (audio::tests::v203_rt_transport_parks_at_end... holds
-    /// that law). Direct call: the asserts run in the click callback's
+    /// mirror at the top of `logic()` lands up to a frame late, and a
+    /// LOOP-mode transport on an empty project freezes on a 1-sample
+    /// region without the exemption (audio::tests::v545_loop_on_empty_
+    /// project_rolls_only_with_recording_exemption pins that law). Direct call: the asserts run in the click callback's
     /// own sequence, before any frame tick. `logic()`'s mirror stays the
     /// owner: it clears a pre-set whose recorder never armed next frame.
     #[test]
