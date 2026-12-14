@@ -8811,6 +8811,26 @@ impl App {
                     .collect(),
             );
             crate::synth::set_host_trims(trims);
+            // v442 (card t_64880107): the per-recording envelope table
+            // rides the same push (same id-indexing rule, v63 snapshot).
+            let envs: Arc<Vec<crate::synth::HostEnv>> = Arc::new(
+                self.assets
+                    .iter()
+                    .map(|a| {
+                        self.sample_edits
+                            .get(&a.path.to_string_lossy().into_owned())
+                            .map(|e| crate::synth::HostEnv {
+                                attack_ms: e.env_attack_ms,
+                                decay_ms: e.env_decay_ms,
+                                sustain: e.env_sustain,
+                                release_ms: e.env_release_ms,
+                                curve: e.env_curve,
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+            );
+            crate::synth::set_host_envs(envs);
         }
         let arr = Arc::new(self.arr.clone());
         let len = self.total_len();
@@ -99457,6 +99477,51 @@ mod tests {
         let idx = v198_host_seed(&app, &key);
         assert_eq!((crate::synth::HOST.load_loop)(idx, &mut a, &mut b), 0, "off publishes 0");
         v198_host_clear();
+    }
+
+    #[test]
+    fn v442_env_fields_published_by_push_project_id_indexed() {
+        // The per-recording env table rides push_project next to the trim
+        // table, indexed by ASSET id (v63 snapshot rule): the asset with an
+        // env edit answers it, every other asset answers "all auto".
+        let (mut app, _ctx, key) = v198_open_editor("v442env");
+        let idx = v198_host_seed(&app, &key);
+        crate::synth::set_host_envs(Arc::new(vec![]));
+        let mut q = SynthEnvV1Probe::default();
+        assert_eq!(q.ask(idx), 0, "no env edit = all auto (non-vacuity baseline)");
+        app.sample_edits.insert(
+            key.clone(),
+            SampleEdit {
+                env_attack_ms: Some(2.5),
+                env_sustain: Some(2.0),
+                env_curve: Some(1),
+                ..Default::default()
+            },
+        );
+        app.push_project();
+        assert_eq!(q.ask(idx), 1, "push_project published the env edit");
+        assert_eq!(q.0.mask, 1 | 4 | 16, "only the SET fields are present");
+        assert_eq!((q.0.attack_ms, q.0.sustain, q.0.curve), (2.5, 1.0, 1), "clamped values served");
+        for other in 0..app.assets.len() as u32 {
+            if other != idx {
+                assert_eq!(q.ask(other), 0, "asset {other} has no edit: all auto");
+            }
+        }
+        // Clearing the edit republishes all-auto in the same push step.
+        app.sample_edits.remove(&key);
+        app.push_project();
+        assert_eq!(q.ask(idx), 0, "removing the edit republishes all-auto");
+        crate::synth::set_host_envs(Arc::new(vec![]));
+        v198_host_clear();
+    }
+
+    #[derive(Default)]
+    struct SynthEnvV1Probe(crate::synth::SynthEnvV1);
+    impl SynthEnvV1Probe {
+        fn ask(&mut self, id: u32) -> u8 {
+            self.0 = Default::default();
+            (crate::synth::HOST.load_env)(id, &mut self.0)
+        }
     }
 
     #[test]

@@ -181,6 +181,11 @@ struct Buf {
     lxf: u32,
     ts: f64,
     te: f64,
+    /// v442: per-recording envelope record (SynthHostV1::load_env), polled
+    /// every sync like the region/trim. READ-ONLY this pass: no voice
+    /// consults it yet (the engine card wires it) - output is unchanged.
+    #[allow(dead_code)]
+    env: SynthEnvV1,
     data: std::rc::Rc<std::vec::Vec<f32>>,
 }
 
@@ -427,8 +432,14 @@ fn sync_bufs(s: &mut Sampler) {
         // reason). Meaningless while the region is OFF — the voice only
         // consults it behind `lend > lst`, so 0 = linear is safe here.
         let lxf = if ls < le { (host.load_loop_xf)(id) } else { 0 };
+        // v442: envelope record, same every-sync rule; mask 0 = all auto.
+        let mut env = SynthEnvV1::default();
+        if (host.load_env)(id, &mut env) != 1 {
+            env = SynthEnvV1::default();
+        }
         if ptr == known.0 && info.len == known.1 {
             if let Some(b) = s.cache.get_mut(&id) {
+                b.env = env;
                 b.lst = ls;
                 b.lend = le;
                 b.lxf = lxf;
@@ -458,6 +469,7 @@ fn sync_bufs(s: &mut Sampler) {
                 lxf,
                 ts: tstart,
                 te: tend,
+                env,
                 data: std::rc::Rc::new(data),
             },
         );
