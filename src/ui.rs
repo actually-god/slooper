@@ -24677,6 +24677,7 @@ impl App {
                 pan: self.trk_pan[t],
                 on: self.backend.engine.track_on(t),
                 solo: self.backend.engine.track_solo(t),
+                chain_on: self.backend.engine.chain_enabled(t), // v402
                 // v219: the per-track clip-xf mirror rides the save
                 // (custom name travels; resolution happens at publish).
                 clip_xf: self.track_xf[t].0,
@@ -25096,6 +25097,8 @@ impl App {
                 self.backend.cmd(Cmd::SetTrackOn { i: t, on: pt.on });
                 // v215: solo is mixer state too — load beside mute.
                 self.backend.engine.set_track_solo(t, pt.solo);
+                // v402: whole-chain enable is mixer state too.
+                self.backend.engine.set_chain_enabled(t, pt.chain_on);
                 // v219: clip-overlap crossfade is mixer state — the app
                 // mirror is set here; the engine publish runs AFTER the
                 // synth-setup section (below) so a `custom` name resolves
@@ -101119,6 +101122,34 @@ mod tests {
             "reload restores the solo (engine-side)"
         );
         assert!(app.backend.engine.solo_active());
+    }
+
+    /// v402 (card t_baf9fa60): the per-track whole-chain enable rides the
+    /// real save -> load path (engine flag -> ProjTrack.chain_on -> engine).
+    #[test]
+    fn v402_chain_enable_persists_project_roundtrip() {
+        let mut app = headless_app("v402persist");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.backend.engine.chain_enabled(2), "default enabled");
+        app.backend.engine.set_chain_enabled(2, false);
+        app.do_save("v402persist");
+        let p = project::project_path(&app.projects_dir(), "v402persist");
+        let txt = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            txt.contains("\"chain_on\": false"),
+            "the file carries the disabled chain"
+        );
+        app.backend.engine.set_chain_enabled(2, true);
+        app.test_load_all(&p);
+        assert!(
+            !app.backend.engine.chain_enabled(2),
+            "reload restores the bypass (engine-side)"
+        );
+        assert!(app.backend.engine.chain_enabled(0), "other tracks stay enabled");
     }
 
     /// v219 (CLIP-XF, card t_9fa8e8ad AC2/AC4): the track-head menu's
