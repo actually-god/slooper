@@ -1598,7 +1598,7 @@ mod v456_embed_scroll_tests {
         let prod = &ui[..ui.find("\nmod tests").expect("mod tests anchor")];
         let needle_a = concat!("crate::vstedit::embed_scroll", "_extent(");
         let needle_b = concat!("crate::vstedit::set_container", "_scroll(");
-        assert_eq!(prod.matches(needle_a).count(), 1);
+        assert_eq!(prod.matches(needle_a).count(), 2); // offered-slot + live-viewport re-derive
         assert_eq!(prod.matches(needle_b).count(), 1);
     }
 }
