@@ -26,7 +26,6 @@ hides, and the alternate path that still reaches it.
 | `topbar.applied_label` | the `applied: N in / M out` I/O suffix | the status strip's live idle summary |
 | `hints.inline` | the parenthetical hints `(off: 1 sample)` and `(drag the ruler handles)` | the snap toggle and the loop handles themselves; the status strip echoes the state |
 | `mixer.strip_readout` | the strip's `0c/1L` clip / lane counter | the strip's `+` / `−` lane buttons (the status line names the lane count); the arrangement's own lane rows |
-| `roll.zoom_buttons` | the piano roll's `−` / `+` zoom buttons | Ctrl+wheel (pointer-anchored) and the `zoom time` slider |
 | `fx.preset_label` | the plugin editor's `user preset` caption | the preset combo's own text plus the Load / Save / Delete buttons and their hovers |
 
 Window suggestions (`suggest.windows`: `show_midi`, `show_binds`,
@@ -84,7 +83,7 @@ numbers drift).
 | arrangement + topbar | 25 / 4 | 15 / 4 |
 | mixer | 101 / 103 | 95 / 93 |
 | plugin editor | 24 / 4 | 19 / 4 |
-| piano roll (config rows) | 36 / 72 | 33 / 70 |
+| piano roll (config rows) | 34 / 72 | 33 / 70 |
 
 ## Writing your own
 
