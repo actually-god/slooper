@@ -59823,6 +59823,29 @@ mod tests {
         let out_a = v338_frame(&mut app, &ctx, vec![]);
         let ca = v338_shapes_in(&out_a, meter);
         assert!(ca > cb, "the VU needle must add paint: {ca} vs {cb}");
+        // v397 (ANALOG-S7, defect D3) retarget: the needle + dome are anchored
+        // over the BAR COLUMNS only (x < the dB tick strip at +34 px) — never
+        // the label column — and the `skins.meter` housing joins the face.
+        // The full galley-overlap proof is v397_vu_needle_clear_of_label_galleys.
+        let needle = egui::Color32::from_rgb(0xd9, 0xa4, 0x5f);
+        let tip: Vec<egui::Pos2> = out_a
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.color == needle && stroke.width == 2.0 && meter.contains(points[0]) =>
+                {
+                    Some(points[1])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tip.len(), 1, "exactly one needle line paints on the face: {tip:?}");
+        assert!(
+            tip[0].x < meter.min.x + 34.0,
+            "the needle tip {:?} must sit over the bar columns, left of the dB labels",
+            tip[0]
+        );
         // Closed: the anchors drop (row 18 — never a stale rect).
         app.show_master = false;
         let _ = v338_frame(&mut app, &ctx, vec![]);
@@ -117435,8 +117458,17 @@ mod tests {
             best
         };
         let (points, line) = (run(false), run(true));
+        v397_activate(|sk| {
+            if let Some(s) = sk.spectrum.as_mut() {
+                s.trace_phosphor = false;
+            }
+        });
+        let line_plain = run(true);
         v397_reset();
-        eprintln!("DIAG v397 budget: POINTS {points:.3} ms · LINE+phosphor {line:.3} ms vs {FRAME_BUDGET_MS} ms");
+        eprintln!(
+            "DIAG v397 budget: POINTS {points:.3} ms · LINE+phosphor {line:.3} ms (plain LINE {line_plain:.3} ms; phosphor delta {:.3} ms) vs {FRAME_BUDGET_MS} ms",
+            line - line_plain
+        );
         assert!(points < FRAME_BUDGET_MS, "POINTS+ladder master pass {points:.3} ms exceeds {FRAME_BUDGET_MS} ms");
         assert!(line < FRAME_BUDGET_MS, "LINE+phosphor master pass {line:.3} ms exceeds {FRAME_BUDGET_MS} ms");
     }
