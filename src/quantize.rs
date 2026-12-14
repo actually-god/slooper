@@ -38,6 +38,19 @@ pub fn denom_of_steps(steps: u32) -> u32 {
     steps.max(1).saturating_mul(BEATS_PER_WHOLE)
 }
 
+/// v391 (custom snap fractions 2/4): the built-in steps-per-beat values —
+/// the ONLY steps a saved selector may legally carry. `ui::SUBDIVISIONS`
+/// must agree with this list (pinned); anything else stored in
+/// `q_sub`/`snap_sub`/`auto_snap_sub` (hand-edited config) falls back at
+/// resolve time ([`crate::config::resolve_snap_denom`]) — no consumer ever
+/// sees a dangling selection.
+pub const BUILTIN_STEPS: [u32; 6] = [1, 2, 3, 4, 6, 8];
+
+/// v391: true when `steps` is one of the built-in rows.
+pub fn is_builtin_steps(steps: u32) -> bool {
+    BUILTIN_STEPS.contains(&steps)
+}
+
 /// Grid-unit length in samples for a `1/n` whole-note step. For the
 /// built-ins this is bit-identical to [`unit_samples`] (`4x` and `/4` are
 /// exact power-of-two scalings); `n = 0` is treated as 1.
