@@ -909,6 +909,10 @@ checkbox. On the grid toolbar:
   row switches back to it. While a custom snap is on, the timeline draws its
   grid lines like any other snap step. (The metronome click subdivision keeps
   the six built-in rows.)
+  To remove a saved fraction, click the small **×** beside it in either
+  dropdown: it disappears from every selector and from your settings, and any
+  selector that had it picked falls back to its built-in row (with a status
+  message). The six built-in rows have no × and cannot be deleted.
 - **auto-quantize** — every fresh recording is quantized on the way into
   the rack.
 
