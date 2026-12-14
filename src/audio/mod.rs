@@ -4318,7 +4318,7 @@ fn render_midi_vst(
     let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
     // v164: this offline bounce feeds a plugin too — it gets its OWN EDO
     // residual currency (a bounce never shares state with the live feeds).
-    let mut res = [0.0f32; 16];
+    let mut res = EdoRes::default();
     let mut i = 0usize;
     let mut done = 0usize;
     while done < out.len() {
@@ -4799,6 +4799,139 @@ pub(crate) fn tune_st(d1: u8, d2: u8) -> f64 {
     ((((d2 & 0x7F) as i32) << 7 | (d1 & 0x7F) as i32) - 8192) as f64 / 8192.0
 }
 
+/// v416 (card t_12453b40): voice-table capacity of one [`EdoRes`]. A chord
+/// rarely holds more than a dozen notes per track; a full table degrades to
+/// the legacy shared-channel path (never drops a note).
+pub(crate) const EDO_VOICES: usize = 24;
+
+/// Two residuals closer than this (semitones, 0.01 cent) are the SAME pitch
+/// offset: such notes may share one channel wheel.
+const EDO_RES_EPS: f32 = 1e-4;
+
+/// One sounding hosted note staged by [`stage_edo`]'s bend path: the
+/// physical key as written (`src` channel + `phys`), and what actually went
+/// on the wire (`wire` channel + `key`).
+#[derive(Clone, Copy, Default)]
+struct EdoVoice {
+    src: u8,
+    phys: u8,
+    wire: u8,
+    key: u8,
+}
+
+/// Per-(track, feed-context) EDO staging state for [`stage_edo`].
+///
+/// * `res[w]` — the EDO residual (semitones) currently on WIRE channel `w`'s
+///   pitch wheel (v164: lane/curve bends compose with it).
+/// * v416: `voices` — every sounding note staged through the pitch-bend
+///   path. Raw MIDI pitch bend is CHANNEL-wide, so a non-12 EDO chord whose
+///   notes need DIFFERENT residuals cannot share a channel: the conflicting
+///   note is rotated onto a free wire channel (MPE-style, one bend per
+///   note) and its note-off follows it. `src_seen` = channels that have
+///   carried a note as SOURCE (rotation prefers channels that never did).
+#[derive(Clone, Copy)]
+pub(crate) struct EdoRes {
+    res: [f32; 16],
+    /// Residual last INJECTED on each wire channel's wheel (what the plugin
+    /// latched): a note needing a different one re-sends, an in-tune note
+    /// after a bent one re-centers.
+    wheel: [f32; 16],
+    voices: [EdoVoice; EDO_VOICES],
+    n: u8,
+    src_seen: u16,
+}
+
+impl Default for EdoRes {
+    fn default() -> Self {
+        EdoRes {
+            res: [0.0; 16],
+            wheel: [0.0; 16],
+            voices: [EdoVoice::default(); EDO_VOICES],
+            n: 0,
+            src_seen: 0,
+        }
+    }
+}
+
+impl std::ops::Index<usize> for EdoRes {
+    type Output = f32;
+    fn index(&self, c: usize) -> &f32 {
+        &self.res[c]
+    }
+}
+
+impl EdoRes {
+    /// Forget every tracked voice (their synth was `all_off`ed / seeked).
+    pub(crate) fn clear_voices(&mut self) {
+        self.n = 0;
+        self.src_seen = 0;
+    }
+
+    /// Test/inspection: the residual currently on `c`'s wheel bookkeeping.
+    #[cfg(test)]
+    pub(crate) fn tracked(&self) -> usize {
+        self.n as usize
+    }
+
+    fn live(&self) -> &[EdoVoice] {
+        &self.voices[..self.n as usize]
+    }
+
+    /// Oldest voice staged for `(src, phys)`.
+    fn find(&self, src: usize, phys: u8) -> Option<usize> {
+        self.live().iter().position(|v| v.src as usize == src && v.phys == phys)
+    }
+
+    fn remove(&mut self, i: usize) -> EdoVoice {
+        let v = self.voices[i];
+        let n = self.n as usize;
+        self.voices.copy_within(i + 1..n, i);
+        self.n -= 1;
+        v
+    }
+
+    fn push(&mut self, v: EdoVoice) {
+        if (self.n as usize) < EDO_VOICES {
+            self.voices[self.n as usize] = v;
+            self.n += 1;
+        }
+    }
+
+    fn busy(&self, w: usize) -> bool {
+        self.live().iter().any(|v| v.wire as usize == w)
+    }
+
+    /// Wire channels OTHER than `c` carrying notes sourced from `c`
+    /// (bit per channel): lane/CC/pressure follow their notes there.
+    fn mirror_mask(&self, c: usize) -> u16 {
+        self.live()
+            .iter()
+            .filter(|v| v.src as usize == c && v.wire as usize != c)
+            .fold(0u16, |m, v| m | 1 << v.wire)
+    }
+
+    /// Wire channel for a new note on source channel `c` needing residual
+    /// `r`: `c` itself unless it already carries notes at a DIFFERENT
+    /// residual, then a free channel (never-a-source first, high to low),
+    /// else None (table/channels exhausted -> caller shares `c`, legacy).
+    fn pick_wire(&self, c: usize, r: f32) -> Option<usize> {
+        if !self.busy(c) || (self.res[c] - r).abs() <= EDO_RES_EPS {
+            return Some(c);
+        }
+        for pass in 0..2 {
+            for w in (0..16usize).rev() {
+                if pass == 0 && self.src_seen >> w & 1 != 0 {
+                    continue;
+                }
+                if !self.busy(w) {
+                    return Some(w);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// v164 (card t_0c73850c): EDO-aware MIDI staging — the single source in
 /// front of EVERY `evq.push` that feeds a hosted plugin (four live paths +
 /// `render_midi_vst`; v150 single-source doctrine).
@@ -4816,16 +4949,25 @@ pub(crate) fn tune_st(d1: u8, d2: u8) -> f64 {
 /// into the track's announced bend range and fires the RPN0 burst on its
 /// own; the v164 spike (since retired; live arbiter `examples/v165_bend_probe.rs`, ADLplug) proved
 /// plugins LATCH that pre-note bend from the note's first sample. Lane
-/// bends (kind 5) compose with the track's last-note residual kept in
+/// bends (kind 5) compose with the wire channel's residual kept in
 /// `res[ch]`, so a glide moves RELATIVE to the EDO offset instead of
-/// erasing it.
+/// erasing it. Because the wheel LATCHES, an in-tune note after a bent one
+/// re-centers it first (v416; the pre-v416 stream left the old bend on).
 ///
-/// Documented limits (raw-MIDI physics): pitch bend is CHANNEL-wide, so
-/// mono/legato lines retune exactly while chords on one channel share the
-/// last injected residual; two physical keys that share a nearest key play
-/// one voice (the later note-off stops it). A track bend range of 0 parks
-/// the injected wheel at center — residuals are then lost and the nearest
-/// key alone decides the pitch.
+/// v416 (card t_12453b40): pitch bend is CHANNEL-wide, so chord notes that
+/// need DIFFERENT residuals cannot share one channel. On this (bend) path
+/// each note is therefore MPE-rotated: a note whose residual differs from
+/// the notes already sounding on its channel goes to a FREE channel with its
+/// own bend, its note-off follows it (voice table in [`EdoRes`]), and lane /
+/// CC / pressure for the source channel are mirrored to the channels its
+/// notes occupy. Mono lines, single notes and chords whose notes share one
+/// residual stay on the source channel — byte-identical to before. Limits:
+/// a plugin that ignores MIDI channels (omni, the usual VST2) sounds the
+/// exact chord; a plugin that routes by channel (multitimbral parts) hears
+/// the rotated notes on other parts; when all 16 channels / the voice table
+/// are exhausted the legacy shared-bend behavior applies (never a dropped
+/// note). A track bend range of 0 parks the wheel at center — residuals are
+/// then lost and the nearest key alone decides the pitch.
 ///
 /// v400 (card t_fa75827a): `tuned` = the target entry takes an EXACT
 /// per-note tuning (`StageEntry::per_note_tuning` — a CLAP that
@@ -4844,16 +4986,21 @@ pub(crate) fn stage_edo(
     ch: u8,
     d1: u8,
     d2: u8,
-    res: &mut [f32; 16],
+    res: &mut EdoRes,
     tuned: bool,
 ) {
     let (n, root) = crate::tune::get();
-    if n == 12 {
+    if n == 12 && res.n == 0 {
         // Bit-identical fast path for every unretuned session.
         evq.push((off, midi3_raw(kind, ch, d1, d2)));
         return;
     }
     let c = (ch & 0x0F) as usize;
+    // Bend-wire writer: one roll-space bend (the ONE emitter, v150) on `w`.
+    let bend = |evq: &mut Vec<(usize, [u8; 3])>, at: usize, w: usize, st: f32| {
+        let raw = crate::midipat::st_to_bend(st);
+        evq.push((at, midi3_raw(5, w as u8, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8)));
+    };
     match kind {
         3 => {
             let (key, r) = crate::tune::residual(n, root, d1);
@@ -4861,37 +5008,48 @@ pub(crate) fn stage_edo(
                 // Exact per-note pitch: the residual rides WITH the note,
                 // never on the shared channel wheel. Always emitted (even
                 // r == 0) so a stale tuning can never leak between notes.
-                res[c] = 0.0;
+                res.res[c] = 0.0;
                 let raw = tune_raw(r);
                 evq.push((off, midi3_raw(8, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8)));
                 evq.push((off, midi3_raw(3, ch, key, d2)));
                 return;
             }
-            res[c] = r;
-            if r != 0.0 {
+            res.src_seen |= 1 << c;
+            // A retrigger of a still-held (src, phys) replaces its entry
+            // (the plugin retriggers that key; one voice per physical key).
+            if let Some(i) = res.find(c, d1) {
+                res.remove(i);
+            }
+            let w = res.pick_wire(c, r).unwrap_or(c);
+            res.res[w] = r;
+            if (r - res.wheel[w]).abs() > 0.0 {
                 // The injected residual travels THROUGH midi3_raw too
                 // (kind 5 = the one bend emitter, v150 single-map doctrine).
-                let raw = crate::midipat::st_to_bend(r);
-                evq.push((
-                    off.saturating_sub(1),
-                    midi3_raw(5, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8),
-                ));
+                // v416: the wheel LATCHES, so an in-tune note after a bent
+                // one (or onto a recycled channel) re-centers (r = 0).
+                bend(evq, off.saturating_sub(1), w, r);
+                res.wheel[w] = r;
             }
-            evq.push((off, midi3_raw(3, ch, key, d2)));
+            evq.push((off, midi3_raw(3, w as u8, key, d2)));
+            res.push(EdoVoice { src: c as u8, phys: d1, wire: w as u8, key });
         }
         0 => {
-            // Stop the key we ACTUALLY played, not the physical one.
-            let (key, _) = crate::tune::residual(n, root, d1);
-            evq.push((off, midi3_raw(0, ch, key, d2)));
+            // Stop the voice we ACTUALLY played, where we played it.
+            if let Some(i) = res.find(c, d1) {
+                let v = res.remove(i);
+                evq.push((off, midi3_raw(0, v.wire, v.key, d2)));
+            } else {
+                let (key, _) = crate::tune::residual(n, root, d1);
+                evq.push((off, midi3_raw(0, ch, key, d2)));
+            }
         }
         5 => {
-            let st =
-                crate::midipat::bend_to_st(((d2 as u16) << 7) | (d1 as u16)) + res[c];
-            let raw = crate::midipat::st_to_bend(st);
-            evq.push((
-                off,
-                midi3_raw(5, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8),
-            ));
+            let lane = crate::midipat::bend_to_st(((d2 as u16) << 7) | (d1 as u16));
+            bend(evq, off, c, lane + res.res[c]);
+            let m = res.mirror_mask(c);
+            for w in (0..16usize).filter(|w| m >> w & 1 != 0) {
+                bend(evq, off, w, lane + res.res[w]);
+            }
         }
         // v167 (pbc-1): curve bends (decicent tuple payload) compose the
         // same v164 residual law as lane bends above — the channel already
@@ -4899,13 +5057,45 @@ pub(crate) fn stage_edo(
         // RELATIVE to the EDO offset instead of erasing it. Re-encoded to
         // the hosted wire form (see `curve_wire`) for the queue choke point.
         7 => {
-            let st = crate::audio::curve_st(d1, d2) + res[c];
-            evq.push((off, curve_wire(ch, st)));
+            let lane = crate::audio::curve_st(d1, d2);
+            evq.push((off, curve_wire(ch, lane + res.res[c])));
+            let m = res.mirror_mask(c);
+            for w in (0..16usize).filter(|w| m >> w & 1 != 0) {
+                evq.push((off, curve_wire(w as u8, lane + res.res[w])));
+            }
         }
+        // Channel-wide controllers follow the source channel's notes onto
+        // their rotated channels (sustain pedal, mod wheel, pressure).
+        1 | 2 => {
+            evq.push((off, midi3_raw(kind, ch, d1, d2)));
+            let m = res.mirror_mask(c);
+            for w in (0..16usize).filter(|w| m >> w & 1 != 0) {
+                evq.push((off, midi3_raw(kind, w as u8, d1, d2)));
+            }
+            // CC 120 / 123 end every note of the channel: the table follows.
+            if kind == 1 && (d1 == 120 || d1 == 123) {
+                let mut i = 0;
+                while i < res.n as usize {
+                    if res.voices[i].src as usize == c {
+                        res.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        // Per-note aftertouch names the key: aim it at the voice's own wire
+        // and SOUNDED key when one is tracked.
+        4 => match res.find(c, d1) {
+            Some(i) => {
+                let v = res.voices[i];
+                evq.push((off, midi3_raw(4, v.wire, v.key, d2)));
+            }
+            None => evq.push((off, midi3_raw(kind, ch, d1, d2))),
+        },
         _ => evq.push((off, midi3_raw(kind, ch, d1, d2))),
     }
 }
-
 
 /// Render staged absolute-sample events through `inst` into `len` samples
 /// of `out` (starting at timeline `from`). Events outside the window are
@@ -5156,6 +5346,7 @@ impl Proc {
                         }
                     }
                 }
+                self.edo_res[t].clear_voices();
             }
         }
         // Clear last block's scratch first (only rows that actually sounded).
@@ -5176,6 +5367,7 @@ impl Proc {
             {
                 if self.live_notes[t] != 0 {
                     h.all_off();
+                    self.edo_res[t].clear_voices();
                 }
             }
             if self.live_notes.iter().enumerate().any(|(t, n)| {
@@ -5188,6 +5380,7 @@ impl Proc {
             }) {
                 if let Some(d) = &self.dflt_synth {
                     d.all_off();
+                    self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
                 }
             }
             self.live_notes = [0i32; MAX_LOOPS];
@@ -5214,6 +5407,7 @@ impl Proc {
                     // to kill — the voice owns its note-offs.
                     if self.live_notes[t].max(0) == 0 && self.aud_held[t] <= 0 {
                         h.all_off();
+                        self.edo_res[t].clear_voices();
                     }
                 }
                 if let Some(d) = &self.dflt_synth {
@@ -5227,6 +5421,7 @@ impl Proc {
                     });
                     if !held_on_default {
                         d.all_off();
+                        self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
                     }
                 }
             }
@@ -6140,9 +6335,9 @@ struct Proc {
     /// `aud_i_res` the headless audition copies (separate instances — a
     /// preview must not poison the live currency and vice versa),
     /// `aud_p_res` the default-audition pseudo-slot.
-    edo_res: [[f32; 16]; MAX_LOOPS],
-    aud_i_res: [[f32; 16]; MAX_LOOPS],
-    aud_p_res: [f32; 16],
+    edo_res: [EdoRes; MAX_LOOPS],
+    aud_i_res: [EdoRes; MAX_LOOPS],
+    aud_p_res: EdoRes,
     midi_live: [bool; MAX_LOOPS],
     /// Latest staged note-off per track (timeline samples): the synth keeps
     /// rendering while the schedule is still ringing. The note sounds
@@ -6388,9 +6583,9 @@ fn new_proc(
         // empty vector there aborted the RT thread (v0.6/v0.7 MIDI crash).
         midi_scratch: vec![Vec::new(); MAX_LOOPS],
         // v164: EDO residual currency tables (see the Proc field doc).
-        edo_res: [[0.0f32; 16]; MAX_LOOPS],
-        aud_i_res: [[0.0f32; 16]; MAX_LOOPS],
-        aud_p_res: [0.0f32; 16],
+        edo_res: [EdoRes::default(); MAX_LOOPS],
+        aud_i_res: [EdoRes::default(); MAX_LOOPS],
+        aud_p_res: EdoRes::default(),
         midi_live: [false; MAX_LOOPS],
         midi_ring_to: [0u64; MAX_LOOPS],
         midi_sustain: [false; MAX_LOOPS],
@@ -7397,6 +7592,10 @@ impl Proc {
         }
         if seek.is_some() {
             // A jump in the timeline: nothing that was ringing still applies.
+            // v416: every EDO voice table forgets its (now dead) notes.
+            self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
+            self.aud_i_res.iter_mut().for_each(EdoRes::clear_voices);
+            self.aud_p_res.clear_voices();
             for inst in self.synths_cache.iter().flatten() {
                 inst.all_off();
             }
@@ -7503,11 +7702,13 @@ impl Proc {
                     // synth — all_off kills the held notes on the copy.
                     (Some(h), true) => {
                         h.all_off();
+                        self.aud_i_res[req.track].clear_voices();
                         let t = req.track;
                         self.aud_iheld[t] -= pend.min(self.aud_iheld[t].max(0));
                     }
                     (Some(h), false) => {
                         h.all_off();
+                        self.aud_p_res.clear_voices();
                         self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
                     }
                     // Legacy live-route voice (v38): the track synth gets
@@ -7520,6 +7721,7 @@ impl Proc {
                         if let Some(h) = &self.aud_pv_inst {
                             h.all_off();
                         }
+                        self.aud_p_res.clear_voices();
                         self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
                     }
                 }
@@ -7556,6 +7758,7 @@ impl Proc {
                         if let Some(h) = &self.aud_iinst[t] {
                             h.all_off();
                         }
+                        self.aud_i_res[t].clear_voices();
                         self.aud_iinst[t] = None;
                         self.aud_iheld[t] = 0;
                         self.aud_isus[t] = false;
@@ -7566,6 +7769,7 @@ impl Proc {
                     if let Some(h) = &self.aud_pv_inst {
                         h.all_off();
                     }
+                    self.aud_p_res.clear_voices();
                 }
                 self.aud_pv_held = 0;
                 self.aud_pv_sus = false;
@@ -10138,7 +10342,7 @@ mod tests {
         const BLOCK: usize = 512;
         let mut ev: Vec<(usize, u8, u8, u8, u8)> = Vec::new();
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
-        let mut res = [0.0f32; 16];
+        let mut res = EdoRes::default();
         let sil = vec![0.0f32; BLOCK];
         let mut out = vec![0.0f32; BLOCK];
         let mut ring = 0u64;
@@ -15740,9 +15944,11 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         );
         assert_eq!(
             src.matches(concat!("mi", "di3_raw(")).count(),
-            15,
+            19,
             "one definition + six stage_edo sites + curve_wire wrapper + \
-             five v167 wire-law pin sites (v164: the EDO pass owns every \
+             five v167 wire-law pin sites + four v416 voice-rotation emits \
+             inside stage_edo (bend writer, off-on-wire, aftertouch-on-wire, \
+             channel-controller mirror) (v164: the EDO pass owns every \
              mapper call; feed sites call only the wrapper)"
         );
         assert_eq!(
@@ -16204,7 +16410,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         ];
         for (kind, ch, d1, d2, want) in cases {
             let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
-            let mut res = [0.0f32; 16];
+            let mut res = EdoRes::default();
             stage_edo(&mut evq, 7, *kind, *ch, *d1, *d2, &mut res, false);
             assert_eq!(evq.len(), 1, "kind {kind} injected extra events");
             assert_eq!(evq[0], (7, *want), "kind {kind} drifted");
@@ -16225,7 +16431,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         let raw = crate::midipat::st_to_bend(0.5);
         let bend50 = [0xE1, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8];
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
-        let mut res = [0.0f32; 16];
+        let mut res = EdoRes::default();
         stage_edo(&mut evq, 10, 3, 1, 61, 99, &mut res, false);
         assert_eq!(
             evq,
@@ -16238,7 +16444,13 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         assert_eq!(evq, vec![(10, [0x81, 60, 0])], "off stops the played key");
         evq.clear();
         stage_edo(&mut evq, 4, 3, 1, 62, 99, &mut res, false);
-        assert_eq!(evq, vec![(4, [0x91, 61, 99])], "key 62 sits on key 61");
+        // v416: the wheel LATCHES (key 61 left +50c on it), so the in-tune
+        // note re-centers it first - pre-v416 the +50c leaked into key 62.
+        assert_eq!(
+            evq,
+            vec![(3, [0xE1, 0x00, 0x40]), (4, [0x91, 61, 99])],
+            "key 62 sits on key 61, on a re-centered wheel"
+        );
         assert_eq!(res[1], 0.0, "in-tune note clears the remembered residual");
         evq.clear();
         stage_edo(&mut evq, 2, 3, 1, 84, 90, &mut res, false);
@@ -16258,7 +16470,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         let back = crate::tune::get();
         crate::tune::set(24, 60);
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
-        let mut res = [0.0f32; 16];
+        let mut res = EdoRes::default();
         stage_edo(&mut evq, 0, 3, 1, 61, 99, &mut res, false); // installs res=+0.5
         assert_eq!(evq[0].0, 0, "offset 0 saturates (never wraps)");
         evq.clear();
@@ -16284,6 +16496,177 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         crate::tune::set(back.0, back.1);
     }
 
+    // ---- v416 (card t_12453b40): per-note channel rotation (bend path) ----
+
+    /// Decode a staged roll-space bend message to semitones.
+    fn v416_bend_st(m: [u8; 3]) -> f32 {
+        crate::midipat::bend_to_st(((m[2] as u16) << 7) | m[1] as u16)
+    }
+
+    /// (channel, sounded key, wheel in effect) per note-on, replaying the
+    /// stream in order.
+    fn v416_sounded(evq: &[(usize, [u8; 3])]) -> Vec<(u8, u8, f32)> {
+        let mut wheel = [0.0f32; 16];
+        let mut out = Vec::new();
+        for (_, m) in evq {
+            let ch = (m[0] & 0x0F) as usize;
+            match m[0] & 0xF0 {
+                0xE0 => wheel[ch] = v416_bend_st(*m),
+                0x90 => out.push((ch as u8, m[1], wheel[ch])),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn v416_chord_19edo_rotates_notes_onto_distinct_channels() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        let keys = [60u8, 65, 69, 74];
+        for k in keys {
+            stage_edo(&mut evq, 10, 3, 1, k, 99, &mut res, false);
+        }
+        let sounded = v416_sounded(&evq);
+        assert_eq!(sounded.len(), 4);
+        // Every sounding note carries ITS OWN exact residual: pitch error
+        // (nearest key + wheel vs the exact EDO pitch) is sub-cent.
+        for (k, (_, key, wheel)) in keys.iter().zip(&sounded) {
+            let want = crate::tune::key(19, 60, *k) as f32 + 69.0;
+            let got = *key as f32 + wheel;
+            assert!((got - want).abs() < 0.005, "key {k}: sounds {got} want {want}");
+        }
+        // Notes with DIFFERENT residuals never share a channel.
+        for i in 0..sounded.len() {
+            for j in i + 1..sounded.len() {
+                if (sounded[i].2 - sounded[j].2).abs() > 1e-3 {
+                    assert_ne!(sounded[i].0, sounded[j].0, "notes {i}/{j} share a wheel");
+                }
+            }
+        }
+        assert_eq!(sounded[0].0, 1, "first note stays on its own channel");
+        let chans: std::collections::HashSet<u8> = sounded.iter().map(|s| s.0).collect();
+        assert!(chans.len() >= 3, "a 4-note 19-EDO chord uses >=3 channels: {sounded:?}");
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v416_note_off_follows_the_rotated_channel() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        let keys = [60u8, 65, 69];
+        for k in keys {
+            stage_edo(&mut evq, 0, 3, 1, k, 99, &mut res, false);
+        }
+        let ons: Vec<(u8, u8)> = evq
+            .iter()
+            .filter(|(_, m)| m[0] & 0xF0 == 0x90)
+            .map(|(_, m)| (m[0] & 0x0F, m[1]))
+            .collect();
+        // Release in a DIFFERENT order than pressed.
+        for i in [2usize, 0, 1] {
+            evq.clear();
+            stage_edo(&mut evq, 5, 0, 1, keys[i], 0, &mut res, false);
+            assert_eq!(evq.len(), 1);
+            let m = evq[0].1;
+            assert_eq!(m[0] & 0xF0, 0x80);
+            assert_eq!((m[0] & 0x0F, m[1]), ons[i], "off of key {} hits its on", keys[i]);
+        }
+        assert_eq!(res.tracked(), 0, "table empties with the chord");
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v416_mono_and_in_tune_chords_stay_on_the_source_channel() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        // A mono run (each note released before the next): never rotates.
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        for k in [60u8, 65, 69, 74] {
+            stage_edo(&mut evq, 4, 3, 2, k, 90, &mut res, false);
+            stage_edo(&mut evq, 8, 0, 2, k, 0, &mut res, false);
+        }
+        assert!(evq.iter().all(|(_, m)| m[0] & 0x0F == 2), "mono line leaves ch 2: {evq:?}");
+        // Two keys sharing one residual (an octave apart) share the channel.
+        evq.clear();
+        let mut res = EdoRes::default();
+        stage_edo(&mut evq, 0, 3, 3, 60, 90, &mut res, false);
+        stage_edo(&mut evq, 0, 3, 3, 79, 90, &mut res, false); // 19 steps = one octave
+        assert!(evq.iter().all(|(_, m)| m[0] & 0x0F == 3), "same residual shares: {evq:?}");
+        // 12-EDO is byte-identical, tracked or not.
+        crate::tune::set(12, 60);
+        evq.clear();
+        let mut res = EdoRes::default();
+        for k in [60u8, 64, 67] {
+            stage_edo(&mut evq, 0, 3, 5, k, 90, &mut res, false);
+        }
+        assert_eq!(evq, vec![(0, [0x95, 60, 90]), (0, [0x95, 64, 90]), (0, [0x95, 67, 90])]);
+        assert_eq!(res.tracked(), 0, "12-EDO tracks nothing");
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v416_lane_bend_follows_every_rotated_voice() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        for k in [60u8, 65, 69] {
+            stage_edo(&mut evq, 0, 3, 1, k, 99, &mut res, false);
+        }
+        let live = v416_sounded(&evq);
+        evq.clear();
+        let lane = crate::midipat::st_to_bend(1.0);
+        stage_edo(&mut evq, 9, 5, 1, (lane & 0x7F) as u8, ((lane >> 7) & 0x7F) as u8, &mut res, false);
+        let by_ch: std::collections::HashMap<u8, f32> =
+            evq.iter().map(|(_, m)| (m[0] & 0x0F, v416_bend_st(*m))).collect();
+        assert_eq!(by_ch.len(), 3, "one bend per occupied channel: {evq:?}");
+        for (ch, _, wheel) in live {
+            let got = by_ch[&ch];
+            assert!((got - (1.0 + wheel)).abs() < 0.003, "ch {ch}: lane+own residual, got {got}");
+        }
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v416_exhaustion_degrades_to_shared_channel_never_drops_a_note() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        // 40 distinct keys held at once: far beyond 16 channels / 24 voices.
+        for k in 30u8..70 {
+            stage_edo(&mut evq, 0, 3, 0, k, 99, &mut res, false);
+        }
+        let ons = evq.iter().filter(|(_, m)| m[0] & 0xF0 == 0x90).count();
+        assert_eq!(ons, 40, "every note-on still staged");
+        // An off of an untracked key falls back to source channel + nearest key.
+        evq.clear();
+        stage_edo(&mut evq, 1, 0, 0, 69, 0, &mut res, false);
+        assert_eq!(evq.len(), 1);
+        assert_eq!(evq[0].1[0] & 0xF0, 0x80);
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v416_tuned_path_never_rotates() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq = Vec::new();
+        let mut res = EdoRes::default();
+        for k in [60u8, 65, 69] {
+            stage_edo(&mut evq, 0, 3, 1, k, 99, &mut res, true);
+        }
+        assert!(evq.iter().all(|(_, m)| m[0] & 0x0F == 1 || m[0] == 0xF5), "{evq:?}");
+        assert_eq!(res.tracked(), 0, "per-note-tuned entries keep no voice table");
+        crate::tune::set(back.0, back.1);
+    }
+
     // ---- v400 (card t_fa75827a): exact per-note tuning staging ----
 
     #[test]
@@ -16293,7 +16676,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         let back = crate::tune::get();
         crate::tune::set(19, 60);
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
-        let mut res = [0.0f32; 16];
+        let mut res = EdoRes::default();
         let keys = [60u8, 65, 69];
         for k in keys {
             stage_edo(&mut evq, 10, 3, 1, k, 99, &mut res, true);
@@ -16331,7 +16714,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         let back = crate::tune::get();
         crate::tune::set(19, 60);
         let (mut a, mut b) = (Vec::new(), Vec::new());
-        let (mut ra, mut rb) = ([0.0f32; 16], [0.0f32; 16]);
+        let (mut ra, mut rb) = (EdoRes::default(), EdoRes::default());
         stage_edo(&mut a, 10, 3, 1, 65, 99, &mut ra, false);
         assert_eq!(a.len(), 2, "legacy: bend + note-on");
         assert_eq!(a[0].1[0], 0xE1, "legacy residual rides the channel wheel");
