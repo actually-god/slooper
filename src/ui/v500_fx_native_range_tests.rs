@@ -5,7 +5,9 @@
 use super::*;
 
 /// space_echo param 2 = 'tone', declared 200..16000 Hz.
-const TONE: usize = 2;
+fn tone() -> usize {
+    2
+}
 
 fn echo_app(tag: &str) -> App {
     let mut app = headless_app(tag);
@@ -20,13 +22,13 @@ fn echo_app(tag: &str) -> App {
 }
 
 fn tone_desc(app: &App) -> crate::fx::ParamDesc {
-    let d = app.fx_registry.desc("space_echo").expect("space_echo desc").params[TONE].clone();
+    let d = app.fx_registry.desc("space_echo").expect("space_echo desc").params[tone()].clone();
     assert_eq!((d.min, d.max), (200.0, 16000.0), "fixture drifted: tone range");
     d
 }
 
 fn live(app: &App) -> f32 {
-    app.fx_live[0][0].as_ref().expect("live space_echo").param(TONE)
+    app.fx_live[0][0].as_ref().expect("live space_echo").param(tone())
 }
 
 /// AC1: a value-bind knob at mid travel lands at the declared MID (not 0.5 Hz),
@@ -36,7 +38,7 @@ fn v500_value_bind_knob_lands_in_declared_native_range() {
     let mut app = echo_app("v500vb");
     let d = tone_desc(&app);
     let vb = crate::config::ValueBind {
-        target: format!("fx:0:{TONE}"),
+        target: format!("fx:0:{}", tone()),
         track: 0,
         bind: crate::midi::MidiBind { ty: 1, ch: 0, d1: 21 },
         kind: 0,
@@ -53,7 +55,7 @@ fn v500_value_bind_knob_lands_in_declared_native_range() {
     assert!((live(&app) - want).abs() < 1.0, "mid knob {} != {want}", live(&app));
     assert!(live(&app) > 1000.0, "must not be the raw 0..1 value: {}", live(&app));
     let ChainRow::Script { params, .. } = &app.fx_rows[0][0] else { panic!("script row") };
-    assert_eq!(params[TONE], live(&app), "row table mirrors the live native value");
+    assert_eq!(params[tone()], live(&app), "row table mirrors the live native value");
 }
 
 /// AC1b: the Set-value dialog parses percent -> normalized -> native.
@@ -61,7 +63,7 @@ fn v500_value_bind_knob_lands_in_declared_native_range() {
 fn v500_set_value_dialog_percent_lands_at_declared_mid() {
     let mut app = echo_app("v500dlg");
     let d = tone_desc(&app);
-    assert!(app.apply_user_value(0, &format!("fx:0:{TONE}"), "50"));
+    assert!(app.apply_user_value(0, &format!("fx:0:{}", tone()), "50"));
     assert!((live(&app) - (d.min + (d.max - d.min) * 0.5)).abs() < 0.01, "{}", live(&app));
 }
 
@@ -74,10 +76,10 @@ fn v500_rt_route_denormalises_curve_value() {
     let d = tone_desc(&app);
     let inst = app.fx_live[0][0].clone().unwrap();
     let desc = app.fx_registry.desc("space_echo").unwrap().clone();
-    assert_eq!(inst.set_param_norm(&desc, TONE, 1.0), Some(d.max));
-    assert_eq!(inst.param(TONE), d.max, "curve node 1.0 reaches declared max");
-    assert_eq!(inst.set_param_norm(&desc, TONE, 0.0), Some(d.min));
-    assert_eq!(inst.param(TONE), d.min);
+    assert_eq!(inst.set_param_norm(&desc, tone(), 1.0), Some(d.max));
+    assert_eq!(inst.param(tone()), d.max, "curve node 1.0 reaches declared max");
+    assert_eq!(inst.set_param_norm(&desc, tone(), 0.0), Some(d.min));
+    assert_eq!(inst.param(tone()), d.min);
     assert_eq!(inst.set_param_norm(&desc, 999, 0.5), None, "undeclared idx writes nothing");
     let src = include_str!("../audio/mod.rs");
     let at = src.find(concat!("fn route_plugin", "_param(")).expect("route fn");
@@ -103,7 +105,7 @@ fn v500_rt_route_denormalises_curve_value() {
 #[test]
 fn v500_mcp_setter_stays_native() {
     let mut app = echo_app("v500mcp");
-    assert!(app.mcp05_fx_set_param(0, 0, TONE, 5000.0));
+    assert!(app.mcp05_fx_set_param(0, 0, tone(), 5000.0));
     assert_eq!(live(&app), 5000.0, "native Hz, no rescale");
 }
 

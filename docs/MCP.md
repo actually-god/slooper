@@ -749,7 +749,7 @@ No arguments.
 
 ### automation.* — automation lanes and write-automation
 
-A lane is a `.slauto` asset (target + length + nodes) placed on a track as a clip; move / split / trim / delete the clip with `clips.*`, drop the asset with `assets.remove`. Node value `v` is in the target's native unit (volume 0..2 linear, gain 0..3.162 linear, pan -1..1, mute 0..1, tempo 20..300 bpm, plugin params normalized 0..1) — out-of-range is refused, not clamped. `automation.write` and `automation.record` run the automation manager's own save / strip bodies.
+A lane is a `.slauto` asset (target + length + nodes) placed on a track as a clip; move / split / trim / delete the clip with `clips.*`, drop the asset with `assets.remove`. Node value `v` is in the target's native unit (volume 0..2 linear, gain 0..3.162 linear, pan -1..1, mute 0..1, tempo 20..300 bpm, plugin params normalized 0..1 — for script effects/synths the host maps 0..1 linearly onto each param's declared min..max at the write seam, so node 1.0 = the declared max; `plugin.param.set` is the native-unit setter) — out-of-range is refused, not clamped. `automation.write` and `automation.record` run the automation manager's own save / strip bodies.
 
 #### `automation.list`
 *read.* Every automation asset (`.slauto` lane): id, name, target id + human label, length, node count and WHERE it is placed (clip addresses track/lane/index/position). Also the write-automation recorders: which tracks are armed and how many controls each has captured so far. Read-only.
