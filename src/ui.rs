@@ -31105,24 +31105,16 @@ fn wheel_uncovered(ctx: &egui::Context) -> bool {
 /// layer (egui windows cannot host title-bar widgets), and egui paints
 /// Foreground ABOVE every `Order::Middle` window — so without this gate a
 /// lower window's chip shows THROUGH the window stacked over its title bar.
-/// A chip counts as covered when the topmost window layer at its centre or
-/// any corner is a `Middle` layer that is NOT the owner (identified by its
-/// area rect == the window's own rect). Paint-only: the geometry and the
-/// press hit-test are untouched.
-fn win_chip_occluded(ctx: &egui::Context, own: &[f32; 4], chip: egui::Rect) -> bool {
-    let same = |a: egui::Rect| {
-        (a.min.x - own[0]).abs() <= 1.5
-            && (a.min.y - own[1]).abs() <= 1.5
-            && (a.width() - own[2]).abs() <= 1.5
-            && (a.height() - own[3]).abs() <= 1.5
-    };
+/// A chip counts as covered when `gesture_layer_owns` (v428: the ONE
+/// identity home — the owner's RECORDED float layer in `win_float_layers`,
+/// the same record the v422 input gate reads) denies the owner at its
+/// centre or any corner. The v418 area-rect == stored-rect (+-1.5 px)
+/// heuristic is deleted: it misread a drifted owner as "not itself" and a
+/// cover matching the stored rect as "itself". Paint-only: the geometry
+/// and the press hit-test are untouched.
+fn win_chip_occluded(ctx: &egui::Context, app: &App, idx: usize, chip: egui::Rect) -> bool {
     let probes = [chip.center(), chip.left_top(), chip.right_top(), chip.left_bottom(), chip.right_bottom()];
-    probes.iter().any(|p| {
-        ctx.layer_id_at(*p).is_some_and(|l| {
-            l.order == egui::Order::Middle
-                && ctx.memory(|m| m.area_rect(l.id)).is_some_and(|a| !same(a))
-        })
-    })
+    probes.iter().any(|p| !gesture_layer_owns(ctx, app, idx, *p))
 }
 
 /// v422 (card t_c93dc8cb): record the layer egui ITSELF used for a
@@ -34122,7 +34114,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             // paints NOTHING (chip, hover highlight, tooltip) — see
             // `win_chip_occluded`. The mixer's link chip gates the same
             // way on its own rect below.
-            let dock_covered = win_chip_occluded(ui.ctx(), &r, br);
+            let dock_covered = win_chip_occluded(ui.ctx(), app, idx, br);
             let hot = !dock_covered && hover.map(|h| br.expand(2.0).contains(h)).unwrap_or(false);
             let (fill, stroke) = if hot {
                 (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::active_palette().accent))
@@ -34188,7 +34180,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                 let cr = win_link_chip_rect(&r);
                 // v418: covered by a window stacked above -> paint nothing
                 // (last item of the loop body, so `continue` skips only this).
-                if win_chip_occluded(ui.ctx(), &r, cr) {
+                if win_chip_occluded(ui.ctx(), app, idx, cr) {
                     continue;
                 }
                 let chip_hot = hover.map(|h| cr.expand(2.0).contains(h)).unwrap_or(false);
@@ -63742,11 +63734,13 @@ mod tests {
             3,
             "all three free_drag_pass consumer loops route through the ONE gate"
         );
-        // The gate has no other caller: definition + the three above.
+        // The gate has no other caller: definition + the three above + the
+        // v428 paint-side helper `win_chip_occluded` (the chip cull reads the
+        // SAME record through the SAME gate instead of its own heuristic).
         assert_eq!(
             prod.matches(concat!("gesture_layer_owns", "(")).count(),
-            4,
-            "the gate is defined once and called from exactly the three consumer loops"
+            5,
+            "the gate is defined once and called from the three consumer loops + the v428 chip-cull helper"
         );
         // ONE writer per float paint site — a window class that forgets it
         // owns no layer, so the gate yields its gestures (fail-closed).
@@ -119835,6 +119829,117 @@ mod tests {
         }
         let b = v418_chip_bounds(&mut app, &ctx, vec![]);
         assert!(hits(&b, lo_chip), "uncovered chip paints again: {b:?}");
+    }
+
+
+    // ---- v428 (card t_5cc499f0): chip-cull owner identity = the RECORDED
+    // float layer (`win_float_layers`), not a +-1.5 px area-rect match ------
+
+    /// Two REAL egui `Middle` areas (owner A below, cover B above) and the
+    /// owner's layer recorded the way `note_float_layer` does at a paint
+    /// site. The per-frame rect write-back keeps stored == painted in the
+    /// full UI, so the drift legs (the class this card removes: content-
+    /// sized float, forced-rect frame, DPI change) are driven at the gate
+    /// directly, with the owner's STORED rect set to the hostile value.
+    /// Returns (ctx, app, chip rect inside the cover's area).
+    fn v428_two_areas(tag: &str) -> (egui::Context, App, egui::Rect, egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut app = headless_app(tag);
+        let a = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(300.0, 200.0));
+        let b = egui::Rect::from_min_size(egui::pos2(250.0, 80.0), egui::vec2(300.0, 200.0));
+        let la = egui::LayerId::new(egui::Order::Middle, egui::Id::new("v428-a"));
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 853.0),
+                    )),
+                    time: Some(test_time()),
+                    ..Default::default()
+                },
+                |ui| {
+                    for (id, r) in [("v428-a", a), ("v428-b", b)] {
+                        egui::Area::new(egui::Id::new(id))
+                            .order(egui::Order::Middle)
+                            .fixed_pos(r.min)
+                            .show(ui.ctx(), |ui| {
+                                ui.allocate_space(r.size());
+                            });
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        }
+        note_float_layer(&mut app, 0, Some(la));
+        // A chip near A's top-right corner, inside the overlap with B.
+        let chip = egui::Rect::from_min_size(egui::pos2(300.0, 105.0), egui::vec2(40.0, 16.0));
+        (ctx, app, chip, a, b)
+    }
+
+    /// AC2: the owner's STORED rect is NOT the identity. (a) Stored rect
+    /// drifted >1.5 px from the painted area while the owner's chip sits
+    /// UNCOVERED: the chip must paint (old heuristic: owner read as "not
+    /// me" -> culled under no cover). (b) Stored rect == the COVER's
+    /// painted area: the chip is covered and must cull (old heuristic read
+    /// the cover as "me" -> chip painted through it).
+    #[test]
+    fn v428_chip_cull_ignores_stored_rect_uses_recorded_layer() {
+        let (ctx, mut app, _, a, b) = v428_two_areas("v428gate");
+        // (a) uncovered chip: left part of A, outside B.
+        let free = egui::Rect::from_min_size(egui::pos2(110.0, 105.0), egui::vec2(40.0, 16.0));
+        assert!(!b.intersects(free) && a.contains_rect(free), "pin geometry");
+        for drift in [0.0f32, 4.0, 9.0] {
+            *win_rect_mut(&mut app, 0) = [a.min.x + drift, a.min.y - drift, a.width() + drift, a.height() - drift];
+            assert!(
+                !win_chip_occluded(&ctx, &app, 0, free),
+                "uncovered owner chip must paint (stored-rect drift {drift})"
+            );
+        }
+        // (b) covered chip (inside A ∩ B, B on top).
+        let hid = egui::Rect::from_min_size(egui::pos2(300.0, 105.0), egui::vec2(40.0, 16.0));
+        assert!(a.contains_rect(hid) && b.contains_rect(hid), "pin geometry");
+        for stored in [
+            [a.min.x, a.min.y, a.width(), a.height()],
+            [b.min.x, b.min.y, b.width(), b.height()], // == the cover's area
+            [0.0, 0.0, 10.0, 10.0],
+        ] {
+            *win_rect_mut(&mut app, 0) = stored;
+            assert!(
+                win_chip_occluded(&ctx, &app, 0, hid),
+                "covered owner chip must cull whatever the stored rect says ({stored:?})"
+            );
+        }
+        // Fail-closed: an owner that recorded no layer yields its chip.
+        note_float_layer(&mut app, 0, None);
+        assert!(win_chip_occluded(&ctx, &app, 0, hid), "no recorded layer -> yield");
+    }
+
+    /// AC1: ONE identity home — `win_chip_occluded` resolves ownership
+    /// through `gesture_layer_owns` (the `win_float_layers` record); the
+    /// area-rect + tolerance match is gone. Needles concat-split so this
+    /// pin's own source cannot satisfy them.
+    #[test]
+    fn v428_chip_cull_identity_is_the_recorded_layer() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let body = v86_fn_region(prod, "fn win_chip_occluded(");
+        assert!(
+            body.contains(concat!("gesture_layer_owns", "(")),
+            "the chip cull must read the recorded layer through the ONE gate"
+        );
+        for gone in [concat!("area", "_rect("), concat!("<= ", "1.5")] {
+            assert!(
+                !body.contains(gone),
+                "the area-rect + tolerance identity must be deleted (found {gone})"
+            );
+        }
+        assert_eq!(
+            prod.matches(concat!("win_chip_occluded", "(ui.ctx(), app, idx, ")).count(),
+            2,
+            "both chip sites pass app + the owner idx"
+        );
     }
 }
 
