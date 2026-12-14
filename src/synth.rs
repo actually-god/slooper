@@ -166,6 +166,18 @@ impl Drop for InstGuard {
     }
 }
 
+/// The published asset table's sample rate in Hz (>= 1), 48 kHz before the
+/// first publish. v454: the single home of the lookup `host_load_loop` and
+/// [`trim_window`] each carried as a private copy.
+fn host_rate() -> f64 {
+    HOST_TABLE
+        .read()
+        .ok()
+        .and_then(|t| t.as_ref().map(|(_, r)| *r))
+        .unwrap_or(48_000)
+        .max(1) as f64
+}
+
 pub fn set_host_assets(assets: Arc<Vec<crate::assets::AssetData>>, rate: u32) {
     // The OUTGOING table may hold the last reference to large sample
     // buffers; freeing them while the write guard is held blocks the
@@ -330,12 +342,7 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
             _ => return 0,
         }
     };
-    let rate = HOST_TABLE
-        .read()
-        .ok()
-        .and_then(|t| t.as_ref().map(|(_, r)| *r))
-        .unwrap_or(48_000)
-        .max(1) as f64;
+    let rate = host_rate();
     let h = {
         let Ok(l) = HOST_LOOPS.read() else {
             return 0;
@@ -448,12 +455,7 @@ pub fn trim_window(id: u32, len: usize) -> Option<(f64, f64)> {
             _ => return None,
         }
     };
-    let rate = HOST_TABLE
-        .read()
-        .ok()
-        .and_then(|t| t.as_ref().map(|(_, r)| *r))
-        .unwrap_or(48_000)
-        .max(1) as f64;
+    let rate = host_rate();
     let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
     if n1 < MIN_LOOP_FRAMES {
         return None; // cannot hold the floor window at all
@@ -728,13 +730,9 @@ impl Instance {
     /// instances that never had one fall back to the legacy single-asset
     /// params. The GUI thread owns the map; the audio thread only ever
     /// reads it (through `host_load_map`).
-    /// v188: the crossfade curve rides the same word — this entry point
-    /// publishes `linear` (id 0), the bit-exact default.
-    pub fn set_map(&self, slots: &[(u32, u8, u8)], mode: u8) {
-        self.set_map_curve(slots, mode, 0)
-    }
-
-    /// v188 (SAMP-XF-1): publish map + mode + crossfade curve id. The
+    /// v188 (SAMP-XF-1): publish map + mode + crossfade curve id (curve 0
+    /// = `linear`, the bit-exact default; v454 retired the curve-less
+    /// `set_map` wrapper — production only ever called this entry). The
     /// curve id occupies bits 8..15 of the map-mode word
     /// (docs/SAMPLER-XFADE.md § 3: `curve = (bits >> 8) & 0xFF`; ids
     /// 0..=4 + 255, see `crate::xfcurve::XfCurve::from_id`); bits 16..30
@@ -749,8 +747,9 @@ impl Instance {
     }
 
     /// v188: the FULL published map-mode word (mode | curve << 8 |
-    /// MAP_EXISTS) — pins and debug readback; the script receives the
-    /// same word through `host_load_map`.
+    /// MAP_EXISTS) — pins only (v454: test-gated, no production reader);
+    /// the script receives the same word through `host_load_map`.
+    #[cfg(test)]
     pub fn map_bits(&self) -> u32 {
         self.map_mode.load(Ordering::Relaxed)
     }
@@ -803,8 +802,10 @@ impl Instance {
         self.map_mode.store(mode_bits, Ordering::Relaxed);
     }
 
-    /// Readback of the published map (pins + the map editor mirror).
+    /// Readback of the published map — pins only (v454: test-gated; the
+    /// map editor reads its own `config::SamplerMapSave`, never this).
     /// `mode` is the low-bits mode; `exists` = a map was published.
+    #[cfg(test)]
     pub fn map_snapshot(&self) -> (Vec<(u32, u8, u8)>, u8, bool) {
         let n = (self.map_n.load(Ordering::Acquire) as usize).min(MAX_MAP_SLOTS);
         let bits = self.map_mode.load(Ordering::Relaxed);
@@ -1530,7 +1531,7 @@ mod tests {
         // One sync block, then (re)set the map and sync again.
         let mut out = vec![0.0f32; 2048];
         unsafe { inst.process_into(&mut out, &p) };
-        inst.set_map(&[(0, 60, 64)], 0);
+        inst.set_map_curve(&[(0, 60, 64)], 0, 0);
         unsafe { inst.process_into(&mut out, &p) };
         let peak_at = |vel: u8| -> f32 {
             inst.all_off();
@@ -1564,7 +1565,7 @@ mod tests {
             "note 32 over a vel-64 layer = x0.5, got {down}"
         );
         // Default (127) layers keep the historic note/127 curve exactly.
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         unsafe { inst.process_into(&mut out, &p) };
         let r = peak_at(100) / peak_at(50);
         assert!(
@@ -1572,7 +1573,7 @@ mod tests {
             "vel-127 layer must follow note/127 (old behavior), got {r}"
         );
         // Boost cap: vel-16 layer at note 127 would be x7.9 uncapped.
-        inst.set_map(&[(0, 60, 16)], 0);
+        inst.set_map_curve(&[(0, 60, 16)], 0, 0);
         unsafe { inst.process_into(&mut out, &p) };
         let cap = peak_at(127) / peak_at(16);
         assert!(
@@ -2582,7 +2583,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 48, 127), (1, 54, 127)], 0);
+        inst.set_map_curve(&[(0, 48, 127), (1, 54, 127)], 0, 0);
         assert_eq!(inst.map_snapshot(), (vec![(0u32, 48u8, 127u8), (1, 54, 127)], 0, true));
         // A mapped sample plays at its ROOT pitch when the note equals the
         // root, so each case measures the TRANSPOSED frequency.
@@ -2613,7 +2614,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 48, 127), (1, 48, 127)], 0);
+        inst.set_map_curve(&[(0, 48, 127), (1, 48, 127)], 0, 0);
         let x = v51_render(&inst, 48);
         let a = tone_power(&x, 200.0, 48000.0, 512, 7680);
         let b = tone_power(&x, 800.0, 48000.0, 512, 7680);
@@ -2629,7 +2630,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 45, 127), (1, 52, 127)], 1);
+        inst.set_map_curve(&[(0, 45, 127), (1, 52, 127)], 1, 0);
         let x = v51_render(&inst, 48);
         let f_lo = 200.0 * (2.0f64).powf(3.0 / 12.0);
         let f_hi = 800.0 * (2.0f64).powf(-4.0 / 12.0);
@@ -2658,7 +2659,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 45, 127), (1, 52, 127)], 1);
+        inst.set_map_curve(&[(0, 45, 127), (1, 52, 127)], 1, 0);
         let x = v51_render(&inst, 45); // exact low root
         let a = tone_power(&x, 200.0, 48000.0, 512, 7680);
         let b = tone_power(&x, 800.0 * (2.0f64).powf(-7.0 / 12.0), 48000.0, 512, 7680);
@@ -2692,13 +2693,13 @@ mod tests {
         );
         assert!(!inst.map_snapshot().2, "no map yet -> exists=false");
 
-        inst.set_map(&[(1, 60, 127)], 0); // map up -> params ignored
+        inst.set_map_curve(&[(1, 60, 127)], 0, 0); // map up -> params ignored
         let x = v51_render(&inst, 60);
         let a = tone_power(&x, 800.0, 48000.0, 512, 7680);
         let b = tone_power(&x, 400.0, 48000.0, 512, 7680);
         assert!(a > 25.0 * b, "map must override the params: {a} vs {b}");
 
-        inst.set_map(&[], 0); // map exists, zero slots -> silence
+        inst.set_map_curve(&[], 0, 0); // map exists, zero slots -> silence
         let x = v51_render(&inst, 60);
         let peak = x.iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!(peak < 1e-5, "cleared map must be silent, peak {peak}");
@@ -2711,14 +2712,14 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 48, 127)], 0);
+        inst.set_map_curve(&[(0, 48, 127)], 0, 0);
         let x = v51_render(&inst, 48);
         assert!(
             tone_power(&x, 200.0, 48000.0, 512, 7680)
                 > 25.0 * tone_power(&x, 800.0, 48000.0, 512, 7680),
             "first map must sound"
         );
-        inst.set_map(&[(1, 48, 127)], 0); // swap sample on the fly
+        inst.set_map_curve(&[(1, 48, 127)], 0, 0); // swap sample on the fly
         let x = v51_render(&inst, 48);
         assert!(
             tone_power(&x, 800.0, 48000.0, 512, 7680)
@@ -2726,7 +2727,7 @@ mod tests {
             "live map edit must change the NEXT render with no rebind"
         );
         // Spawn a fresh copy (audition/offline path) — map + mode ride.
-        inst.set_map(&[(0, 45, 127), (1, 52, 127)], 1);
+        inst.set_map_curve(&[(0, 45, 127), (1, 52, 127)], 1, 0);
         let fresh = inst.spawn_fresh().expect("spawn_fresh");
         assert_eq!(
             fresh.map_snapshot(),
@@ -2760,7 +2761,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(1, 48, 100), (0, 48, 40)], 0); // unsorted on purpose
+        inst.set_map_curve(&[(1, 48, 100), (0, 48, 40)], 0, 0); // unsorted on purpose
         let dom = |x: &[f32], want: f64, off: f64| {
             let a = tone_power(x, want, 48000.0, 512, 7680);
             let b = tone_power(x, off, 48000.0, 512, 7680);
@@ -2785,7 +2786,7 @@ mod tests {
         let reg = v51_registry();
         v51_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 48, 40), (1, 48, 100)], 1);
+        inst.set_map_curve(&[(0, 48, 40), (1, 48, 100)], 1, 0);
         let x = v52_render(&inst, 48, 70);
         let p0 = tone_power(&x, 200.0, 48000.0, 512, 3800);
         let p1 = tone_power(&x, 800.0, 48000.0, 512, 3800);
@@ -2863,7 +2864,7 @@ mod tests {
         v396_tones();
         let inst = v51_sampler(&reg);
         // The v51 map: roots 48 (200 Hz) and 54 (800 Hz), hard cutoff.
-        inst.set_map(&[(0, 48, 127), (1, 54, 127)], 0);
+        inst.set_map_curve(&[(0, 48, 127), (1, 54, 127)], 0, 0);
         // LAW 1 — the root key sounds its OWN sample natively, any EDO.
         v396_dom(&v396_render(&inst, 48), 200.0, &[800.0], "24-EDO note 48 = root");
         v396_dom(&v396_render(&inst, 54), 800.0, &[200.0], "24-EDO note 54 = root");
@@ -2908,7 +2909,7 @@ mod tests {
         v396_tones();
         let inst = v51_sampler(&reg);
         // Single slot at root 60: the fan is unambiguous.
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         v396_dom(&v396_render(&inst, 60), 200.0, &[400.0], "24-EDO root native");
         // One EDO octave (24 steps) = exactly +12 st = 2x — the octave
         // closes where the 12-EDO keyboard would still be a 9th below.
@@ -2937,7 +2938,7 @@ mod tests {
         let inst = v51_sampler(&reg);
         // Single slot at root 60: 19 steps = one EDO octave = exactly 2x
         // (the 12-EDO answer would be 19 st = 599.32).
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         v396_dom(&v396_render(&inst, 60), 200.0, &[400.0], "19-EDO root native");
         v396_dom(&v396_render(&inst, 79), 400.0, &[599.3241], "19-EDO EDO octave = 2x");
         // One step: +63.16c = 207.43. The 12-EDO answer (211.86) and
@@ -2954,7 +2955,7 @@ mod tests {
         // +3.79 st = 248.94; wrong slot 642.73 and the 12-EDO answer
         // (6 st = 282.84) are both rejected.
         let inst2 = v51_sampler(&reg);
-        inst2.set_map(&[(0, 60, 127), (1, 72, 127)], 0);
+        inst2.set_map_curve(&[(0, 60, 127), (1, 72, 127)], 0, 0);
         v396_dom(&v396_render(&inst2, 60), 200.0, &[800.0], "19-EDO low root native");
         v396_dom(&v396_render(&inst2, 72), 800.0, &[200.0], "19-EDO high root native");
         v396_dom(
@@ -2982,7 +2983,7 @@ mod tests {
         let reg = v51_registry();
         v396_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 45, 127), (1, 52, 127)], 1);
+        inst.set_map_curve(&[(0, 45, 127), (1, 52, 127)], 1, 0);
         let x = v396_render(&inst, 48);
         let f_lo = 200.0 * 2.0f64.powf(1.5 / 12.0);
         let f_hi = 800.0 * 2.0f64.powf(-2.0 / 12.0);
@@ -3029,7 +3030,7 @@ mod tests {
         let reg = v51_registry();
         v396_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 0);
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 0, 0);
         // Layer choice on the velocity axis (the 12-EDO law, untouched):
         // cutoff picks the HIGHEST layer at/below the note velocity —
         // vel 30 is under every layer -> the lowest (40); vel 110 -> the
@@ -4895,7 +4896,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let reg = v51_registry();
         v183_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 60, 127), (1, 64, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127), (1, 64, 127)], 0, 0);
         let mut ev: Vec<(u64, u8, u8, u8, u8)> = vec![
             (0, 3, 0, 60, 110),
             (0, 3, 0, 64, 110),
@@ -4926,7 +4927,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // Hz), so the probe windows read exactly which press the first
         // key-up released — energy-only windows are blind to a LIFO bug
         // (the released voice's fade tail masks the wrong survivor).
-        inst.set_map(&[(0, 60, 64), (1, 60, 112)], 0);
+        inst.set_map_curve(&[(0, 60, 64), (1, 60, 112)], 0, 0);
         let mut ev: Vec<(u64, u8, u8, u8, u8)> = vec![
             (0, 3, 0, 60, 64),      // press 1 -> 200 Hz
             (4_800, 3, 0, 60, 112), // press 2 (retrigger, no off between) -> 800 Hz
@@ -4960,7 +4961,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // the 200 Hz asset; ch-1 plays with vel 112 -> the 800 Hz asset.
         // Frequency identity survives release tails: which LINE died
         // says exactly which press the key-up released.
-        inst.set_map(&[(0, 60, 64), (1, 60, 112)], 0);
+        inst.set_map_curve(&[(0, 60, 64), (1, 60, 112)], 0, 0);
         let mut ev: Vec<(u64, u8, u8, u8, u8)> = vec![
             (0, 3, 0, 60, 64),     // ch 0 press -> 200 Hz
             (4_800, 3, 1, 60, 112), // ch 1 press -> 800 Hz (same note!)
@@ -5068,7 +5069,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let inst = reg
             .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
             .expect("sampler instance");
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 110u8), (40_000, 0, 0, 60, 0)];
         let mut out = vec![0f32; 24_000];
         crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
@@ -5317,7 +5318,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let inst = reg
             .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
             .expect("sampler instance");
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
         let mut out = vec![0f32; 24_000];
         crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
@@ -5549,7 +5550,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         set_host_assets(Arc::new(vec![buf]), 48_000);
         set_host_envs(Arc::new(env.into_iter().collect()));
         let inst = v51_sampler(reg);
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (off, 0, 0, 60, 0)];
         let mut out = vec![0f32; n];
         crate::audio::render_midi_events(&inst, &mut ev, 0, n, &mut out);
@@ -5711,7 +5712,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let reg = v51_registry();
         v183_tones();
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 110u8), (9_600, 0, 0, 60, 0)];
         set_host_envs(Arc::new(vec![]));
         let base = v183_render(&inst, &mut ev, 30_000);
@@ -5719,7 +5720,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // to the untouched render, release (exponential v183) included.
         set_host_envs(Arc::new(vec![HostEnv { attack_ms: Some(5.0), ..Default::default() }]));
         let inst2 = v51_sampler(&reg);
-        inst2.set_map(&[(0, 60, 127)], 0);
+        inst2.set_map_curve(&[(0, 60, 127)], 0, 0);
         let mut ev2 = vec![(0u64, 3u8, 0u8, 60u8, 110u8), (9_600, 0, 0, 60, 0)];
         let with = v183_render(&inst2, &mut ev2, 30_000);
         set_host_envs(Arc::new(vec![]));
@@ -5891,7 +5892,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         set_host_envs(Arc::new(vec![]));
         set_host_assets(Arc::new(vec![v444_dc(4801)]), 48_000);
         let inst = v51_sampler(&reg);
-        inst.set_map(&[(0, 60, 127)], 0);
+        inst.set_map_curve(&[(0, 60, 127)], 0, 0);
         let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8)];
         let mut a = vec![0f32; 2_000];
         crate::audio::render_midi_events(&inst, &mut ev, 0, 2_000, &mut a);
@@ -5984,17 +5985,17 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let Some(inst) = v188_xf_inst() else { return };
         // G1: velocity-axis crossfade t=0.5 (vel 70 between layers 40 and
         // 100), note AT the shared root -> rate 1.0, pure arithmetic.
-        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 1);
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 0);
         assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 70)), G1_VEL_AXIS, "G1 vel axis");
         // G2: root-axis crossfade t=0.5, roots 48/72, note 60 -> playback
         // rates exactly 2.0 / 0.5 (powf(2, ±1) — exact, cross-OS stable).
-        inst.set_map(&[(0, 48, 127), (1, 72, 127)], 1);
+        inst.set_map_curve(&[(0, 48, 127), (1, 72, 127)], 1, 0);
         assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 100)), G2_ROOT_AXIS, "G2 root axis");
         // G3: hard cutoff (mode 0) — the curve never touches this axis.
-        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 0);
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 0, 0);
         assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 70)), G3_CUTOFF, "G3 cutoff");
         // G4: hi layer only (vel 127 over every layer) — weight-1.0 leg.
-        inst.set_map(&[(0, 60, 40), (1, 60, 100)], 1);
+        inst.set_map_curve(&[(0, 60, 40), (1, 60, 100)], 1, 0);
         assert_eq!(v188_xf_fp(&v188_xf_render(&inst, 60, 127)), G4_HI_LAYER, "G4 hi layer");
     }
 
@@ -6080,7 +6081,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         // point publishes curve 0 (version-free: old scripts mask 0xFF).
         let Some(inst) = v188_xf_inst() else { return };
         assert_eq!(inst.map_bits() & 0x8000_0000, 0, "no map before first publish");
-        inst.set_map(&[(0, 60, 127)], 1);
+        inst.set_map_curve(&[(0, 60, 127)], 1, 0);
         assert_eq!(inst.map_bits(), 0x8000_0001, "legacy set_map = mode 1 + curve 0");
         inst.set_map_curve(&[(0, 60, 127)], 1, 4);
         assert_eq!(inst.map_bits(), 0x8000_0401, "curve id 4 rides bits 8..15");
@@ -6130,7 +6131,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let inst = reg
             .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
             .expect("sampler instance");
-        inst.set_map(&[(0, 60, 127)], mode);
+        inst.set_map_curve(&[(0, 60, 127)], mode, 0);
         let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
         let mut out = vec![0f32; 24_000];
         crate::audio::render_midi_events(&inst, &mut ev, 0, out.len(), &mut out);
@@ -6327,7 +6328,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             let inst = reg
                 .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
                 .expect("sampler instance");
-            inst.set_map(&[(0, 60, 127)], 1);
+            inst.set_map_curve(&[(0, 60, 127)], 1, 0);
             inst.set_map_nodes(nodes);
             let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8), (40_000, 0, 0, 60, 0)];
             let mut out = vec![0f32; 24_000];
@@ -6479,5 +6480,42 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             "map_nodes_snapshot must stay private (v345)"
         );
         assert!(src.contains(concat!("fn ", "map_nodes_snapshot(&self")));
+    }
+
+    /// v454 (card t_779adb5b, synth debt sweep) dead/duplicate-code pin:
+    /// (a) the curve-less `set_map` wrapper is GONE (zero production call
+    /// sites; the 36 pin sites moved to `set_map_curve(.., 0)`, same word);
+    /// (b) `map_bits` / `map_snapshot` are test-gated (no production
+    /// reader); (c) the table-rate lookup has ONE home (`host_rate`).
+    /// Needles concat!-split + prod-prefix scan (vacuity doctrine).
+    #[test]
+    fn v454_synth_dead_wrapper_and_rate_dup_retired() {
+        let src = include_str!("synth.rs");
+        let prod = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests {")).unwrap()];
+        assert!(
+            !src.contains(concat!("pub fn ", "set_map(")) && !src.contains(concat!(".set_", "map(")),
+            "the curve-less set_map wrapper must stay retired (v454)"
+        );
+        for f in ["pub fn map_bits(", "pub fn map_snapshot("] {
+            let at = prod.find(f).unwrap_or_else(|| panic!("{f} missing"));
+            let above = prod[..at].trim_end();
+            assert!(
+                above.ends_with(concat!("#[cfg(", "test)]")),
+                "{f} must stay #[cfg(test)]-gated (v454)"
+            );
+        }
+        assert_eq!(
+            prod.matches(concat!("unwrap_or(48", "_000)")).count(),
+            1,
+            "table-rate lookup must have exactly one home (host_rate)"
+        );
+        assert_eq!(prod.matches(concat!("host_rate", "()")).count(), 3, "def + 2 callers");
+        // the retargeted call keeps the bit-exact default word (mode | curve 0 | EXISTS)
+        let reg = Registry::open(
+            std::env::temp_dir().join(format!("sp-v454-{}", std::process::id())),
+        );
+        let inst = reg.create_instance("sampler", 48_000.0, &[]).expect("sampler");
+        inst.set_map_curve(&[(0, 60, 127)], 1, 0);
+        assert_eq!(inst.map_bits(), 0x8000_0001);
     }
 }
