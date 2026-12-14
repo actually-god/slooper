@@ -37434,9 +37434,14 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // v331 (THEME-7): paint-only skin seams over the vol + gain faders —
     // the base widgets keep hit-testing, ranges and hover text (AC4).
     if crate::theme::active_skins().is_some() {
-        let gain_max = gain_amp(127);
-        let vol_n = vol_amp(app.trk_vol[t]);
-        let gn = (gain_amp(app.trk_gain[t]) / gain_max).clamp(0.0, 1.0);
+        // v398 (ANALOG-S4): `$norm` is the slider's OWN travel fraction
+        // (value / 127 — the same axis the base handle rides and `$unity`
+        // is measured on). It was amplitude (`vol_amp` = 1.0 at 0 dB, the
+        // gain amp / its max), which parked the cap at the TOP at unity
+        // while the handle — and the printed unity notch — sit at
+        // MIDI/127; paint-only (no hit-test / range / echo reads it).
+        let vol_n = (vv as f32 / 127.0).clamp(0.0, 1.0);
+        let gn = (gg as f32 / 127.0).clamp(0.0, 1.0);
         app.skin_seam(ui, "fader", rv.rect, true, app.seam_vars_for(t, vol_n, crate::theme::overlay::SEAM_KIND_VOL, &rv));
         app.skin_seam(ui, "fader", rg.rect, true, app.seam_vars_for(t, gn, crate::theme::overlay::SEAM_KIND_GAIN, &rg));
     }
@@ -59403,8 +59408,11 @@ mod tests {
             .count()
     }
 
-    /// v338 helper: the analog fader grooves (the skin's chrome fill) inside
-    /// `within`, top-to-bottom.
+    /// v338 helper: the analog fader SLOTS (v398: the replacing skin's
+    /// recessed 4 px travel slot — the whole-rect chrome groove is gone)
+    /// inside `within`, top-to-bottom. A slot is a groove-filled rect 4 px
+    /// thick on one axis and longer than 8 px on the other; its centre is
+    /// the slider's centre.
     fn v338_grooves(out: &egui::FullOutput, within: egui::Rect) -> Vec<egui::Rect> {
         let groove = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
         let mut v: Vec<egui::Rect> = out
@@ -59412,7 +59420,9 @@ mod tests {
             .iter()
             .filter_map(|cs| {
                 if let egui::epaint::Shape::Rect(r) = &cs.shape {
-                    if r.fill == groove && r.rect.height() > 8.0 && r.rect.intersects(within) {
+                    let (w, h) = (r.rect.width(), r.rect.height());
+                    let slot = ((w - 4.0).abs() < 0.01 && h > 8.0) || ((h - 4.0).abs() < 0.01 && w > 8.0);
+                    if r.fill == groove && slot && r.rect.intersects(within) {
                         return Some(r.rect);
                     }
                 }
@@ -59641,6 +59651,82 @@ mod tests {
         check(plate(toggle, sv(false, false, false)), label, "rest plate vs label");
         check(plate(led, sv(false, false, true)), label, "rec lamp vs label");
         check(plate(led, sv(false, false, false)), label, "lamp rest vs label");
+
+        // v398 (ANALOG-S4): the replacing skins' paint tones, measured from
+        // the REAL bundled prims through the same binding path. The scale /
+        // cap / lever / ring carry meaning, so each clears 3:1 against the
+        // surface it sits on (slot, plate, lamp) AND the panel (law 8).
+        let ctx_for = |sv: crate::theme::overlay::SeamVars| {
+            (
+                crate::theme::overlay::OverlayVm::default(),
+                sv,
+            )
+        };
+        let eval_color = |ex: &crate::theme::expr::Ex, sv: crate::theme::overlay::SeamVars| -> egui::Color32 {
+            let (empty, sv) = ctx_for(sv);
+            let ctxb = crate::theme::overlay::BindCtx {
+                vm: &empty,
+                iter: None,
+                track_idx: None,
+                anchors: [None, None],
+                anchor_k: [1.0, 1.0],
+                anchor_kc: [1.0, 1.0],
+                anchor_track: None,
+                seam: Some(sv),
+            };
+            match crate::theme::overlay::eval_ex(ex, &ctxb).expect("tone evaluates") {
+                crate::theme::expr::Value::Color(c) => c32(c),
+                o => panic!("a tone must be a color, got {}", o.type_name()),
+            }
+        };
+        let fills = |skin: &crate::theme::overlay::Skin| -> Vec<(crate::theme::expr::Ex, Option<crate::theme::expr::Ex>)> {
+            skin.paint
+                .iter()
+                .filter_map(|p| match p {
+                    crate::theme::overlay::Prim::Rect { fill, stroke, .. } => Some((fill.clone(), stroke.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let slot = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
+        let fader_p = fills(skins.get("fader").expect("fader skin"));
+        // [0],[1] end marks · [2] unity notch · [3] slot · [4] cap · [5],[6] grips · [7] index
+        for (i, name) in [(0, "end mark -inf"), (1, "end mark +6"), (2, "unity notch")] {
+            check(eval_color(&fader_p[i].0, sv(false, false, false)), slot, &format!("fader {name} vs slot"));
+            check(eval_color(&fader_p[i].0, sv(false, false, false)), panel, &format!("fader {name} vs panel"));
+        }
+        for (hover, active, name) in [(false, false, "rest"), (true, false, "hover"), (false, true, "pressed")] {
+            let mut v = sv(false, false, false);
+            v.hover = hover;
+            v.active = active;
+            check(eval_color(&fader_p[4].0, v), slot, &format!("fader cap {name} vs slot"));
+            check(eval_color(&fader_p[4].0, v), panel, &format!("fader cap {name} vs panel"));
+            let rim = eval_color(fader_p[3].1.as_ref().expect("slot rim"), v);
+            // the rim is the slot's edge hairline (decorative at rest, exempt
+            // like the sep family); its hover / pressed states carry feedback.
+            if hover || active {
+                check(rim, slot, &format!("fader slot rim {name} vs slot"));
+            }
+        }
+        let toggle_p = fills(toggle);
+        // [0] lever slot · [1] bat · [2] legend underline
+        for (m, so, name) in [(false, false, "rest"), (true, false, "mute"), (false, true, "solo")] {
+            let v = sv(m, so, false);
+            check(eval_color(&toggle_p[1].0, v), plate(toggle, v), &format!("lever bat vs {name} plate"));
+        }
+        let led_p = fills(led);
+        // [0] bezel ring (stroke) · [1] specular · [2] glow ring (stroke)
+        let armed = sv(false, false, true);
+        check(
+            eval_color(led_p[2].1.as_ref().expect("glow ring stroke"), armed),
+            panel,
+            "rec glow ring vs panel",
+        );
+        check(
+            eval_color(led_p[0].1.as_ref().expect("bezel stroke"), sv(false, false, false)),
+            panel,
+            "rec bezel ring vs panel",
+        );
         eprintln!(
             "DIAG v338 contrast: worst {worst:.2} ({worst_pair}) — the theme header states the matrix"
         );
@@ -59699,13 +59785,20 @@ mod tests {
             "skins.led",
             "tape",
             "cheeks",
-            "ticks",
+            // v398 (ANALOG-S4): `ticks` -> `scale` — the ticks overlay is
+            // retired; the printed scale lives inside the replacing skins.
+            "scale",
+            "replace",
             "vu_needle",
             "alternate path",
             "Out of reach",
         ] {
             assert!(doc.contains(needle), "the ledger must name {needle}");
         }
+        assert!(
+            !doc.contains("| `ticks` overlay |"),
+            "the retired ticks overlay must not keep a ledger row"
+        );
     }
 
     /// The VM mute bit + SeamVars.mute ride the REAL state — the
@@ -116997,4 +117090,298 @@ mod tests {
         }
     }
 
+    // ---- v398 (ANALOG-S4): bundled analog fader / pan / toggle / led as REPLACING skins ----
+
+    /// v398 helper: the slider HANDLES the base widget painted (built-in
+    /// look): rect shapes with egui's 0.75 handle aspect (w = 1.5 r, h = 2 r
+    /// horizontal / w = 2 r, h = 1.5 r vertical), taller than 4 px.
+    fn v398_handles(out: &egui::FullOutput, within: egui::Rect) -> Vec<egui::Rect> {
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    let (w, h) = (r.rect.width(), r.rect.height());
+                    let ratio = if w > h { h / w } else { w / h };
+                    let handle = (ratio - 0.75).abs() < 0.01 && w.min(h) > 4.0 && r.stroke.width > 0.0;
+                    (handle && within.contains_rect(r.rect.expand(0.5))).then_some(r.rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// v398 helper: the analog UNITY / CENTRE notches (bright 1.5 px marks on
+    /// the slider's travel line) inside `within`.
+    fn v398_notches(out: &egui::FullOutput, within: egui::Rect) -> Vec<egui::Rect> {
+        let notch = egui::Color32::from_rgb(0xec, 0xe4, 0xd4);
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    let (w, h) = (r.rect.width(), r.rect.height());
+                    let thin = ((h - 1.5).abs() < 0.01 && w > 4.0) || ((w - 1.5).abs() < 0.01 && h > 4.0);
+                    (r.fill == notch && thin && within.contains_rect(r.rect.expand(0.5))).then_some(r.rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// v398: park every level control of track 0 at its UNITY / CENTRE value.
+    fn v398_at_unity(app: &mut App) {
+        app.set_trk_vol(0, VOL_UNITY_MIDI);
+        app.set_trk_gain(0, GAIN_UNITY_MIDI);
+        app.set_trk_pan(0, PAN_CENTRE_MIDI);
+    }
+
+    /// v398 core: with every level control at unity, the analog scale's
+    /// unity notch sits where the BASE slider's handle sits (same value,
+    /// built-in look) — within 0.5 px — for each of the `n` sliders in
+    /// `region`, measured on the travel axis (vertical = y, horizontal = x).
+    fn v398_marks_match_handles(app: &mut App, ctx: &egui::Context, region: egui::Rect, n: usize, what: &str) {
+        app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+        let _ = v338_frame(app, ctx, vec![]);
+        let base = v338_frame(app, ctx, vec![]);
+        let mut handles = v398_handles(&base, region);
+        app.ui_theme = "analog".to_string();
+        let _ = v338_frame(app, ctx, vec![]);
+        let themed = v338_frame(app, ctx, vec![]);
+        let notches = v398_notches(&themed, region);
+        assert_eq!(handles.len(), n, "{what}: built-in paints {n} handles: {handles:?}");
+        assert_eq!(notches.len(), n, "{what}: analog prints {n} unity/centre notches: {notches:?}");
+        let key = |r: &egui::Rect| (r.center().x.round() as i32, r.center().y.round() as i32);
+        handles.sort_by_key(key);
+        let mut notches = notches;
+        notches.sort_by_key(key);
+        // The knurled CAP (accent body, 10 px along the travel) rides the same
+        // axis: its centre is the base handle's centre (`$norm` is the slider's
+        // own travel fraction — v398 fixed the column vol/gain amplitude norm).
+        let accent = egui::Color32::from_rgb(0xd9, 0xa4, 0x5f);
+        let mut caps: Vec<egui::Rect> = themed
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.fill == accent
+                        && ((r.rect.width() - 10.0).abs() < 0.01 || (r.rect.height() - 10.0).abs() < 0.01)
+                        && region.contains_rect(r.rect.expand(0.5)) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        caps.sort_by_key(key);
+        assert_eq!(caps.len(), n, "{what}: {n} caps paint: {caps:?}");
+        for (h, c) in handles.iter().zip(&caps) {
+            let d = if (c.height() - 10.0).abs() < 0.01 { h.center().y - c.center().y } else { h.center().x - c.center().x };
+            assert!(d.abs() <= 0.5, "{what}: cap off the base handle by {d:.2} px — {h:?} / {c:?}");
+        }
+        for (h, m) in handles.iter().zip(&notches) {
+            // a notch is thin ALONG the travel axis: thin in y = vertical slider.
+            let vertical = m.height() < m.width();
+            let (hc, mc) = if vertical { (h.center().y, m.center().y) } else { (h.center().x, m.center().x) };
+            assert!(
+                (hc - mc).abs() <= 0.5,
+                "{what}: unity mark at {mc:.2} vs the base handle at {hc:.2} (vertical={vertical}) — {h:?} / {m:?}"
+            );
+        }
+    }
+
+    /// AC (acceptance 1+2): the printed scale's UNITY notch (and pan's CENTRE
+    /// notch) sits exactly where the base slider's handle sits at that value
+    /// — to 0.5 px — on every level control, at TWO heights each: the
+    /// mix-page columns (vertical vol/gain faders + the horizontal pan) at
+    /// two window heights, and the dock strips (three horizontal sliders) at
+    /// two track heights.
+    #[test]
+    fn v398_analog_scale_marks_at_unity() {
+        let mut app = headless_app("v398unity");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        v398_at_unity(&mut app);
+
+        // — mix-page columns, two window heights.
+        for (k, win_h) in [(0, 520.0_f32), (1, 760.0_f32)] {
+            v335_float_columns(&mut app, [700.0, 80.0, 700.0, win_h]);
+            app.show_mixer = true;
+            app.n_tracks = 1;
+            for _ in 0..3 {
+                let _ = v338_frame(&mut app, &ctx, vec![]);
+            }
+            let col = app.mix_geom.column.first().copied().unwrap_or(egui::Rect::NOTHING);
+            assert!(col.width() > 1.0, "column {k} recorded");
+            v398_marks_match_handles(&mut app, &ctx, col.expand(2.0), 3, &format!("column @ window h {win_h}"));
+        }
+
+        // — dock strips, two track heights.
+        let mut app = headless_app("v398unity2");
+        clear_canvas(&mut app);
+        app.show_mixer = true;
+        v398_at_unity(&mut app);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let mut seen = Vec::new();
+        for th in [96.0_f32, 140.0] {
+            app.set_track_h(0, th);
+            for _ in 0..3 {
+                let _ = v338_frame(&mut app, &ctx, vec![]);
+            }
+            let strip = app.mix_geom.strip.first().copied().unwrap_or(egui::Rect::NOTHING);
+            assert!(strip.width() > 1.0, "strip recorded at track h {th}");
+            seen.push(strip.height());
+            v398_marks_match_handles(&mut app, &ctx, strip.expand(2.0), 3, &format!("strip @ track h {th}"));
+        }
+        assert!(
+            seen[0] != seen[1],
+            "the two track heights must give two real strip heights (non-vacuous): {seen:?}"
+        );
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// v398 helper: the COLOR-MASKED paint of one analog skin over `rect`:
+    /// every visible rect / circle shape reduced to its geometry + whether it
+    /// fills / strokes — no color value survives, so two states that differ
+    /// ONLY in tone compare equal.
+    fn v398_masked(app: &App, ctx: &egui::Context, kind: &str, vars: crate::theme::overlay::SeamVars) -> Vec<String> {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(40.0, 18.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| {
+                let host = crate::theme::overlay::SkinHost { layer: ui.layer_id(), clip: ui.clip_rect() };
+                assert!(
+                    crate::theme::overlay::skin_paint(ui.ctx(), kind, rect, false, &vars, host),
+                    "the analog {kind} skin must resolve"
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let _ = app;
+        let mut v: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    let fill = r.fill.a() > 0;
+                    let stroke = r.stroke.width > 0.0 && r.stroke.color.a() > 0;
+                    (fill || stroke).then(|| {
+                        format!(
+                            "rect {:.2},{:.2} {:.2}x{:.2} fill={fill} stroke={stroke}",
+                            r.rect.min.x, r.rect.min.y, r.rect.width(), r.rect.height()
+                        )
+                    })
+                }
+                egui::epaint::Shape::Circle(c) => Some(format!("circle {:.2},{:.2} r{:.2}", c.center.x, c.center.y, c.radius)),
+                _ => None,
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// AC (acceptance 1): mute / solo / REC read by SHAPE, not tone alone.
+    /// With every color value masked, the paint of the engaged control
+    /// differs from the resting one: the lever bat moves + the legend
+    /// underline exists (mute AND solo), the glow ring exists (REC armed).
+    /// Neutral controls stay the same shape (the seam answers only its own
+    /// state: a solo switch never changes with `mute`, and vice versa).
+    #[test]
+    fn v398_analog_state_by_shape() {
+        use crate::theme::overlay::SeamVars;
+        let mut app = headless_app("v398shape");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "analog".to_string();
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        assert!(crate::theme::active_skins().is_some(), "analog skins active");
+        let v = |mute: bool, solo: bool, rec: bool| SeamVars { mute, solo, rec, ..Default::default() };
+
+        let rest = v398_masked(&app, &ctx, "toggle", v(false, false, false));
+        let mute = v398_masked(&app, &ctx, "toggle", v(true, false, false));
+        let solo = v398_masked(&app, &ctx, "toggle", v(false, true, false));
+        assert_ne!(rest, mute, "mute reads by shape (colors masked): {rest:?} vs {mute:?}");
+        assert_ne!(rest, solo, "solo reads by shape (colors masked): {rest:?} vs {solo:?}");
+        // lever DOWN + the legend underline: the engaged paint has one more shape
+        // (the underline) and the bat sits lower than at rest.
+        assert_eq!(mute.len(), rest.len() + 1, "engaged = lit legend underline joins the paint");
+        let bat = |s: &[String]| s.iter().find(|l| l.contains(" 4.00x6.00")).cloned();
+        assert!(bat(&rest).is_some() && bat(&mute).is_some(), "the lever bat paints in both states (non-vacuous)");
+        assert_ne!(bat(&rest), bat(&mute), "the lever bat changes position: {:?} / {:?}", bat(&rest), bat(&mute));
+        // the seam answers ONLY its own state: a lamp state never moves a switch.
+        let rec_on_toggle = v398_masked(&app, &ctx, "toggle", v(false, false, true));
+        assert_eq!(rest, rec_on_toggle, "$rec never changes a switch");
+
+        let idle = v398_masked(&app, &ctx, "led", v(false, false, false));
+        let armed = v398_masked(&app, &ctx, "led", v(false, false, true));
+        assert_ne!(idle, armed, "REC reads by shape (colors masked)");
+        assert_eq!(armed.len(), idle.len() + 1, "armed = the glow ring joins the paint");
+        let mute_on_led = v398_masked(&app, &ctx, "led", v(true, true, false));
+        assert_eq!(idle, mute_on_led, "mute / solo never light the lamp");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (acceptance 1 + 3): the bundled analog fader / toggle / led are all
+    /// REPLACING skins with a paint list inside the cap; the retired `ticks`
+    /// overlay is gone from the file; in the real mixer frame NO base slider
+    /// rail / handle fill survives inside the column faders (the analog base
+    /// widget fill #2d2721 is transparent under the scope — and it DOES paint
+    /// elsewhere in the same frame, so the census is not vacuous); the knob
+    /// skin is untouched (S5 owns it).
+    #[test]
+    fn v398_analog_replaces_base_paint_everywhere() {
+        let e = crate::theme::bundled_entries().into_iter().find(|e| e.id == "analog").expect("analog");
+        let t = e.theme.expect("valid");
+        let skins = t.skins.expect("skins");
+        for kind in ["fader", "toggle", "led"] {
+            let s = skins.get(kind).unwrap_or_else(|| panic!("{kind} skin"));
+            assert!(s.replace, "{kind} must be a replacing skin");
+            assert!(!s.paint.is_empty() && s.paint.len() <= crate::theme::overlay::SKIN_PRIM_CAP, "{kind} paint within the cap");
+        }
+        assert!(!skins.get("knob").expect("knob").replace, "the knob row is S5's: still the cover recipe");
+        let file = include_str!("../themes/analog.theme.jsonc");
+        assert!(!file.contains("\"id\": \"ticks\""), "the ticks overlay element is retired");
+
+        let mut app = headless_app("v398replace");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
+        app.show_mixer = true;
+        app.n_tracks = 2;
+        app.ui_theme = "analog".to_string();
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let base_fill = egui::Color32::from_rgb(0x2d, 0x27, 0x21); // analog widget_inactive_bg
+        let paints = |r: egui::Rect| {
+            out.shapes
+                .iter()
+                .filter(|cs| matches!(&cs.shape, egui::epaint::Shape::Rect(s) if s.fill == base_fill && r.expand(1.0).contains_rect(s.rect)))
+                .count()
+        };
+        let faders: Vec<egui::Rect> = app.mix_geom.fader.iter().chain(&app.mix_geom.gain).chain(&app.mix_geom.pan).copied().collect();
+        assert_eq!(faders.len(), 6, "2 columns x vol/gain/pan recorded");
+        for f in &faders {
+            assert_eq!(paints(*f), 0, "no base rail/handle fill inside the fader {f:?}");
+        }
+        let everywhere = out
+            .shapes
+            .iter()
+            .filter(|cs| matches!(&cs.shape, egui::epaint::Shape::Rect(s) if s.fill == base_fill))
+            .count();
+        assert!(everywhere > 0, "the base widget fill DOES paint on plain buttons (non-vacuous census)");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
 }

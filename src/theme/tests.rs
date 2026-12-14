@@ -1567,15 +1567,22 @@ fn v338_analog_bundled_resolves_clean() {
     // v358 (ANALOG-2) retarget: 5 -> 9 elements — the two jack-plate
     // elements (per-track) and the two patch-cable elements (per-cable)
     // joined the analog theme.
-    assert_eq!(doc.elements.len(), 9);
+    // v398 (ANALOG-S4) retarget: 9 -> 8 — the `ticks` overlay element is gone
+    // (its job — a unity-marked scale on EVERY level control, strips too — is
+    // now inside the replacing `skins.fader` paint[]).
+    assert_eq!(doc.elements.len(), 8);
+    assert!(
+        doc.elements.iter().all(|el| el.id != "ticks"),
+        "the ticks overlay is retired (v398)"
+    );
     let per_tracks = doc
         .elements
         .iter()
         .filter(|el| el.per == overlay::Per::Tracks)
         .count();
     assert_eq!(
-        per_tracks, 6,
-        "tape_strip/tape_head/cheeks/ticks + jacks_strip/jacks_column are per-track"
+        per_tracks, 5,
+        "tape_strip/tape_head/cheeks + jacks_strip/jacks_column are per-track"
     );
     let per_cables = doc
         .elements
