@@ -31120,6 +31120,19 @@ fn header_grab_rect(idx: usize, r: &[f32; 4]) -> egui::Rect {
     head
 }
 
+/// v455 (card t_aeba5266): `header_grab_rect` plus the mixer's v455
+/// scroll-mode chip carve-out — while the chip rides the DOCKED header
+/// (`mix_scroll_in_head`) a press on it must never grab the window
+/// either (the v277 tap-vs-drag law). ONE app-aware home for the two
+/// production consumers (`header_hit`, the carry press).
+fn header_grab_rect_app(app: &App, idx: usize, r: &[f32; 4]) -> egui::Rect {
+    let mut head = header_grab_rect(idx, r);
+    if idx == 3 && is_docked(app, 3) && mix_scroll_in_head(app, r[2]) {
+        head.max.x -= MIX_SCROLL_CHIP_W + 6.0;
+    }
+    head
+}
+
 /// Height of the main-GUI header (`top_bar`); docked strips and the v43
 /// drop-slot ghost both start below it.
 const TOPBAR_H: f32 = 44.0;
@@ -32881,7 +32894,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             // for the carry / slot menu / double-click→float; a quick
             // double-click on x / – / float must act on the BUTTON, not
             // toggle the window). `floats_only` keeps its older meaning.
-            let head = header_grab_rect(idx, &r);
+            let head = header_grab_rect_app(app, idx, &r);
             if head.contains(pt) {
                 return Some(idx);
             }
@@ -33027,7 +33040,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 if !gesture_layer_owns(ui.ctx(), app, idx, press_pos) {
                     continue;
                 }
-                if header_grab_rect(idx, &r).contains(press_pos) {
+                if header_grab_rect_app(app, idx, &r).contains(press_pos) {
                     app.drag_pending = Some((idx, [press_pos.x - r[0], press_pos.y - r[1]], now));
                     app.drag_pos = [r[0], r[1]];
                     app.drag_press_pt = [press_pos.x, press_pos.y];
@@ -33348,7 +33361,7 @@ fn reset_dock_along(app: &mut App, idx: usize, edge: i16) {
 /// renderer paints with (Body galleys + the button frame's inner margin +
 /// item spacing), so the title's yield budget tracks the style instead of
 /// a frozen pixel count (kit.rs law: no one-off literals).
-fn titlebar_band_w(ui: &egui::Ui, idx: usize) -> f32 {
+fn titlebar_band_w(ui: &egui::Ui, idx: usize, scroll_chip: bool) -> f32 {
     let ctx = ui.ctx();
     let v = &ui.visuals().widgets.inactive;
     // button_style()'s own inner margin: padding + expansion - stroke width.
@@ -33367,6 +33380,10 @@ fn titlebar_band_w(ui: &egui::Ui, idx: usize) -> f32 {
         // the mixer's link chip reserves MIX_LINK_CHIP_W left of the dock
         // button (v277) — the same single home the paint/hit passes use.
         w += MIX_LINK_CHIP_W + ui.spacing().item_spacing.x;
+        // v455: the column view's scroll-mode chip, when it rides the header.
+        if scroll_chip {
+            w += MIX_SCROLL_CHIP_W + ui.spacing().item_spacing.x;
+        }
     }
     w
 }
@@ -33453,8 +33470,9 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 // sweep's first-boot artifact); the >90 px fold gate, the
                 // hover identity and the buttons themselves stay as they
                 // were — only the title gives way.
-                let avail =
-                    r.width() - titlebar_band_w(ui, idx) - ui.spacing().item_spacing.x;
+                let avail = r.width()
+                    - titlebar_band_w(ui, idx, idx == 3 && mix_scroll_in_head(app, r.width()))
+                    - ui.spacing().item_spacing.x;
                 let title =
                     ui.label(RichText::new(fit_title(ui.ctx(), &win_title(app, idx), avail, egui::TextStyle::Body)).strong());
                 // v175 (TS-021 R7): lone titles explain themselves like the tab
@@ -33513,6 +33531,12 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
             // placement renders the chip twin in the title bar.
             if idx == 3 {
                 mixer_link_toggle(ui, app);
+                // v455 (card t_aeba5266): the COLUMN view's scroll-mode
+                // toggle joins the header row (left of the link chip)
+                // instead of owning a second stacked body row.
+                if mix_scroll_in_head(app, r.width()) {
+                    mix_scroll_mode_toggle(ui, app);
+                }
             }
         });
     });
@@ -37947,6 +37971,32 @@ impl Default for MixGeom {
 /// the docked MIXER strips follow the same global mode), SETTINGS
 /// mirrors the choice as a checkbox, and every entry point rides the
 /// ONE `set_mixer_scroll_linked` seam (state + save + echo).
+/// v455 (card t_aeba5266): the reserved slot width of the mixer's
+/// scroll-mode toggle — the wider of its two labels, formerly a literal
+/// inside `mix_scroll_mode_toggle`. ONE home read by the toggle's
+/// add_sized, `mix_scroll_in_head`'s width gate, the header-grab carve
+/// (`header_grab_rect_app`) and the title-yield band (`titlebar_band_w`).
+const MIX_SCROLL_CHIP_W: f32 = 118.0;
+
+/// v455 (card t_aeba5266): the width a DOCKED mixer header needs before the
+/// column view's scroll toggle may ride it — x/–/float + link chip + scroll
+/// chip + a title sliver (the v30 horizontal trap: a chip clipped out of a
+/// too-narrow header is unreachable, so below this the toggle keeps its
+/// body row instead).
+const MIX_HEAD_CHIPS_MIN_W: f32 = 400.0;
+
+/// v455 (card t_aeba5266): WHERE the scroll-mode toggle lives (pure law,
+/// the v335 edge-class idiom). `head_w` = the docked header's width.
+/// Column view + docked + wide enough -> the toggle rides the window
+/// header (docked_head, one row with title / link chip / float - x);
+/// floating (the title bar hosts only the v277 link chip + dock button)
+/// and narrow docks fall back to the toggle-only body row.
+fn mix_scroll_in_head(app: &App, head_w: f32) -> bool {
+    is_docked(app, 3)
+        && effective_view(mixer_edge_class(app), &app.mixer_view) == MixerView::Columns
+        && head_w >= MIX_HEAD_CHIPS_MIN_W
+}
+
 fn mix_scroll_mode_toggle(ui: &mut egui::Ui, app: &mut App) {
     let linked = app.mixer_scroll_linked;
     let lbl = if linked { "scroll: linked" } else { "scroll: per-strip" };
@@ -37955,7 +38005,7 @@ fn mix_scroll_mode_toggle(ui: &mut egui::Ui, app: &mut App) {
     // sideways mid-click (the v32 law).
     let r = ui
         .add_sized(
-            [118.0, 18.0],
+            [MIX_SCROLL_CHIP_W, 18.0],
             egui::Button::selectable(!linked, RichText::new(lbl).small()),
         )
         .on_hover_text(
@@ -38109,19 +38159,18 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     let base = ui.max_rect();
     // v331: the registry reset lives at the TOP of ui_root now — one
     // reset per frame covers every surface in any paint order.
-    // v184 (MIX-SCR-1): the header row carries the scroll-mode toggle.
-    ui.horizontal(|ui| {
-        ui.label(
-            // v335: the column view lives inside the mixer WINDOW now —
-            // the label must fit the narrowest dock (the v30 horizontal
-            // trap clips the trailing toggle silently), so it names the
-            // view only; the scroll law lives in the toggle's hover.
-            RichText::new("mixer columns \u{b7} one channel per track")
-                .weak()
-                .small(),
-        );
-        mix_scroll_mode_toggle(ui, app);
-    });
+    // v184 (MIX-SCR-1): the scroll-mode toggle. v455 (card t_aeba5266): a
+    // DOCKED column view hosts it in the window header (docked_head — one
+    // header row, no stacked body row); the title-repeating "mixer
+    // columns" caption is gone (the window title already names it). The
+    // toggle-only row survives for the FLOATING window (the title bar
+    // hosts only the link chip + dock button) and for docks too narrow
+    // for the header chips.
+    if !mix_scroll_in_head(app, app.dock_rects[3][2]) {
+        ui.horizontal(|ui| {
+            mix_scroll_mode_toggle(ui, app);
+        });
+    }
     let rows = ui.available_rect_before_wrap();
     let total = app.n_tracks as f32 * (MIX_COL_W + MIX_COL_GAP) - MIX_COL_GAP;
     let max_scroll = (total - rows.width()).max(0.0);
@@ -108513,6 +108562,173 @@ mod tests {
         assert!(
             src.contains(concat!("[MIX_LINK_CHIP_W, 18.", "0],")),
             "the docked widget rides the add_sized reserved slot (v32 law)"
+        );
+    }
+
+    // ═════════ v455 (card t_aeba5266): mixer header rows consolidated ═════════
+
+    /// v455 helper: dock the mixer on `edge` in the COLUMN view and settle.
+    fn v455_docked_columns(app: &mut App, ctx: &egui::Context, edge: i16) {
+        app.show_mixer = true;
+        app.side_wins.dock[3] = [1, edge, 0];
+        v335_force_columns(app);
+        v335_hover_mixer(app, ctx, 5);
+    }
+
+    /// v455 helper: y distance from the dock rect top to the first painted
+    /// column head = the whole stacked header chrome above the columns
+    /// (window header row + separator + any body row).
+    fn v455_head_offset(app: &App) -> f32 {
+        let h = app
+            .mix_geom
+            .head
+            .iter()
+            .find(|r| **r != egui::Rect::NOTHING)
+            .expect("a column head painted");
+        h.min.y - app.dock_rects[3][1]
+    }
+
+    /// AC (docked column view, wide): ONE header row. The scroll-mode
+    /// toggle rides the window header band left of the link chip, the
+    /// title-repeating "mixer columns" caption is gone, and the first
+    /// column head starts right under the header row. Before v455 the
+    /// offset carried an extra ~22 px toggle/caption body row.
+    #[test]
+    fn v455_docked_columns_one_header_row() {
+        let mut app = headless_app("v455wide");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        v455_docked_columns(&mut app, &ctx, 2);
+        let pr = app.dock_rects[3];
+        assert!(pr[2] >= MIX_HEAD_CHIPS_MIN_W, "bottom dock is wide: {pr:?}");
+        let off = v455_head_offset(&app);
+        eprintln!("v455 DIAG docked-columns head offset = {off} dock {pr:?}");
+        let mut sc = galley_centers(&mut app, &ctx, "scroll: per-strip", true);
+        sc.extend(galley_centers(&mut app, &ctx, "scroll: linked", true));
+        assert_eq!(sc.len(), 1, "the toggle paints from ONE site: {sc:?}");
+        let lk = galley_centers(&mut app, &ctx, "link: own layout", true)
+            .into_iter()
+            .next()
+            .expect("link chip paints in the header");
+        let fl = galley_centers(&mut app, &ctx, "float", true)
+            .into_iter()
+            .next()
+            .expect("float paints in the header");
+        let pr = app.dock_rects[3];
+        assert!(
+            sc[0].y >= pr[1] && sc[0].y <= pr[1] + WIN_HEAD_H + 2.0,
+            "the scroll toggle rides the window header band: {:?} dock {pr:?}",
+            sc[0]
+        );
+        assert!(
+            sc[0].x < lk.x && lk.x < fl.x,
+            "header order: scroll chip, link chip, float: {:?} {lk:?} {fl:?}",
+            sc[0]
+        );
+        assert!(
+            galleys_all(&mut app, &ctx, "mixer columns").is_empty(),
+            "the title-repeating caption is retired"
+        );
+        assert!(
+            off <= WIN_HEAD_H + 12.0,
+            "columns start under ONE header row (offset {off} from the dock top)"
+        );
+    }
+
+    /// AC (floating): the toggle keeps its body row (the title bar hosts
+    /// only the link chip + dock button), painted once and clickable; the
+    /// pure placement law sends narrow docks to the body row too — every
+    /// control stays reachable.
+    #[test]
+    fn v455_narrow_and_float_keep_toggle_reachable() {
+        let mut app = headless_app("v455fall");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        v335_float_columns(&mut app, [200.0, 200.0, 520.0, 420.0]);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let mut g = galley_centers(&mut app, &ctx, "scroll: per-strip", true);
+        g.extend(galley_centers(&mut app, &ctx, "scroll: linked", true));
+        assert_eq!(g.len(), 1, "floating: the toggle paints once: {g:?}");
+        let was = app.mixer_scroll_linked;
+        click_pt(&mut app, &ctx, g[0]);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_ne!(app.mixer_scroll_linked, was, "floating: the click flips the mode");
+        app.side_wins.dock[3] = [1, 2, 0];
+        v335_force_columns(&mut app);
+        assert!(mix_scroll_in_head(&app, MIX_HEAD_CHIPS_MIN_W));
+        assert!(
+            !mix_scroll_in_head(&app, MIX_HEAD_CHIPS_MIN_W - 1.0),
+            "narrow dock keeps the body row"
+        );
+        app.side_wins.dock[3] = [0, 1, 0];
+        assert!(!mix_scroll_in_head(&app, 900.0), "floating never hosts it in the head");
+    }
+
+    /// AC: the header scroll chip is carved out of the grab band, a tap
+    /// flips the mode through the ONE seam (echo), and never carries the
+    /// window (the v277 tap law).
+    #[test]
+    fn v455_header_scroll_chip_tap_flips_never_carries() {
+        let mut app = headless_app("v455tap");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        v455_docked_columns(&mut app, &ctx, 2);
+        let dock0 = app.dock_rects[3];
+        let was = app.mixer_scroll_linked;
+        let lbl = if was { "scroll: linked" } else { "scroll: per-strip" };
+        let g = galley_centers(&mut app, &ctx, lbl, true)
+            .first()
+            .copied()
+            .expect("chip paints");
+        let gr = header_grab_rect_app(&app, 3, &app.dock_rects[3]);
+        assert!(
+            !gr.contains(g),
+            "the chip is carved out of the header grab band: {gr:?} vs {g:?}"
+        );
+        click_pt(&mut app, &ctx, g);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_ne!(app.mixer_scroll_linked, was, "the tap flipped the mode");
+        assert!(app.status.contains("mixer scroll:"), "the seam echoes: {:?}", app.status);
+        assert!(is_docked(&app, 3) && app.free_drag.is_none(), "no carry");
+        assert!(
+            (app.dock_rects[3][0] - dock0[0]).abs() < 0.5
+                && (app.dock_rects[3][1] - dock0[1]).abs() < 0.5,
+            "the window never moved"
+        );
+    }
+
+    /// Completeness audit (the v54/v72 idiom): the scroll toggle has ONE
+    /// renderer called from exactly the two placements (docked header +
+    /// body-row fallback), its width has ONE home, and the retired caption
+    /// never returns (concat-split needles; production region only).
+    #[test]
+    fn v455_mixer_header_completeness_audit() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
+        assert_eq!(
+            prod.matches(concat!("mix_scroll_mode", "_toggle(ui, app)")).count(),
+            2,
+            "exactly the docked-header + body-row-fallback call sites"
+        );
+        assert_eq!(
+            prod.matches(concat!("[MIX_SCROLL_CHIP_W, ", "18.0]")).count(),
+            1,
+            "the chip rides its reserved add_sized slot"
+        );
+        assert!(
+            !prod.contains(concat!("\"mixer columns ", "\\u{b7}")),
+            "the title-repeating caption stays retired"
+        );
+        assert_eq!(
+            prod.matches(concat!("header_grab_rect_app", "(app, idx, &r)")).count(),
+            2,
+            "header_hit + carry press share the app-aware carve"
         );
     }
 
