@@ -67,6 +67,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Settings no longer lists theme issues.** The per-theme "theme issues"
+  list is gone from Settings. A theme file that fails to load is reported
+  instead in the status line as `<file>:<line>:<col>: <message>`, on
+  `reload` and when you select that theme.
 - **Sidechain Compressor folded into Compressor.** The stock Compressor
   gains a **duck** slider (how much of the computed gain reduction is
   applied; 100% = the old behavior, so existing chains and presets sound
