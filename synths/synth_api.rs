@@ -418,7 +418,7 @@ pub const AUTO_SLOPE_MAX_PER_MS: f64 = 0.25;
 #[allow(dead_code)]
 pub fn slooper_auto_env(buf: &[f32], sr: f64) -> (f64, f64) {
     let n = buf.len();
-    if n < 8 || !(sr > 0.0) {
+    if n < 8 || sr.is_nan() || sr <= 0.0 {
         return (0.0, 0.0);
     }
     let ramp = |edge: f64, slope: f64, cap: f64| -> f64 {
