@@ -323,9 +323,7 @@ fn transport_set(app: &mut App, args: &Value) -> ToolResult {
                 // Cmd::PlayAll's engine semantics, applied directly (the
                 // v169 start_transport_now precedent): the engine atomics
                 // are the single transport truth the GUI mirrors.
-                if e.pos() >= e.proj_len() {
-                    e.seek_to(0);
-                }
+                // v474: play starts where the playhead is (no restart-at-0).
                 e.stop_preview();
                 e.stop_audition();
                 e.set_transport(true);
