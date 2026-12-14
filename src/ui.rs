@@ -1483,6 +1483,10 @@ struct ClipboardItem {
     fade_out: u64,
     /// v58: clip color travels with copy/paste.
     color: Option<u8>,
+    /// v440: tempo-follow travels with copy/paste/duplicate (a copy of a
+    /// Rhythm clip stays Rhythm). `None` = a rack-asset copy: no source
+    /// clip, so the paste inherits the project default like any new clip.
+    follow: Option<crate::tempo::Follow>,
 }
 
 /// The clipboard: one copied group (pasted at the playhead on the target
@@ -5863,6 +5867,18 @@ impl App {
         };
     }
 
+    /// v440 (docs/TEMPO-MAP-DESIGN.md D7): the ONE constructor for a
+    /// genuinely NEW clip (record take, rack/OS drop, drum step, bounce,
+    /// MCP place): `Clip::new` plus the project default tempo-follow.
+    /// Copies (paste/duplicate/split) keep their source clip's follow
+    /// instead. A Time default is byte-identical to `Clip::new`.
+    fn new_clip(&self, asset: u32, pos: u64) -> crate::arrange::Clip {
+        crate::arrange::Clip {
+            follow: self.follow_default,
+            ..crate::arrange::Clip::new(asset, pos)
+        }
+    }
+
     /// v434 (docs/TEMPO-MAP-DESIGN.md D7): set the tempo-follow mode on
     /// every selected clip — the store side of the clip-menu toggle. Same
     /// selection rules as [`Self::color_selection`] (the pick lands on the
@@ -9573,12 +9589,24 @@ impl App {
                 .mark_project(),
             );
         }
+        // v440: the merged clip is DERIVED from the selection, so it keeps
+        // the earliest clip's tempo-follow (a merge of Rhythm clips stays
+        // Rhythm); a brand-new clip would fall back to the project default.
+        let head_follow = resolved
+            .iter()
+            .min_by_key(|x| (x.3.pos, x.0, x.1))
+            .map(|x| x.3.follow)
+            .unwrap_or(self.follow_default);
+        let merged = crate::arrange::Clip {
+            follow: head_follow,
+            ..self.new_clip(new_id, base)
+        };
         // Replace the selection with the one merged clip.
         for (t, k, c) in ids.iter().rev() {
             self.arr.remove_clip(*t, *k, *c);
         }
         self.arr
-            .insert(ht, hk, crate::arrange::Clip::new(new_id, base));
+            .insert(ht, hk, merged);
         let idx = self.arr.tracks[ht].lanes[hk]
             .clips
             .iter()
@@ -9630,6 +9658,7 @@ impl App {
                             fade_in: 0,
                             fade_out: 0,
                             color: None,
+                            follow: None,
                         }],
                     });
                     let nm = a.name.clone();
@@ -9666,6 +9695,7 @@ impl App {
                     fade_in: cl.fade_in,
                     fade_out: cl.fade_out,
                     color: cl.color,
+                    follow: Some(cl.follow),
                 })
             })
             .collect();
@@ -9715,7 +9745,7 @@ impl App {
                     fade_in: it.fade_in,
                     fade_out: it.fade_out,
                     color: it.color,
-                    follow: crate::tempo::Follow::Time,
+                    follow: it.follow.unwrap_or(self.follow_default),
                 },
                 span,
                 &arr_alen(&self.assets, self.sample_rate),
@@ -12834,7 +12864,7 @@ impl App {
         let pos = self.snap_to(start);
         let lane = self.arr.place_auto(
                 i,
-                Clip::new(id, pos),
+                self.new_clip(id, pos),
                 len as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
@@ -13411,7 +13441,7 @@ impl App {
                 if *v == 0 {
                     continue;
                 }
-                let mut cl = Clip::new(id32, base + si as u64 * step);
+                let mut cl = self.new_clip(id32, base + si as u64 * step);
                 cl.gain = (*v as f32 / 127.0).powi(2).max(0.01);
                 self.arr.insert(t, pi, cl);
                 new_ids.push((t, pi, self.arr.tracks[t].lanes[pi].clips.len() - 1));
@@ -16472,7 +16502,7 @@ impl App {
             .arr
             .place_auto(
                 track,
-                Clip::new(id, pos),
+                self.new_clip(id, pos),
                 auto.len_samples as u64,
                 &arr_alen(&self.assets, self.sample_rate),
             );
@@ -16753,7 +16783,7 @@ impl App {
             Asset::midi(id, name.clone(), path, pat, false).mark_project(),
         );
         let pos = self.snap_to(start);
-        let lane = self.arr.place_auto(t, Clip::new(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
+        let lane = self.arr.place_auto(t, self.new_clip(id, pos), len, &arr_alen(&self.assets, self.sample_rate));
         // Re-scan so the rack shows the new file instantly.
         self.rack_reindex_after_write(Some(0));
         self.push_project();
@@ -21373,7 +21403,7 @@ impl App {
         let track = track.min(self.n_tracks - 1);
         let lane = self.arr.place_auto(
             track,
-            Clip::new(id, pos),
+            self.new_clip(id, pos),
             len,
             &arr_alen(&self.assets, self.sample_rate),
         );
@@ -24840,7 +24870,7 @@ impl App {
         };
         let lane = self.arr.place_auto(
             track,
-            Clip::new(id, pos),
+            self.new_clip(id, pos),
             len,
             &arr_alen(&self.assets, self.sample_rate),
         );
@@ -42336,7 +42366,8 @@ fn lane_row(
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
             if rect.contains(pt) {
                 let ns = app.snap_to(s_at(x0, pt.x, sr, px));
-                app.arr.insert(t, k, Clip::new(a as u32, ns));
+                let nc = app.new_clip(a as u32, ns);
+                app.arr.insert(t, k, nc);
                 let li = app.arr.tracks[t].lanes[k].clips.len() - 1;
                 app.select_one((t, k, li));
                 app.push_project();
@@ -42375,9 +42406,10 @@ fn lane_row(
                         continue;
                     };
                     let id = ai as u32;
+                    let nc = app.new_clip(id, pos);
                     let lane = app.arr.place_auto(
                         t,
-                        Clip::new(id, pos),
+                        nc,
                         app.asset_len(id),
                         &arr_alen(&app.assets, app.sample_rate),
                     );
@@ -68191,6 +68223,92 @@ mod tests {
             Some(Follow::Rhythm),
             "follow persists across save/load"
         );
+    }
+
+    /// v440 (card t_acbbfe0e): new clips inherit the project tempo-follow
+    /// default (docs/TEMPO-MAP-DESIGN.md D7). Genuinely NEW clips (drum
+    /// commit, rack-asset paste) take `app.follow_default`; copies
+    /// (duplicate/paste of a clip) keep the SOURCE clip's mode; a Time
+    /// default stays byte-identical to the legacy `Clip::new`.
+    #[test]
+    fn v440_new_clips_inherit_follow_default() {
+        use crate::tempo::Follow;
+        let tmp = std::env::temp_dir().join(format!("sl-v440-{}", std::process::id()));
+        let kick = write_test_wav(&tmp, "kick.wav", 4_800, 60.0);
+        let all_follow = |a: &App, t: usize| -> Vec<Follow> {
+            a.arr.tracks[t]
+                .lanes
+                .iter()
+                .flat_map(|l| l.clips.iter().map(|c| c.follow))
+                .collect()
+        };
+        let drum_app = |tag: &str, f: Follow| -> App {
+            let mut app = headless_app(tag);
+            app.ensure_asset(&kick).unwrap();
+            app.drum.track = 1;
+            app.kit_mut(1)[0].asset_path = kick.to_string_lossy().into_owned();
+            app.follow_default = f;
+            app.drum.grid[0][0] = 127;
+            app.drum.grid[0][4] = 100;
+            app.drum_commit();
+            app
+        };
+        // Legacy leg: the default project default is Time -> Time clips.
+        let legacy = drum_app("v440legacy", Follow::Time);
+        let l = all_follow(&legacy, 1);
+        assert!(l.len() >= 2 && l.iter().all(|f| *f == Follow::Time), "{l:?}");
+        // Inherit leg: project default Rhythm -> the drum commit (a real
+        // production placement) lays Rhythm clips.
+        let inh = drum_app("v440inherit", Follow::Rhythm);
+        let i = all_follow(&inh, 1);
+        assert!(i.len() >= 2 && i.iter().all(|f| *f == Follow::Rhythm), "{i:?}");
+        // Copy leg: duplicate keeps the SOURCE mode (Rhythm source under a
+        // Time default stays Rhythm)...
+        let mut app = headless_app("v440copy");
+        let a = app.ensure_asset(&kick).unwrap() as u32;
+        app.follow_default = Follow::Time;
+        app.arr.insert(0, 0, Clip { follow: Follow::Rhythm, ..Clip::new(a, 0) });
+        app.sel_clips = vec![(0, 0, 0)];
+        app.duplicate_selection();
+        let dup = all_follow(&app, 0);
+        assert_eq!(dup.len(), 2, "duplicate placed a copy: {dup:?}");
+        assert!(dup.iter().all(|f| *f == Follow::Rhythm), "copy stays Rhythm: {dup:?}");
+        // ...and the mirror: a Time source duplicated under a Rhythm
+        // default stays Time (copies never re-inherit).
+        let mut app = headless_app("v440copy2");
+        let a = app.ensure_asset(&kick).unwrap() as u32;
+        app.follow_default = Follow::Rhythm;
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        app.sel_clips = vec![(0, 0, 0)];
+        app.duplicate_selection();
+        let dup2 = all_follow(&app, 0);
+        assert_eq!(dup2.len(), 2);
+        assert!(dup2.iter().all(|f| *f == Follow::Time), "Time copy stays Time: {dup2:?}");
+        // Rack-asset paste (no source clip) is a NEW clip: inherits.
+        let mut app = headless_app("v440rackpaste");
+        let a = app.ensure_asset(&kick).unwrap();
+        app.follow_default = Follow::Rhythm;
+        app.sel_clips.clear();
+        app.sel_asset = Some(a);
+        app.clipboard_copy();
+        app.clipboard_paste();
+        let rp = all_follow(&app, 0);
+        assert!(!rp.is_empty() && rp.iter().all(|f| *f == Follow::Rhythm), "{rp:?}");
+        // Completeness (source scan over PRODUCTION code): the only bare
+        // constructor call left is the pure `new_clip` seam; every other
+        // placement (ui.rs + mcp_mixer.rs) goes through it.
+        let src = include_str!("ui.rs");
+        let prod = src.split("\nmod tests {").next().unwrap();
+        let bare = concat!("Clip", "::new(");
+        let hits: Vec<&str> = prod
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//") && l.contains(bare))
+            .collect();
+        assert_eq!(hits.len(), 1, "only the new_clip seam builds a bare Clip: {hits:?}");
+        assert!(hits[0].contains("new(asset, pos)"));
+        let mm = include_str!("ui/mcp_mixer.rs");
+        let mm_prod = mm.split("\nmod tests").next().unwrap();
+        assert!(!mm_prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(bare)));
     }
 
     /// BUG 3 repro: dragging the mixer volume slider must move the value.
