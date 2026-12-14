@@ -322,6 +322,19 @@ pub fn eval(e: &Ex, vars: &mut dyn FnMut(&str) -> Result<Value, String>) -> Resu
             }
         }
         Ex::Call(name, args) => {
+            // v451: eval runs per control per frame under the analog skins
+            // (the fader paint[] is ~136 call nodes) and nearly every
+            // function takes <= 3 args, so those evaluate into a stack
+            // buffer — no heap Vec per call node. Only the 4-arg `rgba`
+            // and the arity-error shapes (> 3 args) take the heap path.
+            // Evaluation order and error short-circuiting are unchanged.
+            if args.len() <= 3 {
+                let mut buf = [Value::Num(0.0), Value::Num(0.0), Value::Num(0.0)];
+                for (slot, a) in buf.iter_mut().zip(args) {
+                    *slot = eval(a, vars)?;
+                }
+                return call(name, &buf[..args.len()]);
+            }
             let mut v = Vec::with_capacity(args.len());
             for a in args {
                 v.push(eval(a, vars)?);
@@ -529,6 +542,123 @@ mod tests {
         // `sel(...)` with no bool in reach still errors, and every other
         // function is untouched (the v302 suite owns those).
         assert!(run_vars("sel(1, 2, 3)", &[]).is_err());
+    }
+
+    // v451: a per-THREAD counting allocator (lib-test binary only) so the
+    // no-alloc pin measures just its own thread — backend threads other
+    // tests spawned cannot perturb the count. The cell is const-init, so
+    // touching it never allocates.
+    struct CountingAlloc;
+    thread_local! {
+        static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    // SAFETY: pure delegation to `System`; the counter is a const-init
+    // thread-local `Cell` (no allocation, no reentrancy).
+    unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { std::alloc::System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { std::alloc::System.realloc(p, l, n) }
+        }
+    }
+    #[global_allocator]
+    static COUNTING: CountingAlloc = CountingAlloc;
+
+    /// Heap allocations THIS thread made while `f` ran.
+    fn allocs_during(f: impl FnOnce()) -> usize {
+        let before = ALLOCS.with(|c| c.get());
+        f();
+        ALLOCS.with(|c| c.get()) - before
+    }
+
+    /// v451: the call arms (<= 3 args — every function but `rgba`) evaluate
+    /// into a stack buffer, so a call node costs ZERO heap allocations. The
+    /// shapes are the analog fader skin's own idioms (136 call nodes per
+    /// `skin_paint`; before v451 each one paid a `Vec`). The 4-arg `rgba`
+    /// keeps the heap path and doubles as the negative control proving the
+    /// counter actually counts.
+    #[test]
+    fn v451_expr_call_nodes_do_not_heap_allocate() {
+        let vars = |n: &str| -> Result<Value, String> {
+            Ok(match n {
+                "w" => Value::Num(18.0),
+                "h" => Value::Num(120.0),
+                "norm" => Value::Num(0.4),
+                "active" | "hover" => Value::Bool(n == "hover"),
+                _ => return Err("unknown".into()),
+            })
+        };
+        let parse_ok = |src: &str| {
+            let mut budget = 4096usize;
+            parse(src, &mut budget).map_err(|e| format!("{e:?}")).expect("parses")
+        };
+        // Parsed OUTSIDE the counted window (parsing allocates by design).
+        let zero_alloc = [
+            "clamp($h - $w, 0.0, 1.0) * 0.5 * ($w - (min($w, $h) - 2.0))",
+            "($norm * max($w, $h) + (0.3 - 0.6 * $norm) * min($w, $h)) - 0.5 * 1.5",
+            "sel($active, #d9a45f, sel($hover, #8a7d68, #4c4133))",
+            "mix(#000000, #ffffff, 0.5)",
+            "alpha(#ff0000, 0.5)",
+            "lighten(#102030, 0.2)",
+            "rgb(1, 2, 3)",
+            "and($active, not($hover))",
+        ]
+        .map(|s| (s, parse_ok(s)));
+        for (src, ex) in &zero_alloc {
+            let mut resolve = vars;
+            let n = allocs_during(|| {
+                for _ in 0..100 {
+                    let _ = eval(ex, &mut resolve).expect("evaluates");
+                }
+            });
+            assert_eq!(n, 0, "`{src}` heap-allocated {n} time(s) over 100 evals");
+        }
+        // Negative control: 4 args take the heap path (and prove the counter).
+        let rgba = parse_ok("rgba(1, 2, 3, 0.5)");
+        let mut resolve = vars;
+        let n = allocs_during(|| {
+            let _ = eval(&rgba, &mut resolve).unwrap();
+        });
+        assert!(n >= 1, "the 4-arg heap path must register on the counter (got {n})");
+    }
+
+    /// v451: the stack-buffer path is behavior-identical — argument order,
+    /// first-error short-circuit, and every arity shape (0..=4+ args).
+    #[test]
+    fn v451_expr_stack_args_keep_order_errors_and_arity() {
+        // Left-to-right evaluation, and the first resolver error stops it.
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let mut budget = 4096usize;
+        let ex = parse("clamp($a, $b, $c)", &mut budget).expect("parses");
+        let r = eval(&ex, &mut |n| {
+            seen.borrow_mut().push(n.to_string());
+            if n == "b" { Err("boom".into()) } else { Ok(Value::Num(1.0)) }
+        });
+        assert_eq!(r, Err("boom".to_string()));
+        assert_eq!(*seen.borrow(), ["a", "b"], "args evaluate in order and stop at the first error");
+        // Values flow to the right slots (non-commutative: clamp(x, lo, hi)).
+        assert_eq!(run("clamp(9, 0, 4)").unwrap(), Value::Num(4.0));
+        assert_eq!(run("clamp(-9, 0, 4)").unwrap(), Value::Num(0.0));
+        assert!(run("clamp(1, 5, 2)").unwrap_err().contains("min is above max"));
+        assert_eq!(run("rgba(300, -4, 1.4, 0.5)").unwrap(), Value::Color([255, 0, 1, 128]));
+        // Arity errors report the true supplied count at every size.
+        for (src, needle) in [
+            ("not()", "takes 1 argument, got 0"),
+            ("min(1)", "takes 2 arguments, got 1"),
+            ("clamp(1, 2)", "takes 3 arguments, got 2"),
+            ("sel(1, 2, 3, 4)", "takes 3 arguments, got 4"),
+            ("rgba(1, 2, 3)", "takes 4 arguments, got 3"),
+            ("rgb(1, 2, 3, 4)", "takes 3 arguments, got 4"),
+        ] {
+            let e = run(src).unwrap_err();
+            assert!(e.contains(needle), "{src}: {e}");
+        }
     }
 
     #[test]
