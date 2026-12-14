@@ -233,6 +233,39 @@ pub fn editor_slot_points(size_px: (i32, i32), ppp: f32) -> (f32, f32) {
     (size_px.0.max(8) as f32 / ppp, size_px.1.max(8) as f32 / ppp)
 }
 
+/// v456: scroll geometry for a hosted editor whose plugin-owned area is
+/// larger than the slot the chrome can offer. A native child cannot be
+/// clipped by an egui ScrollArea, so the chrome scrolls the VIEWPORT:
+/// the container stays pinned at the slot origin at viewport size and the
+/// plugin's own child window is offset by `-offset` inside it.
+/// `content`/`viewport` are in points; the result is the per-axis maximum
+/// offset (0 = that axis fits, no scrollbar).
+pub fn embed_scroll_extent(content: (f32, f32), viewport: (f32, f32)) -> (f32, f32) {
+    let ax = |c: f32, v: f32| {
+        if c.is_finite() && v.is_finite() && c > v + 0.5 {
+            c - v
+        } else {
+            0.0
+        }
+    };
+    (ax(content.0, viewport.0), ax(content.1, viewport.1))
+}
+
+/// v456: clamp a requested scroll offset into `[0, max]` per axis and
+/// convert to the PHYSICAL child offset (non-negative integers; the
+/// platform twin negates them).
+pub fn embed_scroll_offset_px(offset: (f32, f32), max: (f32, f32), ppp: f32) -> (i32, i32) {
+    let ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+    let c = |o: f32, m: f32| {
+        if o.is_finite() {
+            (o.clamp(0.0, m.max(0.0)) * ppp).round() as i32
+        } else {
+            0
+        }
+    };
+    (c(offset.0, max.0), c(offset.1, max.1))
+}
+
 // ------------------------------------------------------ v221 harvest gate
 //
 use std::time::{Duration, Instant};
@@ -1527,5 +1560,45 @@ mod pull_budget_tests {
     #[test]
     fn v238_win32_twin_pull_budget_wiring() {
         twin_pull_wiring("win32");
+    }
+}
+
+#[cfg(test)]
+mod v456_embed_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn v456_scroll_extent_none_when_fits() {
+        assert_eq!(embed_scroll_extent((900.0, 480.0), (900.0, 480.0)), (0.0, 0.0));
+        assert_eq!(embed_scroll_extent((900.0, 480.0), (1200.0, 700.0)), (0.0, 0.0));
+        assert_eq!(embed_scroll_extent((900.4, 480.0), (900.0, 480.0)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn v456_scroll_extent_reaches_every_pixel() {
+        let m = embed_scroll_extent((900.0, 480.0), (600.0, 300.0));
+        assert_eq!(m, (300.0, 180.0));
+        assert_eq!(600.0 + m.0, 900.0);
+        assert_eq!(embed_scroll_extent((900.0, 200.0), (600.0, 300.0)), (300.0, 0.0));
+        assert_eq!(embed_scroll_extent((f32::NAN, 1.0), (1.0, f32::INFINITY)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn v456_scroll_offset_px_clamps_and_scales() {
+        let max = (300.0, 180.0);
+        assert_eq!(embed_scroll_offset_px((-5.0, 500.0), max, 1.0), (0, 180));
+        assert_eq!(embed_scroll_offset_px((150.0, 90.0), max, 1.5), (225, 135));
+        assert_eq!(embed_scroll_offset_px((f32::NAN, 10.0), max, 0.0), (0, 10));
+        assert_eq!(embed_scroll_offset_px((40.0, 40.0), (0.0, 0.0), 1.0), (0, 0));
+    }
+
+    #[test]
+    fn v456_embed_body_wires_scroll_through_one_helper() {
+        let ui = include_str!("../ui.rs");
+        let prod = &ui[..ui.find("\nmod tests").expect("mod tests anchor")];
+        let needle_a = concat!("crate::vstedit::embed_scroll", "_extent(");
+        let needle_b = concat!("crate::vstedit::set_container", "_scroll(");
+        assert_eq!(prod.matches(needle_a).count(), 2); // offered-slot + live-viewport re-derive
+        assert_eq!(prod.matches(needle_b).count(), 2);
     }
 }
