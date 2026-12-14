@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use super::*;
+use crate::mcp::rpc;
+use crate::mcp::script::*;
 use crate::arrange::Clip;
 use crate::ui::{headless_app, App};
 
