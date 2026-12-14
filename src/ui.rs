@@ -112523,7 +112523,7 @@ mod tests {
         ] {
             assert!(!v301_galleys(&sh, needle).is_empty(), "missing {needle:?}");
         }
-        assert!(v301_galleys(&sh, "Refresh").is_empty(), "no graph controls under WASAPI");
+        assert!(v301_galleys(&sh, "all slots").is_empty() && v301_galleys(&sh, "MIDI wires").is_empty(), "no graph controls under WASAPI");
         let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
         assert_eq!(curves, 0, "devices only - never a fabricated wire");
     }
