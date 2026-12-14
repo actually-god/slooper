@@ -90335,6 +90335,90 @@ mod tests {
         }
     }
 
+    /// v510 (card t_fe7afbbb): POINTS bars cover the FULL panel at any
+    /// width. Pre-fix the painter clamped the bar count to the 1024-cell
+    /// grid while the pitch stayed 3 px, so a 3840 pt (4K) panel painted
+    /// bars only over its left 3072 pt (80 %). The pin paints wideband
+    /// noise at 3840 / 5485 pt and demands (a) the LAST painted bar
+    /// reaches the panel right edge, (b) every bar equal-width, (c) the
+    /// painted bar count == the geometry's bar count (no empty bars), and
+    /// (d) the v274 law is unchanged at 3072 pt (3 px pitch, 1024 bars).
+    #[test]
+    fn v510_points_bars_reach_right_edge_on_wide_panel() {
+        use crate::meter::{spec_bar_geometry, MasterMeter, DISPLAY_POINTS, FFT_WINDOW};
+        let mut mm = MasterMeter::new(48_000);
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        let mut state: u32 = 987_654_321;
+        for _ in 0..FFT_WINDOW {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = 0.3 * ((state >> 8) as f32 / 8_388_608.0 - 1.0);
+            buf.push(v);
+            buf.push(v);
+        }
+        mm.feed(&buf);
+        mm.refresh_display(0.0);
+        assert_eq!(mm.disp_db.len(), DISPLAY_POINTS);
+        // v274 law untouched at the boundary
+        let (n3072, p3072) = spec_bar_geometry(3072.0);
+        assert_eq!((n3072, p3072), (1024, 3.0), "v274 law at 3072 pt");
+        for &width in &[3840.0f32, 5485.0] {
+            let (n_bars, pitch) = spec_bar_geometry(width);
+            assert!(n_bars <= DISPLAY_POINTS, "width {width}: bars {n_bars} > cells");
+            let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(width, 100.0));
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, false));
+            out.textures_delta.clear();
+            let mut bottom_xs: Vec<f32> = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Mesh(m) = &cs.shape {
+                    for v in &m.vertices {
+                        let (r, g, b, a) = v.color.to_tuple();
+                        if a < 100 || (r == g && g == b) {
+                            continue; // dim / neutral (caps, text, grid)
+                        }
+                        if (r as i16 - 24).abs() <= 8 && (g as i16 - 24).abs() <= 8 && (b as i16 - 29).abs() <= 8 {
+                            continue; // bg
+                        }
+                        if (r as i16 - 58).abs() <= 8 && (g as i16 - 58).abs() <= 8 && (b as i16 - 66).abs() <= 8 {
+                            continue; // grid
+                        }
+                        if (v.pos.y - rect.max.y).abs() < 0.01 {
+                            bottom_xs.push(v.pos.x);
+                        }
+                    }
+                }
+            }
+            bottom_xs.sort_by(f32::total_cmp);
+            assert!(!bottom_xs.is_empty(), "width {width}: no bars painted");
+            let painted = bottom_xs.len() / 2;
+            let last_right = *bottom_xs.last().unwrap();
+            assert!(
+                last_right >= width - 1.0,
+                "width {width}: last bar ends at {last_right}, panel right edge {width} — right side unpainted ({painted} bars of {n_bars})"
+            );
+            assert_eq!(
+                painted, n_bars,
+                "width {width}: painted bars {painted} != geometry bars {n_bars} (empty/clamped bars)"
+            );
+            for pair in bottom_xs.as_chunks::<2>().0 {
+                assert!(
+                    (pair[1] - pair[0] - (pitch - 1.0)).abs() < 0.01,
+                    "width {width}: bar width {} != law {}",
+                    pair[1] - pair[0],
+                    pitch - 1.0
+                );
+            }
+        }
+    }
+
     /// AC2b (extends the spec-1 family): a sine at low / mid / high
     /// frequency paints its brightest bar at the log-x position of that
     /// frequency — ±3 px covers the bar's half-width (1.5 px) plus the
