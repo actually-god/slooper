@@ -2799,8 +2799,14 @@ fn paint_prim(
     let c = |ex: &expr::Ex| eval_col(ex, ctx).map(col32);
     match prim {
         Prim::Rect { x, y, w, h, radius, fill, stroke_w, stroke } => {
-            let (Ok(x), Ok(y), Ok(w), Ok(h)) = (n(x), n(y), n(w), n(h)) else { return false };
-            if !(w > 0.0 && h > 0.0) || !x.is_finite() || !y.is_finite() {
+            // v419: size first (`sel($is_slot, 8*kc, 0.0)` zero-width plugs
+            // bail before the position expressions run).
+            let (Ok(w), Ok(h)) = (n(w), n(h)) else { return false };
+            if !(w > 0.0 && h > 0.0) {
+                return false;
+            }
+            let (Ok(x), Ok(y)) = (n(x), n(y)) else { return false };
+            if !x.is_finite() || !y.is_finite() {
                 return false;
             }
             let Ok(fill) = c(fill) else { return false };
@@ -2836,8 +2842,16 @@ fn paint_prim(
             true
         }
         Prim::Circle { cx, cy, r, fill, stroke_w, stroke } => {
-            let (Ok(x), Ok(y), Ok(rr)) = (n(cx), n(cy), n(r)) else { return false };
-            if rr <= 0.0 || !rr.is_finite() || !x.is_finite() || !y.is_finite() {
+            // v419: the radius is the cheap early-out — the cable theme's
+            // `sel($is_sc, r, 0.0)` zero-radius circles (most of every
+            // cable's 12 plug prims) bail BEFORE the two centre
+            // expressions are evaluated.
+            let Ok(rr) = n(r) else { return false };
+            if rr <= 0.0 || !rr.is_finite() {
+                return false;
+            }
+            let (Ok(x), Ok(y)) = (n(cx), n(cy)) else { return false };
+            if !x.is_finite() || !y.is_finite() {
                 return false;
             }
             let center = Pos2::new(x as f32, y as f32);
@@ -2871,22 +2885,25 @@ fn paint_prim(
             true
         }
         Prim::Bezier { x0, y0, cx0, cy0, cx1, cy1, x1, y1, width, color } => {
+            // v358: the width is a binding — a failed/non-finite eval
+            // drops THIS prim (the finite guard family), the stroke clamps
+            // to a sane 0.25..=16 px band. v419: evaluated FIRST so the
+            // hot-only halo (width 0 when not hot) skips its 8 coordinate
+            // expressions.
+            let Ok(wv) = n(width) else { return false };
+            if !wv.is_finite() {
+                return false;
+            }
+            if wv <= 0.0 {
+                // A width of 0 = "not drawn" (the hot-only halo idiom).
+                return false;
+            }
             let vals = (n(x0), n(y0), n(cx0), n(cy0), n(cx1), n(cy1), n(x1), n(y1), c(color));
             let (Ok(a), Ok(b), Ok(cx0v), Ok(cy0v), Ok(cx1v), Ok(cy1v), Ok(d), Ok(e), Ok(col)) = vals
             else {
                 return false;
             };
-            // v358: the width is a binding — a failed/non-finite eval
-            // drops THIS prim (the finite guard family), the stroke clamps
-            // to a sane 0.25..=16 px band.
-            let Ok(wv) = n(width) else { return false };
-            if !wv.is_finite()
-                || ![a, b, cx0v, cy0v, cx1v, cy1v, d, e].iter().all(|v| v.is_finite())
-            {
-                return false;
-            }
-            if wv <= 0.0 {
-                // A width of 0 = "not drawn" (the hot-only halo idiom).
+            if ![a, b, cx0v, cy0v, cx1v, cy1v, d, e].iter().all(|v| v.is_finite()) {
                 return false;
             }
             let wv = wv.clamp(0.25, 16.0) as f32;
