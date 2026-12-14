@@ -39266,6 +39266,10 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
         }
         sc_track_row(ui, app, t, s, &format!("Track {}", s + 1), 86.0);
     }
+    // v436 (ruling 2026-12-14, one SC surface): per-effect key scopes live
+    // here too — one `sc_slot_row` group per sidechain-capable slot, the
+    // same rows the cable chooser paints (law 6).
+    sc_effect_scopes(ui, app, t);
     if m != 0 {
         ui.separator();
         ui.horizontal(|ui| {
@@ -39292,6 +39296,36 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
     }
 }
 
+
+/// v436: the per-effect scope of the strip SC popup — for every
+/// sidechain-capable slot of track `t`, a header plus one `sc_slot_row` per
+/// source track (toggle / Shift-run language of the chain-row popup).
+fn sc_effect_scopes(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    let slots: Vec<(usize, String)> = app
+        .fx_rows
+        .get(t)
+        .map(|rows| {
+            rows.iter()
+                .enumerate()
+                .filter(|(_, r)| fx_row_sc_capable(app, r))
+                .map(|(k, _)| (k, app.fx_slot_name(t, k)))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (k, name) in slots {
+        ui.separator();
+        ui.label(
+            RichText::new(format!("effect {} \u{b7} {name} \u{b7} keys (empty = track row)", k + 1))
+                .weak()
+                .small(),
+        );
+        for s in 0..app.n_tracks.min(MAX_LOOPS) {
+            if s != t {
+                sc_slot_row(ui, app, t, k, s, &format!("Track {}", s + 1));
+            }
+        }
+    }
+}
 
 /// v387 (card t_b470fb82, law 6): the ONE track-level key row (receiver
 /// `t` listens to source `s`) — shared by the SC popup (`sc_items`) and the
@@ -100388,6 +100422,50 @@ mod tests {
             app.status
         );
         assert_eq!(app.sc_send[1], 0);
+    }
+
+    /// v436: the strip SC popup lists per-effect scopes for every
+    /// sidechain-capable slot; a click writes the slot mask (echo + save
+    /// round-trip), the deaf slot gets no group, the track mask is untouched.
+    #[test]
+    fn v436_strip_sc_popup_per_effect_scope() {
+        let mut app = headless_app("v436scope");
+        app.drain_events();
+        clear_canvas(&mut app);
+        v335_float_columns(&mut app, [560.0, 60.0, 620.0, 700.0]);
+        app.show_master = false;
+        app.n_tracks = 4;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v80_chain_with(&mut app, &ctx, &["sidechain_comp", "overdrive"]);
+        app.fx_window = None;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        v204_open_sc(&mut app, &ctx, 0);
+        assert!(galley_at_last(&mut app, &ctx, "Sidechain Compressor").is_some(), "capable slot group listed");
+        assert!(
+            galley_at_last(&mut app, &ctx, "Overdrive").is_none(),
+            "deaf slot gets no group"
+        );
+        let it = galley_at_last(&mut app, &ctx, "Track 3");
+        assert!(it.is_some(), "rows listed");
+        // Two \"Track 3\" rows exist (track-level then effect scope): the
+        // LAST-painted match is the effect row.
+        click_pt(&mut app, &ctx, it.unwrap().center());
+        frame(&mut app, &ctx, vec![]);
+        match &app.fx_rows[0][0] {
+            ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 1u128 << 2),
+            _ => panic!("script row expected"),
+        }
+        assert_eq!(app.sc_send[0], 0, "track-level key row untouched");
+        assert!(app.status.contains("listens to track 3 on"), "echo: {:?}", app.status);
+        let cfg = crate::config::Config::load();
+        let saved = cfg.track_chain.first().and_then(|c| c.first()).map(|s| match s {
+            crate::config::ChainSave::Fx { sc_srcs, .. } => sc_srcs.clone(),
+            _ => vec![],
+        });
+        assert_eq!(saved, Some(vec![2]), "the pick round-trips through the saved chain");
     }
 
     /// AC1: the (SC) tag is tri-state — SC<n> for track-level sources,
