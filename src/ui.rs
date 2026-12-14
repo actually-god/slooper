@@ -13551,6 +13551,7 @@ impl App {
             inst.set_param(i, v);
         }
         self.fx_save_pending = true;
+        self.status = format!("set effect row {r} param {i} = {v:.3}");
         true
     }
 
@@ -21895,8 +21896,6 @@ impl App {
     pub(crate) fn mcp05_fx_set_param(&mut self, t: usize, r: usize, k: usize, v: f32) -> bool {
         let t = t.min(self.n_tracks - 1);
         if self.apply_fx_script_native(t, r, k, v) {
-            let name = format!("effect row {r} param {k}");
-            self.status = format!("set {name} = {v:.3}");
             return true;
         }
         self.apply_target_value(t, &format!("fx:{r}:{k}"), v)
