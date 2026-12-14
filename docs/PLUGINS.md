@@ -122,9 +122,20 @@ and a binding id carries the plugin id: `clap:/path/to/file.clap#com.vendor.plug
   (the note's exact residual in semitones, bound to that note's id), so a
   19-EDO chord sounds every note at its exact pitch (fixture-measured
   worst error 0.006 cents) instead of sharing one channel pitch bend. A
-  CLAP without that dialect keeps the pitch-bend residual path (chord
-  notes share the last note's bend — see the VST note above); 12-EDO
-  sessions emit the same bytes as before on both paths.
+  CLAP without that dialect keeps the pitch-bend residual path (see the
+  next bullet); 12-EDO sessions emit the same bytes as before on both paths.
+- **Microtonal chords on plugins without per-note tuning (v416).** VST2 and
+  other plain-MIDI plugins can only retune with the channel pitch bend, which
+  is channel-wide. At non-12 EDO slooper therefore rotates each chord note
+  whose residual differs from the notes already sounding on its channel onto
+  a free MIDI channel (MPE style) with its own bend; the note-off, per-note
+  aftertouch, lane/curve bends, CCs and pressure follow it. Single notes,
+  mono lines and chords whose notes share one residual stay on their own
+  channel, byte-identical to before; 12-EDO is unchanged. Limits: a plugin
+  that ignores MIDI channels (omni, the usual case) sounds the exact chord; a
+  multitimbral plugin that routes by channel plays the rotated notes on other
+  parts; past 16 simultaneous channels the notes share the last bend as
+  before (no note is ever dropped).
 - **The plugin's own window opens when it has one (v259).** A CLAP that
   exposes the `clap.gui` extension with embedded windowing (X11 on
   Linux/wayland-via-XWayland, Win32 on Windows) gets its real editor

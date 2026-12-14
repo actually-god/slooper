@@ -4374,7 +4374,7 @@ pub(crate) mod tests {
         // One entry per note (so each is measured alone) — plus the chord.
         let tuned = |e: &std::sync::Arc<ClapStageEntry>, keys: &[u8]| -> Vec<(usize, [u8; 3])> {
             let mut evq = Vec::new();
-            let mut res = [0.0f32; 16];
+            let mut res = crate::audio::EdoRes::default();
             for k in keys {
                 crate::audio::stage_edo(&mut evq, 0, 3, 0, *k, 100, &mut res, e.per_note_tuning());
             }
@@ -4447,14 +4447,14 @@ pub(crate) mod tests {
         crate::tune::set(19, 60);
         let g = fixture_entry("gain");
         let mut evq = Vec::new();
-        let mut res = [0.0f32; 16];
+        let mut res = crate::audio::EdoRes::default();
         crate::audio::stage_edo(&mut evq, 0, 3, 0, 65, 100, &mut res, g.per_note_tuning());
         assert!(evq.iter().all(|(_, m)| m[0] != 0xF5), "no carrier for an incapable CLAP");
         assert!(evq.iter().any(|(_, m)| m[0] & 0xF0 == 0xE0), "bend residual path intact");
         crate::tune::set(12, 60);
         for e in [fixture_entry("gain"), fixture_entry("sine")] {
             let mut evq = Vec::new();
-            crate::audio::stage_edo(&mut evq, 5, 3, 0, 66, 100, &mut [0.0; 16], e.per_note_tuning());
+            crate::audio::stage_edo(&mut evq, 5, 3, 0, 66, 100, &mut crate::audio::EdoRes::default(), e.per_note_tuning());
             assert_eq!(evq, vec![(5, [0x90, 66, 100])], "12-EDO byte-identical");
         }
         crate::tune::set(back.0, back.1);
