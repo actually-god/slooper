@@ -4334,7 +4334,7 @@ fn render_midi_vst(
                 // for kind 2 — a bend bounced as a note-on at key=LSB.
                 // v164: stage_edo wraps the mapper (EDO residual + key
                 // remap, byte-identical at the default 12-EDO tuning).
-                stage_edo(&mut evq, off - done, kind, ch, d1, d2, &mut res);
+                stage_edo(&mut evq, off - done, kind, ch, d1, d2, &mut res, e.note_tuning());
             }
             i += 1;
         }
@@ -4775,6 +4775,40 @@ pub(crate) fn midi3_raw(kind: u8, ch: u8, d1: u8, d2: u8) -> [u8; 3] {
     }
 }
 
+/// v401 (card t_8497ae2e): status byte of the PRIVATE per-note tuning marker
+/// `[TUNE_MARK, lsb, msb]` that [`stage_edo`] places immediately before a
+/// note-on for a plugin that tunes per note (VST3 `kTuningTypeID`). 0xF4 is an
+/// undefined system-common status: no real channel-voice stream can contain
+/// it, and only entries whose `note_tuning()` is true ever receive one.
+pub(crate) const TUNE_MARK: u8 = 0xF4;
+/// v401: companion marker `[TUNE_KEY, physical_key, 0]` naming the PHYSICAL
+/// key a tuned note-on / note-off belongs to — the per-voice token (two
+/// physical keys can share one nearest 12-EDO key at N > 12, so the sounded
+/// key alone cannot pair an off with its on).
+pub(crate) const TUNE_KEY: u8 = 0xF5;
+/// v401: `[TUNE_PANIC, 0, 0]` — release every per-note-tuned voice.
+pub(crate) const TUNE_PANIC: u8 = 0xF6;
+/// Full scale of the marker payload: +-1 semitone = +-[`TUNE_MARK_FS`] units
+/// (quantum 0.000122 st = 0.012 c; an EDO residual never exceeds +-0.5 st).
+pub(crate) const TUNE_MARK_FS: f32 = 8191.0;
+
+/// Encode a residual (semitones, |st| <= 1) as the 14-bit offset-binary
+/// tuning marker. RT-safe.
+#[inline]
+pub(crate) fn tune_mark(st: f32) -> [u8; 3] {
+    let q = (st * TUNE_MARK_FS).round().clamp(-TUNE_MARK_FS, TUNE_MARK_FS) as i16;
+    let raw = (q + 8192) as u16;
+    [TUNE_MARK, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8]
+}
+
+/// Decode [`tune_mark`]'s payload back to semitones. Callers must first
+/// check `msg[0] == TUNE_MARK`. RT-safe.
+#[inline]
+pub(crate) fn tune_mark_st(msg: [u8; 3]) -> f32 {
+    let raw = (((msg[2] & 0x7F) as u16) << 7 | (msg[1] & 0x7F) as u16) as i16;
+    (raw - 8192) as f32 / TUNE_MARK_FS
+}
+
 /// v164 (card t_0c73850c): EDO-aware MIDI staging — the single source in
 /// front of EVERY `evq.push` that feeds a hosted plugin (four live paths +
 /// `render_midi_vst`; v150 single-source doctrine).
@@ -4810,6 +4844,7 @@ pub(crate) fn stage_edo(
     d1: u8,
     d2: u8,
     res: &mut [f32; 16],
+    tuned: bool,
 ) {
     let (n, root) = crate::tune::get();
     if n == 12 {
@@ -4821,21 +4856,40 @@ pub(crate) fn stage_edo(
     match kind {
         3 => {
             let (key, r) = crate::tune::residual(n, root, d1);
-            res[c] = r;
-            if r != 0.0 {
-                // The injected residual travels THROUGH midi3_raw too
-                // (kind 5 = the one bend emitter, v150 single-map doctrine).
-                let raw = crate::midipat::st_to_bend(r);
-                evq.push((
-                    off.saturating_sub(1),
-                    midi3_raw(5, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8),
-                ));
+            if tuned {
+                // v401 (card t_8497ae2e): the target plugin tunes PER NOTE
+                // (VST3 kTuningTypeID) — the residual rides a marker
+                // immediately before THIS note-on, never the shared channel
+                // wheel, so every chord note keeps its own exact pitch. The
+                // wheel stays at center: lane/curve bends compose with a
+                // zero residual (a glide moves relative to the note's own
+                // tuning, which the expression already carries).
+                res[c] = 0.0;
+                evq.push((off, tune_mark(r)));
+            } else {
+                res[c] = r;
+                if r != 0.0 {
+                    // The injected residual travels THROUGH midi3_raw too
+                    // (kind 5 = the one bend emitter, v150 single-map doctrine).
+                    let raw = crate::midipat::st_to_bend(r);
+                    evq.push((
+                        off.saturating_sub(1),
+                        midi3_raw(5, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8),
+                    ));
+                }
+            }
+            if tuned {
+                evq.push((off, [TUNE_KEY, d1 & 0x7F, 0]));
             }
             evq.push((off, midi3_raw(3, ch, key, d2)));
         }
         0 => {
             // Stop the key we ACTUALLY played, not the physical one.
             let (key, _) = crate::tune::residual(n, root, d1);
+            if tuned {
+                // v401: the voice is keyed by the PHYSICAL key (see TUNE_KEY).
+                evq.push((off, [TUNE_KEY, d1 & 0x7F, 0]));
+            }
             evq.push((off, midi3_raw(0, ch, key, d2)));
         }
         5 => {
@@ -5473,7 +5527,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(_off, kind, ch, d1, d2) in midi_ev.iter() {
-                        stage_edo(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t]);
+                        stage_edo(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t], e.note_tuning());
                     }
                     e.process_with_midi(&sil[..block_n], &mut row[..block_n], evq);
                 }
@@ -5663,6 +5717,7 @@ impl Proc {
                                 d1,
                                 d2,
                                 &mut edo_res[t],
+                                e.note_tuning(),
                             );
                         }
                         e.process_with_midi(&sil[..block_n], &mut mono2[..block_n], evq);
@@ -5731,7 +5786,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(off, kind, ch, d1, d2) in ev.iter() {
-                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t]);
+                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t], e.note_tuning());
                     }
                     e.process_with_midi(&sil[..block_n], &mut mono[..block_n], evq);
                 }
@@ -5800,6 +5855,7 @@ impl Proc {
                                     d1,
                                     d2,
                                     &mut *aud_p_res,
+                                    e.note_tuning(),
                                 );
                             }
                             e.process_with_midi(&sil[..block_n], &mut aud_pv_row[..block_n], evq);
@@ -10120,7 +10176,7 @@ mod tests {
             // The exact live mapper + the queue choke point.
             evq.clear();
             for &(off, kind, ch, d1, d2) in ev.iter() {
-                stage_edo(&mut evq, off.min(BLOCK), kind, ch, d1, d2, &mut res);
+                stage_edo(&mut evq, off.min(BLOCK), kind, ch, d1, d2, &mut res, false);
             }
             e.process_with_midi(&sil, &mut out, &evq);
         }
@@ -16157,7 +16213,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         for (kind, ch, d1, d2, want) in cases {
             let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
             let mut res = [0.0f32; 16];
-            stage_edo(&mut evq, 7, *kind, *ch, *d1, *d2, &mut res);
+            stage_edo(&mut evq, 7, *kind, *ch, *d1, *d2, &mut res, false);
             assert_eq!(evq.len(), 1, "kind {kind} injected extra events");
             assert_eq!(evq[0], (7, *want), "kind {kind} drifted");
         }
@@ -16178,7 +16234,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         let bend50 = [0xE1, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8];
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
         let mut res = [0.0f32; 16];
-        stage_edo(&mut evq, 10, 3, 1, 61, 99, &mut res);
+        stage_edo(&mut evq, 10, 3, 1, 61, 99, &mut res, false);
         assert_eq!(
             evq,
             vec![(9, bend50), (10, [0x91, 60, 99])],
@@ -16186,14 +16242,14 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         );
         assert_eq!(res[1], 0.5, "residual remembered for the bend lane");
         evq.clear();
-        stage_edo(&mut evq, 10, 0, 1, 61, 0, &mut res);
+        stage_edo(&mut evq, 10, 0, 1, 61, 0, &mut res, false);
         assert_eq!(evq, vec![(10, [0x81, 60, 0])], "off stops the played key");
         evq.clear();
-        stage_edo(&mut evq, 4, 3, 1, 62, 99, &mut res);
+        stage_edo(&mut evq, 4, 3, 1, 62, 99, &mut res, false);
         assert_eq!(evq, vec![(4, [0x91, 61, 99])], "key 62 sits on key 61");
         assert_eq!(res[1], 0.0, "in-tune note clears the remembered residual");
         evq.clear();
-        stage_edo(&mut evq, 2, 3, 1, 84, 90, &mut res);
+        stage_edo(&mut evq, 2, 3, 1, 84, 90, &mut res, false);
         assert_eq!(
             evq,
             vec![(2, [0x91, 72, 90])],
@@ -16211,7 +16267,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         crate::tune::set(24, 60);
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
         let mut res = [0.0f32; 16];
-        stage_edo(&mut evq, 0, 3, 1, 61, 99, &mut res); // installs res=+0.5
+        stage_edo(&mut evq, 0, 3, 1, 61, 99, &mut res, false); // installs res=+0.5
         assert_eq!(evq[0].0, 0, "offset 0 saturates (never wraps)");
         evq.clear();
         let lane = crate::midipat::st_to_bend(1.0);
@@ -16223,6 +16279,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             (lane & 0x7F) as u8,
             ((lane >> 7) & 0x7F) as u8,
             &mut res,
+            false,
         );
         assert_eq!(evq.len(), 1);
         let got = evq[0].1;
