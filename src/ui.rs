@@ -118132,7 +118132,7 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(
-            galley_at_last(&mut app, &ctx, "Deafplug").is_none(),
+            galley_at_last(&mut app, &ctx, "effect 1 \u{b7} Deafplug").is_none(),
             "a plugin WITHOUT an SC bus is never offered"
         );
         let it = galley_at_last(&mut app, &ctx, "effect 2 \u{b7} Keyedplug")
