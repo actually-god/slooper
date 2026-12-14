@@ -5289,6 +5289,16 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
     /// param 1.0 => voice rate exactly 1.0 and output exactly the frame
     /// value (no gain math touched).
     fn v190_render_held(reg: &Registry) -> Vec<f32> {
+        // v445: the frame-index ramp (0..4800) does not end near 0, so the
+        // AUTO declick would ramp its tail; these pins own the FRAME law,
+        // so they run under the explicit 0 ms attack/release override.
+        set_host_envs(Arc::new(vec![HostEnv { attack_ms: Some(0.0), release_ms: Some(0.0), ..Default::default() }]));
+        let out = v190_render_held_env(reg);
+        set_host_envs(Arc::new(vec![]));
+        out
+    }
+
+    fn v190_render_held_env(reg: &Registry) -> Vec<f32> {
         let inst = reg
             .create_instance("sampler", 48_000.0, &[0.0, 48.0, 1.0])
             .expect("sampler instance");
@@ -5480,11 +5490,13 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         set_host_assets(Arc::new(vec![v190_ramp(4801)]), 48_000);
         set_host_trims(Arc::new(vec![]));
         set_host_envs(Arc::new(vec![]));
-        let base = v190_render_held(&reg);
+        let base = v190_render_held(&reg); // explicit 0/0 override = the v442 identity
         v190_assert_baseline(&base);
+        let none = v190_render_held_env(&reg); // no table: the v445 AUTO path
         set_host_envs(Arc::new(vec![HostEnv::default()]));
-        let unset = v190_render_held(&reg);
-        assert_eq!(unset, base, "an all-unset env entry must not change the sampler output");
+        let unset = v190_render_held_env(&reg);
+        assert_eq!(unset, none, "an all-unset env entry must not change the sampler output");
+        assert_ne!(none, base, "v445: the auto path ramps this non-zero-ended ramp asset's tail");
         set_host_envs(Arc::new(vec![HostEnv {
             attack_ms: Some(5.0),
             decay_ms: Some(10.0),
@@ -5493,7 +5505,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             curve: Some(1),
         }]));
         assert!(v442_env_query(0).is_some(), "non-vacuity: the table answers");
-        let with = v190_render_held(&reg);
+        let with = v190_render_held_env(&reg);
         set_host_envs(Arc::new(vec![]));
         assert_ne!(with, base, "v444: a set envelope must now shape the sampler output");
     }
@@ -5559,9 +5571,10 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
             return;
         }
         let reg = v51_registry();
-        // Pre-change behaviour (no env set): a DC buffer steps 0 -> 0.5 at
+        // Pre-change behaviour (explicit 0 ms pair; v445 made unset = AUTO): a DC buffer steps 0 -> 0.5 at
         // the note start AND 0.5 -> 0 at the buffer end.
-        let raw = v444_render(&reg, v444_dc(4801), None, 40_000, 8_000);
+        let off = HostEnv { attack_ms: Some(0.0), release_ms: Some(0.0), ..Default::default() };
+        let raw = v444_render(&reg, v444_dc(4801), Some(off), 40_000, 8_000);
         assert!(raw[0] > 0.2, "repro: the first sample steps from silence: {}", raw[0]);
         let last = raw.iter().rposition(|&v| v != 0.0).unwrap();
         assert!(raw[last] > 0.2 && raw[last + 1] == 0.0, "repro: the buffer-end hard stop steps from {}", raw[last]);
@@ -5615,7 +5628,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         }
         let reg = v51_registry();
         // No attack, decay 10 ms (480) to sustain 0.4, linear.
-        let env = HostEnv { decay_ms: Some(10.0), sustain: Some(0.4), ..Default::default() };
+        let env = HostEnv { attack_ms: Some(0.0), decay_ms: Some(10.0), sustain: Some(0.4), ..Default::default() };
         let x = v444_render(&reg, v444_ones(4801), Some(env), 40_000, 4_000);
         v444_near(x[0], 1.0, 1e-6, "decay starts at 1");
         v444_near(x[240], 0.7, 1e-4, "decay midpoint");
@@ -5643,7 +5656,7 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         v444_near(x[3_000 + 480], 0.5, 2e-3, "release midpoint");
         v444_near(x[3_000 + 960 + 50], 0.0, 1e-6, "voice off after the ramp");
         // Off mid-decay: the ramp starts from the FROZEN level (0.7), not 1.
-        let env = HostEnv { decay_ms: Some(10.0), sustain: Some(0.4), release_ms: Some(20.0), ..Default::default() };
+        let env = HostEnv { attack_ms: Some(0.0), decay_ms: Some(10.0), sustain: Some(0.4), release_ms: Some(20.0), ..Default::default() };
         let y = v444_render(&reg, v444_ones(9_000), Some(env), 240, 3_000);
         v444_near(y[240], 0.7, 2e-3, "release starts at the frozen decay level");
         v444_near(y[240 + 480], 0.35, 3e-3, "release midpoint from the frozen level");
