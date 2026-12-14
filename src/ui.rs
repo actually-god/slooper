@@ -7225,14 +7225,10 @@ impl App {
                     let out =
                         crate::fxgui::param_row(ui, ui.id().with(("v74param", k)), &spec, &mut v);
                     // v331 (THEME-7): the param row joins the anchor
-                    // registry + the paint-only knob seam.
+                    // registry. v396 (ANALOG-S5, law 6): the paint-only knob
+                    // seam now lives INSIDE the shared `fxgui::param_row`
+                    // (hosted + stock rows inherit it) — no call-site seam.
                     self.mix_geom.param_rows.push(out.r.rect);
-                    if crate::theme::active_skins().is_some() {
-                        let norm = ((v - spec.v_min)
-                            / (spec.v_max - spec.v_min).max(1e-9))
-                            .clamp(0.0, 1.0);
-                        self.skin_seam(ui, "knob", out.r.rect, false, self.seam_vars(0, norm).with_response(&out.r));
-                    }
                     if p_changed(&out.r, before, &mut v) {
                         entry.set_param(k, v);
                     }
@@ -27133,6 +27129,18 @@ impl App {
         vertical: bool,
         vars: crate::theme::overlay::SeamVars,
     ) -> bool {
+        Self::skin_seam_in(ui, kind, rect, vertical, vars)
+    }
+
+    /// v396 (ANALOG-S5): the seam without an `App` — the shared kit
+    /// renderer (`fxgui`) has no App to hold. Same paint-only contract.
+    pub(crate) fn skin_seam_in(
+        ui: &egui::Ui,
+        kind: &str,
+        rect: egui::Rect,
+        vertical: bool,
+        vars: crate::theme::overlay::SeamVars,
+    ) -> bool {
         if crate::theme::active_skins().is_none() {
             return false;
         }
@@ -27165,6 +27173,26 @@ impl App {
     /// only paint. The skin's own chrome/paint/indicator (`skin_seam`)
     /// draws the control in its place.
     fn skin_scope<R>(ui: &mut egui::Ui, kind: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        Self::skin_scope_in(ui, kind, false, add)
+    }
+
+    /// v396 (ANALOG-S5): the `knob` kind's scope. A param row is a slider
+    /// WITH a value box + label, so the fader-style "paint nothing" swap
+    /// would blank the readout (the value box text rides `fg_stroke`, its
+    /// frame rides `weak_bg_fill`/`bg_stroke`). The readout scope keeps
+    /// those and removes only the RAIL + HANDLE (`bg_fill` transparent,
+    /// zero-width `fg_stroke` that keeps its colour for the text) + trailing
+    /// fill; the knob seam paints the thin value track and the face.
+    pub(crate) fn skin_scope_readout<R>(ui: &mut egui::Ui, kind: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        Self::skin_scope_in(ui, kind, true, add)
+    }
+
+    fn skin_scope_in<R>(
+        ui: &mut egui::Ui,
+        kind: &str,
+        keep_readout: bool,
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
         let replaces = crate::theme::active_skins().is_some_and(|d| d.replaces(kind));
         if !replaces {
             return add(ui);
@@ -27173,18 +27201,30 @@ impl App {
         let mut st = (*saved).clone();
         let none = egui::Color32::TRANSPARENT;
         let w = &mut st.visuals.widgets;
-        for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-            v.bg_fill = none;
-            v.weak_bg_fill = none;
-            v.bg_stroke = egui::Stroke::NONE;
-            v.fg_stroke = egui::Stroke::NONE;
-            v.expansion = 0.0;
+        if keep_readout {
+            // Slider rail = inactive.bg_fill, handle = interact().bg_fill/
+            // fg_stroke/expansion; the value box (a Button) reads
+            // weak_bg_fill + bg_stroke + fg_stroke.color — leave those.
+            for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                v.bg_fill = none;
+                v.fg_stroke.width = 0.0;
+                v.expansion = 0.0;
+            }
+            st.visuals.slider_trailing_fill = false;
+        } else {
+            for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                v.bg_fill = none;
+                v.weak_bg_fill = none;
+                v.bg_stroke = egui::Stroke::NONE;
+                v.fg_stroke = egui::Stroke::NONE;
+                v.expansion = 0.0;
+            }
+            // A `selectable` button (solo) paints its pressed state from the
+            // selection colours, not the widget states.
+            st.visuals.selection.bg_fill = none;
+            st.visuals.selection.stroke = egui::Stroke::NONE;
+            st.visuals.slider_trailing_fill = false;
         }
-        // A `selectable` button (solo) paints its pressed state from the
-        // selection colours, not the widget states.
-        st.visuals.selection.bg_fill = none;
-        st.visuals.selection.stroke = egui::Stroke::NONE;
-        st.visuals.slider_trailing_fill = false;
         ui.set_style(st);
         let r = add(ui);
         ui.set_style(saved);
@@ -116995,6 +117035,238 @@ mod tests {
             assert!(win.contains(call), "{label} combo renders the shared body");
             assert!(!win.contains(concat!("SUBDIVISIONS", ".iter()")), "{label} combo keeps no private loop");
         }
+    }
+
+
+    // ---- v396 (ANALOG-S5): FX param rows themed through the shared renderer ----
+
+    /// v396 helper: every visible Rect fill in a frame.
+    fn v396_rects(out: &egui::FullOutput) -> Vec<(egui::Rect, egui::Color32)> {
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) if r.fill.a() > 0 => Some((r.rect, r.fill)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// v396: settle the analog theme live (the style lands the NEXT frame).
+    fn v396_analog_on(app: &mut App, ctx: &egui::Context) {
+        app.ui_theme = "analog".to_string();
+        for _ in 0..3 {
+            let _ = v338_frame(app, ctx, vec![]);
+        }
+    }
+
+    /// Law 6 SOURCE pin: exactly ONE knob skin seam call in the whole
+    /// production tree, inside `fxgui::knob_seam`, which BOTH the shared
+    /// `param_row` and the script `tr_slider` call; the call-site seam that
+    /// `params_body` used to carry is gone. Needles are concat-split so the
+    /// pin never matches its own literal.
+    #[test]
+    fn v396_param_row_knob_seam_shared() {
+        fn prod(src: &str) -> String {
+            let cut = ["\nmod tests {", "\n    mod tests {", "\npub(crate) mod tests"]
+                .iter()
+                .filter_map(|p| src.find(p))
+                .min()
+                .unwrap_or(src.len());
+            src[..cut]
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        let mut stack = vec![root];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    files.push(p);
+                }
+            }
+        }
+        let n_seam = concat!("skin_seam(", "ui, \"knob\"");
+        let n_seam_in = concat!("skin_seam_in(", "ui, \"knob\"");
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        for f in &files {
+            let body = prod(&std::fs::read_to_string(f).unwrap());
+            let n = body.matches(n_seam).count() + body.matches(n_seam_in).count();
+            if n > 0 {
+                hits.push((f.file_name().unwrap().to_string_lossy().into_owned(), n));
+            }
+        }
+        assert_eq!(hits, vec![("fxgui.rs".to_string(), 1)], "exactly ONE knob skin seam, inside fxgui.rs");
+        let gui = prod(include_str!("fxgui.rs"));
+        let seam_fn = gui.find(concat!("fn knob_", "seam(")).expect("knob_seam fn");
+        let seam_hit = gui.find(n_seam_in).expect("the one seam call");
+        assert!(seam_hit > seam_fn && seam_hit - seam_fn < 2600, "the seam call lives in knob_seam");
+        let pr = gui.find("pub fn param_row(").expect("param_row");
+        let pr_end = gui[pr..].find("\nfn knob_").map_or(gui.len(), |e| pr + e);
+        assert!(gui[pr..pr_end].contains(concat!("knob_", "seam(ui")), "param_row binds the shared seam");
+        assert!(gui[pr..pr_end].contains(concat!("skin_scope_readout(ui, \"knob\"", "")), "param_row scopes the slider");
+        let ts = gui.find("extern \"C\" fn tr_slider(").expect("tr_slider");
+        let ts_end = gui[ts..].find("extern \"C\" fn tr_knob(").map_or(gui.len(), |e| ts + e);
+        assert!(gui[ts..ts_end].contains(concat!("knob_", "seam(br.ui")), "tr_slider binds the shared seam");
+        assert!(gui[ts..ts_end].contains(concat!("skin_scope_readout(br.ui, \"knob\"", "")), "tr_slider scopes the slider");
+        // The retired call-site seam must be gone from ui.rs.
+        let ui = prod(include_str!("ui.rs"));
+        assert!(!ui.contains(n_seam) && !ui.contains(n_seam_in), "no knob seam at the params_body call site");
+        // v74: hosted + stock still render through the ONE param_row.
+        assert!(ui.contains("fxgui::param_row(ui, ui.id().with((\"v74param\", k)), &spec, &mut v)"));
+        assert!(gui.contains("param_row(ui, ui.id().with((\"fxauto-row\", k))"));
+    }
+
+    /// Acceptance: the stock auto-grid editor under analog shows a knob face
+    /// on every SLIDER row (not the enum pickers), the readouts survive the
+    /// replace scope, hover feedback lands, and the built-in restores the
+    /// exact pre-theme paint.
+    #[test]
+    fn v396_stock_fx_editor_gets_knob_skin() {
+        let (mut app, ctx) = open_script_fx_editor("v396stock", "vfilter");
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        for _ in 0..2 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let base = v338_shape_dump(&v338_frame(&mut app, &ctx, vec![]));
+        v396_analog_on(&mut app, &ctx);
+        kit_clear();
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let face = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
+        let rects = v396_rects(&out);
+        let mut checked = 0;
+        for label in ["cutoff", "resonance", "drive", "mix"] {
+            let row = *kit_probe(label).first().unwrap_or_else(|| panic!("{label} row painted"));
+            let z = rects
+                .iter()
+                .find(|(r, c)| *c == face && (r.min - row.min).length() < 0.6 && (r.width() - r.height()).abs() < 0.6)
+                .unwrap_or_else(|| panic!("{label}: no square knob face at the row's left"))
+                .0;
+            assert!(row.expand(0.6).contains_rect(z), "{label}: knob zone inside the row rect (no layout change)");
+            checked += 1;
+        }
+        assert_eq!(checked, 4);
+        let mode = *kit_probe("mode").first().expect("mode picker painted");
+        assert!(!rects.iter().any(|(r, c)| *c == face && r.intersects(mode)), "enum picker rows carry no knob face");
+        let texts = painted_texts(&mut app, &ctx);
+        assert!(texts.iter().any(|t| t.contains("4000")), "cutoff readout survives; {texts:?}");
+        // Hover feedback: the face brightens under the pointer.
+        let row = *kit_probe("cutoff").first().unwrap();
+        let on = egui::pos2(row.min.x + 70.0, row.center().y);
+        let _ = v338_frame(&mut app, &ctx, vec![moved(on)]);
+        let hov = v396_rects(&v338_frame(&mut app, &ctx, vec![]));
+        assert!(
+            hov.iter().any(|(r, c)| *c == egui::Color32::from_rgb(0x20, 0x1c, 0x17) && (r.min - row.min).length() < 0.6),
+            "knob face shows hover feedback"
+        );
+        let _ = v338_frame(&mut app, &ctx, vec![moved(egui::pos2(5.0, 5.0))]);
+        app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let back = v338_shape_dump(&v338_frame(&mut app, &ctx, vec![]));
+        assert_eq!(base, back, "built-in restores byte-identical shapes");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// The hosted PARAMETERS window rides the same renderer: slider rows get
+    /// the knob face under analog, the enum picker row does not, and the
+    /// drag still lands (hit-test untouched).
+    #[test]
+    fn v396_hosted_param_rows_get_knob_skin() {
+        use crate::vsthost::StageEntry;
+        let mut app = headless_app("v396host");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let entry = v74_host_entry();
+        frame(&mut app, &ctx, vec![]);
+        app.fx_rows[0].push(ChainRow::Vst {
+            bypass: false,
+            sc_srcs: 0,
+            path: "/v396".into(),
+            kind: crate::vsthost::VstKind::V2,
+            plugin_id: None,
+            name: "v396host".into(),
+            params: vec![],
+            entry: Some(entry.clone()),
+            state: None,
+            open_rx: None,
+            program: None,
+        });
+        app.params_win = Some(GuiTarget::Chain(0, 0));
+        v396_analog_on(&mut app, &ctx);
+        for _ in 0..2 {
+            kit_clear();
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        kit_clear();
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let face = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
+        let rects = v396_rects(&out);
+        let row = *kit_probe("V74hz").first().expect("hosted slider row");
+        assert!(
+            rects.iter().any(|(r, c)| *c == face && (r.min - row.min).length() < 0.6 && (r.width() - r.height()).abs() < 0.6),
+            "hosted slider row has the knob face"
+        );
+        let mode = *kit_probe("V74mode").first().expect("hosted enum row");
+        assert!(!rects.iter().any(|(r, c)| *c == face && r.intersects(mode)), "enum row: no knob face");
+        let p0 = egui::pos2(row.min.x + 60.0, row.center().y);
+        let before = entry.params().get(0);
+        let _ = v338_frame(&mut app, &ctx, vec![moved(p0)]);
+        let _ = v338_frame(&mut app, &ctx, vec![btn(p0, egui::PointerButton::Primary, true)]);
+        let pm = egui::pos2(p0.x + 40.0, p0.y);
+        let _ = v338_frame(&mut app, &ctx, vec![moved(pm), btn(pm, egui::PointerButton::Primary, true)]);
+        let _ = v338_frame(&mut app, &ctx, vec![btn(pm, egui::PointerButton::Primary, false)]);
+        assert!(entry.params().get(0) > before + 0.02, "the drag still moves the param under the skin");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// Analog sets the four `chrome.knob_*` tokens, so the SCRIPT `tr_knob`
+    /// faces (hand-painted from the kit) read in the console palette; the
+    /// built-in keeps the frozen blue-gray values.
+    #[test]
+    fn v396_script_knob_tokens_themed() {
+        let (mut app, ctx) = open_script_fx_editor("v396tok", "space_echo");
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        for _ in 0..2 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let circles = |out: &egui::FullOutput| -> Vec<egui::Color32> {
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Circle(c) => Some(c.fill),
+                    _ => None,
+                })
+                .collect()
+        };
+        let builtin = egui::Color32::from_rgb(48, 52, 60);
+        let c0 = circles(&v338_frame(&mut app, &ctx, vec![]));
+        assert!(c0.contains(&builtin), "built-in knob face = the frozen kit fill");
+        v396_analog_on(&mut app, &ctx);
+        let pal = crate::kit::active_palette();
+        assert_eq!(pal.knob_fill, egui::Color32::from_rgb(0x16, 0x12, 0x0e));
+        assert_eq!(pal.knob_fill_hover, egui::Color32::from_rgb(0x20, 0x1c, 0x17));
+        assert_eq!(pal.knob_ring, egui::Color32::from_rgb(0x4c, 0x41, 0x33));
+        assert_eq!(pal.knob_ring_hover, egui::Color32::from_rgb(0x8a, 0x7d, 0x68));
+        let c1 = circles(&v338_frame(&mut app, &ctx, vec![]));
+        assert!(c1.contains(&pal.knob_fill) && !c1.contains(&builtin), "tr_knob faces use the analog tokens");
+        assert!(crate::kit::contrast_ratio(pal.accent, pal.knob_fill) >= 3.0, "needle vs face >= 3:1 (law 8)");
+        app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let c2 = circles(&v338_frame(&mut app, &ctx, vec![]));
+        assert!(c2.contains(&builtin) && !c2.contains(&pal.knob_fill), "built-in restores the kit knob");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
     }
 
 }
