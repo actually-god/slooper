@@ -2294,7 +2294,10 @@ mod tests {
             std::fs::write(dir.join(format!("{r}.rs")), v88_banner_copy(r)).unwrap();
             std::fs::write(dir.join(format!("{r}.rs.bak")), v88_banner_copy(r)).unwrap();
             std::fs::write(
-                dir.join(".build").join(format!("{r}-00000000000000ff.so")),
+                dir.join(".build").join(format!(
+                    "{r}-00000000000000ff.{}",
+                    crate::paths::dylib_ext()
+                )),
                 b"stub",
             )
             .unwrap();
@@ -2337,14 +2340,15 @@ mod tests {
         std::fs::write(&mine, mine_txt).unwrap();
         let foreign = dir.join("mydelay.rs");
         std::fs::write(&foreign, "// a user effect under its own name\n").unwrap();
-        std::fs::write(dir.join(".build").join("echo3-00000000000000aa.so"), b"stub").unwrap();
+        let user_art = format!("echo3-00000000000000aa.{}", crate::paths::dylib_ext());
+        std::fs::write(dir.join(".build").join(&user_art), b"stub").unwrap();
         seed_api(&dir);
         assert_eq!(std::fs::read_to_string(&mine).unwrap(), mine_txt);
         assert_eq!(
             std::fs::read_to_string(&foreign).unwrap(),
             "// a user effect under its own name\n"
         );
-        assert!(dir.join(".build").join("echo3-00000000000000aa.so").exists());
+        assert!(dir.join(".build").join(&user_art).exists());
         assert!(!dir.join("echo3.rs.bak").exists(), "user file must not be backed up");
         let _ = std::fs::remove_dir_all(&dir);
     }
