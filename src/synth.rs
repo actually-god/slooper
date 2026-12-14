@@ -5549,10 +5549,6 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         m
     }
 
-    fn v444_env(a: f32, d: f32, s: f32, r: f32, c: u8) -> HostEnv {
-        HostEnv { attack_ms: Some(a), decay_ms: Some(d), sustain: Some(s), release_ms: Some(r), curve: Some(c) }
-    }
-
     fn v444_near(x: f32, want: f32, tol: f32, what: &str) {
         assert!((x - want).abs() <= tol, "{what}: got {x}, want {want} +- {tol}");
     }
@@ -5722,8 +5718,8 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         };
         set_host_loops(Arc::new(vec![]));
         assert_eq!(nolp[10_000], 0.0, "non-vacuity: without the loop the one-shot is over");
-        for k in 480..20_000 {
-            assert!(x[k] > 0.999, "level must stay 1.0 across every seam (re-trigger dips) @{k}: {}", x[k]);
+        for (k, &v) in x.iter().enumerate().take(20_000).skip(480) {
+            assert!(v > 0.999, "level must stay 1.0 across every seam (re-trigger dips) @{k}: {v}");
         }
         v444_near(x[20_000 + 480], 0.5, 3e-3, "release ramp still runs on the looping voice");
         v444_near(x[20_000 + 960 + 100], 0.0, 1e-6, "and ends it");
