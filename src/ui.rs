@@ -2944,6 +2944,10 @@ pub struct App {
     metro_num: String,
     /// Index into [`SUBDIVISIONS`] (click subdivision).
     metro_sub: usize,
+    /// v422 (docs/TEMPO-MAP-DESIGN.md D7): project default tempo-follow mode
+    /// new clips will inherit (the visible toggle). Persisted in
+    /// `Project.tempo.follow_default`; model only until the engine/UI cards.
+    follow_default: crate::tempo::Follow,
     /// v182 (TS-026): the last COMMITTED grid (bpm/num) the top-bar commit
     /// echo reported — the echo fires only on real change, so clicking into
     /// a box and back out never spams the strip.
@@ -4238,6 +4242,7 @@ impl App {
             drag_loop_handle: None,
             loop_rec_all: cfg.rec_loop_all,
             metro_on: false,
+            follow_default: crate::tempo::Follow::default(),
             metro_bpm: cfg.metro_bpm.to_string(),
             metro_num: cfg.metro_num.clamp(1, 16).to_string(),
             metro_sub: SUBDIVISIONS
@@ -9632,6 +9637,7 @@ impl App {
                     fade_in: it.fade_in,
                     fade_out: it.fade_out,
                     color: it.color,
+                    follow: crate::tempo::Follow::Time,
                 },
                 span,
                 &arr_alen(&self.assets, self.sample_rate),
@@ -25052,6 +25058,7 @@ impl App {
                                 fade_in: c.fade_in,
                                 fade_out: c.fade_out,
                                 color: c.color,
+                                follow: c.follow,
                             })
                             .collect()
                     })
@@ -25062,9 +25069,10 @@ impl App {
             format: project::FORMAT.into(),
             version: project::BASE_VERSION,
             name,
-            // v407/v422: set_tempo_map below writes the map (a one-section
-            // save stays the unchanged v3 shape).
-            tempo: None,
+            // v407/v422: the project default follow mode rides in the same
+            // object (None while `Time`); `set_tempo_map` below layers the
+            // section list on top (a one-section save stays the v3 shape).
+            tempo: Project::pack_tempo(Vec::new(), self.follow_default),
             // v34 R8: every picker's last folder travels with the file.
             dirs: {
                 let mut d: Vec<(String, String)> = self
@@ -25479,6 +25487,7 @@ impl App {
                             fade_in: c.fade_in,
                             fade_out: c.fade_out,
                             color: c.color,
+                            follow: c.follow,
                         },
                     );
                 }
@@ -25710,6 +25719,7 @@ impl App {
             self.finish_load(pr, skipped_binds, missing);
             return;
         }
+        self.follow_default = pr.follow_default();
         self.metro_bpm = pr.metro.bpm.to_string();
         self.metro_num = pr.metro.num.to_string();
         self.metro_sub = SUBDIVISIONS
@@ -32111,6 +32121,25 @@ fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
     });
 }
 
+/// v419: is any part of `chip` covered by a floating window? Probes the
+/// centre + four corners with `layer_id_at` (the v385 wheel-gate layer
+/// semantics): a `Order::Middle` layer at any probe = a window sits on
+/// top of the chip there. Exposed corners are untouched.
+fn corner_chip_covered(ctx: &egui::Context, chip: egui::Rect) -> bool {
+    [
+        chip.center(),
+        chip.left_top(),
+        chip.right_top(),
+        chip.left_bottom(),
+        chip.right_bottom(),
+    ]
+    .iter()
+    .any(|&q| {
+        ctx.layer_id_at(q)
+            .is_some_and(|l| l.order == egui::Order::Middle)
+    })
+}
+
 /// v344 (DOCK-CORNERS discoverability, card t_fee57d58): the corner map —
 /// one chip at each corner of the dock band labelling WHO wins that
 /// corner. The label is the EFFECTIVE owner (`corner_owner_at`, the ONE
@@ -32152,6 +32181,13 @@ fn corner_map_pass(ui: &mut egui::Ui, app: &App, band: egui::Rect) {
             _ => egui::pos2(band.max.x - sz.x - 4.0, band.max.y - sz.y - 4.0),
         };
         let chip = egui::Rect::from_min_size(min, sz);
+        // v419 (RC-paint-2): the chip lives on a Foreground layer and its
+        // hover sense is layer-agnostic, so a floating window (an
+        // `Order::Middle` layer) parked over the corner would show the
+        // chip + tooltip THROUGH itself. Covered chip: no paint, no sense.
+        if corner_chip_covered(ui.ctx(), chip) {
+            continue;
+        }
         p.rect_filled(chip, 3.0, COL_CARRY_CHIP);
         p.rect_stroke(
             chip,
@@ -49069,6 +49105,7 @@ mod tests {
             fade_in: 0,
             fade_out: 0,
             color: None,
+            follow: crate::tempo::Follow::Time,
         };
         app.arr.insert(0, 0, mk(0, 192_000));
         app.arr.insert(1, 0, mk(0, 48_000));
@@ -49582,6 +49619,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         app.sel_clips = vec![(0, 0, 0), (2, 0, 0)];
@@ -50680,6 +50718,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
             app.assets[k1].samples(),
             &arr_alen(&app.assets, app.sample_rate),
@@ -53480,6 +53519,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         app.arr.insert(
@@ -53495,6 +53535,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         app.arr.insert(
@@ -53510,6 +53551,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         frame(&mut app, &ctx, vec![]);
@@ -64812,6 +64854,35 @@ mod tests {
         assert_eq!(app.value_binds.len(), 1, "phantoms never bind");
     }
 
+    /// v422 (card t_fca05c83): the App's project-default follow mode and a
+    /// clip's own mode travel through build_project -> file -> apply_load
+    /// (accessor for the engine/UI cards); new apps default to `Time`.
+    #[test]
+    fn v422_app_follow_model_round_trips_through_project() {
+        use crate::tempo::Follow;
+        let mut app = headless_app("v422follow");
+        assert_eq!(app.follow_default, Follow::Time, "default = today's behavior");
+        assert!(app.build_project("v422".into()).tempo.is_none());
+        app.follow_default = Follow::Rhythm;
+        app.arr.tracks[0].lanes[0].clips.push(Clip {
+            follow: Follow::Rhythm,
+            ..Clip::new(0, 480)
+        });
+        app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 9600));
+        let pr = app.build_project("v422".into());
+        assert_eq!(pr.follow_default(), Follow::Rhythm);
+        assert_eq!(pr.file_version(), project::VERSION);
+        let json = serde_json::to_string(&pr).unwrap();
+        let pr2: Project = serde_json::from_str(&json).unwrap();
+        let mut app2 = headless_app("v422follow2");
+        assert_eq!(app2.follow_default, Follow::Time);
+        app2.apply_load(Path::new("."), &pr2, &LoadSel::all());
+        assert_eq!(app2.follow_default, Follow::Rhythm, "project default restored");
+        let cl = &app2.arr.tracks[0].lanes[0].clips;
+        assert_eq!(cl.iter().find(|c| c.pos == 480).unwrap().follow, Follow::Rhythm);
+        assert_eq!(cl.iter().find(|c| c.pos == 9600).unwrap().follow, Follow::Time);
+    }
+
     /// v42: merge rules — audio+audio mixes into a NEW asset (originals
     /// kept), automation never merges, kinds must match.
     #[test]
@@ -70967,6 +71038,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -71044,6 +71116,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -71107,6 +71180,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -76091,6 +76165,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -105250,6 +105325,7 @@ mod tests {
             fade_in: 0,
             fade_out: 0,
             color: None,
+            follow: crate::tempo::Follow::Time,
         };
         app.arr.insert(0, 0, mk(0));
         app.arr.insert(0, 0, mk(alen));
@@ -110634,6 +110710,143 @@ mod tests {
             "the header under the chip still arms the carry — the chip \
              claims no click (hover-only)"
         );
+    }
+
+    /// v419 (card t_20298af0, RC-paint-2): the corner-map chips paint on a
+    /// Foreground layer and hover through a layer-agnostic sense, so a
+    /// floating window parked over a band corner showed the chip (and its
+    /// tooltip) THROUGH itself. Pin: float the synth picker over the TL
+    /// chip -> that chip neither paints inside the window rect nor tips on
+    /// hover there; the three exposed chips still paint (no blanket
+    /// suppression); with the window moved away the TL chip returns and
+    /// its tooltip fires (the control that proves the hover probe works).
+    #[test]
+    fn v419_corner_map_chips_yield_to_floating_windows() {
+        let mut app = headless_app("v419cmap");
+        let ctx = egui::Context::default();
+        v299_dock_bindings_on_top(&mut app, &ctx);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // One frame -> every painted chip label + centre, every chip-fill
+        // rect, and whether the corner tooltip painted.
+        let probe = |app: &mut App, ctx: &egui::Context, hover: Option<egui::Pos2>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                events: hover
+                    .map(|p| vec![egui::Event::PointerMoved(p)])
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut chips: Vec<(String, egui::Pos2)> = Vec::new();
+            let mut fills: Vec<egui::Rect> = Vec::new();
+            for cs in &out.shapes {
+                match &cs.shape {
+                    egui::epaint::Shape::Text(t) => {
+                        let txt = t.galley.text();
+                        if ["TL·", "TR·", "BL·", "BR·"]
+                            .iter()
+                            .any(|p| txt.starts_with(p))
+                        {
+                            chips.push((
+                                txt.to_string(),
+                                t.pos + t.galley.rect.center().to_vec2(),
+                            ));
+                        }
+                    }
+                    egui::epaint::Shape::Rect(r) if r.fill == COL_CARRY_CHIP => {
+                        fills.push(r.rect);
+                    }
+                    _ => {}
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            (chips, fills, false)
+        };
+        let (chips0, _, _) = probe(&mut app, &ctx, None);
+        for (t, q) in &chips0 {
+            let tt = hover_until_tip(&mut app, &ctx, *q, &["corner-to-corner"]);
+            eprintln!("DIAG {t} {q:?} tip={}", tt.iter().any(|x| x.contains("corner-to-corner")));
+        }
+        assert_eq!(chips0.len(), 4, "four chips with the dock exposed: {chips0:?}");
+        let tl = chips0
+            .iter()
+            .find(|(t, _)| t.starts_with("TL·"))
+            .map(|(_, p)| *p)
+            .expect("TL chip");
+        // Float the synth picker over the TL chip.
+        app.synth_pick = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        let pidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Synths(0))
+            .map(|n| 4 + n)
+            .expect("picker slot registered");
+        let pr = [tl.x - 40.0, tl.y - 30.0, 300.0, 220.0];
+        *win_rect_mut(&mut app, pidx) = pr;
+        app.request_float_rect(pidx, pr);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let wr = egui::Rect::from_min_size(egui::pos2(pr[0], pr[1]), egui::vec2(pr[2], pr[3]));
+        assert!(
+            wr.contains(tl),
+            "the window covers the TL chip (chip {tl:?}, window {wr:?})"
+        );
+        // Hover INSIDE the window on the chip, many frames (tooltip delay).
+        let tip = hover_until_tip(&mut app, &ctx, tl, &["corner-to-corner"])
+            .iter()
+            .any(|t| t.contains("corner-to-corner"));
+        let (chips, fills, _) = probe(&mut app, &ctx, None);
+        assert!(
+            !chips.iter().any(|(t, _)| t.starts_with("TL·")),
+            "the covered TL chip label must not paint through the window: {chips:?}"
+        );
+        assert!(
+            !fills.iter().any(|r| r.intersects(wr)),
+            "no chip fill may paint inside the floating window rect {wr:?}: {fills:?}"
+        );
+        assert!(
+            !tip,
+            "hovering the window over the chip must not raise the corner tooltip"
+        );
+        for want in ["TR·", "BL·", "BR·"] {
+            assert!(
+                chips
+                    .iter()
+                    .any(|(t, p)| t.starts_with(want) && !wr.contains(*p)),
+                "exposed chip {want} still paints (no blanket suppression): {chips:?}"
+            );
+        }
+        // Control: window away -> TL chip back, tooltip fires.
+        let away = [1000.0f32, 600.0, 200.0, 150.0];
+        *win_rect_mut(&mut app, pidx) = away;
+        app.request_float_rect(pidx, away);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // Leave first so egui's tooltip delay re-arms on the re-entry.
+        frame(&mut app, &ctx, vec![moved(egui::pos2(720.0, 400.0))]);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let tip2 = hover_until_tip(&mut app, &ctx, tl, &["corner-to-corner"])
+            .iter()
+            .any(|t| t.contains("corner-to-corner"));
+        let (chips2, _, _) = probe(&mut app, &ctx, None);
+        assert!(
+            chips2.iter().any(|(t, _)| t.starts_with("TL·")),
+            "uncovered, the TL chip paints again: {chips2:?}"
+        );
+        assert!(tip2, "uncovered, the TL chip's hover tooltip fires (control)");
     }
 
     /// v344 half (b) source law (doctrine law 10): the corner map is
