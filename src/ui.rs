@@ -26959,6 +26959,45 @@ impl App {
         crate::theme::overlay::SkinHost { layer: ui.layer_id(), clip: ui.clip_rect() }
     }
 
+    /// v392 (ANALOG-S3, defect D5): run `add` (the base widget) under the
+    /// active skin's `replace` scope. With NO skin for `kind`, or a skin
+    /// without `"replace": true`, the closure runs DIRECTLY — no style
+    /// swap, no clone: byte-identical to the pre-S3 path. With a replacing
+    /// skin the Ui's `Style` is swapped for a copy whose widget visuals
+    /// paint NOTHING (bg/weak-bg fill, bg/fg stroke transparent in the
+    /// inactive/hovered/active/open states, handle expansion 0, no trailing
+    /// fill) for the closure's duration, then restored. A style swap, not
+    /// `ui.scope` (a child Ui re-lays-out in the parent's flow): layout,
+    /// Sense, hit-test, ranges, hover text and MIDI-learn are untouched —
+    /// only paint. The skin's own chrome/paint/indicator (`skin_seam`)
+    /// draws the control in its place.
+    fn skin_scope<R>(ui: &mut egui::Ui, kind: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        let replaces = crate::theme::active_skins().is_some_and(|d| d.replaces(kind));
+        if !replaces {
+            return add(ui);
+        }
+        let saved = ui.style().clone();
+        let mut st = (*saved).clone();
+        let none = egui::Color32::TRANSPARENT;
+        let w = &mut st.visuals.widgets;
+        for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            v.bg_fill = none;
+            v.weak_bg_fill = none;
+            v.bg_stroke = egui::Stroke::NONE;
+            v.fg_stroke = egui::Stroke::NONE;
+            v.expansion = 0.0;
+        }
+        // A `selectable` button (solo) paints its pressed state from the
+        // selection colours, not the widget states.
+        st.visuals.selection.bg_fill = none;
+        st.visuals.selection.stroke = egui::Stroke::NONE;
+        st.visuals.slider_trailing_fill = false;
+        ui.set_style(st);
+        let r = add(ui);
+        ui.set_style(saved);
+        r
+    }
+
     /// v338 (ANALOG-1): re-paint a skinned button's OWN label over the
     /// chrome plate (the § 11.2 L0 intent — the label rides the plate,
     /// never hides under it). The text + size come from the base widget;
@@ -35773,15 +35812,16 @@ fn master_volume_controls(ui: &mut egui::Ui, app: &mut App) {
     // automation asset, matching every other automatable value.
     let before = app.master_midi as i16;
     let mut mv = app.master_midi as i16;
-    let mut msl = ui
-        .add_sized(
+    let mut msl = App::skin_scope(ui, "fader", |ui| {
+        ui.add_sized(
             egui::vec2(44.0, 18.0),
             Slider::new(&mut mv, 0..=127).show_value(false),
         )
         .on_hover_text(
             "Master volume: -inf .. +6 dB. Right-click for exact entry and \
              automation (right-drag never changes the value).",
-        );
+        )
+    });
     // v338 (ANALOG-1): the master fader joins the T4 anchor registry +
     // the fader skin seam (the design § 11.4 homes completed — a console's
     // master fader matches its strips). Paint-only: hit-test, drag and
@@ -36876,14 +36916,14 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         })))
         .small()
         .min_size(egui::vec2(56.0, 0.0));
-        let rec_resp = ui
-            .add_sized([56.0, 18.0], rec_btn)
-            .on_hover_text(
+        let rec_resp = App::skin_scope(ui, "led", |ui| {
+            ui.add_sized([56.0, 18.0], rec_btn).on_hover_text(
                 "Record: arms every ticked source (audio take, MIDI take, \
                  write automation) on this track \u{b7} choose sources in \
                  the Mixer dock strip. Stop bounces the takes to assets + \
                  clips at the playhead.",
-            );
+            )
+        });
         if rec_resp.clicked() {
             app.toggle_record_all(t);
         }
@@ -36899,15 +36939,16 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         }) {
             app.skin_label(ui, rec_resp.rect, rec_lbl);
         }
-        let mute_resp = ui
-            .add_sized(
+        let mute_resp = App::skin_scope(ui, "toggle", |ui| {
+            ui.add_sized(
                 [56.0, 18.0],
                 egui::Button::new(if on { "on" } else { "mute" }).small(),
             )
             .on_hover_text(
                 "While the transport runs, a muted track contributes nothing \
                  (its clips stay on the timeline). Right-click for automation.",
-            );
+            )
+        });
         mute_resp.context_menu(|ui| {
             auto_menu(
                 ui,
@@ -36942,8 +36983,8 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // 56px slot in the 130px column (56+4+56 is the whole budget); the
     // height rides MIX_COL_FH_TOP (v204 row-bump precedent).
     let sol = app.backend.engine.track_solo(t);
-    let solo_resp = ui
-        .add_sized(
+    let solo_resp = App::skin_scope(ui, "toggle", |ui| {
+        ui.add_sized(
             [MIX_COL_W - 4.0, 18.0],
             egui::Button::selectable(sol, "solo").small(),
         )
@@ -36952,7 +36993,8 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
              mix \u{b7} the mix plays their UNION (mute wins over solo; a \
              solo never silences a sidechain key, a recording or a \
              per-track stem export)",
-        );
+        )
+    });
     if solo_resp.clicked() {
         // v215: direct atomic set (vol/gain/pan family — the
             // engine is the source of truth; headless pins can
@@ -37038,18 +37080,20 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             ui.spacing_mut().item_spacing.x = 6.0;
             let mut vv = vv0;
             let mut gg = gg0;
-            let r1 = ui
-                .add_sized(
+            let r1 = App::skin_scope(ui, "fader", |ui| {
+                ui.add_sized(
                     [52.0, fh],
                     Slider::new(&mut vv, 0..=127).vertical().show_value(false),
                 )
-                .on_hover_text(level_hover(KIND_VOL));
-            let r2 = ui
-                .add_sized(
+                .on_hover_text(level_hover(KIND_VOL))
+            });
+            let r2 = App::skin_scope(ui, "fader", |ui| {
+                ui.add_sized(
                     [36.0, fh],
                     Slider::new(&mut gg, 0..=127).vertical().show_value(false),
                 )
-                .on_hover_text(level_hover(KIND_GAIN));
+                .on_hover_text(level_hover(KIND_GAIN))
+            });
             (vv, gg, r1, r2)
         })
         .inner;
@@ -37118,12 +37162,13 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     });
     let (pshow, pauto) = level_shown(app, t, KIND_PAN);
     let mut pv = pshow;
-    let rp = ui
-        .add_sized(
+    let rp = App::skin_scope(ui, "fader", |ui| {
+        ui.add_sized(
             [MIX_COL_W - 4.0, 18.0],
             Slider::new(&mut pv, 0..=127).show_value(false),
         )
-        .on_hover_text(level_hover(KIND_PAN));
+        .on_hover_text(level_hover(KIND_PAN))
+    });
     if p_changed(&rp, pshow, &mut pv) {
         app.fader_live = Some((t, KIND_PAN));
         app.set_trk_pan(t, pv);
@@ -38362,13 +38407,13 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 crate::kit::active_palette().warn
             })))
             .small();
-        let rec_resp = ui
-            .add_sized([MIX_STRIP_REC_W, row_h], rec_btn)
-            .on_hover_text(
+        let rec_resp = App::skin_scope(ui, "led", |ui| {
+            ui.add_sized([MIX_STRIP_REC_W, row_h], rec_btn).on_hover_text(
                 "Record: arms every ticked source (audio take, MIDI take, \
                  write automation) on this track at once; stop bounces the \
                  takes to assets + clips at the playhead",
-            );
+            )
+        });
         if rec_resp.clicked() {
             app.toggle_record_all(t);
         }
@@ -38508,12 +38553,12 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // v32: reserved slot — "on"↔"mute" must not move the strip.
         let mute_btn = egui::Button::new(if on { "on" } else { "mute" })
             .small();
-        let mute_resp = ui
-            .add_sized([MIX_STRIP_MUTE_W, row_h], mute_btn)
-            .on_hover_text(
+        let mute_resp = App::skin_scope(ui, "toggle", |ui| {
+            ui.add_sized([MIX_STRIP_MUTE_W, row_h], mute_btn).on_hover_text(
                 "While the transport runs, a muted track contributes nothing \
                  (its clips stay on the timeline). Right-click for automation.",
-            );
+            )
+        });
         mute_resp.context_menu(|ui| {
             auto_menu(
                 ui,
@@ -38553,14 +38598,14 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         let sol = app.backend.engine.track_solo(t);
         let solo_btn = egui::Button::selectable(sol, "solo")
             .small();
-        let solo_resp = ui
-            .add_sized([MIX_STRIP_MUTE_W, row_h], solo_btn)
-            .on_hover_text(
+        let solo_resp = App::skin_scope(ui, "toggle", |ui| {
+            ui.add_sized([MIX_STRIP_MUTE_W, row_h], solo_btn).on_hover_text(
                 "Solo: while ANY track is soloed, only soloed tracks reach \
                  the mix \u{b7} the mix plays their UNION (mute wins over \
                  solo; a solo never silences a sidechain key, a recording \
                  or a per-track stem export)",
-            );
+            )
+        });
         if solo_resp.clicked() {
             // v215: direct atomic set (vol/gain/pan family — the
             // engine is the source of truth; headless pins can
@@ -42460,12 +42505,13 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
         // double-click gestures ride `slider_click_gestures` inside
         // `bind_value_controls` instead.
         let before = v;
-        let mut r = ui
-            .add_sized(
+        let mut r = App::skin_scope(ui, "fader", |ui| {
+            ui.add_sized(
                 egui::vec2(sw, h),
                 Slider::new(&mut v, 0..=127).show_value(false),
             )
-            .on_hover_text(hover);
+            .on_hover_text(hover)
+        });
         let mut vr = ui.add_sized(
             egui::vec2(52.0, h),
             egui::Label::new(
@@ -116067,5 +116113,287 @@ mod tests {
         assert_eq!(app2.q_custom, None, "the dangling pick did not");
         assert_eq!(app2.snap_custom_presets, vec![7, 16, 32]);
         assert_eq!(app2.q_sub, sub_idx(6));
+    }
+
+
+    // ── v392 (ANALOG-S3): skin `paint[]` primitives + `replace` scope ───────
+
+    /// v392 helper: count of VISIBLE base-paint shapes (Rect/Circle with a
+    /// visible fill or stroke) lying INSIDE `within` (the control's own rect,
+    /// 1 px slack - panel backgrounds that merely overlap it are not the
+    /// control's paint), minus shapes carrying the `marker` colour (the
+    /// skin's own paint). A replaced widget still emits its rail/handle
+    /// shapes, fully TRANSPARENT (zero pixels) - the census counts what is
+    /// visible, which is the contract.
+    fn v392_base_shapes(out: &egui::FullOutput, within: egui::Rect, marker: egui::Color32) -> usize {
+        let vis = |fill: egui::Color32, sw: f32, sc: egui::Color32| {
+            (fill.a() > 0 && fill != marker) || (sw > 0.0 && sc.a() > 0 && sc != marker)
+        };
+        out.shapes
+            .iter()
+            .filter(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) => {
+                    within.expand(1.0).contains_rect(r.rect) && vis(r.fill, r.stroke.width, r.stroke.color)
+                }
+                egui::epaint::Shape::Circle(c) => {
+                    let cr = egui::Rect::from_center_size(c.center, egui::vec2(c.radius * 2.0, c.radius * 2.0));
+                    within.expand(1.0).contains_rect(cr) && vis(c.fill, c.stroke.width, c.stroke.color)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    /// v392 (ANALOG-S3, defect D5): under `"replace": true` the base
+    /// slider's rail + handle are NOT painted (shape census inside the
+    /// fader rect = only the skin's marker shapes); without `replace` (the
+    /// v331 cover-up) the base shapes are present, so the census is
+    /// non-vacuous. The skin's own `paint[]` primitive lands in both.
+    #[test]
+    fn v392_skin_replace_suppresses_base_paint() {
+        let marker = egui::Color32::from_rgb(0xff, 0x00, 0xff);
+        let paint = r##""paint": [ { "kind": "rect", "x": "=$rect.x", "y": "=$rect.y",
+                                      "w": "=$rect.w", "h": 3, "fill": "#ff00ff" } ]"##;
+        let census = |tag: &str, skins: &str| -> (usize, usize) {
+            let mut res = (0, 0);
+            v390_with_skin(tag, skins, |app, ctx| {
+                for _ in 0..4 {
+                    let _ = v331_overlay_frame(app, ctx);
+                }
+                let rect = app.mix_geom.fader.first().copied().unwrap_or(egui::Rect::NOTHING);
+                assert!(rect.width() > 0.0, "the fader must be recorded");
+                let out = v331_overlay_frame(app, ctx);
+                let marks = out
+                    .shapes
+                    .iter()
+                    .filter(|cs| {
+                        matches!(&cs.shape, egui::epaint::Shape::Rect(r)
+                            if r.fill == marker && r.rect.intersects(rect))
+                    })
+                    .count();
+                res = (v392_base_shapes(&out, rect, marker), marks);
+            });
+            res
+        };
+        let (base_replace, marks_replace) = census("rep", &format!(r#"{{ "fader": {{ {paint}, "replace": true }} }}"#));
+        let (base_cover, marks_cover) = census("cov", &format!(r#"{{ "fader": {{ {paint} }} }}"#));
+        assert!(marks_replace >= 1 && marks_cover >= 1, "the skin's paint[] must land ({marks_replace}/{marks_cover})");
+        assert_eq!(base_replace, 0, "replace: the base rail/handle shapes must be absent");
+        assert!(base_cover >= 2, "no replace: the base rail + handle still paint ({base_cover}) - census is non-vacuous");
+    }
+
+    /// v392 (ANALOG-S3): a replaced slider keeps EVERYTHING but its paint -
+    /// same hit rect, a drag lands the same value + the same
+    /// `track N: vol ...` echo as the built-in path, and a double-click still
+    /// opens the exact-value dialog (master fader, the bound level control). (The tooltip rides the same closure -
+    /// source-pinned below.)
+    #[test]
+    fn v392_skin_replace_keeps_hit_test() {
+        let skins = r##"{ "fader": { "paint": [ { "kind": "rect", "x": "=$rect.x", "y": "=$rect.y",
+                         "w": "=$rect.w", "h": 3, "fill": "#ff00ff" } ], "replace": true } }"##;
+        // Two scripted gestures, each in its OWN fresh app per theme (the
+        // headless double-click law: a farther click kills double_clicked).
+        // dbl: double-click the MASTER fader (the level control carrying the
+        // exact-value binding) -> does the Set value dialog open?
+        fn dbl(app: &mut App, ctx: &egui::Context) -> bool {
+            app.show_master = true;
+            app.show_mixer = false; // the float rig's mixer window covers the master row
+            for _ in 0..4 {
+                let _ = v331_overlay_frame(app, ctx);
+            }
+            let mf = app.mix_geom.master_fader;
+            assert!(mf.width() > 1.0, "the master fader must be recorded");
+            let mp = mf.center();
+            frame(app, ctx, vec![moved(mp)]);
+            frame(app, ctx, vec![]);
+            for _ in 0..2 {
+                frame(app, ctx, vec![btn(mp, egui::PointerButton::Primary, true)]);
+                frame(app, ctx, vec![btn(mp, egui::PointerButton::Primary, false)]);
+            }
+            frame(app, ctx, vec![]);
+            app.value_dialog.is_some()
+        }
+        // drag: the column vol fader -> (rect, value after, status echo).
+        fn drag(app: &mut App, ctx: &egui::Context) -> (egui::Rect, u8, String) {
+            for _ in 0..4 {
+                let _ = v331_overlay_frame(app, ctx);
+            }
+            let rect = app.mix_geom.fader.first().copied().unwrap_or(egui::Rect::NOTHING);
+            assert!(rect.width() > 0.0, "the fader must be recorded");
+            let mid = rect.center();
+            let up = egui::pos2(mid.x, mid.y - 30.0);
+            let before = app.trk_vol[0];
+            frame(app, ctx, vec![moved(mid)]);
+            frame(app, ctx, vec![btn(mid, egui::PointerButton::Primary, true)]);
+            frame(app, ctx, vec![moved(egui::pos2(mid.x, mid.y - 15.0))]);
+            frame(app, ctx, vec![moved(up)]);
+            frame(app, ctx, vec![btn(up, egui::PointerButton::Primary, false)]);
+            for _ in 0..3 {
+                frame(app, ctx, vec![]);
+            }
+            assert_ne!(before, app.trk_vol[0], "the drag must move the slider");
+            (rect, app.trk_vol[0], app.status.clone())
+        }
+        let (mut w_dbl, mut wo_dbl) = (false, false);
+        let (mut w_drag, mut wo_drag) = (None, None);
+        v390_with_skin("hitd", skins, |app, ctx| w_dbl = dbl(app, ctx));
+        v390_with_skin("hit0d", "{}", |app, ctx| {
+            app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+            wo_dbl = dbl(app, ctx);
+        });
+        v390_with_skin("hit", skins, |app, ctx| w_drag = Some(drag(app, ctx)));
+        v390_with_skin("hit0", "{}", |app, ctx| {
+            app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+            wo_drag = Some(drag(app, ctx));
+        });
+        let (w, wo) = (w_drag.unwrap(), wo_drag.unwrap());
+        assert!(wo_dbl, "baseline: a double-click on the master fader opens the value dialog");
+        assert_eq!(w_dbl, wo_dbl, "double-click path unchanged under replace");
+        assert_eq!(w.0, wo.0, "replace must not move the hit rect");
+        assert_eq!(w.1, wo.1, "the same drag lands the same value");
+        assert!(wo.2.starts_with("track 1: vol"), "baseline echo: {:?}", wo.2);
+        assert_eq!(w.2, wo.2, "the `track N: vol ...` echo is unchanged");
+        // The tooltip rides the SAME closure: every fader scope site still
+        // chains its on_hover_text inside the scope.
+        let whole = include_str!("ui.rs");
+        let prod = whole.split("\nmod tests {").next().unwrap();
+        for hover in ["level_hover(KIND_VOL)", "level_hover(KIND_GAIN)", "level_hover(KIND_PAN)", "Master volume: -inf"] {
+            let at = prod.find(hover).unwrap_or_else(|| panic!("{hover} site"));
+            let head = &prod[at.saturating_sub(400)..at];
+            assert!(head.contains("skin_scope(ui, \"fader\""), "{hover}: hover text must sit inside the scope");
+        }
+    }
+
+    /// v392 (ANALOG-S3): `paint[]` is capped at `SKIN_PRIM_CAP` per kind
+    /// (12 resolves, 13 drops that skin with a stated warning, the block
+    /// lives) - and the worst real frame (64 tracks x vol+gain+pan+mute+
+    /// solo+rec, every skin at the cap) stays inside `FRAME_BUDGET_MS`.
+    #[test]
+    fn v392_skin_prim_cap_and_budget() {
+        use crate::theme::overlay::{skin_paint, SeamVars, SkinHost, FRAME_BUDGET_MS, SKIN_PRIM_CAP};
+        let prims = |n: usize| -> String {
+            (0..n)
+                .map(|k| {
+                    format!(
+                        r##"{{ "kind": "rect", "x": "=$rect.x + {k}", "y": "=$rect.y + $norm * $rect.h",
+                              "w": "=$rect.w - {k}", "h": 2, "fill": "=sel($hover, #3a3a42, #2a2c33)" }}"##
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert_eq!(SKIN_PRIM_CAP, 12, "the roster value (design_audit GEOM row)");
+        // (a) resolver: at the cap resolves, over it drops that skin only.
+        let doc = |n: usize| {
+            format!(
+                r#"{{ "slooper-theme": 1, "skins": {{ "fader": {{ "paint": [ {} ], "replace": true }},
+                      "led": {{ "paint": [ {} ] }} }} }}"#,
+                prims(n),
+                prims(1)
+            )
+        };
+        let ok_r = crate::theme::resolve("c.theme.jsonc", "c", &doc(SKIN_PRIM_CAP)).expect("12 resolves");
+        assert_eq!(ok_r.skins.as_ref().unwrap().fader.as_ref().unwrap().paint.len(), SKIN_PRIM_CAP);
+        let over = crate::theme::resolve("c.theme.jsonc", "c", &doc(SKIN_PRIM_CAP + 1)).expect("theme survives");
+        let sk = over.skins.as_ref().expect("the block lives");
+        assert!(sk.fader.is_none() && sk.led.is_some(), "only the over-cap skin dies");
+        assert!(
+            over.warnings.iter().any(|d| d.msg.contains("paint budget exceeded: 13 > 12")),
+            "stated: {:?}",
+            over.warnings.iter().map(|d| d.msg.clone()).collect::<Vec<_>>()
+        );
+        // (b) budget: 64 strips x 6 controls at the cap, inside a real pass.
+        let all = format!(
+            r#"{{ "fader": {{ "paint": [ {p} ], "replace": true }}, "toggle": {{ "paint": [ {p} ], "replace": true }},
+                 "led": {{ "paint": [ {p} ], "replace": true }} }}"#,
+            p = prims(SKIN_PRIM_CAP)
+        );
+        v390_with_skin("bud", &all, |app, ctx| {
+            let _ = v331_overlay_frame(app, ctx); // activates the theme
+            assert!(crate::theme::active_skins().is_some(), "the skin theme is active");
+            let n = crate::audio::MAX_LOOPS;
+            let kinds = ["fader", "fader", "fader", "toggle", "toggle", "led"];
+            let mut best = f32::MAX;
+            for _ in 0..5 {
+                let mut ms = 0.0;
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                        time: Some(test_time()),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let host = SkinHost { layer: ui.layer_id(), clip: ui.clip_rect() };
+                        let t0 = std::time::Instant::now();
+                        for t in 0..n {
+                            for (k, kind) in kinds.iter().enumerate() {
+                                let r = egui::Rect::from_min_size(
+                                    egui::pos2(8.0 + t as f32 * 3.0, 20.0 + k as f32 * 40.0),
+                                    egui::vec2(52.0, 36.0),
+                                );
+                                skin_paint(ui.ctx(), kind, r, true, &SeamVars { norm: 0.4, ..Default::default() }, host);
+                            }
+                        }
+                        ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    },
+                );
+                best = best.min(ms);
+            }
+            eprintln!("DIAG v392 budget: {best:.3} ms/frame (64 tracks x 6 skins x {SKIN_PRIM_CAP} prims) vs {FRAME_BUDGET_MS} ms");
+            assert!(best < FRAME_BUDGET_MS, "skin paint {best:.3} ms/frame exceeds the {FRAME_BUDGET_MS} ms budget");
+        });
+    }
+
+    /// v392 (ANALOG-S3, defect D5): the scope is a NO-OP unless a skin for
+    /// THAT kind says `replace` - the closure sees the very same `Style`
+    /// Arc (no swap, no clone), and a replacing scope restores the Arc it
+    /// found. Source pin: the early return precedes the only style clone.
+    #[test]
+    fn v392_skin_scope_noop_without_skin() {
+        fn probe(ctx: &egui::Context, kind: &'static str) -> (bool, bool, bool) {
+            let mut res = (false, false, false);
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+                    time: Some(test_time()),
+                    ..Default::default()
+                },
+                |ui| {
+                    let outer = ui.style().clone();
+                    let mut inner_same = false;
+                    let mut inner_clear = false;
+                    App::skin_scope(ui, kind, |ui| {
+                        inner_same = std::sync::Arc::ptr_eq(&outer, ui.style());
+                        inner_clear = ui.style().visuals.widgets.inactive.bg_fill == egui::Color32::TRANSPARENT
+                            && ui.style().visuals.widgets.hovered.fg_stroke == egui::Stroke::NONE;
+                    });
+                    res = (inner_same, inner_clear, std::sync::Arc::ptr_eq(&outer, ui.style()));
+                },
+            );
+            res
+        }
+        let ctx = egui::Context::default();
+        // No skins at all: identical Arc inside, nothing cleared.
+        crate::theme::set_active_theme(None);
+        assert_eq!(probe(&ctx, "fader"), (true, false, true), "no skin = no scope, no clone");
+        // A skin WITHOUT replace (the v331 cover-up): still no scope.
+        v390_with_skin("nr", r##"{ "fader": { "chrome": { "fill": "#2a2c33" } } }"##, |app, ctx| {
+            let _ = v331_overlay_frame(app, ctx);
+            assert_eq!(probe(ctx, "fader"), (true, false, true), "skin without replace = no scope");
+        });
+        // A replacing skin scopes ITS kind only, and restores the style.
+        v390_with_skin("yr", r##"{ "fader": { "chrome": { "fill": "#2a2c33" }, "replace": true } }"##, |app, ctx| {
+            let _ = v331_overlay_frame(app, ctx);
+            assert_eq!(probe(ctx, "fader"), (false, true, true), "replace: scoped inside, restored after");
+            assert_eq!(probe(ctx, "toggle"), (true, false, true), "another kind is untouched");
+        });
+        // Source: the no-skin early return comes before the only clone.
+        let whole = include_str!("ui.rs");
+        let prod = whole.split("\nmod tests {").next().unwrap();
+        let f = &prod[prod.find("fn skin_scope<R>(").expect("skin_scope")..];
+        let ret = f.find("return add(ui);").expect("early return");
+        let clone = f.find("ui.style().clone()").expect("the one clone");
+        assert!(ret < clone, "the no-op return must precede the style clone");
+        assert!(!f[..f.find("\n    }\n").unwrap()].contains("request_repaint"), "scope never wakes");
     }
 }

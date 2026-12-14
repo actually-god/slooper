@@ -65,6 +65,11 @@ pub const MAX_IMAGE_BYTES: u64 = 512 * 1024;
 pub const MAX_IMAGE_PX: u32 = 2048;
 /// All image assets of one theme, combined cap (§ 11.5).
 pub const MAX_THEME_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+/// v392 (ANALOG-S3): the cap on `skins.<kind>.paint` primitives per skin
+/// kind — the skin's own budget (a skin paints once per control, so the
+/// worst frame is 64 strips x 6 controls x this cap; the v392 budget pin
+/// measures exactly that against [`FRAME_BUDGET_MS`]).
+pub const SKIN_PRIM_CAP: usize = 12;
 /// Per-frame cost budget at 64 tracks (§ 11.5; the frame-budget pin
 /// tripwires it — the spike measured ~75× headroom, § 11.9).
 pub const FRAME_BUDGET_MS: f32 = 2.0;
@@ -443,6 +448,16 @@ pub struct Skin {
     /// and are never suppressible. A skin that hides without chrome is
     /// rejected at resolve (nothing could do the hiding).
     pub hide_base_indicator: bool,
+    /// v392 (ANALOG-S3): the skin's primitive list — the SAME closed grammar
+    /// as overlay elements, evaluated against the seam vars + `$rect.*`,
+    /// painted after the chrome and before the indicator. Capped at
+    /// [`SKIN_PRIM_CAP`].
+    pub paint: Vec<Prim>,
+    /// v392 (ANALOG-S3): `"replace": true` — the seam wraps the base widget
+    /// in a scoped transparent-`Visuals` override (`App::skin_scope`), so
+    /// the base rail/handle/fill are not painted at all (Sense, hit-test,
+    /// ranges, hover text untouched). False = the v331 cover-up, unchanged.
+    pub replace: bool,
 }
 
 /// The resolved `skins` block.
@@ -468,6 +483,10 @@ impl SkinsDoc {
     }
     pub fn is_empty(&self) -> bool {
         self.fader.is_none() && self.knob.is_none() && self.toggle.is_none() && self.led.is_none()
+    }
+    /// v392: does the skin for `kind` replace (suppress) the base paint?
+    pub fn replaces(&self, kind: &str) -> bool {
+        self.get(kind).is_some_and(|s| s.replace)
     }
 }
 
@@ -499,7 +518,7 @@ pub fn resolve_blocks(file: &str, root: &[jsonc::Member], floor_surfaces: &[Colo
     let skins = root
         .iter()
         .find(|m| m.key == "skins")
-        .and_then(|m| resolve_skins_block(file, m, &mut diags));
+        .and_then(|m| resolve_skins_block(file, m, floor_surfaces, &mut diags));
     ResolvedOverlay { overlay, skins, diags }
 }
 
@@ -1292,7 +1311,12 @@ fn prim_diag(file: &str, pos: jsonc::Pos, id: &str, diags: &mut Vec<Diag>, msg: 
 
 /// The skins block: kind-level validation (unknown kinds warn+ignore — the
 /// unchanged policy; a bad value drops that skin, the rest survive).
-fn resolve_skins_block(file: &str, m: &jsonc::Member, diags: &mut Vec<Diag>) -> Option<SkinsDoc> {
+fn resolve_skins_block(
+    file: &str,
+    m: &jsonc::Member,
+    floors: &[Color32],
+    diags: &mut Vec<Diag>,
+) -> Option<SkinsDoc> {
     let jsonc::Val::Obj(members) = &m.node.val else {
         diags.push(Diag::warn(
             file,
@@ -1311,7 +1335,7 @@ fn resolve_skins_block(file: &str, m: &jsonc::Member, diags: &mut Vec<Diag>) -> 
             ));
             continue;
         }
-        match resolve_skin(file, km, &km.key, diags) {
+        match resolve_skin(file, km, &km.key, floors, diags) {
             Ok(Some(s)) => {
                 doc.needs_vm |= skin_needs_vm(&s);
                 match km.key.as_str() {
@@ -1336,15 +1360,22 @@ fn resolve_skins_block(file: &str, m: &jsonc::Member, diags: &mut Vec<Diag>) -> 
 }
 
 fn skin_needs_vm(s: &Skin) -> bool {
-    match &s.chrome {
+    let chrome = match &s.chrome {
         Some(Chrome::Vector { fill, stroke, .. }) => {
             ex_needs_vm(fill) || stroke.as_ref().is_some_and(ex_needs_vm)
         }
         _ => false,
-    }
+    };
+    chrome || s.paint.iter().any(prim_needs_vm)
 }
 
-fn resolve_skin(file: &str, km: &jsonc::Member, kind: &str, diags: &mut Vec<Diag>) -> Result<Option<Skin>, ()> {
+fn resolve_skin(
+    file: &str,
+    km: &jsonc::Member,
+    kind: &str,
+    floors: &[Color32],
+    diags: &mut Vec<Diag>,
+) -> Result<Option<Skin>, ()> {
     let jsonc::Val::Obj(members) = &km.node.val else {
         diags.push(Diag::warn(
             file,
@@ -1456,10 +1487,58 @@ fn resolve_skin(file: &str, km: &jsonc::Member, kind: &str, diags: &mut Vec<Diag
         );
         return Ok(None);
     }
+    // v392 (ANALOG-S3): `paint` — the overlay primitive grammar, capped.
+    // Over the cap the SKIN dies (stated), the block lives (the row-16
+    // shape for skins).
+    let mut paint: Vec<Prim> = Vec::new();
+    if let Some(pn) = get("paint") {
+        let jsonc::Val::Arr(items) = &pn.val else {
+            warn(diags, pn.pos, format!("paint must be an array, got {} — ignored", pn.kind()));
+            return Ok(None);
+        };
+        if items.len() > SKIN_PRIM_CAP {
+            warn(
+                diags,
+                pn.pos,
+                format!("paint budget exceeded: {} > {SKIN_PRIM_CAP} primitives — ignored", items.len()),
+            );
+            return Ok(None);
+        }
+        let id = format!("skins.{kind}");
+        for it in items {
+            match resolve_prim(file, it, &id, floors, diags) {
+                Ok(Some(pr)) => paint.push(pr),
+                Ok(None) => return Ok(None),
+                Err(()) => return Err(()),
+            }
+        }
+    }
+    let replace = match get("replace") {
+        None => false,
+        Some(n) => match &n.val {
+            jsonc::Val::Bool(b) => *b,
+            _ => {
+                warn(diags, n.pos, "replace expects a boolean".into());
+                return Ok(None);
+            }
+        },
+    };
+    // A replaced base needs SOMETHING to draw the control in its place —
+    // a skin that hides everything and paints nothing is a silent hole.
+    if replace && chrome.is_none() && paint.is_empty() && indicator.is_none() {
+        warn(
+            diags,
+            km.node.pos,
+            "replace needs a chrome, paint or indicator (nothing would draw the control) — ignored".into(),
+        );
+        return Ok(None);
+    }
     Ok(Some(Skin {
         chrome,
         indicator,
         hide_base_indicator: hide,
+        paint,
+        replace,
     }))
 }
 
@@ -3135,6 +3214,39 @@ pub fn skin_paint(
                     p.add(Shape::rect_filled(rect, CornerRadius::ZERO, Color32::DARK_GRAY));
                 }
             }
+        }
+    }
+    // v392 (ANALOG-S3): the skin's primitive list — the overlay grammar,
+    // painted through the SAME `paint_prim` (a minimal empty frame: skins
+    // carry no view-model, no cables, no anchor labels).
+    if !skin.paint.is_empty() {
+        let geom = AnchorGeom {
+            column: &[],
+            head: &[],
+            fader: &[],
+            gain: &[],
+            pan: &[],
+            strip: &[],
+            strip_jack: &[],
+            column_jack: &[],
+            mixer_view: Rect::NOTHING,
+            master_meter: Rect::NOTHING,
+            master_fader: Rect::NOTHING,
+            params: &[],
+        };
+        let none = OverlayDoc { elements: Vec::new(), needs_vm: false };
+        let frame = OverlayFrame {
+            ctx,
+            doc: &none,
+            vm: &empty,
+            geom,
+            labels: None,
+            protected: &[],
+            edge_slots: &[],
+        };
+        let mut stats = PaintStats::default();
+        for prim in &skin.paint {
+            paint_prim(&frame, prim, &ctxb, &mut p, &mut stats);
         }
     }
     // indicator — from the SAME normalized value the base widget uses.
