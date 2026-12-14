@@ -669,3 +669,76 @@ fn v417_script_runner_source_sleeps_only_through_the_injected_sleeper() {
         assert!(!joined.contains(banned), "script.rs must not use `{banned}`");
     }
 }
+
+// ── v427 (card t_ecd09e87): docs/SCRIPTING.md is executable ─────────────
+//
+// Every ```slscript block in the human guide is parsed and planned (the
+// `--dry-run` path). The quick start and the batch-mute recipe also run
+// through the real dispatcher on a headless app. A doc snippet that stops
+// matching the runner reds this pin instead of shipping as prose.
+
+/// The ```slscript fenced blocks of docs/SCRIPTING.md, in document order.
+fn scripting_doc_blocks() -> Vec<(usize, String)> {
+    let md = include_str!("../../../docs/SCRIPTING.md");
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut cur: Option<(usize, String)> = None;
+    for (i, line) in md.lines().enumerate() {
+        match cur.take() {
+            None => {
+                if line.trim_end() == "```slscript" {
+                    cur = Some((i + 1, String::new()));
+                }
+            }
+            Some((start, mut body)) => {
+                if line.trim_end() == "```" {
+                    out.push((start, body));
+                } else {
+                    body.push_str(line);
+                    body.push('\n');
+                    cur = Some((start, body));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn v427_scripting_doc_every_slscript_block_parses_and_plans() {
+    let blocks = scripting_doc_blocks();
+    assert!(blocks.len() >= 4, "quick start + 3 recipes are fenced: {}", blocks.len());
+    let tools = crate::mcp::tools::table();
+    for (line, text) in &blocks {
+        let script = parse(text).unwrap_or_else(|e| panic!("doc block at line {line} must parse: {e:?}"));
+        plan(&script, &tools, &no_vars(), Mode::Destructive)
+            .unwrap_or_else(|e| panic!("doc block at line {line} must plan: {e:?}"));
+    }
+}
+
+#[test]
+fn v427_scripting_doc_quick_start_and_batch_mute_run_through_dispatcher() {
+    let blocks = scripting_doc_blocks();
+    let mut app = headless_app("v427doc");
+    let (qs_line, qs) = &blocks[0];
+    let r = go(&mut app, qs, &no_vars(), Mode::Write);
+    assert_eq!(r.exit, ExitCode::Ok, "quick start (doc line {qs_line}) must run: {:?}", r.error);
+    let (mute_line, mute) = blocks
+        .iter()
+        .find(|(_, t)| t.contains("\"name\":\"batch-mute\""))
+        .expect("batch-mute recipe is in the doc");
+    let r = go(&mut app, mute, &no_vars(), Mode::Write);
+    assert_eq!(r.exit, ExitCode::Ok, "batch-mute recipe (doc line {mute_line}) must run: {:?}", r.error);
+    for t in 2..=5 {
+        let g = crate::mcp::testkit::structured(&mut app, "mixer.get", json!({ "track": t }));
+        assert_eq!(g["mute"], json!(true), "track {t} muted by the recipe");
+    }
+}
+
+#[test]
+fn v427_scripting_doc_is_linked_from_readme_and_agent_guide() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md");
+    let guide = std::fs::read_to_string(root.join("docs").join("AGENT-GUIDE.md")).expect("AGENT-GUIDE.md");
+    assert!(readme.contains("docs/SCRIPTING.md"), "README docs list links SCRIPTING.md");
+    assert!(guide.contains("SCRIPTING.md"), "AGENT-GUIDE docs map links SCRIPTING.md");
+}
