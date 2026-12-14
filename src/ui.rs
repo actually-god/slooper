@@ -8053,14 +8053,20 @@ impl App {
             // master slots stay slider-only — an honest v272 limit. The
             // requests are still DROPPED so a stale one cannot fire.
             if ed.loop_i != FX_MASTER {
+                // v500: the editor's `v` is the param's NATIVE value; the
+                // menu / Set-value dialog / bound curve speak the
+                // normalized automation domain — hand them the position.
+                let nrm = |ed: &crate::fxgui::FxEditor, k: usize, v: f32| {
+                    ed.desc.params.get(k).map_or(v, |pd| pd.norm(v))
+                };
                 ctx_req = ed
                     .ctx_menu
                     .take()
-                    .map(|(k, v, _)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), v));
+                    .map(|(k, v, _)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), nrm(ed, k, v)));
                 dbl_req = ed
                     .dbl_set
                     .take()
-                    .map(|(k, v)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), v));
+                    .map(|(k, v)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), nrm(ed, k, v)));
             } else {
                 ed.ctx_menu.take();
                 ed.dbl_set.take();
@@ -13529,6 +13535,25 @@ impl App {
         self.status = msg;
     }
 
+    /// v500: write one script-FX param in its NATIVE declared unit (row
+    /// table + live instance + persist flag). The shared tail of the
+    /// automation-domain apply (after `ParamDesc::denorm`) and the MCP
+    /// native-unit setter. False = not a script row / no such param.
+    fn apply_fx_script_native(&mut self, track: usize, r: usize, i: usize, v: f32) -> bool {
+        let Some(ChainRow::Script { params, .. }) = self.fx_rows[track].get_mut(r) else {
+            return false;
+        };
+        let Some(p) = params.get_mut(i) else {
+            return false;
+        };
+        *p = v;
+        if let Some(Some(inst)) = self.fx_live[track].get(r).cloned() {
+            inst.set_param(i, v);
+        }
+        self.fx_save_pending = true;
+        true
+    }
+
     /// v29 R7: apply a value in the TARGET's own domain (the units
     /// `target_range` describes) straight to the control — shared by the
     /// "Set value" dialog and by MIDI value bindings.
@@ -13612,20 +13637,21 @@ impl App {
                 let (Ok(r), Ok(i)) = (r.parse::<usize>(), i.parse::<usize>()) else {
                     return false;
                 };
-                let applied = if let Some(ChainRow::Script { params, stem, .. }) =
-                    self.fx_rows[track].get_mut(r)
-                {
-                    if let Some(p) = params.get_mut(i) {
-                        *p = v;
-                        if let Some(Some(inst)) = self.fx_live[track].get(r).cloned() {
-                            inst.set_param(i, v);
-                        }
-                        let _ = stem;
-                        self.fx_save_pending = true;
-                        true
-                    } else {
-                        false
-                    }
+                // v500: this seam speaks the AUTOMATION domain (normalized
+                // 0..=1 — value-bind knobs, the Set-value dialog); a script
+                // row stores its declared native units, so map through the
+                // declared range. `mcp05_fx_set_param` (MCP, native units)
+                // calls `apply_fx_script_native` directly instead.
+                let v = match self.fx_rows[track].get(r) {
+                    Some(ChainRow::Script { stem, .. }) => self
+                        .fx_registry
+                        .desc(stem)
+                        .and_then(|d| d.params.get(i))
+                        .map_or(v, |pd| pd.denorm(v)),
+                    _ => v,
+                };
+                let applied = if self.apply_fx_script_native(track, r, i, v) {
+                    true
                 } else if let Some(ChainRow::Vst {
                     entry: Some(e),
                     params,
@@ -21860,7 +21886,19 @@ impl App {
     }
     /// The GUI's own value-apply seam (rows + live instance + persist),
     /// addressed exactly like a value-bind target.
+    ///
+    /// v500: MCP `plugin.param.set` speaks each param's NATIVE declared
+    /// unit (validate_value range-checks it), so a script row writes
+    /// through `apply_fx_script_native` — NOT the normalized automation
+    /// domain `apply_target_value` carries. Hosted rows keep the
+    /// (normalized) target seam.
     pub(crate) fn mcp05_fx_set_param(&mut self, t: usize, r: usize, k: usize, v: f32) -> bool {
+        let t = t.min(self.n_tracks - 1);
+        if self.apply_fx_script_native(t, r, k, v) {
+            let name = format!("effect row {r} param {k}");
+            self.status = format!("set {name} = {v:.3}");
+            return true;
+        }
         self.apply_target_value(t, &format!("fx:{r}:{k}"), v)
     }
     pub(crate) fn mcp05_synth_set_param(&mut self, t: usize, k: usize, v: f32) -> bool {
@@ -123002,3 +123040,8 @@ mod tests {
 #[cfg(test)]
 #[path = "mcp/script/tests.rs"]
 mod v405_script_pins;
+
+// v500: script-FX automation / value-bind native-range pins (private App fields).
+#[cfg(test)]
+#[path = "ui/v500_fx_native_range_tests.rs"]
+mod v500_fx_native_range_pins;
