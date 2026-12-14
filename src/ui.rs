@@ -66003,6 +66003,66 @@ mod tests {
         );
     }
 
+    // ---- v439 (card t_7474aac2): count-in arm seam -------------------------
+    // NULL_AUDIO never runs the RT, so the lead-in itself is pinned in
+    // audio::v439_tests; here the GUI half: the arm publishes the request, an
+    // already-rolling transport never counts in, and MIDI capture holds while
+    // the lead-in plays.
+    #[test]
+    fn v439_arm_requests_count_in_and_midi_capture_waits_for_the_downbeat() {
+        let mut app = headless_app("v439arm");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let src = RecSrc { audio: true, preview: false, midi: false, auto: false };
+        app.rec_src[0] = src;
+        // 0 = today: nothing requested.
+        assert_eq!(app.count_in_bars, 0, "default off");
+        app.toggle_record_all(0);
+        assert!(app.backend.engine.transport_on(), "recording starts playback");
+        assert_eq!(app.backend.engine.count_in_request(), 0, "off = no request");
+        app.backend.engine.set_transport(false);
+        // 2 bars: the arm publishes the request BEFORE the transport opens.
+        app.backend.engine.set_rec_loop(0, false);
+        app.count_in_bars = 2;
+        app.start_transport_now();
+        assert_eq!(app.backend.engine.count_in_request(), 2, "arm requests the lead-in");
+        assert!(app.backend.engine.counting_in(), "request counts as counting in");
+        // An armed MIDI recorder drops messages while counting in...
+        app.midi_rec[1].armed = true;
+        app.capture_midi_msg(&MidiMsg::NoteOn { channel: 0, note: 60, velocity: 100 });
+        assert!(app.midi_rec[1].evs.is_empty(), "no MIDI lands in the lead-in");
+        // ...and records again once the RT finished the lead-in.
+        app.backend.engine.request_count_in(0);
+        app.capture_midi_msg(&MidiMsg::NoteOn { channel: 0, note: 60, velocity: 100 });
+        assert_eq!(app.midi_rec[1].evs.len(), 1, "capture resumes after the downbeat");
+        // Stop clears a never-consumed request.
+        app.backend.engine.request_count_in(4);
+        app.backend.engine.set_transport(false);
+        assert_eq!(app.backend.engine.count_in_request(), 0, "stop drops a stale request");
+    }
+
+    #[test]
+    fn v439_arming_a_rolling_transport_never_requests_a_count_in() {
+        let mut app = headless_app("v439roll");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        app.count_in_bars = 4;
+        app.backend.engine.set_transport(true);
+        app.start_transport_now();
+        assert_eq!(app.backend.engine.count_in_request(), 0, "already rolling: no lead-in");
+    }
+
+    #[test]
+    fn v439_count_in_persists_in_the_config_snapshot() {
+        let mut app = headless_app("v439cfg");
+        app.count_in_bars = 4;
+        assert_eq!(app.config_snapshot().count_in_bars, 4);
+        app.count_in_bars = 3; // never offered: snapshot sanitizes to off
+        assert_eq!(app.config_snapshot().count_in_bars, 0);
+    }
+
     /// v411: the ONE global LOOP REC toggle (top bar, beside METRO). The
     /// click drives the real button; REC on every armed audio track then
     /// feeds `set_rec_loop(i, true)` without any per-track tick; a MIDI-only
