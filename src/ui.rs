@@ -1980,30 +1980,10 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
     if track_color_submenu(ui, app, t) {
         ui.close();
     }
-    // v215 (card t_0a148554): solo audition, reachable from every track
-    // header entry point (same command as the strip / mix-page buttons).
-    let sol = app.backend.engine.track_solo(t);
-    if ui
-        .button(if sol { "Unsolo" } else { "Solo" })
-        .on_hover_text(
-            "Toggle this track's solo \u{b7} while ANY track is soloed only \
-             the soloed tracks reach the mix (their union; mute wins over \
-             solo; sidechain keys, recordings and stem exports are never \
-             gated)",
-        )
-        .clicked()
-    {
-        // v215: direct atomic set (vol/gain/pan family — the
-            // engine is the source of truth; headless pins can
-            // observe it, the NULL backend never drains the queue).
-            app.backend.engine.set_track_solo(t, !sol);
-        app.status = format!(
-            "track {}: {}",
-            t + 1,
-            if sol { "unsoloed" } else { "soloed" }
-        );
-        ui.close();
-    }
+    // v446 (card t_30171040, UI sweep): the per-track Solo/Unsolo item is
+    // RETIRED — the strip + column `solo` buttons ride the identical
+    // `set_track_solo` call and echo, so it was a same-seam twin. *Unsolo
+    // all* is NOT a twin (no button clears every solo at once) and stays.
     if app.backend.engine.solo_active()
         && ui
             .button("Unsolo all")
@@ -103771,14 +103751,18 @@ mod tests {
         assert!(!app.backend.engine.track_solo(0), "flip-back lands");
     }
 
-    /// AC5 mirror: the track-head RMB menu carries the same law — Solo
-    /// toggles + echoes (direct atomic set: the head menu is observable
-    /// headless), and *Unsolo all* only paints while the filter is
-    /// engaged, then clears every track. Fresh anchor per popup (v50 (e)
-    /// re-arm law: each head opens the menu at most once per app).
+    /// v446 (card t_30171040, UI sweep; RETARGETS v215's head-menu pin):
+    /// the track-head RMB menu's per-track Solo/Unsolo item was a
+    /// same-seam twin of the strip + column `solo` buttons (identical
+    /// `set_track_solo` call + echo) and is RETIRED. Pins: (1) the menu
+    /// no longer paints a per-track Solo item (source needle concat-split
+    /// so this pin cannot match itself); (2) the twin that survives — the
+    /// column `solo` button — still flips + echoes; (3) *Unsolo all* (NOT a
+    /// twin: no button clears every solo at once) stays hidden while the
+    /// filter is off, paints while solo_active, and clears every track.
     #[test]
-    fn v215_solo_head_menu_paints() {
-        let mut app = headless_app("v215hmenu");
+    fn v446_head_menu_solo_item_retired_unsolo_all_stays() {
+        let mut app = headless_app("v446hmenu");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         app.show_master = false;
@@ -103788,8 +103772,6 @@ mod tests {
             &ctx,
             vec![
                 key_ev(egui::Key::F9, egui::Modifiers::NONE),
-                // release: without it egui reclassifies the next press
-                // as auto-repeat (v68 idiom).
                 egui::Event::Key {
                     key: egui::Key::F9,
                     physical_key: None,
@@ -103800,29 +103782,43 @@ mod tests {
             ],
         );
         frame(&mut app, &ctx, vec![]);
-        // Phase 1: fresh app = no solos -> the toggle paints as "Solo"
-        // and the bulk entry is correctly ABSENT (filter off).
+        // (1) filter off: the menu paints neither Solo nor Unsolo all.
         let h = app.mix_geom.head[1];
         assert!(h.height() > 0.0, "column 2 visible");
         rmb(&mut app, &ctx, h.center());
         assert!(
+            galley_at_last(&mut app, &ctx, "REC group (selection)").is_some(),
+            "the head menu itself opened (control)"
+        );
+        assert!(
+            galley_at_last(&mut app, &ctx, "Solo").is_none(),
+            "the per-track Solo menu item is retired (strip/column buttons own it)"
+        );
+        assert!(
             galley_at_last(&mut app, &ctx, "Unsolo all").is_none(),
             "*Unsolo all* hides while the filter is off"
         );
-        let sol = galley_at_last(&mut app, &ctx, "Solo")
-            .expect("head menu carries the Solo toggle");
-        click_pt(&mut app, &ctx, sol.center());
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let menu = v86_fn_region(prod, "fn track_head_menu(");
+        let twin = concat!(".button(if sol { \"Un", "solo\" } else { \"Solo\" })");
+        assert!(!menu.contains(twin), "track_head_menu carries no per-track solo item");
+        assert!(menu.contains(concat!("\"Unsolo", " all\"")), "Unsolo all survives");
+        // (2) the surviving twin: the column solo button still works.
+        let dr = app.dock_rects[3];
+        let mut cols = galley_centers(&mut app, &ctx, "solo", true);
+        cols.retain(|p| p.x >= dr[0] && p.x <= dr[0] + dr[2]);
+        assert!(!cols.is_empty(), "mix columns paint solo cells");
+        cols.sort_by(|p, q| p.x.total_cmp(&q.x));
+        app.status = String::new();
+        click_pt(&mut app, &ctx, cols[1]);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(app.backend.engine.track_solo(1), "menu Solo engages");
-        assert_eq!(app.status, "track 2: soloed", "menu echo parity");
-        // Phase 2: a SECOND solo (engine-direct is fine — only the menu
-        // clicks need anchors), then open track 1's head: track 1 is NOT
-        // soloed so its toggle again paints "Solo", and *Unsolo all*
-        // paints now that solo_active; clicking it clears every flag.
+        assert!(app.backend.engine.track_solo(1), "column solo engages track 2");
+        assert_eq!(app.status, "track 2: soloed", "twin echo");
+        // (3) a second solo, then Unsolo all from track 1's head menu.
         app.backend.engine.set_track_solo(0, true);
-        app.status = String::new();
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
