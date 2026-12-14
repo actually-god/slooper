@@ -353,8 +353,10 @@ pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
     for (j, &(il, ol)) in segs.iter().enumerate() {
         let (il, ol) = (il as usize, ol as usize);
         let last = j + 1 == segs.len();
-        let xf = if last { 0 } else { XF.min(ol / 2).min(il / 2) };
         let ident = il == 0 || il.abs_diff(ol) <= 1;
+        let next_ident = segs.get(j + 1).is_none_or(|n| n.0.abs_diff(n.1) <= 1);
+        // Two verbatim neighbours are already continuous: no seam at all.
+        let xf = if last || (ident && next_ident) { 0 } else { XF.min(ol / 2).min(il / 2) };
         let factor = ol as f64 / il.max(1) as f64;
         let ext_src = if ident { xf } else { (xf as f64 / factor).ceil() as usize };
         let a = ai.min(src.len());
@@ -373,8 +375,23 @@ pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
             padded.resize(zp, 0.0);
             padded.extend_from_slice(piece);
             padded.resize(zp + piece.len() + zq, 0.0);
-            let y = wsola(&padded, factor);
-            (y, ((zp + pre) as f64 * factor).round() as usize)
+            // WSOLA lands SHORT on strongly periodic material (the analysis
+            // cursor outruns the target hop). A short render would leave a
+            // silent tail, so re-run with the factor corrected by the
+            // measured shortfall (<= 3 passes; the bake is off-RT).
+            let need = ol + xf + (zp + pre) * 3 / 2 + 8;
+            let mut f_try = factor;
+            let mut y = wsola(&padded, f_try);
+            for _ in 0..3 {
+                let eff = y.len() as f64 / padded.len() as f64;
+                if y.len() as f64 >= need as f64 * 0.999 || eff <= 0.0 {
+                    break;
+                }
+                f_try *= need as f64 / y.len() as f64;
+                y = wsola(&padded, f_try);
+            }
+            let eff = y.len() as f64 / padded.len() as f64;
+            (y, ((zp + pre) as f64 * eff).round() as usize)
         };
         let mut start = pre_out;
         let head = prev_tail.len();
@@ -683,6 +700,9 @@ mod tests {
         let pk = y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(pk < 1.05, "no amplitude pile-up at the seam: {pk}");
         // pitch kept in the stretched half (zero crossings per second).
+        for (a, b) in [(50_000usize, 60_000usize), (60_000, 80_000), (80_000, 100_000), (100_000, 108_000), (108_000, 112_000)] {
+            eprintln!("DIAG {a}..{b}: zc {} peak {}", zc_freq(&y[a..b], 48_000), y[a..b].iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        }
         let f = zc_freq(&y[60_000..110_000], 48_000);
         assert!((f - 440.0).abs() < 0.08 * 440.0, "pitch {f}");
         // compress too (3/4): exact length.
