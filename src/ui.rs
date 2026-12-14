@@ -24940,8 +24940,11 @@ impl App {
             .collect();
         Project {
             format: project::FORMAT.into(),
-            version: project::VERSION,
+            version: project::BASE_VERSION,
             name,
+            // v407: no App-side tempo map yet (tm-model-b); a one-section
+            // save is the unchanged v3 shape.
+            tempo: None,
             // v34 R8: every picker's last folder travels with the file.
             dirs: {
                 let mut d: Vec<(String, String)> = self
