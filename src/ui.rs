@@ -112171,11 +112171,11 @@ mod tests {
         assert_eq!(curves, 0, "no fake wires");
     }
 
-    /// v436 (card t_01ef5755): the Routing Graph draws the non-slooper
+    /// v437 (card t_01ef5755): the Routing Graph draws the non-slooper
     /// device/client nodes (USB interface + system sink) with their ports,
     /// the instance columns unchanged, and the empty state keeps its copy.
     #[test]
-    fn v436_route_all_ui_devices_drawn_as_labelled_nodes() {
+    fn v437_route_all_ui_devices_drawn_as_labelled_nodes() {
         use super::igraph_view::tests::mock_snapshot;
         use crate::igraph::{NodePort, PortKind};
         let np = |s: &str, out: bool| NodePort { short: s.into(), is_output: out, kind: PortKind::Audio, physical: true };
@@ -112205,10 +112205,10 @@ mod tests {
         assert!(v301_galleys(&sh, "No other slooper").is_empty());
     }
 
-    /// v436: devices present but no sibling -> the honest empty copy AND the
+    /// v437: devices present but no sibling -> the honest empty copy AND the
     /// device nodes (the empty state is kept, not replaced).
     #[test]
-    fn v436_route_all_ui_empty_state_kept_with_devices() {
+    fn v437_route_all_ui_empty_state_kept_with_devices() {
         use crate::igraph::{GraphNode, GraphSnapshot, NodeKind, NodePort, PortKind};
         let (mut app, ctx) = v301_app("v436-empty");
         let me = GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None, ports: Vec::new() };
