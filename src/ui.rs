@@ -13644,8 +13644,14 @@ impl App {
                     self.status = "set value: this track has no instrument".into();
                     return false;
                 };
+                // v507: this seam speaks the AUTOMATION domain (normalized
+                // 0..=1); a script synth stores declared native units, so
+                // map through its declared range. `mcp05_synth_set_param`
+                // (MCP, native units) calls `apply_synth_script_native`.
                 match h.as_ref() {
-                    SynthHandle::Script(i) => i.set_param(k, v),
+                    SynthHandle::Script(i) => {
+                        let _ = i.set_param_norm(k, v);
+                    }
                     SynthHandle::Vst(e) => e.set_param(k, v),
                 }
                 self.track_synth_params[track] = match h.as_ref() {
@@ -21962,6 +21968,20 @@ impl App {
         self.apply_target_value(t, &format!("fx:{r}:{k}"), v)
     }
     pub(crate) fn mcp05_synth_set_param(&mut self, t: usize, k: usize, v: f32) -> bool {
+        // v507: MCP speaks NATIVE units for script synths (own seam);
+        // hosted synths keep the (normalized) target seam.
+        let t = t.min(self.n_tracks - 1);
+        if let Some(Some(h)) = self.track_synth_inst.get(t).cloned() {
+            if let SynthHandle::Script(i) = h.as_ref() {
+                if k >= i.values().len() {
+                    return false;
+                }
+                i.set_param(k, v);
+                self.track_synth_params[t] = i.values();
+                self.save_config();
+                return true;
+            }
+        }
         self.apply_target_value(t, &format!("synth:{k}"), v)
     }
     /// Apply preset pairs to a live chain slot through the fxgui loader's
@@ -23623,10 +23643,12 @@ impl App {
             let mut resp = ui.add(sl);
             // v20 R3: right-click = automation asset for this
             // slider (owner = this track); double-click = Set value.
-            bind_value_controls(&mut resp, self, Some(t), &format!("synth:{k}"), nv);
+            // v507: the slider edits NATIVE units; the value menu / Set-value
+            // dialog / automation capture speak the normalized 0..=1 domain.
+            bind_value_controls(&mut resp, self, Some(t), &format!("synth:{k}"), pd.norm(nv));
             if p_changed(&resp, before, &mut nv) {
                 inst.set_param(k, nv);
-                self.note_auto(t, &format!("synth:{k}"), nv);
+                self.note_auto(t, &format!("synth:{k}"), pd.norm(nv));
                 dirty = true;
             }
         }
@@ -30922,11 +30944,20 @@ fn target_preview_frac(app: &App, track: usize, id: &str) -> f32 {
             // synth:/fx: rows — read the live value when reachable.
             if let Some(rest) = id.strip_prefix("synth:") {
                 let k: usize = rest.parse().unwrap_or(0);
-                return app
-                    .track_synth_params
+                // v507: script synth params are stored native; the faux
+                // strip wants the normalized position.
+                let raw = app.track_synth_params.get(track).and_then(|p| p.get(k).copied());
+                let pd = app
+                    .track_synth
                     .get(track)
-                    .and_then(|p| p.get(k).copied())
-                    .unwrap_or(0.5);
+                    .and_then(|s| s.as_deref())
+                    .and_then(|s| app.synth_registry.desc(s))
+                    .and_then(|d| d.params.get(k));
+                return match (raw, pd) {
+                    (Some(v), Some(pd)) => pd.norm(v),
+                    (Some(v), None) => v,
+                    _ => 0.5,
+                };
             }
             if let Some(rest) = id.strip_prefix("fx:") {
                 let mut it = rest.split(':');
@@ -124187,3 +124218,8 @@ mod v405_script_pins;
 #[cfg(test)]
 #[path = "ui/v500_fx_native_range_tests.rs"]
 mod v500_fx_native_range_pins;
+
+// v507: script-synth automation / value-bind native-range pins (private App fields).
+#[cfg(test)]
+#[path = "ui/v507_synth_native_range_tests.rs"]
+mod v507_synth_native_range_pins;
