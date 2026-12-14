@@ -579,10 +579,28 @@ data, bounded (≤ 512 edges, truncated-with-diagnostic above that).
 
 `skins.fader|knob|toggle|led` each accept
 `{ "chrome": { "fill" | "src" | "stroke" | "stroke_width" | "radius", "fit" },
-"indicator": "cap" | "pointer", "hide_base_indicator": bool }`.
+"indicator": "cap" | "pointer", "hide_base_indicator": bool,
+"paint": [ …primitives… ], "replace": bool }`.
 A skin re-paints ONLY: the base widget keeps hit-testing, ranges, hover
 text, keyboard/MIDI-learn behavior and cursor. `hide_base_indicator`
 requires an indicator AND a chrome (a rejection otherwise — never a hole).
+
+**`paint` + `replace` (v392).** `paint` is a list of the SAME primitives an
+overlay element takes (`rect circle line arc bezier polyline text image`),
+evaluated against the seam names below plus `$rect.x/.y/.w/.h`, **at most 12
+per skin kind** (`SKIN_PRIM_CAP`; a 13th drops that skin with a stated
+warning, the rest of the block lives). They paint after the chrome and
+before the indicator. `"replace": true` stops the BASE widget painting at
+all: the seam runs the slider/button inside a scoped `Visuals` override
+(widget fills + strokes transparent, no trailing fill, no handle growth), so
+the skin's own chrome / `paint` / indicator IS the control — not a cover over
+it. Sense, hit-test, ranges, hover text, keyboard/MIDI-learn and the status
+echo are untouched; a skin without `replace` (or no skin) runs the widget
+with no scope at all — byte-identical to before. `replace` needs something
+to draw (a chrome, a `paint` list or an indicator), else the skin is
+rejected. Bound sites: the fader slider sites (strip/column/master), the
+strip + column mute/solo buttons, the REC lamp; the knob row joins with the
+FX param-row seam (S5).
 
 Seam homes (v338 completes the design § 11.4 list): **fader** = the
 mix-page vol/gain/pan faders + the dock-strip vol/gain/pan sliders + the

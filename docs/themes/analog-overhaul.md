@@ -316,6 +316,8 @@ contract). Every slice: `cargo test design_audit` before pixel changes, both-OS 
   0.36's slider reads visuals the override misses, the census pin goes red; do NOT widen the
   scope — fall back to `hide_base_indicator`-style cover for that kind and record it.
 
+- **SHIPPED v392 (2026-12-13):** `skins.<kind>.paint` (overlay grammar through the one `paint_prim`; `SKIN_PRIM_CAP` = 12, a `GEOM_BASE` row) + `"replace": true` → `App::skin_scope` (a scoped `Style` swap — widget fills/strokes/selection transparent, no trailing fill, no handle growth — only when the active skin for that kind replaces; otherwise the closure runs directly, no clone). Wrapped sites: fader sliders (strip/column vol-gain-pan, master), strip + column mute/solo, REC lamp. egui 0.36's `Slider` honours the override (rail = `widgets.inactive.bg_fill`, handle = `interact().bg_fill/fg_stroke/expansion`; trailing fill = the visuals flag), so no `hide_base_indicator` fallback was needed. The replaced widget still EMITS its rail/handle shapes, fully transparent (zero visible pixels) — the census pin counts visible shapes. Pins `v392_skin_replace_suppresses_base_paint`, `v392_skin_replace_keeps_hit_test`, `v392_skin_prim_cap_and_budget`, `v392_skin_scope_noop_without_skin`, `v392_skin_paint_replace_schema`. The `knob` kind's scope site lands with S5 (the shared `fxgui::param_row`).
+
 ### S4 — bundled analog rebuilt on replacing skins *(MUST)*
 - **Change (theme-file only + retargeted pins):** `themes/analog.theme.jsonc` fader/pan/toggle/led
   skins gain `replace: true` + `paint[]`: groove, **dB scale with unity notch** (`$unity`), −∞/+6
