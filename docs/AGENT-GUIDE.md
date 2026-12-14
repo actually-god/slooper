@@ -579,9 +579,11 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
 
 - Commands/events: `Cmd::` / `Evt::` in `src/audio/mod.rs` (take placement
   lands in the manager thread's `Evt::Take` handler)
-- Take sources (v42): the mixer's `a/p/l/m/x` ticks live in `RecSrc`
-  (`src/ui.rs`, persisted as `rec_src` + parallel `rec_prev`/`rec_loop`
-  bool vecs in config). Engine-side: `set_rec_preview`/`set_rec_loop`
+- Take sources (v42): the mixer's `a/p/m/x` ticks live in `RecSrc`
+  (`src/ui.rs`, persisted as `rec_src` + parallel `rec_prev` bool vec in
+  config; v423 retired the per-track "l" chip — loop record is the ONE
+  top-bar toggle `rec_loop_all`, and `Config::migrate_legacy_rec_loop`
+  folds an old `rec_loop[t]=true` into it). Engine-side: `set_rec_preview`/`set_rec_loop`
   arm flags snapshotted by `start_rec` (`rec_is_preview`/`rec_is_loop`
   read the live snapshot; `*_armed` the arm flags). A PREVIEW take
   captures the post-FX track bus (tap in the RT mix, transport-gated);
