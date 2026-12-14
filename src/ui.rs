@@ -2944,6 +2944,10 @@ pub struct App {
     metro_num: String,
     /// Index into [`SUBDIVISIONS`] (click subdivision).
     metro_sub: usize,
+    /// v422 (docs/TEMPO-MAP-DESIGN.md D7): project default tempo-follow mode
+    /// new clips will inherit (the visible toggle). Persisted in
+    /// `Project.tempo.follow_default`; model only until the engine/UI cards.
+    follow_default: crate::tempo::Follow,
     /// v182 (TS-026): the last COMMITTED grid (bpm/num) the top-bar commit
     /// echo reported — the echo fires only on real change, so clicking into
     /// a box and back out never spams the strip.
@@ -4228,6 +4232,7 @@ impl App {
             drag_loop_handle: None,
             loop_rec_all: cfg.rec_loop_all,
             metro_on: false,
+            follow_default: crate::tempo::Follow::default(),
             metro_bpm: cfg.metro_bpm.to_string(),
             metro_num: cfg.metro_num.clamp(1, 16).to_string(),
             metro_sub: SUBDIVISIONS
@@ -9616,6 +9621,7 @@ impl App {
                     fade_in: it.fade_in,
                     fade_out: it.fade_out,
                     color: it.color,
+                    follow: crate::tempo::Follow::Time,
                 },
                 span,
                 &arr_alen(&self.assets, self.sample_rate),
@@ -24958,6 +24964,7 @@ impl App {
                                 fade_in: c.fade_in,
                                 fade_out: c.fade_out,
                                 color: c.color,
+                                follow: c.follow,
                             })
                             .collect()
                     })
@@ -24969,8 +24976,9 @@ impl App {
             version: project::BASE_VERSION,
             name,
             // v407: no App-side tempo map yet (tm-model-b); a one-section
-            // save is the unchanged v3 shape.
-            tempo: None,
+            // save is the unchanged v3 shape. v422: the project default
+            // follow mode rides in the same object (None while `Time`).
+            tempo: Project::pack_tempo(Vec::new(), self.follow_default),
             // v34 R8: every picker's last folder travels with the file.
             dirs: {
                 let mut d: Vec<(String, String)> = self
@@ -25382,6 +25390,7 @@ impl App {
                             fade_in: c.fade_in,
                             fade_out: c.fade_out,
                             color: c.color,
+                            follow: c.follow,
                         },
                     );
                 }
@@ -25613,6 +25622,7 @@ impl App {
             self.finish_load(pr, skipped_binds, missing);
             return;
         }
+        self.follow_default = pr.follow_default();
         self.metro_bpm = pr.metro.bpm.to_string();
         self.metro_num = pr.metro.num.to_string();
         self.metro_sub = SUBDIVISIONS
@@ -48894,6 +48904,7 @@ mod tests {
             fade_in: 0,
             fade_out: 0,
             color: None,
+            follow: crate::tempo::Follow::Time,
         };
         app.arr.insert(0, 0, mk(0, 192_000));
         app.arr.insert(1, 0, mk(0, 48_000));
@@ -49407,6 +49418,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         app.sel_clips = vec![(0, 0, 0), (2, 0, 0)];
@@ -50505,6 +50517,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
             app.assets[k1].samples(),
             &arr_alen(&app.assets, app.sample_rate),
@@ -53305,6 +53318,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         app.arr.insert(
@@ -53320,6 +53334,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         app.arr.insert(
@@ -53335,6 +53350,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         frame(&mut app, &ctx, vec![]);
@@ -64637,6 +64653,35 @@ mod tests {
         assert_eq!(app.value_binds.len(), 1, "phantoms never bind");
     }
 
+    /// v422 (card t_fca05c83): the App's project-default follow mode and a
+    /// clip's own mode travel through build_project -> file -> apply_load
+    /// (accessor for the engine/UI cards); new apps default to `Time`.
+    #[test]
+    fn v422_app_follow_model_round_trips_through_project() {
+        use crate::tempo::Follow;
+        let mut app = headless_app("v422follow");
+        assert_eq!(app.follow_default, Follow::Time, "default = today's behavior");
+        assert!(app.build_project("v422".into()).tempo.is_none());
+        app.follow_default = Follow::Rhythm;
+        app.arr.tracks[0].lanes[0].clips.push(Clip {
+            follow: Follow::Rhythm,
+            ..Clip::new(0, 480)
+        });
+        app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 9600));
+        let pr = app.build_project("v422".into());
+        assert_eq!(pr.follow_default(), Follow::Rhythm);
+        assert_eq!(pr.file_version(), project::VERSION);
+        let json = serde_json::to_string(&pr).unwrap();
+        let pr2: Project = serde_json::from_str(&json).unwrap();
+        let mut app2 = headless_app("v422follow2");
+        assert_eq!(app2.follow_default, Follow::Time);
+        app2.apply_load(Path::new("."), &pr2, &LoadSel::all());
+        assert_eq!(app2.follow_default, Follow::Rhythm, "project default restored");
+        let cl = &app2.arr.tracks[0].lanes[0].clips;
+        assert_eq!(cl.iter().find(|c| c.pos == 480).unwrap().follow, Follow::Rhythm);
+        assert_eq!(cl.iter().find(|c| c.pos == 9600).unwrap().follow, Follow::Time);
+    }
+
     /// v42: merge rules — audio+audio mixes into a NEW asset (originals
     /// kept), automation never merges, kinds must match.
     #[test]
@@ -70792,6 +70837,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -70869,6 +70915,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -70932,6 +70979,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -75916,6 +75964,7 @@ mod tests {
                 fade_in: 0,
                 fade_out: 0,
                 color: None,
+                follow: crate::tempo::Follow::Time,
             },
         );
         let ctx = egui::Context::default();
@@ -105075,6 +105124,7 @@ mod tests {
             fade_in: 0,
             fade_out: 0,
             color: None,
+            follow: crate::tempo::Follow::Time,
         };
         app.arr.insert(0, 0, mk(0));
         app.arr.insert(0, 0, mk(alen));
