@@ -2834,6 +2834,9 @@ pub struct App {
     mpe_on: bool,
     /// v439: count-in bars (0/1/2/4) played before a recording starts.
     count_in_bars: u32,
+    /// v444 (card t_d5e05f6c): the bars the top-bar COUNT-IN toggle restores when
+    /// it is switched back on (session-only; the persisted value is `count_in_bars`).
+    count_in_last: u32,
     /// v107/MCP: mirrors of the `Config::mcp_*` trio (Settings ▸
     /// AUTOMATION). The server itself starts/stops hot from the frame
     /// loop (`mcp_frame`) — a restart is never needed for any of them.
@@ -4228,6 +4231,10 @@ impl App {
             light_theme: cfg.theme.trim().eq_ignore_ascii_case("light"),
             mpe_on: cfg.mpe,
             count_in_bars: crate::config::sanitize_count_in(cfg.count_in_bars),
+            count_in_last: match crate::config::sanitize_count_in(cfg.count_in_bars) {
+                0 => 2,
+                n => n,
+            },
             mcp_enabled: cfg.mcp_enabled,
             mcp_port: cfg.mcp_port,
             mcp_port_edit: cfg.mcp_port.to_string(),
@@ -10023,6 +10030,23 @@ impl App {
             }
         } else {
             "loop record: off \u{b7} armed tracks record one continuous take".into()
+        };
+        self.save_config();
+    }
+
+    /// v444 (card t_d5e05f6c): the ONE count-in setter (top-bar toggle, bars
+    /// picker and the More... popup all land here). `bars` in {0,1,2,4}; the
+    /// echo names the state, the value persists, the arm seam reads it.
+    fn set_count_in(&mut self, bars: u32) {
+        let bars = crate::config::sanitize_count_in(bars);
+        self.count_in_bars = bars;
+        if bars > 0 {
+            self.count_in_last = bars;
+        }
+        self.status = match bars {
+            0 => "count-in: off".into(),
+            1 => "count-in: 1 bar \u{b7} REC plays one bar of clicks first".into(),
+            n => format!("count-in: {n} bars \u{b7} REC plays {n} bars of clicks first"),
         };
         self.save_config();
     }
@@ -29159,9 +29183,9 @@ const TOPBAR_TITLE_W: f32 = 140.0;
 const TOPBAR_TITLE_H: f32 = 25.75;
 const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
-const TOPBAR_FOLD_AVAIL: f32 = 1138.0;
+const TOPBAR_FOLD_AVAIL: f32 = 1168.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
-const TOPBAR_TAIL_FULL: f32 = 972.0;
+const TOPBAR_TAIL_FULL: f32 = 1072.0;
 const TOPBAR_TAIL_FOLD: f32 = 600.0;
 const TOPBAR_TAIL_COMPACT: f32 = 346.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
@@ -29450,6 +29474,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // controls, so the fold/compact tail budgets stay frozen).
                 if !fold {
                     loop_rec_button(ui, app);
+                    count_in_button(ui, app, false);
                 }
                 if !fold {
                     grid_boxes(ui, app);
@@ -29689,7 +29714,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // survive focus (v47 trap).
                     if fold {
                         let mresp = ui.button("More\u{2026}").on_hover_text(format!(
-                            "folded controls: grid tempo / beats / REC group / LOOP REC{} \
+                            "folded controls: grid tempo / beats / REC group / LOOP REC / COUNT-IN{} \
                              \u{b7} widen the window to show them inline",
                             if compact {
                                 ", Export / master out / drum machine"
@@ -29711,6 +29736,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 rec_group_button(ui, app);
                                 ui.label(RichText::new(pos_label(app)).monospace());
                                 loop_rec_button(ui, app);
+                                ui.horizontal(|ui| count_in_button(ui, app, true));
                                 grid_boxes(ui, app);
                             });
                     }
@@ -29727,6 +29753,65 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 });
             });
         });
+}
+
+/// v444 (card t_d5e05f6c): the top-bar COUNT-IN control, right beside METRO /
+/// LOOP REC (same selectable-button family, law 6/7: no new chrome). A lit
+/// toggle (restores the last bars) + a small bars picker. Full tier: the
+/// picker is a popup; inside the More... popup (`nested`) it is a segmented
+/// 1/2/4 row - a nested popup would close its CloseOnClickOutside parent.
+fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
+    let on = app.count_in_bars > 0;
+    let tog = ui
+        .add_sized(
+            [58.0, 20.0],
+            egui::Button::selectable(on, RichText::new("COUNT-IN").strong().small()),
+        )
+        .on_hover_text(
+            "Count-in: when on, REC on a stopped transport first plays the chosen \
+             number of bars of clicks (even with METRO off), then the take starts \
+             exactly on the downbeat.",
+        );
+    if tog.clicked() {
+        let to = if on { 0 } else { app.count_in_last };
+        app.set_count_in(to);
+    }
+    let shown = if on { app.count_in_bars } else { app.count_in_last };
+    let bar_s = |n: u32| if n == 1 { "1 bar".to_string() } else { format!("{n} bars") };
+    if nested {
+        for n in crate::config::COUNT_IN_CHOICES.into_iter().filter(|n| *n > 0) {
+            if ui
+                .add_sized(
+                    [22.0, 20.0],
+                    egui::Button::selectable(on && app.count_in_bars == n, n.to_string()),
+                )
+                .on_hover_text(format!("Count-in length: {}", bar_s(n)))
+                .clicked()
+            {
+                app.set_count_in(n);
+            }
+        }
+        return;
+    }
+    let pick = ui
+        .add_sized(
+            [24.0, 20.0],
+            egui::Button::new(RichText::new(shown.to_string()).small()),
+        )
+        .on_hover_text(format!(
+            "Count-in length: {} \u{b7} click to pick 1 / 2 / 4 bars",
+            bar_s(shown)
+        ));
+    egui::Popup::menu(&pick).show(|ui| {
+        for n in crate::config::COUNT_IN_CHOICES.into_iter().filter(|n| *n > 0) {
+            if ui
+                .selectable_label(on && app.count_in_bars == n, bar_s(n))
+                .clicked()
+            {
+                app.set_count_in(n);
+            }
+        }
+    });
 }
 
 /// v411: the global LOOP REC toggle (top bar). One button, one setter
@@ -66037,6 +66122,90 @@ mod tests {
             !app.backend.engine.rec_loop_armed(0),
             "off: one continuous take"
         );
+    }
+
+    // ---- v444 (card t_d5e05f6c): top-bar COUNT-IN toggle + bars picker ----
+
+    /// Real clicks: COUNT-IN lights + echoes + persists, the picker popup
+    /// chooses 1/2/4 bars (echo names the count), the arm seam then requests
+    /// that many bars, and a second toggle click turns it off.
+    #[test]
+    fn v444_count_in_toggle_and_picker_drive_the_arm_seam() {
+        let mut app = headless_app("v444ci");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.count_in_bars, 0, "default off");
+        let p = label_center(&mut app, &ctx, "COUNT-IN").expect("COUNT-IN painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.count_in_bars, 2, "toggle on restores the 2-bar default");
+        assert!(app.status.contains("count-in: 2 bars"), "echo: {:?}", app.status);
+        assert_eq!(app.config_snapshot().count_in_bars, 2, "persisted");
+        // The picker (a small button showing the bars) opens a popup.
+        let pk = label_center(&mut app, &ctx, "2").expect("bars picker painted");
+        click_pt(&mut app, &ctx, pk);
+        let four = label_center(&mut app, &ctx, "4 bars").expect("picker popup lists 4 bars");
+        click_pt(&mut app, &ctx, four);
+        assert_eq!(app.count_in_bars, 4, "picker chose 4 bars");
+        assert!(app.status.contains("count-in: 4 bars"), "echo: {:?}", app.status);
+        assert_eq!(app.config_snapshot().count_in_bars, 4);
+        // REC on a stopped transport requests the picked lead-in.
+        app.toggle_record_all(0);
+        assert_eq!(app.backend.engine.count_in_request(), 4, "arm requests 4 bars");
+        app.backend.engine.request_count_in(0);
+        // Toggle off, then on again: the last bars (4) come back.
+        let p = label_center(&mut app, &ctx, "COUNT-IN").expect("COUNT-IN painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.count_in_bars, 0, "second click turns it off");
+        assert!(app.status.contains("count-in: off"), "echo: {:?}", app.status);
+        let p = label_center(&mut app, &ctx, "COUNT-IN").expect("COUNT-IN painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.count_in_bars, 4, "toggle back on restores the last bars");
+    }
+
+    /// The top bar still fits at the default width (and every width down to
+    /// the 780 floor): COUNT-IN paints inline in the full tier, no galley
+    /// leaves the screen or overlaps another, the status strip keeps room,
+    /// and at the fold tier the control rides the More... popup.
+    #[test]
+    fn v444_count_in_fits_topbar_default_width_and_folds_into_more() {
+        let mut app = headless_app("v444fit");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        for w in [780.0f32, 900.0, 1100.0, 1240.0, 1300.0, 1440.0, 1920.0] {
+            let rows = v182_topbar_rows(&mut app, &ctx, w, vec![], TOPBAR_H);
+            for (t, r) in &rows {
+                assert!(r.max.x <= w + 1.0, "{w}: {t:?} runs past the edge to {:.1}", r.max.x);
+            }
+            for i in 0..rows.len() {
+                for j in (i + 1)..rows.len() {
+                    assert!(
+                        !rows[i].1.intersects(rows[j].1),
+                        "{w}: {:?} overlaps {:?}",
+                        rows[i].0,
+                        rows[j].0
+                    );
+                }
+            }
+        }
+        let rows = v182_topbar_rows(&mut app, &ctx, 1440.0, vec![], TOPBAR_H);
+        let x = |n: &str| rows.iter().find(|(t, _)| t == n).map(|(_, r)| r.center().x);
+        assert!(x("LOOP REC").unwrap_or(0.0) < x("COUNT-IN").unwrap(), "COUNT-IN sits right of LOOP REC");
+        assert!(x("COUNT-IN").unwrap() < x("bpm").unwrap(), "and left of the grid boxes");
+        // Fold tier: More... popup carries the toggle + segmented 1/2/4 row.
+        let mut app2 = headless_app("v444fold");
+        frame(&mut app2, &ctx, vec![]);
+        let rows = v182_topbar_rows(&mut app2, &ctx, 780.0, vec![], TOPBAR_H);
+        let m = rows.iter().find(|(t, _)| t.contains("More")).expect("More…").1.center();
+        v182_topbar_rows(&mut app2, &ctx, 780.0, vec![moved(m), btn(m, egui::PointerButton::Primary, true)], 320.0);
+        v182_topbar_rows(&mut app2, &ctx, 780.0, vec![btn(m, egui::PointerButton::Primary, false)], 320.0);
+        let rows = v182_topbar_rows(&mut app2, &ctx, 780.0, vec![], 320.0);
+        let ci = rows.iter().find(|(t, _)| t == "COUNT-IN").expect("More… carries COUNT-IN").1.center();
+        let four = rows.iter().find(|(t, r)| t == "4" && (r.center().y - ci.y).abs() < 4.0).expect("segmented 4").1.center();
+        v182_topbar_rows(&mut app2, &ctx, 780.0, vec![moved(four), btn(four, egui::PointerButton::Primary, true)], 320.0);
+        v182_topbar_rows(&mut app2, &ctx, 780.0, vec![btn(four, egui::PointerButton::Primary, false)], 320.0);
+        assert_eq!(app2.count_in_bars, 4, "More… segmented row picks 4 bars");
+        assert!(app2.status.contains("count-in: 4 bars"), "{:?}", app2.status);
     }
 
     // ---- v424 (card t_8009db5f): add-time-section button + per-section editors ----
