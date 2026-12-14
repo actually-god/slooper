@@ -8060,28 +8060,21 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert!(v266.contains("v266_remove_midopen"), "v266: cargo-run line not renamed");
     }
 
-    /// v502 (t_92cdb109 plugin debt sweep): FNV-1a over the raw f32 bits of
-    /// a driven output; pins that the create-time / k_*-guarded hoists are
-    /// BIT-identical to the per-sample originals.
-    fn v502_bits_hash(out: &[[f32; 2]]) -> u64 {
-        let mut h = 0xcbf29ce484222325u64;
-        for f in out {
-            for v in f {
-                h = (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
-            }
-        }
-        h
-    }
-
-    /// Goldens captured from the PRE-v502 scripts (origin/staging 20a66af):
+    /// v502 (t_92cdb109 plugin debt sweep): windowed-RMS goldens (dBFS, the
+    /// v230 idiom) from the PRE-v502 scripts (origin/staging 20a66af):
     /// overdrive's ~35 Hz DC pole moved from a per-sample exp() to create(),
     /// pitchshft's tone powf/exp and shift-ratio powf moved behind k_*
-    /// guards. All pure functions of unchanged inputs => output bits equal.
+    /// guards — pure functions of unchanged inputs. Locally the raw f32 bits
+    /// were IDENTICAL before/after (bench sumbits equal; FNV hashes of the
+    /// 14400-frame drive equal) — the pin uses RMS windows with a 0.05 dB
+    /// tolerance because Windows libm differs from glibc in the last ulp
+    /// (a bit-hash golden FAILED on the windows-native runner). A stale-cache
+    /// bug in either guard moves these windows by whole dB.
     /// Measured (taskset -c 2, 9 interleaved runs, bench dlopen rig):
     /// overdrive 26.2 -> 20.3 ns/sample, pitchshft 215 -> 204 (mode 0) and
     /// 222 -> 205 (mode 1) ns/sample.
     #[test]
-    fn v502_hoisted_coefficients_are_bit_identical() {
+    fn v502_hoisted_coefficients_match_pre_change_goldens() {
         if !rustc_available() {
             return;
         }
@@ -8121,17 +8114,25 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
                 prev = x;
                 out.push([l, r]);
             }
-            let h = v502_bits_hash(&out);
+            let win = v230_windows(&out);
             if capture {
-                report.push_str(&format!("        (\"{stem}\", {mode:?}, 0x{h:016x}),\n"));
+                report.push_str(&format!(
+                    "        (\"{stem}\", {mode:?}, [{}]),\n",
+                    win.map(|v| format!("{v:.3}")).join(", ")
+                ));
                 continue;
             }
-            let want = V502_GOLDS
+            let gold = &V502_GOLDS
                 .iter()
                 .find(|(n, m, _)| *n == stem && *m == mode)
                 .unwrap_or_else(|| panic!("no v502 golden for {stem} {mode:?}"))
                 .2;
-            assert_eq!(h, want, "{stem} mode {mode:?}: output bits drifted from the pre-v502 golden");
+            for (w, (&got, &want)) in win.iter().zip(gold.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() <= 0.05,
+                    "{stem} mode {mode:?} window {w}: {got:+.3} dBFS vs pre-v502 golden {want:+.3}"
+                );
+            }
         }
         if capture {
             println!("=== V502_GOLDS paste ===\n{report}=== END ===");
@@ -8140,11 +8141,11 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    const V502_GOLDS: &[(&str, Option<f32>, u64)] = &[
-        ("overdrive", None, 0xabe6263ea37dbd33),
-        ("pitchshft", Some(0.0), 0x7099a69dc9c056ba),
-        ("pitchshft", Some(1.0), 0x83ead25c1aaa541d),
-        ("pitchshft", Some(2.0), 0x07aad7b0ad0ee265),
+    const V502_GOLDS: &[(&str, Option<f32>, [f64; 6])] = &[
+        ("overdrive", None, [-12.696, -12.705, -8.365, -8.345, -16.310, -16.446]),
+        ("pitchshft", Some(0.0), [-17.376, -17.095, -13.380, -12.885, -19.346, -19.407]),
+        ("pitchshft", Some(1.0), [-17.377, -17.094, -13.379, -12.891, -19.302, -19.321]),
+        ("pitchshft", Some(2.0), [-11.369, -11.078, -7.840, -7.528, -17.056, -17.202]),
     ];
 
     /// v502 source law: dead state / redundant `unsafe` stay gone, the
