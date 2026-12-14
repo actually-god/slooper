@@ -16,9 +16,10 @@
 //! per card since (each row's reason names its card). Regenerating it is
 //! ONLY legitimate together with a card comment justifying every added
 //! row (the audit exists so drift needs a decision, never silence).
-//! Frozen-site reasons live as comments on each row; rows marked `frozen
-//! drift` are literals whose surface pass CLOSED without tokenizing them
-//! (follow-up card t_a2141b1d) — frozen, not approved.
+//! Frozen-site reasons live as comments on each row. The `frozen drift`
+//! rows (literals whose surface pass closed without tokenizing them) were
+//! retired by card t_a2141b1d / v540: every remaining row is a named home,
+//! a data palette, or a deliberate single-site exemption with its reason.
 
 use std::collections::BTreeMap;
 use std::fs;
