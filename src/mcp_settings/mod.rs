@@ -152,6 +152,9 @@ pub const LIVE: &[&str] = &[
     // the published registry), so `domain_check` needs the meta hook.
     "ui_theme",
     "mpe",
+    // v439 (card t_7474aac2): count-in bars - the GUI mirror pushes the
+    // request at every recorder arm, so a live write is honest.
+    "count_in_bars",
     "win_editor_embed",
     "mcp_enabled",
     "mcp_port",
