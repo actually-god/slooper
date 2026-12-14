@@ -576,6 +576,44 @@ fn v331_skin_schema_validation() {
     assert!(warns(&r4).iter().any(|m| m.contains("expects a boolean")), "{:?}", warns(&r4));
 }
 
+/// v392 (ANALOG-S3): `paint` + `replace` resolver contract. `replace`
+/// must be a boolean and needs SOMETHING to draw the control; `paint` must
+/// be an array of valid overlay primitives within `SKIN_PRIM_CAP`.
+#[test]
+fn v392_skin_paint_replace_schema() {
+    let prim = r##"{ "kind": "rect", "x": "=$rect.x", "y": "=$rect.y", "w": 4, "h": 4, "fill": "#2a2c33" }"##;
+    let doc = |skin: &str| format!(r##"{{"slooper-theme":1,"skins":{{"fader":{skin},"knob":{{"indicator":"pointer"}}}}}}"##);
+    // paint-only + replace resolves (no chrome/indicator needed).
+    let r = ok(&doc(&format!(r#"{{ "paint": [ {prim} ], "replace": true }}"#)));
+    let f = r.skins.as_ref().unwrap().fader.as_ref().expect("resolved");
+    assert!(f.replace && f.paint.len() == 1);
+    assert!(r.skins.as_ref().unwrap().replaces("fader") && !r.skins.as_ref().unwrap().replaces("knob"));
+    // `replace` with nothing to draw -> the skin is dropped, stated.
+    let r1 = ok(&doc(r#"{ "replace": true }"#));
+    assert!(r1.skins.as_ref().unwrap().fader.is_none());
+    assert!(warns(&r1).iter().any(|m| m.contains("replace needs a chrome, paint or indicator")), "{:?}", warns(&r1));
+    // Non-bool replace / non-array paint / a bad primitive drop the skin.
+    for (bad, needle) in [
+        (format!(r#"{{ "paint": [ {prim} ], "replace": "yes" }}"#), "replace expects a boolean"),
+        (r#"{ "paint": 3 }"#.to_string(), "paint must be an array"),
+        (r#"{ "paint": [ { "kind": "blob" } ] }"#.to_string(), ""),
+    ] {
+        let rb = ok(&doc(&bad));
+        assert!(rb.skins.as_ref().unwrap().fader.is_none(), "{bad}");
+        if !needle.is_empty() {
+            assert!(warns(&rb).iter().any(|m| m.contains(needle)), "{needle}: {:?}", warns(&rb));
+        }
+    }
+    // `$vm.*` in a paint primitive marks the skins doc needs_vm.
+    let vm = r##"{ "kind": "rect", "x": "=$vm.master.peak", "y": 0, "w": 4, "h": 4, "fill": "#2a2c33" }"##;
+    let rv = ok(&doc(&format!(r#"{{ "paint": [ {vm} ] }}"#)));
+    assert!(rv.skins.as_ref().unwrap().needs_vm, "paint bindings count toward needs_vm");
+    // An absent paint/replace is the v331 skin, unchanged.
+    let r0 = ok(&doc(r##"{ "chrome": { "fill": "#171310" }, "indicator": "cap" }"##));
+    let s0 = r0.skins.as_ref().unwrap().fader.as_ref().unwrap();
+    assert!(!s0.replace && s0.paint.is_empty());
+}
+
 /// The VM edge builder (pure): SC masks → Sc edges, master routing →
 /// Master edges, the 512 cap truncates with a flag (never silent).
 #[test]
