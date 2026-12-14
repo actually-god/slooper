@@ -535,9 +535,6 @@ struct RecSrc {
     /// v42 "p": preview — bounce the track's PLAYBACK (its bus, post-FX)
     /// to an audio asset while the transport runs.
     preview: bool,
-    /// v42 "l": loop record — every pass of the timeline loop commits as
-    /// its own take, stacked as child clips, so the loop adds up live.
-    loop_rec: bool,
     midi: bool,
     auto: bool,
 }
@@ -2093,8 +2090,8 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         .button("REC group (selection)")
         .on_hover_text(format!(
             "join the {} selected track(s) to the record group so they arm \
-             and stop TOGETHER from the top-bar 'REC GROUP' button (loop \
-             'l' is shared); leave with 'Leave group' below",
+             and stop TOGETHER from the top-bar 'REC GROUP' button; leave \
+             with 'Leave group' below",
             n_sel
         ))
         .clicked()
@@ -2945,8 +2942,8 @@ pub struct App {
     /// Which area-handle is being dragged on the ruler (0 = start, 1 = end).
     drag_loop_handle: Option<u8>,
     /// v411: the ONE global loop-record toggle (top bar). While on, every
-    /// REC start that records audio feeds `set_rec_loop(i, true)` — the
-    /// per-track `loop_rec` chip stays an additional per-track opt-in.
+    /// REC start that records audio feeds `set_rec_loop(i, true)`. v423: the
+    /// per-track "l" chip is RETIRED — this is the only loop-record switch.
     loop_rec_all: bool,
     metro_on: bool,
     metro_bpm: String,
@@ -3431,9 +3428,8 @@ pub struct App {
     live_takes: Vec<Option<LiveTake>>,
     /// v52 R4: tracks joined to the RECORD GROUP, in JOIN ORDER (front =
     /// oldest). The top-bar "REC GROUP" master arms/stops every member at
-    /// once; the loop ("l") selector is LINKED across members (a joining
-    /// track inherits the oldest member's value, a toggle mirrors to all),
-    /// every other selector stays per-track.
+    /// once; every source selector stays per-track (v423: the "l" chip
+    /// and its group link are retired — loop record is the top-bar toggle).
     rec_group: Vec<usize>,
     /// v29 R7: per-project MIDI-to-value bindings (automation manager
     /// side rack). Session copy lives in config; the project file wins.
@@ -4421,7 +4417,6 @@ impl App {
                     RecSrc {
                         audio: a[0],
                         preview: cfg.rec_prev.get(t).copied().unwrap_or(false),
-                        loop_rec: cfg.rec_loop.get(t).copied().unwrap_or(false),
                         midi: a[1],
                         auto: a[2],
                     }
@@ -8969,9 +8964,6 @@ impl App {
             if t >= self.n_tracks || self.rec_group.contains(&t) {
                 continue;
             }
-            if let Some(old) = self.rec_group.first().copied() {
-                self.rec_src[t].loop_rec = self.rec_src[old].loop_rec;
-            }
             self.rec_group.push(t);
             joined.push(t + 1);
         }
@@ -10131,7 +10123,6 @@ impl App {
                 .map(|s| [s.audio, s.midi, s.auto])
                 .collect(),
             rec_prev: self.rec_src.iter().map(|s| s.preview).collect(),
-            rec_loop: self.rec_src.iter().map(|s| s.loop_rec).collect(),
             value_binds: self.value_binds.clone(),
             drum: Some(self.drum.to_save()),
             drum_kits: self.kits_for_save(),
@@ -10337,15 +10328,14 @@ impl App {
             "rack_group_by_dir" => self.rack_group_by_dir = cfg.rack_group_by_dir,
             // One table, three persisted columns — any of them rebuilds all
             // three exactly like App::new.
-            "rec_src" | "rec_prev" | "rec_loop" => {
+            "rec_src" | "rec_prev" => {
                 self.rec_src = (0..MAX_LOOPS)
                     .map(|t| {
                         let a = cfg.rec_src.get(t).copied().unwrap_or([true, false, false]);
                         RecSrc {
                             audio: a[0],
                             preview: cfg.rec_prev.get(t).copied().unwrap_or(false),
-                            loop_rec: cfg.rec_loop.get(t).copied().unwrap_or(false),
-                            midi: a[1],
+                                midi: a[1],
                             auto: a[2],
                         }
                     })
@@ -24528,9 +24518,9 @@ impl App {
             Some(s) => *s,
             None => return,
         };
-        if !src.audio && !src.preview && !src.loop_rec && !src.midi && !src.auto {
+        if !src.audio && !src.preview && !src.midi && !src.auto {
             self.status = format!(
-                "track {}: tick a source (aud / prev / loop / mid / auto) first",
+                "track {}: tick a source (aud / prev / mid / auto) first",
                 i + 1
             );
             return;
@@ -24547,9 +24537,9 @@ impl App {
         if src.preview && src.audio {
             self.status = format!("track {}: 'a' wins over 'p' — untick 'a' to preview", i + 1);
         }
-        // v411: the global top-bar toggle OR-s into the per-track tick, but only
+        // v411/v423: the global top-bar toggle is the ONLY loop switch, and only
         // for tracks that record audio (a MIDI/auto-only arm stays untouched).
-        let want_loop = src.loop_rec || (self.loop_rec_all && src.audio);
+        let want_loop = self.loop_rec_all && src.audio;
         if src.preview && !src.audio && !want_loop {
             self.backend.engine.set_rec_preview(i, true);
             self.toggle_record(i);
@@ -31248,24 +31238,16 @@ fn wheel_uncovered(ctx: &egui::Context) -> bool {
 /// layer (egui windows cannot host title-bar widgets), and egui paints
 /// Foreground ABOVE every `Order::Middle` window — so without this gate a
 /// lower window's chip shows THROUGH the window stacked over its title bar.
-/// A chip counts as covered when the topmost window layer at its centre or
-/// any corner is a `Middle` layer that is NOT the owner (identified by its
-/// area rect == the window's own rect). Paint-only: the geometry and the
-/// press hit-test are untouched.
-fn win_chip_occluded(ctx: &egui::Context, own: &[f32; 4], chip: egui::Rect) -> bool {
-    let same = |a: egui::Rect| {
-        (a.min.x - own[0]).abs() <= 1.5
-            && (a.min.y - own[1]).abs() <= 1.5
-            && (a.width() - own[2]).abs() <= 1.5
-            && (a.height() - own[3]).abs() <= 1.5
-    };
+/// A chip counts as covered when `gesture_layer_owns` (v428: the ONE
+/// identity home — the owner's RECORDED float layer in `win_float_layers`,
+/// the same record the v422 input gate reads) denies the owner at its
+/// centre or any corner. The v418 area-rect == stored-rect (+-1.5 px)
+/// heuristic is deleted: it misread a drifted owner as "not itself" and a
+/// cover matching the stored rect as "itself". Paint-only: the geometry
+/// and the press hit-test are untouched.
+fn win_chip_occluded(ctx: &egui::Context, app: &App, idx: usize, chip: egui::Rect) -> bool {
     let probes = [chip.center(), chip.left_top(), chip.right_top(), chip.left_bottom(), chip.right_bottom()];
-    probes.iter().any(|p| {
-        ctx.layer_id_at(*p).is_some_and(|l| {
-            l.order == egui::Order::Middle
-                && ctx.memory(|m| m.area_rect(l.id)).is_some_and(|a| !same(a))
-        })
-    })
+    probes.iter().any(|p| !gesture_layer_owns(ctx, app, idx, *p))
 }
 
 /// v422 (card t_c93dc8cb): record the layer egui ITSELF used for a
@@ -34265,7 +34247,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             // paints NOTHING (chip, hover highlight, tooltip) — see
             // `win_chip_occluded`. The mixer's link chip gates the same
             // way on its own rect below.
-            let dock_covered = win_chip_occluded(ui.ctx(), &r, br);
+            let dock_covered = win_chip_occluded(ui.ctx(), app, idx, br);
             let hot = !dock_covered && hover.map(|h| br.expand(2.0).contains(h)).unwrap_or(false);
             let (fill, stroke) = if hot {
                 (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::active_palette().accent))
@@ -34331,7 +34313,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                 let cr = win_link_chip_rect(&r);
                 // v418: covered by a window stacked above -> paint nothing
                 // (last item of the loop body, so `continue` skips only this).
-                if win_chip_occluded(ui.ctx(), &r, cr) {
+                if win_chip_occluded(ui.ctx(), app, idx, cr) {
                     continue;
                 }
                 let chip_hot = hover.map(|h| cr.expand(2.0).contains(h)).unwrap_or(false);
@@ -37492,7 +37474,7 @@ const MIX_STRIP_GAP_MIN: f32 = 4.0;
 const MIX_STRIP_GAP_MAX: f32 = 10.0;
 /// v218: horizontal cell gap INSIDE a strip row (tighter than the
 /// vertical row gap; the probe budget is the law: header =
-/// name+REC+5 sources+mute+solo, tail = synth+Route+SC+badges+lane+-
+/// name+REC+4 sources+mute+solo, tail = synth+Route+SC+badges+lane+-
 /// readout — both rows' worst case must fit MIX_STRIP_CONTENT_W,
 /// pinned by v218_strip_natural_width_296).
 const MIX_STRIP_COL_GAP: f32 = 3.0;
@@ -39486,8 +39468,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // hover texts are UNCHANGED. Mutability flows through a flag
         // table because the loop owns the glyph/hover pairs.
         let mut src = app.rec_src[t];
-        let was_loop = src.loop_rec;
-        let mut sf = [src.audio, src.preview, src.loop_rec, src.midi, src.auto];
+        let mut sf = [src.audio, src.preview, src.midi, src.auto];
         let mut src_chg = false;
         for (k, &(g, hov)) in [
             (
@@ -39503,14 +39484,6 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                  audio asset — start the transport, play the MIDI through, \
                  press STOP: the take lands as 'preview-…' + a clip. \
                  Follows the transport; mutually exclusive with 'a'.",
-            ),
-            (
-                "l",
-                "LOOP record: keep recording across every pass of the \
-                 timeline loop — each pass commits as its own asset + clip \
-                 stacked on child lanes, so passes ADD UP by playback. \
-                 Stop (button or transport) ends the loop. Needs the LOOP \
-                 button on; records the raw input like 'a'.",
             ),
             (
                 "m",
@@ -39540,37 +39513,19 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if src_chg {
             src.audio = sf[0];
             src.preview = sf[1];
-            src.loop_rec = sf[2];
-            src.midi = sf[3];
-            src.auto = sf[4];
+            src.midi = sf[2];
+            src.auto = sf[3];
             app.rec_src[t] = src;
-            // v52 R4: loop ("l") is the LINKED selector — while several
-            // tracks are grouped, toggling it on one member sets it on all.
-            let mut linked = 0usize;
-            if src.loop_rec != was_loop
-                && app.rec_group.len() > 1
-                && app.rec_group.contains(&t)
-            {
-                linked = app.rec_group.len() - 1;
-                for &j in app.rec_group.iter() {
-                    if j != t {
-                        app.rec_src[j].loop_rec = src.loop_rec;
-                    }
-                }
-            }
             app.save_config();
             // v174 (TS-020): the tick set IS a state change — echo the
             // resulting sources (v72 contract: name what changed AND to
-            // what), including the group-loop linkage when it fired.
+            // what). v423: the "l" chip + its group linkage are retired.
             let mut names: Vec<&str> = Vec::new();
             if src.audio {
                 names.push("audio");
             }
             if src.preview {
                 names.push("preview");
-            }
-            if src.loop_rec {
-                names.push("loop");
             }
             if src.midi {
                 names.push("midi");
@@ -39579,17 +39534,12 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 names.push("automation");
             }
             app.status = format!(
-                "track {}: REC sources -> {}{}",
+                "track {}: REC sources -> {}",
                 t + 1,
                 if names.is_empty() {
                     "none".to_string()
                 } else {
                     names.join("+")
-                },
-                if linked > 0 {
-                    format!(" \u{b7} loop linked to {} grouped track(s)", linked)
-                } else {
-                    String::new()
                 }
             );
         }
@@ -48153,6 +48103,7 @@ mod tests {
             kind,
             version: None,
             backend: None,
+            ports: Vec::new(),
         };
         let snap1 = GraphSnapshot {
             nodes: vec![
@@ -64022,11 +63973,13 @@ mod tests {
             3,
             "all three free_drag_pass consumer loops route through the ONE gate"
         );
-        // The gate has no other caller: definition + the three above.
+        // The gate has no other caller: definition + the three above + the
+        // v428 paint-side helper `win_chip_occluded` (the chip cull reads the
+        // SAME record through the SAME gate instead of its own heuristic).
         assert_eq!(
             prod.matches(concat!("gesture_layer_owns", "(")).count(),
-            4,
-            "the gate is defined once and called from exactly the three consumer loops"
+            5,
+            "the gate is defined once and called from the three consumer loops + the v428 chip-cull helper"
         );
         // ONE writer per float paint site — a window class that forgets it
         // owns no layer, so the gate yields its gestures (fail-closed).
@@ -65335,7 +65288,6 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         app.rec_src[0] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: true,
             midi: true,
             auto: true,
@@ -65599,7 +65551,6 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: false,
             preview: true,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -65613,7 +65564,6 @@ mod tests {
         app.rec_src[1] = RecSrc {
             audio: true,
             preview: true,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -65627,22 +65577,24 @@ mod tests {
 
     /// v42 "l": ticking loop arms the engine loop flag and, without the
     /// timeline loop on, says so; clearing mirrors the mixer's STOP.
+    /// v423 retarget: the arming source is the ONE global toggle (the
+    /// per-track "l" tick is retired).
     #[test]
     fn v42_loop_source_arms_loop_take() {
         let mut app = headless_app("v42lpsrc");
         app.sample_rate = 48_000;
         app.backend.engine.set_loop_tl(false);
+        app.loop_rec_all = true;
         app.rec_src[0] = RecSrc {
-            audio: false,
+            audio: true,
             preview: false,
-            loop_rec: true,
             midi: false,
             auto: false,
         };
         app.toggle_record_all(0);
         assert!(
             app.backend.engine.rec_loop_armed(0),
-            "loop tick must arm the engine loop flag"
+            "global loop toggle must arm the engine loop flag"
         );
         assert!(
             app.status.contains("LOOP button"),
@@ -65670,7 +65622,6 @@ mod tests {
         let src = |audio: bool, midi: bool| RecSrc {
             audio,
             preview: false,
-            loop_rec: false,
             midi,
             auto: false,
         };
@@ -65699,10 +65650,6 @@ mod tests {
             !app.backend.engine.rec_loop_armed(2),
             "MIDI-only arm stays out of loop mode"
         );
-        assert!(
-            !app.rec_src[0].loop_rec && !app.rec_src[1].loop_rec,
-            "per-track ticks are not rewritten by the global toggle"
-        );
         // (null engine never reaches TR_REC, so clear the flags directly.)
         app.backend.engine.set_rec_loop(0, false);
         app.backend.engine.set_rec_loop(1, false);
@@ -65717,6 +65664,74 @@ mod tests {
         );
     }
 
+    /// v423 (card t_3e7112b4): the per-track loop-record "l" chip is RETIRED
+    /// (loop record = the ONE top-bar toggle, v411). (a) the strip's source
+    /// row paints a/p/m/x and NO "l"; the four remaining chips tile at the
+    /// equal MIX_STRIP_SRC_W + MIX_STRIP_COL_GAP pitch (no reflow, no hole
+    /// where the chip was); (b) an OLD config carrying `rec_loop` with any
+    /// track on loads with the global toggle on, an all-false/absent one
+    /// does not, and the retired key is no longer written back; (c) source
+    /// scan: nothing in the tree still models a per-track loop tick (needle
+    /// concat-split so this pin never matches itself).
+    #[test]
+    fn v423_per_track_loop_chip_retired() {
+        // (a) strip row.
+        let (mut app, ctx) = v218_strip_view("v423strip", 340.0);
+        let got = v218_strip_texts(&mut app, &ctx);
+        assert!(
+            !got.iter().any(|(t, _)| t.as_str() == "l"),
+            "the per-track loop chip must not paint: {:?}",
+            got.iter().map(|(t, _)| t).collect::<Vec<_>>()
+        );
+        let cx = |name: &str| -> f32 {
+            got.iter()
+                .find(|(t, _)| t.as_str() == name)
+                .unwrap_or_else(|| panic!("{name:?} chip missing (positive control)"))
+                .1
+                .center()
+                .x
+        };
+        let xs = [cx("a"), cx("p"), cx("m"), cx("x")];
+        // Buttons grow to their glyph (a/p/m/x differ by a pixel or two), so
+        // the law is "evenly stepped, no hole": every step is within the
+        // single-chip band [SRC_W, SRC_W + gap + 8] — a vacated "l" slot
+        // would show as a double-width step.
+        for w in xs.windows(2) {
+            let step = w[1] - w[0];
+            assert!(
+                (MIX_STRIP_SRC_W..=MIX_STRIP_SRC_W + MIX_STRIP_COL_GAP + 8.0).contains(&step),
+                "remaining chips step evenly (no hole), got {xs:?}"
+            );
+        }
+        // (b) migration.
+        let mut cfg = Config::default();
+        assert!(cfg.migrate_legacy_rec_loop(r#"{"rec_loop":[false,true,false]}"#));
+        assert!(cfg.rec_loop_all, "any legacy track on => global toggle on");
+        let mut cfg = Config::default();
+        assert!(!cfg.migrate_legacy_rec_loop(r#"{"rec_loop":[false,false]}"#));
+        assert!(!cfg.migrate_legacy_rec_loop("{}"));
+        assert!(!cfg.rec_loop_all, "all-false / absent leaves it off");
+        // Through the App: the migrated toggle is what the top-bar button shows.
+        let mut mig = Config::default();
+        mig.migrate_legacy_rec_loop(r#"{"rec_loop":[true]}"#);
+        let json = serde_json::to_string(&mig).unwrap();
+        assert!(
+            !json.contains("\"rec_loop\":"),
+            "the retired per-track key is not written back"
+        );
+        assert!(json.contains("\"rec_loop_all\":true"), "{json}");
+        // (c) source scan.
+        let ui_src = include_str!("ui.rs");
+        let needle = concat!(".loop", "_rec");
+        let active = ui_src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains(needle) && !l.contains(concat!("self.loop", "_rec_all")))
+            .filter(|l| !l.contains(concat!("app.loop", "_rec_all")))
+            .count();
+        assert_eq!(active, 0, "no per-track loop tick may remain in the tree");
+    }
+
     /// v169 AC1: pressing the track REC button starts the transport right
     /// away from the current position — no separate Play. Both classic
     /// guards keep their veto, a MIDI-only arm shares the same seam, and
@@ -65728,7 +65743,6 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: true,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -65745,7 +65759,6 @@ mod tests {
         app.rec_src[1] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -65779,7 +65792,6 @@ mod tests {
         app.rec_src[2] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -66365,7 +66377,6 @@ mod tests {
         let mut app = headless_app("v29recnone");
         app.rec_src[0] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: false,
             midi: false,
             auto: false,
@@ -66390,7 +66401,6 @@ mod tests {
         app.selected = 1;
         app.rec_src[1] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: false,
             midi: true,
             auto: false,
@@ -72432,14 +72442,12 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
         app.rec_src[1] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -72479,9 +72487,10 @@ mod tests {
         );
     }
 
-    /// The loop ("l") selector is LINKED across members: joining inherits
-    /// the oldest member's value, and a toggle on any member mirrors to
-    /// all — while tracks OUTSIDE the group stay independent.
+    /// v423 (retargets the v52 R4 link pin): the per-track loop ("l") chip
+    /// and its group link are RETIRED — no "l" galley paints on any strip,
+    /// joining the group copies nothing loop-related, and the remaining
+    /// source chips (a/p/m/x) stay per-track (audio is NOT a linked selector).
     #[test]
     fn v52_rec_loop_link_inherit() {
         let mut app = headless_app("v52reclink");
@@ -72492,9 +72501,6 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        app.rec_src[0].loop_rec = true;
-        // v171 retarget: join via selection + head menu (the strip "G"
-        // checkbox is retired) — the inherit contract below is unchanged.
         let p = v94_strip_head(&mut app, &ctx, 2);
         v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
         let p = v94_strip_head(&mut app, &ctx, 2);
@@ -72503,28 +72509,10 @@ mod tests {
             .expect("join entry in the shared head menu");
         click_pt(&mut app, &ctx, item.center());
         frame(&mut app, &ctx, vec![]);
+        assert!(!app.rec_group.is_empty(), "the join went through");
         assert!(
-            app.rec_src[1].loop_rec,
-            "joining inherits the oldest member's loop value"
-        );
-        assert!(
-            !app.rec_src[2].loop_rec,
-            "a track outside the group never follows"
-        );
-        // Untick loop on the SECOND member -> mirrors to the first.
-        let ls = galley_centers(&mut app, &ctx, "l", true);
-        assert!(ls.len() >= 3, "one loop checkbox per strip");
-        click_pt(&mut app, &ctx, ls[1]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(!app.rec_src[1].loop_rec, "unticked on the member itself");
-        assert!(!app.rec_src[0].loop_rec, "mirrored to every member");
-        // Re-tick from the OTHER member -> mirrors again.
-        let ls = galley_centers(&mut app, &ctx, "l", true);
-        click_pt(&mut app, &ctx, ls[0]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.rec_src[0].loop_rec && app.rec_src[1].loop_rec,
-            "loop re-ticked from one member mirrors to all"
+            galley_centers(&mut app, &ctx, "l", true).is_empty(),
+            "the per-track loop chip is retired"
         );
         // An independent selector (audio 'a') must NOT mirror: default mix
         // is audio-ON, so unticking it on one member leaves the other ON.
@@ -85736,8 +85724,8 @@ mod tests {
     }
 
     /// AC5: the shared head menu joins ALL selected tracks to the RECORD
-    /// GROUP through the ONE seam — ascending order, the v52 R4 loop ("l")
-    /// inherit contract, already-members skipped — and echoes the joiners.
+    /// GROUP through the ONE seam — ascending order (v423: the v52 R4 loop
+    /// inherit is retired with the "l" chip), already-members skipped — and echoes the joiners.
     #[test]
     fn v94_rec_group_join_from_selection() {
         let mut app = headless_app("v94recgrp");
@@ -85747,9 +85735,8 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        // Pre-joined front member carries loop "l"; joiners must inherit it.
+        // Pre-joined front member.
         app.rec_group.push(0);
-        app.rec_src[0].loop_rec = true;
         // Select tracks 1, 3, 5 on the real strips.
         let p = v94_strip_head(&mut app, &ctx, 1);
         click_pt(&mut app, &ctx, p);
@@ -85769,10 +85756,6 @@ mod tests {
             app.rec_group,
             vec![0, 2, 4],
             "selected tracks joined in ascending order (track 1 already a member — skipped)"
-        );
-        assert!(
-            app.rec_src[2].loop_rec && app.rec_src[4].loop_rec,
-            "joiners inherit the front member's loop selector (v52 R4)"
         );
         assert!(
             app.status.contains("tracks 3, 5 join"),
@@ -85795,7 +85778,7 @@ mod tests {
     }
 
     /// v171 AC1: the strip "G" checkbox is GONE — no exact "G" galley
-    /// paints anywhere. Positive controls (the 'a'/'l' source checkboxes
+    /// paints anywhere. Positive controls (the 'a'/'p' source checkboxes
     /// of the SAME strip rows) prove the strips still render, so the
     /// absence is not a blank-canvas false green.
     #[test]
@@ -85814,8 +85797,8 @@ mod tests {
             "strips still render (audio ticks)"
         );
         assert!(
-            galley_centers(&mut app, &ctx, "l", true).len() >= 3,
-            "strips still render (loop ticks)"
+            galley_centers(&mut app, &ctx, "p", true).len() >= 3,
+            "strips still render (preview ticks; v423 retired the loop ticks)"
         );
     }
 
@@ -94033,7 +94016,6 @@ mod tests {
                 "fn mixer_strip(",
                 &[
                     "REC sources -> ",
-                    "loop linked to",
                     "\"muted\" } else { \"unmuted\"",
                     "child lane added (",
                     // v218 (MIX-DENSE): the "… more" fold popup (which owned
@@ -97255,9 +97237,13 @@ mod tests {
     /// inside its band? (The band table is panel-space and x-invariant.)
     fn v184_strip_tail(app: &mut App, ctx: &egui::Context, t: usize) -> bool {
         let band = app.mix_strip_rects[t].1;
+        // v423: the strip lost the 15pt "l" chip, so the tail's CENTRE now
+        // lands a hair inside the 198pt floor panel while its body is still
+        // clipped — "revealed" = the WHOLE button (half-width MIX_STRIP_MUTE_W)
+        // sits inside the band.
         galley_centers(app, ctx, "on", true)
             .into_iter()
-            .any(|c| band.contains(c))
+            .any(|c| band.contains(c) && c.x + MIX_STRIP_MUTE_W / 2.0 <= band.max.x)
     }
 
     /// R2: LINKED dock strips — a sideways gesture slides EVERY strip's
@@ -99251,7 +99237,6 @@ mod tests {
             app.rec_src[0] = RecSrc {
                 audio: true,
                 preview: false,
-                loop_rec: false,
                 midi: false,
                 auto: false,
             };
@@ -99308,14 +99293,12 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: true,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
         app.rec_src[2] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -103011,7 +102994,7 @@ mod tests {
     fn v218_strip_natural_width_296() {
         let (mut app, ctx) = v218_strip_view("v218w", 340.0);
         let need = [
-            "Track 1", "REC", "a", "p", "l", "m", "x", "on", "solo",
+            "Track 1", "REC", "a", "p", "m", "x", "on", "solo",
             "vol ", "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
         ];
         let got = v218_strip_texts(&mut app, &ctx);
@@ -103195,7 +103178,7 @@ mod tests {
         let floor = v327_band_texts(&mut app, &ctx, band);
         let map: std::collections::BTreeMap<String, egui::Rect> = floor.into_iter().collect();
         for needle in [
-            "Track 1", "REC", "a", "p", "l", "m", "x", "on", "solo", "vol ",
+            "Track 1", "REC", "a", "p", "m", "x", "on", "solo", "vol ",
             "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
         ] {
             assert!(
@@ -111758,7 +111741,7 @@ mod tests {
         assert!(!v301_galleys(&sh, "reading the audio server").is_empty(), "no snapshot yet");
         assert!(v301_galleys(&sh, "No other slooper").is_empty());
         app.handle_evt(crate::audio::Evt::Graph(GraphSnapshot {
-            nodes: vec![GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None }],
+            nodes: vec![GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None, ports: Vec::new() }],
             edges: vec![],
             self_client: "slooper".into(),
             taken_at_ms: crate::instances::now_ms(),
@@ -120223,6 +120206,117 @@ mod tests {
         }
         let b = v418_chip_bounds(&mut app, &ctx, vec![]);
         assert!(hits(&b, lo_chip), "uncovered chip paints again: {b:?}");
+    }
+
+
+    // ---- v428 (card t_5cc499f0): chip-cull owner identity = the RECORDED
+    // float layer (`win_float_layers`), not a +-1.5 px area-rect match ------
+
+    /// Two REAL egui `Middle` areas (owner A below, cover B above) and the
+    /// owner's layer recorded the way `note_float_layer` does at a paint
+    /// site. The per-frame rect write-back keeps stored == painted in the
+    /// full UI, so the drift legs (the class this card removes: content-
+    /// sized float, forced-rect frame, DPI change) are driven at the gate
+    /// directly, with the owner's STORED rect set to the hostile value.
+    /// Returns (ctx, app, chip rect inside the cover's area).
+    fn v428_two_areas(tag: &str) -> (egui::Context, App, egui::Rect, egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut app = headless_app(tag);
+        let a = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(300.0, 200.0));
+        let b = egui::Rect::from_min_size(egui::pos2(250.0, 80.0), egui::vec2(300.0, 200.0));
+        let la = egui::LayerId::new(egui::Order::Middle, egui::Id::new("v428-a"));
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 853.0),
+                    )),
+                    time: Some(test_time()),
+                    ..Default::default()
+                },
+                |ui| {
+                    for (id, r) in [("v428-a", a), ("v428-b", b)] {
+                        egui::Area::new(egui::Id::new(id))
+                            .order(egui::Order::Middle)
+                            .fixed_pos(r.min)
+                            .show(ui.ctx(), |ui| {
+                                ui.allocate_space(r.size());
+                            });
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        }
+        note_float_layer(&mut app, 0, Some(la));
+        // A chip near A's top-right corner, inside the overlap with B.
+        let chip = egui::Rect::from_min_size(egui::pos2(300.0, 105.0), egui::vec2(40.0, 16.0));
+        (ctx, app, chip, a, b)
+    }
+
+    /// AC2: the owner's STORED rect is NOT the identity. (a) Stored rect
+    /// drifted >1.5 px from the painted area while the owner's chip sits
+    /// UNCOVERED: the chip must paint (old heuristic: owner read as "not
+    /// me" -> culled under no cover). (b) Stored rect == the COVER's
+    /// painted area: the chip is covered and must cull (old heuristic read
+    /// the cover as "me" -> chip painted through it).
+    #[test]
+    fn v428_chip_cull_ignores_stored_rect_uses_recorded_layer() {
+        let (ctx, mut app, _, a, b) = v428_two_areas("v428gate");
+        // (a) uncovered chip: left part of A, outside B.
+        let free = egui::Rect::from_min_size(egui::pos2(110.0, 105.0), egui::vec2(40.0, 16.0));
+        assert!(!b.intersects(free) && a.contains_rect(free), "pin geometry");
+        for drift in [0.0f32, 4.0, 9.0] {
+            *win_rect_mut(&mut app, 0) = [a.min.x + drift, a.min.y - drift, a.width() + drift, a.height() - drift];
+            assert!(
+                !win_chip_occluded(&ctx, &app, 0, free),
+                "uncovered owner chip must paint (stored-rect drift {drift})"
+            );
+        }
+        // (b) covered chip (inside A ∩ B, B on top).
+        let hid = egui::Rect::from_min_size(egui::pos2(300.0, 105.0), egui::vec2(40.0, 16.0));
+        assert!(a.contains_rect(hid) && b.contains_rect(hid), "pin geometry");
+        for stored in [
+            [a.min.x, a.min.y, a.width(), a.height()],
+            [b.min.x, b.min.y, b.width(), b.height()], // == the cover's area
+            [0.0, 0.0, 10.0, 10.0],
+        ] {
+            *win_rect_mut(&mut app, 0) = stored;
+            assert!(
+                win_chip_occluded(&ctx, &app, 0, hid),
+                "covered owner chip must cull whatever the stored rect says ({stored:?})"
+            );
+        }
+        // Fail-closed: an owner that recorded no layer yields its chip.
+        note_float_layer(&mut app, 0, None);
+        assert!(win_chip_occluded(&ctx, &app, 0, hid), "no recorded layer -> yield");
+    }
+
+    /// AC1: ONE identity home — `win_chip_occluded` resolves ownership
+    /// through `gesture_layer_owns` (the `win_float_layers` record); the
+    /// area-rect + tolerance match is gone. Needles concat-split so this
+    /// pin's own source cannot satisfy them.
+    #[test]
+    fn v428_chip_cull_identity_is_the_recorded_layer() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let body = v86_fn_region(prod, "fn win_chip_occluded(");
+        assert!(
+            body.contains(concat!("gesture_layer_owns", "(")),
+            "the chip cull must read the recorded layer through the ONE gate"
+        );
+        for gone in [concat!("area", "_rect("), concat!("<= ", "1.5")] {
+            assert!(
+                !body.contains(gone),
+                "the area-rect + tolerance identity must be deleted (found {gone})"
+            );
+        }
+        assert_eq!(
+            prod.matches(concat!("win_chip_occluded", "(ui.ctx(), app, idx, ")).count(),
+            2,
+            "both chip sites pass app + the owner idx"
+        );
     }
 
     // ---- v422 (card t_76274f58, tm-grid-ui): the main grid follows the tempo map ----
