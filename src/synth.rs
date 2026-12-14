@@ -57,7 +57,7 @@ pub const BUNDLED: &[(&str, &str)] = &[
 /// `v12_seed_stale_stamp_updates_despite_version_skew`), so it lives only
 /// for the tests that assert the shipped scripts stay stamped.
 #[cfg(test)]
-const BUNDLED_VERSION: &str = "10";
+const BUNDLED_VERSION: &str = "11";
 
 /// Default synths folder (overridable with `SLOOPER_SYNTHS_DIR` for tests).
 pub fn default_dir() -> PathBuf {
@@ -1869,6 +1869,67 @@ mod tests {
             );
         }
         inst.all_off();
+    }
+
+    /// v404 (card t_e2e79ccf): one piano note rendered to 0.30 s.
+    fn v404_piano_render(inst: &Arc<Instance>, p: &[f32; MAX_PARAMS], note: u8) -> Vec<f32> {
+        inst.all_off();
+        inst.note_on(0, note, 110);
+        let n = (0.30 * 48_000.0) as usize;
+        let mut out = vec![0.0f32; n];
+        let mut at = 0usize;
+        while at < n {
+            let end = (at + 1024).min(n);
+            let mut blk = vec![0.0f32; end - at];
+            unsafe { inst.process_into(&mut blk, p) };
+            out[at..end].copy_from_slice(&blk);
+            at = end;
+        }
+        inst.all_off();
+        out
+    }
+
+    /// The piano's sample ZONE follows the tuned key: at 19-EDO root 62,
+    /// key 62+19m (sounding pitch 62+12m) must render bit-identical to the
+    /// 12-EDO engine's note 62+12m. Pre-fix the physical-key zone pick
+    /// fails this for m != 0 (negative control: m=-1,1,2).
+    #[test]
+    fn v404_piano_zone_follows_tuned_key_19edo() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let back = crate::tune::get();
+        let reg = test_registry("v404piano");
+        let inst = reg
+            .create_instance("piano", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("piano — errors: {:?}", reg.errors()));
+        let desc = reg.desc("piano").unwrap().clone();
+        let mut p = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            p[k] = pd.default;
+        }
+        for m in -3i32..=2 {
+            crate::tune::set(12, 60);
+            let want = v404_piano_render(&inst, &p, (62 + 12 * m) as u8);
+            crate::tune::set(19, 62);
+            let got = v404_piano_render(&inst, &p, (62 + 19 * m) as u8);
+            crate::tune::set(back.0, back.1);
+            let peak = want.iter().fold(0f32, |a, b| a.max(b.abs()));
+            assert!(peak > 0.01, "m={m}: 12-EDO control must sound (peak {peak})");
+            let diff = want
+                .iter()
+                .zip(&got)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                diff,
+                0,
+                "m={m}: 19-EDO key {} != 12-EDO note {} ({diff} samples differ)",
+                62 + 19 * m,
+                62 + 12 * m
+            );
+        }
+        crate::tune::set(back.0, back.1);
     }
 
     /// Minimal base64 decoder (test-side twin of the script's own; the
