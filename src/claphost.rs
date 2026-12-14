@@ -70,6 +70,12 @@ mod ffi {
 
     pub const CLAP_EVENT_NOTE_ON: u16 = 0;
     pub const CLAP_EVENT_NOTE_OFF: u16 = 1;
+    /// v400 (card t_fa75827a): `clap_event_note_expression` + its TUNING id
+    /// (byte-exact vs vendor/clap-headers events.h; pinned by
+    /// `v400_clap_note_expression_header_parity`).
+    pub const CLAP_EVENT_NOTE_EXPRESSION: u16 = 4;
+    pub const CLAP_NOTE_EXPRESSION_TUNING: i32 = 2;
+    pub const CLAP_NOTE_DIALECT_CLAP: u32 = 1 << 0;
     pub const CLAP_EVENT_PARAM_VALUE: u16 = 5;
     pub const CLAP_EVENT_MIDI: u16 = 10;
     pub const CLAP_PARAM_IS_READONLY: u32 = 1 << 3;
@@ -109,6 +115,7 @@ mod ffi {
     pub static CLAP_EXT_PARAMS_C: &CStr = c"clap.params";
     pub static CLAP_EXT_AUDIO_PORTS_C: &CStr = c"clap.audio-ports";
     pub static CLAP_EXT_STATE_C: &CStr = c"clap.state";
+    pub static CLAP_EXT_NOTE_PORTS_C: &CStr = c"clap.note-ports";
     /// v67: plugin-side preset-load notification (CLAP v1 has no preset
     /// enumeration; this is the whole factory-preset story). The vendored
     /// 1.2.2 header ships primary + compat ids - answer both.
@@ -268,6 +275,36 @@ mod ffi {
         pub channel: i16,
         pub key: i16,
         pub velocity: f64,
+    }
+
+    #[repr(C)]
+    pub struct ClapEventNoteExpression {
+        pub header: ClapEventHeader,
+        pub expression_id: i32,
+        pub note_id: i32,
+        pub port_index: i16,
+        pub channel: i16,
+        pub key: i16,
+        pub value: f64,
+    }
+
+    #[repr(C)]
+    pub struct ClapNotePortInfo {
+        pub id: u32,
+        pub supported_dialects: u32,
+        pub preferred_dialect: u32,
+        pub name: [c_char; CLAP_NAME_SIZE],
+    }
+
+    #[repr(C)]
+    pub struct ClapPluginNotePorts {
+        pub count: unsafe extern "C" fn(p: *const ClapPlugin, is_input: bool) -> u32,
+        pub get: unsafe extern "C" fn(
+            p: *const ClapPlugin,
+            index: u32,
+            is_input: bool,
+            out: *mut ClapNotePortInfo,
+        ) -> bool,
     }
 
     #[repr(C)]
@@ -1819,6 +1856,13 @@ struct RtState {
     /// `RtStageEntry::dead` contract.
     dead: AtomicBool,
     note_id: i32,
+    /// v400: tuning (semitones) carried by the kind-8 (0xF5) message staged
+    /// IMMEDIATELY before a note-on (0xF5 has no channel nibble, and the
+    /// pair is adjacent at one position in the stable-sorted queue, so one
+    /// scalar is exact); consumed by that note-on in `fill_events`, which
+    /// emits the CLAP tuning expression bound to the note's own id.
+    /// NaN = nothing stashed.
+    tune_stash: f64,
     /// v103 (card t_62c5a14e): the bend-currency law state — the SINGLE
     /// home `vsthost::BendMirror` (v242, card t_48ccb303; was a three-field
     /// copy of the VST twin). Same law: apply rescales roll-space 0xE0 and
@@ -1862,6 +1906,8 @@ pub struct ClapStageEntry {
     preset_cache: std::sync::Mutex<Option<Vec<PresetLocation>>>,
     /// 0 = plugin declares no audio input ports (an instrument).
     in_ports: u32,
+    /// v400: the plugin advertises the CLAP note dialect (see open).
+    note_tuning: bool,
     midi_drops: std::sync::Arc<AtomicU64>,
     /// v67: plugin-side preset-load reports (CLAP `clap.preset-load`).
     /// v259: HostSlot also carries the `clap.gui` request sink.
@@ -2021,14 +2067,28 @@ impl ClapStageEntry {
             let status = m[0] & 0xF0;
             let ch = (m[0] & 0x0F) as i16;
             match status {
-                0x90 if m[2] > 0 => self.push_note(
-                    s,
-                    t,
-                    ffi::CLAP_EVENT_NOTE_ON,
-                    ch,
-                    m[1],
-                    m[2] as f64 / 127.0,
-                ),
+                0x90 if m[2] > 0 => {
+                    self.push_note(
+                        s,
+                        t,
+                        ffi::CLAP_EVENT_NOTE_ON,
+                        ch,
+                        m[1],
+                        m[2] as f64 / 127.0,
+                    );
+                    // v400: the kind-8 carrier staged right before this
+                    // note-on becomes its TUNING expression (same sample,
+                    // after the NOTE_ON so the plugin can resolve the id).
+                    let st = s.tune_stash;
+                    if !st.is_nan() {
+                        s.tune_stash = f64::NAN;
+                        self.push_note_tuning(s, t, ch, m[1], st);
+                    }
+                }
+                // v400: per-note tuning carrier (0xF5, see midi3_raw kind 8).
+                0xF0 if m[0] == 0xF5 => {
+                    s.tune_stash = crate::audio::tune_st(m[1], m[2]);
+                }
                 // 0x90 with velocity 0 is note off by the classic convention.
                 0x80 | 0x90 => self.push_note(s, t, ffi::CLAP_EVENT_NOTE_OFF, ch, m[1], 0.0),
                 // CC / program / pressure / pitch bend / poly AT travel as
@@ -2099,6 +2159,41 @@ impl ClapStageEntry {
         };
         unsafe {
             std::ptr::write(slot.0.as_mut_ptr() as *mut ffi::ClapEventNote, ev);
+            let p = slot.0.as_ptr() as *const ffi::ClapEventHeader;
+            s.inbuf_data.ptrs.push(p);
+        }
+    }
+
+    /// v400 (card t_fa75827a): `CLAP_EVENT_NOTE_EXPRESSION` /
+    /// `CLAP_NOTE_EXPRESSION_TUNING` for the note-on JUST pushed (its id is
+    /// `s.note_id`): relative tuning in semitones, exact (a double — no
+    /// 14-bit wheel, no channel sharing).
+    fn push_note_tuning(&self, s: &mut RtState, time: u32, channel: i16, key: u8, st: f64) {
+        let id = s.note_id;
+        let slot = match Self::ev_place(s, std::mem::size_of::<ffi::ClapEventNoteExpression>()) {
+            Some(x) => x,
+            None => {
+                self.midi_drops.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        let ev = ffi::ClapEventNoteExpression {
+            header: ffi::ClapEventHeader {
+                size: std::mem::size_of::<ffi::ClapEventNoteExpression>() as u32,
+                time,
+                space_id: 0,
+                type_: ffi::CLAP_EVENT_NOTE_EXPRESSION,
+                flags: 0,
+            },
+            expression_id: ffi::CLAP_NOTE_EXPRESSION_TUNING,
+            note_id: id,
+            port_index: 0,
+            channel,
+            key: key as i16,
+            value: st,
+        };
+        unsafe {
+            std::ptr::write(slot.0.as_mut_ptr() as *mut ffi::ClapEventNoteExpression, ev);
             let p = slot.0.as_ptr() as *const ffi::ClapEventHeader;
             s.inbuf_data.ptrs.push(p);
         }
@@ -2425,6 +2520,9 @@ impl StageEntry for ClapStageEntry {
     fn midi_drops(&self) -> u64 {
         self.midi_drops.load(Ordering::Relaxed)
     }
+    fn per_note_tuning(&self) -> bool {
+        self.note_tuning
+    }
     fn set_bend_range(&self, st: u8) {
         let st = st.min(24);
         self.bend_range.store(st, Ordering::Relaxed);
@@ -2570,6 +2668,7 @@ impl StageEntry for ClapStageEntry {
         s.echo.clear();
         s.pending.clear();
         s.deliver.clear();
+        s.tune_stash = f64::NAN;
         // v297: queued wheel values never reached the plugin — drop the
         // dedup memory so the next bend always re-pushes.
         s.bend.reset_wheel();
@@ -2897,6 +2996,25 @@ fn open_inner(
     let params_ext = get_ext(ffi::CLAP_EXT_PARAMS_C) as *const ffi::ClapPluginParams;
     let ports_ext = get_ext(ffi::CLAP_EXT_AUDIO_PORTS_C) as *const ffi::ClapPluginAudioPorts;
     let state_ext = get_ext(ffi::CLAP_EXT_STATE_C) as *const ffi::ClapPluginState;
+    // v400 (card t_fa75827a): does the plugin take CLAP-dialect note events
+    // (the dialect `clap_event_note_expression` belongs to) on an input
+    // note port? Probed ONCE here, on the plugin main thread; the audio
+    // thread only ever reads the cached bool.
+    let note_ports_ext =
+        get_ext(ffi::CLAP_EXT_NOTE_PORTS_C) as *const ffi::ClapPluginNotePorts;
+    let mut note_tuning = false;
+    if !note_ports_ext.is_null() {
+        let n = unsafe { ((*note_ports_ext).count)(plugin, true) };
+        for i in 0..n.min(8) {
+            let mut info: ffi::ClapNotePortInfo = unsafe { std::mem::zeroed() };
+            if unsafe { ((*note_ports_ext).get)(plugin, i, true, &mut info) }
+                && info.supported_dialects & ffi::CLAP_NOTE_DIALECT_CLAP != 0
+            {
+                note_tuning = true;
+                break;
+            }
+        }
+    }
     // v79: plugin side of host-commanded preset load (primary id, compat
     // fallback for draft-era plugins). Null = plugin declines loads.
     let mut preset_load = get_ext(ffi::CLAP_EXT_PRESET_LOAD_C) as *const ffi::ClapPluginPresetLoad;
@@ -3205,6 +3323,7 @@ fn open_inner(
         err_streak: 0,
         dead: AtomicBool::new(false),
         note_id: 0,
+        tune_stash: f64::NAN,
         bend: BendMirror::new(bend_range.clone()),
     };
     // Wire the self-referential pointers now (RtState lives in an
@@ -3224,6 +3343,7 @@ fn open_inner(
         discovery_factory,
         preset_cache: std::sync::Mutex::new(None),
         in_ports,
+        note_tuning,
         midi_drops: std::sync::Arc::new(AtomicU64::new(0)),
         host_slot,
         bend_range,
@@ -4192,6 +4312,152 @@ pub(crate) mod tests {
             (zc as isize - expect).abs() <= 2,
             "440 Hz expected: zc {zc} vs {expect}"
         );
+    }
+
+    // ================================================================ v400
+    // Hosted-CLAP exact per-note tuning (card t_fa75827a). The fixture sine
+    // advertises the CLAP note dialect and applies
+    // CLAP_NOTE_EXPRESSION_TUNING per voice; fixture-gain has no note-ports
+    // (negative control).
+
+    /// Measure the dominant frequency of `x` (48 kHz) by counting
+    /// sub-sample-interpolated rising zero crossings over the window.
+    fn v400_freq(x: &[f32]) -> f64 {
+        let mut first = None;
+        let mut last = 0.0;
+        let mut n = 0usize;
+        for i in 1..x.len() {
+            if x[i - 1] < 0.0 && x[i] >= 0.0 {
+                let t = i as f64 - 1.0 + (-x[i - 1] as f64) / ((x[i] - x[i - 1]) as f64);
+                if first.is_none() {
+                    first = Some(t);
+                } else {
+                    n += 1;
+                }
+                last = t;
+            }
+        }
+        n as f64 * 48_000.0 / (last - first.expect("no zero crossings"))
+    }
+
+    #[test]
+    fn v400_clap_note_ports_probe_gates_per_note_tuning() {
+        assert!(fixture_entry("sine").per_note_tuning(), "sine advertises the CLAP dialect");
+        assert!(!fixture_entry("gain").per_note_tuning(), "no note-ports -> bend path");
+    }
+
+    #[test]
+    fn v400_clap_note_expression_header_parity() {
+        let h = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/vendor/clap-headers/include/clap/events.h"
+        ))
+        .unwrap();
+        assert!(h.contains("CLAP_EVENT_NOTE_EXPRESSION = 4,"));
+        assert!(h.contains("CLAP_NOTE_EXPRESSION_TUNING = 2,"));
+        assert_eq!(ffi::CLAP_EVENT_NOTE_EXPRESSION, 4);
+        assert_eq!(ffi::CLAP_NOTE_EXPRESSION_TUNING, 2);
+        // clap_event_note_expression: 16 hdr + i32 + i32 + 3*i16 (+pad) + f64.
+        assert_eq!(std::mem::size_of::<ffi::ClapEventNoteExpression>(), 40);
+        assert!(std::mem::size_of::<ffi::ClapEventNoteExpression>() <= ffi::EVENT_SLOT);
+        assert_eq!(std::mem::offset_of!(ffi::ClapEventNoteExpression, value), 32);
+    }
+
+    /// THE acceptance pin: a 3-note 19-EDO chord on ONE channel through the
+    /// real staging law + the real CLAP host event path sounds each note at
+    /// its exact EDO pitch (< 0.5 cent each; reported on stderr).
+    #[test]
+    fn v400_clap_19edo_chord_sounds_each_note_exact() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let keys = [61u8, 65, 70]; // 19-EDO steps with distinct residuals
+        // One entry per note (so each is measured alone) — plus the chord.
+        let tuned = |e: &std::sync::Arc<ClapStageEntry>, keys: &[u8]| -> Vec<(usize, [u8; 3])> {
+            let mut evq = Vec::new();
+            let mut res = [0.0f32; 16];
+            for k in keys {
+                crate::audio::stage_edo(&mut evq, 0, 3, 0, *k, 100, &mut res, e.per_note_tuning());
+            }
+            evq
+        };
+        // Chord: all notes on at once. Peak spectrum needs per-note
+        // isolation, so measure by sounding the notes ONE AT A TIME through
+        // the same shared channel in sequence on separate entries AND check
+        // the chord's event stream carries three distinct tunings.
+        let e_chord = fixture_entry("sine");
+        let evq = tuned(&e_chord, &keys);
+        let tunings: Vec<f64> = evq
+            .iter()
+            .filter(|(_, m)| m[0] == 0xF5)
+            .map(|(_, m)| crate::audio::tune_st(m[1], m[2]))
+            .collect();
+        assert_eq!(tunings.len(), 3, "one tuning per chord note");
+        let mut worst = 0.0f64;
+        for (i, k) in keys.iter().enumerate() {
+            let e = fixture_entry("sine");
+            assert!(e.per_note_tuning());
+            let ev = tuned(&e, &[*k]);
+            let mut out = vec![0.0f32; 8192];
+            e.process_with_midi(&vec![0.0f32; 8192], &mut out, &ev);
+            let f = v400_freq(&out[2048..8192]);
+            let want = 440.0 * 2f64.powf(crate::tune::key(19, 60, *k) / 12.0);
+            let cents = 1200.0 * (f / want).log2();
+            eprintln!("v400 19-EDO key {k}: {f:.3} Hz vs exact {want:.3} Hz -> {cents:+.3} cents");
+            worst = worst.max(cents.abs());
+            assert!(cents.abs() < 0.5, "key {k}: {cents} cents off exact EDO pitch");
+            assert!((tunings[i] - crate::tune::residual(19, 60, *k).1 as f64).abs() < 1e-3);
+        }
+        // The REAL chord on ONE entry/channel: Goertzel power at each note's
+        // exact EDO frequency must dominate the power at the (untuned)
+        // nearest-12-EDO-key frequency the shared-bend path could only
+        // reach for one of them.
+        let n = 32768usize;
+        let mut out = vec![0.0f32; n];
+        e_chord.process_with_midi(&vec![0.0f32; n], &mut out, &evq);
+        let gz = |f: f64| -> f64 {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, x) in out[4096..].iter().enumerate() {
+                let p = 2.0 * std::f64::consts::PI * f * i as f64 / 48_000.0;
+                re += *x as f64 * p.cos();
+                im += *x as f64 * p.sin();
+            }
+            re * re + im * im
+        };
+        for k in keys {
+            let (nearest, r) = crate::tune::residual(19, 60, k);
+            let exact = 440.0 * 2f64.powf(crate::tune::key(19, 60, k) / 12.0);
+            let plain = 440.0 * 2f64.powf((nearest as f64 - 69.0) / 12.0);
+            assert!(r.abs() > 0.15, "pin picks keys with a real residual (key {k}: {r})");
+            assert!(
+                gz(exact) > 20.0 * gz(plain),
+                "chord note {k}: energy at exact {exact:.2} Hz must dominate the untuned {plain:.2} Hz"
+            );
+        }
+        assert_eq!(e_chord.midi_drops(), 0);
+        eprintln!("v400 worst per-note error: {worst:.3} cents");
+        crate::tune::set(back.0, back.1);
+    }
+
+    /// Control: the SAME chord on a CLAP without note-ports keeps today's
+    /// bend path (channel wheel, no 0xF5) — and 12-EDO is byte-identical
+    /// for both.
+    #[test]
+    fn v400_clap_without_note_ports_keeps_the_bend_path() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let g = fixture_entry("gain");
+        let mut evq = Vec::new();
+        let mut res = [0.0f32; 16];
+        crate::audio::stage_edo(&mut evq, 0, 3, 0, 65, 100, &mut res, g.per_note_tuning());
+        assert!(evq.iter().all(|(_, m)| m[0] != 0xF5), "no carrier for an incapable CLAP");
+        assert!(evq.iter().any(|(_, m)| m[0] & 0xF0 == 0xE0), "bend residual path intact");
+        crate::tune::set(12, 60);
+        for e in [fixture_entry("gain"), fixture_entry("sine")] {
+            let mut evq = Vec::new();
+            crate::audio::stage_edo(&mut evq, 5, 3, 0, 66, 100, &mut [0.0; 16], e.per_note_tuning());
+            assert_eq!(evq, vec![(5, [0x90, 66, 100])], "12-EDO byte-identical");
+        }
+        crate::tune::set(back.0, back.1);
     }
 
     #[test]
