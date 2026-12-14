@@ -1002,10 +1002,12 @@ mod tests {
         assert_eq!(find("slooper").ports.len(), 2);
         // Video-ish ports are their own kind, never mislabeled audio.
         let mut o = route_all_fixture();
-        o.others[2].ports[0].other_type = true;
+        o.others[2].ports[0].other_type = true; // out_0 (Firefox)
         let s2 = build_snapshot(&o);
         let ff = s2.nodes.iter().find(|n| n.client == "Firefox").unwrap();
-        assert_eq!(ff.ports[0].kind, PortKind::Other);
+        let od = ff.ports.iter().find(|p| p.short == "out_0").unwrap();
+        assert_eq!(od.kind, PortKind::Other);
+        assert!(ff.ports.iter().filter(|p| p.kind == PortKind::Audio).count() == 1);
     }
 
     #[test]
