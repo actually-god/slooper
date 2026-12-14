@@ -896,6 +896,9 @@ struct ProjSnap {
     short_keys: [Option<egui::Key>; N_ACTIONS],
     /// v405: per-track whole-chain enable (the strip/column `fx` toggle).
     chain_on: Vec<bool>,
+    /// v424: the tempo-map sections AFTER section 0 (section 0 is the
+    /// metronome boxes, exactly as before — box edits stay out of history).
+    tempo_rest: Vec<crate::tempo::TempoSection>,
 }
 
 /// v377: the Ctrl/Cmd+key history combo in this frame's events, read from
@@ -2968,6 +2971,14 @@ pub struct App {
     tempo_cache: std::cell::RefCell<
         Option<(crate::tempo::TempoMap, u32, Arc<crate::tempo::CompiledMap>)>,
     >,
+    /// v424 (card t_8009db5f): which section the bpm / beat boxes bind right
+    /// now (0 = section 0, the metronome boxes themselves; k = section k+1's
+    /// values, shown in `sec_bpm` / `sec_num`).
+    sec_k: usize,
+    sec_bpm: String,
+    sec_num: String,
+    /// v424: the ruler-marker popover's text state `(section, bpm, beats)`.
+    sec_edit: (usize, String, String),
     /// Index into [`SUBDIVISIONS`] for content quantize / clip snap.
     snap_sub: usize,
     /// Index into [`SUBDIVISIONS`] for the quantize-button grid.
@@ -4262,6 +4273,10 @@ impl App {
                 cfg.metro_sub,
             ),
             tempo_cache: std::cell::RefCell::new(None),
+            sec_k: 0,
+            sec_bpm: String::new(),
+            sec_num: String::new(),
+            sec_edit: (0, String::new(), String::new()),
             q_sub: sub_idx(cfg.q_sub),
             snap_sub: sub_idx(cfg.snap_sub),
             snap_custom_presets: snap_presets.clone(),
@@ -5604,6 +5619,7 @@ impl App {
                     || b.knob_cal != self.knob_cal
                     || b.short_keys != self.short_keys
                     || b.chain_on != self.chain_on_all()
+                    || b.tempo_rest.as_slice() != &self.tempo.sections()[1..]
             }
         }
     }
@@ -5616,6 +5632,7 @@ impl App {
             knob_cal: self.knob_cal.clone(),
             short_keys: self.short_keys,
             chain_on: self.chain_on_all(),
+            tempo_rest: self.tempo.sections()[1..].to_vec(),
         }
     }
 
@@ -5665,6 +5682,13 @@ impl App {
         for (t, on) in s.chain_on.iter().enumerate().take(MAX_LOOPS) {
             self.backend.engine.set_chain_enabled(t, *on);
         }
+        // v424: the snapshot carries sections 1.. only; section 0 stays
+        // whatever the boxes say right now.
+        let mut secs = vec![self.tempo_now().sections()[0]];
+        secs.extend(s.tempo_rest);
+        self.tempo = crate::tempo::TempoMap::from_sections(secs, self.tempo.sections()[0]);
+        self.publish_tempo();
+        self.refresh_section_boxes();
         self.sel_clips.clear();
         self.sel_anchor = None;
         self.push_project();
@@ -9775,9 +9799,7 @@ impl App {
     /// v422: the ONE store home for the tempo map. Section 0 flows into the
     /// top-bar boxes, the compiled map is published to the engine, and the
     /// metronome push + config save ride `send_metro`.
-    // First production caller: the add-section button card (t_8009db5f);
-    // pinned here by the v422 pins.
-    #[cfg_attr(not(test), allow(dead_code))]
+    // First production caller: the add-section button card (t_8009db5f, v424).
     fn set_tempo_map(&mut self, map: crate::tempo::TempoMap) {
         let s0 = map.sections()[0];
         self.metro_bpm = s0.bpm.to_string();
@@ -9810,6 +9832,127 @@ impl App {
         match (self.snap_on, self.tempo_compiled()) {
             (true, Some(m)) => m.snap(pos, self.snap_denom()),
             _ => snap_start(pos, self.snap_unit()),
+        }
+    }
+
+    /// v424: the section under the playhead (0 with a one-section map).
+    fn box_section(&self) -> usize {
+        self.tempo_compiled()
+            .map_or(0, |c| c.section_at_sample(self.backend.engine.pos()))
+    }
+
+    /// v424: point the bpm / beat boxes at the section under the playhead
+    /// (READING CHECK: the global boxes edit THAT section) and load its
+    /// values into the box strings.
+    fn refresh_section_boxes(&mut self) {
+        let k = self.box_section().min(self.tempo.len() - 1);
+        self.sec_k = k;
+        if k > 0 {
+            let s = self.tempo.sections()[k];
+            self.sec_bpm = s.bpm.to_string();
+            self.sec_num = s.num.to_string();
+        }
+    }
+
+    /// v424: per-frame follow of the playhead (never while a text field is
+    /// being edited — typing must not be re-pointed under the cursor).
+    fn sync_section_boxes(&mut self, typing: bool) {
+        if !typing && self.sec_k != self.box_section().min(self.tempo.len() - 1) {
+            self.refresh_section_boxes();
+        }
+    }
+
+    /// v424: THE add-section home: a new section at the playhead snapped to
+    /// the NEAREST bar (never bar 1 — section 0 owns it), inheriting the
+    /// section it splits.
+    fn add_tempo_section(&mut self) {
+        if self.sample_rate == 0 {
+            self.status =
+                "time section: start the audio engine first \u{2014} bars need a sample rate"
+                    .into();
+            return;
+        }
+        let map = self.tempo_now();
+        let c = map.compile(self.sample_rate);
+        let bb = c.bar_beat(self.backend.engine.pos());
+        let (num, _, _) = c.meter_of(bb.section);
+        let late = bb.beat as f64 + bb.frac >= num as f64 / 2.0;
+        let bar = bb.bar + u32::from(late);
+        if bar == 0 {
+            self.status = "time section not added: the playhead is in bar 1, which section 1 \
+                 owns \u{2014} move the playhead to a later bar first"
+                .into();
+            return;
+        }
+        let mut m = map;
+        match m.insert(bar) {
+            Ok(i) => {
+                let s = m.sections()[i];
+                self.set_tempo_map(m);
+                self.refresh_section_boxes();
+                self.status = format!(
+                    "time section {} added at bar {} \u{b7} {} bpm \u{b7} {}/{} (inherited) \u{b7} \
+                     edit it with the bpm / beat boxes while the playhead is inside it, \
+                     or click its ruler marker",
+                    i + 1,
+                    bar + 1,
+                    s.bpm,
+                    s.num,
+                    s.den
+                );
+            }
+            Err(e) => {
+                self.status = format!("time section not added at bar {}: {e}", bar + 1);
+            }
+        }
+    }
+
+    /// v424: edit section `k` (>= 1; section 0 is the boxes).
+    fn set_tempo_section(&mut self, k: usize, bpm: u32, num: u32, den: u32) {
+        let mut m = self.tempo_now();
+        let sub = m.sections().get(k).map_or(1, |s| s.sub);
+        if m.set(k, bpm, num, den, sub).is_ok() {
+            let s = m.sections()[k];
+            self.set_tempo_map(m);
+            self.status = format!(
+                "time section {} (bar {}): {} bpm \u{b7} {}/{}",
+                k + 1,
+                s.start_bar + 1,
+                s.bpm,
+                s.num,
+                s.den
+            );
+        }
+    }
+
+    /// v424: the bpm / beat boxes' commit while the playhead is inside a
+    /// section after the first.
+    fn commit_section_boxes(&mut self) {
+        let k = self.sec_k;
+        if k == 0 || k >= self.tempo.len() {
+            return;
+        }
+        let cur = self.tempo.sections()[k];
+        let bpm = self.sec_bpm.trim().parse::<u32>().unwrap_or(cur.bpm);
+        let num = self.sec_num.trim().parse::<u32>().unwrap_or(cur.num);
+        self.set_tempo_section(k, bpm, num, cur.den);
+        self.refresh_section_boxes();
+    }
+
+    /// v424: remove section `k` (the previous section extends over it).
+    fn remove_tempo_section(&mut self, k: usize) {
+        let mut m = self.tempo_now();
+        match m.remove(k) {
+            Ok(()) => {
+                self.set_tempo_map(m);
+                self.refresh_section_boxes();
+                self.status = format!(
+                    "time section {} removed \u{b7} section {} now runs to the next marker",
+                    k + 1,
+                    k
+                );
+            }
+            Err(e) => self.status = format!("time section not removed: {e}"),
         }
     }
 
@@ -26466,6 +26609,7 @@ impl App {
             } => {
                 self.client_name = Some(client_name.clone());
                 self.sample_rate = sample_rate;
+                self.publish_tempo(); // v424: compile the map for this rate
                 // Synth instances need the rate: create the default piano
                 // and every bound track synth now.
                 self.rebuild_all_synths();
@@ -28173,6 +28317,9 @@ impl App {
                 self.master_midi = m;
             }
         }
+        // v424: the bpm / beat boxes follow the section under the playhead.
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        self.sync_section_boxes(typing);
         // Tempo: automation drives the real metro_bpm atomic — mirror the
         // readout while transport runs (never while a text field is open).
         if self.backend.engine.transport_on() && ui.ctx().memory(|m| m.focused().is_none()) {
@@ -28943,7 +29090,7 @@ const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
 const TOPBAR_FOLD_AVAIL: f32 = 1138.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
-const TOPBAR_TAIL_FULL: f32 = 920.0;
+const TOPBAR_TAIL_FULL: f32 = 972.0;
 const TOPBAR_TAIL_FOLD: f32 = 600.0;
 const TOPBAR_TAIL_COMPACT: f32 = 346.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
@@ -29657,35 +29804,91 @@ fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
 /// commit could leave a rejected clamp (20..300 / 1..16) looking like the
 /// typed value.
 fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
-    ui.label("bpm");
+    // v424 (card t_8009db5f): while the playhead sits in a time section
+    // after the first, the boxes edit THAT section (READING CHECK) — the
+    // labels light in the accent tone and the hovers name it, so the
+    // strip never lies about which tempo a keystroke lands on.
+    let sec = app.sec_k.min(app.tempo.len() - 1);
+    let lab = |t: &str| {
+        if sec > 0 {
+            RichText::new(t).color(crate::kit::active_palette().accent)
+        } else {
+            RichText::new(t)
+        }
+    };
+    ui.label(lab("bpm"));
     // Bound straight to the app state: the old pattern of cloning
     // into a local EVERY FRAME wiped each keystroke before it could
     // land, so the box could never be edited (it snapped back to
     // the saved value). Commit to the engine on Enter / focus-out.
+    let bpm_hover = if sec > 0 {
+        format!(
+            "Tempo of time section {} (the playhead is inside it) \u{b7} 20..300 BPM. \
+             Press Enter to apply.",
+            sec + 1
+        )
+    } else {
+        "Grid tempo 20..300 BPM. Press Enter to apply; right-click for automation.".to_string()
+    };
     let bpm_rt = ui
         .add(
-            egui::TextEdit::singleline(&mut app.metro_bpm)
-                .desired_width(38.0)
-                .horizontal_align(egui::Align::Center)
-                .font(egui::TextStyle::Monospace),
+            egui::TextEdit::singleline(if sec > 0 {
+                &mut app.sec_bpm
+            } else {
+                &mut app.metro_bpm
+            })
+            .desired_width(38.0)
+            .horizontal_align(egui::Align::Center)
+            .font(egui::TextStyle::Monospace),
         )
-        .on_hover_text(
-            "Grid tempo 20..300 BPM. Press Enter to apply; right-click for automation.",
-        );
+        .on_hover_text(bpm_hover);
     app.bpm_rect = Some(bpm_rt.rect);
     let lost_bpm = bpm_rt.lost_focus();
-    ui.label("beat");
+    ui.label(lab("beat"));
+    let num_hover = if sec > 0 {
+        format!(
+            "Beats per measure of time section {} (the playhead is inside it) \u{b7} 1..16. \
+             Press Enter to apply.",
+            sec + 1
+        )
+    } else {
+        "Beats per measure 1..16. Press Enter to apply.".to_string()
+    };
     let num_rt = ui
         .add(
-            egui::TextEdit::singleline(&mut app.metro_num)
-                .desired_width(24.0)
-                .horizontal_align(egui::Align::Center)
-                .font(egui::TextStyle::Monospace),
+            egui::TextEdit::singleline(if sec > 0 {
+                &mut app.sec_num
+            } else {
+                &mut app.metro_num
+            })
+            .desired_width(24.0)
+            .horizontal_align(egui::Align::Center)
+            .font(egui::TextStyle::Monospace),
         )
-        .on_hover_text("Beats per measure 1..16. Press Enter to apply.");
+        .on_hover_text(num_hover);
     let lost_num = num_rt.lost_focus();
     if lost_bpm || lost_num {
-        app.commit_grid_tempo();
+        if sec > 0 {
+            app.commit_section_boxes();
+        } else {
+            app.commit_grid_tempo();
+        }
+    }
+    // v424: add a time section at the playhead (nearest bar). Rides the
+    // same small-button family as the neighbours; the ruler marker it
+    // creates carries the per-section editor.
+    if ui
+        .button(RichText::new("+ time").small())
+        .on_hover_text(
+            "Add a time section at the playhead (snapped to the nearest bar): from there \
+             the project has its own tempo and time signature. It starts as a copy of the \
+             section it splits; edit it with the bpm / beat boxes while the playhead is \
+             inside it, or click its marker on the ruler (remove lives there too). \
+             Ctrl+Z undoes.",
+        )
+        .clicked()
+    {
+        app.add_tempo_section();
     }
 }
 
@@ -41179,11 +41382,163 @@ fn skip_button(ui: &mut egui::Ui, to_start: bool) -> egui::Response {
     resp
 }
 
+/// v424 (card t_8009db5f): the time-section markers on the ruler — an
+/// accent line at each section's downbeat plus a small `bpm num/den` tag.
+/// Clicking a marker opens its editor (bpm / beats / denominator / remove).
+/// Paint tones are the kit's accent on the ruler bed (law 7: no new
+/// literals); the markers are interactions allocated AFTER the ruler's own,
+/// so their clicks win the hit-test over the scrub (v50 trap (b), used on
+/// purpose). Every edit goes through `App::set_tempo_section` /
+/// `remove_tempo_section` (one status voice, history via `ProjSnap.tempo_rest`).
+fn tempo_markers(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    rect: egui::Rect,
+    px: f64,
+    sr: f64,
+    x0: f32,
+) {
+    let Some(c) = app.tempo_compiled() else {
+        return;
+    };
+    let accent = crate::kit::active_palette().accent;
+    for k in 1..c.len() {
+        let (start, _) = c.section_bounds(k);
+        let x = x_of(x0, start, sr, px);
+        if x < rect.min.x - 1.0 || x > rect.max.x + 1.0 {
+            continue;
+        }
+        let Some(sec) = app.tempo.sections().get(k).copied() else {
+            continue;
+        };
+        let label = format!("{} {}/{}", sec.bpm, sec.num, sec.den);
+        let font = egui::FontId::proportional(10.0);
+        let tag = ui.painter().layout_no_wrap(label, font, accent);
+        // Right of the bar number the grid paints at the same downbeat.
+        let tag_pos = egui::pos2(x + 22.0, rect.min.y + 3.0);
+        ui.painter().line_segment(
+            [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+            egui::Stroke::new(2.0, accent),
+        );
+        let hit = egui::Rect::from_min_max(
+            egui::pos2(x - 3.0, rect.min.y),
+            egui::pos2(tag_pos.x + tag.size().x + 3.0, rect.max.y),
+        )
+        .intersect(rect);
+        let id = egui::Id::new(("tempo_marker", k));
+        let resp = ui.interact(hit, id, Sense::click());
+        let hot = resp.hovered();
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(
+                tag_pos - egui::vec2(2.0, 1.0),
+                tag.size() + egui::vec2(4.0, 2.0),
+            ),
+            2.0,
+            COL_RULER_BG,
+        );
+        ui.painter().galley(tag_pos, tag, accent);
+        if hot {
+            ui.painter().rect_stroke(
+                hit.shrink(0.5),
+                2.0,
+                egui::Stroke::new(1.0, accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let resp = resp.on_hover_text(format!(
+            "Time section {} \u{b7} starts at bar {} \u{b7} {} bpm \u{b7} {}/{}. \
+             Click to edit its tempo / time signature or remove it.",
+            k + 1,
+            sec.start_bar + 1,
+            sec.bpm,
+            sec.num,
+            sec.den
+        ));
+        if resp.clicked() {
+            app.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());
+        }
+        let mut remove = false;
+        let mut commit = false;
+        let mut den_pick = None;
+        egui::Popup::menu(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.label(
+                    RichText::new(format!("time section {} \u{b7} bar {}", k + 1, sec.start_bar + 1))
+                        .strong(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("bpm");
+                    let b = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut app.sec_edit.1)
+                                .desired_width(38.0)
+                                .horizontal_align(egui::Align::Center)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .on_hover_text("Tempo of this section, 20..300 BPM. Press Enter to apply.");
+                    ui.label("beat");
+                    let n = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut app.sec_edit.2)
+                                .desired_width(24.0)
+                                .horizontal_align(egui::Align::Center)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .on_hover_text(
+                            "Beats per measure of this section, 1..16. Press Enter to apply.",
+                        );
+                    commit = b.lost_focus() || n.lost_focus();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("beat =");
+                    for d in [2u32, 4, 8, 16] {
+                        if ui
+                            .add(egui::Button::selectable(sec.den == d, format!("1/{d}")))
+                            .on_hover_text(format!(
+                                "Time-signature denominator: the beat is a 1/{d} note \
+                                 (bpm stays quarter-note BPM)."
+                            ))
+                            .clicked()
+                        {
+                            den_pick = Some(d);
+                        }
+                    }
+                });
+                if ui
+                    .button("remove section")
+                    .on_hover_text(
+                        "Delete this time section: the previous section runs on through \
+                         its bars. Ctrl+Z brings it back.",
+                    )
+                    .clicked()
+                {
+                    remove = true;
+                    ui.close();
+                }
+            });
+        if commit && app.sec_edit.0 == k {
+            let bpm = app.sec_edit.1.trim().parse::<u32>().unwrap_or(sec.bpm);
+            let num = app.sec_edit.2.trim().parse::<u32>().unwrap_or(sec.num);
+            app.set_tempo_section(k, bpm, num, sec.den);
+            app.refresh_section_boxes();
+        }
+        if let Some(d) = den_pick {
+            app.set_tempo_section(k, sec.bpm, sec.num, d);
+        }
+        if remove {
+            app.remove_tempo_section(k);
+            break; // the table shifted under this loop
+        }
+    }
+}
+
 fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail, 20.0), Sense::click_and_drag());
     app.ruler_rect = Some(rect); // v35 R2 test hook
     let x0 = rect.min.x - app.hscroll;
     paint_grid(ui, app, rect, px, sr, true, x0, None);
+    tempo_markers(ui, app, rect, px, sr, x0);
     // Loop region on the ruler ("grid header"): a shaded span, plus two
     // draggable handles in area mode. Handles follow the snap setting.
     let (ls, le) = app.loop_region_eff();
@@ -65599,6 +65954,205 @@ mod tests {
             !app.backend.engine.rec_loop_armed(0),
             "off: one continuous take"
         );
+    }
+
+    // ---- v424 (card t_8009db5f): add-time-section button + per-section editors ----
+
+    /// A 48 kHz headless app with the map published (120 bpm 4/4 = one bar
+    /// is 96 000 samples) and the history seeded.
+    fn v424_rig(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.metro_num = "4".into();
+        let ctx = egui::Context::default();
+        frame_keys(&mut app, &ctx, vec![]);
+        frame_keys(&mut app, &ctx, vec![]);
+        (app, ctx)
+    }
+
+    const V424_BAR: u64 = 96_000;
+
+    /// Real click on the "+ time" button with the playhead at bar index 3,
+    /// 0.2 bar in: the section lands on bar index 3 (nearest bar), inherits
+    /// the split section, echoes through the strip, paints a ruler marker
+    /// and is ONE undo step.
+    #[test]
+    fn v424_add_section_click_snaps_to_bar_marks_ruler_and_undoes() {
+        let (mut app, ctx) = v424_rig("v424add");
+        assert!((app.tempo.len() == 1), "single section to start");
+        app.backend.engine.seek_to(3 * V424_BAR + V424_BAR / 5);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time button painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.tempo.len(), 2, "click adds ONE section: {}", app.status);
+        let s = app.tempo.sections()[1];
+        assert_eq!(s.start_bar, 3, "snapped to the nearest bar (0-based 3)");
+        assert_eq!((s.bpm, s.num, s.den), (120, 4, 4), "inherits the split section");
+        assert!(
+            app.status.contains("time section 2 added at bar 4"),
+            "echo through the strip: {:?}",
+            app.status
+        );
+        assert!(app.tempo_compiled().is_some(), "compiled map is published for the engine");
+        assert!(
+            app.backend.engine.tempo_map().is_some(),
+            "the engine received the map"
+        );
+        frame(&mut app, &ctx, vec![]);
+        let rr = app.ruler_rect.expect("ruler painted");
+        let tag = galley_at(&mut app, &ctx, "120 4/4").expect("ruler marker tag painted");
+        assert!(rr.contains(tag.center()), "marker tag sits on the ruler: {tag:?} vs {rr:?}");
+        // History: ONE step, Ctrl+Z removes the section, Ctrl+Shift+Z restores it.
+        frame_keys(&mut app, &ctx, vec![]);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert!((app.tempo.len() == 1), "undo removes the section: {}", app.status);
+        assert!(app.tempo_compiled().is_none(), "undo republishes the single-section (legacy) map");
+        v377_combo(&mut app, &ctx, egui::Key::Z, true);
+        assert_eq!(app.tempo.len(), 2, "redo restores it: {}", app.status);
+        assert_eq!(app.tempo.sections()[1].start_bar, 3);
+    }
+
+    /// The first bar belongs to section 1: adding there is refused with a
+    /// reason, not silently moved.
+    #[test]
+    fn v424_add_section_in_bar_one_is_refused_honestly() {
+        let (mut app, ctx) = v424_rig("v424bar1");
+        app.backend.engine.seek_to(V424_BAR / 10);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        assert!((app.tempo.len() == 1), "no section in bar 1");
+        assert!(app.status.contains("bar 1"), "reason echoed: {:?}", app.status);
+    }
+
+    /// READING CHECK: the bpm / beat boxes edit the section UNDER THE
+    /// PLAYHEAD. Typing into the boxes while the playhead sits in section 2
+    /// changes section 2 only; moving back to section 1 shows section 1's
+    /// untouched values.
+    #[test]
+    fn v424_boxes_edit_the_section_under_the_playhead() {
+        let (mut app, ctx) = v424_rig("v424box");
+        app.backend.engine.seek_to(3 * V424_BAR);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.tempo.len(), 2);
+        // Playhead inside section 2 now (it sits ON its downbeat).
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sec_k, 1, "boxes follow the playhead into section 2");
+        let l = label_center(&mut app, &ctx, "bpm").expect("bpm label painted");
+        click_pt(&mut app, &ctx, egui::pos2(l.x + 34.0, l.y));
+        type_into_focused(&mut app, &ctx, "90");
+        assert_eq!(app.tempo.sections()[1].bpm, 90, "section 2 took the typed tempo: {}", app.status);
+        assert_eq!(app.metro_bpm, "120", "section 1 untouched");
+        assert!(
+            app.status.contains("time section 2") && app.status.contains("90 bpm"),
+            "echo: {:?}",
+            app.status
+        );
+        // Beats box likewise.
+        let l = label_center(&mut app, &ctx, "beat").expect("beat label painted");
+        click_pt(&mut app, &ctx, egui::pos2(l.x + 24.0, l.y));
+        type_into_focused(&mut app, &ctx, "3");
+        assert_eq!(app.tempo.sections()[1].num, 3, "beats edit lands on section 2");
+        assert_eq!(app.metro_num, "4", "section 1 beats untouched");
+        // Back to section 1: the boxes show ITS values again.
+        app.backend.engine.seek_to(V424_BAR);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sec_k, 0);
+        assert!(galley_at(&mut app, &ctx, "120").is_some(), "section 1 tempo shown again");
+        // And the section is its own bpm in the compiled map.
+        let c = app.tempo_compiled().unwrap();
+        assert_eq!(c.meter_of(1).0, 3);
+    }
+
+    /// The ruler marker's popover edits tempo / beats / denominator and
+    /// removes the section; every step is undoable and persists.
+    #[test]
+    fn v424_marker_popover_edits_and_removes_section() {
+        let (mut app, ctx) = v424_rig("v424pop");
+        // Bar index 1: the marker must sit inside the grid's visible
+        // (clipped) x-range for its click to land.
+        app.backend.engine.seek_to(V424_BAR);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.tempo.len(), 2);
+        frame_keys(&mut app, &ctx, vec![]); // history sees the add as its own step
+        app.backend.engine.seek_to(0);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let tag = galley_at(&mut app, &ctx, "120 4/4").expect("marker tag");
+        click_pt(&mut app, &ctx, tag.center());
+        frame(&mut app, &ctx, vec![]);
+        // Denominator picker: 1/8.
+        let d8 = galley_at_last(&mut app, &ctx, "1/8").expect("1/8 button in the popover");
+        click_pt(&mut app, &ctx, d8.center());
+        assert_eq!(app.tempo.sections()[1].den, 8, "denominator pick lands: {}", app.status);
+        assert!(app.status.contains("4/8"), "echo names the new signature: {:?}", app.status);
+        frame_keys(&mut app, &ctx, vec![]); // …and the edit as another
+        // Persistence: a multi-section map saves as version 4 with the tempo object.
+        let pr = app.build_project("v424p".into());
+        assert_eq!(pr.version, 4, "multi-section stamps v4");
+        let t = pr.tempo.as_ref().expect("tempo written for >1 section");
+        assert_eq!(t.sections.len(), 2);
+        assert_eq!(t.sections[1].start_bar, 1);
+        assert_eq!(t.sections[1].den, 8);
+        // Remove through the popover.
+        let rm = galley_at_last(&mut app, &ctx, "remove section").expect("remove button");
+        click_pt(&mut app, &ctx, rm.center());
+        assert!((app.tempo.len() == 1), "remove deletes the section: {}", app.status);
+        assert!(app.status.contains("removed"), "echo: {:?}", app.status);
+        frame_keys(&mut app, &ctx, vec![]);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(app.tempo.len(), 2, "undo brings the removed section back");
+        assert_eq!(app.tempo.sections()[1].den, 8, "…with its edited signature");
+    }
+
+    /// Persistence both ways: a one-section project saves the unchanged v3
+    /// shape (no `tempo` key); a multi-section project round-trips through
+    /// the project file into a fresh app.
+    #[test]
+    fn v424_sections_persist_and_single_section_stays_v3() {
+        let (mut app, ctx) = v424_rig("v424persist");
+        let one = app.build_project("one".into());
+        assert!(one.tempo.is_none() && one.version == 3, "single section = today's v3 shape");
+        app.backend.engine.seek_to(4 * V424_BAR);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        app.set_tempo_section(1, 77, 7, 8);
+        let pr = app.build_project("two".into());
+        let json = serde_json::to_string(&pr).unwrap();
+        assert!(json.contains("\"tempo\""), "tempo object written");
+        let back: Project = serde_json::from_str(&json).unwrap();
+        let mut app2 = headless_app("v424persist2");
+        app2.sample_rate = 48_000;
+        let dir = std::env::temp_dir().join("v424persist2");
+        let _ = std::fs::create_dir_all(&dir);
+        app2.apply_load(&dir, &back, &LoadSel::all());
+        assert_eq!(app2.tempo.len(), 2, "section restored from the file");
+        let s = app2.tempo.sections()[1];
+        assert_eq!((s.start_bar, s.bpm, s.num, s.den), (4, 77, 7, 8));
+        assert!(app2.tempo_compiled().is_some(), "restored map is published");
+    }
+
+    /// The button + marker + popover controls all carry hover copy (the
+    /// top-bar corridor pin v182_topbar_hover_completeness covers the
+    /// button; this one covers the ruler marker + popover source).
+    #[test]
+    fn v424_tempo_marker_controls_carry_hover_copy() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").unwrap_or(srcs.len())];
+        let span = &prod[prod.find("fn tempo_markers(").unwrap()
+            ..prod.find("fn ruler_row(").unwrap()];
+        for ctl in [".button(", "Button::selectable", "TextEdit::singleline", "ui.interact("] {
+            for (i, _) in span.match_indices(ctl) {
+                let win = &span[i..(i + 700).min(span.len())];
+                assert!(
+                    win.contains("on_hover_text"),
+                    "marker control without hover copy near: {}",
+                    win.chars().take(60).collect::<String>().replace('\n', " ")
+                );
+            }
+        }
     }
 
     /// v423 (card t_3e7112b4): the per-track loop-record "l" chip is RETIRED
