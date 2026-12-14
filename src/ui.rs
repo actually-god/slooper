@@ -31674,6 +31674,8 @@ pub(crate) fn win_id_hints(app: &App) -> String {
 const ROLL_WIN_ID: &str = "piano_roll_win";
 /// v505: ctx temp-data key of the roll body scroll extent (content, viewport).
 const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
+/// v512: (content, viewport) of the main toolbar scroll, read by the pin.
+const TOOLBAR_SCROLL_EXTENT: &str = "toolbar_scroll_extent";
 /// v385: the automation manager's floating-window id (same law).
 const AUTO_WIN_ID: &str = "dynwin-auto";
 
@@ -41072,8 +41074,25 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         let fence = ui.max_rect();
         let start = ui.cursor().min;
         let rect = egui::Rect::from_min_max(start, fence.max);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-            grid_toolbar(ui, app);
+        // v512 (card t_ffd1fbaf, UI sweep main GUI x scroll): the toolbar
+        // row is wider than the 780 px window floor ("loop" / "current
+        // longest" sat off-screen). It rides the shared
+        // `kit::solid_scroll` horizontally: the bar paints ONLY while the
+        // row overflows; the scroll viewport also fences the unbounded row.
+        let tb_out = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                crate::kit::solid_scroll(
+                    ui,
+                    |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, true]),
+                    |ui| grid_toolbar(ui, app),
+                )
+            })
+            .inner;
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(TOOLBAR_SCROLL_EXTENT),
+                (tb_out.content_size, tb_out.inner_rect.size()),
+            )
         });
         let start2 = ui.cursor().min;
         let rect2 = egui::Rect::from_min_max(start2, fence.max);
@@ -123986,6 +124005,64 @@ mod tests {
         assert!(lane_yield_y(tag, 3.0, 17.0, 2.0) > tag.max.y, "shares columns -> yields");
         assert_eq!(lane_yield_y(tag, 50.0, 17.0, 2.0), 2.0, "clear columns -> stays");
         assert_eq!(lane_yield_y(tag, 3.0, 17.0, 20.0), 20.0, "already below -> stays");
+    }
+
+    /// v512 (card t_ffd1fbaf, UI sweep main GUI x scroll): the toolbar row
+    /// outgrows narrow windows; it scrolls horizontally on the shared
+    /// `kit::solid_scroll` and paints NO bar while it fits. At 780x480 the
+    /// scroll content must be wider than the viewport, the whole content is
+    /// reachable (hit-tested via max offset), and a bar paints; at 1440 the
+    /// row fits and nothing paints.
+    #[test]
+    fn v512_main_toolbar_scrolls_when_it_cannot_fit() {
+        fn run(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> ((egui::Vec2, egui::Vec2), Vec<egui::Rect>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let bars = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(r) if r.rect.height() <= 14.0 && r.rect.width() > 200.0 && r.rect.min.y < 110.0 => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            let e = ctx.data(|d| d.get_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT))).expect("toolbar extent");
+            (e, bars)
+        }
+        for (label, sz, over) in [("default", egui::vec2(1440.0, 853.0), false), ("min", egui::vec2(780.0, 480.0), true)] {
+            let mut app = headless_app("v512tb");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            frame(&mut app, &ctx, vec![]);
+            for w in 0..win_count(&app) {
+                set_visible(&mut app, w, false);
+            }
+            let mut r = run(&mut app, &ctx, sz);
+            for _ in 0..4 {
+                r = run(&mut app, &ctx, sz);
+            }
+            let ((content, view), bars) = r;
+            eprintln!("V512DIAG {label}: content {content:?} view {view:?} bars {bars:?}");
+            if over {
+                assert!(content.x > view.x + 1.0, "{label}: content {content:?} must outgrow {view:?}");
+                assert!(bars.iter().any(|b| b.width() >= view.x - 2.0), "{label}: a scrollbar paints: {bars:?}");
+            } else {
+                assert!(content.x <= view.x + 1.0, "{label}: fits ({content:?} vs {view:?})");
+                assert!(!bars.iter().any(|b| b.width() >= view.x - 2.0), "{label}: no bar when it fits: {bars:?}");
+            }
+        }
+        // Source polarity (split needles): the toolbar rides the shared helper.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").unwrap_or(src.len())];
+        let cp = &prod[prod.find(concat!("fn central_", "panels(")).unwrap()..];
+        assert!(cp.contains(concat!("kit::solid_", "scroll(")), "toolbar uses the shared helper");
     }
 
 }
