@@ -106,6 +106,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Kernel",
     "Win32_Storage_FileSystem",
     "Win32_System_Memory",
+    # v410 `--run-script`: AttachConsole for the GUI-subsystem exe (G13).
+    "Win32_System_Console",
 ] }
 
 [workspace]
