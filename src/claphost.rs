@@ -1906,6 +1906,8 @@ pub struct ClapStageEntry {
     preset_cache: std::sync::Mutex<Option<Vec<PresetLocation>>>,
     /// 0 = plugin declares no audio input ports (an instrument).
     in_ports: u32,
+    /// v435: a non-main input port was found and is fed (RtState::sc_channels > 0).
+    sc_bus: bool,
     /// v400: the plugin advertises the CLAP note dialect (see open).
     note_tuning: bool,
     midi_drops: std::sync::Arc<AtomicU64>,
@@ -2430,6 +2432,9 @@ impl ClapStageEntry {
 }
 
 impl StageEntry for ClapStageEntry {
+    fn has_sc_bus(&self) -> bool {
+        self.sc_bus
+    }
     /// v116: an RT guard catch PARKS the entry — surface that through the
     /// v42 seam so engine/UI bypass display treats a dead CLAP exactly
     /// like a dead VST (Relaxed mirror, same discipline as RtStageEntry).
@@ -3343,6 +3348,7 @@ fn open_inner(
         discovery_factory,
         preset_cache: std::sync::Mutex::new(None),
         in_ports,
+        sc_bus: sc_channels > 0,
         note_tuning,
         midi_drops: std::sync::Arc::new(AtomicU64::new(0)),
         host_slot,
@@ -3957,6 +3963,20 @@ pub(crate) mod tests {
         assert!(worst < 1e-5, "un-fed SC port must leave a pure echo (worst {worst})");
         assert_eq!(e.plug_value(11), Some(0.0), "no non-null SC energy presented");
         assert_eq!(e.plug_value(10), Some(0.0), "sc_sum must stay exactly zero");
+    }
+
+    /// v435 (card t_6aad5b7c): `has_sc_bus` is true for the non-main-port
+    /// SC fixture and false for a plain CLAP (negative control).
+    #[test]
+    fn v435_clap_has_sc_bus_follows_the_non_main_port() {
+        let (Some(sc), Some(plain)) = (fixture_sc_clap(), fixture_clap()) else {
+            return;
+        };
+        let a = open(&sc, Some("com.slooper.fixture-sc"), 48_000, None, None).expect("sc opens");
+        assert!(crate::vsthost::StageEntry::has_sc_bus(&*a), "SC port => bus");
+        let b = open(&plain, Some("com.slooper.fixture-gain"), 48_000, None, None)
+            .expect("gain opens");
+        assert!(!crate::vsthost::StageEntry::has_sc_bus(&*b), "no extra port => none");
     }
 
     #[test]
