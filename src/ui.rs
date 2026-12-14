@@ -3425,6 +3425,8 @@ pub struct App {
     /// re-RECORDED every frame by float owner / dock pass; the sync pass
     /// turns it into the container rect. Absent = body did not draw = hide.
     embed_slot: std::collections::HashMap<u64, [f32; 4]>,
+    /// v456: last scroll offset (physical px) posted per embed container.
+    embed_scroll: std::collections::HashMap<u64, (i32, i32)>,
     /// W8b p2-b: last visibility command per container (hide-policy
     /// coalescer — only flips post a `ShowWindow`).
     embed_vis: std::collections::HashMap<u64, bool>,
@@ -4433,6 +4435,7 @@ impl App {
             embed_hwnd: None,
             embed_sync: std::collections::HashMap::new(),
             embed_slot: std::collections::HashMap::new(),
+            embed_scroll: std::collections::HashMap::new(),
             embed_vis: std::collections::HashMap::new(),
             embed_live: Vec::new(),
             chrome_closing: std::collections::HashSet::new(),
@@ -24338,8 +24341,51 @@ impl App {
         // sync pass lands the slot back at the same live scale, so the
         // container's physical size is the plugin's px at 100 %, 150 %,
         // or after a per-monitor DPI change.
-        let (sw, sh) = crate::vstedit::editor_slot_points(size, ui.ctx().pixels_per_point());
+        let ppp = ui.ctx().pixels_per_point();
+        let (sw, sh) = crate::vstedit::editor_slot_points(size, ppp);
         let want = egui::vec2(sw, sh);
+        // v456: a plugin area larger than the offered slot scrolls (the
+        // container stays pinned at the slot origin, the plugin child is
+        // offset inside it) instead of silently clipping.
+        let max = if offered.is_finite() {
+            crate::vstedit::embed_scroll_extent((sw, sh), (offered.width(), offered.height()))
+        } else {
+            (0.0, 0.0)
+        };
+        if xid != 0 && (max.0 > 0.0 || max.1 > 0.0) {
+            let old_scroll_style = ui.spacing().scroll;
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            let out = egui::ScrollArea::both()
+                .id_salt(("embed-scroll", xid))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.allocate_exact_size(want, egui::Sense::hover());
+                });
+            ui.spacing_mut().scroll = old_scroll_style;
+            let vp = out.inner_rect;
+            let vmax = crate::vstedit::embed_scroll_extent((sw, sh), (vp.width(), vp.height()));
+            let off = crate::vstedit::embed_scroll_offset_px(
+                (out.state.offset.x, out.state.offset.y),
+                vmax,
+                ppp,
+            );
+            if vp.width() > 4.0 && vp.height() > 4.0 {
+                self.embed_slot
+                    .insert(xid, [vp.min.x, vp.min.y, vp.width(), vp.height()]);
+            }
+            if self.embed_scroll.get(&xid) != Some(&off) {
+                self.embed_scroll.insert(xid, off);
+                crate::vsthost::post(move || {
+                    crate::vstedit::set_container_scroll(xid, off.0, off.1);
+                });
+            }
+            return;
+        }
+        if xid != 0 && self.embed_scroll.remove(&xid).is_some() {
+            crate::vsthost::post(move || {
+                crate::vstedit::set_container_scroll(xid, 0, 0);
+            });
+        }
         let rect = ui.allocate_at_least(want, egui::Sense::hover()).1.rect;
         let slot = if offered.is_finite() {
             rect.intersect(offered)
