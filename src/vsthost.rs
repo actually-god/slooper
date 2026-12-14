@@ -338,7 +338,7 @@ pub trait StageEntry: Send + Sync {
     fn per_note_tuning(&self) -> bool {
         false
     }
-    /// v401: how [`crate::audio::stage_edo_m`] must deliver the EDO residual to
+    /// v401: how [`crate::audio::stage_edo`] must deliver the EDO residual to
     /// this entry — derived from the two capability flags (VST3 `kTuningTypeID`
     /// wins; CLAP note dialect next; everything else keeps the bend path).
     fn tune_mode(&self) -> crate::audio::TuneMode {
@@ -10165,7 +10165,7 @@ mod tests {
 #[cfg(test)]
 mod v401_tests {
     use super::*;
-    use crate::audio::{stage_edo_m, tune_raw, tune_st, TuneMode, TUNE_KEY, TUNE_PANIC};
+    use crate::audio::{stage_edo, tune_raw, tune_st, TuneMode, TUNE_KEY, TUNE_PANIC};
     use std::path::PathBuf;
 
     fn fixture(dir: &str, stem: &str) -> PathBuf {
@@ -10295,14 +10295,14 @@ mod v401_tests {
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
         let mut res = [0.0f32; 16];
         for &k in keys {
-            stage_edo_m(&mut evq, 16, 3, 0, k, 100, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
+            stage_edo(&mut evq, 16, 3, 0, k, 100, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
         }
         entry.process_with_midi(&inp, &mut outp, &evq);
         entry.process(&inp, &mut outp);
         if !off_keys.is_empty() {
             evq.clear();
             for &k in off_keys {
-                stage_edo_m(&mut evq, 8, 0, 0, k, 0, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
+                stage_edo(&mut evq, 8, 0, 0, k, 0, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
             }
             entry.process_with_midi(&inp, &mut outp, &evq);
             entry.process(&inp, &mut outp);
@@ -10437,7 +10437,7 @@ mod v401_tests {
         );
         let mut evq = Vec::new();
         let mut res = [0.0f32; 16];
-        stage_edo_m(&mut evq, 16, 3, 0, 61, 100, &mut res, load.entry.tune_mode());
+        stage_edo(&mut evq, 16, 3, 0, 61, 100, &mut res, load.entry.tune_mode());
         assert!(
             evq.iter().all(|(_, m)| m[0] < 0xF0),
             "bend-path stream carries no private markers: {evq:?}"
@@ -10457,8 +10457,8 @@ mod v401_tests {
         ] {
             let (mut a, mut b) = (Vec::new(), Vec::new());
             let mut res = [0.0f32; 16];
-            stage_edo_m(&mut a, 7, kind, ch, d1, d2, &mut res, TuneMode::Off);
-            stage_edo_m(&mut b, 7, kind, ch, d1, d2, &mut res, TuneMode::Vst3);
+            stage_edo(&mut a, 7, kind, ch, d1, d2, &mut res, TuneMode::Off);
+            stage_edo(&mut b, 7, kind, ch, d1, d2, &mut res, TuneMode::Vst3);
             assert_eq!(a, b, "kind {kind}: tuned flag must not change a 12-EDO stream");
             assert_eq!(a.len(), 1);
         }
@@ -10472,14 +10472,14 @@ mod v401_tests {
         let _t = Tune::set(24, 60);
         let mut evq = Vec::new();
         let mut res = [0.0f32; 16];
-        stage_edo_m(&mut evq, 10, 3, 1, 61, 99, &mut res, TuneMode::Vst3);
+        stage_edo(&mut evq, 10, 3, 1, 61, 99, &mut res, TuneMode::Vst3);
         assert_eq!(evq.len(), 3, "mark + key + note-on, no bend: {evq:?}");
         assert_eq!(evq[0].1, [0xF5, (tune_raw(0.5) & 0x7F) as u8, (tune_raw(0.5) >> 7) as u8]);
         assert_eq!(evq[1].1, [TUNE_KEY, 61, 0]);
         assert_eq!(evq[2].1, [0x91, 60, 99]);
         assert_eq!(res[1], 0.0, "wheel residual stays zero on the per-note path");
         evq.clear();
-        stage_edo_m(&mut evq, 4, 0, 1, 61, 0, &mut res, TuneMode::Vst3);
+        stage_edo(&mut evq, 4, 0, 1, 61, 0, &mut res, TuneMode::Vst3);
         assert_eq!(
             evq.iter().map(|x| x.1).collect::<Vec<_>>(),
             vec![[TUNE_KEY, 61, 0], [0x81, 60, 0]]
@@ -10532,7 +10532,7 @@ mod v401_tests {
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
         let mut res = [0.0f32; 16];
         for &k in keys {
-            stage_edo_m(&mut evq, 8, 3, 0, k, 110, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
+            stage_edo(&mut evq, 8, 3, 0, k, 110, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
         }
         let mut all = Vec::new();
         for b in 0..90 {
