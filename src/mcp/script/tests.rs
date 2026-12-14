@@ -860,7 +860,7 @@ fn scripting_doc_blocks() -> Vec<(usize, String, String)> {
 fn v427_scripting_doc_every_slscript_block_parses_and_plans() {
     let blocks = scripting_doc_blocks();
     let slscript: Vec<_> = blocks.iter().filter(|(_, k, _)| k == "slscript").collect();
-    assert_eq!(slscript.len(), 3, "quick start + batch-mute + render-stems are the slscript blocks");
+    assert_eq!(slscript.len(), 4, "quick start + batch-mute + render-stems + section-tempos are the slscript blocks");
     let tools = crate::mcp::tools::table();
     for (line, _, text) in &slscript {
         let script = parse(text).unwrap_or_else(|e| panic!("doc block at line {line} must parse: {e:?}"));
@@ -946,6 +946,25 @@ fn v427_scripting_doc_quick_start_and_batch_mute_run_through_dispatcher() {
         let g = crate::mcp::testkit::structured(&mut app, "mixer.get", json!({ "track": t }));
         assert_eq!(g["mute"], json!(true), "track {t} muted by the recipe");
     }
+}
+
+/// v436 (card t_a8287948): the section-tempos recipe runs through the real
+/// dispatcher on a headless app and lands in the App's own tempo map.
+#[test]
+fn v436_scripting_doc_section_tempos_recipe_runs_through_dispatcher() {
+    let blocks = scripting_doc_blocks();
+    let (line, _, text) = blocks
+        .iter()
+        .find(|(_, _, t)| t.contains("\"name\":\"section-tempos\""))
+        .expect("section-tempos recipe is in the doc");
+    let mut app = headless_app("v436doc");
+    app.sample_rate = 48_000;
+    let r = go(&mut app, text, &no_vars(), Mode::Write);
+    assert_eq!(r.exit, ExitCode::Ok, "section-tempos recipe (doc line {line}) must run: {:?}", r.error);
+    let l = crate::mcp::testkit::structured(&mut app, "tempo.sections.list", json!({}));
+    assert_eq!(l["count"], json!(3), "{l}");
+    assert_eq!(l["sections"][1]["beats"], json!(3));
+    assert_eq!(l["sections"][2]["bpm"], json!(140));
 }
 
 #[test]
