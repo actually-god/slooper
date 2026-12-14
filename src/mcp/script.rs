@@ -736,13 +736,13 @@ pub fn plan(
                         max_mode.name()
                     )));
                 }
-                let (resolved, _) = resolve(args, &env).map_err(&bad)?;
+                let (resolved, _) = resolve(args, &env).map_err(bad)?;
                 if let Some(n) = protected_setting(tool, &resolved) {
                     return Err(bad(format!("a script may not change `{n}` (the user's Settings toggle is the only lever)")));
                 }
-                check_schema(def, args).map_err(&bad)?;
+                check_schema(def, args).map_err(bad)?;
                 for c in expect {
-                    resolve(&c.operand, &env).map_err(&bad)?;
+                    resolve(&c.operand, &env).map_err(bad)?;
                 }
                 seq += 1;
                 required = required.max(mode);
@@ -760,7 +760,7 @@ pub fn plan(
                 }
             }
             Step::Set { name, value } => {
-                let (v, pending) = resolve(value, &env).map_err(&bad)?;
+                let (v, pending) = resolve(value, &env).map_err(bad)?;
                 if pending {
                     env.vals.remove(name);
                     env.runtime.insert(name.clone());
@@ -772,9 +772,9 @@ pub fn plan(
             Step::Assert { conds } => {
                 for c in conds {
                     if let Subject::Ref(r) = &c.subject {
-                        subject_ref(r, &env).map_err(&bad)?;
+                        subject_ref(r, &env).map_err(bad)?;
                     }
-                    resolve(&c.operand, &env).map_err(&bad)?;
+                    resolve(&c.operand, &env).map_err(bad)?;
                 }
             }
         }
