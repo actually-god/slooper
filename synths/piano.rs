@@ -1,5 +1,5 @@
 // ============================================================ slooper ==
-// slooper-synth-version: 10
+// slooper-synth-version: 11
 // piano.rs — the default slooper synthesizer: a REAL piano.
 //
 // A compact sample-player for the 'Piano 1' (GM acoustic grand)
@@ -209,10 +209,15 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, _ch: u8, note: u8, vel: u8) {
         return;
     }
     // Zones are key-sorted and contiguous; the top zone extends past its
-    // recorded hi so keys above the piano's range still sound.
+    // recorded hi so keys above the piano's range still sound. The zone
+    // is chosen from the TUNED key (the pitch that actually sounds), so at
+    // N != 12 EDO each key picks the recording of the pitch it plays; at
+    // 12-EDO vnote == note exactly, so the choice is unchanged. Note-off /
+    // pressed / hold stay on the PHYSICAL key (Voice.key below).
+    let zkey = slooper_vnote(note).round().clamp(0.0, 127.0) as u8;
     let mut zi = p.zones.len() - 1;
     for (i, z) in p.zones.iter().enumerate() {
-        if note <= z.hi {
+        if zkey <= z.hi {
             zi = i;
             break;
         }
