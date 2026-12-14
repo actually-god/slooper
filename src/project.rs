@@ -84,6 +84,10 @@ fn unity_gain() -> f32 {
     1.0
 }
 
+fn chain_on_default() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjTrack {
     pub vol: u8,
@@ -97,6 +101,12 @@ pub struct ProjTrack {
     /// pre-v215 files load with no solos.
     #[serde(default)]
     pub solo: bool,
+    /// v402 (card t_baf9fa60): whole-chain enable for this track's mixer
+    /// chain (false = the chain is bypassed as a unit; slots + plugin
+    /// state stay). `serde(default = true)`: pre-v402 files load with
+    /// every chain enabled.
+    #[serde(default = "chain_on_default", rename = "chain_on")]
+    pub chain_on: bool,
     #[serde(default)]
     pub fx: Vec<TrackFxSave>,
     /// Full mixer chain (scripts + plugins). Preferred over `fx` when
@@ -391,6 +401,7 @@ mod tests {
                 pan: 64,
                 on: true,
                 solo: false, // v215 field (fixture default)
+                chain_on: true, // v402 field (fixture default)
                 poly: false,
                 color: None,
                 clip_xf: 1,          // v219 field (fixture default: sine)
@@ -466,6 +477,38 @@ mod tests {
         let back: Project = serde_json::from_str(&s).unwrap();
         assert_eq!(back.tracks[0].lanes[0][0].gain, 0.5);
         assert_eq!(back.tracks[0].lanes[0][0].fade_in, 100);
+    }
+
+    #[test]
+    fn v402_chain_on_defaults_true_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("sp-v402-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Old file: no chain_on key -> enabled (back-compat).
+        let old = dir.join("old.slooper");
+        std::fs::write(
+            &old,
+            r#"{"format":"slooper-project","version":1,"name":"old",
+            "metro":{"bpm":120,"num":4,"sub":3},
+            "quantize":{"q_sub":3,"snap_sub":3,"auto":false,"loop_tl":true},
+            "playhead":0,
+            "tracks":[{"vol":100,"gain":80,"pan":64,"on":true,"fx":[],"lanes":[[],[]]}],
+            "n_tracks":null,"assets":[]}"#,
+        )
+        .unwrap();
+        let loaded = load(&old).unwrap();
+        assert!(loaded.tracks[0].chain_on, "pre-v402 file loads chain-enabled");
+        // Explicit false survives a save/load round trip; true stays true.
+        let mut proj = loaded;
+        proj.tracks[0].chain_on = false;
+        let out = dir.join("new.slooper");
+        save(&out, &proj).unwrap();
+        let txt = std::fs::read_to_string(&out).unwrap();
+        assert!(txt.contains("\"chain_on\": false"), "the file carries the flag");
+        assert!(!load(&out).unwrap().tracks[0].chain_on, "false round-trips");
+        proj.tracks[0].chain_on = true;
+        save(&out, &proj).unwrap();
+        assert!(load(&out).unwrap().tracks[0].chain_on, "true round-trips");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -662,6 +705,7 @@ mod tests {
                 pan: 64,
                 on: true,
                 solo: false, // v215 field (fixture default)
+                chain_on: true, // v402 field (fixture default)
                 fx: Vec::new(),
                 chain: Vec::new(),
                 lanes: vec![vec![clip]],

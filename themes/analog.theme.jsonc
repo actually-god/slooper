@@ -308,6 +308,38 @@
         { "kind": "rect", "x": "=$rect.x + 2.5", "y": "=$rect.y + 2.5", "w": "=sel($rec, $rect.w - 5.0, 0.0)", "h": "=$rect.h - 5.0",
           "radius": 7.0, "fill": "=rgba(0, 0, 0, 0.0)", "stroke": "#f07f66", "stroke_width": 1.5 }
       ]
+    },
+    // v397 (ANALOG-S7): the MASTER OUT analyzer + meter HOUSINGS. These two
+    // kinds take ONLY paint[] + the engine toggles (no chrome — it would
+    // cover the bars): `paint` is evaluated ONCE per frame over the face
+    // AFTER the base painter, `mask` / `trace` ask the painter for the LED
+    // ladder (POINTS spectrum + the meter) and the phosphor afterglow (LINE
+    // spectrum only). PAINT ONLY: bar x/width (3 px pitch), the dB/frequency
+    // mapping and the -12/-3 dB band edges stay the engine's; the bezel is a
+    // 1 px wood ring INSIDE the panel (the axis text starts 1-2 px in and
+    // stays unobstructed). Decorative tones, exempt like the sep family
+    // (wood #4a3524 1.47 on panel; ticks #8a7d68 4.63 on the groove).
+    "spectrum": {
+      "mask": "ladder",
+      "trace": "phosphor",
+      "paint": [
+        { "kind": "rect", "x": "=$rect.x", "y": "=$rect.y", "w": "=$rect.w", "h": "=$rect.h",
+          "radius": 2.0, "fill": "#00000000", "stroke": "#4a3524", "stroke_width": 1.0 }
+      ]
+    },
+    "meter": {
+      "mask": "ladder",
+      "paint": [
+        { "kind": "rect", "x": "=$rect.x", "y": "=$rect.y", "w": "=$rect.w", "h": "=$rect.h",
+          "radius": 1.0, "fill": "#00000000", "stroke": "#4a3524", "stroke_width": 1.0 },
+        // The band edges PRINTED on the face (F7): a 2 px notch in the left
+        // margin at the -12 / -3 dB edges — y = the meter's own dB law
+        // (rect.max.y - (db + 60) / 66 * rect.h), constants only.
+        { "kind": "rect", "x": "=$rect.x", "y": "=$rect.y + $rect.h * 0.272727 - 0.75",
+          "w": 2.0, "h": 1.5, "fill": "#8a7d68" },
+        { "kind": "rect", "x": "=$rect.x", "y": "=$rect.y + $rect.h * 0.136364 - 0.75",
+          "w": 2.0, "h": 1.5, "fill": "#8a7d68" }
+      ]
     }
   },
 
@@ -514,16 +546,22 @@
       // center. The tip slides with $vm.master.level — the SAME published
       // meter state the bars and numeric readouts use (one source, § 11.8
       // honesty); the METER_* bars keep their fixed colors underneath and
-      // the readouts are never replaced. Fixed dimensions: the face is
-      // 58 pt wide and >= 56 pt tall at every dock size, so the needle
-      // (30 pt) + dome (32 pt) ride its foot at any height.
+      // the readouts are never replaced. v397 (S7, defect D3): the needle
+      // is anchored over the BAR COLUMNS only — the two bars span x 2..36 of
+      // the 58 pt face (centre x 19, i.e. 10 pt left of the face centre) and
+      // the dB label column starts at x 38, so a dome of r 18 (half-extent
+      // 18*cos40 = 13.8 -> x 5..33, short of the tick strip at x 34) + a tip
+      // swing of +-10 never reach a label galley;
+      // the hub sits 26 pt above the face foot, clear of the L/R letters
+      // (their tops are ~19 pt up). Pinned by v397_vu_needle_clear_of_label_
+      // galleys at three meter heights.
       { "id": "vu_needle", "layer": "surface",
-        "anchors": [ { "surface": "master.meter", "point": "bottom" } ],
+        "anchors": [ { "surface": "master.meter", "point": "bottom", "offset": [-10.0, -26.0] } ],
         "primitives": [
-          { "kind": "arc", "cx": "=$a[0].x", "cy": "=$a[0].y", "r": 32.0,
+          { "kind": "arc", "cx": "=$a[0].x", "cy": "=$a[0].y", "r": 18.0,
             "a0": -140.0, "a1": -40.0, "width": 1.0, "color": "#8a7d68" },
           { "kind": "line", "x0": "=$a[0].x", "y0": "=$a[0].y",
-            "x1": "=$a[0].x + ($vm.master.level - 0.5) * 36.0", "y1": "=$a[0].y - 30.0",
+            "x1": "=$a[0].x + ($vm.master.level - 0.5) * 20.0", "y1": "=$a[0].y - 17.0",
             "width": 2.0, "color": "#d9a45f" },
           { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y", "r": 2.5,
             "fill": "#d9a45f" }
