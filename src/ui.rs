@@ -86,7 +86,7 @@ pub(crate) mod igraph_view;
 pub(crate) mod mcp_clips;
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
 #[cfg(test)]
-#[path = "../mcp/script/tests.rs"]
+#[path = "mcp/script/tests.rs"]
 mod v405_script_pins;
 
 /// v293/MCP-09: `export.render` / `export.status` (card t_48c356ad, slice 4a)
