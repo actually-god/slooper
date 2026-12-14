@@ -6037,6 +6037,11 @@ impl App {
             };
             // Plain/Ctrl click toggles; a Shift run is purely additive.
             let want = if shift { true } else { !cur };
+            // § 6.2 (v446): a run may span a cycle-disqualified row — skip it,
+            // never store it (the RT assumes a DAG).
+            if want && !cur && s != 0 && route_closes_cycle(self, t, (s - 1) as usize) {
+                continue;
+            }
             if want == cur {
                 continue; // no-op entries change nothing and echo nothing
             }
@@ -99280,6 +99285,49 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(!galley_centers(&mut app, &ctx, "R4", true).is_empty(), "master + 3 buses = R4");
+    }
+
+    /// v446 (audio comment sweep, routing.rs "cycle residue impossible"):
+    /// a Shift+click RUN must honour the same § 6.2 cycle refusal as the
+    /// single-click rows. Track 2 (idx 1) already feeds Track 1 (idx 0);
+    /// a run Master..Track 4 on Track 1's popup spans Track 2 (the disabled
+    /// candidate) — it must be SKIPPED, never stored, or a cycle reaches the
+    /// RT materialization (`debug_assert` in debug, undefined order in
+    /// release). Drives the real toggle seam, then reads the engine.
+    #[test]
+    fn v446_route_shift_run_skips_cycle_closing_dest() {
+        let (mut app, _ctx) = v197_mix("v446run");
+        app.set_track_route(1, 1u128 << 0, false);
+        app.route_apply_toggle(0, 0, false); // Master: toggles OFF, anchor = slot 0
+        app.route_apply_toggle(0, 3, true); // Shift run slot 0..=3 (Track 4)
+        assert_eq!(
+            app.trk_route[0],
+            1u128 << 2,
+            "run keeps Track 3, skips the cycle-closing Track 2 and self"
+        );
+        assert!(app.trk_route_master[0], "the run turned Master back on");
+        assert_eq!(app.backend.engine.track_route(0), 1u128 << 2, "engine stores the same set");
+        let mut masks = [0u128; MAX_LOOPS];
+        let mut master = [true; MAX_LOOPS];
+        for t in 0..MAX_LOOPS {
+            masks[t] = app.backend.engine.track_route(t);
+            master[t] = app.backend.engine.track_route_master(t);
+        }
+        let (_, dropped) = crate::audio::routing::normalize_routes(
+            &(0..4)
+                .map(|t| {
+                    let mut r: Vec<u8> = (0..MAX_LOOPS as u8)
+                        .filter(|d| masks[t] & (1u128 << d) != 0)
+                        .collect();
+                    if master[t] {
+                        r.push(255);
+                    }
+                    r
+                })
+                .collect::<Vec<_>>(),
+            4,
+        );
+        assert_eq!(dropped, 0, "the stored routes are already a DAG (loader breaker drops nothing)");
     }
 
     /// R5 + § 10 hover contract: the badge's hover lists destinations;
