@@ -5860,6 +5860,39 @@ impl App {
         };
     }
 
+    /// v434 (docs/TEMPO-MAP-DESIGN.md D7): set the tempo-follow mode on
+    /// every selected clip — the store side of the clip-menu toggle. Same
+    /// selection rules as [`Self::color_selection`] (the pick lands on the
+    /// whole selection) and undoable the same way. The engine cards
+    /// (tm-toggle-midi/-audio) read `Clip.follow`; this is the GUI's write.
+    fn follow_selection(&mut self, f: crate::tempo::Follow) {
+        let mut n = 0usize;
+        for &(t, k, c) in self.sel_clips.iter() {
+            if let Some(cl) = self
+                .arr
+                .tracks
+                .get_mut(t)
+                .and_then(|tr| tr.lanes.get_mut(k))
+                .and_then(|ln| ln.clips.get_mut(c))
+            {
+                cl.follow = f;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        self.push_project();
+        self.status = match f {
+            crate::tempo::Follow::Time => format!(
+                "{n} clip(s): preserve time \u{b7} footprint and speed stay put across tempo changes"
+            ),
+            crate::tempo::Follow::Rhythm => format!(
+                "{n} clip(s): preserve rhythm \u{b7} the clip follows the beat grid across tempo changes"
+            ),
+        };
+    }
+
     /// v58: a track's default clip color (`None` = built-in kind
     /// colors). GUI-only; rides the session Config like the volume
     /// tables, plus the project file (see `project.rs`).
@@ -43480,6 +43513,36 @@ fn grid_context_menu(
             app.duplicate_selection();
             ui.close();
         }
+        // v434 (docs/TEMPO-MAP-DESIGN.md D7): the per-clip tempo-follow
+        // toggle — two-state, flips the whole selection (same rules as
+        // Duplicate/Delete above). The label names the RIGHT-CLICKED clip's
+        // CURRENT mode; the hover defines both words in plain language; the
+        // click echoes the new mode.
+        {
+            let cur = clips[ci].0.follow;
+            let (label, other) = if cur.is_time() {
+                ("Follow tempo: Time", crate::tempo::Follow::Rhythm)
+            } else {
+                ("Follow tempo: Rhythm", crate::tempo::Follow::Time)
+            };
+            if ui
+                .button(label)
+                .on_hover_text(
+                    "How this clip reacts when it crosses a tempo-section \
+                     boundary. \u{b7} PRESERVE TIME: keeps its place on the \
+                     timeline and plays at its own speed \u{2014} a tempo \
+                     change never moves or resizes it. \u{b7} PRESERVE RHYTHM: \
+                     keeps its beat position and length \u{2014} it stretches \
+                     or compresses with the new tempo so it stays on the grid. \
+                     \u{b7} Click to switch the selected clip(s) to the other \
+                     mode.",
+                )
+                .clicked()
+            {
+                app.follow_selection(other);
+                ui.close();
+            }
+        }
         // v58: recolor the selected clips (any kind). The pick lands on
         // the whole selection, exactly like Delete/Duplicate above;
         // "Track / default" clears the override back to the track's
@@ -68050,6 +68113,80 @@ mod tests {
             app.sel_clips.iter().all(|(t, _, _)| *t == 2),
             "selection follows: {:?}",
             app.sel_clips
+        );
+    }
+
+    /// v434 (card t_85dcd34e): the clip-menu tempo-follow toggle. A real
+    /// right-click + click flips the selected clip's `Clip.follow`, the
+    /// hover defines both modes in plain language, the status echo names
+    /// the new mode, and the value survives a save/load round-trip.
+    #[test]
+    fn v434_clip_menu_follow_toggle_click() {
+        use crate::tempo::Follow;
+        let mut app = headless_app("v434follow");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        frame(&mut app, &ctx, vec![]);
+        // Open the clip context menu exactly like the v29 pin.
+        let top0 = app.grid_anchor - app.vscroll;
+        let p = egui::pos2(250.0, top0 + app.track_h(0) * 0.5);
+        click_pt(&mut app, &ctx, p);
+        rmb(&mut app, &ctx, p);
+        assert!(
+            !v25_hits(&mut app, &ctx, "Cut").is_empty(),
+            "clip menu opened"
+        );
+        // The toggle is present, labelled with the clip's CURRENT mode.
+        let item = galley_centers(&mut app, &ctx, "Follow tempo: Time", false);
+        assert!(
+            !item.is_empty(),
+            "Follow-tempo toggle present in the clip menu"
+        );
+        // Hover leg: the tooltip defines BOTH words in plain language.
+        let tips = hover_until_tip(&mut app, &ctx, item[0], &["PRESERVE TIME", "PRESERVE RHYTHM"]);
+        assert!(
+            tips.iter().any(|t| t.contains("PRESERVE TIME")),
+            "hover text defines preserve-time"
+        );
+        assert!(
+            tips.iter().any(|t| t.contains("PRESERVE RHYTHM")),
+            "hover text defines preserve-rhythm"
+        );
+        // Click leg (re-sample immediately before, v50 law): flips the
+        // selected clip to Rhythm and echoes the new mode.
+        let item2 = galley_centers(&mut app, &ctx, "Follow tempo: Time", false);
+        assert!(!item2.is_empty(), "toggle still present after hover");
+        click_pt(&mut app, &ctx, item2[0]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.arr.tracks[0].lanes[0].clips[0].follow,
+            Follow::Rhythm,
+            "the real click flipped the clip to preserve-rhythm"
+        );
+        assert!(
+            app.status.contains("preserve rhythm"),
+            "status echo names the new mode: {}",
+            app.status
+        );
+        // Persistence leg: save to file + load it back; the value survives.
+        app.do_save("v434follow");
+        let path = crate::project::project_path(&app.projects_dir(), "v434follow");
+        app.test_load_all(&path);
+        let back = app
+            .arr
+            .tracks
+            .iter()
+            .flat_map(|tr| tr.lanes.iter())
+            .flat_map(|ln| ln.clips.iter())
+            .find(|c| c.pos == 0);
+        assert_eq!(
+            back.map(|c| c.follow),
+            Some(Follow::Rhythm),
+            "follow persists across save/load"
         );
     }
 
