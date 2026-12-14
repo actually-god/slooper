@@ -18136,6 +18136,57 @@ impl App {
         placed: &mut Option<u8>,
         curve_echo: &mut Option<String>,
     ) {
+        // v505 (card t_1135b568, UI sweep roll-scroll): below the content's
+        // natural size (the window floor is 80x70, far under the toolbar's
+        // width and the canvas's 120 px floor) the toolbar's trailing
+        // controls, the canvas and the footer were silently CLIPPED. The
+        // whole body now rides the shared `kit::solid_scroll` (v89 chrome):
+        // bars paint only on overflow, none when it fits. An unbounded
+        // region (auto-sized float) has no frame to scroll inside, so it
+        // paints straight through (the `body_clipped` rule).
+        if !ui.available_size().is_finite() {
+            return self.roll_body(
+                ui, roll, sec_per_beat, step_sec, min_len_ticks, playhead, sr, save, clear,
+                preview, stop_preview, audition, placed, curve_echo,
+            );
+        }
+        let out = crate::kit::solid_scroll(
+            ui,
+            |a| a.id_salt("roll_body_scroll").auto_shrink([false, false]),
+            |ui| {
+                self.roll_body(
+                    ui, roll, sec_per_beat, step_sec, min_len_ticks, playhead, sr, save, clear,
+                    preview, stop_preview, audition, placed, curve_echo,
+                )
+            },
+        );
+        // Published for the v505 pin: (content size, viewport size).
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(ROLL_SCROLL_EXTENT),
+                (out.content_size, out.inner_rect.size()),
+            )
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn roll_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        roll: &mut PianoRoll,
+        sec_per_beat: f64,
+        step_sec: f64,
+        min_len_ticks: u32,
+        playhead: u64,
+        sr: u32,
+        save: &mut bool,
+        clear: &mut bool,
+        preview: &mut bool,
+        stop_preview: &mut bool,
+        audition: &mut Option<u8>,
+        placed: &mut Option<u8>,
+        curve_echo: &mut Option<String>,
+    ) {
         // v443: the start-section axis (None = one section = legacy).
         let roll_axis = self.roll_start_section(roll.edit_asset);
         // ---- toolbar ----
@@ -31621,6 +31672,8 @@ pub(crate) fn win_id_hints(app: &App) -> String {
 /// pre-pass). Drift here = the gate checks a layer nobody paints on =
 /// the roll silently yields the wheel forever.
 const ROLL_WIN_ID: &str = "piano_roll_win";
+/// v505: ctx temp-data key of the roll body scroll extent (content, viewport).
+const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
 /// v385: the automation manager's floating-window id (same law).
 const AUTO_WIN_ID: &str = "dynwin-auto";
 
@@ -64964,7 +65017,7 @@ mod tests {
     fn v265_nb_one_law_source() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         let auto = v86_fn_region(prod, "fn auto_inner(");
         let table = concat!("automation::", "CURVE_TYPES");
         assert!(roll.contains(table), "the roll strip must use the shared preset table");
@@ -96420,7 +96473,7 @@ mod tests {
             "COL_ROLL_SEL must ALIAS the grid cap token, never re-fork it"
         );
         // (b) The roll painter carries NONE of those literals inline.
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         for b in [
             "from_rgb(120, 185, 255)",
             "from_rgb(80, 150, 245)",
@@ -96748,6 +96801,129 @@ mod tests {
         crate::tune::set(back.0, back.1);
     }
 
+    /// v505: (scroll extent content/viewport, bar rects, texts).
+    type V505Run = ((egui::Vec2, egui::Vec2), Vec<egui::Rect>, Vec<(String, egui::Rect, egui::Rect)>);
+
+    /// v505 helper: run `n` frames at `screen` (optionally with extra events on
+    /// the last one) and return (scroll extent content/viewport, bar-ish rects
+    /// (the shared solid scrollbar chrome), texts).
+    fn v505_roll_run(
+        app: &mut App,
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> V505Run {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
+        let mut bars = Vec::new();
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Rect(rs) => {
+                    let (w, h) = (rs.rect.width(), rs.rect.height());
+                    // solid bar chrome: ~4..12 px thick, below the canvas, inside the window
+                    if rs.fill.a() > 0 && h > 3.0 && h <= 12.0 && w >= 20.0 && wr.contains_rect(rs.rect) {
+                        bars.push(rs.rect);
+                    }
+                }
+                egui::epaint::Shape::Text(t) => {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    texts.push((t.galley.text().trim().to_string(), r, cs.clip_rect));
+                }
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        let e: (egui::Vec2, egui::Vec2) =
+            ctx.data(|d| d.get_temp(egui::Id::new(ROLL_SCROLL_EXTENT))).expect("roll scroll extent published");
+        (e, bars, texts)
+    }
+
+    #[test]
+    fn v505_roll_body_scrolls_when_it_cannot_fit() {
+        // Law 6: the bars come from the shared `kit::solid_scroll`. Default
+        // size: the content fits, NO scroll chrome. Folded / minimum / tiny
+        // windows: the body overflows, the extent covers the whole content
+        // (content > viewport on the overflowing axis) and a bar paints.
+        for (label, sz, over_x) in [
+            ("default", egui::vec2(1440.0, 853.0), false),
+            ("fold853", egui::vec2(853.0, 600.0), true),
+            ("min", egui::vec2(560.0, 380.0), true),
+            ("tiny", egui::vec2(300.0, 200.0), true),
+        ] {
+            let mut app = headless_app("v505scroll");
+            let ctx = egui::Context::default();
+            app.piano_roll = Some(Box::new(v166_roll_rig()));
+            let mut r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+            for _ in 0..4 {
+                r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+            }
+            let ((content, view), bars, _) = r;
+            // the bar TRACK spans the viewport width (footer slider rails are 100 px)
+            let bars: Vec<egui::Rect> = bars.into_iter().filter(|b| b.width() >= view.x - 2.0).collect();
+            if over_x {
+                assert!(content.x > view.x + 1.0, "{label}: content {content:?} must outgrow viewport {view:?} horizontally");
+                assert!(!bars.is_empty(), "{label}: an overflowing roll body paints a scrollbar");
+            } else {
+                assert!(content.x <= view.x + 1.0 && content.y <= view.y + 1.0, "{label}: fits ({content:?} vs {view:?})");
+                assert!(bars.is_empty(), "{label}: no scrollbar when the content fits: {bars:?}");
+            }
+        }
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        let inner = v86_fn_region(prod, "fn roll_inner(");
+        assert!(
+            inner.contains(concat!("kit::solid_", "scroll(")),
+            "roll_inner rides the shared kit helper (no twin)"
+        );
+        assert!(!inner.contains("ScrollArea::"), "no hand-rolled ScrollArea in roll_inner");
+    }
+
+    #[test]
+    fn v505_roll_trailing_toolbar_controls_reachable_by_scroll() {
+        // At the minimum window the toolbar's trailing `save` button is clipped
+        // away; a horizontal wheel over the toolbar scrolls it into view.
+        let sz = egui::vec2(560.0, 380.0);
+        let mut app = headless_app("v505reach");
+        let ctx = egui::Context::default();
+        app.piano_roll = Some(Box::new(v166_roll_rig()));
+        let mut r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+        for _ in 0..4 {
+            r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+        }
+        let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
+        let shown = |texts: &[(String, egui::Rect, egui::Rect)]| {
+            texts.iter().any(|(t, g, c)| t == "save" && c.intersects(*g) && wr.contains_rect(*g))
+        };
+        assert!(!shown(&r.2), "premise: save is clipped at the minimum size");
+        // park the pointer on the toolbar row (not the canvas) and wheel right
+        let cv = app.piano_roll.as_ref().unwrap().canvas_rect.unwrap();
+        let hp = egui::pos2(wr.min.x + 40.0, cv.min.y - 8.0);
+        r = v505_roll_run(&mut app, &ctx, sz, vec![egui::Event::PointerMoved(hp)]);
+        for _ in 0..3 {
+            r = v505_roll_run(&mut app, &ctx, sz, vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-2000.0, 0.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            }]);
+        }
+        for _ in 0..4 {
+            r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+        }
+        assert!(shown(&r.2), "scrolled right: the trailing save button is reachable");
+    }
+
     #[test]
     fn v463_roll_footer_hint_stays_inside_window() {
         let (mut app, ctx) = v166_open_roll("v463hint");
@@ -96766,7 +96942,7 @@ mod tests {
     fn v447_roll_dead_controls_source_gone() {
         let src = include_str!("ui.rs");
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         let active: Vec<&str> =
             roll.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
         let has = |needle: &str| active.iter().any(|l| l.contains(needle));
@@ -108021,7 +108197,7 @@ mod tests {
     fn v247_roll_membership_set_source_law() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         let build = concat!(
             "let sel_note_set: HashSet<usize> = roll.sel_notes",
             ".iter().copied().collect();"
