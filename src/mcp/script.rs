@@ -1062,7 +1062,7 @@ pub fn run(
                         let mut failed: Option<String> = None;
                         for c in expect {
                             let Subject::Path(p) = &c.subject else { continue };
-                            let r = resolve(&c.operand, &env).map_err(|m| m).and_then(|(operand, _)| {
+                            let r = resolve(&c.operand, &env).and_then(|(operand, _)| {
                                 eval_cond(&format!("expect `{p}` of {tool}"), get_path(&result, p), c.op, &operand)
                             });
                             if let Err(m) = r {
