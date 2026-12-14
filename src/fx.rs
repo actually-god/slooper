@@ -4,8 +4,9 @@
 //! (contract: [`effect_api.rs`], embedded below and also written next to the
 //! scripts as `effect_api.rs`, which the scripts `include!`). The registry
 //! enumerates the folder, compiles each script with `rustc --crate-type
-//! cdylib` into a `.build/` cache (recompiling only when the source is newer
-//! than its artifact), loads the result with libloading and validates the
+//! cdylib` into a `.build/` cache (recompiling only when the artifact stamped
+//! with the source's size+mtime hash is absent), loads the result with
+//! libloading and validates the
 //! exported `slooper_effect_info` description.
 //!
 //! Instances ([`Instance`]) are created on the GUI thread, ref-counted with
@@ -511,7 +512,10 @@ pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)
         // the script copy lives in effects/space_echo.rs `PRESETS`.)
         "space_echo" => vec![
             // The classic dub-style echo: 380 ms slap, moderate feedback,
-            // no wobble; verb barely open. This is the old default sound.
+            // no wobble; verb barely open. This was the pre-tier-5 default
+            // tuning; today's descriptor defaults open verb (1.0) and width
+            // (1.0) wider than this preset (0.5 / 0.6), so loading it is NOT
+            // a reset-to-defaults.
             (
                 "Echo",
                 se([
@@ -852,9 +856,8 @@ fn seed_api(dir: &Path) {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("rs.bak"));
         if let Ok(rd) = std::fs::read_dir(dir.join(".build")) {
-            let prefix = format!("{retired}-");
             for e in rd.flatten() {
-                if e.file_name().to_string_lossy().starts_with(&prefix) {
+                if is_artifact_of(&e.file_name().to_string_lossy(), retired) {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -1043,7 +1046,11 @@ struct LibHandle(std::mem::ManuallyDrop<libloading::Library>);
 // entries and lazy pool bookkeeping while the process's own teardown
 // destructors are still running — dangling references land as
 // `corrupted size vs. prev_size` heap aborts at shutdown (reproduced in the
-// headless EQ test). Effects are few and small; keep them mapped for good.
+// headless EQ test). So every loaded artifact stays mapped until exit:
+// re-scanning an UNCHANGED folder re-opens the same paths and adds nothing
+// (pin `v461_rescan_unchanged_adds_no_mappings`), but each recompile of an
+// EDITED script adds a new stamped artifact (measured 2026-12-14: +4
+// mappings, ~324 KB per edit of one script) that lives for the session.
 unsafe impl Send for LibHandle {}
 unsafe impl Sync for LibHandle {}
 
@@ -1159,7 +1166,10 @@ impl Instance {
     /// Ride one slider (GUI thread; audio picks it up next block).
     /// Values keep their sign — many params are bipolar (EQ band gain runs
     /// -24..+24 dB) — only non-finite writes are ignored. Range clamping is
-    /// the caller's job (fxgui clamps by the declared param bounds).
+    /// the caller's job: fxgui, `apply_preset_pairs` and the MCP
+    /// `validate_value` clamp/validate to the declared bounds; the value-
+    /// bind and automation routes (`apply_target_value`, `route_plugin_param`)
+    /// write their value as-is.
     pub fn set_param(&self, k: usize, v: f32) {
         if let Some(p) = self.params.get(k) {
             if !v.is_finite() {
@@ -1332,9 +1342,11 @@ impl Instance {
         unsafe { self.call_sample(input, &p) }
     }
 
-    /// `process_private` on the (typically mid, mid) pair — used by the
-    /// offline chain pass for v3 scripts, whose REAL processing lives in
-    /// `process_st` (the v1 `process` of a v3 script is only a fallback).
+    /// `process_private` on the (typically mid, mid) pair for v3 scripts,
+    /// whose REAL processing lives in `process_st` (the v1 `process` of a
+    /// v3 script is only a fallback). No production caller: the offline
+    /// chain pass uses `process_private_st_sc_frozen`; only the MCP plugin
+    /// pins drive this one.
     pub fn process_private_st(&self, l: f32, r: f32) -> (f32, f32) {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1364,8 +1376,10 @@ impl Instance {
     }
 
     /// `process_private_st_sc` driven by the pass's frozen row (see
-    /// [`Self::frozen_params`]) — the offline chain hot loop. The legacy
-    /// helper stays for one-shot private calls (tests, MCP probes).
+    /// [`Self::frozen_params`]) — the offline chain hot loop. The
+    /// per-call-read helper `process_private_st_sc` has no production
+    /// caller left; it survives as the bit-parity oracle of
+    /// `audio::tests::v239_frozen_params_snapshot_law`.
     ///
     /// # Safety
     /// Same contract as [`Self::call_sample_st`]: this thread owns the
@@ -1485,15 +1499,13 @@ pub struct EffectEntry {
 }
 
 /// The effects folder plus everything loaded from it. Lives on the GUI
-/// thread; Send/Sync is asserted for the engine handoff of its Arcs (the
-/// registry itself is not shared across threads in practice, but the
-/// wrapper types must be Send for the Arcs it produces).
+/// thread only; the engine receives clones of its `Arc<Instance>`s, never
+/// the registry (it carries no Send/Sync impl, and everything compiles
+/// without one — checked 2026-12-14 with `cargo check --all-targets`).
 pub struct Registry {
     dir: PathBuf,
     items: Vec<EffectEntry>,
 }
-unsafe impl Send for Registry {}
-unsafe impl Sync for Registry {}
 
 impl Registry {
     pub fn open(dir: PathBuf) -> Self {
@@ -1716,11 +1728,14 @@ impl Registry {
     /// Delete older artifacts of the same stem (best-effort; deleting a
     /// still-mapped file is safe on Linux; on Windows the remove simply
     /// fails while the dll is still loaded and the stale file lingers
-    /// until it unmaps — harmless, nothing looks it up by name).
+    /// until it unmaps — nothing looks it up by name). Matching is EXACT
+    /// (`{stem}-{16 hex}.{ext}[.sidecar]`): a bare `{stem}-` prefix also
+    /// matched the artifacts of a sibling stem `{stem}-b`, deleting its
+    /// fresh build before it loaded (pin
+    /// `v461_prune_stale_spares_hyphen_sibling_stem`).
     fn prune_stale(&self, stem: &str, keep: &Path) {
         let Some(dir) = keep.parent() else { return };
         if let Ok(rd) = std::fs::read_dir(dir) {
-            let prefix = format!("{stem}-");
             for ent in rd.flatten() {
                 let p = ent.path();
                 let name = p
@@ -1728,7 +1743,7 @@ impl Registry {
                     .unwrap_or_else(|| OsStr::new(""))
                     .to_string_lossy()
                     .into_owned();
-                if name.starts_with(&prefix) && p != keep {
+                if is_artifact_of(&name, stem) && p != keep {
                     let _ = std::fs::remove_file(p);
                 }
             }
@@ -1832,6 +1847,21 @@ fn rejected_effect(stem: String, error: String) -> EffectEntry {
         error: Some(error),
         _lib: None,
     }
+}
+
+/// True when `name` is a stamped build artifact (or its `.tmp`/`.failed`
+/// sidecar) of EXACTLY this stem: `{stem}-{16 hex}.{dylib ext}[.tag]`.
+fn is_artifact_of(name: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_prefix('-')) else {
+        return false;
+    };
+    let Some((stamp, ext)) = rest.split_once('.') else {
+        return false;
+    };
+    let dy = crate::paths::dylib_ext();
+    stamp.len() == 16
+        && stamp.bytes().all(|b| b.is_ascii_hexdigit())
+        && (ext == dy || ext.strip_prefix(dy).is_some_and(|t| t.starts_with('.')))
 }
 
 /// rustc crate names are `[a-z0-9_]`, cannot be empty or a keyword prefix
@@ -2264,7 +2294,10 @@ mod tests {
             std::fs::write(dir.join(format!("{r}.rs")), v88_banner_copy(r)).unwrap();
             std::fs::write(dir.join(format!("{r}.rs.bak")), v88_banner_copy(r)).unwrap();
             std::fs::write(
-                dir.join(".build").join(format!("{r}-00000000000000ff.so")),
+                dir.join(".build").join(format!(
+                    "{r}-00000000000000ff.{}",
+                    crate::paths::dylib_ext()
+                )),
                 b"stub",
             )
             .unwrap();
@@ -2307,14 +2340,15 @@ mod tests {
         std::fs::write(&mine, mine_txt).unwrap();
         let foreign = dir.join("mydelay.rs");
         std::fs::write(&foreign, "// a user effect under its own name\n").unwrap();
-        std::fs::write(dir.join(".build").join("echo3-00000000000000aa.so"), b"stub").unwrap();
+        let user_art = format!("echo3-00000000000000aa.{}", crate::paths::dylib_ext());
+        std::fs::write(dir.join(".build").join(&user_art), b"stub").unwrap();
         seed_api(&dir);
         assert_eq!(std::fs::read_to_string(&mine).unwrap(), mine_txt);
         assert_eq!(
             std::fs::read_to_string(&foreign).unwrap(),
             "// a user effect under its own name\n"
         );
-        assert!(dir.join(".build").join("echo3-00000000000000aa.so").exists());
+        assert!(dir.join(".build").join(&user_art).exists());
         assert!(!dir.join("echo3.rs.bak").exists(), "user file must not be backed up");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2711,7 +2745,9 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: diagnostic probe, not a gate"]
     fn diag_whine_probe() {
-        // TEMPORARY diagnostic — high-pitched whine report. Removed before ship.
+        // Hand-run diagnostic from the v0.1.1 whine report: prints SUSTAIN /
+        // LATE / TONE numbers, asserts nothing, never a gate (slow-tier
+        // ignored). The v0.1.1 fix is pinned by the asserting tests below.
         if !rustc_available() {
             return;
         }
@@ -2857,8 +2893,9 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: diagnostic probe, not a gate"]
     fn diag_sine_adds_nothing() {
-        // TEMPORARY diagnostic - sine in, anything else out? A whine is energy
-        // the plugin invents away from the input. Removed before ship.
+        // Hand-run diagnostic from the v0.1.1 whine report: sine in, anything
+        // else out? (A whine is energy the plugin invents away from the
+        // input.) Prints only, asserts nothing, never a gate.
         if !rustc_available() {
             return;
         }
@@ -8124,6 +8161,80 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert!(d.description.as_deref().unwrap_or("").contains("DEPRECATED"), "the hover text says so");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- v461 (t_e835ca38): FX comment sweep pins ----------------------
+
+    /// `prune_stale` / the retired-name purge match EXACT artifact names.
+    /// The old bare `{stem}-` prefix deleted a hyphen-sibling stem's fresh
+    /// build (`crush-b-<stamp>.so` when pruning stem `crush`), so the
+    /// sibling failed with "cannot open shared object file". Sabotage:
+    /// revert `is_artifact_of` to `name.starts_with(&format!("{stem}-"))`
+    /// and the sibling assert goes red.
+    #[test]
+    fn v461_prune_stale_spares_hyphen_sibling_stem() {
+        let dir = temp_dir("v461prune");
+        let b = dir.join(".build");
+        std::fs::create_dir_all(&b).unwrap();
+        let ext = crate::paths::dylib_ext();
+        let old = b.join(format!("a-0000000000000001.{ext}"));
+        let keep = b.join(format!("a-0000000000000002.{ext}"));
+        let side = b.join(format!("a-0000000000000001.{ext}.failed"));
+        let sib = b.join(format!("a-b-0000000000000003.{ext}"));
+        let other = b.join(format!("ab-0000000000000004.{ext}"));
+        for f in [&old, &keep, &side, &sib, &other] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        Registry::open(dir.clone()).prune_stale("a", &keep);
+        assert!(!old.exists(), "own older stamp is pruned");
+        assert!(!side.exists(), "own older stamp's sidecar is pruned");
+        assert!(keep.exists(), "the kept artifact survives");
+        assert!(sib.exists(), "stem `a-b` artifact must survive pruning stem `a`");
+        assert!(other.exists(), "stem `ab` artifact must survive pruning stem `a`");
+        assert!(is_artifact_of(&format!("a-00000000000000ff.{ext}"), "a"));
+        assert!(!is_artifact_of(&format!("a-b-00000000000000ff.{ext}"), "a"));
+        assert!(!is_artifact_of(&format!("a-xyz.{ext}"), "a"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The leaked-library note in `LibHandle`: re-scanning an UNCHANGED
+    /// folder re-opens the same stamped paths (dlopen refcount), so the
+    /// process's `.build` mapping count must not grow; an EDIT adds a new
+    /// artifact. Linux-only (`/proc/self/maps`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v461_rescan_unchanged_adds_no_mappings() {
+        if !rustc_available() {
+            return;
+        }
+        let dir = temp_dir("v461maps");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("effects");
+        std::fs::copy(root.join("crush.rs"), dir.join("crush.rs")).unwrap();
+        let mine = dir.join(".build").to_string_lossy().into_owned();
+        let maps = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains(&mine))
+                .count()
+        };
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        assert!(reg.desc("crush").is_some(), "crush must load");
+        let n1 = maps();
+        assert!(n1 > 0, "the loaded artifact is mapped");
+        reg.rescan();
+        reg.rescan();
+        assert_eq!(maps(), n1, "an unchanged rescan must not add mappings");
+        let p = dir.join("crush.rs");
+        let mut t = std::fs::read_to_string(&p).unwrap();
+        t.push_str("\n// v461 edit\n");
+        std::fs::write(&p, t).unwrap();
+        reg.rescan();
+        assert!(maps() > n1, "an edited script maps a new stamped artifact");
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
 
 #[cfg(test)]
