@@ -103805,6 +103805,24 @@ mod tests {
         assert!(!menu.contains(twin), "track_head_menu carries no per-track solo item");
         assert!(menu.contains(concat!("\"Unsolo", " all\"")), "Unsolo all survives");
         // (2) the surviving twin: the column solo button still works.
+        // Dismiss the open popup first (a press elsewhere only closes it).
+        frame_keys(
+            &mut app,
+            &ctx,
+            vec![
+                key_ev(egui::Key::Escape, egui::Modifiers::NONE),
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
         let dr = app.dock_rects[3];
         let mut cols = galley_centers(&mut app, &ctx, "solo", true);
         cols.retain(|p| p.x >= dr[0] && p.x <= dr[0] + dr[2]);
