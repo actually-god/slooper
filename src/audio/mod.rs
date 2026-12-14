@@ -17939,6 +17939,7 @@ mod v420_tests {
         assert_eq!((s1.bpm, s1.beats_per_bar), (90.0, 3.0));
         assert!((s1.pos_beats - 9.0).abs() < 1e-9, "pos_beats {}", s1.pos_beats);
     }
+}
 
 /// v431 (card t_6b784bc9, docs/TEMPO-MAP-DESIGN.md 6.2/7): PRESERVE RHYTHM
 /// audio clips are time-stretched across tempo sections; PRESERVE TIME (the
@@ -18083,11 +18084,8 @@ mod v431_tests {
     fn v431_bake_is_cached_per_source_and_segments() {
         let e = engine(Follow::Rhythm, Some(map()));
         let a1 = e.assets();
-        e.set_project(
-            e.src_proj.lock().unwrap().as_ref().unwrap().0.clone(),
-            e.src_proj.lock().unwrap().as_ref().unwrap().1.clone(),
-            CLIP as u64,
-        );
+        let (sa, sr, _) = e.src_proj.lock().unwrap().clone().unwrap();
+        e.set_project(sa, sr, CLIP as u64);
         let a2 = e.assets();
         assert_eq!(a1.len(), 2, "source + one baked buffer");
         assert!(Arc::ptr_eq(&a1[1], &a2[1]), "re-publish reuses the bake");
