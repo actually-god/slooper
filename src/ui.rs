@@ -897,6 +897,8 @@ struct ProjSnap {
     midi_binds: [Option<MidiBind>; N_ACTIONS],
     knob_cal: Vec<Option<MidiAxisCal>>,
     short_keys: [Option<egui::Key>; N_ACTIONS],
+    /// v405: per-track whole-chain enable (the strip/column `fx` toggle).
+    chain_on: Vec<bool>,
 }
 
 /// v377: the Ctrl/Cmd+key history combo in this frame's events, read from
@@ -5565,6 +5567,7 @@ impl App {
                     || b.midi_binds != self.midi_binds
                     || b.knob_cal != self.knob_cal
                     || b.short_keys != self.short_keys
+                    || b.chain_on != self.chain_on_all()
             }
         }
     }
@@ -5576,7 +5579,25 @@ impl App {
             midi_binds: self.midi_binds,
             knob_cal: self.knob_cal.clone(),
             short_keys: self.short_keys,
+            chain_on: self.chain_on_all(),
         }
+    }
+
+    /// v405: every track's whole-chain enable flag (history snapshot).
+    fn chain_on_all(&self) -> Vec<bool> {
+        (0..MAX_LOOPS).map(|t| self.backend.engine.chain_enabled(t)).collect()
+    }
+
+    /// v405 (card t_43f0a87d): THE whole-chain toggle seam — both mixer
+    /// surfaces ride it (law 6); one status voice names track + state.
+    fn toggle_chain_on(&mut self, t: usize) {
+        let now = !self.backend.engine.chain_enabled(t);
+        self.backend.engine.set_chain_enabled(t, now);
+        self.status = if now {
+            format!("track {} FX chain ON \u{b7} all effect slots audible", t + 1)
+        } else {
+            format!("track {} FX chain OFF \u{b7} audio passes through dry", t + 1)
+        };
     }
 
     /// v377: THE history detector — seed on first sight; afterwards commit
@@ -5605,6 +5626,9 @@ impl App {
         self.midi_binds = s.midi_binds;
         self.knob_cal = s.knob_cal;
         self.short_keys = s.short_keys;
+        for (t, on) in s.chain_on.iter().enumerate().take(MAX_LOOPS) {
+            self.backend.engine.set_chain_enabled(t, *on);
+        }
         self.sel_clips.clear();
         self.sel_anchor = None;
         self.push_project();
@@ -37808,6 +37832,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         {
             app.fx_window = Some(t);
         }
+        chain_toggle_chip(ui, app, t, 18.0);
         if ui
             .small_button(RichText::new("\u{266a} synth"))
             .on_hover_text("This track's synthesizer \u{b7} opens the synth picker")
@@ -39308,7 +39333,27 @@ fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     {
         app.fx_window = Some(t);
     }
+    chain_toggle_chip(ui, app, t, h);
     fx_buttons(ui, app, t, h);
+}
+
+/// v405 (card t_43f0a87d): the whole-chain on/off chip beside the FX chip.
+/// ONE renderer for the dock strip and the mixer column (law 6); accent
+/// fill = chain ON (the v218 REC-source chip idiom), default on.
+fn chain_toggle_chip(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
+    let on = app.backend.engine.chain_enabled(t);
+    if ui
+        .add_sized([MIX_STRIP_FX_W, h], egui::Button::selectable(on, RichText::new("fx").small()))
+        .on_hover_text(
+            "Whole-chain switch for this track. ON (lit): every effect slot \
+             processes. OFF: the whole chain is bypassed and audio passes \
+             through dry; slot settings are kept. Per-slot mute lives in the \
+             chain window.",
+        )
+        .clicked()
+    {
+        app.toggle_chain_on(t);
+    }
 }
 
 /// Synth entry of the mixer strip tail row (v218 MIX-DENSE).
@@ -118490,6 +118535,40 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
+    /// v405 (card t_43f0a87d): the whole-chain `fx` chip beside the FX chip
+    /// on BOTH mixer surfaces — real clicks, shared state, echo, undo, and
+    /// the strip width budget (v218 296pt probe keeps passing).
+    #[test]
+    fn v405_chain_toggle_chip_both_surfaces() {
+        let click = |app: &mut App, ctx: &egui::Context| {
+            let p = label_center(app, ctx, "fx").expect("fx chip painted");
+            frame(app, ctx, vec![btn(p, egui::PointerButton::Primary, true)]);
+            frame(app, ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
+            for _ in 0..25 {
+                frame_keys(app, ctx, vec![]);
+            }
+        };
+        // surface 1: dock strip
+        let (mut app, ctx) = v218_strip_view("v405s", 340.0);
+        assert!(app.backend.engine.chain_enabled(0), "default on");
+        frame_keys(&mut app, &ctx, vec![]); // seed the history base
+        click(&mut app, &ctx);
+        assert!(!app.backend.engine.chain_enabled(0), "strip click turns chain off");
+        assert!(app.status.contains("track 1 FX chain OFF"), "echo: {}", app.status);
+        // undo restores through the history seam
+        app.undo_project();
+        assert!(app.backend.engine.chain_enabled(0), "undo restores on: {}", app.status);
+        app.redo_project();
+        assert!(!app.backend.engine.chain_enabled(0), "redo re-applies off");
+        // surface 2: mixer column shows the SAME state and flips it back
+        v335_float_columns(&mut app, [200.0, 100.0, 600.0, 600.0]);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        click(&mut app, &ctx);
+        assert!(app.backend.engine.chain_enabled(0), "column click turns chain back on");
+        assert!(app.status.contains("track 1 FX chain ON"), "echo: {}", app.status);
+    }
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
