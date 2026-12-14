@@ -40,7 +40,7 @@ const HEAD_H: f32 = 38.0;
 const ROW_H: f32 = 20.0;
 /// Gap between two neighbouring columns (wires run through it).
 const COL_GAP: f32 = 72.0;
-/// One DEVICE/CLIENT column's width (v436: wider than an instance column —
+/// One DEVICE/CLIENT column's width (v437: wider than an instance column —
 /// hardware port names like `playback_FL` / `M2: MIDI 1 (capture)` are long).
 const DEV_W: f32 = 200.0;
 /// Reserved gutter beside a column that has external-client stubs.
@@ -178,7 +178,7 @@ pub(super) fn columns(snap: &GraphSnapshot, show_midi: bool, show_all: bool) -> 
         .collect()
 }
 
-/// v436 (card t_01ef5755): the DEVICE group — one column per non-slooper
+/// v437 (card t_01ef5755): the DEVICE group — one column per non-slooper
 /// client that exposes ports (hardware, system sinks/sources, MIDI bridges,
 /// apps; the v430 snapshot lists them ALL). Audio ports always; MIDI ports
 /// follow the "MIDI wires" toggle (same rule as the instance columns);
@@ -298,7 +298,7 @@ pub(super) fn layout(
     // which columns need an external gutter, and on which side
     let mut need_l = vec![false; snap.nodes.len()];
     let mut need_r = vec![false; snap.nodes.len()];
-    // v436: an external that owns a DEVICE column is drawn as a node, so its
+    // v437: an external that owns a DEVICE column is drawn as a node, so its
     // wires are curves to that column — no stub gutter for it.
     let dev_nodes: std::collections::HashSet<usize> = cols
         .iter()
@@ -788,7 +788,7 @@ fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[Ed
     if let Some(idx) = hover {
         resp.on_hover_text_at_pointer(edge_tip(snap, idx));
     } else if let Some(p) = resp.hover_pos().map(|p| p - o) {
-        // v436: a device column's header names the FULL (elided) client
+        // v437: a device column's header names the FULL (elided) client
         if let Some(pl) = placed.iter().find(|pl| {
             snap.nodes[pl.col.node].kind == NodeKind::External
                 && Rect::from_min_size(pl.rect.min, vec2(pl.rect.width(), HEAD_H)).contains(p)
@@ -908,10 +908,10 @@ pub(crate) mod tests {
         assert!(inb.is_some(), "external -> our input draws a left stub");
     }
 
-    /// v436 (card t_01ef5755): device columns — audio always, MIDI behind the
+    /// v437 (card t_01ef5755): device columns — audio always, MIDI behind the
     /// toggle, "other" ports only when wired, empty clients get no column.
     #[test]
-    fn v436_route_all_ui_device_columns_model() {
+    fn v437_route_all_ui_device_columns_model() {
         use crate::igraph::{NodePort, PortKind};
         let np = |s: &str, out: bool, kind| NodePort { short: s.into(), is_output: out, kind, physical: true };
         let mut snap = mock_snapshot();
@@ -929,7 +929,7 @@ pub(crate) mod tests {
     /// the canvas bounds — columns are disjoint, rows stay inside their box,
     /// and the canvas grows (scrolls) to hold everything.
     #[test]
-    fn v436_route_all_ui_no_overlap_at_60_plus_ports() {
+    fn v437_route_all_ui_no_overlap_at_60_plus_ports() {
         use crate::igraph::{NodePort, PortKind};
         let mut snap = mock_snapshot();
         let big: Vec<NodePort> = (0..64)
