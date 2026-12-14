@@ -10,6 +10,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 - **On Windows, the Routing Graph window now lists every device Windows reports.** Playback and capture endpoints (with channel counts) and MIDI inputs and outputs are listed in four groups, with "none reported" for an empty group. Wires between devices cannot be observed under WASAPI, so none are drawn, and the window says so. The list is read only while the window is open.
 
+### Changed
+
+- **New clips follow the project's tempo-follow default.** Recorded takes,
+  dropped files, drum steps and automation clips now start in the project's
+  default mode (preserve time or preserve rhythm) instead of always preserve
+  time. Copies and duplicates keep the mode of the clip they came from. With
+  the default left on preserve time, nothing changes.
+
 ### Fixed
 
 - **Non-12 EDO chords on VST2 / plain-MIDI plugins now sound every note in

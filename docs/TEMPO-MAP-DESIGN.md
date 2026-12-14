@@ -333,6 +333,14 @@ Stored: `Clip.follow` and `tempo.follow_default`. Legacy files: every clip
 `Time`. New projects: default `Time` (zero surprise) until the user flips it
 (Q1: recommend `Rhythm` for MIDI-only default?).
 
+**New-clip inheritance (v440).** Every genuinely NEW clip (record take, MIDI
+take, rack/OS drop, drum commit, automation drop, MCP place, rack-asset
+paste) is built by `App::new_clip` and starts with the project
+`follow_default`. COPIES keep their source: duplicate/paste carry the source
+clip's `follow` (a copy of a Rhythm clip stays Rhythm, a Time copy stays Time
+under a Rhythm default), and a merge keeps the earliest clip's mode. A `Time`
+default is byte-identical to the legacy `Clip::new`.
+
 ## 7. Audio time-stretch need
 
 **Does PRESERVE RHYTHM for audio need a stretch engine? Yes — and one
