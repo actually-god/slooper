@@ -42095,8 +42095,8 @@ const LANE_X_HINT_SLOT: f32 = 12.0;
 /// v492: lane-strip text YIELD rule. `tag` is the lane tag's rect; an item
 /// painted at `[x, x + w]` from `base_y` that would share columns with the
 /// tag AND start above its bottom drops to just under the tag (strips are
-/// >= `LANE_MIN_H` = 36 px, so the 10-13 px item still fits). Pure geometry:
-/// the pin drives the real frame, this keeps the rule in one home.
+/// at least `LANE_MIN_H` = 36 px, so the 10-13 px item still fits). Pure
+/// geometry: the pin drives the real frame, this keeps the rule in one home.
 fn lane_yield_y(tag: egui::Rect, x: f32, w: f32, base_y: f32) -> f32 {
     let cols = x < tag.max.x && x + w > tag.min.x;
     if cols && base_y < tag.max.y {
