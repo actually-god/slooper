@@ -8086,7 +8086,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             return;
         }
         let capture = std::env::var("SLOOPER_V502_CAPTURE").is_ok();
-        let dir = temp_dir("v492hoist");
+        let dir = temp_dir("v502hoist");
         let mut reg = Registry::open(dir.clone());
         reg.rescan();
         let mut report = String::new();
@@ -8129,7 +8129,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             let want = V502_GOLDS
                 .iter()
                 .find(|(n, m, _)| *n == stem && *m == mode)
-                .unwrap_or_else(|| panic!("no v492 golden for {stem} {mode:?}"))
+                .unwrap_or_else(|| panic!("no v502 golden for {stem} {mode:?}"))
                 .2;
             assert_eq!(h, want, "{stem} mode {mode:?}: output bits drifted from the pre-v502 golden");
         }
