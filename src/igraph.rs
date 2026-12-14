@@ -477,6 +477,154 @@ pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
     }
 }
 
+// ── v438 (ROUTE-ALL-W): the Windows endpoint feed ─────────────────────────
+//
+// WASAPI shared mode has no server graph (docs/INTER-INSTANCE.md § 10), so
+// there are no wires to read — but the devices Windows reports ARE a fact
+// the window can show. `wasapi_obs` turns the endpoint/WinMM enumeration
+// (plain strings + channel counts, pure) into the SAME [`ObsGraph`] the JACK
+// reader fills, so `build_snapshot` and the one snapshot transport stay the
+// only path. Wiring is not observable here: the snapshot carries zero edges
+// and the window says so.
+
+/// Node-name prefixes of the four endpoint classes (a render and a capture
+/// endpoint can share one friendly name, node names must stay unique).
+pub const EP_PLAYBACK: &str = "Out: ";
+pub const EP_CAPTURE: &str = "In: ";
+pub const EP_MIDI_IN: &str = "MIDI in: ";
+pub const EP_MIDI_OUT: &str = "MIDI out: ";
+
+/// Port short names of one endpoint: mono -> `["ch1"]`, stereo ->
+/// `["L","R"]` (the labels the AUDIO PORTS list uses), wider -> `ch1..chN`.
+fn endpoint_shorts(ch: u16) -> Vec<String> {
+    match ch {
+        0 | 1 => vec!["ch1".to_string()],
+        2 => vec!["L".to_string(), "R".to_string()],
+        n => (1..=n).map(|i| format!("ch{i}")).collect(),
+    }
+}
+
+/// What one Windows enumeration yields (pure strings; the WinMM/WASAPI
+/// calls that fill it live in `audio/wasapi.rs`).
+#[derive(Debug, Clone, Default)]
+pub struct WinEndpoints {
+    /// `(label, channels)` per ACTIVE render endpoint.
+    pub render: Vec<(String, u16)>,
+    /// `(label, channels)` per ACTIVE capture endpoint.
+    pub capture: Vec<(String, u16)>,
+    /// WinMM MIDI input device labels.
+    pub midi_in: Vec<String>,
+    /// WinMM MIDI output device labels.
+    pub midi_out: Vec<String>,
+}
+
+/// Build one observation from the Windows enumeration. A playback endpoint
+/// is a SINK (its ports are inputs); a capture endpoint / MIDI input device
+/// is a SOURCE (outputs).
+pub fn wasapi_obs(
+    self_client: &str,
+    pid: u32,
+    version: &str,
+    ep: &WinEndpoints,
+    taken_at_ms: u64,
+) -> ObsGraph {
+    let audio = |pfx: &str, label: &str, ch: u16, is_output: bool| ObsClient {
+        name: format!("{pfx}{label}"),
+        pid: None,
+        version: None,
+        backend: None,
+        ports: endpoint_shorts(ch)
+            .into_iter()
+            .map(|short| ObsPort {
+                short,
+                is_output,
+                midi: false,
+                physical: true,
+                other_type: false,
+                conns: Vec::new(),
+            })
+            .collect(),
+    };
+    let midi = |pfx: &str, label: &str, is_output: bool| ObsClient {
+        name: format!("{pfx}{label}"),
+        pid: None,
+        version: None,
+        backend: None,
+        ports: vec![ObsPort {
+            short: "midi".to_string(),
+            is_output,
+            midi: true,
+            physical: true,
+            other_type: false,
+            conns: Vec::new(),
+        }],
+    };
+    let mut others: Vec<ObsClient> = Vec::new();
+    others.extend(ep.render.iter().map(|(l, c)| audio(EP_PLAYBACK, l, *c, false)));
+    others.extend(ep.capture.iter().map(|(l, c)| audio(EP_CAPTURE, l, *c, true)));
+    others.extend(ep.midi_in.iter().map(|l| midi(EP_MIDI_IN, l, true)));
+    others.extend(ep.midi_out.iter().map(|l| midi(EP_MIDI_OUT, l, false)));
+    ObsGraph {
+        self_client: self_client.to_string(),
+        clients: vec![ObsClient {
+            name: self_client.to_string(),
+            pid: Some(pid),
+            version: Some(version.to_string()),
+            backend: Some("wasapi".to_string()),
+            ports: Vec::new(),
+        }],
+        others,
+        hidden: None,
+        external_pids: HashMap::new(),
+        taken_at_ms,
+    }
+}
+
+/// One heading of the Windows device list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceGroup {
+    pub title: &'static str,
+    /// `(display name, detail)` — detail is "2 ch" for audio, "" for MIDI.
+    pub items: Vec<(String, String)>,
+}
+
+/// Group a snapshot's external (device) nodes by what they ARE, from their
+/// ports — never from a name guess: audio sinks, audio sources, MIDI
+/// sources (inputs to slooper), MIDI sinks. Always four groups in a fixed
+/// order, empty ones included, so the window can say "none" per class.
+pub fn device_groups(snap: &GraphSnapshot) -> Vec<DeviceGroup> {
+    let mut g = [
+        DeviceGroup { title: "Playback devices (audio out)", items: Vec::new() },
+        DeviceGroup { title: "Capture devices (audio in)", items: Vec::new() },
+        DeviceGroup { title: "MIDI inputs", items: Vec::new() },
+        DeviceGroup { title: "MIDI outputs", items: Vec::new() },
+    ];
+    for n in snap.nodes.iter().filter(|n| n.kind == NodeKind::External) {
+        let Some(first) = n.ports.first() else {
+            continue;
+        };
+        let idx = match (first.kind, first.is_output) {
+            (PortKind::Audio, false) => 0,
+            (PortKind::Audio, true) => 1,
+            (PortKind::Midi, true) => 2,
+            (PortKind::Midi, false) => 3,
+            (PortKind::Other, _) => continue,
+        };
+        let name = [EP_PLAYBACK, EP_CAPTURE, EP_MIDI_IN, EP_MIDI_OUT]
+            .iter()
+            .find_map(|p| n.client.strip_prefix(p))
+            .unwrap_or(&n.client)
+            .to_string();
+        let detail = if first.kind == PortKind::Audio {
+            format!("{} ch", n.ports.len())
+        } else {
+            String::new()
+        };
+        g[idx].items.push((name, detail));
+    }
+    g.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,5 +1375,80 @@ mod tests {
             !j.contains(concat!("slooper.app/", "ns#instance")),
             "the marker key is never a literal copy in the transport"
         );
+    }
+
+    // ---------------- v438 (ROUTE-ALL-W) ----------------
+
+    fn v438_endpoints() -> WinEndpoints {
+        WinEndpoints {
+            render: vec![("Speakers (Realtek)".into(), 2), ("Headset (X)".into(), 1)],
+            capture: vec![("Headset (X)".into(), 1), ("Mic Array".into(), 4)],
+            midi_in: vec!["KeyLab".into(), "KeyLab [2]".into()],
+            midi_out: vec!["Microsoft GS Wavetable Synth".into()],
+        }
+    }
+
+    fn v438_fixture() -> GraphSnapshot {
+        build_snapshot(&wasapi_obs("slooper", 42, "0.1", &v438_endpoints(), 9))
+    }
+
+    /// Endpoint -> node mapping, exact: every endpoint is ONE node with the
+    /// right direction/kind/ports, same-named render+capture endpoints stay
+    /// two nodes, no wire is ever fabricated, and self leads.
+    #[test]
+    fn v438_route_all_windows_endpoints_map_to_nodes() {
+        let s = v438_fixture();
+        assert_eq!(s.nodes[0].kind, NodeKind::Self_);
+        assert_eq!(s.nodes[0].backend.as_deref(), Some("wasapi"));
+        assert!(s.edges.is_empty(), "WASAPI exposes no wires - never fabricate one");
+        let names: Vec<&str> = s.nodes[1..].iter().map(|n| n.client.as_str()).collect();
+        assert_eq!(names.len(), 7, "{names:?}");
+        for want in [
+            "Out: Speakers (Realtek)",
+            "Out: Headset (X)",
+            "In: Headset (X)",
+            "In: Mic Array",
+            "MIDI in: KeyLab",
+            "MIDI in: KeyLab [2]",
+            "MIDI out: Microsoft GS Wavetable Synth",
+        ] {
+            assert!(names.contains(&want), "missing {want}: {names:?}");
+        }
+        let get = |n: &str| s.nodes.iter().find(|x| x.client == n).unwrap();
+        let sp = get("Out: Speakers (Realtek)");
+        assert_eq!(sp.kind, NodeKind::External);
+        let shorts: Vec<_> = sp.ports.iter().map(|p| (p.short.as_str(), p.is_output, p.kind)).collect();
+        assert_eq!(shorts, vec![("L", false, PortKind::Audio), ("R", false, PortKind::Audio)]);
+        assert_eq!(get("In: Headset (X)").ports.len(), 1);
+        assert!(get("In: Headset (X)").ports[0].is_output, "a capture endpoint is a SOURCE");
+        let mic: Vec<_> = get("In: Mic Array").ports.iter().map(|p| p.short.as_str()).collect();
+        assert_eq!(mic, ["ch1", "ch2", "ch3", "ch4"]);
+        let k = get("MIDI in: KeyLab");
+        assert_eq!((k.ports[0].kind, k.ports[0].is_output), (PortKind::Midi, true));
+        let o = get("MIDI out: Microsoft GS Wavetable Synth");
+        assert_eq!((o.ports[0].kind, o.ports[0].is_output), (PortKind::Midi, false));
+    }
+
+    /// Grouping reads the PORTS (never the name) and keeps four fixed
+    /// groups; an empty enumeration yields four empty groups and just self.
+    #[test]
+    fn v438_route_all_windows_device_groups_and_empty() {
+        let g = device_groups(&v438_fixture());
+        assert_eq!(g.len(), 4);
+        let names = |i: usize| g[i].items.iter().map(|x| x.0.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(0), ["Headset (X)", "Speakers (Realtek)"]);
+        assert_eq!(g[0].items[1].1, "2 ch");
+        assert_eq!(names(1), ["Headset (X)", "Mic Array"]);
+        assert_eq!(g[1].items[1].1, "4 ch");
+        assert_eq!(names(2), ["KeyLab", "KeyLab [2]"]);
+        assert_eq!(g[2].items[0].1, "");
+        assert_eq!(names(3), ["Microsoft GS Wavetable Synth"]);
+        let empty = build_snapshot(&wasapi_obs("slooper", 1, "0", &WinEndpoints::default(), 1));
+        assert_eq!(empty.nodes.len(), 1, "only self when Windows reports nothing");
+        assert!(device_groups(&empty).iter().all(|g| g.items.is_empty()));
+        // grouping is by ports: a foreign-named external still lands in a group
+        let mut s = v438_fixture();
+        s.nodes[1].client = "weird".into();
+        assert!(device_groups(&s).iter().flat_map(|g| g.items.iter()).any(|i| i.0 == "weird"));
     }
 }
