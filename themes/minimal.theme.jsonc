@@ -122,8 +122,6 @@
     "hints.inline": false,
     // mixer strip "0c/1L" counter: the arrangement's own lane rows
     "mixer.strip_readout": false,
-    // roll − / + buttons: Ctrl+wheel and the "zoom time" slider
-    "roll.zoom_buttons": false,
     // plugin editor "user preset" caption: the combo + Load/Save/Delete hovers
     "fx.preset_label": false
   },
