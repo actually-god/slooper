@@ -34,6 +34,31 @@ fn default_sub() -> u32 {
     1
 }
 
+/// v422 (docs/TEMPO-MAP-DESIGN.md D6/D7, § 6): how a clip reacts when it
+/// passes through (or a map edit changes) tempo sections. Stored per clip
+/// (`Clip.follow`) with one project default (`Project::follow_default`).
+/// MODEL ONLY — nothing reads it yet; the engine cards (tm-toggle-midi/
+/// -audio) give it behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Follow {
+    /// PRESERVE TIME: wall-clock footprint and content speed never change
+    /// (today's behavior, the default and the legacy-file value).
+    #[default]
+    Time,
+    /// PRESERVE RHYTHM: beat position and beat length are kept; footprint
+    /// and content warp with the map.
+    Rhythm,
+}
+
+impl Follow {
+    /// Serde `skip_serializing_if` helper: `Time` is never written, so every
+    /// pre-v422 file re-saves byte-identical.
+    pub fn is_time(&self) -> bool {
+        *self == Follow::Time
+    }
+}
+
 /// One stepped tempo/meter section. Whole-bar aligned: it starts at the
 /// downbeat of measure `start_bar` (0-based) and runs to the next section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -56,6 +56,10 @@ pub struct Clip {
     /// index so the model stays egui-free. Applies to all clip kinds —
     /// audio, MIDI and automation alike.
     pub color: Option<u8>,
+    /// v422 (docs/TEMPO-MAP-DESIGN.md D7): tempo-section behavior —
+    /// preserve time (default, today's) or preserve rhythm. Model only
+    /// until the tm-toggle engine cards read it.
+    pub follow: crate::tempo::Follow,
 }
 
 impl Clip {
@@ -71,6 +75,7 @@ impl Clip {
             fade_in: 0,
             fade_out: 0,
             color: None,
+            follow: crate::tempo::Follow::Time,
         }
     }
     /// Samples of playable source left after `cut`.
@@ -819,6 +824,7 @@ mod tests {
             fade_in: 100,
             fade_out: 200,
             color: None,
+            follow: crate::tempo::Follow::Time,
         };
         assert_eq!(cl.fade_at(999, alen), 0.0); // outside the clip
         assert_eq!(cl.fade_at(1000, alen), 0.0); // fade-in starts silent
