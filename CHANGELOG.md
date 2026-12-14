@@ -47,6 +47,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The master spectrum keeps up under load and no longer freezes.** The display
+  refreshes on the audio clock: each paint tier's worth of new audio triggers one
+  refresh, and a late frame catches up in a single step instead of dribbling a
+  backlog. Samples are no longer dropped when the UI runs hot. (PR #322)
 - **A theme file that trips a bug in the theme resolver no longer aborts the app.**
   The resolver's panic guard was unreachable in the shipped build (the process
   panic hook aborted first); it now stands down for the guard, so a hostile or
