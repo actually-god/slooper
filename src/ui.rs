@@ -535,9 +535,6 @@ struct RecSrc {
     /// v42 "p": preview — bounce the track's PLAYBACK (its bus, post-FX)
     /// to an audio asset while the transport runs.
     preview: bool,
-    /// v42 "l": loop record — every pass of the timeline loop commits as
-    /// its own take, stacked as child clips, so the loop adds up live.
-    loop_rec: bool,
     midi: bool,
     auto: bool,
 }
@@ -899,6 +896,9 @@ struct ProjSnap {
     short_keys: [Option<egui::Key>; N_ACTIONS],
     /// v405: per-track whole-chain enable (the strip/column `fx` toggle).
     chain_on: Vec<bool>,
+    /// v424: the tempo-map sections AFTER section 0 (section 0 is the
+    /// metronome boxes, exactly as before — box edits stay out of history).
+    tempo_rest: Vec<crate::tempo::TempoSection>,
 }
 
 /// v377: the Ctrl/Cmd+key history combo in this frame's events, read from
@@ -2093,8 +2093,8 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         .button("REC group (selection)")
         .on_hover_text(format!(
             "join the {} selected track(s) to the record group so they arm \
-             and stop TOGETHER from the top-bar 'REC GROUP' button (loop \
-             'l' is shared); leave with 'Leave group' below",
+             and stop TOGETHER from the top-bar 'REC GROUP' button; leave \
+             with 'Leave group' below",
             n_sel
         ))
         .clicked()
@@ -2945,8 +2945,8 @@ pub struct App {
     /// Which area-handle is being dragged on the ruler (0 = start, 1 = end).
     drag_loop_handle: Option<u8>,
     /// v411: the ONE global loop-record toggle (top bar). While on, every
-    /// REC start that records audio feeds `set_rec_loop(i, true)` — the
-    /// per-track `loop_rec` chip stays an additional per-track opt-in.
+    /// REC start that records audio feeds `set_rec_loop(i, true)`. v423: the
+    /// per-track "l" chip is RETIRED — this is the only loop-record switch.
     loop_rec_all: bool,
     metro_on: bool,
     metro_bpm: String,
@@ -2971,6 +2971,14 @@ pub struct App {
     tempo_cache: std::cell::RefCell<
         Option<(crate::tempo::TempoMap, u32, Arc<crate::tempo::CompiledMap>)>,
     >,
+    /// v424 (card t_8009db5f): which section the bpm / beat boxes bind right
+    /// now (0 = section 0, the metronome boxes themselves; k = section k+1's
+    /// values, shown in `sec_bpm` / `sec_num`).
+    sec_k: usize,
+    sec_bpm: String,
+    sec_num: String,
+    /// v424: the ruler-marker popover's text state `(section, bpm, beats)`.
+    sec_edit: (usize, String, String),
     /// Index into [`SUBDIVISIONS`] for content quantize / clip snap.
     snap_sub: usize,
     /// Index into [`SUBDIVISIONS`] for the quantize-button grid.
@@ -3431,9 +3439,8 @@ pub struct App {
     live_takes: Vec<Option<LiveTake>>,
     /// v52 R4: tracks joined to the RECORD GROUP, in JOIN ORDER (front =
     /// oldest). The top-bar "REC GROUP" master arms/stops every member at
-    /// once; the loop ("l") selector is LINKED across members (a joining
-    /// track inherits the oldest member's value, a toggle mirrors to all),
-    /// every other selector stays per-track.
+    /// once; every source selector stays per-track (v423: the "l" chip
+    /// and its group link are retired — loop record is the top-bar toggle).
     rec_group: Vec<usize>,
     /// v29 R7: per-project MIDI-to-value bindings (automation manager
     /// side rack). Session copy lives in config; the project file wins.
@@ -4266,6 +4273,10 @@ impl App {
                 cfg.metro_sub,
             ),
             tempo_cache: std::cell::RefCell::new(None),
+            sec_k: 0,
+            sec_bpm: String::new(),
+            sec_num: String::new(),
+            sec_edit: (0, String::new(), String::new()),
             q_sub: sub_idx(cfg.q_sub),
             snap_sub: sub_idx(cfg.snap_sub),
             snap_custom_presets: snap_presets.clone(),
@@ -4421,7 +4432,6 @@ impl App {
                     RecSrc {
                         audio: a[0],
                         preview: cfg.rec_prev.get(t).copied().unwrap_or(false),
-                        loop_rec: cfg.rec_loop.get(t).copied().unwrap_or(false),
                         midi: a[1],
                         auto: a[2],
                     }
@@ -5609,6 +5619,7 @@ impl App {
                     || b.knob_cal != self.knob_cal
                     || b.short_keys != self.short_keys
                     || b.chain_on != self.chain_on_all()
+                    || b.tempo_rest.as_slice() != &self.tempo.sections()[1..]
             }
         }
     }
@@ -5621,6 +5632,7 @@ impl App {
             knob_cal: self.knob_cal.clone(),
             short_keys: self.short_keys,
             chain_on: self.chain_on_all(),
+            tempo_rest: self.tempo.sections()[1..].to_vec(),
         }
     }
 
@@ -5670,6 +5682,13 @@ impl App {
         for (t, on) in s.chain_on.iter().enumerate().take(MAX_LOOPS) {
             self.backend.engine.set_chain_enabled(t, *on);
         }
+        // v424: the snapshot carries sections 1.. only; section 0 stays
+        // whatever the boxes say right now.
+        let mut secs = vec![self.tempo_now().sections()[0]];
+        secs.extend(s.tempo_rest);
+        self.tempo = crate::tempo::TempoMap::from_sections(secs, self.tempo.sections()[0]);
+        self.publish_tempo();
+        self.refresh_section_boxes();
         self.sel_clips.clear();
         self.sel_anchor = None;
         self.push_project();
@@ -8936,9 +8955,6 @@ impl App {
             if t >= self.n_tracks || self.rec_group.contains(&t) {
                 continue;
             }
-            if let Some(old) = self.rec_group.first().copied() {
-                self.rec_src[t].loop_rec = self.rec_src[old].loop_rec;
-            }
             self.rec_group.push(t);
             joined.push(t + 1);
         }
@@ -9783,9 +9799,7 @@ impl App {
     /// v422: the ONE store home for the tempo map. Section 0 flows into the
     /// top-bar boxes, the compiled map is published to the engine, and the
     /// metronome push + config save ride `send_metro`.
-    // First production caller: the add-section button card (t_8009db5f);
-    // pinned here by the v422 pins.
-    #[cfg_attr(not(test), allow(dead_code))]
+    // First production caller: the add-section button card (t_8009db5f, v424).
     fn set_tempo_map(&mut self, map: crate::tempo::TempoMap) {
         let s0 = map.sections()[0];
         self.metro_bpm = s0.bpm.to_string();
@@ -9818,6 +9832,127 @@ impl App {
         match (self.snap_on, self.tempo_compiled()) {
             (true, Some(m)) => m.snap(pos, self.snap_denom()),
             _ => snap_start(pos, self.snap_unit()),
+        }
+    }
+
+    /// v424: the section under the playhead (0 with a one-section map).
+    fn box_section(&self) -> usize {
+        self.tempo_compiled()
+            .map_or(0, |c| c.section_at_sample(self.backend.engine.pos()))
+    }
+
+    /// v424: point the bpm / beat boxes at the section under the playhead
+    /// (READING CHECK: the global boxes edit THAT section) and load its
+    /// values into the box strings.
+    fn refresh_section_boxes(&mut self) {
+        let k = self.box_section().min(self.tempo.len() - 1);
+        self.sec_k = k;
+        if k > 0 {
+            let s = self.tempo.sections()[k];
+            self.sec_bpm = s.bpm.to_string();
+            self.sec_num = s.num.to_string();
+        }
+    }
+
+    /// v424: per-frame follow of the playhead (never while a text field is
+    /// being edited — typing must not be re-pointed under the cursor).
+    fn sync_section_boxes(&mut self, typing: bool) {
+        if !typing && self.sec_k != self.box_section().min(self.tempo.len() - 1) {
+            self.refresh_section_boxes();
+        }
+    }
+
+    /// v424: THE add-section home: a new section at the playhead snapped to
+    /// the NEAREST bar (never bar 1 — section 0 owns it), inheriting the
+    /// section it splits.
+    fn add_tempo_section(&mut self) {
+        if self.sample_rate == 0 {
+            self.status =
+                "time section: start the audio engine first \u{2014} bars need a sample rate"
+                    .into();
+            return;
+        }
+        let map = self.tempo_now();
+        let c = map.compile(self.sample_rate);
+        let bb = c.bar_beat(self.backend.engine.pos());
+        let (num, _, _) = c.meter_of(bb.section);
+        let late = bb.beat as f64 + bb.frac >= num as f64 / 2.0;
+        let bar = bb.bar + u32::from(late);
+        if bar == 0 {
+            self.status = "time section not added: the playhead is in bar 1, which section 1 \
+                 owns \u{2014} move the playhead to a later bar first"
+                .into();
+            return;
+        }
+        let mut m = map;
+        match m.insert(bar) {
+            Ok(i) => {
+                let s = m.sections()[i];
+                self.set_tempo_map(m);
+                self.refresh_section_boxes();
+                self.status = format!(
+                    "time section {} added at bar {} \u{b7} {} bpm \u{b7} {}/{} (inherited) \u{b7} \
+                     edit it with the bpm / beat boxes while the playhead is inside it, \
+                     or click its ruler marker",
+                    i + 1,
+                    bar + 1,
+                    s.bpm,
+                    s.num,
+                    s.den
+                );
+            }
+            Err(e) => {
+                self.status = format!("time section not added at bar {}: {e}", bar + 1);
+            }
+        }
+    }
+
+    /// v424: edit section `k` (>= 1; section 0 is the boxes).
+    fn set_tempo_section(&mut self, k: usize, bpm: u32, num: u32, den: u32) {
+        let mut m = self.tempo_now();
+        let sub = m.sections().get(k).map_or(1, |s| s.sub);
+        if m.set(k, bpm, num, den, sub).is_ok() {
+            let s = m.sections()[k];
+            self.set_tempo_map(m);
+            self.status = format!(
+                "time section {} (bar {}): {} bpm \u{b7} {}/{}",
+                k + 1,
+                s.start_bar + 1,
+                s.bpm,
+                s.num,
+                s.den
+            );
+        }
+    }
+
+    /// v424: the bpm / beat boxes' commit while the playhead is inside a
+    /// section after the first.
+    fn commit_section_boxes(&mut self) {
+        let k = self.sec_k;
+        if k == 0 || k >= self.tempo.len() {
+            return;
+        }
+        let cur = self.tempo.sections()[k];
+        let bpm = self.sec_bpm.trim().parse::<u32>().unwrap_or(cur.bpm);
+        let num = self.sec_num.trim().parse::<u32>().unwrap_or(cur.num);
+        self.set_tempo_section(k, bpm, num, cur.den);
+        self.refresh_section_boxes();
+    }
+
+    /// v424: remove section `k` (the previous section extends over it).
+    fn remove_tempo_section(&mut self, k: usize) {
+        let mut m = self.tempo_now();
+        match m.remove(k) {
+            Ok(()) => {
+                self.set_tempo_map(m);
+                self.refresh_section_boxes();
+                self.status = format!(
+                    "time section {} removed \u{b7} section {} now runs to the next marker",
+                    k + 1,
+                    k
+                );
+            }
+            Err(e) => self.status = format!("time section not removed: {e}"),
         }
     }
 
@@ -10098,7 +10233,6 @@ impl App {
                 .map(|s| [s.audio, s.midi, s.auto])
                 .collect(),
             rec_prev: self.rec_src.iter().map(|s| s.preview).collect(),
-            rec_loop: self.rec_src.iter().map(|s| s.loop_rec).collect(),
             value_binds: self.value_binds.clone(),
             drum: Some(self.drum.to_save()),
             drum_kits: self.kits_for_save(),
@@ -10304,15 +10438,14 @@ impl App {
             "rack_group_by_dir" => self.rack_group_by_dir = cfg.rack_group_by_dir,
             // One table, three persisted columns — any of them rebuilds all
             // three exactly like App::new.
-            "rec_src" | "rec_prev" | "rec_loop" => {
+            "rec_src" | "rec_prev" => {
                 self.rec_src = (0..MAX_LOOPS)
                     .map(|t| {
                         let a = cfg.rec_src.get(t).copied().unwrap_or([true, false, false]);
                         RecSrc {
                             audio: a[0],
                             preview: cfg.rec_prev.get(t).copied().unwrap_or(false),
-                            loop_rec: cfg.rec_loop.get(t).copied().unwrap_or(false),
-                            midi: a[1],
+                                midi: a[1],
                             auto: a[2],
                         }
                     })
@@ -24495,9 +24628,9 @@ impl App {
             Some(s) => *s,
             None => return,
         };
-        if !src.audio && !src.preview && !src.loop_rec && !src.midi && !src.auto {
+        if !src.audio && !src.preview && !src.midi && !src.auto {
             self.status = format!(
-                "track {}: tick a source (aud / prev / loop / mid / auto) first",
+                "track {}: tick a source (aud / prev / mid / auto) first",
                 i + 1
             );
             return;
@@ -24514,9 +24647,9 @@ impl App {
         if src.preview && src.audio {
             self.status = format!("track {}: 'a' wins over 'p' — untick 'a' to preview", i + 1);
         }
-        // v411: the global top-bar toggle OR-s into the per-track tick, but only
+        // v411/v423: the global top-bar toggle is the ONLY loop switch, and only
         // for tracks that record audio (a MIDI/auto-only arm stays untouched).
-        let want_loop = src.loop_rec || (self.loop_rec_all && src.audio);
+        let want_loop = self.loop_rec_all && src.audio;
         if src.preview && !src.audio && !want_loop {
             self.backend.engine.set_rec_preview(i, true);
             self.toggle_record(i);
@@ -26476,6 +26609,7 @@ impl App {
             } => {
                 self.client_name = Some(client_name.clone());
                 self.sample_rate = sample_rate;
+                self.publish_tempo(); // v424: compile the map for this rate
                 // Synth instances need the rate: create the default piano
                 // and every bound track synth now.
                 self.rebuild_all_synths();
@@ -28183,6 +28317,9 @@ impl App {
                 self.master_midi = m;
             }
         }
+        // v424: the bpm / beat boxes follow the section under the playhead.
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        self.sync_section_boxes(typing);
         // Tempo: automation drives the real metro_bpm atomic — mirror the
         // readout while transport runs (never while a text field is open).
         if self.backend.engine.transport_on() && ui.ctx().memory(|m| m.focused().is_none()) {
@@ -28953,7 +29090,7 @@ const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
 const TOPBAR_FOLD_AVAIL: f32 = 1138.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
-const TOPBAR_TAIL_FULL: f32 = 920.0;
+const TOPBAR_TAIL_FULL: f32 = 972.0;
 const TOPBAR_TAIL_FOLD: f32 = 600.0;
 const TOPBAR_TAIL_COMPACT: f32 = 346.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
@@ -29667,35 +29804,91 @@ fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
 /// commit could leave a rejected clamp (20..300 / 1..16) looking like the
 /// typed value.
 fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
-    ui.label("bpm");
+    // v424 (card t_8009db5f): while the playhead sits in a time section
+    // after the first, the boxes edit THAT section (READING CHECK) — the
+    // labels light in the accent tone and the hovers name it, so the
+    // strip never lies about which tempo a keystroke lands on.
+    let sec = app.sec_k.min(app.tempo.len() - 1);
+    let lab = |t: &str| {
+        if sec > 0 {
+            RichText::new(t).color(crate::kit::active_palette().accent)
+        } else {
+            RichText::new(t)
+        }
+    };
+    ui.label(lab("bpm"));
     // Bound straight to the app state: the old pattern of cloning
     // into a local EVERY FRAME wiped each keystroke before it could
     // land, so the box could never be edited (it snapped back to
     // the saved value). Commit to the engine on Enter / focus-out.
+    let bpm_hover = if sec > 0 {
+        format!(
+            "Tempo of time section {} (the playhead is inside it) \u{b7} 20..300 BPM. \
+             Press Enter to apply.",
+            sec + 1
+        )
+    } else {
+        "Grid tempo 20..300 BPM. Press Enter to apply; right-click for automation.".to_string()
+    };
     let bpm_rt = ui
         .add(
-            egui::TextEdit::singleline(&mut app.metro_bpm)
-                .desired_width(38.0)
-                .horizontal_align(egui::Align::Center)
-                .font(egui::TextStyle::Monospace),
+            egui::TextEdit::singleline(if sec > 0 {
+                &mut app.sec_bpm
+            } else {
+                &mut app.metro_bpm
+            })
+            .desired_width(38.0)
+            .horizontal_align(egui::Align::Center)
+            .font(egui::TextStyle::Monospace),
         )
-        .on_hover_text(
-            "Grid tempo 20..300 BPM. Press Enter to apply; right-click for automation.",
-        );
+        .on_hover_text(bpm_hover);
     app.bpm_rect = Some(bpm_rt.rect);
     let lost_bpm = bpm_rt.lost_focus();
-    ui.label("beat");
+    ui.label(lab("beat"));
+    let num_hover = if sec > 0 {
+        format!(
+            "Beats per measure of time section {} (the playhead is inside it) \u{b7} 1..16. \
+             Press Enter to apply.",
+            sec + 1
+        )
+    } else {
+        "Beats per measure 1..16. Press Enter to apply.".to_string()
+    };
     let num_rt = ui
         .add(
-            egui::TextEdit::singleline(&mut app.metro_num)
-                .desired_width(24.0)
-                .horizontal_align(egui::Align::Center)
-                .font(egui::TextStyle::Monospace),
+            egui::TextEdit::singleline(if sec > 0 {
+                &mut app.sec_num
+            } else {
+                &mut app.metro_num
+            })
+            .desired_width(24.0)
+            .horizontal_align(egui::Align::Center)
+            .font(egui::TextStyle::Monospace),
         )
-        .on_hover_text("Beats per measure 1..16. Press Enter to apply.");
+        .on_hover_text(num_hover);
     let lost_num = num_rt.lost_focus();
     if lost_bpm || lost_num {
-        app.commit_grid_tempo();
+        if sec > 0 {
+            app.commit_section_boxes();
+        } else {
+            app.commit_grid_tempo();
+        }
+    }
+    // v424: add a time section at the playhead (nearest bar). Rides the
+    // same small-button family as the neighbours; the ruler marker it
+    // creates carries the per-section editor.
+    if ui
+        .button(RichText::new("+ time").small())
+        .on_hover_text(
+            "Add a time section at the playhead (snapped to the nearest bar): from there \
+             the project has its own tempo and time signature. It starts as a copy of the \
+             section it splits; edit it with the bpm / beat boxes while the playhead is \
+             inside it, or click its marker on the ruler (remove lives there too). \
+             Ctrl+Z undoes.",
+        )
+        .clicked()
+    {
+        app.add_tempo_section();
     }
 }
 
@@ -31215,24 +31408,16 @@ fn wheel_uncovered(ctx: &egui::Context) -> bool {
 /// layer (egui windows cannot host title-bar widgets), and egui paints
 /// Foreground ABOVE every `Order::Middle` window — so without this gate a
 /// lower window's chip shows THROUGH the window stacked over its title bar.
-/// A chip counts as covered when the topmost window layer at its centre or
-/// any corner is a `Middle` layer that is NOT the owner (identified by its
-/// area rect == the window's own rect). Paint-only: the geometry and the
-/// press hit-test are untouched.
-fn win_chip_occluded(ctx: &egui::Context, own: &[f32; 4], chip: egui::Rect) -> bool {
-    let same = |a: egui::Rect| {
-        (a.min.x - own[0]).abs() <= 1.5
-            && (a.min.y - own[1]).abs() <= 1.5
-            && (a.width() - own[2]).abs() <= 1.5
-            && (a.height() - own[3]).abs() <= 1.5
-    };
+/// A chip counts as covered when `gesture_layer_owns` (v428: the ONE
+/// identity home — the owner's RECORDED float layer in `win_float_layers`,
+/// the same record the v422 input gate reads) denies the owner at its
+/// centre or any corner. The v418 area-rect == stored-rect (+-1.5 px)
+/// heuristic is deleted: it misread a drifted owner as "not itself" and a
+/// cover matching the stored rect as "itself". Paint-only: the geometry
+/// and the press hit-test are untouched.
+fn win_chip_occluded(ctx: &egui::Context, app: &App, idx: usize, chip: egui::Rect) -> bool {
     let probes = [chip.center(), chip.left_top(), chip.right_top(), chip.left_bottom(), chip.right_bottom()];
-    probes.iter().any(|p| {
-        ctx.layer_id_at(*p).is_some_and(|l| {
-            l.order == egui::Order::Middle
-                && ctx.memory(|m| m.area_rect(l.id)).is_some_and(|a| !same(a))
-        })
-    })
+    probes.iter().any(|p| !gesture_layer_owns(ctx, app, idx, *p))
 }
 
 /// v422 (card t_c93dc8cb): record the layer egui ITSELF used for a
@@ -34232,7 +34417,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             // paints NOTHING (chip, hover highlight, tooltip) — see
             // `win_chip_occluded`. The mixer's link chip gates the same
             // way on its own rect below.
-            let dock_covered = win_chip_occluded(ui.ctx(), &r, br);
+            let dock_covered = win_chip_occluded(ui.ctx(), app, idx, br);
             let hot = !dock_covered && hover.map(|h| br.expand(2.0).contains(h)).unwrap_or(false);
             let (fill, stroke) = if hot {
                 (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::active_palette().accent))
@@ -34298,7 +34483,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                 let cr = win_link_chip_rect(&r);
                 // v418: covered by a window stacked above -> paint nothing
                 // (last item of the loop body, so `continue` skips only this).
-                if win_chip_occluded(ui.ctx(), &r, cr) {
+                if win_chip_occluded(ui.ctx(), app, idx, cr) {
                     continue;
                 }
                 let chip_hot = hover.map(|h| cr.expand(2.0).contains(h)).unwrap_or(false);
@@ -37459,7 +37644,7 @@ const MIX_STRIP_GAP_MIN: f32 = 4.0;
 const MIX_STRIP_GAP_MAX: f32 = 10.0;
 /// v218: horizontal cell gap INSIDE a strip row (tighter than the
 /// vertical row gap; the probe budget is the law: header =
-/// name+REC+5 sources+mute+solo, tail = synth+Route+SC+badges+lane+-
+/// name+REC+4 sources+mute+solo, tail = synth+Route+SC+badges+lane+-
 /// readout — both rows' worst case must fit MIX_STRIP_CONTENT_W,
 /// pinned by v218_strip_natural_width_296).
 const MIX_STRIP_COL_GAP: f32 = 3.0;
@@ -39453,8 +39638,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // hover texts are UNCHANGED. Mutability flows through a flag
         // table because the loop owns the glyph/hover pairs.
         let mut src = app.rec_src[t];
-        let was_loop = src.loop_rec;
-        let mut sf = [src.audio, src.preview, src.loop_rec, src.midi, src.auto];
+        let mut sf = [src.audio, src.preview, src.midi, src.auto];
         let mut src_chg = false;
         for (k, &(g, hov)) in [
             (
@@ -39470,14 +39654,6 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                  audio asset — start the transport, play the MIDI through, \
                  press STOP: the take lands as 'preview-…' + a clip. \
                  Follows the transport; mutually exclusive with 'a'.",
-            ),
-            (
-                "l",
-                "LOOP record: keep recording across every pass of the \
-                 timeline loop — each pass commits as its own asset + clip \
-                 stacked on child lanes, so passes ADD UP by playback. \
-                 Stop (button or transport) ends the loop. Needs the LOOP \
-                 button on; records the raw input like 'a'.",
             ),
             (
                 "m",
@@ -39507,37 +39683,19 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if src_chg {
             src.audio = sf[0];
             src.preview = sf[1];
-            src.loop_rec = sf[2];
-            src.midi = sf[3];
-            src.auto = sf[4];
+            src.midi = sf[2];
+            src.auto = sf[3];
             app.rec_src[t] = src;
-            // v52 R4: loop ("l") is the LINKED selector — while several
-            // tracks are grouped, toggling it on one member sets it on all.
-            let mut linked = 0usize;
-            if src.loop_rec != was_loop
-                && app.rec_group.len() > 1
-                && app.rec_group.contains(&t)
-            {
-                linked = app.rec_group.len() - 1;
-                for &j in app.rec_group.iter() {
-                    if j != t {
-                        app.rec_src[j].loop_rec = src.loop_rec;
-                    }
-                }
-            }
             app.save_config();
             // v174 (TS-020): the tick set IS a state change — echo the
             // resulting sources (v72 contract: name what changed AND to
-            // what), including the group-loop linkage when it fired.
+            // what). v423: the "l" chip + its group linkage are retired.
             let mut names: Vec<&str> = Vec::new();
             if src.audio {
                 names.push("audio");
             }
             if src.preview {
                 names.push("preview");
-            }
-            if src.loop_rec {
-                names.push("loop");
             }
             if src.midi {
                 names.push("midi");
@@ -39546,17 +39704,12 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 names.push("automation");
             }
             app.status = format!(
-                "track {}: REC sources -> {}{}",
+                "track {}: REC sources -> {}",
                 t + 1,
                 if names.is_empty() {
                     "none".to_string()
                 } else {
                     names.join("+")
-                },
-                if linked > 0 {
-                    format!(" \u{b7} loop linked to {} grouped track(s)", linked)
-                } else {
-                    String::new()
                 }
             );
         }
@@ -41229,11 +41382,163 @@ fn skip_button(ui: &mut egui::Ui, to_start: bool) -> egui::Response {
     resp
 }
 
+/// v424 (card t_8009db5f): the time-section markers on the ruler — an
+/// accent line at each section's downbeat plus a small `bpm num/den` tag.
+/// Clicking a marker opens its editor (bpm / beats / denominator / remove).
+/// Paint tones are the kit's accent on the ruler bed (law 7: no new
+/// literals); the markers are interactions allocated AFTER the ruler's own,
+/// so their clicks win the hit-test over the scrub (v50 trap (b), used on
+/// purpose). Every edit goes through `App::set_tempo_section` /
+/// `remove_tempo_section` (one status voice, history via `ProjSnap.tempo_rest`).
+fn tempo_markers(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    rect: egui::Rect,
+    px: f64,
+    sr: f64,
+    x0: f32,
+) {
+    let Some(c) = app.tempo_compiled() else {
+        return;
+    };
+    let accent = crate::kit::active_palette().accent;
+    for k in 1..c.len() {
+        let (start, _) = c.section_bounds(k);
+        let x = x_of(x0, start, sr, px);
+        if x < rect.min.x - 1.0 || x > rect.max.x + 1.0 {
+            continue;
+        }
+        let Some(sec) = app.tempo.sections().get(k).copied() else {
+            continue;
+        };
+        let label = format!("{} {}/{}", sec.bpm, sec.num, sec.den);
+        let font = egui::FontId::proportional(10.0);
+        let tag = ui.painter().layout_no_wrap(label, font, accent);
+        // Right of the bar number the grid paints at the same downbeat.
+        let tag_pos = egui::pos2(x + 22.0, rect.min.y + 3.0);
+        ui.painter().line_segment(
+            [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+            egui::Stroke::new(2.0, accent),
+        );
+        let hit = egui::Rect::from_min_max(
+            egui::pos2(x - 3.0, rect.min.y),
+            egui::pos2(tag_pos.x + tag.size().x + 3.0, rect.max.y),
+        )
+        .intersect(rect);
+        let id = egui::Id::new(("tempo_marker", k));
+        let resp = ui.interact(hit, id, Sense::click());
+        let hot = resp.hovered();
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(
+                tag_pos - egui::vec2(2.0, 1.0),
+                tag.size() + egui::vec2(4.0, 2.0),
+            ),
+            2.0,
+            COL_RULER_BG,
+        );
+        ui.painter().galley(tag_pos, tag, accent);
+        if hot {
+            ui.painter().rect_stroke(
+                hit.shrink(0.5),
+                2.0,
+                egui::Stroke::new(1.0, accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let resp = resp.on_hover_text(format!(
+            "Time section {} \u{b7} starts at bar {} \u{b7} {} bpm \u{b7} {}/{}. \
+             Click to edit its tempo / time signature or remove it.",
+            k + 1,
+            sec.start_bar + 1,
+            sec.bpm,
+            sec.num,
+            sec.den
+        ));
+        if resp.clicked() {
+            app.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());
+        }
+        let mut remove = false;
+        let mut commit = false;
+        let mut den_pick = None;
+        egui::Popup::menu(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.label(
+                    RichText::new(format!("time section {} \u{b7} bar {}", k + 1, sec.start_bar + 1))
+                        .strong(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("bpm");
+                    let b = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut app.sec_edit.1)
+                                .desired_width(38.0)
+                                .horizontal_align(egui::Align::Center)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .on_hover_text("Tempo of this section, 20..300 BPM. Press Enter to apply.");
+                    ui.label("beat");
+                    let n = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut app.sec_edit.2)
+                                .desired_width(24.0)
+                                .horizontal_align(egui::Align::Center)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .on_hover_text(
+                            "Beats per measure of this section, 1..16. Press Enter to apply.",
+                        );
+                    commit = b.lost_focus() || n.lost_focus();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("beat =");
+                    for d in [2u32, 4, 8, 16] {
+                        if ui
+                            .add(egui::Button::selectable(sec.den == d, format!("1/{d}")))
+                            .on_hover_text(format!(
+                                "Time-signature denominator: the beat is a 1/{d} note \
+                                 (bpm stays quarter-note BPM)."
+                            ))
+                            .clicked()
+                        {
+                            den_pick = Some(d);
+                        }
+                    }
+                });
+                if ui
+                    .button("remove section")
+                    .on_hover_text(
+                        "Delete this time section: the previous section runs on through \
+                         its bars. Ctrl+Z brings it back.",
+                    )
+                    .clicked()
+                {
+                    remove = true;
+                    ui.close();
+                }
+            });
+        if commit && app.sec_edit.0 == k {
+            let bpm = app.sec_edit.1.trim().parse::<u32>().unwrap_or(sec.bpm);
+            let num = app.sec_edit.2.trim().parse::<u32>().unwrap_or(sec.num);
+            app.set_tempo_section(k, bpm, num, sec.den);
+            app.refresh_section_boxes();
+        }
+        if let Some(d) = den_pick {
+            app.set_tempo_section(k, sec.bpm, sec.num, d);
+        }
+        if remove {
+            app.remove_tempo_section(k);
+            break; // the table shifted under this loop
+        }
+    }
+}
+
 fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail, 20.0), Sense::click_and_drag());
     app.ruler_rect = Some(rect); // v35 R2 test hook
     let x0 = rect.min.x - app.hscroll;
     paint_grid(ui, app, rect, px, sr, true, x0, None);
+    tempo_markers(ui, app, rect, px, sr, x0);
     // Loop region on the ruler ("grid header"): a shaded span, plus two
     // draggable handles in area mode. Handles follow the snap setting.
     let (ls, le) = app.loop_region_eff();
@@ -48090,6 +48395,7 @@ mod tests {
             kind,
             version: None,
             backend: None,
+            ports: Vec::new(),
         };
         let snap1 = GraphSnapshot {
             nodes: vec![
@@ -63959,11 +64265,13 @@ mod tests {
             3,
             "all three free_drag_pass consumer loops route through the ONE gate"
         );
-        // The gate has no other caller: definition + the three above.
+        // The gate has no other caller: definition + the three above + the
+        // v428 paint-side helper `win_chip_occluded` (the chip cull reads the
+        // SAME record through the SAME gate instead of its own heuristic).
         assert_eq!(
             prod.matches(concat!("gesture_layer_owns", "(")).count(),
-            4,
-            "the gate is defined once and called from exactly the three consumer loops"
+            5,
+            "the gate is defined once and called from the three consumer loops + the v428 chip-cull helper"
         );
         // ONE writer per float paint site — a window class that forgets it
         // owns no layer, so the gate yields its gestures (fail-closed).
@@ -65272,7 +65580,6 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         app.rec_src[0] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: true,
             midi: true,
             auto: true,
@@ -65536,7 +65843,6 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: false,
             preview: true,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -65550,7 +65856,6 @@ mod tests {
         app.rec_src[1] = RecSrc {
             audio: true,
             preview: true,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -65564,22 +65869,24 @@ mod tests {
 
     /// v42 "l": ticking loop arms the engine loop flag and, without the
     /// timeline loop on, says so; clearing mirrors the mixer's STOP.
+    /// v423 retarget: the arming source is the ONE global toggle (the
+    /// per-track "l" tick is retired).
     #[test]
     fn v42_loop_source_arms_loop_take() {
         let mut app = headless_app("v42lpsrc");
         app.sample_rate = 48_000;
         app.backend.engine.set_loop_tl(false);
+        app.loop_rec_all = true;
         app.rec_src[0] = RecSrc {
-            audio: false,
+            audio: true,
             preview: false,
-            loop_rec: true,
             midi: false,
             auto: false,
         };
         app.toggle_record_all(0);
         assert!(
             app.backend.engine.rec_loop_armed(0),
-            "loop tick must arm the engine loop flag"
+            "global loop toggle must arm the engine loop flag"
         );
         assert!(
             app.status.contains("LOOP button"),
@@ -65607,7 +65914,6 @@ mod tests {
         let src = |audio: bool, midi: bool| RecSrc {
             audio,
             preview: false,
-            loop_rec: false,
             midi,
             auto: false,
         };
@@ -65636,10 +65942,6 @@ mod tests {
             !app.backend.engine.rec_loop_armed(2),
             "MIDI-only arm stays out of loop mode"
         );
-        assert!(
-            !app.rec_src[0].loop_rec && !app.rec_src[1].loop_rec,
-            "per-track ticks are not rewritten by the global toggle"
-        );
         // (null engine never reaches TR_REC, so clear the flags directly.)
         app.backend.engine.set_rec_loop(0, false);
         app.backend.engine.set_rec_loop(1, false);
@@ -65654,6 +65956,273 @@ mod tests {
         );
     }
 
+    // ---- v424 (card t_8009db5f): add-time-section button + per-section editors ----
+
+    /// A 48 kHz headless app with the map published (120 bpm 4/4 = one bar
+    /// is 96 000 samples) and the history seeded.
+    fn v424_rig(tag: &str) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.metro_num = "4".into();
+        let ctx = egui::Context::default();
+        frame_keys(&mut app, &ctx, vec![]);
+        frame_keys(&mut app, &ctx, vec![]);
+        (app, ctx)
+    }
+
+    const V424_BAR: u64 = 96_000;
+
+    /// Real click on the "+ time" button with the playhead at bar index 3,
+    /// 0.2 bar in: the section lands on bar index 3 (nearest bar), inherits
+    /// the split section, echoes through the strip, paints a ruler marker
+    /// and is ONE undo step.
+    #[test]
+    fn v424_add_section_click_snaps_to_bar_marks_ruler_and_undoes() {
+        let (mut app, ctx) = v424_rig("v424add");
+        assert!((app.tempo.len() == 1), "single section to start");
+        app.backend.engine.seek_to(3 * V424_BAR + V424_BAR / 5);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time button painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.tempo.len(), 2, "click adds ONE section: {}", app.status);
+        let s = app.tempo.sections()[1];
+        assert_eq!(s.start_bar, 3, "snapped to the nearest bar (0-based 3)");
+        assert_eq!((s.bpm, s.num, s.den), (120, 4, 4), "inherits the split section");
+        assert!(
+            app.status.contains("time section 2 added at bar 4"),
+            "echo through the strip: {:?}",
+            app.status
+        );
+        assert!(app.tempo_compiled().is_some(), "compiled map is published for the engine");
+        assert!(
+            app.backend.engine.tempo_map().is_some(),
+            "the engine received the map"
+        );
+        frame(&mut app, &ctx, vec![]);
+        let rr = app.ruler_rect.expect("ruler painted");
+        let tag = galley_at(&mut app, &ctx, "120 4/4").expect("ruler marker tag painted");
+        assert!(rr.contains(tag.center()), "marker tag sits on the ruler: {tag:?} vs {rr:?}");
+        // History: ONE step, Ctrl+Z removes the section, Ctrl+Shift+Z restores it.
+        frame_keys(&mut app, &ctx, vec![]);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert!((app.tempo.len() == 1), "undo removes the section: {}", app.status);
+        assert!(app.tempo_compiled().is_none(), "undo republishes the single-section (legacy) map");
+        v377_combo(&mut app, &ctx, egui::Key::Z, true);
+        assert_eq!(app.tempo.len(), 2, "redo restores it: {}", app.status);
+        assert_eq!(app.tempo.sections()[1].start_bar, 3);
+    }
+
+    /// The first bar belongs to section 1: adding there is refused with a
+    /// reason, not silently moved.
+    #[test]
+    fn v424_add_section_in_bar_one_is_refused_honestly() {
+        let (mut app, ctx) = v424_rig("v424bar1");
+        app.backend.engine.seek_to(V424_BAR / 10);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        assert!((app.tempo.len() == 1), "no section in bar 1");
+        assert!(app.status.contains("bar 1"), "reason echoed: {:?}", app.status);
+    }
+
+    /// READING CHECK: the bpm / beat boxes edit the section UNDER THE
+    /// PLAYHEAD. Typing into the boxes while the playhead sits in section 2
+    /// changes section 2 only; moving back to section 1 shows section 1's
+    /// untouched values.
+    #[test]
+    fn v424_boxes_edit_the_section_under_the_playhead() {
+        let (mut app, ctx) = v424_rig("v424box");
+        app.backend.engine.seek_to(3 * V424_BAR);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.tempo.len(), 2);
+        // Playhead inside section 2 now (it sits ON its downbeat).
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sec_k, 1, "boxes follow the playhead into section 2");
+        let l = label_center(&mut app, &ctx, "bpm").expect("bpm label painted");
+        click_pt(&mut app, &ctx, egui::pos2(l.x + 34.0, l.y));
+        type_into_focused(&mut app, &ctx, "90");
+        assert_eq!(app.tempo.sections()[1].bpm, 90, "section 2 took the typed tempo: {}", app.status);
+        assert_eq!(app.metro_bpm, "120", "section 1 untouched");
+        assert!(
+            app.status.contains("time section 2") && app.status.contains("90 bpm"),
+            "echo: {:?}",
+            app.status
+        );
+        // Beats box likewise.
+        let l = label_center(&mut app, &ctx, "beat").expect("beat label painted");
+        click_pt(&mut app, &ctx, egui::pos2(l.x + 24.0, l.y));
+        type_into_focused(&mut app, &ctx, "3");
+        assert_eq!(app.tempo.sections()[1].num, 3, "beats edit lands on section 2");
+        assert_eq!(app.metro_num, "4", "section 1 beats untouched");
+        // Back to section 1: the boxes show ITS values again.
+        app.backend.engine.seek_to(V424_BAR);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sec_k, 0);
+        assert!(galley_at(&mut app, &ctx, "120").is_some(), "section 1 tempo shown again");
+        // And the section is its own bpm in the compiled map.
+        let c = app.tempo_compiled().unwrap();
+        assert_eq!(c.meter_of(1).0, 3);
+    }
+
+    /// The ruler marker's popover edits tempo / beats / denominator and
+    /// removes the section; every step is undoable and persists.
+    #[test]
+    fn v424_marker_popover_edits_and_removes_section() {
+        let (mut app, ctx) = v424_rig("v424pop");
+        // Bar index 1: the marker must sit inside the grid's visible
+        // (clipped) x-range for its click to land.
+        app.backend.engine.seek_to(V424_BAR);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        assert_eq!(app.tempo.len(), 2);
+        frame_keys(&mut app, &ctx, vec![]); // history sees the add as its own step
+        app.backend.engine.seek_to(0);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let tag = galley_at(&mut app, &ctx, "120 4/4").expect("marker tag");
+        click_pt(&mut app, &ctx, tag.center());
+        frame(&mut app, &ctx, vec![]);
+        // Denominator picker: 1/8.
+        let d8 = galley_at_last(&mut app, &ctx, "1/8").expect("1/8 button in the popover");
+        click_pt(&mut app, &ctx, d8.center());
+        assert_eq!(app.tempo.sections()[1].den, 8, "denominator pick lands: {}", app.status);
+        assert!(app.status.contains("4/8"), "echo names the new signature: {:?}", app.status);
+        frame_keys(&mut app, &ctx, vec![]); // …and the edit as another
+        // Persistence: a multi-section map saves as version 4 with the tempo object.
+        let pr = app.build_project("v424p".into());
+        assert_eq!(pr.version, 4, "multi-section stamps v4");
+        let t = pr.tempo.as_ref().expect("tempo written for >1 section");
+        assert_eq!(t.sections.len(), 2);
+        assert_eq!(t.sections[1].start_bar, 1);
+        assert_eq!(t.sections[1].den, 8);
+        // Remove through the popover.
+        let rm = galley_at_last(&mut app, &ctx, "remove section").expect("remove button");
+        click_pt(&mut app, &ctx, rm.center());
+        assert!((app.tempo.len() == 1), "remove deletes the section: {}", app.status);
+        assert!(app.status.contains("removed"), "echo: {:?}", app.status);
+        frame_keys(&mut app, &ctx, vec![]);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(app.tempo.len(), 2, "undo brings the removed section back");
+        assert_eq!(app.tempo.sections()[1].den, 8, "…with its edited signature");
+    }
+
+    /// Persistence both ways: a one-section project saves the unchanged v3
+    /// shape (no `tempo` key); a multi-section project round-trips through
+    /// the project file into a fresh app.
+    #[test]
+    fn v424_sections_persist_and_single_section_stays_v3() {
+        let (mut app, ctx) = v424_rig("v424persist");
+        let one = app.build_project("one".into());
+        assert!(one.tempo.is_none() && one.version == 3, "single section = today's v3 shape");
+        app.backend.engine.seek_to(4 * V424_BAR);
+        let p = label_center(&mut app, &ctx, "+ time").expect("+ time painted");
+        click_pt(&mut app, &ctx, p);
+        app.set_tempo_section(1, 77, 7, 8);
+        let pr = app.build_project("two".into());
+        let json = serde_json::to_string(&pr).unwrap();
+        assert!(json.contains("\"tempo\""), "tempo object written");
+        let back: Project = serde_json::from_str(&json).unwrap();
+        let mut app2 = headless_app("v424persist2");
+        app2.sample_rate = 48_000;
+        let dir = std::env::temp_dir().join("v424persist2");
+        let _ = std::fs::create_dir_all(&dir);
+        app2.apply_load(&dir, &back, &LoadSel::all());
+        assert_eq!(app2.tempo.len(), 2, "section restored from the file");
+        let s = app2.tempo.sections()[1];
+        assert_eq!((s.start_bar, s.bpm, s.num, s.den), (4, 77, 7, 8));
+        assert!(app2.tempo_compiled().is_some(), "restored map is published");
+    }
+
+    /// The button + marker + popover controls all carry hover copy (the
+    /// top-bar corridor pin v182_topbar_hover_completeness covers the
+    /// button; this one covers the ruler marker + popover source).
+    #[test]
+    fn v424_tempo_marker_controls_carry_hover_copy() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").unwrap_or(srcs.len())];
+        let span = &prod[prod.find("fn tempo_markers(").unwrap()
+            ..prod.find("fn ruler_row(").unwrap()];
+        for ctl in [".button(", "Button::selectable", "TextEdit::singleline", "ui.interact("] {
+            for (i, _) in span.match_indices(ctl) {
+                let win = &span[i..(i + 700).min(span.len())];
+                assert!(
+                    win.contains("on_hover_text"),
+                    "marker control without hover copy near: {}",
+                    win.chars().take(60).collect::<String>().replace('\n', " ")
+                );
+            }
+        }
+    }
+
+    /// v423 (card t_3e7112b4): the per-track loop-record "l" chip is RETIRED
+    /// (loop record = the ONE top-bar toggle, v411). (a) the strip's source
+    /// row paints a/p/m/x and NO "l"; the four remaining chips tile at the
+    /// equal MIX_STRIP_SRC_W + MIX_STRIP_COL_GAP pitch (no reflow, no hole
+    /// where the chip was); (b) an OLD config carrying `rec_loop` with any
+    /// track on loads with the global toggle on, an all-false/absent one
+    /// does not, and the retired key is no longer written back; (c) source
+    /// scan: nothing in the tree still models a per-track loop tick (needle
+    /// concat-split so this pin never matches itself).
+    #[test]
+    fn v423_per_track_loop_chip_retired() {
+        // (a) strip row.
+        let (mut app, ctx) = v218_strip_view("v423strip", 340.0);
+        let got = v218_strip_texts(&mut app, &ctx);
+        assert!(
+            !got.iter().any(|(t, _)| t.as_str() == "l"),
+            "the per-track loop chip must not paint: {:?}",
+            got.iter().map(|(t, _)| t).collect::<Vec<_>>()
+        );
+        let cx = |name: &str| -> f32 {
+            got.iter()
+                .find(|(t, _)| t.as_str() == name)
+                .unwrap_or_else(|| panic!("{name:?} chip missing (positive control)"))
+                .1
+                .center()
+                .x
+        };
+        let xs = [cx("a"), cx("p"), cx("m"), cx("x")];
+        // Buttons grow to their glyph (a/p/m/x differ by a pixel or two), so
+        // the law is "evenly stepped, no hole": every step is within the
+        // single-chip band [SRC_W, SRC_W + gap + 8] — a vacated "l" slot
+        // would show as a double-width step.
+        for w in xs.windows(2) {
+            let step = w[1] - w[0];
+            assert!(
+                (MIX_STRIP_SRC_W..=MIX_STRIP_SRC_W + MIX_STRIP_COL_GAP + 8.0).contains(&step),
+                "remaining chips step evenly (no hole), got {xs:?}"
+            );
+        }
+        // (b) migration.
+        let mut cfg = Config::default();
+        assert!(cfg.migrate_legacy_rec_loop(r#"{"rec_loop":[false,true,false]}"#));
+        assert!(cfg.rec_loop_all, "any legacy track on => global toggle on");
+        let mut cfg = Config::default();
+        assert!(!cfg.migrate_legacy_rec_loop(r#"{"rec_loop":[false,false]}"#));
+        assert!(!cfg.migrate_legacy_rec_loop("{}"));
+        assert!(!cfg.rec_loop_all, "all-false / absent leaves it off");
+        // Through the App: the migrated toggle is what the top-bar button shows.
+        let mut mig = Config::default();
+        mig.migrate_legacy_rec_loop(r#"{"rec_loop":[true]}"#);
+        let json = serde_json::to_string(&mig).unwrap();
+        assert!(
+            !json.contains("\"rec_loop\":"),
+            "the retired per-track key is not written back"
+        );
+        assert!(json.contains("\"rec_loop_all\":true"), "{json}");
+        // (c) source scan.
+        let ui_src = include_str!("ui.rs");
+        let needle = concat!(".loop", "_rec");
+        let active = ui_src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains(needle) && !l.contains(concat!("self.loop", "_rec_all")))
+            .filter(|l| !l.contains(concat!("app.loop", "_rec_all")))
+            .count();
+        assert_eq!(active, 0, "no per-track loop tick may remain in the tree");
+    }
+
     /// v169 AC1: pressing the track REC button starts the transport right
     /// away from the current position — no separate Play. Both classic
     /// guards keep their veto, a MIDI-only arm shares the same seam, and
@@ -65665,7 +66234,6 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: true,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -65682,7 +66250,6 @@ mod tests {
         app.rec_src[1] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -65716,7 +66283,6 @@ mod tests {
         app.rec_src[2] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -66302,7 +66868,6 @@ mod tests {
         let mut app = headless_app("v29recnone");
         app.rec_src[0] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: false,
             midi: false,
             auto: false,
@@ -66327,7 +66892,6 @@ mod tests {
         app.selected = 1;
         app.rec_src[1] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: false,
             midi: true,
             auto: false,
@@ -72295,14 +72859,12 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
         app.rec_src[1] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -72342,9 +72904,10 @@ mod tests {
         );
     }
 
-    /// The loop ("l") selector is LINKED across members: joining inherits
-    /// the oldest member's value, and a toggle on any member mirrors to
-    /// all — while tracks OUTSIDE the group stay independent.
+    /// v423 (retargets the v52 R4 link pin): the per-track loop ("l") chip
+    /// and its group link are RETIRED — no "l" galley paints on any strip,
+    /// joining the group copies nothing loop-related, and the remaining
+    /// source chips (a/p/m/x) stay per-track (audio is NOT a linked selector).
     #[test]
     fn v52_rec_loop_link_inherit() {
         let mut app = headless_app("v52reclink");
@@ -72355,9 +72918,6 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        app.rec_src[0].loop_rec = true;
-        // v171 retarget: join via selection + head menu (the strip "G"
-        // checkbox is retired) — the inherit contract below is unchanged.
         let p = v94_strip_head(&mut app, &ctx, 2);
         v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
         let p = v94_strip_head(&mut app, &ctx, 2);
@@ -72366,28 +72926,10 @@ mod tests {
             .expect("join entry in the shared head menu");
         click_pt(&mut app, &ctx, item.center());
         frame(&mut app, &ctx, vec![]);
+        assert!(!app.rec_group.is_empty(), "the join went through");
         assert!(
-            app.rec_src[1].loop_rec,
-            "joining inherits the oldest member's loop value"
-        );
-        assert!(
-            !app.rec_src[2].loop_rec,
-            "a track outside the group never follows"
-        );
-        // Untick loop on the SECOND member -> mirrors to the first.
-        let ls = galley_centers(&mut app, &ctx, "l", true);
-        assert!(ls.len() >= 3, "one loop checkbox per strip");
-        click_pt(&mut app, &ctx, ls[1]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(!app.rec_src[1].loop_rec, "unticked on the member itself");
-        assert!(!app.rec_src[0].loop_rec, "mirrored to every member");
-        // Re-tick from the OTHER member -> mirrors again.
-        let ls = galley_centers(&mut app, &ctx, "l", true);
-        click_pt(&mut app, &ctx, ls[0]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.rec_src[0].loop_rec && app.rec_src[1].loop_rec,
-            "loop re-ticked from one member mirrors to all"
+            galley_centers(&mut app, &ctx, "l", true).is_empty(),
+            "the per-track loop chip is retired"
         );
         // An independent selector (audio 'a') must NOT mirror: default mix
         // is audio-ON, so unticking it on one member leaves the other ON.
@@ -85599,8 +86141,8 @@ mod tests {
     }
 
     /// AC5: the shared head menu joins ALL selected tracks to the RECORD
-    /// GROUP through the ONE seam — ascending order, the v52 R4 loop ("l")
-    /// inherit contract, already-members skipped — and echoes the joiners.
+    /// GROUP through the ONE seam — ascending order (v423: the v52 R4 loop
+    /// inherit is retired with the "l" chip), already-members skipped — and echoes the joiners.
     #[test]
     fn v94_rec_group_join_from_selection() {
         let mut app = headless_app("v94recgrp");
@@ -85610,9 +86152,8 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        // Pre-joined front member carries loop "l"; joiners must inherit it.
+        // Pre-joined front member.
         app.rec_group.push(0);
-        app.rec_src[0].loop_rec = true;
         // Select tracks 1, 3, 5 on the real strips.
         let p = v94_strip_head(&mut app, &ctx, 1);
         click_pt(&mut app, &ctx, p);
@@ -85632,10 +86173,6 @@ mod tests {
             app.rec_group,
             vec![0, 2, 4],
             "selected tracks joined in ascending order (track 1 already a member — skipped)"
-        );
-        assert!(
-            app.rec_src[2].loop_rec && app.rec_src[4].loop_rec,
-            "joiners inherit the front member's loop selector (v52 R4)"
         );
         assert!(
             app.status.contains("tracks 3, 5 join"),
@@ -85658,7 +86195,7 @@ mod tests {
     }
 
     /// v171 AC1: the strip "G" checkbox is GONE — no exact "G" galley
-    /// paints anywhere. Positive controls (the 'a'/'l' source checkboxes
+    /// paints anywhere. Positive controls (the 'a'/'p' source checkboxes
     /// of the SAME strip rows) prove the strips still render, so the
     /// absence is not a blank-canvas false green.
     #[test]
@@ -85677,8 +86214,8 @@ mod tests {
             "strips still render (audio ticks)"
         );
         assert!(
-            galley_centers(&mut app, &ctx, "l", true).len() >= 3,
-            "strips still render (loop ticks)"
+            galley_centers(&mut app, &ctx, "p", true).len() >= 3,
+            "strips still render (preview ticks; v423 retired the loop ticks)"
         );
     }
 
@@ -93896,7 +94433,6 @@ mod tests {
                 "fn mixer_strip(",
                 &[
                     "REC sources -> ",
-                    "loop linked to",
                     "\"muted\" } else { \"unmuted\"",
                     "child lane added (",
                     // v218 (MIX-DENSE): the "… more" fold popup (which owned
@@ -97118,9 +97654,13 @@ mod tests {
     /// inside its band? (The band table is panel-space and x-invariant.)
     fn v184_strip_tail(app: &mut App, ctx: &egui::Context, t: usize) -> bool {
         let band = app.mix_strip_rects[t].1;
+        // v423: the strip lost the 15pt "l" chip, so the tail's CENTRE now
+        // lands a hair inside the 198pt floor panel while its body is still
+        // clipped — "revealed" = the WHOLE button (half-width MIX_STRIP_MUTE_W)
+        // sits inside the band.
         galley_centers(app, ctx, "on", true)
             .into_iter()
-            .any(|c| band.contains(c))
+            .any(|c| band.contains(c) && c.x + MIX_STRIP_MUTE_W / 2.0 <= band.max.x)
     }
 
     /// R2: LINKED dock strips — a sideways gesture slides EVERY strip's
@@ -99114,7 +99654,6 @@ mod tests {
             app.rec_src[0] = RecSrc {
                 audio: true,
                 preview: false,
-                loop_rec: false,
                 midi: false,
                 auto: false,
             };
@@ -99171,14 +99710,12 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: true,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
         app.rec_src[2] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -102874,7 +103411,7 @@ mod tests {
     fn v218_strip_natural_width_296() {
         let (mut app, ctx) = v218_strip_view("v218w", 340.0);
         let need = [
-            "Track 1", "REC", "a", "p", "l", "m", "x", "on", "solo",
+            "Track 1", "REC", "a", "p", "m", "x", "on", "solo",
             "vol ", "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
         ];
         let got = v218_strip_texts(&mut app, &ctx);
@@ -103058,7 +103595,7 @@ mod tests {
         let floor = v327_band_texts(&mut app, &ctx, band);
         let map: std::collections::BTreeMap<String, egui::Rect> = floor.into_iter().collect();
         for needle in [
-            "Track 1", "REC", "a", "p", "l", "m", "x", "on", "solo", "vol ",
+            "Track 1", "REC", "a", "p", "m", "x", "on", "solo", "vol ",
             "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
         ] {
             assert!(
@@ -111621,7 +112158,7 @@ mod tests {
         assert!(!v301_galleys(&sh, "reading the audio server").is_empty(), "no snapshot yet");
         assert!(v301_galleys(&sh, "No other slooper").is_empty());
         app.handle_evt(crate::audio::Evt::Graph(GraphSnapshot {
-            nodes: vec![GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None }],
+            nodes: vec![GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None, ports: Vec::new() }],
             edges: vec![],
             self_client: "slooper".into(),
             taken_at_ms: crate::instances::now_ms(),
@@ -120086,6 +120623,117 @@ mod tests {
         }
         let b = v418_chip_bounds(&mut app, &ctx, vec![]);
         assert!(hits(&b, lo_chip), "uncovered chip paints again: {b:?}");
+    }
+
+
+    // ---- v428 (card t_5cc499f0): chip-cull owner identity = the RECORDED
+    // float layer (`win_float_layers`), not a +-1.5 px area-rect match ------
+
+    /// Two REAL egui `Middle` areas (owner A below, cover B above) and the
+    /// owner's layer recorded the way `note_float_layer` does at a paint
+    /// site. The per-frame rect write-back keeps stored == painted in the
+    /// full UI, so the drift legs (the class this card removes: content-
+    /// sized float, forced-rect frame, DPI change) are driven at the gate
+    /// directly, with the owner's STORED rect set to the hostile value.
+    /// Returns (ctx, app, chip rect inside the cover's area).
+    fn v428_two_areas(tag: &str) -> (egui::Context, App, egui::Rect, egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut app = headless_app(tag);
+        let a = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(300.0, 200.0));
+        let b = egui::Rect::from_min_size(egui::pos2(250.0, 80.0), egui::vec2(300.0, 200.0));
+        let la = egui::LayerId::new(egui::Order::Middle, egui::Id::new("v428-a"));
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 853.0),
+                    )),
+                    time: Some(test_time()),
+                    ..Default::default()
+                },
+                |ui| {
+                    for (id, r) in [("v428-a", a), ("v428-b", b)] {
+                        egui::Area::new(egui::Id::new(id))
+                            .order(egui::Order::Middle)
+                            .fixed_pos(r.min)
+                            .show(ui.ctx(), |ui| {
+                                ui.allocate_space(r.size());
+                            });
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        }
+        note_float_layer(&mut app, 0, Some(la));
+        // A chip near A's top-right corner, inside the overlap with B.
+        let chip = egui::Rect::from_min_size(egui::pos2(300.0, 105.0), egui::vec2(40.0, 16.0));
+        (ctx, app, chip, a, b)
+    }
+
+    /// AC2: the owner's STORED rect is NOT the identity. (a) Stored rect
+    /// drifted >1.5 px from the painted area while the owner's chip sits
+    /// UNCOVERED: the chip must paint (old heuristic: owner read as "not
+    /// me" -> culled under no cover). (b) Stored rect == the COVER's
+    /// painted area: the chip is covered and must cull (old heuristic read
+    /// the cover as "me" -> chip painted through it).
+    #[test]
+    fn v428_chip_cull_ignores_stored_rect_uses_recorded_layer() {
+        let (ctx, mut app, _, a, b) = v428_two_areas("v428gate");
+        // (a) uncovered chip: left part of A, outside B.
+        let free = egui::Rect::from_min_size(egui::pos2(110.0, 105.0), egui::vec2(40.0, 16.0));
+        assert!(!b.intersects(free) && a.contains_rect(free), "pin geometry");
+        for drift in [0.0f32, 4.0, 9.0] {
+            *win_rect_mut(&mut app, 0) = [a.min.x + drift, a.min.y - drift, a.width() + drift, a.height() - drift];
+            assert!(
+                !win_chip_occluded(&ctx, &app, 0, free),
+                "uncovered owner chip must paint (stored-rect drift {drift})"
+            );
+        }
+        // (b) covered chip (inside A ∩ B, B on top).
+        let hid = egui::Rect::from_min_size(egui::pos2(300.0, 105.0), egui::vec2(40.0, 16.0));
+        assert!(a.contains_rect(hid) && b.contains_rect(hid), "pin geometry");
+        for stored in [
+            [a.min.x, a.min.y, a.width(), a.height()],
+            [b.min.x, b.min.y, b.width(), b.height()], // == the cover's area
+            [0.0, 0.0, 10.0, 10.0],
+        ] {
+            *win_rect_mut(&mut app, 0) = stored;
+            assert!(
+                win_chip_occluded(&ctx, &app, 0, hid),
+                "covered owner chip must cull whatever the stored rect says ({stored:?})"
+            );
+        }
+        // Fail-closed: an owner that recorded no layer yields its chip.
+        note_float_layer(&mut app, 0, None);
+        assert!(win_chip_occluded(&ctx, &app, 0, hid), "no recorded layer -> yield");
+    }
+
+    /// AC1: ONE identity home — `win_chip_occluded` resolves ownership
+    /// through `gesture_layer_owns` (the `win_float_layers` record); the
+    /// area-rect + tolerance match is gone. Needles concat-split so this
+    /// pin's own source cannot satisfy them.
+    #[test]
+    fn v428_chip_cull_identity_is_the_recorded_layer() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let body = v86_fn_region(prod, "fn win_chip_occluded(");
+        assert!(
+            body.contains(concat!("gesture_layer_owns", "(")),
+            "the chip cull must read the recorded layer through the ONE gate"
+        );
+        for gone in [concat!("area", "_rect("), concat!("<= ", "1.5")] {
+            assert!(
+                !body.contains(gone),
+                "the area-rect + tolerance identity must be deleted (found {gone})"
+            );
+        }
+        assert_eq!(
+            prod.matches(concat!("win_chip_occluded", "(ui.ctx(), app, idx, ")).count(),
+            2,
+            "both chip sites pass app + the owner idx"
+        );
     }
 
     // ---- v422 (card t_76274f58, tm-grid-ui): the main grid follows the tempo map ----

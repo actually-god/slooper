@@ -629,9 +629,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 // gets the last word — v72 contract.
                 app.toggle_record_all(t);
                 if want
-                    && (app.rec_src[t].audio
-                        || app.rec_src[t].preview
-                        || app.rec_src[t].loop_rec)
+                    && (app.rec_src[t].audio || app.rec_src[t].preview)
                 {
                     note = Some(
                         "the audio-take flag lands on the audio manager thread \

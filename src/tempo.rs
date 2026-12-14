@@ -732,8 +732,8 @@ impl CompiledMap {
 /// `cl.pos` with the cut converted to ticks at the pattern's own bpm, and
 /// every helper returns PATTERN-relative sample offsets (cut included) so
 /// the stagers' `s0 < cut` / `base + s0` laws stay untouched.
-/// The per-clip Time/Rhythm toggle (tm-toggle-midi) will gate this per clip;
-/// until `Clip.follow` exists every clip follows a multi-section map.
+/// v429: the per-clip Time/Rhythm toggle gates this — only `Rhythm` clips
+/// walk the map; `Time` clips (default) stay on the legacy path.
 #[derive(Clone, Copy)]
 pub struct TickCtx<'a> {
     map: Option<&'a CompiledMap>,
@@ -760,6 +760,17 @@ impl<'a> TickCtx<'a> {
         self.map.is_some()
     }
 
+    /// v429 (tm-toggle-midi): the map this CLIP walks. Only a `Rhythm` clip
+    /// follows the map; a `Time` clip (the default and every legacy clip)
+    /// keeps the pattern's own authored bpm — today's code path, byte for
+    /// byte, whatever the map says.
+    fn map_for(&self, cl: &crate::arrange::Clip) -> Option<&'a CompiledMap> {
+        match cl.follow {
+            Follow::Rhythm => self.map,
+            Follow::Time => None,
+        }
+    }
+
     fn cut_ticks(pat: &crate::midipat::Pattern, cl: &crate::arrange::Clip, sr: u32) -> u32 {
         if cl.cut == 0 {
             0
@@ -778,7 +789,7 @@ impl<'a> TickCtx<'a> {
         ticks: u32,
         sr: u32,
     ) -> u64 {
-        let Some(m) = self.map else {
+        let Some(m) = self.map_for(cl) else {
             return pat.ticks_to_samples(ticks, sr);
         };
         let ct = Self::cut_ticks(pat, cl, sr);
@@ -798,7 +809,7 @@ impl<'a> TickCtx<'a> {
         len: u32,
         sr: u32,
     ) -> u64 {
-        let Some(m) = self.map else {
+        let Some(m) = self.map_for(cl) else {
             return pat.ticks_to_samples(len, sr);
         };
         let ct = Self::cut_ticks(pat, cl, sr);
@@ -810,7 +821,7 @@ impl<'a> TickCtx<'a> {
     /// Pattern-relative end sample of the whole pattern for clip `cl`
     /// (the `avail` the clip span/fade law is built on).
     pub fn alen(&self, pat: &crate::midipat::Pattern, cl: &crate::arrange::Clip, sr: u32) -> u64 {
-        let Some(m) = self.map else {
+        let Some(m) = self.map_for(cl) else {
             return pat.len_samples(sr);
         };
         let ct = Self::cut_ticks(pat, cl, sr);

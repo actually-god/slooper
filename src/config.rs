@@ -1144,9 +1144,6 @@ pub struct Config {
     /// separate field so older configs deserialize untouched).
     #[serde(default)]
     pub rec_prev: Vec<bool>,
-    /// v42: per-track LOOP-record ticks (parallel to rec_src, same trick).
-    #[serde(default)]
-    pub rec_loop: Vec<bool>,
     /// v411: the ONE global loop-record toggle (top bar) — while on, every
     /// record-armed audio track records in loop mode at REC start.
     #[serde(default)]
@@ -1483,7 +1480,6 @@ impl Default for Config {
             rack_group_by_dir: false,
             rec_src: vec![[true, false, false]; 8],
             rec_prev: Vec::new(),
-            rec_loop: Vec::new(),
             rec_loop_all: false,
             value_binds: Vec::new(),
             drum: None,
@@ -1743,6 +1739,26 @@ impl Config {
             .collect()
     }
 
+    /// v423: the per-track LOOP-record ticks (`rec_loop`, v42) are RETIRED in
+    /// favour of the ONE global toggle `rec_loop_all`. A pre-v423 file that
+    /// still carries `rec_loop` with ANY track on loads with the global
+    /// toggle on (the field itself is no longer modelled, so the next save
+    /// drops it). Returns true when the migration turned the toggle on.
+    pub fn migrate_legacy_rec_loop(&mut self, raw: &str) -> bool {
+        let any = serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| {
+                v.get("rec_loop")
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.iter().any(|b| b.as_bool() == Some(true)))
+            })
+            .unwrap_or(false);
+        if any {
+            self.rec_loop_all = true;
+        }
+        any
+    }
+
     /// Load the config, falling back to defaults on any error.
     pub fn load() -> Self {
         let raw = std::fs::read_to_string(Self::path());
@@ -1761,6 +1777,9 @@ impl Config {
             },
             Err(_) => return Self::default(),
         };
+        if let Ok(s) = &raw {
+            cfg.migrate_legacy_rec_loop(s);
+        }
         if !cfg.vol_scale_v2 {
             // Pre-0.3 config: volumes were MIDI-linear (127 = 0 dB).
             cfg.master_vol = vol_midi_from_legacy(cfg.master_vol);
@@ -2189,7 +2208,6 @@ mod tests {
             rack_group_by_dir: true,
             rec_src: vec![[true, true, false], [false, false, true]],
             rec_prev: vec![true],
-            rec_loop: vec![true],
             value_binds: vec![ValueBind {
                 target: "track.vol".into(),
                 track: 1,
