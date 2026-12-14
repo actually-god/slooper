@@ -1100,6 +1100,134 @@ pub(crate) fn sub_idx(steps: u32) -> usize {
     SUBDIVISIONS.iter().position(|s| s.0 == steps).unwrap_or(0)
 }
 
+/// v393: max height (px) of the saved-fractions list inside a snap
+/// selector popup; longer lists scroll, the entry row never leaves view.
+const SNAP_SAVED_BAND_H: f32 = 150.0;
+
+/// v393: outer popup height a snap selector combo needs so the six
+/// built-ins + the saved band + the entry row all fit without the
+/// combo's own (200 px default) scroll hiding the entry row.
+fn snap_popup_h() -> f32 {
+    SNAP_SAVED_BAND_H + 190.0
+}
+
+/// v393 (custom snap fractions 3/4): the ONE popup body every snap /
+/// quantize selector renders (law 6 — the roll and automation selectors
+/// adopt it in slice 4). Rows: the six built-ins, then the shared saved
+/// fractions (`1/N`), then the entry row — a FIXED, non-editable `1`, a `/`
+/// and a text field for the denominator N, committed by Enter, focus loss
+/// or the save button. A rejected value (empty, zero, non-digits, > 1024,
+/// shorter than one sample, list full) echoes on `status` and leaves every
+/// selection and the preset list untouched. `fit` = (sample rate, bpm).
+/// Returns true when anything persistable changed (caller saves config).
+#[allow(clippy::too_many_arguments)]
+fn snap_selector_body(
+    ui: &mut egui::Ui,
+    sub: &mut usize,
+    custom: &mut Option<u32>,
+    presets: &mut Vec<u32>,
+    draft: &mut String,
+    status: &mut String,
+    fit: (u32, u32),
+    echo: &dyn Fn(&str) -> String,
+) -> bool {
+    let mut changed = false;
+    for (n, s) in SUBDIVISIONS.iter().enumerate() {
+        let on = custom.is_none() && *sub == n;
+        if ui.selectable_label(on, s.1).clicked() {
+            ui.close();
+            if !on {
+                *sub = n;
+                *custom = None;
+                *status = echo(s.1);
+                changed = true;
+            }
+        }
+    }
+    if !presets.is_empty() {
+        ui.separator();
+    }
+    // The saved list scrolls inside its own capped band so the entry row
+    // below stays on screen at any list length (cap = SNAP_CUSTOM_CAP).
+    egui::ScrollArea::vertical()
+        .id_salt("snap_saved_fractions")
+        .max_height(SNAP_SAVED_BAND_H)
+        .auto_shrink([true, true])
+        .show(ui, |ui| {
+            for n in presets.clone() {
+                let on = *custom == Some(n);
+                if ui.selectable_label(on, format!("1/{n}")).clicked() {
+                    ui.close();
+                    if !on {
+                        *custom = Some(n);
+                        *status = echo(&format!("1/{n}"));
+                        changed = true;
+                    }
+                }
+            }
+        });
+    ui.separator();
+    let mut commit = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("1").strong())
+            .on_hover_text("Fixed numerator: a custom fraction is always 1 over N");
+        ui.label("/");
+        let te = ui
+            .add(
+                egui::TextEdit::singleline(draft)
+                    .desired_width(44.0)
+                    .hint_text("N"),
+            )
+            .on_hover_text(
+                "Denominator N of a custom 1/N fraction (whole number, 1 to 1024) \u{b7} \
+                 Enter or save keeps it for every snap and quantize selector",
+            );
+        let entered = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let left = te.lost_focus() && !draft.trim().is_empty();
+        let saved = ui
+            .small_button("save")
+            .on_hover_text("Save 1/N as a custom fraction and select it")
+            .clicked();
+        commit = entered || left || saved;
+    });
+    if commit {
+        match quantize::parse_denominator(draft) {
+            Err(e) => {
+                *status = format!("custom fraction rejected: {e} (typed {:?})", draft.trim());
+            }
+            Ok(n) if fit.0 >= 8000 && !quantize::denominator_fits(fit.0, fit.1, n) => {
+                *status = format!("custom fraction rejected: 1/{n} is shorter than one sample here");
+            }
+            Ok(n) => {
+                if let Some(row) = SUBDIVISIONS
+                    .iter()
+                    .position(|s| quantize::denom_of_steps(s.0) == n)
+                {
+                    // A built-in already IS this grid: select it, never twin it.
+                    *sub = row;
+                    *custom = None;
+                    *status = echo(&format!("{} (1/{n} is built in)", SUBDIVISIONS[row].1));
+                    draft.clear();
+                    changed = true;
+                } else if !presets.contains(&n) && presets.len() >= crate::config::SNAP_CUSTOM_CAP {
+                    *status = format!(
+                        "custom fraction rejected: the saved list is full ({} fractions)",
+                        crate::config::SNAP_CUSTOM_CAP
+                    );
+                } else {
+                    presets.push(n);
+                    *presets = normalize_snap_presets(presets);
+                    *custom = Some(n);
+                    *status = echo(&format!("1/{n} (saved)"));
+                    draft.clear();
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// v245: one (asset, cols) waveform-thumbnail variant (min/max columns;
 /// data is peak-normalized so quiet takes render full height). The column
 /// count is part of the key — a full clip and a trimmed clip of the same
@@ -2772,6 +2900,9 @@ pub struct App {
     /// v391: the automation dock's custom pick (Config mirror; inert until
     /// the automation selector UI lands — slice 4).
     auto_snap_custom: Option<u32>,
+    /// v393: the denominator entry draft of the snap/quantize selector
+    /// popups (ONE text buffer for every selector — slice 4 reuses it).
+    snap_draft: String,
     /// v52 R6: wheel-tick velocity trim step for the piano roll.
     roll_vel_step: u8,
     /// v271 (t_e1e33b3c): velocity-lane view-window height (px) — user
@@ -4037,6 +4168,7 @@ impl App {
             snap_custom: valid_snap_custom(cfg.snap_custom, &snap_presets),
             q_custom: valid_snap_custom(cfg.q_custom, &snap_presets),
             auto_snap_custom: valid_snap_custom(cfg.auto_snap_custom, &snap_presets),
+            snap_draft: String::new(),
             roll_vel_step: cfg.roll_vel_step.clamp(1, 32),
             // v271: raw storage — the frame read clamps to the lane bounds.
             vel_lane_h: cfg.vel_lane_h,
@@ -7880,6 +8012,14 @@ impl App {
         self.q_custom.unwrap_or_else(|| {
             quantize::denom_of_steps(SUBDIVISIONS[self.q_sub.min(SUBDIVISIONS.len() - 1)].0)
         })
+    }
+
+    /// v393: display name of the active quantize grid (custom = `1/N`).
+    fn q_label(&self) -> String {
+        match self.q_custom {
+            Some(n) => format!("1/{n}"),
+            None => SUBDIVISIONS[self.q_sub.min(SUBDIVISIONS.len() - 1)].1.to_string(),
+        }
     }
 
     /// v389: display name of the active snap grid (custom = `1/N`).
@@ -17374,17 +17514,20 @@ impl App {
                     {
                         self.save_config();
                         self.status = if self.snap_on {
-                            format!("note snap ON \u{b7} {}", SUBDIVISIONS[self.snap_sub].1)
+                            format!("note snap ON \u{b7} {}", self.snap_label())
                         } else {
                             "note snap OFF \u{b7} drags land on any sample".into()
                         };
                     }
                     ui.add_enabled_ui(self.snap_on, |ui| {
                         egui::ComboBox::from_id_salt("roll_snap_cb")
-                            .selected_text(SUBDIVISIONS[self.snap_sub].1)
+                            .selected_text(self.snap_label())
                             .show_ui(ui, |ui| {
                                 for (n, s) in SUBDIVISIONS.iter().enumerate() {
-                                    if ui.selectable_value(&mut self.snap_sub, n, s.1).changed() {
+                                    let on = self.snap_custom.is_none() && self.snap_sub == n;
+                                    if ui.selectable_label(on, s.1).clicked() && !on {
+                                        self.snap_sub = n;
+                                        self.snap_custom = None;
                                         self.save_config();
                                         self.status = format!("note snap \u{b7} {}", s.1);
                                     }
@@ -35486,7 +35629,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                     .small_button("Quantize")
                                     .on_hover_text(format!(
                                         "Snap the content to the {} grid",
-                                        SUBDIVISIONS[app.q_sub].1
+                                        app.q_label()
                                     ))
                                     .clicked()
                                 {
@@ -39169,25 +39312,36 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             app.status = format!(
                 "auto-quantize: {} \u{b7} onto the {} grid",
                 if app.auto_quantize { "on" } else { "off" },
-                SUBDIVISIONS[app.q_sub].1
+                app.q_label()
             );
             app.save_config();
         }
         ui.label("quantize");
+        let fit = (app.sample_rate, app.bpm());
+        let mut q_changed = false;
         let qresp = egui::ComboBox::from_id_salt("q_sub_cb")
-            .selected_text(SUBDIVISIONS[app.q_sub].1)
+            .selected_text(app.q_label())
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .height(snap_popup_h())
             .show_ui(ui, |ui| {
-                for (n, s) in SUBDIVISIONS.iter().enumerate() {
-                    if ui.selectable_value(&mut app.q_sub, n, s.1).changed() {
-                        app.status =
-                            format!("quantize grid: {} \u{b7} fresh recordings snap onto it", s.1);
-                        app.save_config();
-                    }
-                }
+                q_changed = snap_selector_body(
+                    ui,
+                    &mut app.q_sub,
+                    &mut app.q_custom,
+                    &mut app.snap_custom_presets,
+                    &mut app.snap_draft,
+                    &mut app.status,
+                    fit,
+                    &|l| format!("quantize grid: {l} \u{b7} fresh recordings snap onto it"),
+                );
             });
+        if q_changed {
+            app.save_config();
+        }
         qresp.response.on_hover_text(
             "The subdivision auto-quantize snaps a fresh recording's notes onto \u{b7} pair it \
-             with the checkbox to the left",
+             with the checkbox to the left \u{b7} type a 1/N under the list to add your own \
+             (shared with the snap selectors)",
         );
         ui.label("snap");
         // Master snap switch (requirement: OFF = snap to the program's
@@ -39205,19 +39359,29 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             app.set_snap_on(on);
         }
         ui.add_enabled_ui(app.snap_on, |ui| {
+            let mut s_changed = false;
             let sresp = egui::ComboBox::from_id_salt("snap_sub_cb")
-                .selected_text(SUBDIVISIONS[app.snap_sub].1)
+                .selected_text(app.snap_label())
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .height(snap_popup_h())
                 .show_ui(ui, |ui| {
-                    for (n, s) in SUBDIVISIONS.iter().enumerate() {
-                        if ui.selectable_value(&mut app.snap_sub, n, s.1).changed() {
-                            app.status = format!("snap grid: {}", s.1);
-                            app.save_config();
-                        }
-                    }
+                    s_changed = snap_selector_body(
+                        ui,
+                        &mut app.snap_sub,
+                        &mut app.snap_custom,
+                        &mut app.snap_custom_presets,
+                        &mut app.snap_draft,
+                        &mut app.status,
+                        fit,
+                        &|l| format!("snap grid: {l}"),
+                    );
                 });
+            if s_changed {
+                app.save_config();
+            }
             sresp.response.on_hover_text(
                 "Snap resolution: while snap is on, placement, drags and clip resize jump \
-                 to this grid",
+                 to this grid \u{b7} type a 1/N under the list to add your own fraction",
             );
         });
         // v307 (THEME-4): `hints.inline` folds the parenthetical state hints
@@ -39884,8 +40048,35 @@ fn paint_grid(
     let num = app.beats() as u64;
     // Sub-beat snap tier: follow the snap combo, but only while the step
     // stays readable (≥4 px apart) and actually subdivides the beat.
-    let steps = SUBDIVISIONS[app.snap_sub].0;
+    // v393: a custom 1/N grid owns its own tier (below); the built-ins keep
+    // the original per-beat path byte-for-byte.
+    let steps = if app.snap_custom.is_some() {
+        1
+    } else {
+        SUBDIVISIONS[app.snap_sub].0
+    };
     let snap_on = steps > 1 && (beat_px / steps as f64) > 4.0;
+    if let Some(n) = app.snap_custom.filter(|_| beat_px > 3.0) {
+        let unit_beats = quantize::BEATS_PER_WHOLE as f64 / n.max(1) as f64;
+        if beat_px * unit_beats > 4.0 {
+            let lo = ((rect.min.x - x0).max(0.0) as f64 / (beat_px * unit_beats)) as u64;
+            let hi = ((rect.max.x - x0).max(0.0) as f64 / (beat_px * unit_beats)) as u64 + 2;
+            for j in lo..hi.min(lo + 8192) {
+                // multiples of a whole beat are the beat/bar lines' own
+                if (j * quantize::BEATS_PER_WHOLE as u64).is_multiple_of(n.max(1) as u64) {
+                    continue;
+                }
+                let sx = x0 + (j as f64 * unit_beats * beat_px) as f32;
+                if sx < rect.min.x - 1.0 || sx > rect.max.x + 1.0 {
+                    continue;
+                }
+                p.line_segment(
+                    [egui::pos2(sx, rect.min.y), egui::pos2(sx, rect.max.y)],
+                    egui::Stroke::new(0.6, COL_SNAP_LINE),
+                );
+            }
+        }
+    }
     if beat_px > 3.0 {
         // Only the beats inside this strip's visible window (cheap at any
         // project length, correct under panning).
@@ -116067,5 +116258,198 @@ mod tests {
         assert_eq!(app2.q_custom, None, "the dangling pick did not");
         assert_eq!(app2.snap_custom_presets, vec![7, 16, 32]);
         assert_eq!(app2.q_sub, sub_idx(6));
+    }
+
+    // ---- v393 (custom snap fractions 3/4): the "1 / [N]" entry row -------
+
+    /// Open one header selector (0 = quantize, 1 = snap) and settle.
+    fn v393_open(app: &mut App, ctx: &egui::Context, which: usize) {
+        clear_canvas(app);
+        frame(app, ctx, vec![]);
+        for w in 0..win_count(app) {
+            set_visible(app, w, false);
+        }
+        frame(app, ctx, vec![]);
+        let (q, sn) = (app.q_label(), app.snap_label());
+        let cur = if which == 0 { &q } else { &sn };
+        let cbs = galley_centers(app, ctx, cur, true);
+        // equal labels = two galleys in x order (quantize left of snap);
+        // different labels = this combo's text is unique in the header
+        let pick = if q == sn { which } else { 0 };
+        assert!(cbs.len() > pick, "header combo paints {cur:?}: {cbs:?}");
+        click_pt(app, ctx, cbs[pick]);
+        frame(app, ctx, vec![]);
+        frame(app, ctx, vec![]);
+    }
+
+    fn v393_save(app: &mut App, ctx: &egui::Context) {
+        let b = galley_centers(app, ctx, "save", true);
+        assert!(!b.is_empty(), "the entry row paints its save button");
+        click_pt(app, ctx, *b.last().unwrap());
+        frame(app, ctx, vec![]);
+    }
+
+    /// AC1: type 7 in the main SNAP selector, save, and placement snaps on
+    /// 1/7-whole-note boundaries; the pick persists as a preset member.
+    #[test]
+    fn v393_snap_entry_seven_saves_selects_and_snaps() {
+        let mut app = headless_app("v393seven");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.snap_on = true;
+        v393_open(&mut app, &ctx, 1);
+        app.snap_draft = "7".into();
+        v393_save(&mut app, &ctx);
+        assert_eq!(app.snap_custom_presets, vec![7], "7 saved to the shared list");
+        assert_eq!(app.snap_custom, Some(7), "and selected for snap");
+        assert_eq!(app.q_custom, None, "the quantize selector is untouched");
+        assert!(app.status.contains("snap grid: 1/7"), "echo: {}", app.status);
+        assert!(app.snap_draft.is_empty(), "draft consumed on accept");
+        let unit = 24_000.0 * 4.0 / 7.0;
+        assert_eq!(app.snap_unit(), unit);
+        let pos = (3.4 * unit) as u64;
+        assert_eq!(quantize::snap_start(pos, app.snap_unit()), (3.0 * unit) as u64);
+        let snap = app.config_snapshot();
+        assert_eq!(snap.snap_custom_presets, vec![7]);
+        assert_eq!(snap.snap_custom, Some(7));
+        // the closed combo reads the fraction; the ruler paints a frame with it
+        frame(&mut app, &ctx, vec![]);
+        assert!(!galley_centers(&mut app, &ctx, "1/7", true).is_empty());
+    }
+
+    /// AC1 (quantize half): the quantize combo shares the SAME preset list
+    /// but keeps its own selection.
+    #[test]
+    fn v393_quantize_entry_shares_the_list_keeps_own_pick() {
+        let mut app = headless_app("v393quant");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = vec![5];
+        app.snap_custom = Some(5);
+        v393_open(&mut app, &ctx, 0);
+        app.snap_draft = "9".into();
+        v393_save(&mut app, &ctx);
+        assert_eq!(app.snap_custom_presets, vec![5, 9], "ONE shared sorted list");
+        assert_eq!(app.q_custom, Some(9));
+        assert_eq!(app.snap_custom, Some(5), "snap pick not stolen");
+        assert!(app.status.contains("quantize grid: 1/9"), "echo: {}", app.status);
+        assert_eq!(app.q_unit(), quantize::unit_samples_denom(app.sample_rate, app.bpm(), 9));
+        // the saved 5 now lists in the quantize popup too: pick it
+        let rows = galley_centers(&mut app, &ctx, "1/5", true);
+        assert!(!rows.is_empty(), "saved fraction listed in the other selector");
+        click_pt(&mut app, &ctx, *rows.last().unwrap());
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.q_custom, Some(5));
+    }
+
+    /// AC2: invalid denominators are rejected with a status echo and the
+    /// state (presets + both picks) stays untouched. The numerator is a
+    /// painted label, never a field.
+    #[test]
+    fn v393_invalid_denominators_rejected_state_unchanged() {
+        let mut app = headless_app("v393bad");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = vec![7];
+        app.snap_custom = Some(7);
+        app.snap_on = true;
+        v393_open(&mut app, &ctx, 1);
+        for bad in ["0", "", "abc", "-4", "2.5", "99999999999999", "1025", " "] {
+            app.status = String::new();
+            app.snap_draft = bad.into();
+            v393_save(&mut app, &ctx);
+            assert!(
+                app.status.starts_with("custom fraction rejected"),
+                "{bad:?} must echo a rejection, got {:?}",
+                app.status
+            );
+            assert_eq!(app.snap_custom_presets, vec![7], "{bad:?} list unchanged");
+            assert_eq!(app.snap_custom, Some(7), "{bad:?} snap pick unchanged");
+            assert_eq!(app.q_custom, None, "{bad:?} quantize pick unchanged");
+            assert_eq!(app.snap_sub, 3, "{bad:?} built-in row unchanged");
+        }
+        // numerator: a painted `1` with ONE text field beside it.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
+        let body = v86_fn_region(prod, "fn snap_selector_body(");
+        assert_eq!(body.matches(concat!("TextEdit::", "singleline")).count(), 1, "one field");
+        assert!(body.contains(concat!("RichText::new(\"1\")", ".strong()")), "fixed numerator label");
+        assert!(body.contains(concat!("TextEdit::singleline(", "draft)")), "field edits the denominator draft only");
+    }
+
+    /// Enter commits (not just the save button), valid or not.
+    #[test]
+    fn v393_entry_commits_on_enter_via_the_real_field() {
+        let mut app = headless_app("v393enter");
+        let ctx = egui::Context::default();
+        v393_open(&mut app, &ctx, 1);
+        let field = galley_centers(&mut app, &ctx, "N", true);
+        assert!(!field.is_empty(), "denominator field paints its N hint");
+        click_pt(&mut app, &ctx, *field.last().unwrap());
+        frame(&mut app, &ctx, vec![egui::Event::Text("13".into())]);
+        assert_eq!(app.snap_draft, "13", "typing reaches the draft");
+        frame(&mut app, &ctx, vec![key_ev(egui::Key::Enter, egui::Modifiers::NONE), key_up(egui::Key::Enter, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.snap_custom_presets, vec![13]);
+        assert_eq!(app.snap_custom, Some(13));
+    }
+
+    /// A denominator a built-in already is selects that row — no twin entry.
+    #[test]
+    fn v393_builtin_denominator_selects_row_not_a_twin() {
+        let mut app = headless_app("v393twin");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = vec![7];
+        app.snap_custom = Some(7);
+        v393_open(&mut app, &ctx, 1);
+        app.snap_draft = "32".into();
+        v393_save(&mut app, &ctx);
+        assert_eq!(app.snap_custom, None);
+        assert_eq!(SUBDIVISIONS[app.snap_sub].1, "thirty-second note");
+        assert_eq!(app.snap_custom_presets, vec![7], "no twin saved");
+    }
+
+    /// AC3: the six built-ins still select + clear a custom pick, with the
+    /// original echo text; a full list rejects instead of dropping.
+    #[test]
+    fn v393_builtins_unchanged_and_list_cap_rejects() {
+        let mut app = headless_app("v393builtin");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = vec![7];
+        app.snap_custom = Some(7);
+        v393_open(&mut app, &ctx, 1);
+        let rows = galley_centers(&mut app, &ctx, "eighth note", true);
+        click_pt(&mut app, &ctx, *rows.last().unwrap());
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.snap_custom, None, "a built-in pick clears the custom one");
+        assert_eq!(SUBDIVISIONS[app.snap_sub].1, "eighth note");
+        assert_eq!(app.status, "snap grid: eighth note", "original echo text");
+        assert_eq!(app.snap_custom_presets, vec![7], "list survives a built-in pick");
+        assert!(galley_centers(&mut app, &ctx, "save", true).is_empty(), "a built-in pick closes the popup");
+        // full list (fresh app: a popup consumed by a pick does not reliably re-arm, v50 trap e)
+        let mut app = headless_app("v393cap");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = (100..100 + crate::config::SNAP_CUSTOM_CAP as u32).collect();
+        v393_open(&mut app, &ctx, 1);
+        app.snap_draft = "5".into();
+        v393_save(&mut app, &ctx);
+        assert!(app.status.contains("list is full"), "echo: {}", app.status);
+        assert_eq!(app.snap_custom_presets.len(), crate::config::SNAP_CUSTOM_CAP);
+        assert!(!app.snap_custom_presets.contains(&5));
+    }
+
+    /// Saved fractions persist through the real quit/relaunch chain.
+    #[test]
+    fn v393_entered_fraction_survives_relaunch() {
+        let mut app = v93_reboot("v393-relaunch");
+        let ctx = egui::Context::default();
+        v393_open(&mut app, &ctx, 1);
+        app.snap_draft = "7".into();
+        v393_save(&mut app, &ctx);
+        assert_eq!(app.snap_custom, Some(7));
+        app.config_snapshot().save().unwrap(); // the real quit path
+        let app2 = v93_reboot("v393-relaunch");
+        assert_eq!(app2.snap_custom_presets, vec![7]);
+        assert_eq!(app2.snap_custom, Some(7));
     }
 }
