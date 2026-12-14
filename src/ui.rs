@@ -112489,6 +112489,45 @@ mod tests {
         assert_eq!(curves, 0, "no fake graph even though a snapshot is mirrored");
     }
 
+    /// v438 (ROUTE-ALL-W): the WASAPI view lists every playback / capture /
+    /// MIDI device the snapshot carries, per class with counts + "none
+    /// reported" for empty classes, says plainly that wires are not
+    /// observable, and still draws ZERO wires.
+    #[test]
+    fn v438_route_all_windows_view_lists_every_device() {
+        let (mut app, ctx) = v301_app("v438-windev");
+        app.igraph_os_windows = true;
+        app.win_backend = "wasapi".into();
+        let ep = crate::igraph::WinEndpoints {
+            render: vec![("Speakers (Realtek)".into(), 2)],
+            capture: vec![("Mic Array".into(), 4)],
+            midi_in: vec!["KeyLab".into()],
+            midi_out: Vec::new(),
+        };
+        let snap = crate::igraph::build_snapshot(&crate::igraph::wasapi_obs("slooper", 1, "0.1", &ep, 5));
+        app.handle_evt(crate::audio::Evt::Graph(snap));
+        app.set_igraph_open(true);
+        app.igraph_peers_at = Some(std::time::Instant::now());
+        v301_tall(&mut app, &ctx, vec![]);
+        let sh = v301_tall(&mut app, &ctx, vec![]);
+        for needle in [
+            "Playback devices (audio out) (1)",
+            "Speakers (Realtek) \u{b7} 2 ch",
+            "Capture devices (audio in) (1)",
+            "Mic Array \u{b7} 4 ch",
+            "MIDI inputs (1)",
+            "KeyLab",
+            "MIDI outputs (0)",
+            "none reported",
+            "Wires between them are not observable",
+        ] {
+            assert!(!v301_galleys(&sh, needle).is_empty(), "missing {needle:?}");
+        }
+        assert!(v301_galleys(&sh, "all slots").is_empty() && v301_galleys(&sh, "MIDI wires").is_empty(), "no graph controls under WASAPI");
+        let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
+        assert_eq!(curves, 0, "devices only - never a fabricated wire");
+    }
+
     /// v318 (IGRAPH-3): the WASAPI degraded view lists siblings from the
     /// REAL registry dir (sandboxed data root): a live sibling process
     /// is listed with its pid/version, a dead-pid entry and this process

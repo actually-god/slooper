@@ -452,6 +452,11 @@ pub(super) fn degraded_peers(
     entries.into_iter().filter(|e| e.pid != self_pid).collect()
 }
 
+/// v438 (ROUTE-ALL-W): what the Windows device list can and cannot show.
+pub(super) const DEVICES_COPY: &str = "Devices below are what Windows reports right now \u{2014} \
+    playback and capture endpoints plus MIDI ports. Wires between them are not observable under \
+    WASAPI, so none are drawn; the OS mixer decides what reaches which device.";
+
 /// The pool-semantics legend (Law 6.4 — never "in3 = track 4").
 pub(super) const LEGEND: &str = "outputs carry the instance's master mix (L/R per slot) \u{b7} \
     inputs are the capture pool (armed tracks fan the ticked slots into takes) \u{b7} to send a \
@@ -587,6 +592,10 @@ fn degraded(ui: &mut egui::Ui, app: &mut App) {
     }
     ui.label(egui::RichText::new(NO_GRAPH_COPY).small());
     ui.add_space(6.0);
+    if let Some(snap) = &app.igraph {
+        devices(ui, snap);
+        ui.add_space(6.0);
+    }
     if app.igraph_peers.is_empty() {
         empty_state(ui);
     } else {
@@ -601,6 +610,24 @@ fn degraded(ui: &mut egui::Ui, app: &mut App) {
                 e.pid,
                 e.version
             ));
+        }
+    }
+}
+
+/// v438: the Windows device list (four fixed groups, "none" when empty).
+fn devices(ui: &mut egui::Ui, snap: &GraphSnapshot) {
+    ui.label(egui::RichText::new(DEVICES_COPY).small());
+    for g in crate::igraph::device_groups(snap) {
+        ui.label(egui::RichText::new(format!("{} ({})", g.title, g.items.len())).strong());
+        if g.items.is_empty() {
+            ui.label(egui::RichText::new("none reported").weak().small());
+        }
+        for (name, detail) in &g.items {
+            if detail.is_empty() {
+                ui.label(name.as_str());
+            } else {
+                ui.label(format!("{name} \u{b7} {detail}"));
+            }
         }
     }
 }
@@ -1073,7 +1100,7 @@ pub(crate) mod tests {
         assert!(!code.to_lowercase().contains("in3 = track"), "slots are never labelled as tracks");
         assert!(LEGEND.contains("capture pool") && LEGEND.contains("route it to master"));
         // glyph law: every painted non-ASCII char is proven-covered
-        for ch in LEGEND.chars().chain(NO_GRAPH_COPY.chars()) {
+        for ch in LEGEND.chars().chain(NO_GRAPH_COPY.chars()).chain(DEVICES_COPY.chars()) {
             assert!(ch.is_ascii() || ['\u{b7}', '\u{2014}', '\u{2026}'].contains(&ch), "tofu risk {ch:?}");
         }
     }
