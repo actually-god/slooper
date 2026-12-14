@@ -2713,3 +2713,66 @@ fn v390_analog_supplies_the_data_palette() {
     }
     assert_ne!(pal.spec_trace, pal.spec_hold);
 }
+
+/// v397 (ANALOG-S7): `skins.spectrum` / `skins.meter` resolver contract.
+/// They take ONLY `paint[]` + the engine toggles: a chrome / indicator /
+/// hide / replace would cover the bars or act on a base widget that does not
+/// exist (stated rejection of THAT skin, the block lives); `mask` is
+/// `"ladder"` on those two kinds only, `trace` is `"phosphor"` on
+/// `spectrum` only; a bad value drops the skin. No toggle = both off.
+#[test]
+fn v397_data_skin_schema() {
+    let prim = r##"{ "kind": "rect", "x": "=$rect.x", "y": "=$rect.y", "w": "=$rect.w", "h": 1, "fill": "#4a3524" }"##;
+    let doc = |spec: &str, met: &str| {
+        format!(r##"{{"slooper-theme":1,"skins":{{"spectrum":{spec},"meter":{met},"knob":{{"indicator":"pointer"}}}}}}"##)
+    };
+    // Both kinds resolve with paint + toggles.
+    let r = ok(&doc(
+        &format!(r#"{{ "mask": "ladder", "trace": "phosphor", "paint": [ {prim} ] }}"#),
+        &format!(r#"{{ "mask": "ladder", "paint": [ {prim} ] }}"#),
+    ));
+    let sk = r.skins.as_ref().expect("skins");
+    let (s, m) = (sk.spectrum.as_ref().expect("spectrum"), sk.meter.as_ref().expect("meter"));
+    assert!(s.mask_ladder && s.trace_phosphor && s.paint.len() == 1);
+    assert!(m.mask_ladder && !m.trace_phosphor);
+    assert!(overlay::SKIN_KINDS.contains(&"spectrum") && overlay::SKIN_KINDS.contains(&"meter"));
+    // Toggles default OFF (a paint-only skin never changes the painters).
+    let r0 = ok(&doc(&format!(r#"{{ "paint": [ {prim} ] }}"#), r#"{ "mask": null }"#));
+    let s0 = r0.skins.as_ref().unwrap();
+    assert!(!s0.spectrum.as_ref().unwrap().mask_ladder && !s0.spectrum.as_ref().unwrap().trace_phosphor);
+    // Each bad shape drops THAT skin, stated; the block (knob) lives.
+    for (spec, needle) in [
+        (r##"{ "chrome": { "fill": "#111" } }"##, "take only paint, mask and trace"),
+        (r#"{ "indicator": "cap" }"#, "take only paint, mask and trace"),
+        (r#"{ "replace": true, "paint": [] }"#, "take only paint, mask and trace"),
+        (r#"{ "mask": "scanline" }"#, "mask must be \"ladder\""),
+        (r#"{ "trace": "glow" }"#, "trace must be \"phosphor\""),
+        (r#"{ "mask": 3 }"#, "mask must be \"ladder\""),
+    ] {
+        let rb = ok(&doc(spec, "null"));
+        let sk = rb.skins.as_ref().expect("the block lives");
+        assert!(sk.spectrum.is_none(), "{spec} must drop the spectrum skin");
+        assert!(sk.knob.is_some(), "{spec}: the rest of the block survives");
+        assert!(warns(&rb).iter().any(|m| m.contains(needle)), "{spec}: {needle}: {:?}", warns(&rb));
+    }
+    // `trace` exists on spectrum ONLY; `mask` is not valid on the old kinds.
+    let rm = ok(&doc("null", r#"{ "trace": "phosphor" }"#));
+    assert!(rm.skins.as_ref().unwrap().meter.is_none());
+    assert!(warns(&rm).iter().any(|m| m.contains("only exists on skins.spectrum")), "{:?}", warns(&rm));
+    let rf = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"mask":"ladder"},"knob":{"indicator":"pointer"}}}"##);
+    assert!(rf.skins.as_ref().unwrap().fader.is_none(), "mask on a control skin is rejected");
+    // A skin that only carries a data kind is NOT an empty skins doc.
+    let only = ok(&format!(r##"{{"slooper-theme":1,"skins":{{"meter":{{ "paint": [ {prim} ] }}}}}}"##));
+    assert!(!only.skins.as_ref().unwrap().is_empty());
+    // The bundled analog theme requests the LED ladder (both kinds) + phosphor.
+    let e = bundled_entries().into_iter().find(|e| e.id == "analog").expect("analog");
+    let t = e.theme.expect("valid");
+    let sk = t.skins.expect("analog skins");
+    assert!(sk.spectrum.as_ref().is_some_and(|s| s.mask_ladder && s.trace_phosphor));
+    assert!(sk.meter.as_ref().is_some_and(|m| m.mask_ladder));
+    // With NO active theme the engine toggles are off (built-in untouched).
+    crate::theme::set_active_theme(None);
+    assert_eq!(crate::theme::data_fx("spectrum"), overlay::DataFx::default());
+    assert_eq!(crate::theme::data_fx("meter"), overlay::DataFx::default());
+}
+
