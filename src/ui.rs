@@ -2786,6 +2786,15 @@ pub struct App {
     /// pulls THAT window out, the docked-editor muscle memory), because a tab
     /// group's shared header rect cannot tell its members apart.
     tab_rects: Vec<(usize, [f32; 4])>,
+    /// v422 (card t_c93dc8cb): the layer egui ITSELF gave each window's
+    /// FLOATING chrome, indexed by roster slot — the z-order ground truth
+    /// for `gesture_layer_owns` (the "a gesture fires through a covering
+    /// window" class). Recorded from `Window::show`'s OWN response by
+    /// `note_float_layer` at every float paint site (never reconstructed
+    /// from a builder id — the v385 `float_wheel_layer` drift); the
+    /// docked/hidden slots are cleared every frame by `free_drag_pass`, so
+    /// a stale layer can never win a press. `None` = no float painted.
+    win_float_layers: Vec<Option<egui::LayerId>>,
     /// v47 R2: named window-layout templates (persisted) and the
     /// capture-name box (transient).
     win_layouts: Vec<crate::config::WinLayout>,
@@ -4152,6 +4161,7 @@ impl App {
             },
             dyn_seed: dyn_seed_for(&cfg.dyn_docks),
             tab_rects: Vec::new(),
+            win_float_layers: Vec::new(),
             win_layouts: cfg.win_layouts.clone(),
             layout_name: String::new(),
             palette: None,
@@ -23904,6 +23914,8 @@ impl App {
         let resp = w.show(ctx, |ui| {
             body_clipped(ui, |ui| self.embed_body(ui, xid, size, painted))
         });
+        // v422: the layer egui gave THIS float — the occlusion gate's truth.
+        note_float_layer(self, idx, resp.as_ref().map(|r| r.response.layer_id));
         if !open {
             // The chrome's X IS the window-manager close: same WM_CLOSE
             // protocol as the top-level container, so teardown order and
@@ -28524,6 +28536,8 @@ impl App {
                 }
             })
         });
+        // v422: the layer egui gave THIS float — the occlusion gate's truth.
+        note_float_layer(self, idx, resp.as_ref().map(|r| r.response.layer_id));
         if let Some(out) = resp.as_ref().map(|r| r.response.rect) {
             self.dyn_remember(idx, out);
         }
@@ -31111,6 +31125,65 @@ fn win_chip_occluded(ctx: &egui::Context, own: &[f32; 4], chip: egui::Rect) -> b
     })
 }
 
+/// v422 (card t_c93dc8cb): record the layer egui ITSELF used for a
+/// window's floating chrome — the drift-proof source for the occlusion
+/// gate. `Window::show` hands back the area's own `Response`, whose
+/// `layer_id` IS the layer the window painted on; reconstructing it from a
+/// builder id instead would need every window class to agree on one id
+/// (the v385 `float_wheel_layer` drift its own doc comment warns about).
+/// Called right after `show` at EVERY float paint site (`draw_float`,
+/// `dyn_window`, `embed_chrome`). A window class that forgets it owns no
+/// layer, so the gate yields its gestures — fail-CLOSED, never a silent
+/// pass-through.
+fn note_float_layer(app: &mut App, idx: usize, layer: Option<egui::LayerId>) {
+    let n = win_count(app);
+    if app.win_float_layers.len() < n {
+        app.win_float_layers.resize(n, None);
+    }
+    if let Some(slot) = app.win_float_layers.get_mut(idx) {
+        *slot = layer;
+    }
+}
+
+/// v422 (card t_c93dc8cb): THE occlusion gate every geometric hit-test in
+/// `free_drag_pass` runs before it consumes a press/tap. Raw rect
+/// containment answers "is the point inside the window's STORED rect"; it
+/// cannot answer "is the point inside the window the user actually sees".
+/// With floating window B stacked on floating window A, a press that
+/// visually lands on B's body used to re-dock the hidden A through A's
+/// dock-button chip (consume-before-carry then swallowed B's own click) or
+/// carry / menu / toggle the covered A — the reported "elements fire
+/// through subwindows" class, one class over from v385's wheel law: egui's
+/// area stack IS the z-order of record.
+///
+/// `ctx.layer_id_at(p)` is the top-most layer at the point (last frame's
+/// paint — the same frame the v385 wheel gates read, since the input pass
+/// runs before this frame's windows paint):
+///
+/// * no `Order::Middle` layer there → nothing floats over the point → the
+///   candidate owns it. A docked body paints inside the panel tree, i.e.
+///   on egui's background layer, so an uncovered dock band keeps every
+///   header gesture byte-identically (AC5);
+/// * a `Order::Middle` layer there → it must BE the candidate's own
+///   recorded float layer. Any other window's layer means the candidate is
+///   COVERED, and it yields the gesture ENTIRELY (neither consumes,
+///   carries nor menus it).
+///
+/// Deliberately Middle-only: Foreground-layer bleed (another window's dock
+/// chip, the corner map, the theme canvas) is the sibling PAINT cards'
+/// class (t_7064e4d8 / t_20298af0 / t_56ff16c1) — gating input on it here
+/// would tie gesture ownership to painters this card does not own.
+fn gesture_layer_owns(ctx: &egui::Context, app: &App, idx: usize, p: egui::Pos2) -> bool {
+    let top = ctx.layer_id_at(p);
+    if !top.is_some_and(|t| t.order == egui::Order::Middle) {
+        return true;
+    }
+    match app.win_float_layers.get(idx).copied().flatten() {
+        Some(own) => top == Some(own),
+        None => false,
+    }
+}
+
 fn is_docked(app: &App, idx: usize) -> bool {
     if idx < 4 {
         app.side_wins.dock[idx][0] == 1
@@ -32272,9 +32345,27 @@ fn undock_to(app: &mut App, idx: usize, at: [f32; 2]) {
 /// already carry an egui context menu on their title), and a DOUBLE-click
 /// toggles docked <-> floating (the standard docked-editor muscle memory).
 fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
+    // v422 (card t_c93dc8cb): the occlusion gate reads LAST frame's paint
+    // (this pass runs before the floats paint). A window that is docked or
+    // hidden RIGHT NOW owns no float layer — drop its record so a stale
+    // layer can never win a press; the paint paths re-record every frame a
+    // window actually floats.
+    let n = win_count(app);
+    app.win_float_layers.truncate(n);
+    app.win_float_layers.resize(n, None);
+    for idx in 0..n {
+        if is_docked(app, idx) || !win_visible(app, idx) {
+            app.win_float_layers[idx] = None;
+        }
+    }
     /// The title-bar band of a visible window (docked or floating), if
     /// `pt` is on it. Top-down so the visually topmost header wins.
-    fn header_hit(app: &App, pt: egui::Pos2, floats_only: bool) -> Option<usize> {
+    fn header_hit(
+        app: &App,
+        ctx: &egui::Context,
+        pt: egui::Pos2,
+        floats_only: bool,
+    ) -> Option<usize> {
         // v47 R1: a tab IS a title bar — map the point onto the member
         // that owns the tab before any shared group header geometry.
         if !floats_only {
@@ -32295,6 +32386,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 win_rect(app, idx)
             };
             if r[2] < 8.0 {
+                continue;
+            }
+            // v422: ONE gate home — a covered window's header answers NO
+            // gesture (the carry grab below, the right-click slot menu and
+            // the double-click→float all resolve through here).
+            if !gesture_layer_owns(ctx, app, idx, pt) {
                 continue;
             }
             // v321 (card t_0e25f705): ONE carve-out home — the same
@@ -32331,7 +32428,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
     // On the press frame `interact_pos` IS the press position.
     let press_pos = pos.unwrap_or_default();
     if rpressed {
-        if let Some(idx) = pos.and_then(|p| header_hit(app, p, true)) {
+        if let Some(idx) = pos.and_then(|p| header_hit(app, ui.ctx(), p, true)) {
             app.win_menu = Some((idx, [press_pos.x, press_pos.y]));
             app.win_menu_armed = false;
         }
@@ -32343,7 +32440,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
         // as another >=2 click) from toggling straight back.
         let now = ui.ctx().input(|i| i.time);
         if let Some(idx) = pos
-            .and_then(|p| header_hit(app, p, false))
+            .and_then(|p| header_hit(app, ui.ctx(), p, false))
             .filter(|_| now >= app.dbl_dock_lock)
         {
             app.dbl_dock_lock = now + 0.35;
@@ -32374,6 +32471,13 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 }
                 let r = win_rect(app, idx);
                 if r[2] <= 8.0 {
+                    continue;
+                }
+                // v422: ONE gate home — a chip answers only a press the
+                // user can SEE it: a floating window stacked on top of this
+                // one owns the point, and the cover's own click must
+                // survive (consume-before-carry used to swallow it).
+                if !gesture_layer_owns(ui.ctx(), app, idx, p) {
                     continue;
                 }
                 // v277 (card t_e780ec9c): a press on the mixer float's link
@@ -32434,6 +32538,12 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                     win_rect(app, idx)
                 };
                 if r[2] < 8.0 {
+                    continue;
+                }
+                // v422: ONE gate home — a covered window's header is not
+                // grabbable; the carry would otherwise pull the hidden
+                // window out from under the covering one.
+                if !gesture_layer_owns(ui.ctx(), app, idx, press_pos) {
                     continue;
                 }
                 if header_grab_rect(idx, &r).contains(press_pos) {
@@ -33776,6 +33886,8 @@ fn draw_float(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     // offered rect — the window frame is CONTENT-sized.
     let holding = app.float_rect_hold_get(idx).is_some();
     let resp = w.show(ui.ctx(), |ui| forced_body(holding, ui, |ui| window_body(ui, app, idx)));
+    // v422: the layer egui gave THIS float — the occlusion gate's truth.
+    note_float_layer(app, idx, resp.as_ref().map(|r| r.response.layer_id));
     set_visible(app, idx, vis);
     if let Some(out) = resp.map(|r| r.response.rect) {
         // Remember the live rect so the next launch (or window toggle)
@@ -63178,6 +63290,483 @@ mod tests {
             )),
             "USAGE.md states the wheel-follows-cursor rule"
         );
+    }
+
+    // ---- v422 (card t_c93dc8cb): a gesture must not fire through a covering window ----
+    //
+    // The class (t_04f29349 RC-hit): every title-bar gesture in
+    // `free_drag_pass` hit-tested raw rect containment against each visible
+    // window's STORED rect with no layer/occlusion check, so with floating
+    // window B stacked on floating window A a press that visually lands on
+    // B's body could (a) re-dock the hidden A through A's dock-button chip
+    // (consume-before-carry then swallowed B's own click) or (b) carry /
+    // right-click-menu / double-click-toggle the covered A. The fix is the
+    // v385 wheel law one class over: egui's area stack IS the z-order of
+    // record (`gesture_layer_owns`), and the layer each float actually
+    // painted on is recorded from egui's OWN response (`note_float_layer`)
+    // — never reconstructed from a builder id (the v385 `float_wheel_layer`
+    // drift this card's helper must not repeat).
+
+    /// The v422 rig: the rack (idx 0) and the bindings window (idx 1) both
+    /// FLOATING, the bindings window stacked ON TOP of the rack so its BODY
+    /// covers the rack's dock-button chip and header band. Primary floats
+    /// paint idx-ascending inside `side_frames`, so the higher idx is
+    /// egui's top-most layer wherever the two overlap; the v305 forced-rect
+    /// lever pins the geometry (the v385 pin's pattern). Returns the press
+    /// point — the hidden rack's dock-button chip centre — plus both
+    /// settled rects.
+    fn v422_stack_rig(app: &mut App, ctx: &egui::Context) -> (egui::Pos2, [f32; 4], [f32; 4]) {
+        frame(app, ctx, vec![]);
+        app.side_wins.dock[0] = [0, 0, 0]; // rack floats
+        app.side_wins.dock[1] = [0, 2, 1]; // bindings floats — and paints ON TOP
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let ar = [300.0f32, 180.0, 420.0, 300.0];
+        *win_rect_mut(app, 0) = ar;
+        app.request_float_rect(0, ar);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let chip = win_dock_btn_rect(&win_rect(app, 0)).expand(2.0).center();
+        // The cover sits above-LEFT of the chip and its 27 px header band
+        // ends 43 px above it, so the chip point lands on the cover's BODY.
+        let br = [chip.x - 60.0, chip.y - 70.0, 420.0, 300.0];
+        *win_rect_mut(app, 1) = br;
+        app.request_float_rect(1, br);
+        for _ in 0..5 {
+            frame(app, ctx, vec![]);
+        }
+        (chip, win_rect(app, 0), win_rect(app, 1))
+    }
+
+    /// AC1 (the reported bug): a press that visually lands on the COVERING
+    /// window must not reach the hidden window's dock-button chip. Pre-fix
+    /// the chip loop accepted the raw rect hit and re-docked the hidden
+    /// rack. The control leg proves the gesture machinery itself works, so
+    /// the pin cannot pass vacuously.
+    #[test]
+    fn v422_press_through_covering_window_does_not_dock_hidden_window() {
+        let mut app = headless_app("v422dockbtn");
+        let ctx = egui::Context::default();
+        let (p, ar, br) = v422_stack_rig(&mut app, &ctx);
+        let cover = egui::Rect::from_min_size(egui::pos2(br[0], br[1]), egui::vec2(br[2], br[3]));
+        // Geometry sanity: the point IS the hidden rack's dock-button chip
+        // and sits inside the covering window's body (below its header).
+        assert!(
+            win_dock_btn_rect(&ar).expand(2.0).contains(p),
+            "the point is the rack's dock-button chip"
+        );
+        assert!(
+            cover.contains(p) && p.y > br[1] + WIN_HEAD_H,
+            "… and the covering window's body"
+        );
+        eprintln!(
+            "DIAG v422 dockbtn chip={p:?} rack={ar:?} cover={br:?} top={:?}",
+            ctx.layer_id_at(p)
+        );
+
+        // --- COVERED: nothing may act on the hidden window ---
+        let before = win_rect(&app, 0);
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(p, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            !is_docked(&app, 0),
+            "a press through the covering window must NOT re-dock the hidden window"
+        );
+        assert!(
+            app.free_drag.is_none(),
+            "… and must not start a carry of the covering window"
+        );
+        assert!(
+            app.drag_pending.is_none(),
+            "… no pending carry either"
+        );
+        assert_eq!(win_rect(&app, 0), before, "the hidden window does not move");
+
+        // --- CONTROL: the same press on the EXPOSED chip docks it ---
+        let away = [p.x + 420.0, p.y + 280.0, 300.0, 200.0];
+        *win_rect_mut(&mut app, 1) = away;
+        app.request_float_rect(1, away);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        click_pt(&mut app, &ctx, p);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            is_docked(&app, 0),
+            "control: the EXPOSED chip press does dock the window"
+        );
+    }
+
+    /// The v422 link-chip rig: the MIXER (idx 3) floating, covered by the
+    /// DRUM MACHINE window. The cover MUST be a dynamic window: dyn
+    /// windows paint after `side_frames` (ui_root runs them past
+    /// `central_panels`), so they are egui's top-most layer over a primary
+    /// float — a primary cover would paint UNDER the mixer and prove
+    /// nothing. Returns the chip centre, the mixer rect and the drums slot.
+    fn v422_link_rig(app: &mut App, ctx: &egui::Context) -> (egui::Pos2, [f32; 4], usize, [f32; 4]) {
+        frame(app, ctx, vec![]);
+        app.show_mixer = true;
+        app.side_wins.dock[3] = [0, 2, 1]; // mixer floats
+        app.show_drums = true; // dynamic window: floats by default
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let mr = [260.0f32, 160.0, 560.0, 320.0];
+        *win_rect_mut(app, 3) = mr;
+        app.request_float_rect(3, mr);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let didx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Drums)
+            .map(|n| 4 + n)
+            .expect("drums slot registered");
+        let chip = win_link_chip_rect(&win_rect(app, 3)).expand(2.0).center();
+        let dr = [chip.x - 90.0, chip.y - 80.0, 520.0, 340.0];
+        *win_rect_mut(app, didx) = dr;
+        app.request_float_rect(didx, dr);
+        for _ in 0..5 {
+            frame(app, ctx, vec![]);
+        }
+        (chip, win_rect(app, 3), didx, win_rect(app, didx))
+    }
+
+    /// AC2: the mixer's v277 link chip is the SAME consume-before-carry
+    /// loop as the dock button — a press through the covering window must
+    /// not flip the hidden mixer's link bit either (the control leg proves
+    /// the exposed chip still flips it).
+    #[test]
+    fn v422_link_chip_yield_through_covering_window() {
+        let mut app = headless_app("v422link");
+        let ctx = egui::Context::default();
+        let (p, mr, didx, dr) = v422_link_rig(&mut app, &ctx);
+        let cover = egui::Rect::from_min_size(egui::pos2(dr[0], dr[1]), egui::vec2(dr[2], dr[3]));
+        assert!(
+            win_link_chip_rect(&mr).expand(2.0).contains(p),
+            "the point is the mixer's link chip"
+        );
+        assert!(
+            cover.contains(p) && p.y > dr[1] + WIN_HEAD_H,
+            "… through the covering window's body"
+        );
+        eprintln!(
+            "DIAG v422 linkchip chip={p:?} mixer={mr:?} drums slot={didx} rect={dr:?} top={:?}",
+            ctx.layer_id_at(p)
+        );
+        let link0 = app.mixer_follow_tracks;
+        click_pt(&mut app, &ctx, p);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            app.mixer_follow_tracks, link0,
+            "a press through the covering window must not flip the hidden mixer's link chip"
+        );
+
+        // --- CONTROL: the exposed chip flips it ---
+        let away = [p.x + 460.0, p.y + 300.0, 300.0, 200.0];
+        *win_rect_mut(&mut app, didx) = away;
+        app.request_float_rect(didx, away);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        click_pt(&mut app, &ctx, p);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_ne!(
+            app.mixer_follow_tracks, link0,
+            "control: the EXPOSED link chip flips the mixer link"
+        );
+    }
+
+    /// AC3: the three HEADER gestures (carry grab, right-click slot menu,
+    /// double-click dock toggle) answer only the window the user can see.
+    /// All three are covered-legs here; the exposed legs are the stock
+    /// family (v43_float_title_menu_docks, v43_dbl_title_toggles_dock_float,
+    /// v321 carry) plus the docked control pin below — and the control leg
+    /// inside this pin proves the gate is not a blanket reject.
+    #[test]
+    fn v422_header_gestures_yield_to_covering_window() {
+        let mut app = headless_app("v422header");
+        let ctx = egui::Context::default();
+        let (chip, ar, br) = v422_stack_rig(&mut app, &ctx);
+        // A point on the HIDDEN rack's header-grab band that the cover's
+        // BODY overlaps: 20 px left of the rack's grab-band right edge.
+        let hp = egui::pos2(
+            ar[0] + ar[2] - WIN_BTN_STRIP - WIN_DOCK_BTN_W - 6.0 - 20.0,
+            ar[1] + 13.0,
+        );
+        let cover = egui::Rect::from_min_size(egui::pos2(br[0], br[1]), egui::vec2(br[2], br[3]));
+        assert!(
+            header_grab_rect(0, &ar).contains(hp),
+            "the point is on the hidden window's header grab band"
+        );
+        assert!(
+            cover.contains(hp) && hp.y > br[1] + WIN_HEAD_H,
+            "… through the covering window's body"
+        );
+        eprintln!(
+            "DIAG v422 header pt={hp:?} rack={ar:?} cover={br:?} top={:?}",
+            ctx.layer_id_at(hp)
+        );
+
+        // (a) CARRY: press + hold must not arm a carry of the hidden
+        // window. v321 law: a press arms the carry on TRAVEL (> 6 px) or on
+        // a HOLD (>= DOCK_CARRY_ARM_S = 0.25 s) — hold it still long
+        // enough, and assert WHILE the press is still held: a dropped
+        // carry has already cleared `free_drag`, so asserting after the
+        // release would pass vacuously.
+        let dock0 = app.side_wins.dock[0];
+        let rect0 = win_rect(&app, 0);
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(hp), btn(hp, egui::PointerButton::Primary, true)],
+        );
+        for _ in 0..24 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.free_drag.is_none(),
+            "a carry through the covering window must not arm"
+        );
+        assert!(
+            app.drag_pending.is_none(),
+            "… no pending carry either"
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(hp, egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(win_rect(&app, 0), rect0, "the hidden window does not move");
+        assert_eq!(
+            app.side_wins.dock[0], dock0,
+            "the hidden window is neither docked nor floated by the gesture"
+        );
+
+        // (b) RIGHT-CLICK: no slot menu for the covered window.
+        frame(&mut app, &ctx, vec![moved(hp)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(hp), btn(hp, egui::PointerButton::Secondary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(hp, egui::PointerButton::Secondary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.win_menu.is_none(),
+            "a right-press through the covering window opens no slot menu for the hidden window"
+        );
+
+        // (c) DOUBLE-CLICK: no dock toggle for the covered window. The
+        // mash lockout (v20 family) needs >= 0.35 s of frames first.
+        for _ in 0..30 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let was = is_docked(&app, 0);
+        frame(&mut app, &ctx, vec![moved(hp), btn(hp, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(hp, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![moved(hp), btn(hp, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(hp, egui::PointerButton::Primary, false)]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            is_docked(&app, 0),
+            was,
+            "a double-click through the covering window does not toggle the hidden window"
+        );
+
+        // --- CONTROL: with the cover moved away the header gesture fires ---
+        let away = [chip.x + 420.0, chip.y + 280.0, 300.0, 200.0];
+        *win_rect_mut(&mut app, 1) = away;
+        app.request_float_rect(1, away);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let r2 = win_rect(&app, 0);
+        let hp2 = egui::pos2(r2[0] + 40.0, r2[1] + 13.0);
+        assert!(
+            header_grab_rect(0, &r2).contains(hp2),
+            "control geometry: the point is on the exposed header"
+        );
+        frame(&mut app, &ctx, vec![moved(hp2)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(hp2), btn(hp2, egui::PointerButton::Secondary, true)],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(hp2, egui::PointerButton::Secondary, false)],
+        );
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.win_menu.is_some(),
+            "control: the EXPOSED header right-press opens the slot menu"
+        );
+    }
+
+    /// AC5 (the no-regression leg): with NOTHING floating over it, a
+    /// docked window's header keeps every gesture — the carry arms and the
+    /// double-click still toggles dock <-> float. A docked body paints
+    /// inside the panel tree (egui's background layer), so the gate must
+    /// never reject an uncovered dock band.
+    #[test]
+    fn v422_docked_header_gestures_unchanged_when_uncovered() {
+        let mut app = headless_app("v422docked");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let h = app.dock_rects[0]; // rack docked left: the stock layout
+        assert!(h[2] > 8.0, "docked header rect recorded");
+        let dp = egui::pos2(h[0] + 30.0, h[1] + 12.0);
+        eprintln!(
+            "DIAG v422 docked header pt={dp:?} rect={h:?} top={:?}",
+            ctx.layer_id_at(dp)
+        );
+
+        // (a) carry: a docked header press arms exactly as before.
+        frame(&mut app, &ctx, vec![moved(dp)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(dp), btn(dp, egui::PointerButton::Primary, true)],
+        );
+        frame(&mut app, &ctx, vec![moved(dp + egui::vec2(40.0, 0.0))]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.free_drag.is_some(),
+            "an UNCOVERED docked header still arms the carry"
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![btn(dp + egui::vec2(40.0, 0.0), egui::PointerButton::Primary, false)],
+        );
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(is_docked(&app, 0), "… and an off-band drop stays docked (v44 law)");
+
+        // (b) double-click: docked <-> float toggle unchanged.
+        let h2 = app.dock_rects[0];
+        let dp2 = egui::pos2(h2[0] + 30.0, h2[1] + 12.0);
+        frame(&mut app, &ctx, vec![moved(dp2), btn(dp2, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(dp2, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![moved(dp2), btn(dp2, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(dp2, egui::PointerButton::Primary, false)]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(
+            app.side_wins.dock[0][0], 0,
+            "double-click floated the uncovered docked window"
+        );
+    }
+
+    /// AC4 (no per-site drift): the five geometric consumers in
+    /// `free_drag_pass` — the dock-button chip, the mixer's link chip, the
+    /// header carry grab, the right-click slot menu and the double-click
+    /// dock toggle — resolve through ONE gate home, and the layer record
+    /// has ONE writer called at EVERY float paint site. Scanned over the
+    /// PRODUCTION text only (the v86 idiom) so this pin's own source cannot
+    /// satisfy a needle, and every needle is concat-split for the same
+    /// reason (the repo's source-pin trap, both polarities).
+    #[test]
+    fn v422_every_free_drag_hit_test_runs_the_layer_gate() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        // THE one home: each helper is defined exactly once.
+        for (needle, n) in [
+            (concat!("fn gesture_layer_owns", "("), 1),
+            (concat!("fn note_float_layer", "("), 1),
+        ] {
+            assert_eq!(
+                prod.matches(needle).count(),
+                n,
+                "{needle} must have exactly {n} definition(s) — ONE home"
+            );
+        }
+        // The record is ONE App field (roster-slot indexed).
+        assert_eq!(
+            prod.matches("win_float_layers: Vec<Option<egui::LayerId>>").count(),
+            1,
+            "the float-layer record is ONE App field"
+        );
+        // THREE gated consumer loops inside free_drag_pass: the chip loop
+        // (dock button + link chip), `header_hit` (slot menu + double-click
+        // toggle — both resolve through it) and the carry-grab loop. A
+        // fourth rect consumer appearing without a gate is exactly the
+        // drift this pin exists to catch.
+        let drag = v86_fn_region(prod, "fn free_drag_pass(");
+        assert_eq!(
+            drag.matches(concat!("if !", "gesture_layer_owns(")).count(),
+            3,
+            "all three free_drag_pass consumer loops route through the ONE gate"
+        );
+        // The gate has no other caller: definition + the three above.
+        assert_eq!(
+            prod.matches(concat!("gesture_layer_owns", "(")).count(),
+            4,
+            "the gate is defined once and called from exactly the three consumer loops"
+        );
+        // ONE writer per float paint site — a window class that forgets it
+        // owns no layer, so the gate yields its gestures (fail-closed).
+        assert_eq!(
+            prod.matches(concat!("note_float_layer", "(")).count(),
+            4,
+            "the recorder is defined once and called at every float paint site"
+        );
+        for anchor in [
+            "fn draw_float(",
+            "fn dyn_window<R>(",
+            "fn embed_chrome(",
+        ] {
+            let region = v86_fn_region(prod, anchor);
+            assert_eq!(
+                region.matches(concat!("note_float_layer", "(")).count(),
+                1,
+                "{anchor} must record the layer egui gave its float"
+            );
+        }
     }
 
     /// v264 (card t_0dc36e26) AC1: the amendment of the v27 "no mode
