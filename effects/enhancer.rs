@@ -15,11 +15,9 @@ const P_AIR: usize = 2; //   0..1    parallel high exciter
 const P_OUT: usize = 3; //   0..1.5
 
 struct St {
-    sr: f64,
     // 3-band split: one-poles at ~250 Hz and ~4 kHz.
     lo: f64,
     mid: f64,
-    pre: f64,
     // air band
     air_lp: f64,
     // smoothed band drives (zipf parameter changes)
@@ -37,10 +35,8 @@ struct St {
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
     Box::into_raw(Box::new(St {
-        sr,
         lo: 0.0,
         mid: 0.0,
-        pre: 0.0,
         air_lp: 0.0,
         amt: 0.0,
         air: 0.0,
