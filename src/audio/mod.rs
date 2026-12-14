@@ -9415,10 +9415,10 @@ impl Proc {
         // § 13). The chain walks the stereo mix in place with the ONE
         // chain body the track pass uses (run_chain_refs — the two
         // owners cannot drift). An empty master chain skips the stage
-        // entirely: the default project is today's code path, bit-exact
-        // (§ 13.4). No sidechain rides the master chain in v272 (the
-        // slots read silence — D5); the meter tap below therefore sits
-        // POST-chain by construction (D3).
+        // entirely: the default project runs the pre-v272 code path,
+        // bit-exact (docs/MIXER-ROUTING.md § 13.1/§ 13.4). No sidechain
+        // rides the master chain (the slots read silence, § 13.1); the
+        // meter tap below sits POST-chain by construction (§ 13.3).
         if self.master_active {
             let Self {
                 master_fx_cache,
@@ -12725,12 +12725,15 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
                     "{name:18} n={n:4}  {per:9.1} us/block  {:8.3} us/1k-samples\n",
                     per * 1000.0 / n as f64
                 ));
-                // Budget walls: structural-regression detectors, sized with
-                // ~1.8x headroom over the gate-time DEV-profile measurement
-                // on this host (worst config n=1024: 2.26 ms). CI runs the
-                // citest profile (faster still), so the walls catch >=2x cost
-                // growth — a new per-block allocation, a staging buffer —
-                // and never machine noise. Gate-time table: docs/LATENCY.md.
+                // Budget walls: structural-regression detectors sized for
+                // the DEV profile (~1.8x over its gate-time worst config,
+                // n=1024: 2.26 ms) - there they catch >=2x cost growth.
+                // MEASURED v545 under citest (what the slow tier and CI
+                // run): worst n=1024 472 us vs the 4000 us wall (~8x),
+                // n=64 31 us vs 1000 us (~32x) - so on citest the walls
+                // only catch ORDER-OF-MAGNITUDE growth (a per-block
+                // allocation storm, a staging queue), never machine noise.
+                // Gate-time table: docs/LATENCY.md.
                 let budget = match n {
                     1024 => 4_000.0, // 19% of the 21.3 ms observed period
                     512 => 3_000.0,  // 28% of the 10.67 ms period
@@ -12787,7 +12790,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         // R3 / § 4.5: writing EXPLICIT {MASTER} sets (bumping route_gen and
         // forcing a full materialization) must leave the master stream
         // byte-identical to the untouched project — the all-master fast
-        // path is today's code, unchanged. Third capture with a REAL edge
+        // path is the pre-routing code, unchanged. Third capture with a REAL edge
         // proves the harness actually discriminates (anti-vacuity leg).
         let (e, n) = v186_engine();
         let base = v186_capture(&e, n);
@@ -12998,7 +13001,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert_eq!(
             v186_bits(&base),
             v186_bits(&back),
-            "re-enabling {{MASTER}} must restore today's audio bit-exact"
+            "re-enabling {{MASTER}} must restore the all-master audio bit-exact"
         );
     }
 
@@ -13142,7 +13145,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     #[test]
     fn v272_default_master_chain_bit_exact() {
         // AC pin (c) / § 13.4: the default project (every track -> MASTER,
-        // EMPTY master chain) is bit-exact vs today — the MIX-RT-1
+        // EMPTY master chain) is bit-exact vs pre-v272 — the MIX-RT-1
         // default-route law extended over the master chain: an explicit
         // empty set_master_fx (bumping fx_gen, forcing the RT refresh)
         // must not change one sample. The discrimination leg (a real ×2
@@ -14574,16 +14577,18 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
 
     /// v203 (t_c47c97f4) → RETARGETED by v474 (t_976d90b8): the old end-park
     /// law is GONE. A non-looping transport has no implicit end whether or
-    /// not a recorder is armed — the exemption (`recording()`) is now
-    /// redundant for parking and both variants roll past `proj_len`.
-    /// The synchronous publish-before-start in the UI arm (v203) stays as
-    /// harmless belt-and-braces (it also guards LOOP-mode degenerate regions).
+    /// not a recorder is armed — the exemption (`recording()`) no longer
+    /// matters for parking and both variants roll past `proj_len`.
+    /// The synchronous publish-before-start in the UI arm (v203) is STILL
+    /// load-bearing for LOOP mode: loop on + empty project degenerates to a
+    /// 1-sample region and freezes the playhead without it (measured and
+    /// pinned by `v545_loop_on_empty_project_rolls_only_with_recording_exemption`).
     /// Same rig as v117: new_proc + stub BlockIo, driven blocks.
     /// `new_proc` seeds pos at 0 and the engine defaults LOOP ON, so the
     /// pins set the loop off explicitly and enter the tail via the seek
     /// slot RT consumes.
     #[test]
-    fn v203_rt_transport_parks_at_end_unless_recorder_exempt() {
+    fn v203_rt_transport_rolls_past_end_with_or_without_recorder() {
         // (a) No exemption: v474 — the transport KEEPS rolling past proj_len.
         let e = Arc::new(Engine::new());
         e.set_project(
@@ -14599,9 +14604,9 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
         v117_run_blocks(&mut p, 128, 64);
         assert!(e.transport_on(), "v474: no end-of-project auto-stop");
         assert!(e.pos() > e.proj_len(), "v474: playhead rolls past the end: pos {}", e.pos());
-        // (b) Exemption armed: same tail position, the transport KEEPS
-        // running past the end (the take owns the timeline; proj_len
-        // grows when the take bounces).
+        // (b) Recorder armed: same tail position, same result - the
+        // transport KEEPS running past the end (the take owns the
+        // timeline; proj_len grows when the take bounces).
         let e2 = Arc::new(Engine::new());
         e2.set_project(
             Arc::new(vec![]),
@@ -14614,8 +14619,39 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
         e2.seek_to(90);
         let mut p2 = v117_proc(&e2);
         v117_run_blocks(&mut p2, 128, 64);
-        assert!(e2.transport_on(), "an armed recorder exempts the end-park");
+        assert!(e2.transport_on(), "an armed recorder rolls past the end too");
         assert!(e2.pos() > 100, "playhead runs past the old content end: {}", e2.pos());
+    }
+
+    /// v545 (t_06c3c1cc): the v203 publish-before-start in the UI arm is
+    /// LOAD-BEARING, not belt-and-braces. With LOOP ON (the engine
+    /// default) and an EMPTY project the loop region degenerates to one
+    /// sample (`proj_len` floors to 1), so a transport started WITHOUT the
+    /// recording exemption never leaves the first sample — the "playback
+    /// does not roll" symptom; with `set_recording(true)` published first
+    /// the loop wrap is suspended and the playhead rolls.
+    #[test]
+    fn v545_loop_on_empty_project_rolls_only_with_recording_exemption() {
+        let mk = |rec: bool| {
+            let e = Arc::new(Engine::new());
+            e.set_project(
+                Arc::new(vec![]),
+                Arc::new(crate::arrange::Arrangement::new()),
+                0,
+            );
+            e.set_loop_tl(true);
+            e.set_recording(rec);
+            e.set_transport(true);
+            e
+        };
+        let e = mk(false);
+        v117_run_blocks(&mut v117_proc(&e), 8_192, 512);
+        eprintln!("v545 DIAG no-exemption pos={}", e.pos());
+        assert!(e.pos() < 2, "loop on + empty project, no exemption: frozen at {}", e.pos());
+        let e2 = mk(true);
+        v117_run_blocks(&mut v117_proc(&e2), 8_192, 512);
+        eprintln!("v545 DIAG exemption pos={}", e2.pos());
+        assert!(e2.pos() >= 8_192, "exemption suspends the 1-sample loop: {}", e2.pos());
     }
 
     /// v474 (t_976d90b8): a non-looping transport has NO implicit end. From
@@ -16491,11 +16527,11 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         assert_eq!(
             src.matches(concat!("mi", "di3_raw(")).count(),
             19,
-            "one definition + six stage_edo sites + curve_wire wrapper + \
-             five v167 wire-law pin sites + four v416 voice-rotation emits \
-             inside stage_edo (bend writer, off-on-wire, aftertouch-on-wire, \
-             channel-controller mirror) (v164: the EDO pass owns every \
-             mapper call; feed sites call only the wrapper)"
+            "one definition + twelve emits inside stage_edo (v164 dispatch \
+             arms + v400 tune carrier + v416 voice-rotation emits) + the \
+             curve_wire wrapper + five v167 wire-law pin sites (v164: the \
+             EDO pass owns every mapper call; feed sites call only the \
+             wrapper)"
         );
         assert_eq!(
             src.matches(concat!("0x90 ", "| ch & 0x0F")).count(),
@@ -18307,7 +18343,7 @@ mod v420_tests {
 
 /// v431 (card t_6b784bc9, docs/TEMPO-MAP-DESIGN.md 6.2/7): PRESERVE RHYTHM
 /// audio clips are time-stretched across tempo sections; PRESERVE TIME (the
-/// default) is today's render, byte-identical.
+/// default) is the pre-v431 render, byte-identical.
 #[cfg(test)]
 mod v431_tests {
     use super::*;
@@ -18416,7 +18452,7 @@ mod v431_tests {
         assert!(all < 2.0 * slope, "max step {all} vs {slope}");
     }
 
-    /// DEFAULT = today's render, byte-identical: a Time clip under a
+    /// DEFAULT = the pre-v431 render, byte-identical: a Time clip under a
     /// multi-section map renders the same bits as with no map at all, and a
     /// Rhythm clip with no map / one section is identical too.
     #[test]
@@ -18520,7 +18556,7 @@ mod v429_tests {
         assert_eq!(got, want);
     }
 
-    /// DEFAULT = today: a fresh clip is `Time` and stages byte-identical to
+    /// DEFAULT = pre-v429: a fresh clip is `Time` and stages byte-identical to
     /// the legacy (map-less) path, for the whole event list.
     #[test]
     fn v429_default_mode_is_todays_behavior_exactly() {
