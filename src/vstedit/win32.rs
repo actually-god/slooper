@@ -255,6 +255,36 @@ pub fn set_container_rect(handle: u64, x: i32, y: i32, w: i32, h: i32) -> bool {
     }
 }
 
+/// v456: scroll an embedded editor whose plugin area exceeds the slot.
+/// The container stays pinned (origin law); the plugin's first sized
+/// child window is moved to `(-ox, -oy)` inside it and the container's
+/// client area clips the rest. `ox`/`oy` are non-negative physical px.
+/// vst2-gui thread only (route through `vsthost::post`).
+pub fn set_container_scroll(handle: u64, ox: i32, oy: i32) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let win = hwnd_of(handle);
+    unsafe {
+        if !IsWindow(Some(win)).as_bool() {
+            return false;
+        }
+        match first_sized_child(win) {
+            Some((k, _, _, _)) => SetWindowPos(
+                k,
+                None,
+                -ox.max(0),
+                -oy.max(0),
+                0,
+                0,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+            )
+            .is_ok(),
+            None => false,
+        }
+    }
+}
+
 /// W8b p2-b: show/hide an embed container WITHOUT touching geometry or
 /// activation (`SW_HIDE` / `SW_SHOWNA`). The chrome's hide policy needs
 /// this because a native child window paints OVER egui's GL surface: while
