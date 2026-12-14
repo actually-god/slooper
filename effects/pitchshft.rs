@@ -136,7 +136,7 @@ struct St {
     conf_d: f64,   // smoothed confidence
     hz_d: f64,     // smoothed detected frequency (for the meter)
     shift_cents: f64, // smoothed applied auto shift
-    // v492: k_* guard — `powf`/`exp` rerun only when their input moves
+    // v502: k_* guard — `powf`/`exp` rerun only when their input moves
     // (tone slider / applied shift); pure functions, so bit-identical.
     k_tone: f64,
     k_cents: f64,
