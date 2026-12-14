@@ -17,7 +17,7 @@
 //
 // v207 (MIX-SC-3): the detector follows (1-amt)*|input| + amt*|key|,
 // where `key` is this slot's sidechain row and `ext sc` (0..1) is the
-// blend. With sources picked on the slot (chain window, "listen") the
+// blend. With sources picked in the mixer SC popup (per-effect scope) the
 // key is EXCLUSIVELY those tracks (docs/SIDECHAIN.md § per-consumer);
 // amt = 0 keeps the detector path untouched — bit-exact pre-v207.
 //
@@ -206,7 +206,7 @@ pub static DESC: EffectInfoV1 = EffectInfoV1 {
     name: c"Compressor".as_ptr(),
     author: c"slooper".as_ptr(),
     description:
-        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen; 100% = key-only). duck scales the reduction (the old Sidechain Compressor's duck amount).".as_ptr(),
+        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (mixer SC popup; 100% = key-only). duck scales the reduction (the old Sidechain Compressor's duck amount).".as_ptr(),
     n_params: 9,
     params: PARAMS.as_ptr(),
     create,
@@ -235,7 +235,7 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     name: c"Compressor".as_ptr(),
     author: c"slooper".as_ptr(),
     description:
-        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (chain window: listen; 100% = key-only). duck scales the reduction (the old Sidechain Compressor's duck amount).".as_ptr(),
+        c"Leveler: peak detector, soft-knee ratio, makeup and parallel mix. Threshold at 0 dB passes through. ext sc blends this slot's sidechain key into the detector (mixer SC popup; 100% = key-only). duck scales the reduction (the old Sidechain Compressor's duck amount).".as_ptr(),
     n_params: 9,
     params: PARAMS.as_ptr(),
     create,
@@ -244,7 +244,7 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
     process_sc: Some(process_sc),
     // Pure v2 SC shape (v207): no process_st — the loader flags this
     // script sidechain-capable, which is what surfaces the per-slot
-    // "listen" picker (docs/SIDECHAIN.md § per-consumer).
+    // SC-popup scope group (docs/SIDECHAIN.md § per-consumer).
     process_st: None,
     stereo: 0,
     set_sync: None,
