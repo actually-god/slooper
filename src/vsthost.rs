@@ -314,6 +314,15 @@ pub trait StageEntry: Send + Sync {
         let _ = sc;
         self.process(input, output);
     }
+    /// v401 (card t_8497ae2e): true when this hosted plugin tunes PER NOTE
+    /// (a VST3 plugin advertising `kTuningTypeID` note expression). The EDO
+    /// staging pass then emits per-note tuning markers instead of the one
+    /// channel-wide bend residual, so chords at N != 12 keep every note's
+    /// exact pitch. Default false = today's bend path (VST2, CLAP, VST3
+    /// without the expression, scripts).
+    fn note_tuning(&self) -> bool {
+        false
+    }
     /// Panic switch (transport stop/seek). Audio thread only.
     fn all_notes_off(&self);
     /// Drop all buffered audio (transport seek). Audio thread only.
@@ -328,6 +337,18 @@ pub trait StageEntry: Send + Sync {
     /// VST3 / built-ins / non-advertising CLAPs keep the bend path.
     fn per_note_tuning(&self) -> bool {
         false
+    }
+    /// v401: how [`crate::audio::stage_edo`] must deliver the EDO residual to
+    /// this entry — derived from the two capability flags (VST3 `kTuningTypeID`
+    /// wins; CLAP note dialect next; everything else keeps the bend path).
+    fn tune_mode(&self) -> crate::audio::TuneMode {
+        if self.note_tuning() {
+            crate::audio::TuneMode::Vst3
+        } else if self.per_note_tuning() {
+            crate::audio::TuneMode::Clap
+        } else {
+            crate::audio::TuneMode::Off
+        }
     }
     /// v103 (card t_62c5a14e): per-track pitch-bend RANGE in semitones
     /// (0 = bend disabled) sent to the plugin as RPN0 and used to rescale
@@ -842,6 +863,9 @@ impl StageEntry for RtStageEntry {
     }
     fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         RtStageEntry::process_sc(self, input, sc, output)
+    }
+    fn note_tuning(&self) -> bool {
+        self.note_tuning
     }
     fn all_notes_off(&self) {
         RtStageEntry::all_notes_off(self)
@@ -2801,6 +2825,11 @@ impl VstParams {
 struct RtBackend<T>(T);
 unsafe impl<T> Send for RtBackend<T> {}
 
+// v401: the VST3 runner grew one thin pointer (the per-note tuned-voice table),
+// tipping the V3/V2 size gap from exactly clippy's 200-byte threshold to 208 on
+// the windows target. One Backend lives per loaded plugin (never in a hot
+// collection), so boxing the runner buys nothing.
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     V3(RtBackend<vst3_host::realtime::RealtimePluginRunner>),
     V2(RtBackend<vst2::host::PluginInstance>),
@@ -2973,6 +3002,9 @@ pub struct RtStageEntry {
     /// curve is encoded against. Control-plane data only; the RT thread
     /// never reads it.
     bend_cell: Option<BendRangeCell>,
+    /// v401 (card t_8497ae2e): the plugin advertises VST3 `kTuningTypeID`
+    /// note expression (detected once at open) — see [`StageEntry::note_tuning`].
+    note_tuning: bool,
 }
 
 /// Raw editor-dispatch handle for a loaded VST2 plugin: just the
@@ -3729,6 +3761,8 @@ struct RtParts {
     /// `open_v3`). v78: multi-program-param plugins resolve through it
     /// too — the probe identifies the enumerated unit's own cell.
     program_param: Option<usize>,
+    /// v401: VST3 plugin advertises `kTuningTypeID` per-note tuning.
+    note_tuning: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3790,6 +3824,7 @@ fn assemble(
         midi_drops,
         bend_range,
         bend_cell,
+        note_tuning: parts.note_tuning,
         dead: AtomicBool::new(false),
     }
 }
@@ -4087,6 +4122,18 @@ fn open_v3(
     let bend_cell = detect_bend_range_cell(&descs, |k, norm| {
         plugin.format_parameter(descs[k].id, norm).ok()
     });
+    // v401 (card t_8497ae2e): per-note tuning capability, read ONCE on the
+    // control thread before the runner takes the plugin. A plugin that
+    // advertises `kTuningTypeID` note expression gets every EDO note as its
+    // own voice + exact tuning (see `StageEntry::note_tuning`).
+    let note_tuning = plugin
+        .note_expressions()
+        .map(|v| {
+            v.iter()
+                .any(|i| i.kind == vst3_host::midi::NoteExpressionType::Tuning)
+        })
+        .unwrap_or(false)
+        && probe_note_tuning(&mut plugin, out_ch, sc_ch, sample_rate as f64);
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
     let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
@@ -4107,6 +4154,7 @@ fn open_v3(
             program0,
             program_param: program_param_id
                 .and_then(|pid| descs.iter().position(|d| d.id == pid)),
+            note_tuning,
         },
         params,
         descs,
@@ -4115,6 +4163,71 @@ fn open_v3(
         patch.map(|p| p.chunk.clone()).filter(|v| !v.is_empty()),
         bend_cell,
     ))
+}
+
+/// v401 (card t_8497ae2e): BEHAVIOURAL check that a plugin advertising
+/// `kTuningTypeID` actually MOVES its pitch with it. Advertising is not
+/// honouring: OneTrick CHONK (the only hosted VST3 here that advertises it)
+/// ignores the expression entirely, and routing its EDO notes per-note would
+/// leave every non-12 note on the nearest 12-EDO key — worse than the bend
+/// path it replaces. Plays note 69 untuned and +12 st (norm 0.55; VST3
+/// plain tuning = 240 * (norm - 0.5) st) and requires the sounding
+/// frequency ratio to read an octave (1.7..2.3 by zero-crossing). A silent,
+/// deaf or erroring plugin reports `false` => today's bend path, unchanged.
+/// Control thread, before the runner takes the plugin (setup-time only).
+fn probe_note_tuning(
+    plugin: &mut vst3_host::Plugin,
+    out_ch: usize,
+    sc_ch: usize,
+    sample_rate: f64,
+) -> bool {
+    use vst3_host::{
+        audio::AudioBuffers,
+        midi::{MidiChannel, NoteExpressionType},
+    };
+    let mut bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate);
+    let mut hz = [0.0f64; 2];
+    for (slot, norm) in [0.5f64, 0.55].into_iter().enumerate() {
+        let Ok(id) = plugin.note_on_at(MidiChannel::Ch1, 69, 100, 0) else {
+            return false;
+        };
+        if plugin
+            .send_note_expression_at(id, NoteExpressionType::Tuning, norm, 0)
+            .is_err()
+        {
+            return false;
+        }
+        let mut seg: Vec<f32> = Vec::new();
+        let blocks = (0.5 * sample_rate / VST_BLOCK as f64) as usize + 1;
+        for b in 0..blocks {
+            if plugin.process_audio(&mut bufs).is_err() {
+                return false;
+            }
+            if b >= blocks / 3 {
+                seg.extend_from_slice(&bufs.outputs[0][..VST_BLOCK.min(bufs.outputs[0].len())]);
+            }
+        }
+        let _ = plugin.note_off_at(id, 0);
+        for _ in 0..((0.25 * sample_rate / VST_BLOCK as f64) as usize + 1) {
+            if plugin.process_audio(&mut bufs).is_err() {
+                return false;
+            }
+        }
+        let peak = seg.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        if peak < 1e-3 {
+            return false; // silent: cannot verify, keep the safe path
+        }
+        let (mut crossings, mut prev) = (0u32, 0.0f32);
+        for &v in &seg {
+            if prev <= 0.0 && v > 0.0 {
+                crossings += 1;
+            }
+            prev = v;
+        }
+        hz[slot] = crossings as f64 / (seg.len() as f64 / sample_rate);
+    }
+    let _ = plugin.midi_panic();
+    hz[0] > 20.0 && (1.7..=2.3).contains(&(hz[1] / hz[0]))
 }
 
 fn open_v2(
@@ -4289,6 +4402,7 @@ fn open_v2(
             programs,
             program0,
             program_param: None,
+            note_tuning: false,
         },
         params,
         descs,
@@ -4579,6 +4693,11 @@ impl RtStageEntry {
     /// Panic switch: all-notes-off + all-sounds-off on every channel.
     /// Audio thread only.
     pub fn all_notes_off(&self) {
+        if self.note_tuning {
+            // v401: per-note tuned voices carry host-minted ids that the CC
+            // panic below cannot name — release them explicitly.
+            self.feed_midi([crate::audio::TUNE_PANIC, 0, 0]);
+        }
         for c in 0..16u8 {
             self.cc(c, 123, 0);
             self.cc(c, 120, 0);
@@ -4846,27 +4965,74 @@ impl RtStageEntry {
                 *midi_retries = 0;
                 if let Some(c) = g.as_mut() {
                     use vst3_host::midi::MidiEvent;
+                    // v401 (card t_8497ae2e): per-note tuning prefix state. The
+                    // EDO pass places a kind-8 carrier `[0xF5, lsb, msb]`
+                    // (residual) / `[TUNE_KEY]` (physical key) immediately
+                    // before the note message they belong to; they are
+                    // consumed here and never reach the plugin as MIDI.
+                    let mut tune_pend: Option<f32> = None;
+                    let mut key_pend: Option<u8> = None;
                     for q in deliver.iter() {
                         let delta = (q.pos - start).clamp(0, VST_BLOCK as i64 - 1) as i32;
+                        match q.m[0] {
+                            0xF5 => {
+                                tune_pend = Some(crate::audio::tune_st(q.m[1], q.m[2]) as f32);
+                                continue;
+                            }
+                            crate::audio::TUNE_KEY => {
+                                key_pend = Some(q.m[1] & 0x7F);
+                                continue;
+                            }
+                            crate::audio::TUNE_PANIC => {
+                                if !c.note_off_all_tuned() {
+                                    midi_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
                         let ch = MIDI_CHANNELS[(q.m[0] & 0x0F) as usize];
                         let (d1, d2) = (q.m[1], q.m[2]);
+                        let slot = |key: u8| ((q.m[0] & 0x0F) as u16) * 128 + key as u16;
                         let ok = match q.m[0] & 0xF0 {
-                            0x90 if d2 > 0 => c.send_midi_at(
-                                MidiEvent::NoteOn {
-                                    channel: ch,
-                                    note: d1,
-                                    velocity: d2,
-                                },
-                                delta,
-                            ),
-                            0x80 | 0x90 => c.send_midi_at(
-                                MidiEvent::NoteOff {
-                                    channel: ch,
-                                    note: d1,
-                                    velocity: d2,
-                                },
-                                delta,
-                            ),
+                            0x90 if d2 > 0 => match key_pend.take() {
+                                // Tuned voice: note-on + its own tuning expression.
+                                Some(key) => c.note_on_tuned_at(
+                                    ch,
+                                    d1,
+                                    d2,
+                                    slot(key),
+                                    0.5 + (tune_pend.take().unwrap_or(0.0) / 240.0) as f64,
+                                    delta,
+                                ),
+                                None => c.send_midi_at(
+                                    MidiEvent::NoteOn {
+                                        channel: ch,
+                                        note: d1,
+                                        velocity: d2,
+                                    },
+                                    delta,
+                                ),
+                            },
+                            0x80 | 0x90 => match key_pend.take() {
+                                Some(key) => c.note_off_tuned_at(slot(key), delta),
+                                // Unmarked off (12-EDO passthrough): a voice
+                                // started tuned under an earlier N releases by
+                                // its physical key (== sounded key at N=12);
+                                // an empty token is ignored by the runner.
+                                None => {
+                                    let t = !self.note_tuning
+                                        || c.note_off_tuned_at(slot(d1), delta);
+                                    c.send_midi_at(
+                                        MidiEvent::NoteOff {
+                                            channel: ch,
+                                            note: d1,
+                                            velocity: d2,
+                                        },
+                                        delta,
+                                    ) && t
+                                }
+                            },
                             0xB0 => c.send_midi_at(
                                 MidiEvent::ControlChange {
                                     channel: ch,
@@ -9987,6 +10153,454 @@ mod tests {
         assert!(
             src.contains(concat!("GUI_HEARTBEAT.fetch_add(1, Ordering::", "Relaxed);")),
             "the pump-loop heartbeat fetch_add must survive (its reader lives)"
+        );
+    }
+}
+
+// ======================================================================
+// v401 (card t_8497ae2e): per-note VST3 tuning (kTuningTypeID) pins.
+// Fixture: scripts/porting/v401_vst3_fixture.c — advertises the Tuning
+// note expression and records every voice's note-on / expression / off.
+// ======================================================================
+#[cfg(test)]
+mod v401_tests {
+    use super::*;
+    use crate::audio::{stage_edo, tune_raw, tune_st, TuneMode, TUNE_KEY, TUNE_PANIC};
+    use std::path::PathBuf;
+
+    fn fixture(dir: &str, stem: &str) -> PathBuf {
+        let name = format!("{stem}.{}", if cfg!(windows) { "dll" } else { "so" });
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(dir)
+            .join(name);
+        assert!(
+            p.is_file(),
+            "fixture missing: {} (scripts/porting/v401_build_fixtures.sh)",
+            p.display()
+        );
+        p
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    struct Vox {
+        id: i32,
+        pitch: i32,
+        off_on: i32,
+        off_tune: i32,
+        tuning: f64,
+        n_expr: i32,
+    }
+    #[derive(Debug, Default)]
+    struct Obs {
+        n_on: i32,
+        n_off: i32,
+        n_expr: i32,
+        n_bend: i32,
+        vox: Vec<Vox>,
+        offs: Vec<(i32, i32)>, // (noteId, pitch)
+    }
+
+    /// Parse the v401 observer block (see the fixture header): envelope
+    /// payload = [i32 program, f64 level] + 4 x i32 + 8 x 32 B + 8 x 16 B.
+    fn parse(save: &[u8]) -> Obs {
+        assert!(save.len() >= 28 + 412, "state too short: {}", save.len());
+        assert_eq!(&save[0..16], b"VST3HOST_STATE\0\0");
+        assert_eq!(
+            u32::from_le_bytes(save[20..24].try_into().unwrap()),
+            412,
+            "payload length"
+        );
+        let i32_at = |o: usize| i32::from_le_bytes(save[o..o + 4].try_into().unwrap());
+        let mut o = 40; // payload start 28 + program(4) + level(8)
+        let (n_on, n_off, n_expr, n_bend) =
+            (i32_at(o), i32_at(o + 4), i32_at(o + 8), i32_at(o + 12));
+        o += 16;
+        let mut vox = Vec::new();
+        for _ in 0..8 {
+            vox.push(Vox {
+                id: i32_at(o),
+                pitch: i32_at(o + 4),
+                off_on: i32_at(o + 8),
+                off_tune: i32_at(o + 12),
+                tuning: f64::from_le_bytes(save[o + 16..o + 24].try_into().unwrap()),
+                n_expr: i32_at(o + 24),
+            });
+            o += 32;
+        }
+        let mut offs = Vec::new();
+        for _ in 0..8 {
+            offs.push((i32_at(o), i32_at(o + 4)));
+            o += 16;
+        }
+        Obs {
+            n_on,
+            n_off,
+            n_expr,
+            n_bend,
+            vox,
+            offs,
+        }
+    }
+
+    impl Obs {
+        /// Events recorded after `base` (counts subtracted, record tables
+        /// shifted past the base's entries).
+        fn since(self, base: &Obs) -> Obs {
+            Obs {
+                n_on: self.n_on - base.n_on,
+                n_off: self.n_off - base.n_off,
+                n_expr: self.n_expr - base.n_expr,
+                n_bend: self.n_bend - base.n_bend,
+                vox: self.vox.into_iter().skip(base.n_on as usize).collect(),
+                offs: self.offs.into_iter().skip(base.n_off as usize).collect(),
+            }
+        }
+    }
+
+    /// Independent derivation of the EDO target (NOT `tune::residual`):
+    /// exact semitone offset of physical key `k` vs the nearest 12-EDO key.
+    fn want(n: f64, root: f64, k: f64) -> (u8, f64) {
+        let semis = (k - root) * 12.0 / n; // semitones above the root key
+        let nearest = semis.round();
+        ((root + nearest) as u8, semis - nearest)
+    }
+
+    struct Tune(u32, u8);
+    impl Tune {
+        fn set(n: u32, root: u8) -> Self {
+            let (bn, br) = crate::tune::get();
+            crate::tune::set(n, root);
+            Tune(bn, br)
+        }
+    }
+    impl Drop for Tune {
+        fn drop(&mut self) {
+            crate::tune::set(self.0, self.1);
+        }
+    }
+
+    fn run(entry: &dyn StageEntry, keys: &[u8], tuned: bool, off_keys: &[u8]) -> Obs {
+        let rt = entry
+            .as_any()
+            .downcast_ref::<RtStageEntry>()
+            .expect("RtStageEntry");
+        let inp = vec![0.0f32; VST_BLOCK];
+        let mut outp = vec![0.0f32; VST_BLOCK];
+        entry.process(&inp, &mut outp); // init block (RPN0 burst etc.)
+        // The open-time capability probe leaves its own 2 voices in the
+        // fixture's recorder — every pin reads DELTAS against this base.
+        let base = parse(&rt.save_state().expect("fixture state"));
+        let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+        let mut res = crate::audio::EdoRes::default();
+        for &k in keys {
+            stage_edo(&mut evq, 16, 3, 0, k, 100, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
+        }
+        entry.process_with_midi(&inp, &mut outp, &evq);
+        entry.process(&inp, &mut outp);
+        if !off_keys.is_empty() {
+            evq.clear();
+            for &k in off_keys {
+                stage_edo(&mut evq, 8, 0, 0, k, 0, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
+            }
+            entry.process_with_midi(&inp, &mut outp, &evq);
+            entry.process(&inp, &mut outp);
+        }
+        let after = parse(&rt.save_state().expect("fixture state"));
+        after.since(&base)
+    }
+
+    /// THE acceptance pin: a 19-EDO chord on a plugin that advertises
+    /// kTuningTypeID gives every note its own voice carrying ITS exact
+    /// residual (cents error per note reported), and the channel wheel is
+    /// never touched. Independent expectation, not `tune::residual`.
+    #[test]
+    fn v401_vst3_chord_at_19edo_gets_per_note_tuning() {
+        let _t = Tune::set(19, 60);
+        let load = open(
+            fixture("v401", "v401-vst3").as_path(),
+            VstKind::V3,
+            48_000,
+            None,
+        )
+        .expect("v401 fixture opens");
+        let e = &load.entry;
+        assert!(
+            e.note_tuning(),
+            "fixture advertises kTuningTypeID -> note_tuning()"
+        );
+        let keys = [61u8, 64, 67];
+        let o = run(e.as_ref(), &keys, true, &[]);
+        assert_eq!(o.n_on, 3, "one voice per chord note");
+        assert_eq!(o.n_expr, 3, "one tuning expression per voice");
+        assert_eq!(o.n_bend, 0, "NO shared channel bend on the per-note path");
+        let mut ids: Vec<i32> = o.vox[..3].iter().map(|v| v.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "distinct note ids");
+        for (k, v) in keys.iter().zip(o.vox.iter()) {
+            let (note, r) = want(19.0, 60.0, *k as f64);
+            assert_eq!(v.pitch, note as i32, "key {k}: nearest 12-EDO key");
+            assert_eq!(v.n_expr, 1, "key {k}: exactly one expression");
+            assert_eq!(
+                v.off_tune, v.off_on,
+                "key {k}: tuning lands at the note-on sample"
+            );
+            let got_st = (v.tuning - 0.5) * 240.0;
+            let cents = (got_st - r) * 100.0;
+            println!(
+                "v401 chord key {k}: note {note} want {r:+.4} st got {got_st:+.4} st -> error {cents:+.4} cents"
+            );
+            assert!(
+                cents.abs() < 0.02,
+                "key {k}: {cents} cents off the exact EDO pitch"
+            );
+        }
+        // The three residuals differ: a shared bend could only carry one.
+        assert!(o.vox[0].tuning != o.vox[1].tuning && o.vox[1].tuning != o.vox[2].tuning);
+    }
+
+    /// Note-off pairs by PHYSICAL key: at 24-EDO keys 60 and 61 sound the
+    /// SAME nearest note (60, residuals 0 and +0.5) — releasing key 61 must
+    /// release ITS voice, not the first one.
+    #[test]
+    fn v401_vst3_note_off_releases_its_own_voice() {
+        let _t = Tune::set(24, 60);
+        let load = open(
+            fixture("v401", "v401-vst3").as_path(),
+            VstKind::V3,
+            48_000,
+            None,
+        )
+        .expect("v401 fixture opens");
+        let o = run(load.entry.as_ref(), &[60, 61], true, &[61]);
+        assert_eq!((o.vox[0].pitch, o.vox[1].pitch), (60, 60), "same sounded key");
+        assert_eq!(o.n_off, 1);
+        assert_eq!(
+            o.offs[0],
+            (o.vox[1].id, 60),
+            "off carries the SECOND voice's id"
+        );
+        assert!((o.vox[1].tuning - (0.5 + 0.5 / 240.0)).abs() < 1e-6);
+    }
+
+    /// Transport stop / seek: every tuned voice gets its note-off.
+    #[test]
+    fn v401_vst3_all_notes_off_releases_tuned_voices() {
+        let _t = Tune::set(19, 60);
+        let load = open(
+            fixture("v401", "v401-vst3").as_path(),
+            VstKind::V3,
+            48_000,
+            None,
+        )
+        .expect("v401 fixture opens");
+        let e = &load.entry;
+        let rt = e.as_any().downcast_ref::<RtStageEntry>().unwrap();
+        let o0 = run(e.as_ref(), &[61, 64, 67], true, &[]);
+        assert_eq!(o0.n_off, 0);
+        let base = parse(&rt.save_state().unwrap());
+        e.all_notes_off();
+        let inp = vec![0.0f32; VST_BLOCK];
+        let mut outp = vec![0.0f32; VST_BLOCK];
+        e.process(&inp, &mut outp);
+        e.process(&inp, &mut outp);
+        let o = parse(&rt.save_state().unwrap()).since(&base);
+        assert_eq!(o.n_off, 3, "panic released every tuned voice");
+        let mut on: Vec<i32> = o0.vox[..3].iter().map(|v| v.id).collect();
+        let mut off: Vec<i32> = o.offs[..3].iter().map(|x| x.0).collect();
+        on.sort_unstable();
+        off.sort_unstable();
+        assert_eq!(on, off, "each off names the id its on minted");
+    }
+
+    /// A plugin WITHOUT the expression (the v66 fixture) keeps today's bend
+    /// path: no markers, one shared bend per injected residual, plain notes.
+    #[test]
+    fn v401_vst3_without_expression_keeps_the_bend_path() {
+        let _t = Tune::set(19, 60);
+        let file = if cfg!(windows) {
+            "v66-vst3.dll"
+        } else {
+            "v66-vst3.so"
+        };
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("v66")
+            .join(file);
+        let load = open(p.as_path(), VstKind::V3, 48_000, None).expect("v66 fixture opens");
+        assert!(
+            !load.entry.note_tuning(),
+            "no INoteExpressionController -> bend path"
+        );
+        let mut evq = Vec::new();
+        let mut res = crate::audio::EdoRes::default();
+        stage_edo(&mut evq, 16, 3, 0, 61, 100, &mut res, load.entry.tune_mode());
+        assert!(
+            evq.iter().all(|(_, m)| m[0] < 0xF0),
+            "bend-path stream carries no private markers: {evq:?}"
+        );
+        assert_eq!(evq.len(), 2, "one bend + one note-on, exactly as v164");
+    }
+
+    /// 12-EDO is byte-identical whether or not the plugin tunes per note.
+    #[test]
+    fn v401_stage_n12_passthrough_with_tuned_flag() {
+        let _t = Tune::set(12, 60);
+        for (kind, ch, d1, d2) in [
+            (3u8, 1u8, 60u8, 99u8),
+            (0, 1, 61, 0),
+            (5, 2, 5, 70),
+            (1, 0, 7, 64),
+        ] {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let mut res = crate::audio::EdoRes::default();
+            stage_edo(&mut a, 7, kind, ch, d1, d2, &mut res, TuneMode::Off);
+            stage_edo(&mut b, 7, kind, ch, d1, d2, &mut res, TuneMode::Vst3);
+            assert_eq!(a, b, "kind {kind}: tuned flag must not change a 12-EDO stream");
+            assert_eq!(a.len(), 1);
+        }
+    }
+
+    /// Staging law (pure): tuned note-on = [mark, key, note-on]; no bend; the
+    /// off names the physical key; marker codec round-trips; markers can never
+    /// be mistaken for channel-voice bytes.
+    #[test]
+    fn v401_stage_tuned_stream_and_marker_codec() {
+        let _t = Tune::set(24, 60);
+        let mut evq = Vec::new();
+        let mut res = crate::audio::EdoRes::default();
+        stage_edo(&mut evq, 10, 3, 1, 61, 99, &mut res, TuneMode::Vst3);
+        assert_eq!(evq.len(), 3, "mark + key + note-on, no bend: {evq:?}");
+        assert_eq!(evq[0].1, [0xF5, (tune_raw(0.5) & 0x7F) as u8, (tune_raw(0.5) >> 7) as u8]);
+        assert_eq!(evq[1].1, [TUNE_KEY, 61, 0]);
+        assert_eq!(evq[2].1, [0x91, 60, 99]);
+        assert_eq!(res[1], 0.0, "wheel residual stays zero on the per-note path");
+        evq.clear();
+        stage_edo(&mut evq, 4, 0, 1, 61, 0, &mut res, TuneMode::Vst3);
+        assert_eq!(
+            evq.iter().map(|x| x.1).collect::<Vec<_>>(),
+            vec![[TUNE_KEY, 61, 0], [0x81, 60, 0]]
+        );
+        for st in [-0.5f32, -0.368, 0.0, 0.001, 0.5, 1.0] {
+            let raw = tune_raw(st);
+            let (lsb, msb) = ((raw & 0x7F) as u8, (raw >> 7) as u8);
+            assert!(lsb < 0x80 && msb < 0x80, "7-bit data bytes");
+            assert!((tune_st(lsb, msb) as f32 - st).abs() < 1.5e-4, "{st}");
+        }
+        // Marker statuses must sit in the system-common range no channel-
+        // voice stream can carry (checked at compile time).
+        const _: () = assert!(TUNE_KEY >= 0xF0 && TUNE_PANIC >= 0xF0);
+    }
+
+    /// Goertzel power (Hann) of `x` at `f` Hz, 48 kHz.
+    fn g_pow(x: &[f32], f: f64) -> f64 {
+        let n = x.len() as f64;
+        let c = 2.0 * (2.0 * std::f64::consts::PI * f / 48_000.0).cos();
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for (i, &v) in x.iter().enumerate() {
+            let h = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n).cos();
+            let s = v as f64 * h + c * s1 - s2;
+            s2 = s1;
+            s1 = s;
+        }
+        s1 * s1 + s2 * s2 - c * s1 * s2
+    }
+
+    /// Spectral peak offset in cents (0.25-cent scan, +-60 c) around `f0`.
+    fn peak_cents(x: &[f32], f0: f64) -> f64 {
+        let (mut best, mut bp) = (0.0f64, -1.0f64);
+        for s in -240..=240 {
+            let c = s as f64 / 4.0;
+            let p = g_pow(x, f0 * 2f64.powf(c / 1200.0));
+            if p > bp {
+                bp = p;
+                best = c;
+            }
+        }
+        best
+    }
+
+    fn render_chord(entry: &dyn StageEntry, keys: &[u8], tuned: bool) -> Vec<f32> {
+        let sil = vec![0.0f32; VST_BLOCK];
+        let mut out = vec![0.0f32; VST_BLOCK];
+        for _ in 0..4 {
+            entry.process(&sil, &mut out);
+        }
+        let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+        let mut res = crate::audio::EdoRes::default();
+        for &k in keys {
+            stage_edo(&mut evq, 8, 3, 0, k, 110, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
+        }
+        let mut all = Vec::new();
+        for b in 0..90 {
+            let ev: &[(usize, [u8; 3])] = if b == 0 { &evq } else { &[] };
+            entry.process_with_midi(&sil, &mut out, ev);
+            all.extend_from_slice(&out);
+        }
+        all[(0.5 * 48_000.0) as usize..].to_vec()
+    }
+
+    /// AUDIO acceptance (the user's complaint, end to end): a 19-EDO chord
+    /// through the real host + a plugin that honours kTuningTypeID sounds
+    /// EVERY note on its exact EDO pitch, measured spectrally per note.
+    /// The same chord on the legacy shared-bend path (tuned=false) is the
+    /// negative control: at least one note lands > 20 cents off.
+    #[test]
+    fn v401_vst3_chord_audio_is_in_tune_per_note_and_bend_path_is_not() {
+        let _t = Tune::set(19, 60);
+        let load = open(
+            fixture("v401", "v401-vst3").as_path(),
+            VstKind::V3,
+            48_000,
+            None,
+        )
+        .expect("v401 fixture opens");
+        let e = &load.entry;
+        let keys = [61u8, 64, 67];
+        let hz = |k: u8| 440.0 * 2f64.powf((k as f64 - 60.0) * 12.0 / 19.0 / 12.0 - 9.0 / 12.0);
+        let x = render_chord(e.as_ref(), &keys, true);
+        for &k in &keys {
+            let c = peak_cents(&x, hz(k));
+            println!("v401 audio per-note key {k}: {:.3} Hz error {c:+.2} cents", hz(k));
+            assert!(c.abs() <= 1.0, "key {k}: {c} cents off with per-note tuning");
+        }
+        // Negative control: the SAME fixture stream via the channel-bend
+        // path (the fixture has no wheel handling, so any note whose
+        // residual is non-zero reads off by that residual).
+        let e2 = open(
+            fixture("v401", "v401-vst3").as_path(),
+            VstKind::V3,
+            48_000,
+            None,
+        )
+        .expect("reopen");
+        let y = render_chord(e2.entry.as_ref(), &keys, false);
+        let worst = keys
+            .iter()
+            .map(|&k| peak_cents(&y, hz(k)).abs())
+            .fold(0.0f64, f64::max);
+        assert!(worst > 20.0, "control must be audibly out of tune (worst {worst})");
+    }
+
+    /// A plugin that ADVERTISES kTuningTypeID but ignores it (the deaf
+    /// fixture; OneTrick CHONK behaves exactly so on the dev host) must NOT
+    /// take the per-note path — it would strand every non-12 note on its
+    /// nearest 12-EDO key.
+    #[test]
+    fn v401_vst3_advertised_but_deaf_tuning_keeps_the_bend_path() {
+        let load = open(
+            fixture("v401", "v401-deaf-vst3").as_path(),
+            VstKind::V3,
+            48_000,
+            None,
+        )
+        .expect("deaf fixture opens");
+        assert!(
+            !load.entry.note_tuning(),
+            "advertises but never honours -> behavioural probe must say no"
         );
     }
 }
