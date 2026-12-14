@@ -535,9 +535,6 @@ struct RecSrc {
     /// v42 "p": preview — bounce the track's PLAYBACK (its bus, post-FX)
     /// to an audio asset while the transport runs.
     preview: bool,
-    /// v42 "l": loop record — every pass of the timeline loop commits as
-    /// its own take, stacked as child clips, so the loop adds up live.
-    loop_rec: bool,
     midi: bool,
     auto: bool,
 }
@@ -2093,8 +2090,8 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         .button("REC group (selection)")
         .on_hover_text(format!(
             "join the {} selected track(s) to the record group so they arm \
-             and stop TOGETHER from the top-bar 'REC GROUP' button (loop \
-             'l' is shared); leave with 'Leave group' below",
+             and stop TOGETHER from the top-bar 'REC GROUP' button; leave \
+             with 'Leave group' below",
             n_sel
         ))
         .clicked()
@@ -2936,8 +2933,8 @@ pub struct App {
     /// Which area-handle is being dragged on the ruler (0 = start, 1 = end).
     drag_loop_handle: Option<u8>,
     /// v411: the ONE global loop-record toggle (top bar). While on, every
-    /// REC start that records audio feeds `set_rec_loop(i, true)` — the
-    /// per-track `loop_rec` chip stays an additional per-track opt-in.
+    /// REC start that records audio feeds `set_rec_loop(i, true)`. v423: the
+    /// per-track "l" chip is RETIRED — this is the only loop-record switch.
     loop_rec_all: bool,
     metro_on: bool,
     metro_bpm: String,
@@ -3408,9 +3405,8 @@ pub struct App {
     live_takes: Vec<Option<LiveTake>>,
     /// v52 R4: tracks joined to the RECORD GROUP, in JOIN ORDER (front =
     /// oldest). The top-bar "REC GROUP" master arms/stops every member at
-    /// once; the loop ("l") selector is LINKED across members (a joining
-    /// track inherits the oldest member's value, a toggle mirrors to all),
-    /// every other selector stays per-track.
+    /// once; every source selector stays per-track (v423: the "l" chip
+    /// and its group link are retired — loop record is the top-bar toggle).
     rec_group: Vec<usize>,
     /// v29 R7: per-project MIDI-to-value bindings (automation manager
     /// side rack). Session copy lives in config; the project file wins.
@@ -4390,7 +4386,6 @@ impl App {
                     RecSrc {
                         audio: a[0],
                         preview: cfg.rec_prev.get(t).copied().unwrap_or(false),
-                        loop_rec: cfg.rec_loop.get(t).copied().unwrap_or(false),
                         midi: a[1],
                         auto: a[2],
                     }
@@ -8905,9 +8900,6 @@ impl App {
             if t >= self.n_tracks || self.rec_group.contains(&t) {
                 continue;
             }
-            if let Some(old) = self.rec_group.first().copied() {
-                self.rec_src[t].loop_rec = self.rec_src[old].loop_rec;
-            }
             self.rec_group.push(t);
             joined.push(t + 1);
         }
@@ -9988,7 +9980,6 @@ impl App {
                 .map(|s| [s.audio, s.midi, s.auto])
                 .collect(),
             rec_prev: self.rec_src.iter().map(|s| s.preview).collect(),
-            rec_loop: self.rec_src.iter().map(|s| s.loop_rec).collect(),
             value_binds: self.value_binds.clone(),
             drum: Some(self.drum.to_save()),
             drum_kits: self.kits_for_save(),
@@ -10194,15 +10185,14 @@ impl App {
             "rack_group_by_dir" => self.rack_group_by_dir = cfg.rack_group_by_dir,
             // One table, three persisted columns — any of them rebuilds all
             // three exactly like App::new.
-            "rec_src" | "rec_prev" | "rec_loop" => {
+            "rec_src" | "rec_prev" => {
                 self.rec_src = (0..MAX_LOOPS)
                     .map(|t| {
                         let a = cfg.rec_src.get(t).copied().unwrap_or([true, false, false]);
                         RecSrc {
                             audio: a[0],
                             preview: cfg.rec_prev.get(t).copied().unwrap_or(false),
-                            loop_rec: cfg.rec_loop.get(t).copied().unwrap_or(false),
-                            midi: a[1],
+                                midi: a[1],
                             auto: a[2],
                         }
                     })
@@ -24383,9 +24373,9 @@ impl App {
             Some(s) => *s,
             None => return,
         };
-        if !src.audio && !src.preview && !src.loop_rec && !src.midi && !src.auto {
+        if !src.audio && !src.preview && !src.midi && !src.auto {
             self.status = format!(
-                "track {}: tick a source (aud / prev / loop / mid / auto) first",
+                "track {}: tick a source (aud / prev / mid / auto) first",
                 i + 1
             );
             return;
@@ -24402,9 +24392,9 @@ impl App {
         if src.preview && src.audio {
             self.status = format!("track {}: 'a' wins over 'p' — untick 'a' to preview", i + 1);
         }
-        // v411: the global top-bar toggle OR-s into the per-track tick, but only
+        // v411/v423: the global top-bar toggle is the ONLY loop switch, and only
         // for tracks that record audio (a MIDI/auto-only arm stays untouched).
-        let want_loop = src.loop_rec || (self.loop_rec_all && src.audio);
+        let want_loop = self.loop_rec_all && src.audio;
         if src.preview && !src.audio && !want_loop {
             self.backend.engine.set_rec_preview(i, true);
             self.toggle_record(i);
@@ -37237,7 +37227,7 @@ const MIX_STRIP_GAP_MIN: f32 = 4.0;
 const MIX_STRIP_GAP_MAX: f32 = 10.0;
 /// v218: horizontal cell gap INSIDE a strip row (tighter than the
 /// vertical row gap; the probe budget is the law: header =
-/// name+REC+5 sources+mute+solo, tail = synth+Route+SC+badges+lane+-
+/// name+REC+4 sources+mute+solo, tail = synth+Route+SC+badges+lane+-
 /// readout — both rows' worst case must fit MIX_STRIP_CONTENT_W,
 /// pinned by v218_strip_natural_width_296).
 const MIX_STRIP_COL_GAP: f32 = 3.0;
@@ -39231,8 +39221,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // hover texts are UNCHANGED. Mutability flows through a flag
         // table because the loop owns the glyph/hover pairs.
         let mut src = app.rec_src[t];
-        let was_loop = src.loop_rec;
-        let mut sf = [src.audio, src.preview, src.loop_rec, src.midi, src.auto];
+        let mut sf = [src.audio, src.preview, src.midi, src.auto];
         let mut src_chg = false;
         for (k, &(g, hov)) in [
             (
@@ -39248,14 +39237,6 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                  audio asset — start the transport, play the MIDI through, \
                  press STOP: the take lands as 'preview-…' + a clip. \
                  Follows the transport; mutually exclusive with 'a'.",
-            ),
-            (
-                "l",
-                "LOOP record: keep recording across every pass of the \
-                 timeline loop — each pass commits as its own asset + clip \
-                 stacked on child lanes, so passes ADD UP by playback. \
-                 Stop (button or transport) ends the loop. Needs the LOOP \
-                 button on; records the raw input like 'a'.",
             ),
             (
                 "m",
@@ -39285,37 +39266,19 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if src_chg {
             src.audio = sf[0];
             src.preview = sf[1];
-            src.loop_rec = sf[2];
-            src.midi = sf[3];
-            src.auto = sf[4];
+            src.midi = sf[2];
+            src.auto = sf[3];
             app.rec_src[t] = src;
-            // v52 R4: loop ("l") is the LINKED selector — while several
-            // tracks are grouped, toggling it on one member sets it on all.
-            let mut linked = 0usize;
-            if src.loop_rec != was_loop
-                && app.rec_group.len() > 1
-                && app.rec_group.contains(&t)
-            {
-                linked = app.rec_group.len() - 1;
-                for &j in app.rec_group.iter() {
-                    if j != t {
-                        app.rec_src[j].loop_rec = src.loop_rec;
-                    }
-                }
-            }
             app.save_config();
             // v174 (TS-020): the tick set IS a state change — echo the
             // resulting sources (v72 contract: name what changed AND to
-            // what), including the group-loop linkage when it fired.
+            // what). v423: the "l" chip + its group linkage are retired.
             let mut names: Vec<&str> = Vec::new();
             if src.audio {
                 names.push("audio");
             }
             if src.preview {
                 names.push("preview");
-            }
-            if src.loop_rec {
-                names.push("loop");
             }
             if src.midi {
                 names.push("midi");
@@ -39324,17 +39287,12 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 names.push("automation");
             }
             app.status = format!(
-                "track {}: REC sources -> {}{}",
+                "track {}: REC sources -> {}",
                 t + 1,
                 if names.is_empty() {
                     "none".to_string()
                 } else {
                     names.join("+")
-                },
-                if linked > 0 {
-                    format!(" \u{b7} loop linked to {} grouped track(s)", linked)
-                } else {
-                    String::new()
                 }
             );
         }
@@ -64466,7 +64424,6 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         app.rec_src[0] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: true,
             midi: true,
             auto: true,
@@ -64701,7 +64658,6 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: false,
             preview: true,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -64715,7 +64671,6 @@ mod tests {
         app.rec_src[1] = RecSrc {
             audio: true,
             preview: true,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -64729,22 +64684,24 @@ mod tests {
 
     /// v42 "l": ticking loop arms the engine loop flag and, without the
     /// timeline loop on, says so; clearing mirrors the mixer's STOP.
+    /// v423 retarget: the arming source is the ONE global toggle (the
+    /// per-track "l" tick is retired).
     #[test]
     fn v42_loop_source_arms_loop_take() {
         let mut app = headless_app("v42lpsrc");
         app.sample_rate = 48_000;
         app.backend.engine.set_loop_tl(false);
+        app.loop_rec_all = true;
         app.rec_src[0] = RecSrc {
-            audio: false,
+            audio: true,
             preview: false,
-            loop_rec: true,
             midi: false,
             auto: false,
         };
         app.toggle_record_all(0);
         assert!(
             app.backend.engine.rec_loop_armed(0),
-            "loop tick must arm the engine loop flag"
+            "global loop toggle must arm the engine loop flag"
         );
         assert!(
             app.status.contains("LOOP button"),
@@ -64772,7 +64729,6 @@ mod tests {
         let src = |audio: bool, midi: bool| RecSrc {
             audio,
             preview: false,
-            loop_rec: false,
             midi,
             auto: false,
         };
@@ -64801,10 +64757,6 @@ mod tests {
             !app.backend.engine.rec_loop_armed(2),
             "MIDI-only arm stays out of loop mode"
         );
-        assert!(
-            !app.rec_src[0].loop_rec && !app.rec_src[1].loop_rec,
-            "per-track ticks are not rewritten by the global toggle"
-        );
         // (null engine never reaches TR_REC, so clear the flags directly.)
         app.backend.engine.set_rec_loop(0, false);
         app.backend.engine.set_rec_loop(1, false);
@@ -64819,6 +64771,74 @@ mod tests {
         );
     }
 
+    /// v423 (card t_3e7112b4): the per-track loop-record "l" chip is RETIRED
+    /// (loop record = the ONE top-bar toggle, v411). (a) the strip's source
+    /// row paints a/p/m/x and NO "l"; the four remaining chips tile at the
+    /// equal MIX_STRIP_SRC_W + MIX_STRIP_COL_GAP pitch (no reflow, no hole
+    /// where the chip was); (b) an OLD config carrying `rec_loop` with any
+    /// track on loads with the global toggle on, an all-false/absent one
+    /// does not, and the retired key is no longer written back; (c) source
+    /// scan: nothing in the tree still models a per-track loop tick (needle
+    /// concat-split so this pin never matches itself).
+    #[test]
+    fn v423_per_track_loop_chip_retired() {
+        // (a) strip row.
+        let (mut app, ctx) = v218_strip_view("v423strip", 340.0);
+        let got = v218_strip_texts(&mut app, &ctx);
+        assert!(
+            !got.iter().any(|(t, _)| t.as_str() == "l"),
+            "the per-track loop chip must not paint: {:?}",
+            got.iter().map(|(t, _)| t).collect::<Vec<_>>()
+        );
+        let cx = |name: &str| -> f32 {
+            got.iter()
+                .find(|(t, _)| t.as_str() == name)
+                .unwrap_or_else(|| panic!("{name:?} chip missing (positive control)"))
+                .1
+                .center()
+                .x
+        };
+        let xs = [cx("a"), cx("p"), cx("m"), cx("x")];
+        // Buttons grow to their glyph (a/p/m/x differ by a pixel or two), so
+        // the law is "evenly stepped, no hole": every step is within the
+        // single-chip band [SRC_W, SRC_W + gap + 8] — a vacated "l" slot
+        // would show as a double-width step.
+        for w in xs.windows(2) {
+            let step = w[1] - w[0];
+            assert!(
+                step >= MIX_STRIP_SRC_W && step <= MIX_STRIP_SRC_W + MIX_STRIP_COL_GAP + 8.0,
+                "remaining chips step evenly (no hole), got {xs:?}"
+            );
+        }
+        // (b) migration.
+        let mut cfg = Config::default();
+        assert!(cfg.migrate_legacy_rec_loop(r#"{"rec_loop":[false,true,false]}"#));
+        assert!(cfg.rec_loop_all, "any legacy track on => global toggle on");
+        let mut cfg = Config::default();
+        assert!(!cfg.migrate_legacy_rec_loop(r#"{"rec_loop":[false,false]}"#));
+        assert!(!cfg.migrate_legacy_rec_loop("{}"));
+        assert!(!cfg.rec_loop_all, "all-false / absent leaves it off");
+        // Through the App: the migrated toggle is what the top-bar button shows.
+        let mut mig = Config::default();
+        mig.migrate_legacy_rec_loop(r#"{"rec_loop":[true]}"#);
+        let json = serde_json::to_string(&mig).unwrap();
+        assert!(
+            !json.contains("\"rec_loop\":"),
+            "the retired per-track key is not written back"
+        );
+        assert!(json.contains("\"rec_loop_all\":true"), "{json}");
+        // (c) source scan.
+        let ui_src = include_str!("ui.rs");
+        let needle = concat!(".loop", "_rec");
+        let active = ui_src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains(needle) && !l.contains(concat!("self.loop", "_rec_all")))
+            .filter(|l| !l.contains(concat!("app.loop", "_rec_all")))
+            .count();
+        assert_eq!(active, 0, "no per-track loop tick may remain in the tree");
+    }
+
     /// v169 AC1: pressing the track REC button starts the transport right
     /// away from the current position — no separate Play. Both classic
     /// guards keep their veto, a MIDI-only arm shares the same seam, and
@@ -64830,7 +64850,6 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: true,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -64847,7 +64866,6 @@ mod tests {
         app.rec_src[1] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
@@ -64881,7 +64899,6 @@ mod tests {
         app.rec_src[2] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -65467,7 +65484,6 @@ mod tests {
         let mut app = headless_app("v29recnone");
         app.rec_src[0] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: false,
             midi: false,
             auto: false,
@@ -65492,7 +65508,6 @@ mod tests {
         app.selected = 1;
         app.rec_src[1] = RecSrc {
             preview: false,
-            loop_rec: false,
             audio: false,
             midi: true,
             auto: false,
@@ -71457,14 +71472,12 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
         app.rec_src[1] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -71504,9 +71517,10 @@ mod tests {
         );
     }
 
-    /// The loop ("l") selector is LINKED across members: joining inherits
-    /// the oldest member's value, and a toggle on any member mirrors to
-    /// all — while tracks OUTSIDE the group stay independent.
+    /// v423 (retargets the v52 R4 link pin): the per-track loop ("l") chip
+    /// and its group link are RETIRED — no "l" galley paints on any strip,
+    /// joining the group copies nothing loop-related, and the remaining
+    /// source chips (a/p/m/x) stay per-track (audio is NOT a linked selector).
     #[test]
     fn v52_rec_loop_link_inherit() {
         let mut app = headless_app("v52reclink");
@@ -71517,9 +71531,6 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        app.rec_src[0].loop_rec = true;
-        // v171 retarget: join via selection + head menu (the strip "G"
-        // checkbox is retired) — the inherit contract below is unchanged.
         let p = v94_strip_head(&mut app, &ctx, 2);
         v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
         let p = v94_strip_head(&mut app, &ctx, 2);
@@ -71528,28 +71539,10 @@ mod tests {
             .expect("join entry in the shared head menu");
         click_pt(&mut app, &ctx, item.center());
         frame(&mut app, &ctx, vec![]);
+        assert!(!app.rec_group.is_empty(), "the join went through");
         assert!(
-            app.rec_src[1].loop_rec,
-            "joining inherits the oldest member's loop value"
-        );
-        assert!(
-            !app.rec_src[2].loop_rec,
-            "a track outside the group never follows"
-        );
-        // Untick loop on the SECOND member -> mirrors to the first.
-        let ls = galley_centers(&mut app, &ctx, "l", true);
-        assert!(ls.len() >= 3, "one loop checkbox per strip");
-        click_pt(&mut app, &ctx, ls[1]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(!app.rec_src[1].loop_rec, "unticked on the member itself");
-        assert!(!app.rec_src[0].loop_rec, "mirrored to every member");
-        // Re-tick from the OTHER member -> mirrors again.
-        let ls = galley_centers(&mut app, &ctx, "l", true);
-        click_pt(&mut app, &ctx, ls[0]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.rec_src[0].loop_rec && app.rec_src[1].loop_rec,
-            "loop re-ticked from one member mirrors to all"
+            galley_centers(&mut app, &ctx, "l", true).is_empty(),
+            "the per-track loop chip is retired"
         );
         // An independent selector (audio 'a') must NOT mirror: default mix
         // is audio-ON, so unticking it on one member leaves the other ON.
@@ -84760,8 +84753,8 @@ mod tests {
     }
 
     /// AC5: the shared head menu joins ALL selected tracks to the RECORD
-    /// GROUP through the ONE seam — ascending order, the v52 R4 loop ("l")
-    /// inherit contract, already-members skipped — and echoes the joiners.
+    /// GROUP through the ONE seam — ascending order (v423: the v52 R4 loop
+    /// inherit is retired with the "l" chip), already-members skipped — and echoes the joiners.
     #[test]
     fn v94_rec_group_join_from_selection() {
         let mut app = headless_app("v94recgrp");
@@ -84771,9 +84764,8 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        // Pre-joined front member carries loop "l"; joiners must inherit it.
+        // Pre-joined front member.
         app.rec_group.push(0);
-        app.rec_src[0].loop_rec = true;
         // Select tracks 1, 3, 5 on the real strips.
         let p = v94_strip_head(&mut app, &ctx, 1);
         click_pt(&mut app, &ctx, p);
@@ -84793,10 +84785,6 @@ mod tests {
             app.rec_group,
             vec![0, 2, 4],
             "selected tracks joined in ascending order (track 1 already a member — skipped)"
-        );
-        assert!(
-            app.rec_src[2].loop_rec && app.rec_src[4].loop_rec,
-            "joiners inherit the front member's loop selector (v52 R4)"
         );
         assert!(
             app.status.contains("tracks 3, 5 join"),
@@ -84819,7 +84807,7 @@ mod tests {
     }
 
     /// v171 AC1: the strip "G" checkbox is GONE — no exact "G" galley
-    /// paints anywhere. Positive controls (the 'a'/'l' source checkboxes
+    /// paints anywhere. Positive controls (the 'a'/'p' source checkboxes
     /// of the SAME strip rows) prove the strips still render, so the
     /// absence is not a blank-canvas false green.
     #[test]
@@ -84838,8 +84826,8 @@ mod tests {
             "strips still render (audio ticks)"
         );
         assert!(
-            galley_centers(&mut app, &ctx, "l", true).len() >= 3,
-            "strips still render (loop ticks)"
+            galley_centers(&mut app, &ctx, "p", true).len() >= 3,
+            "strips still render (preview ticks; v423 retired the loop ticks)"
         );
     }
 
@@ -98275,7 +98263,6 @@ mod tests {
             app.rec_src[0] = RecSrc {
                 audio: true,
                 preview: false,
-                loop_rec: false,
                 midi: false,
                 auto: false,
             };
@@ -98332,14 +98319,12 @@ mod tests {
         app.rec_src[0] = RecSrc {
             audio: true,
             preview: false,
-            loop_rec: false,
             midi: false,
             auto: false,
         };
         app.rec_src[2] = RecSrc {
             audio: false,
             preview: false,
-            loop_rec: false,
             midi: true,
             auto: false,
         };
@@ -102035,7 +102020,7 @@ mod tests {
     fn v218_strip_natural_width_296() {
         let (mut app, ctx) = v218_strip_view("v218w", 340.0);
         let need = [
-            "Track 1", "REC", "a", "p", "l", "m", "x", "on", "solo",
+            "Track 1", "REC", "a", "p", "m", "x", "on", "solo",
             "vol ", "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
         ];
         let got = v218_strip_texts(&mut app, &ctx);
@@ -102219,7 +102204,7 @@ mod tests {
         let floor = v327_band_texts(&mut app, &ctx, band);
         let map: std::collections::BTreeMap<String, egui::Rect> = floor.into_iter().collect();
         for needle in [
-            "Track 1", "REC", "a", "p", "l", "m", "x", "on", "solo", "vol ",
+            "Track 1", "REC", "a", "p", "m", "x", "on", "solo", "vol ",
             "gain", "pan ", "FX", "Route", "SC", "+", "0c/1L",
         ] {
             assert!(
