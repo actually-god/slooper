@@ -69,6 +69,21 @@ impl SyncInfoV1 {
             pos_beats: 0.0,
         }
     }
+    /// v420: the tempo-map push — `pos_beats` is the map's CONTINUOUS
+    /// quarter position (`CompiledMap::samples_to_q`), `bpm` the playing
+    /// section's tempo and `beats_per_bar` its bar length in quarters.
+    pub fn block_at(
+        pos_samples: i64,
+        playing: bool,
+        bpm: f64,
+        beats_per_bar: f64,
+        sample_rate: f64,
+        pos_beats: f64,
+    ) -> Self {
+        let mut s = Self::block(pos_samples, playing, bpm, beats_per_bar, sample_rate);
+        s.pos_beats = if pos_samples >= 0 { pos_beats.max(0.0) } else { 0.0 };
+        s
+    }
     /// One block push. `pos_samples` is the block/pass start on the
     /// timeline; beats derive from it exactly as documented in the ABI.
     pub fn block(
