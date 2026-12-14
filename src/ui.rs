@@ -9777,8 +9777,15 @@ impl App {
         if let Some(i) = SUBDIVISIONS.iter().position(|(c, _)| *c == s0.sub) {
             self.metro_sub = i;
         }
+        let n = map.len();
         self.tempo = map;
         self.send_metro();
+        // Echo law (v173): a map edit names its outcome on the status strip.
+        self.status = if n == 1 {
+            "tempo map: one section".into()
+        } else {
+            format!("tempo map: {n} sections")
+        };
     }
 
     /// v422: publish the compiled map (None for one section) to the engine.
@@ -119528,7 +119535,7 @@ mod tests {
         assert!(other.backend.engine.tempo_map().is_some(), "load republishes");
         // Boxes edit section 0 only.
         app.metro_bpm = "100".into();
-        app.commit_grid_tempo();
+        App::commit_grid_tempo(&mut app);
         let now = app.tempo_now();
         assert_eq!(now.sections()[0].bpm, 100);
         assert_eq!(now.sections()[1].bpm, 90, "later sections untouched by the boxes");
