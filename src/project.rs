@@ -86,6 +86,10 @@ pub struct ProjClip {
     /// then the kind default). The palette lives with the painters.
     #[serde(default)]
     pub color: Option<u8>,
+    /// v422: tempo-section behavior (absent = `Time`; `Time` is never
+    /// written, so legacy files re-save byte-identical).
+    #[serde(default, skip_serializing_if = "crate::tempo::Follow::is_time")]
+    pub follow: crate::tempo::Follow,
 }
 
 fn unity_gain() -> f32 {
@@ -169,7 +173,14 @@ pub struct ProjMetro {
 /// v407: the persisted tempo map (`Project.tempo`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjTempo {
+    /// Saved sections; EMPTY = "one section from `metro`" (the object is
+    /// then present only to carry `follow_default`).
+    #[serde(default)]
     pub sections: Vec<crate::tempo::TempoSection>,
+    /// v422: the project default tempo-follow mode new clips inherit (the
+    /// visible toggle). Absent = `Time`, never written when `Time`.
+    #[serde(default, skip_serializing_if = "crate::tempo::Follow::is_time")]
+    pub follow_default: crate::tempo::Follow,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -303,18 +314,55 @@ impl Project {
             num: s0.num,
             sub: s0.sub,
         };
-        self.tempo = (map.len() > 1).then(|| ProjTempo {
-            sections: map.sections().to_vec(),
-        });
+        let follow_default = self.follow_default();
+        self.tempo = Self::pack_tempo(
+            if map.len() > 1 { map.sections().to_vec() } else { Vec::new() },
+            follow_default,
+        );
         self.version = self.file_version();
     }
 
+    /// v422: `tempo` is present iff it carries something — a multi-section
+    /// map or a non-default follow mode — so legacy-shaped projects stay
+    /// byte-identical.
+    pub(crate) fn pack_tempo(
+        sections: Vec<crate::tempo::TempoSection>,
+        follow_default: crate::tempo::Follow,
+    ) -> Option<ProjTempo> {
+        (sections.len() > 1 || !follow_default.is_time()).then_some(ProjTempo {
+            sections,
+            follow_default,
+        })
+    }
+
+    /// v422: the project default tempo-follow mode (`Time` when the file
+    /// carries none — every pre-v422 project).
+    pub fn follow_default(&self) -> crate::tempo::Follow {
+        self.tempo.as_ref().map(|t| t.follow_default).unwrap_or_default()
+    }
+
+    /// v422: set the project default tempo-follow mode, keeping the sections.
+    pub fn set_follow_default(&mut self, f: crate::tempo::Follow) {
+        let secs = self.tempo.take().map(|t| t.sections).unwrap_or_default();
+        self.tempo = Self::pack_tempo(secs, f);
+    }
+
     /// v407: the version a save must stamp — 4 iff the map has more than one
-    /// section, else the unchanged [`BASE_VERSION`].
+    /// section (or, v422, any non-default follow mode), else the unchanged [`BASE_VERSION`].
     pub fn file_version(&self) -> u32 {
-        match &self.tempo {
-            Some(t) if t.sections.len() > 1 => VERSION,
-            _ => BASE_VERSION,
+        // v422: a non-default follow mode (project default or any clip) is
+        // new state an older build would silently drop on re-save, so it
+        // stamps 4 too; an all-`Time` single-section project stays 3.
+        let multi = matches!(&self.tempo, Some(t) if t.sections.len() > 1);
+        let follows = !self.follow_default().is_time()
+            || self
+                .tracks
+                .iter()
+                .any(|t| t.lanes.iter().flatten().any(|c| !c.follow.is_time()));
+        if multi || follows {
+            VERSION
+        } else {
+            BASE_VERSION
         }
     }
 
@@ -499,6 +547,7 @@ mod tests {
                         fade_in: 0,
                         fade_out: 0,
                         color: None,
+                        follow: crate::tempo::Follow::Time,
                     }],
                     vec![],
                 ],
@@ -757,6 +806,7 @@ mod tests {
             fade_in: 0,
             fade_out: 0,
             color: Some(7),
+            follow: crate::tempo::Follow::Time,
         };
         let pr = Project {
             format: FORMAT.into(),
@@ -1192,5 +1242,135 @@ mod tests {
             }
             other => panic!("expected a scripted master row, got {other:?}"),
         }
+    }
+
+    /// v422 (card t_fca05c83, docs/TEMPO-MAP-DESIGN.md D7): the default is
+    /// `Time` everywhere (= today's behavior), and a project with no
+    /// non-default state writes NO follow key and stays version 3.
+    #[test]
+    fn v422_follow_default_is_time_and_writes_nothing() {
+        use crate::tempo::Follow;
+        assert_eq!(Follow::default(), Follow::Time);
+        assert_eq!(crate::arrange::Clip::new(0, 0).follow, Follow::Time);
+        let pr = sample();
+        assert_eq!(pr.follow_default(), Follow::Time);
+        let txt = serde_json::to_string_pretty(&pr).unwrap();
+        assert!(!txt.contains("follow"), "all-Time project writes no follow key");
+        assert_eq!(pr.file_version(), BASE_VERSION);
+    }
+
+    /// v422: a pre-v422 file (no `follow` anywhere, version 3) loads with
+    /// every clip `Time` and the project default `Time`, and re-saves
+    /// byte-identical.
+    #[test]
+    fn v422_legacy_project_loads_with_time_defaults() {
+        use crate::tempo::Follow;
+        let dir = std::env::temp_dir().join(format!("v422-legacy-{}", std::process::id()));
+        let pth = project_path(&dir, "legacy");
+        let mut pr = sample();
+        pr.tracks[0].lanes = vec![vec![ProjClip {
+            asset: 0,
+            pos: 10,
+            cut: 0,
+            pre_pad: 0,
+            play_len: None,
+            gain: 1.0,
+            fade_in: 0,
+            fade_out: 0,
+            color: None,
+            follow: Follow::Time,
+        }]];
+        save(&pth, &pr).unwrap();
+        let before = std::fs::read_to_string(&pth).unwrap();
+        assert!(!before.contains("follow") && before.contains("\"version\": 3"));
+        let back = load(&pth).unwrap();
+        assert_eq!(back.follow_default(), Follow::Time);
+        assert_eq!(back.tracks[0].lanes[0][0].follow, Follow::Time);
+        save(&pth, &back).unwrap();
+        assert_eq!(std::fs::read_to_string(&pth).unwrap(), before, "byte-identical re-save");
+        // A hand-written legacy clip object without the key parses to Time.
+        let pc: ProjClip = serde_json::from_str(r#"{"asset":1,"pos":5}"#).unwrap();
+        assert_eq!(pc.follow, Follow::Time);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v422: Rhythm survives a save/load for BOTH the project default and a
+    /// single clip, independently of the section count; the stamped version
+    /// becomes 4 (an older build refuses instead of dropping the mode), the
+    /// sections of a multi-section map are untouched, and flipping back to
+    /// `Time` returns to the byte-identical v3 shape.
+    #[test]
+    fn v422_follow_roundtrip_default_and_clip_stamps_v4() {
+        use crate::tempo::{Follow, TempoMap, TempoSection};
+        let dir = std::env::temp_dir().join(format!("v422-rt-{}", std::process::id()));
+        let pth = project_path(&dir, "rt");
+        let clip = |f| ProjClip {
+            asset: 0,
+            pos: 10,
+            cut: 0,
+            pre_pad: 0,
+            play_len: None,
+            gain: 1.0,
+            fade_in: 0,
+            fade_out: 0,
+            color: None,
+            follow: f,
+        };
+        // (a) project default only, single section.
+        let mut pr = sample();
+        let v3 = serde_json::to_string_pretty(&pr).unwrap();
+        pr.set_follow_default(Follow::Rhythm);
+        assert_eq!(pr.file_version(), VERSION);
+        pr.version = pr.file_version();
+        save(&pth, &pr).unwrap();
+        let back = load(&pth).unwrap();
+        assert_eq!(back.follow_default(), Follow::Rhythm);
+        assert_eq!(back.version, VERSION);
+        assert_eq!(back.tempo_map().len(), 1, "no sections invented");
+        assert_eq!(back.tempo_map().sections()[0].bpm, 96, "section 0 still from metro");
+        // (b) back to Time: the exact legacy bytes.
+        let mut pr_b = back.clone();
+        pr_b.set_follow_default(Follow::Time);
+        pr_b.version = pr_b.file_version();
+        assert!(pr_b.tempo.is_none());
+        assert_eq!(serde_json::to_string_pretty(&pr_b).unwrap(), v3);
+        // (c) one Rhythm clip, default Time.
+        let mut pc = sample();
+        pc.tracks[0].lanes = vec![vec![clip(Follow::Time), clip(Follow::Rhythm)]];
+        assert_eq!(pc.file_version(), VERSION);
+        pc.version = pc.file_version();
+        save(&pth, &pc).unwrap();
+        let back = load(&pth).unwrap();
+        assert_eq!(back.tracks[0].lanes[0][0].follow, Follow::Time);
+        assert_eq!(back.tracks[0].lanes[0][1].follow, Follow::Rhythm);
+        assert_eq!(back.follow_default(), Follow::Time);
+        // (d) multi-section map + Rhythm default keep each other intact.
+        let mut pm = sample();
+        let mut m = TempoMap::single(96, 6, 3);
+        m.insert(8).unwrap();
+        pm.set_tempo_map(&m);
+        pm.set_follow_default(Follow::Rhythm);
+        save(&pth, &pm).unwrap();
+        let back = load(&pth).unwrap();
+        assert_eq!(back.follow_default(), Follow::Rhythm);
+        assert_eq!(back.tempo_map(), m);
+        // set_tempo_map back to one section keeps the follow default.
+        let mut p1 = back.clone();
+        let s0 = TempoSection { start_bar: 0, bpm: 90, num: 4, den: 4, sub: 1 };
+        p1.set_tempo_map(&TempoMap::from_sections(vec![s0], s0));
+        assert_eq!(p1.follow_default(), Follow::Rhythm);
+        assert_eq!(p1.version, VERSION);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v422: wire names are lowercase ("time"/"rhythm"), and a `tempo`
+    /// object carrying only `follow_default` (no sections) parses.
+    #[test]
+    fn v422_follow_wire_names() {
+        use crate::tempo::Follow;
+        assert_eq!(serde_json::to_string(&Follow::Rhythm).unwrap(), "\"rhythm\"");
+        assert_eq!(serde_json::from_str::<Follow>("\"time\"").unwrap(), Follow::Time);
+        let t: ProjTempo = serde_json::from_str(r#"{"follow_default":"rhythm"}"#).unwrap();
+        assert!(t.sections.is_empty() && t.follow_default == Follow::Rhythm);
     }
 }
