@@ -997,7 +997,7 @@ fn v311_staging_registry_carries_main_mcp_families() {
     ] {
         assert!(names.iter().any(|n| n == want), "registry lost `{want}`");
     }
-    assert_eq!(names.len(), 72, "registry = 50 slot + 14 main-only + backend.stats + instrument.*");
+    assert_eq!(names.len(), 73, "registry = 50 slot + 14 main-only + backend.stats + instrument.* + settings.reload_themes (v472)");
 }
 
 // ── v154: testkit single-source tripwires (board t_e65b9296) ────────────
