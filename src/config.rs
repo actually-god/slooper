@@ -1373,6 +1373,11 @@ pub struct Config {
     /// rigs keep byte-identical behavior.
     #[serde(default)]
     pub mpe: bool,
+    /// v439: count-in before a recording starts - bars of metronome clicks
+    /// (0 = off, 1, 2 or 4) the transport plays before REC begins capturing
+    /// on the downbeat. The click sounds even when the metronome is off.
+    #[serde(default, deserialize_with = "de_count_in")]
+    pub count_in_bars: u32,
     /// W8b (Windows): open plugin editors INSIDE the main window (child
     /// HWND under the winit window, slooper-drawn chrome) instead of as
     /// free top-level windows. Ignored on Linux — editors there are always
@@ -1522,6 +1527,7 @@ impl Default for Config {
             theme: default_theme(),
             ui_theme: String::new(),
             mpe: false,
+            count_in_bars: 0,
             win_editor_embed: false,
             win_midi_inputs: Vec::new(),
             win_audio_backend: default_audio_backend(),
@@ -1608,6 +1614,23 @@ fn default_metro_bpm() -> u32 {
 
 fn default_metro_sub() -> u32 {
     1
+}
+
+/// v439: the count-in lengths on offer (bars); anything else means off.
+pub const COUNT_IN_CHOICES: [u32; 4] = [0, 1, 2, 4];
+
+/// v439: clamp a requested count-in to the offered set (unknown = off).
+pub fn sanitize_count_in(bars: u32) -> u32 {
+    if COUNT_IN_CHOICES.contains(&bars) {
+        bars
+    } else {
+        0
+    }
+}
+
+fn de_count_in<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    use serde::Deserialize;
+    Ok(sanitize_count_in(u32::deserialize(d)?))
 }
 
 fn default_metro_num() -> u32 {

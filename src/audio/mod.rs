@@ -1443,6 +1443,14 @@ pub struct Engine {
     // ---- metronome ---------------------------------------------------------
     /// Metronome: 0 = off, 1 = on; tempo (BPM); clicks per beat; beats per
     /// measure (time-signature numerator, default 4).
+    /// v439 (count-in): bars of lead-in requested for the NEXT transport
+    /// start (0 = none). Written by the GUI's recorder-arm seam
+    /// (`request_count_in`), consumed (swapped to 0) by the RT on the
+    /// transport's rising edge.
+    count_in_req: AtomicU32,
+    /// v439: lead-in samples still to play (0 = not counting in). RT-written
+    /// every block; the GUI reads it to gate MIDI/automation capture.
+    count_in_left: AtomicU64,
     metro_on: AtomicU8,
     metro_bpm: AtomicU32,
     metro_sub: AtomicU32,
@@ -1647,6 +1655,8 @@ impl Engine {
             vst_refreshed: AtomicU64::new(0),
             vst_held: std::sync::Mutex::new(Vec::new()),
             sample_rate: AtomicU32::new(0),
+            count_in_req: AtomicU32::new(0),
+            count_in_left: AtomicU64::new(0),
             metro_on: AtomicU8::new(0),
             metro_bpm: AtomicU32::new(120),
             metro_sub: AtomicU32::new(1),
@@ -1947,6 +1957,42 @@ impl Engine {
 
     pub fn set_transport(&self, on: bool) {
         self.transport_on.store(on as u8, Ordering::Relaxed);
+    }
+
+    /// v439: ask for `bars` bars of metronome lead-in on the NEXT transport
+    /// start (only {1,2,4} count; 0 / anything else = none). The RT consumes
+    /// the request on the transport's rising edge: the playhead and every
+    /// recorder hold for the lead-in, then the take begins on the exact
+    /// downbeat sample. Call BEFORE the transport flag goes on — the fence
+    /// pairs with the RT's (see `Proc::cin_begin`) so an RT that saw the
+    /// transport on also sees this request.
+    pub fn request_count_in(&self, bars: u32) {
+        self.count_in_req
+            .store(crate::config::sanitize_count_in(bars), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// v439: the pending (not yet consumed) lead-in request, in bars.
+    pub fn count_in_request(&self) -> u32 {
+        self.count_in_req.load(Ordering::Relaxed)
+    }
+
+    /// v439: lead-in samples still to play (0 = not counting in).
+    pub fn count_in_remaining(&self) -> u64 {
+        self.count_in_left.load(Ordering::Relaxed)
+    }
+
+    /// v439: true while the count-in lead-in is playing — the playhead is
+    /// held and no recorder captures; GUI-side MIDI/automation capture must
+    /// wait for the downbeat too.
+    pub fn counting_in(&self) -> bool {
+        self.count_in_remaining() != 0 || self.count_in_request() != 0
+    }
+
+    /// v439 test seam (NULL_AUDIO never runs the RT): publish a lead-in
+    /// remainder exactly the way the RT does.
+    pub fn publish_count_in_left(&self, samples: u64) {
+        self.count_in_left.store(samples, Ordering::Relaxed);
     }
 
     /// v37 R5: mirror of "some recorder is armed" (UI publishes whenever
@@ -3840,6 +3886,33 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &EvtTx
     }
 }
 
+/// v439: an offset VIEW of a block's buffers - the post-downbeat sub-block
+/// of a count-in boundary block reads/writes the same slot buffers `off`
+/// frames in, so the take starts on the exact downbeat sample.
+struct CinIo<'a> {
+    io: &'a dyn crate::backend::BlockIo,
+    off: usize,
+}
+
+impl crate::backend::BlockIo for CinIo<'_> {
+    fn in_buf(&self, slot: usize) -> *const f32 {
+        let p = self.io.in_buf(slot);
+        if p.is_null() {
+            p
+        } else {
+            unsafe { p.add(self.off) }
+        }
+    }
+    fn out_buf(&self, slot: usize) -> *mut f32 {
+        let p = self.io.out_buf(slot);
+        if p.is_null() {
+            p
+        } else {
+            unsafe { p.add(self.off) }
+        }
+    }
+}
+
 /// Manager-side record toggle: start a fresh capture, or stop the take and
 /// hand it to the GUI. Stopping always leaves the engine ready for the next
 /// take; empty stops (button mashing) are silently dropped.
@@ -5609,7 +5682,10 @@ impl Proc {
             // either — whatever was staged belongs to the OFF gate.
             self.live_ev.clear();
         }
-        let pattern_run = self.engine.transport_on() && !self.midi_cache.is_empty() && block_n != 0;
+        let pattern_run = self.engine.transport_on()
+            && !self.cin_mode
+            && !self.midi_cache.is_empty()
+            && block_n != 0;
         if !pattern_run {
             // Transport stopped (or the pattern table went away) while
             // pattern voices were sounding: silence them once so nothing
@@ -6397,6 +6473,21 @@ struct Proc {
     metro_clock: f64,
     /// Absolute sample counter (click envelope clock).
     sample_no: u64,
+    /// v439 (count-in): lead-in samples still to play (0 = idle), its total,
+    /// the grid it clicks on, the last click key emitted (-1 = none), the
+    /// lead-in offset of the CURRENT sub-block's first sample, whether the
+    /// core is running a lead-in sub-block (transport treated as OFF,
+    /// recorders held, clicks forced on), the wrapper's own transport-edge
+    /// memory, and the scratch the block-boundary MIDI split moves the
+    /// post-downbeat events through (capacity seeded: no RT allocation).
+    cin_left: u64,
+    cin_total: u64,
+    cin_lead: crate::tempo::metro::LeadIn,
+    cin_key: i64,
+    cin_off: u64,
+    cin_mode: bool,
+    cin_prev_on: bool,
+    cin_midi: Vec<(u32, Vec<u8>)>,
     /// Cached effect-chain table; refreshed from the engine when fx_gen
     /// moves (rare, user-driven — the only allocation left on this thread).
     fx_cache: Arc<[TrackFx; MAX_LOOPS]>,
@@ -6729,6 +6820,14 @@ fn new_proc(
         metro_tone: 0,
         metro_clock: 0.0,
         sample_no: 0,
+        cin_left: 0,
+        cin_total: 0,
+        cin_lead: crate::tempo::metro::LeadIn::none(),
+        cin_key: -1,
+        cin_off: 0,
+        cin_mode: false,
+        cin_prev_on: false,
+        cin_midi: Vec::with_capacity(512),
         fx_cache: engine.fx_table(),
         fx_cache_gen: engine.fx_gen(),
         master_fx_cache: Arc::new(mfx0.clone()),
@@ -7395,7 +7494,98 @@ impl Proc {
     /// `try_lock` table refreshes, no IO, no panics, no allocation beyond
     /// moving each event's bytes into the GUI channel. The backend calls
     /// this from its realtime callback, once per cycle.
+    ///
+    /// v439: this is the thin COUNT-IN wrapper over `process_block_core`
+    /// (the pre-v439 body; with no lead-in pending it is ONE delegating
+    /// call, byte-identical output).
     pub fn process_block(
+        &mut self,
+        n: usize,
+        midi: &mut Vec<(u32, Vec<u8>)>,
+        io: &dyn crate::backend::BlockIo,
+    ) {
+        // v439 (count-in): the transport's rising edge consumes a pending
+        // lead-in request; its falling edge cancels a running one.
+        let on = self.engine.transport_on();
+        if on != self.cin_prev_on {
+            self.cin_prev_on = on;
+            if on {
+                self.cin_begin();
+            } else {
+                self.cin_abort();
+            }
+        } else if on && self.cin_left == 0 && self.engine.count_in_req.load(Ordering::Relaxed) != 0 {
+            // A request raised while the transport was already rolling
+            // (arm mid-playback) never counts in — drop it.
+            self.engine.count_in_req.store(0, Ordering::Relaxed);
+        }
+        if self.cin_left == 0 || n == 0 {
+            return self.process_block_core(n, midi, io);
+        }
+        // Lead-in sub-block: the first `head` samples of this block are
+        // lead-in (transport held off, clicks on, recorders gated); when the
+        // downbeat lands mid-block the REST runs as a normal sub-block over
+        // an offset view of the same buffers — the take's first sample is the
+        // exact downbeat sample, never rounded to a block edge.
+        let head = self.cin_left.min(n as u64) as usize;
+        self.cin_midi.clear();
+        if head < n {
+            // Events arrive time-sorted; the tail leaves `midi` for the
+            // second core call below (moved, never reallocated).
+            let split = midi.partition_point(|e| (e.0 as usize) < head);
+            self.cin_midi.extend(midi.drain(split..));
+        }
+        self.cin_mode = true;
+        self.cin_off = self.cin_total - self.cin_left;
+        self.process_block_core(head, midi, io);
+        self.cin_mode = false;
+        self.cin_left -= head as u64;
+        self.engine.count_in_left.store(self.cin_left, Ordering::SeqCst);
+        if head < n {
+            let h = head as u32;
+            midi.extend(self.cin_midi.drain(..).map(|(t, b)| (t - h, b)));
+            let tail = CinIo { io, off: head };
+            self.process_block_core(n - head, midi, &tail);
+        }
+    }
+
+    /// v439: transport rose - turn a pending count-in request into a lead-in
+    /// on the grid (tempo + meter) of the section the playhead sits in.
+    fn cin_begin(&mut self) {
+        let bars = self.engine.count_in_req.load(Ordering::SeqCst);
+        if bars == 0 {
+            return;
+        }
+        let grid = crate::tempo::metro::MetroGrid::new(
+            self.tempo_cache.as_deref(),
+            self.sr,
+            self.engine.metro_bpm.load(Ordering::Relaxed),
+            None,
+            self.engine.metro_sub.load(Ordering::Relaxed),
+            self.engine.metro_num.load(Ordering::Relaxed),
+        );
+        let lead = grid.lead_in(self.engine.pos(), bars);
+        self.cin_lead = lead;
+        self.cin_total = lead.len_samples();
+        self.cin_left = self.cin_total;
+        self.cin_key = -1;
+        // Publish the lead-in BEFORE clearing the request: a GUI reader
+        // always sees one of them set (no gap for a stamped note).
+        self.engine.count_in_left.store(self.cin_left, Ordering::SeqCst);
+        self.engine.count_in_req.store(0, Ordering::SeqCst);
+    }
+
+    /// v439: transport fell - a running lead-in dies with it.
+    fn cin_abort(&mut self) {
+        self.engine.count_in_req.store(0, Ordering::Relaxed);
+        if self.cin_left != 0 {
+            self.cin_left = 0;
+            self.engine.count_in_left.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// The per-block body (pre-v439 `process_block`); see the wrapper above.
+    fn process_block_core(
         &mut self,
         n: usize,
         midi: &mut Vec<(u32, Vec<u8>)>,
@@ -7488,7 +7678,9 @@ impl Proc {
         let out_mask_r = self.mask_out_r.load(Ordering::Relaxed);
 
         // --- engine snapshot for this cycle (atomics read once per block) ---
-        let transport = self.engine.transport_on();
+        // v439: a count-in sub-block runs with the transport held OFF (the
+        // playhead and every clip stand still) while its clicks play.
+        let transport = self.engine.transport_on() && !self.cin_mode;
         let seek = self.engine.take_seek();
         let proj_len = self.engine.proj_len().max(1);
         // v37 R5: while ANY recorder is armed the transport runs straight
@@ -7773,7 +7965,7 @@ impl Proc {
         let any_rec = nrec > 0;
         // v42: a loop take ends with the transport — the last pass commits
         // like any other take and the loop flags are cleared for good.
-        if loop_mask != 0 && !transport {
+        if loop_mask != 0 && !transport && !self.cin_mode {
             for t in 0..MAX_LOOPS {
                 if loop_mask & (1u128 << t) != 0 {
                     self.engine.stop_rec_loop(t);
@@ -7833,6 +8025,7 @@ impl Proc {
             && !clip_sound
             && !env_held
             && !metro_on
+            && !self.cin_mode
             && !self.preview_live
             && !self.aud_pv_any
             // v50 R3: a pending seek must still run one block even with
@@ -8761,7 +8954,8 @@ impl Proc {
             // Take capture (raw input; independent of the mix and of the
             // transport — an armed track records whenever there is input,
             // even while the transport is parked at the project end).
-            if any_rec {
+            // v439: no recorder captures during a count-in sub-block.
+            if any_rec && !self.cin_mode {
                 for &ti in &rec_tracks[..nrec] {
                     let t = ti as usize;
                     // v172: plain audio takes capture per-device below;
@@ -8997,7 +9191,17 @@ impl Proc {
             // grid INTO the preview audio (two phase-unsynced metros at
             // once was unusable for composing).
             let mut click = 0.0f32;
-            if live && metro_on && !self.preview_live {
+            if live && self.cin_mode {
+                // v439: the lead-in click rides the metronome voice (so the
+                // tone/envelope are the live click's) on the lead-in grid -
+                // forced on even when the metronome is off.
+                let key = self.cin_lead.key_at((self.cin_off + i as u64) as i64);
+                if key > self.cin_key {
+                    self.cin_key = key;
+                    self.metro_start = self.sample_no as i64;
+                    self.metro_tone = self.cin_lead.tone(key);
+                }
+            } else if live && metro_on && !self.preview_live {
                 let p = if advance {
                     (p0 + i as u64) as f64
                 } else {
@@ -10340,7 +10544,7 @@ mod tests {
     #[test]
     fn v172_rt_fan_capture_wired() {
         let src = include_str!("mod.rs").replace("\r\n", "\n");
-        let body = super::w4_tests::extract_fn(&src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(&src, "fn process_block_core(");
         // Plain audio takes must NOT get the summed dry sample any more…
         assert!(
             body.contains("if fan_now & (1u128 << t) != 0 {"),
@@ -12254,7 +12458,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     #[test]
     fn v117_live_edge_table_has_no_truncation_guard() {
         let src = include_str!("mod.rs").replace("\r\n", "\n");
-        let body = super::w4_tests::extract_fn(&src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(&src, "fn process_block_core(");
         // Full-body sanity anchor (same pattern as w4_rt_core): the SC tap
         // consumption must be inside the extracted body.
         assert!(
@@ -12986,7 +13190,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         // topo stage sit INSIDE process_block, and the grow-once table size
         // lives in the routing core.
         let src = include_str!("mod.rs");
-        let body = super::w4_tests::extract_fn(src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(src, "fn process_block_core(");
         assert!(
             body.contains("routing::RouteGraph::build(&self.rt_mask"),
             "process_block must materialize the routing graph from the atomics"
@@ -13663,7 +13867,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     #[test]
     fn v189_slot_edge_table_has_no_truncation_guard() {
         let src = include_str!("mod.rs").replace("\r\n", "\n");
-        let body = super::w4_tests::extract_fn(&src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(&src, "fn process_block_core(");
         // The slot taps must be consumed inside the extracted body
         // (full-body sanity anchor, v117 pattern).
         assert!(
@@ -14727,7 +14931,7 @@ mod w4_tests {
         // core.autocrlf), which would hide the "\n    }\n" closing-brace
         // anchor. .gitattributes pins eol=lf; this is defense in depth.
         let src = include_str!("mod.rs").replace("\r\n", "\n");
-        let body = extract_fn(&src, "pub fn process_block(");
+        let body = extract_fn(&src, "fn process_block_core(");
         // Full-body sanity: the playhead/peak publish must be inside.
         assert!(body.contains("self.peak.store(peak_val"), "body truncated");
         // No JACK-specific identifier may appear in the engine core again.
@@ -17602,7 +17806,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             "the sweep builder is called exactly once — in set_project"
         );
         // PLACEMENT law: the table Arc-swap precedes clip-window build.
-        let body = super::w4_tests::extract_fn(src, "pub fn process_block(");
+        let body = super::w4_tests::extract_fn(src, "fn process_block_core(");
         let swap = body
             .find(concat!("if xf_table_swap", "_ok("))
             .expect("pair-table swap guard missing from process_block");
