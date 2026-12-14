@@ -28,11 +28,16 @@ struct St {
     tone_cache: f64,
     ct: f64,
     cp: f64,
+    // v492: the ~35 Hz DC-block pole depends only on the sample rate —
+    // computed once here instead of one exp() per sample.
+    c_dc: f64,
 }
 
-/// One-pole lowpass coefficient for a TRUE cutoff frequency (exp(-2πfc/sr)).
+/// One-pole lowpass coefficient for a TRUE cutoff frequency (exp(-2πfc/sr)):
+/// the shared `dsp::one_pole_hz` law (v492: the local copy's clamp(-30, 0)
+/// was inert — every call site keeps fc/sr <= 0.45, exponent >= -2.83).
 fn one_c(fc: f64, sr: f64) -> f64 {
-    ((-core::f64::consts::TAU * fc / sr).clamp(-30.0, 0.0)).exp()
+    dsp::one_pole_hz(fc, sr)
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
@@ -46,6 +51,7 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         tone_cache: -1.0,
         ct: 0.5,
         cp: 0.0,
+        c_dc: one_c(35.0, sr),
     })) as *mut core::ffi::c_void
 }
 
@@ -109,7 +115,7 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     }
 
     // DC block (~35 Hz) before the shaper so asymmetry cannot walk.
-    let a = one_c(35.0, s.sr);
+    let a = s.c_dc;
     let y = a * s.dc_y + (x - s.dc_x);
     s.dc_x = x;
     s.dc_y = y;
