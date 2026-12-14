@@ -28799,6 +28799,8 @@ impl App {
                 },
                 labels: Some(&labels),
                 edge_slots: &edge_slots,
+                // v421: the mixer's own float window layer (see `covering_window_rects`).
+                mixer_win: Some(egui::Id::new(("sidewin", 3u8))),
                 // v1: the resolve-time protected-anchor rejection (row
                 // 19) IS the contract; the paint-time overlap drop stays
                 // empty until the protected-rect registry lands.
@@ -114994,6 +114996,143 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
+    // ---- v421 (card t_56ff16c1): floating windows over the mixer occlude
+    // the theme's Foreground canvas layer (cables + edge labels) ------------
+
+    /// One frame; returns the visual bounds of every shape on the theme's
+    /// canvas layer (`slooper-theme-l2`) THAT frame (read inside the run,
+    /// before egui drains the graphics layers) — cables, plugs, halos and
+    /// label plates/galleys alike.
+    fn v421_l2_bounds(app: &mut App, ctx: &egui::Context) -> Vec<egui::Rect> {
+        let mut bounds = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                events: vec![],
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| {
+                app.ui_root(ui);
+                let lid = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("slooper-theme-l2"));
+                bounds = ui.ctx().graphics(|g| {
+                    g.get(lid)
+                        .map(|pl| pl.all_entries().map(|c| c.shape.visual_bounding_rect()).collect())
+                        .unwrap_or_default()
+                });
+            },
+        );
+        out.textures_delta.clear();
+        bounds
+    }
+
+    /// Float the rack window (idx 0) at `r`.
+    fn v421_place_rack(app: &mut App, ctx: &egui::Context, r: [f32; 4]) {
+        app.show_rack = true;
+        if is_docked(app, 0) {
+            float_out(app, 0);
+        }
+        *win_rect_mut(app, 0) = r;
+        app.request_float_rect(0, r);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// AC (repro + control, both polarities): with analog active and the
+    /// mixer floated, a floating window STACKED OVER the cables paints no
+    /// shape on the canvas layer inside its rect (cables, plugs, labels
+    /// yield); the same window sent BELOW the mixer (or moved away) leaves
+    /// the cables painting — the yield is occlusion, not a blanket hide.
+    #[test]
+    fn v421_canvas_layer_yields_to_a_window_stacked_over_the_mixer() {
+        let (mut app, ctx) = v358_rig("v421occl", true);
+        let base = v358_cables(&v338_frame(&mut app, &ctx, vec![]));
+        assert_eq!(base.len(), 2, "control: both cables paint with nothing over the mixer");
+        let l2_free = v421_l2_bounds(&mut app, &ctx);
+        assert!(!l2_free.is_empty(), "control: the canvas layer paints");
+        let mut bb = egui::Rect::NOTHING;
+        for c in &base {
+            for p in &c.pts {
+                bb.extend_with(*p);
+            }
+        }
+        // A rack window centred on the cables' bounding box, stacked ABOVE
+        // the mixer (move_to_top).
+        let c = bb.center();
+        let r = [c.x - 260.0, c.y - 120.0, 520.0, 240.0];
+        v421_place_rack(&mut app, &ctx, r);
+        let rack_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        let mixer_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 3u8)));
+        ctx.move_to_top(rack_layer);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let win = ctx.memory(|m| m.area_rect(rack_layer.id)).expect("the rack window has an area");
+        assert!(win.contains_rect(bb.shrink(1.0)), "pin geometry: the window swallows the cables {win:?} vs {bb:?}");
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(
+            v358_cables(&out).iter().all(|cb| !cb.pts.iter().any(|p| win.contains(*p))),
+            "no cable point paints inside the covering window"
+        );
+        assert!(v383_labels(&out).iter().all(|(_, lr)| !win.intersects(*lr)), "no label under the window");
+        let l2 = v421_l2_bounds(&mut app, &ctx);
+        assert!(
+            l2.iter().all(|b| !win.intersects(*b)),
+            "no canvas-layer shape intersects the covering window: {l2:?} vs {win:?}"
+        );
+
+        // Control B: the window BELOW the mixer does not occlude — the
+        // mixer (and its cables) is the topmost.
+        ctx.move_to_top(mixer_layer);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert_eq!(v358_cables(&out).len(), 2, "a window under the mixer hides no cable");
+        // Control C: re-cover, then slide the window away — cables return.
+        ctx.move_to_top(rack_layer);
+        let away = [20.0f32, 600.0, 400.0, 235.0];
+        v421_place_rack(&mut app, &ctx, away);
+        ctx.move_to_top(rack_layer);
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert_eq!(v358_cables(&out).len(), 2, "an unrelated window hides no cable");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (docked mixer): the same yield holds when the mixer is the DOCKED
+    /// strip panel — a floating window over it occludes the cables
+    /// (every visible floating window is above a docked panel).
+    #[test]
+    fn v421_canvas_layer_yields_to_a_window_over_the_docked_mixer() {
+        let (mut app, ctx) = v358_rig("v421dock", false);
+        let base = v358_cables(&v338_frame(&mut app, &ctx, vec![]));
+        assert_eq!(base.len(), 2, "control: docked-strip cables paint");
+        let mut bb = egui::Rect::NOTHING;
+        for c in &base {
+            for p in &c.pts {
+                bb.extend_with(*p);
+            }
+        }
+        let c = bb.center();
+        v421_place_rack(&mut app, &ctx, [c.x - 160.0, c.y - 120.0, 320.0 + bb.width(), 240.0 + bb.height()]);
+        let rack_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let win = ctx.memory(|m| m.area_rect(rack_layer.id)).expect("the rack window has an area");
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let l2 = v421_l2_bounds(&mut app, &ctx);
+        assert!(l2.iter().all(|b| !win.intersects(*b)), "canvas shape under the window: {l2:?} vs {win:?}");
+        assert!(
+            v358_cables(&out).iter().all(|cb| !cb.pts.iter().any(|p| win.contains(*p))),
+            "no docked-mixer cable point inside the window"
+        );
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
     /// v358 AC (strip horizontal scroll): in a NARROW strip mixer (panel
     /// narrower than the 296 pt content floor) the shared horizontal
     /// scroll slides the strips AND their jack plates together; the cable
@@ -118599,6 +118738,7 @@ mod tests {
                         labels: None,
                         protected: &[],
                         edge_slots: &[],
+                        mixer_win: None,
                     };
                     let _ = paint(&frame);
                 });
