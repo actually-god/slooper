@@ -96657,6 +96657,9 @@ mod tests {
         crate::tune::set(back.0, back.1);
     }
 
+    /// v505: (scroll extent content/viewport, bar rects, texts).
+    type V505Run = ((egui::Vec2, egui::Vec2), Vec<egui::Rect>, Vec<(String, egui::Rect, egui::Rect)>);
+
     /// v505 helper: run `n` frames at `screen` (optionally with extra events on
     /// the last one) and return (scroll extent content/viewport, bar-ish rects
     /// (the shared solid scrollbar chrome), texts).
@@ -96665,7 +96668,7 @@ mod tests {
         ctx: &egui::Context,
         screen: egui::Vec2,
         events: Vec<egui::Event>,
-    ) -> ((egui::Vec2, egui::Vec2), Vec<egui::Rect>, Vec<(String, egui::Rect, egui::Rect)>) {
+    ) -> V505Run {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
             time: Some(test_time()),
