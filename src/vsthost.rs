@@ -224,6 +224,15 @@ pub trait StageEntry: Send + Sync {
     fn is_dead(&self) -> bool {
         false
     }
+    /// v435 (card t_6aad5b7c): true when this entry exposes a side-chain
+    /// INPUT bus the host feeds through [`Self::process_with_sc`] (VST3
+    /// activated SideChain bus, CLAP non-main input port). Fixed at open,
+    /// control-thread safe. VST2 / SC-less plugins / scripts = false (the
+    /// v80 honesty doctrine: the mixer SC pickers only advertise slots
+    /// that can HEAR a key).
+    fn has_sc_bus(&self) -> bool {
+        false
+    }
     fn set_param(&self, index: usize, value: f32);
     fn set_param_rt(&self, index: usize, value: f32);
     /// v60: factory program ("patch") names in plugin order. Snapshot
@@ -811,6 +820,9 @@ impl BendMirror {
 impl StageEntry for RtStageEntry {
     fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
+    }
+    fn has_sc_bus(&self) -> bool {
+        self.sc_bus
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -2971,6 +2983,8 @@ pub struct RtStageEntry {
     /// `effFlagsHasEditor`, VST3 `IComponent` view). Drives the "GUI"
     /// button; the slider panel remains the fallback for GUI-less plugins.
     has_editor: bool,
+    /// v435: the open activated a SideChain input bus (`RtParts::sc_channels > 0`).
+    sc_bus: bool,
     /// VST2 only: raw `AEffect` dispatcher for editor hosting (see
     /// `src/vstedit/`). VST3 editors host a shadow instance instead —
     /// [`RtStageEntry::open_vst3_editor`].
@@ -3808,6 +3822,7 @@ fn assemble(
         bend: BendMirror::new(bend_range.clone()),
         errors: 0,
     };
+    let sc_bus = parts.sc_channels > 0;
     RtStageEntry {
         state: UnsafeCell::new(state),
         control: Mutex::new(parts.control),
@@ -3819,6 +3834,7 @@ fn assemble(
         name,
         spec: parts.spec,
         has_editor,
+        sc_bus,
         vst2,
         editor_state: Mutex::new(editor_state),
         midi_drops,
@@ -7885,6 +7901,19 @@ mod tests {
             worst = worst.max((oa[i] - ob[i]).abs());
         }
         assert_eq!(worst.to_bits(), 0, "no-SC entry diverged through the seam (worst {worst})");
+    }
+
+    /// v435 (card t_6aad5b7c): `StageEntry::has_sc_bus` mirrors the
+    /// activated SideChain bus - true on the SC fixture, false on the
+    /// bus-less v66 fixture (negative control).
+    #[test]
+    fn v435_vst3_has_sc_bus_follows_the_activated_bus() {
+        let sc = if cfg!(windows) { "v261-sc-vst3.dll" } else { "v261-sc-vst3.so" };
+        let plain = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let a = open(v261_fixture(sc).as_path(), VstKind::V3, 48_000, None).expect("sc fixture");
+        let b = open(v66_fixture(plain).as_path(), VstKind::V3, 48_000, None).expect("plain fixture");
+        assert!(StageEntry::has_sc_bus(&*a.entry), "SC bus plugin reports a bus");
+        assert!(!StageEntry::has_sc_bus(&*b.entry), "bus-less plugin reports none");
     }
 
     /// REAL-WORLD rig (card t_4f016777, slow tier): the host-set's
