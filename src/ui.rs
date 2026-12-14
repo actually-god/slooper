@@ -14030,6 +14030,7 @@ impl App {
         };
         let npts = crate::meter::DISPLAY_POINTS;
         let p = ui.painter();
+        let pal = crate::kit::active_palette(); // v390 (S6)
         // ---- peak-hold trace (the "keep peaks" layer) ----
         if self.spec_peak_hold && ms.pk_hold_db.len() == npts {
             if self.spectrum_line {
@@ -14038,7 +14039,7 @@ impl App {
                     rect,
                     &ms.pk_hold_db,
                     1.0,
-                    |_a, _b| crate::kit::SPEC_PK_HOLD,
+                    &|_a, _b| pal.spec_hold,
                     &|db| spec_y_of(rect, db),
                 );
             } else {
@@ -14070,7 +14071,7 @@ impl App {
                             egui::pos2(x, y - 1.0),
                             egui::pos2(x + cap_w, y + 1.0),
                         ),
-                        crate::kit::SPEC_PK_HOLD,
+                        pal.spec_hold,
                     );
                 }
                 p.add(egui::Shape::mesh(mesh));
@@ -14123,7 +14124,7 @@ impl App {
         p.vline(
             pos.x,
             rect.y_range(),
-            egui::Stroke::new(1.0, crate::kit::SPEC_TRACE),
+            egui::Stroke::new(1.0, pal.spec_trace),
         );
         let f9 = egui::FontId::proportional(9.0);
         let est = |s: &str| s.chars().count() as f32 * 5.2;
@@ -14147,7 +14148,7 @@ impl App {
                 align,
                 l2,
                 f9.clone(),
-                crate::kit::SPEC_PK_HOLD,
+                pal.spec_hold,
             );
         }
         if let Some(d) = &dom {
@@ -35799,7 +35800,9 @@ fn paint_stereo_meters(
     const TOP_DB: f32 = 6.0;
     const BOT_DB: f32 = -60.0;
     let p = ui.painter();
-    p.rect_filled(rect, 1.0, crate::kit::METER_BG);
+    // v390 (S6): tones ride the active palette (BUILTIN == the old consts).
+    let pal = crate::kit::active_palette();
+    p.rect_filled(rect, 1.0, pal.meter_bed);
     let y_of = |db: f32| -> f32 {
         let f = ((db - BOT_DB) / (TOP_DB - BOT_DB)).clamp(0.0, 1.0);
         rect.max.y - f * rect.height()
@@ -35838,23 +35841,23 @@ fn paint_stereo_meters(
                     }
                 }
             };
-            seg(BOT_DB, -12.0, crate::kit::METER_GREEN);
-            seg(-12.0, -3.0, crate::kit::METER_YELLOW);
-            seg(-3.0, TOP_DB, crate::kit::METER_HOT);
+            seg(BOT_DB, -12.0, pal.meter_ok);
+            seg(-12.0, -3.0, pal.meter_warn);
+            seg(-3.0, TOP_DB, pal.meter_hot);
         }
         if *hold > BOT_DB + 0.5 {
             let y = y_of(*hold);
-            p.hline(b.x_range(), y, egui::Stroke::new(1.5, Color32::WHITE));
+            p.hline(b.x_range(), y, egui::Stroke::new(1.5, pal.meter_peak));
         }
         p.text(
             egui::pos2(x + bar_w * 0.5, b.max.y - 7.0),
             egui::Align2::CENTER_BOTTOM,
             if i == 0 { "L" } else { "R" },
             egui::FontId::proportional(9.0),
-            crate::kit::METER_TRACK,
+            pal.meter_track,
         );
     }
-    let gray = crate::kit::METER_HOLD;
+    let gray = pal.meter_hold;
     for db in [0.0f32, -6.0, -12.0, -24.0, -40.0, -60.0] {
         let y = y_of(db).clamp(rect.min.y + 1.0, rect.max.y - 1.0);
         p.hline(
@@ -35906,14 +35909,16 @@ fn paint_spectrum(
     line_mode: bool,
 ) {
     let p = ui.painter();
-    p.rect_filled(rect, 2.0, crate::kit::SPEC_BG);
+    // v390 (S6): tones ride the active palette (BUILTIN == the old consts).
+    let pal = crate::kit::active_palette();
+    p.rect_filled(rect, 2.0, pal.spec_bed);
     let (f_min, f_max) = (crate::meter::SPEC_F_MIN, crate::meter::SPEC_F_MAX);
     let x_of = |f: f32| -> f32 {
         rect.min.x + (f.ln() - f_min.ln()) / (f_max / f_min).ln() * rect.width()
     };
     let y_of = |db: f32| spec_y_of(rect, db); // v276: ONE y law (spec_y_of)
-    let grid = crate::kit::SPEC_GRID;
-    let txt = crate::kit::SPEC_TXT;
+    let grid = pal.spec_grid;
+    let txt = pal.spec_txt;
     // v282 (card t_68076090): the panel caption YIELDS to the axis. The
     // "spectrum" words are RIGHT_TOP in the SAME top band the tick labels
     // paint in, and the rightmost tick ("10k") sits at ~89 % of the log
@@ -36031,13 +36036,20 @@ fn paint_spectrum(
 
 /// v163 (card t_5cf0f288): the ONE spectrum trace colour rule (dBFS →
 /// teal→cyan→warm gradient). Shared by BOTH trace painters so the point
-/// and line modes can never drift apart in colour.
-fn spec_color(db: f32) -> Color32 {
+/// and line modes can never drift apart in colour. v390 (card t_3300c7c1,
+/// S6): the three ramp stops are `Palette::{spec_lo,spec_mid,spec_hi}` (the
+/// painters read `active_palette()` ONCE per call and pass it here — no
+/// per-cell thread-local read); BUILTIN = the old teal/cyan/cream literals,
+/// so the compiled-in ramp is byte-identical. The level→t map and the lerp
+/// are untouched (no second mapping — a theme supplies tones, never a
+/// transform).
+fn spec_color(pal: &crate::kit::Palette, db: f32) -> Color32 {
     let t = ((db + 120.0) / 120.0).clamp(0.0, 1.0);
+    let f = |c: Color32| (c.r() as f32, c.g() as f32, c.b() as f32);
     let (a, b, tc) = if t < 0.5 {
-        ((46.0, 130.0, 120.0), (70.0, 220.0, 200.0), t * 2.0)
+        (f(pal.spec_lo), f(pal.spec_mid), t * 2.0)
     } else {
-        ((70.0, 220.0, 200.0), (240.0, 235.0, 170.0), (t - 0.5) * 2.0)
+        (f(pal.spec_mid), f(pal.spec_hi), (t - 0.5) * 2.0)
     };
     Color32::from_rgb(
         (a.0 + (b.0 - a.0) * tc) as u8,
@@ -36072,6 +36084,7 @@ fn paint_trace_points(
     if npts < 2 {
         return;
     }
+    let pal = crate::kit::active_palette(); // v390 (S6)
     let (nbars, pitch) = crate::meter::spec_bar_geometry(rect.width());
     let n_bars = nbars.min(npts);
     let bar_w = (pitch - 1.0).max(1.0);
@@ -36099,7 +36112,7 @@ fn paint_trace_points(
         let y = y_of(db);
         mesh.add_colored_rect(
             egui::Rect::from_min_max(egui::pos2(x, y), egui::pos2(x + bar_w, rect.max.y)),
-            spec_color(db),
+            spec_color(&pal, db),
         );
         if pk > db + 1.5 {
             let yc = y_of(pk);
@@ -36109,7 +36122,7 @@ fn paint_trace_points(
                         egui::pos2(x, yc - 1.2),
                         egui::pos2(x + bar_w, yc),
                     ),
-                    crate::kit::SPEC_TRACE,
+                    pal.spec_trace,
                 );
             }
         }
@@ -36134,8 +36147,9 @@ fn paint_trace_line(
     colpk: &[f32],
     y_of: &dyn Fn(f32) -> f32,
 ) {
-    bezier_curve(p, rect, coldb, 1.6, |a, b| spec_color((a + b) * 0.5), y_of);
-    bezier_curve(p, rect, colpk, 1.0, |_a, _b| crate::kit::SPEC_TRACE, y_of);
+    let pal = crate::kit::active_palette(); // v390 (S6)
+    bezier_curve(p, rect, coldb, 1.6, &|a, b| spec_color(&pal, (a + b) * 0.5), y_of);
+    bezier_curve(p, rect, colpk, 1.0, &|_a, _b| pal.spec_trace, y_of);
 }
 
 /// v329 (card t_b8e71eeb): Bézier samples per curve segment — the
@@ -36185,7 +36199,7 @@ fn bezier_curve(
     rect: egui::Rect,
     vals: &[f32],
     width: f32,
-    color_at: fn(f32, f32) -> Color32,
+    color_at: &dyn Fn(f32, f32) -> Color32,
     y_of: &dyn Fn(f32) -> f32,
 ) {
     let n = vals.len();
@@ -59602,6 +59616,14 @@ mod tests {
                 matches!(&cs.shape,
                     egui::epaint::Shape::Rect(r) if r.fill == groove && r.rect.height() > 8.0)
             })
+            .collect();
+        // v390 (S6): the docked MASTER OUT meter/spectrum beds (`data.meter_bed`
+        // / `data.spec_bed`) now wear the console-groove tone too — they are
+        // plain beds, not skins, and sit right of the mixer window. This pin
+        // is about SKINS inside the mixer window: scope to its x-span.
+        let grooves: Vec<&egui::epaint::ClippedShape> = grooves
+            .into_iter()
+            .filter(|cs| matches!(&cs.shape, egui::epaint::Shape::Rect(r) if r.rect.min.x < panel.max.x))
             .collect();
         assert!(!grooves.is_empty(), "the analog fader skin must paint");
         // The VISIBLE part of every skin groove (its rect ∩ the shape clip)
@@ -88786,7 +88808,7 @@ mod tests {
         // Colour law: trace = the ONE spec_color rule at the segment's
         // endpoint average; hold = the kit constant.
         for i in 0..segs {
-            let want = spec_color((mm.line_db[i] + mm.line_db[i + 1]) * 0.5);
+            let want = spec_color(&crate::kit::active_palette(), (mm.line_db[i] + mm.line_db[i + 1]) * 0.5);
             let k = i * (BEZIER_SUBDIV + 1);
             assert_eq!(
                 tcol[k], want,
@@ -115357,6 +115379,315 @@ mod tests {
         assert!(doc.contains("2026-12-13") && doc.contains("OVERRULES"), "analog.md records the overruling");
         let des = include_str!("../docs/THEMING-DESIGN.md");
         assert!(des.contains("v387 amendment (2026-12-13"), "THEMING-DESIGN § 11.13 records the overruling");
+    }
+
+    // ── v390 (card t_3300c7c1, analog-overhaul S6): `data.*` palette tokens
+    // for the MASTER OUT spectrum + meter. Paint pins: they drive the real
+    // painters (and the real Settings-level theme seam) and read the shapes. ──
+
+    /// v390 helper: every shape the spectrum painter emits for a fixed
+    /// signal, split into geometry (positions as bits) and colors, so a pin
+    /// can assert "rects equal, colors differ".
+    fn v390_spectrum_ink(line_mode: bool) -> (Vec<[u32; 2]>, Vec<egui::Color32>) {
+        use crate::meter::{MasterMeter, FFT_WINDOW};
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(450.0, 190.0));
+        let mut mm = MasterMeter::new(48_000);
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        for i in 0..FFT_WINDOW {
+            // two tones + a deterministic LCG hiss: bars of many heights.
+            let t = i as f32 / 48_000.0;
+            let n = ((i as u32).wrapping_mul(1664525).wrapping_add(1013904223) >> 16) as f32
+                / 65535.0
+                - 0.5;
+            let v = 0.2 * (6.2831855 * 220.0 * t).sin()
+                + 0.1 * (6.2831855 * 3300.0 * t).sin()
+                + 0.02 * n;
+            buf.push(v);
+            buf.push(v);
+        }
+        mm.feed(&buf);
+        mm.refresh_display(0.0);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, line_mode));
+        out.textures_delta.clear();
+        let (mut geo, mut col) = (Vec::new(), Vec::new());
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Mesh(m) => {
+                    for v in &m.vertices {
+                        geo.push([v.pos.x.to_bits(), v.pos.y.to_bits()]);
+                        col.push(v.color);
+                    }
+                }
+                egui::epaint::Shape::Rect(r) => {
+                    geo.push([r.rect.min.x.to_bits(), r.rect.min.y.to_bits()]);
+                    geo.push([r.rect.max.x.to_bits(), r.rect.max.y.to_bits()]);
+                    col.push(r.fill);
+                }
+                egui::epaint::Shape::LineSegment { points, stroke } => {
+                    for q in points {
+                        geo.push([q.x.to_bits(), q.y.to_bits()]);
+                    }
+                    col.push(stroke.color);
+                }
+                egui::epaint::Shape::Text(t) => {
+                    geo.push([t.pos.x.to_bits(), t.pos.y.to_bits()]);
+                    for sec in &t.galley.job.sections {
+                        col.push(sec.format.color);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (geo, col)
+    }
+
+    /// v390 helper: install the BUNDLED analog theme's resolved palette (the
+    /// same call the apply seam makes).
+    fn v390_install_analog() -> crate::kit::Palette {
+        let e = crate::theme::bundled_entries()
+            .into_iter()
+            .find(|e| e.id == "analog")
+            .unwrap();
+        let t = e.theme.unwrap();
+        let pal = crate::kit::palette_from_chrome(&t.chrome);
+        crate::kit::set_active_palette(Some((pal, t.chrome.keys().copied().collect())));
+        pal
+    }
+
+    /// AC (law 2 + law 1, paint-only): under the analog palette the spectrum
+    /// bars' rects (every vertex position, the bed rect, grid lines, label
+    /// anchors) are IDENTICAL to the built-in frame, in BOTH trace modes —
+    /// only the colors differ. The lit ink is amber/cream (never the stock
+    /// teal) and the bed is the console groove.
+    #[test]
+    fn v390_spectrum_bars_unchanged_under_analog() {
+        crate::kit::set_active_palette(None);
+        let pts_base = v390_spectrum_ink(false);
+        let line_base = v390_spectrum_ink(true);
+        let pal = v390_install_analog();
+        let pts_a = v390_spectrum_ink(false);
+        let line_a = v390_spectrum_ink(true);
+        crate::kit::set_active_palette(None);
+        assert!(pts_base.0.len() > 200, "the rig must paint bars ({})", pts_base.0.len());
+        assert_eq!(pts_base.0, pts_a.0, "POINTS: bar rects/x/width must not move under analog (law 2)");
+        assert_eq!(line_base.0, line_a.0, "LINE: curve vertices must not move under analog");
+        assert_ne!(pts_base.1, pts_a.1, "analog must retone the POINTS spectrum");
+        assert_ne!(line_base.1, line_a.1, "analog must retone the LINE spectrum");
+        // the bed is the console groove, and no stock-teal ramp ink survives
+        let teal = [
+            crate::kit::Palette::BUILTIN.spec_lo,
+            crate::kit::Palette::BUILTIN.spec_mid,
+        ];
+        assert!(pts_a.1.contains(&pal.spec_bed), "the bed rect wears data.spec_bed");
+        assert!(
+            !pts_a.1.iter().any(|c| teal.contains(c)),
+            "no built-in teal ramp stop may survive under analog"
+        );
+        // the lit bars are WARM: red channel dominates blue (amber/cream)
+        let lit: Vec<&egui::Color32> = pts_a
+            .1
+            .iter()
+            .filter(|c| **c != pal.spec_bed && **c != pal.spec_grid && **c != pal.spec_txt)
+            .collect();
+        assert!(!lit.is_empty());
+        assert!(
+            lit.iter().all(|c| c.r() > c.b()),
+            "every lit bar must read amber/cream (r > b) under analog"
+        );
+    }
+
+    /// AC (built-in byte-identical): with NO theme the painters read
+    /// `Palette::BUILTIN`, whose stops reproduce the pre-v390 `spec_color`
+    /// literals exactly across the whole dB range (the ramp rule itself is
+    /// unchanged: t = (db+120)/120, two lerps).
+    #[test]
+    fn v390_builtin_spec_color_is_the_pre_theme_ramp() {
+        crate::kit::set_active_palette(None);
+        let pal = crate::kit::active_palette();
+        assert_eq!(pal, crate::kit::Palette::BUILTIN);
+        // The pre-v390 literal rule, re-stated verbatim as the oracle.
+        let old = |db: f32| -> egui::Color32 {
+            let t = ((db + 120.0) / 120.0).clamp(0.0, 1.0);
+            let (a, b, tc) = if t < 0.5 {
+                ((46.0f32, 130.0f32, 120.0f32), (70.0f32, 220.0f32, 200.0f32), t * 2.0)
+            } else {
+                ((70.0, 220.0, 200.0), (240.0, 235.0, 170.0), (t - 0.5) * 2.0)
+            };
+            egui::Color32::from_rgb(
+                (a.0 + (b.0 - a.0) * tc) as u8,
+                (a.1 + (b.1 - a.1) * tc) as u8,
+                (a.2 + (b.2 - a.2) * tc) as u8,
+            )
+        };
+        let mut db = -130.0f32;
+        while db <= 6.0 {
+            assert_eq!(spec_color(&pal, db), old(db), "ramp drift at {db} dB");
+            db += 0.5;
+        }
+    }
+
+    /// AC: the analog MASTER meter wears the `data.meter_*` tones — the lit
+    /// bands + dB scale + peak line change, every rect (well, bars, ticks,
+    /// label anchors) stays byte-identical, and built-in restores exactly.
+    #[test]
+    fn v390_meter_tones_follow_the_palette_geometry_unchanged() {
+        let dump = || -> (Vec<[u32; 4]>, Vec<egui::Color32>) {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(60.0, 220.0));
+            let mut out = ctx.run_ui(raw, |ui| {
+                // hot L (-1.5 dB) + mid R, holds above both: every band and
+                // the peak-hold line paint.
+                paint_stereo_meters(ui, rect, 0.84, 0.3, 0.9, 0.35, false)
+            });
+            out.textures_delta.clear();
+            let (mut geo, mut col) = (Vec::new(), Vec::new());
+            for cs in &out.shapes {
+                match &cs.shape {
+                    egui::epaint::Shape::Rect(r) => {
+                        geo.push([
+                            r.rect.min.x.to_bits(),
+                            r.rect.min.y.to_bits(),
+                            r.rect.max.x.to_bits(),
+                            r.rect.max.y.to_bits(),
+                        ]);
+                        col.push(r.fill);
+                    }
+                    egui::epaint::Shape::LineSegment { points, stroke } => {
+                        geo.push([
+                            points[0].x.to_bits(),
+                            points[0].y.to_bits(),
+                            points[1].x.to_bits(),
+                            points[1].y.to_bits(),
+                        ]);
+                        col.push(stroke.color);
+                    }
+                    egui::epaint::Shape::Text(t) => {
+                        geo.push([t.pos.x.to_bits(), t.pos.y.to_bits(), 0, 0]);
+                        for sec in &t.galley.job.sections {
+                            col.push(sec.format.color);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (geo, col)
+        };
+        crate::kit::set_active_palette(None);
+        let base = dump();
+        let b = crate::kit::Palette::BUILTIN;
+        for want in [b.meter_bed, b.meter_ok, b.meter_warn, b.meter_hot, b.meter_peak, b.meter_hold] {
+            assert!(base.1.contains(&want), "built-in meter must paint {want:?}");
+        }
+        let pal = v390_install_analog();
+        let ana = dump();
+        assert_eq!(base.0, ana.0, "meter geometry must not move under analog");
+        assert_ne!(base.1, ana.1);
+        for want in [pal.meter_bed, pal.meter_ok, pal.meter_warn, pal.meter_hot, pal.meter_peak, pal.meter_hold] {
+            assert!(ana.1.contains(&want), "analog meter must paint {want:?}");
+        }
+        assert!(
+            !ana.1.contains(&b.meter_ok) && !ana.1.contains(&b.meter_hot),
+            "no built-in band tone may survive under analog"
+        );
+        crate::kit::set_active_palette(None);
+        let back = dump();
+        assert_eq!(base, back, "built-in must restore the exact pre-theme paint");
+    }
+
+    /// AC (`v338_analog_live_restyle`, both directions, through the REAL
+    /// Settings-level seam): selecting analog installs the data tones the
+    /// painters read; selecting built-in clears them back to BUILTIN, and the
+    /// spectrum ink returns byte-identical.
+    #[test]
+    fn v390_data_palette_live_restyle_both_ways() {
+        let mut app = headless_app("v390live");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        for _ in 0..2 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(crate::kit::active_palette(), crate::kit::Palette::BUILTIN);
+        let base = v390_spectrum_ink(false);
+        app.ui_theme = "analog".to_string();
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let live = crate::kit::active_palette();
+        assert_eq!(
+            live.spec_bed,
+            egui::Color32::from_rgb(0x16, 0x12, 0x0e),
+            "analog installs the data tones live"
+        );
+        assert_ne!(v390_spectrum_ink(false).1, base.1, "the spectrum repaints in the analog tones");
+        app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            crate::kit::active_palette(),
+            crate::kit::Palette::BUILTIN,
+            "built-in restores BUILTIN"
+        );
+        assert_eq!(
+            v390_spectrum_ink(false),
+            base,
+            "built-in restores the exact pre-theme spectrum paint"
+        );
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// Law 7 source pin: the MASTER OUT painters read the palette, never the
+    /// raw `kit::METER_*` / `kit::SPEC_*` consts (BUILTIN owns those now) —
+    /// the tripwire that a future painter edit cannot silently re-hardwire a
+    /// tone out of the theme's reach.
+    #[test]
+    fn v390_master_painters_read_the_palette_not_the_consts() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("tests anchor")];
+        let grab = |a: &str, b: &str| -> String {
+            let i = prod.find(a).unwrap_or_else(|| panic!("anchor {a:?}"));
+            let j = i + prod[i..].find(b).unwrap_or_else(|| panic!("anchor {b:?}"));
+            prod[i..j].to_string()
+        };
+        let bodies = [
+            grab("fn paint_stereo_meters(", "/// v276 (card t_b79d33a3): the ONE readout"),
+            grab("fn paint_spectrum(", "/// v163 (card t_5cf0f288): the ONE spectrum trace colour rule"),
+            grab("fn spec_color(", "/// v163 POINTS mode"),
+            grab("fn paint_trace_points(", "/// v163 (card t_5cf0f288) LINE mode"),
+            grab("fn paint_trace_line(", "/// v329 (card t_b8e71eeb)"),
+            v86_fn_region(prod, "fn spec_overlay(").to_string(),
+        ];
+        for (i, body) in bodies.iter().enumerate() {
+            for needle in ["kit::METER_", "kit::SPEC_", "Color32::WHITE"] {
+                assert!(
+                    !body.contains(needle),
+                    "MASTER painter #{i} reads the raw const {needle} — go through active_palette() (v390)"
+                );
+            }
+            // positive polarity: each body (bar the pure-lerp ramp) reads a palette
+            if i != 2 {
+                assert!(
+                    body.contains("active_palette()"),
+                    "MASTER painter #{i} must read active_palette()"
+                );
+            }
+        }
+        // the ramp rule takes the palette by reference (no thread-local read per cell)
+        assert!(
+            bodies[2].contains("pal: &crate::kit::Palette") && bodies[2].contains("pal.spec_lo"),
+            "spec_color must ride the palette's three ramp stops"
+        );
     }
 
     // ---- v389 (custom snap fractions 1/4): 1/N unit math -----------------

@@ -109,7 +109,8 @@ pub struct Resolved {
     pub id: String,
     pub name: String,
     pub base: Base,
-    /// Supplied `chrome.*` colors — the theme overlay on `kit::Palette`.
+    /// Supplied `chrome.*` + `data.*` colors (v390) — the theme overlay on
+    /// `kit::Palette` (the key prefix tells the group).
     pub chrome: BTreeMap<&'static str, [u8; 4]>,
     /// Supplied non-chrome tokens.
     pub tokens: BTreeMap<&'static str, TokenValue>,
@@ -817,7 +818,9 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                 Tok::Ok(tv) => {
                     pos.insert(tok.key, m.node.pos);
                     match (tok.key, &tv) {
-                        (_, TokenValue::Color(c)) if tok.key.starts_with("chrome.") => {
+                        (_, TokenValue::Color(c))
+                            if tok.key.starts_with("chrome.") || tok.key.starts_with("data.") =>
+                        {
                             chrome.insert(tok.key, *c);
                         }
                         _ => {
@@ -943,6 +946,22 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
             Some("sb_thumb_hi") => Some(p.sb_thumb_hi),
             _ => None,
         })
+        .or_else(|| match k.strip_prefix("data.") {
+            Some("spec_bed") => Some(p.spec_bed),
+            Some("spec_txt") => Some(p.spec_txt),
+            Some("spec_lo") => Some(p.spec_lo),
+            Some("spec_mid") => Some(p.spec_mid),
+            Some("spec_hi") => Some(p.spec_hi),
+            Some("spec_trace") => Some(p.spec_trace),
+            Some("spec_hold") => Some(p.spec_hold),
+            Some("meter_bed") => Some(p.meter_bed),
+            Some("meter_ok") => Some(p.meter_ok),
+            Some("meter_warn") => Some(p.meter_warn),
+            Some("meter_hot") => Some(p.meter_hot),
+            Some("meter_hold") => Some(p.meter_hold),
+            Some("meter_peak") => Some(p.meter_peak),
+            _ => None,
+        })
     };
     // (fg, bg) pairs from the design table § 3.1. Decorative hairlines
     // (sep/sep_soft/edge), the knob family and sb_track are exempt.
@@ -967,6 +986,35 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         ("chrome.readout", "visuals.panel_fill"),
         ("chrome.text", "visuals.selection_bg"),
         ("chrome.muted", "visuals.selection_bg"),
+        // v390 (card t_3300c7c1, S6): the data-palette floors (analog-overhaul
+        // § 3.2) — every spectrum tone that carries meaning vs ITS bed AND the
+        // panel; every meter band/scale tone vs the meter bed AND the panel.
+        // spec_grid / meter_bed / meter_track are decorative or surfaces
+        // (exempt, like the sep family). The panel pairs are checked only when
+        // the THEME supplied the data tone (a built-in tone never rejects the
+        // theme's own panel — see the loop).
+        ("data.spec_lo", "data.spec_bed"),
+        ("data.spec_mid", "data.spec_bed"),
+        ("data.spec_hi", "data.spec_bed"),
+        ("data.spec_trace", "data.spec_bed"),
+        ("data.spec_hold", "data.spec_bed"),
+        ("data.spec_txt", "data.spec_bed"),
+        ("data.spec_lo", "visuals.panel_fill"),
+        ("data.spec_mid", "visuals.panel_fill"),
+        ("data.spec_hi", "visuals.panel_fill"),
+        ("data.spec_trace", "visuals.panel_fill"),
+        ("data.spec_hold", "visuals.panel_fill"),
+        ("data.spec_txt", "visuals.panel_fill"),
+        ("data.meter_ok", "data.meter_bed"),
+        ("data.meter_warn", "data.meter_bed"),
+        ("data.meter_hot", "data.meter_bed"),
+        ("data.meter_hold", "data.meter_bed"),
+        ("data.meter_peak", "data.meter_bed"),
+        ("data.meter_ok", "visuals.panel_fill"),
+        ("data.meter_warn", "visuals.panel_fill"),
+        ("data.meter_hot", "visuals.panel_fill"),
+        ("data.meter_hold", "visuals.panel_fill"),
+        ("data.meter_peak", "visuals.panel_fill"),
     ];
     let mut loop_guard = 0;
     loop {
@@ -974,11 +1022,16 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         if loop_guard > pairs.len() * 2 + 4 {
             break;
         }
-        let mut rejected: Option<(&'static str, String)> = None;
+        let mut rejected: Option<(Vec<&'static str>, String)> = None;
         for (fg, bg) in pairs {
             let fg_supplied = chrome.contains_key(fg) || tokens.contains_key(*fg);
             let bg_supplied = chrome.contains_key(bg) || tokens.contains_key(*bg);
             if !fg_supplied && !bg_supplied {
+                continue;
+            }
+            // v390: a BUILT-IN data tone never rejects a theme's panel (a
+            // theme that only re-surfaces the panel keeps the stock meter).
+            if fg.starts_with("data.") && !fg_supplied && bg.starts_with("visuals.") {
                 continue;
             }
             let (Some(f), Some(b)) = (tok_color(fg, &tokens, &palette), tok_color(bg, &tokens, &palette)) else {
@@ -990,7 +1043,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                 // one the author just wrote); the base value then inherits.
                 let victim = if fg_supplied { *fg } else { *bg };
                 rejected = Some((
-                    victim,
+                    vec![victim],
                     format!(
                         "ratio {:.2} < {:.2} vs {}",
                         ratio,
@@ -1001,14 +1054,47 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                 break;
             }
         }
+        // v390 (S6, § 3.2): the two STRUCTURAL data rules, judged on the
+        // palette the floors left. (1) the spectrum ramp must be strictly
+        // luminance-monotone (lo < mid < hi) — a theme cannot make loud look
+        // quiet; every supplied stop is dropped so the built-in ramp returns.
+        // (2) the keep-peaks hold trace must differ from the peak caps — two
+        // layers on one hue are indistinguishable (v276 intent).
+        if rejected.is_none() {
+            let ramp = ["data.spec_lo", "data.spec_mid", "data.spec_hi"];
+            if ramp.iter().any(|k| chrome.contains_key(k)) {
+                let (a, b, c) = (
+                    crate::kit::rel_luminance(palette.spec_lo),
+                    crate::kit::rel_luminance(palette.spec_mid),
+                    crate::kit::rel_luminance(palette.spec_hi),
+                );
+                if !(a < b && b < c) {
+                    rejected = Some((
+                        ramp.iter().copied().filter(|k| chrome.contains_key(k)).collect(),
+                        format!(
+                            "ramp not strictly luminance-monotone (lo {a:.3} < mid {b:.3} < hi {c:.3} required)"
+                        ),
+                    ));
+                }
+            }
+        }
+        if rejected.is_none()
+            && (chrome.contains_key("data.spec_trace") || chrome.contains_key("data.spec_hold"))
+            && palette.spec_trace == palette.spec_hold
+        {
+            let victim = if chrome.contains_key("data.spec_hold") { "data.spec_hold" } else { "data.spec_trace" };
+            rejected = Some((vec![victim], "equals the other peak layer (trace must differ from hold)".to_string()));
+        }
         match rejected {
-            Some((victim, msg)) => {
-                let p = pos.get(&victim).copied().unwrap_or(jsonc::Pos { line: 1, col: 1 });
-                diags.push(Diag::warn(file, p, format!("{victim} {msg}")));
-                chrome.remove(&victim);
-                tokens.remove(&victim);
-                pos.remove(&victim);
-                // Rebuild the palette without the rejected tone.
+            Some((victims, msg)) => {
+                for victim in victims {
+                    let p = pos.get(&victim).copied().unwrap_or(jsonc::Pos { line: 1, col: 1 });
+                    diags.push(Diag::warn(file, p, format!("{victim} {msg}")));
+                    chrome.remove(&victim);
+                    tokens.remove(&victim);
+                    pos.remove(&victim);
+                }
+                // Rebuild the palette without the rejected tone(s).
                 palette = crate::kit::palette_from_chrome(&chrome);
             }
             None => break,
