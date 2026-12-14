@@ -78111,11 +78111,15 @@ mod tests {
         assert_eq!(app.trk_color[0], Some(4), "track default set from the strip");
         assert_eq!(app.status, "track 1 color: teal", "status echoes");
         // Chips paint in BOTH panels: lane tag (grid side) + strip header.
-        let (r, g, b, _) = CLIP_PALETTE[4].to_tuple();
-        let chips = painted_rects(&mut app, &ctx, (r, g, b))
-            .into_iter()
-            .filter(|rq| rq.width() < 20.0)
-            .collect::<Vec<_>>();
+        // v475 RETARGET: the strip chip is now a 3 px edge tab, below
+        // `painted_rects`' 4 px floor — read it through the palette-fill
+        // census (`v475_frame`, the same 7 px-tall chip filter).
+        let (_t, _w, chips) = v475_frame(
+            &mut app,
+            &ctx,
+            egui::vec2(1440.0, 853.0),
+            egui::pos2(20.0, 18.0),
+        );
         assert!(chips.iter().any(|rq| rq.center().x < 400.0), "lane-tag chip paints");
         assert!(
             chips.iter().any(|rq| rq.center().x > 1000.0),
@@ -78147,12 +78151,14 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.trk_color[0], None, "reset clears the track default");
         assert!(app.status.contains("color reset"), "status: {}", app.status);
-        let (r, g, b, _) = CLIP_PALETTE[4].to_tuple();
-        let chips = painted_rects(&mut app, &ctx, (r, g, b))
-            .into_iter()
-            .filter(|rq| rq.width() < 20.0)
-            .count();
-        assert_eq!(chips, 0, "both chips are gone after reset");
+        // v475 RETARGET: palette-fill census (the strip chip is a 3 px tab).
+        let (_t, _w, chips) = v475_frame(
+            &mut app,
+            &ctx,
+            egui::vec2(1440.0, 853.0),
+            egui::pos2(20.0, 18.0),
+        );
+        assert_eq!(chips.len(), 0, "both chips are gone after reset: {chips:?}");
     }
 
     // ---- v61 (S12): track templates ---------------------------------------
