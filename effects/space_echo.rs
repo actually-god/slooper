@@ -390,8 +390,9 @@ extern "C" fn destroy(state: *mut core::ffi::c_void) {
 
 #[inline]
 fn one_c(fc_hz: f64, sr: f64) -> f64 {
-    // one-pole lowpass coefficient
-    (-(core::f64::consts::TAU * fc_hz.max(20.0) / sr)).exp()
+    // one-pole lowpass coefficient (v492: shared dsp law; the 20 Hz floor
+    // stays here — it is this script's voice, not math)
+    dsp::one_pole_hz(fc_hz.max(20.0), sr)
 }
 
 /// One-pole DC blocker (high-pass) state: previous input and output.
@@ -723,8 +724,8 @@ extern "C" fn gui_draw(
         unsafe { (*(state as *mut SpaceEcho)).gui_open.store(1, Relaxed) };
     }
 
-    let gp = |k: u32| unsafe { (api.get_param)(c, k) };
-    let sp = |k: u32, v: f32| unsafe { (api.set_param)(c, k, v) };
+    let gp = |k: u32| (api.get_param)(c, k);
+    let sp = |k: u32, v: f32| (api.set_param)(c, k, v);
 
     let w = fr.width;
     let h = fr.height;
@@ -739,7 +740,7 @@ extern "C" fn gui_draw(
     gs.hist.remove(0);
     gs.hist.push(lvl);
 
-    unsafe {
+    {
         (api.rect_filled)(c, 8.0, 8.0, w - 16.0, canvas_h, 0.09, 0.10, 0.13, 1.0);
         // history trace — bottom-up like the EQ's analyser: silence sits at
         // the floor, louder input climbs toward the top (0 dBFS). The old
