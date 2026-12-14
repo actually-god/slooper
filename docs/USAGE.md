@@ -898,10 +898,17 @@ checkbox. On the grid toolbar:
   `0`, letters, a sign, a decimal point, more than 1024, or a step shorter
   than one sample — is refused with a status message and nothing changes.
   Typing a value a built-in already is (e.g. `16`) just selects that row.
-  Saved fractions are listed (smallest N first, up to 32) in BOTH dropdowns
-  and survive restarts; each dropdown remembers its own pick. Picking a
-  built-in row switches back to it. While a custom snap is on, the timeline
-  draws its grid lines like any other snap step.
+  Saved fractions are listed (smallest N first, up to 32) in EVERY snap and
+  quantize dropdown — the grid header's, the **piano roll's** snap dropdown
+  and the **automation manager's** snap dropdown all carry the same list and
+  the same entry row, so a fraction saved in one shows in the others the
+  next time you open them, and survives restarts. The roll's snap dropdown
+  is the header's snap (one setting): the roll's note steps, paint and
+  arrow-key nudges all use the selected fraction; the automation manager
+  keeps its own pick and nudges/snaps its nodes by it. Picking a built-in
+  row switches back to it. While a custom snap is on, the timeline draws its
+  grid lines like any other snap step. (The metronome click subdivision keeps
+  the six built-in rows.)
 - **auto-quantize** — every fresh recording is quantized on the way into
   the rack.
 
