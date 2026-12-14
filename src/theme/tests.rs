@@ -188,7 +188,10 @@ fn v331_overlay_backcompat_identical() {
         // pre-merge v331 tree (quick2 2212/0) and the merge's only resolution
         // change is v330's token map entry; `hello` (no tint block) still
         // matches its pre-T4 golden byte-for-byte below.
-        ("minimal", "677b4eea701777a63e8fa74dc9f0e2335b29d7e929e9b0430ce16dbd797016aa"),
+        // v447 (card t_1b6068af) RE-CAPTURED again (law 10 retarget): the ONLY
+        // delta is the retired `roll.zoom_buttons` surface row leaving the
+        // bundled minimal theme's `surfaces` map (the roll's -/+ pair is gone).
+        ("minimal", "f38b8316e606d9c873010f3fcdc0528c6e70a28f322c7a296ac53939b8d81ce7"),
         ("hello", "550b4747c1731021fdfd376c05ce18952c1bd8c4141320c32769bb86e2d7629d"),
     ];
     for (id, src) in [
