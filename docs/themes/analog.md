@@ -24,8 +24,7 @@
 > this table's "alternate path" column as it ships. **v398 (S4):** the fader / pan / master
 > sliders, the mute / solo switches and the REC lamp are now REPLACING skins (the skin is the
 > whole paint, the base rail / handle / frame are suppressed — not covered) and carry their
-> own printed scale; the `ticks` overlay is retired. The knob row (S5) and the MASTER spectrum
-> skins (S7) are still to come.
+> own printed scale; the `ticks` overlay is retired. The MASTER spectrum skins (S7) are still to come.
 
 ## The look, piece by piece (each → its alternate path)
 
