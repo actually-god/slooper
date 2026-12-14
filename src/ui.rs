@@ -112179,7 +112179,7 @@ mod tests {
         use super::igraph_view::tests::mock_snapshot;
         use crate::igraph::{NodePort, PortKind};
         let np = |s: &str, out: bool| NodePort { short: s.into(), is_output: out, kind: PortKind::Audio, physical: true };
-        let (mut app, ctx) = v301_app("v436-devs");
+        let (mut app, ctx) = v301_app("v437-devs");
         let mut snap = mock_snapshot();
         // node 2 = carla (wired external, no ports -> no device column); give
         // two NEW unwired clients ports: a USB interface and a system sink.
@@ -112210,7 +112210,7 @@ mod tests {
     #[test]
     fn v437_route_all_ui_empty_state_kept_with_devices() {
         use crate::igraph::{GraphNode, GraphSnapshot, NodeKind, NodePort, PortKind};
-        let (mut app, ctx) = v301_app("v436-empty");
+        let (mut app, ctx) = v301_app("v437-empty");
         let me = GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None, ports: Vec::new() };
         let dev = GraphNode { client: "alsa_output.usb-X".into(), pid: None, kind: NodeKind::External, version: None, backend: None,
             ports: vec![NodePort { short: "playback_FL".into(), is_output: false, kind: PortKind::Audio, physical: true }] };
