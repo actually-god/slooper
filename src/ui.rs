@@ -31084,6 +31084,31 @@ fn wheel_uncovered(ctx: &egui::Context) -> bool {
     })
 }
 
+/// v418 (card t_7064e4d8): is a floating window's title-bar chip COVERED by
+/// another floating window? The dock-button / link chips ride a Foreground
+/// layer (egui windows cannot host title-bar widgets), and egui paints
+/// Foreground ABOVE every `Order::Middle` window — so without this gate a
+/// lower window's chip shows THROUGH the window stacked over its title bar.
+/// A chip counts as covered when the topmost window layer at its centre or
+/// any corner is a `Middle` layer that is NOT the owner (identified by its
+/// area rect == the window's own rect). Paint-only: the geometry and the
+/// press hit-test are untouched.
+fn win_chip_occluded(ctx: &egui::Context, own: &[f32; 4], chip: egui::Rect) -> bool {
+    let same = |a: egui::Rect| {
+        (a.min.x - own[0]).abs() <= 1.5
+            && (a.min.y - own[1]).abs() <= 1.5
+            && (a.width() - own[2]).abs() <= 1.5
+            && (a.height() - own[3]).abs() <= 1.5
+    };
+    let probes = [chip.center(), chip.left_top(), chip.right_top(), chip.left_bottom(), chip.right_bottom()];
+    probes.iter().any(|p| {
+        ctx.layer_id_at(*p).is_some_and(|l| {
+            l.order == egui::Order::Middle
+                && ctx.memory(|m| m.area_rect(l.id)).is_some_and(|a| !same(a))
+        })
+    })
+}
+
 fn is_docked(app: &App, idx: usize) -> bool {
     if idx < 4 {
         app.side_wins.dock[idx][0] == 1
@@ -33953,7 +33978,12 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                 continue;
             }
             let br = win_dock_btn_rect(&r);
-            let hot = hover.map(|h| br.expand(2.0).contains(h)).unwrap_or(false);
+            // v418: a chip covered by a window stacked above its owner
+            // paints NOTHING (chip, hover highlight, tooltip) — see
+            // `win_chip_occluded`. The mixer's link chip gates the same
+            // way on its own rect below.
+            let dock_covered = win_chip_occluded(ui.ctx(), &r, br);
+            let hot = !dock_covered && hover.map(|h| br.expand(2.0).contains(h)).unwrap_or(false);
             let (fill, stroke) = if hot {
                 (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::active_palette().accent))
             } else {
@@ -33962,6 +33992,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     egui::Stroke::new(1.0, crate::kit::active_palette().muted),
                 )
             };
+            if !dock_covered {
             p.rect_filled(br, 3.0, fill);
             p.rect_stroke(br, 3.0, stroke, egui::StrokeKind::Inside);
             // Vector icon: a pane docking into the right edge of a frame
@@ -34005,6 +34036,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     Color32::from_gray(210),
                 );
             }
+            }
             // v277 (card t_e780ec9c): the mixer's link/unlink chip —
             // immediately LEFT of the dock button, same Foreground-layer
             // mechanism. Selected (OWN LAYOUT, the non-default mode) = the
@@ -34014,6 +34046,11 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             // the hit-test rides `win_link_chip_rect` (the same fn).
             if idx == 3 {
                 let cr = win_link_chip_rect(&r);
+                // v418: covered by a window stacked above -> paint nothing
+                // (last item of the loop body, so `continue` skips only this).
+                if win_chip_occluded(ui.ctx(), &r, cr) {
+                    continue;
+                }
                 let chip_hot = hover.map(|h| cr.expand(2.0).contains(h)).unwrap_or(false);
                 // v335: EFFECTIVE state + forced-off hover (the ONE
                 // state helper shared with the docked widget).
@@ -118814,6 +118851,98 @@ mod tests {
         click(&mut app, &ctx);
         assert!(app.backend.engine.chain_enabled(0), "column click turns chain back on");
         assert!(app.status.contains("track 1 FX chain ON"), "echo: {}", app.status);
+    }
+
+    // ---- v418 (card t_7064e4d8): title-bar chips never paint through a
+    // window stacked above their owner --------------------------------------
+
+    /// One frame; returns the visual bounds of every shape on the
+    /// `win-dock-btn` Foreground layer THAT frame (read inside the run,
+    /// before egui drains the graphics layers).
+    fn v418_chip_bounds(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::Rect> {
+        let mut bounds = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                events,
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| {
+                app.ui_root(ui);
+                let lid = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("win-dock-btn"));
+                bounds = ui.ctx().graphics(|g| {
+                    g.get(lid)
+                        .map(|pl| pl.all_entries().map(|c| c.shape.visual_bounding_rect()).collect())
+                        .unwrap_or_default()
+                });
+            },
+        );
+        out.textures_delta.clear();
+        bounds
+    }
+
+    /// Two FLOATING windows, the upper one (monitor idx 2 is drawn after
+    /// the rack idx 0 = on top) covering the lower one's dock-button
+    /// corner: the covered chip — body AND hover highlight/tooltip — paints
+    /// NOTHING; the topmost window keeps its own chip; once the cover moves
+    /// away the lower chip is back (control: the gate is occlusion, not a
+    /// blanket removal).
+    #[test]
+    fn v418_dock_chip_hidden_under_covering_window() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut app = headless_app("v418chip");
+        frame(&mut app, &ctx, vec![]);
+        float_out(&mut app, 0);
+        float_out(&mut app, 2);
+        let lo = [600.0f32, 300.0, 400.0, 235.0]; // rack (lower)
+        let hi = [850.0f32, 280.0, 400.0, 235.0]; // monitor (covers lo's chip)
+        for (i, r) in [(0usize, lo), (2usize, hi)] {
+            *win_rect_mut(&mut app, i) = r;
+            app.request_float_rect(i, r);
+        }
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let lo_chip = win_dock_btn_rect(&win_rect(&app, 0));
+        let hi_chip = win_dock_btn_rect(&win_rect(&app, 2));
+        let hi_rect = {
+            let r = win_rect(&app, 2);
+            egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
+        };
+        assert!(hi_rect.contains_rect(lo_chip), "pin geometry: the cover swallows the lower chip");
+        assert!(win_visible(&app, 0) && win_visible(&app, 2) && !is_docked(&app, 0) && !is_docked(&app, 2));
+
+        let hits = |b: &[egui::Rect], r: egui::Rect| b.iter().any(|s| s.intersects(r));
+        // Idle AND hovering the covered chip (hot highlight + tooltip).
+        for hover in [false, true] {
+            if hover {
+                let _ = v418_chip_bounds(&mut app, &ctx, vec![moved(lo_chip.center())]);
+            }
+            let b = v418_chip_bounds(&mut app, &ctx, vec![]);
+            assert!(hits(&b, hi_chip), "the topmost window's own chip still paints: {b:?}");
+            assert!(
+                !hits(&b, lo_chip.expand(2.0)),
+                "covered chip must not paint at all (hover={hover}): {b:?}"
+            );
+        }
+        // Control: slide the cover away — the lower chip paints again.
+        let away = [850.0f32, 600.0, 400.0, 235.0];
+        *win_rect_mut(&mut app, 2) = away;
+        app.request_float_rect(2, away);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let b = v418_chip_bounds(&mut app, &ctx, vec![]);
+        assert!(hits(&b, lo_chip), "uncovered chip paints again: {b:?}");
     }
 }
 
