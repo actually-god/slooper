@@ -8118,14 +8118,20 @@ impl App {
             // master slots stay slider-only — an honest v272 limit. The
             // requests are still DROPPED so a stale one cannot fire.
             if ed.loop_i != FX_MASTER {
+                // v500: the editor's `v` is the param's NATIVE value; the
+                // menu / Set-value dialog / bound curve speak the
+                // normalized automation domain — hand them the position.
+                let nrm = |ed: &crate::fxgui::FxEditor, k: usize, v: f32| {
+                    ed.desc.params.get(k).map_or(v, |pd| pd.norm(v))
+                };
                 ctx_req = ed
                     .ctx_menu
                     .take()
-                    .map(|(k, v, _)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), v));
+                    .map(|(k, v, _)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), nrm(ed, k, v)));
                 dbl_req = ed
                     .dbl_set
                     .take()
-                    .map(|(k, v)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), v));
+                    .map(|(k, v)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), nrm(ed, k, v)));
             } else {
                 ed.ctx_menu.take();
                 ed.dbl_set.take();
@@ -13594,6 +13600,26 @@ impl App {
         self.status = msg;
     }
 
+    /// v500: write one script-FX param in its NATIVE declared unit (row
+    /// table + live instance + persist flag). The shared tail of the
+    /// automation-domain apply (after `ParamDesc::denorm`) and the MCP
+    /// native-unit setter. False = not a script row / no such param.
+    fn apply_fx_script_native(&mut self, track: usize, r: usize, i: usize, v: f32) -> bool {
+        let Some(ChainRow::Script { params, .. }) = self.fx_rows[track].get_mut(r) else {
+            return false;
+        };
+        let Some(p) = params.get_mut(i) else {
+            return false;
+        };
+        *p = v;
+        if let Some(Some(inst)) = self.fx_live[track].get(r).cloned() {
+            inst.set_param(i, v);
+        }
+        self.fx_save_pending = true;
+        self.status = format!("set effect row {r} param {i} = {v:.3}");
+        true
+    }
+
     /// v29 R7: apply a value in the TARGET's own domain (the units
     /// `target_range` describes) straight to the control — shared by the
     /// "Set value" dialog and by MIDI value bindings.
@@ -13677,20 +13703,21 @@ impl App {
                 let (Ok(r), Ok(i)) = (r.parse::<usize>(), i.parse::<usize>()) else {
                     return false;
                 };
-                let applied = if let Some(ChainRow::Script { params, stem, .. }) =
-                    self.fx_rows[track].get_mut(r)
-                {
-                    if let Some(p) = params.get_mut(i) {
-                        *p = v;
-                        if let Some(Some(inst)) = self.fx_live[track].get(r).cloned() {
-                            inst.set_param(i, v);
-                        }
-                        let _ = stem;
-                        self.fx_save_pending = true;
-                        true
-                    } else {
-                        false
-                    }
+                // v500: this seam speaks the AUTOMATION domain (normalized
+                // 0..=1 — value-bind knobs, the Set-value dialog); a script
+                // row stores its declared native units, so map through the
+                // declared range. `mcp05_fx_set_param` (MCP, native units)
+                // calls `apply_fx_script_native` directly instead.
+                let v = match self.fx_rows[track].get(r) {
+                    Some(ChainRow::Script { stem, .. }) => self
+                        .fx_registry
+                        .desc(stem)
+                        .and_then(|d| d.params.get(i))
+                        .map_or(v, |pd| pd.denorm(v)),
+                    _ => v,
+                };
+                let applied = if self.apply_fx_script_native(track, r, i, v) {
+                    true
                 } else if let Some(ChainRow::Vst {
                     entry: Some(e),
                     params,
@@ -18166,6 +18193,57 @@ impl App {
         placed: &mut Option<u8>,
         curve_echo: &mut Option<String>,
     ) {
+        // v505 (card t_1135b568, UI sweep roll-scroll): below the content's
+        // natural size (the window floor is 80x70, far under the toolbar's
+        // width and the canvas's 120 px floor) the toolbar's trailing
+        // controls, the canvas and the footer were silently CLIPPED. The
+        // whole body now rides the shared `kit::solid_scroll` (v89 chrome):
+        // bars paint only on overflow, none when it fits. An unbounded
+        // region (auto-sized float) has no frame to scroll inside, so it
+        // paints straight through (the `body_clipped` rule).
+        if !ui.available_size().is_finite() {
+            return self.roll_body(
+                ui, roll, sec_per_beat, step_sec, min_len_ticks, playhead, sr, save, clear,
+                preview, stop_preview, audition, placed, curve_echo,
+            );
+        }
+        let out = crate::kit::solid_scroll(
+            ui,
+            |a| a.id_salt("roll_body_scroll").auto_shrink([false, false]),
+            |ui| {
+                self.roll_body(
+                    ui, roll, sec_per_beat, step_sec, min_len_ticks, playhead, sr, save, clear,
+                    preview, stop_preview, audition, placed, curve_echo,
+                )
+            },
+        );
+        // Published for the v505 pin: (content size, viewport size).
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(ROLL_SCROLL_EXTENT),
+                (out.content_size, out.inner_rect.size()),
+            )
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn roll_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        roll: &mut PianoRoll,
+        sec_per_beat: f64,
+        step_sec: f64,
+        min_len_ticks: u32,
+        playhead: u64,
+        sr: u32,
+        save: &mut bool,
+        clear: &mut bool,
+        preview: &mut bool,
+        stop_preview: &mut bool,
+        audition: &mut Option<u8>,
+        placed: &mut Option<u8>,
+        curve_echo: &mut Option<String>,
+    ) {
         // v443: the start-section axis (None = one section = legacy).
         let roll_axis = self.roll_start_section(roll.edit_asset);
         // ---- toolbar ----
@@ -21911,7 +21989,17 @@ impl App {
     }
     /// The GUI's own value-apply seam (rows + live instance + persist),
     /// addressed exactly like a value-bind target.
+    ///
+    /// v500: MCP `plugin.param.set` speaks each param's NATIVE declared
+    /// unit (validate_value range-checks it), so a script row writes
+    /// through `apply_fx_script_native` — NOT the normalized automation
+    /// domain `apply_target_value` carries. Hosted rows keep the
+    /// (normalized) target seam.
     pub(crate) fn mcp05_fx_set_param(&mut self, t: usize, r: usize, k: usize, v: f32) -> bool {
+        let t = t.min(self.n_tracks - 1);
+        if self.apply_fx_script_native(t, r, k, v) {
+            return true;
+        }
         self.apply_target_value(t, &format!("fx:{r}:{k}"), v)
     }
     pub(crate) fn mcp05_synth_set_param(&mut self, t: usize, k: usize, v: f32) -> bool {
@@ -31641,6 +31729,8 @@ pub(crate) fn win_id_hints(app: &App) -> String {
 /// pre-pass). Drift here = the gate checks a layer nobody paints on =
 /// the roll silently yields the wheel forever.
 const ROLL_WIN_ID: &str = "piano_roll_win";
+/// v505: ctx temp-data key of the roll body scroll extent (content, viewport).
+const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
 /// v385: the automation manager's floating-window id (same law).
 const AUTO_WIN_ID: &str = "dynwin-auto";
 
@@ -64984,7 +65074,7 @@ mod tests {
     fn v265_nb_one_law_source() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         let auto = v86_fn_region(prod, "fn auto_inner(");
         let table = concat!("automation::", "CURVE_TYPES");
         assert!(roll.contains(table), "the roll strip must use the shared preset table");
@@ -90499,6 +90589,90 @@ mod tests {
         }
     }
 
+    /// v510 (card t_fe7afbbb): POINTS bars cover the FULL panel at any
+    /// width. Pre-fix the painter clamped the bar count to the 1024-cell
+    /// grid while the pitch stayed 3 px, so a 3840 pt (4K) panel painted
+    /// bars only over its left 3072 pt (80 %). The pin paints wideband
+    /// noise at 3840 / 5485 pt and demands (a) the LAST painted bar
+    /// reaches the panel right edge, (b) every bar equal-width, (c) the
+    /// painted bar count == the geometry's bar count (no empty bars), and
+    /// (d) the v274 law is unchanged at 3072 pt (3 px pitch, 1024 bars).
+    #[test]
+    fn v510_points_bars_reach_right_edge_on_wide_panel() {
+        use crate::meter::{spec_bar_geometry, MasterMeter, DISPLAY_POINTS, FFT_WINDOW};
+        let mut mm = MasterMeter::new(48_000);
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        let mut state: u32 = 987_654_321;
+        for _ in 0..FFT_WINDOW {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = 0.3 * ((state >> 8) as f32 / 8_388_608.0 - 1.0);
+            buf.push(v);
+            buf.push(v);
+        }
+        mm.feed(&buf);
+        mm.refresh_display(0.0);
+        assert_eq!(mm.disp_db.len(), DISPLAY_POINTS);
+        // v274 law untouched at the boundary
+        let (n3072, p3072) = spec_bar_geometry(3072.0);
+        assert_eq!((n3072, p3072), (1024, 3.0), "v274 law at 3072 pt");
+        for &width in &[3840.0f32, 5485.0] {
+            let (n_bars, pitch) = spec_bar_geometry(width);
+            assert!(n_bars <= DISPLAY_POINTS, "width {width}: bars {n_bars} > cells");
+            let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(width, 100.0));
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, false));
+            out.textures_delta.clear();
+            let mut bottom_xs: Vec<f32> = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Mesh(m) = &cs.shape {
+                    for v in &m.vertices {
+                        let (r, g, b, a) = v.color.to_tuple();
+                        if a < 100 || (r == g && g == b) {
+                            continue; // dim / neutral (caps, text, grid)
+                        }
+                        if (r as i16 - 24).abs() <= 8 && (g as i16 - 24).abs() <= 8 && (b as i16 - 29).abs() <= 8 {
+                            continue; // bg
+                        }
+                        if (r as i16 - 58).abs() <= 8 && (g as i16 - 58).abs() <= 8 && (b as i16 - 66).abs() <= 8 {
+                            continue; // grid
+                        }
+                        if (v.pos.y - rect.max.y).abs() < 0.01 {
+                            bottom_xs.push(v.pos.x);
+                        }
+                    }
+                }
+            }
+            bottom_xs.sort_by(f32::total_cmp);
+            assert!(!bottom_xs.is_empty(), "width {width}: no bars painted");
+            let painted = bottom_xs.len() / 2;
+            let last_right = *bottom_xs.last().unwrap();
+            assert!(
+                last_right >= width - 1.0,
+                "width {width}: last bar ends at {last_right}, panel right edge {width} — right side unpainted ({painted} bars of {n_bars})"
+            );
+            assert_eq!(
+                painted, n_bars,
+                "width {width}: painted bars {painted} != geometry bars {n_bars} (empty/clamped bars)"
+            );
+            for pair in bottom_xs.as_chunks::<2>().0 {
+                assert!(
+                    (pair[1] - pair[0] - (pitch - 1.0)).abs() < 0.01,
+                    "width {width}: bar width {} != law {}",
+                    pair[1] - pair[0],
+                    pitch - 1.0
+                );
+            }
+        }
+    }
+
     /// AC2b (extends the spec-1 family): a sine at low / mid / high
     /// frequency paints its brightest bar at the log-x position of that
     /// frequency — ±3 px covers the bar's half-width (1.5 px) plus the
@@ -96441,7 +96615,7 @@ mod tests {
             "COL_ROLL_SEL must ALIAS the grid cap token, never re-fork it"
         );
         // (b) The roll painter carries NONE of those literals inline.
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         for b in [
             "from_rgb(120, 185, 255)",
             "from_rgb(80, 150, 245)",
@@ -96769,6 +96943,129 @@ mod tests {
         crate::tune::set(back.0, back.1);
     }
 
+    /// v505: (scroll extent content/viewport, bar rects, texts).
+    type V505Run = ((egui::Vec2, egui::Vec2), Vec<egui::Rect>, Vec<(String, egui::Rect, egui::Rect)>);
+
+    /// v505 helper: run `n` frames at `screen` (optionally with extra events on
+    /// the last one) and return (scroll extent content/viewport, bar-ish rects
+    /// (the shared solid scrollbar chrome), texts).
+    fn v505_roll_run(
+        app: &mut App,
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> V505Run {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
+        let mut bars = Vec::new();
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Rect(rs) => {
+                    let (w, h) = (rs.rect.width(), rs.rect.height());
+                    // solid bar chrome: ~4..12 px thick, below the canvas, inside the window
+                    if rs.fill.a() > 0 && h > 3.0 && h <= 12.0 && w >= 20.0 && wr.contains_rect(rs.rect) {
+                        bars.push(rs.rect);
+                    }
+                }
+                egui::epaint::Shape::Text(t) => {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    texts.push((t.galley.text().trim().to_string(), r, cs.clip_rect));
+                }
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        let e: (egui::Vec2, egui::Vec2) =
+            ctx.data(|d| d.get_temp(egui::Id::new(ROLL_SCROLL_EXTENT))).expect("roll scroll extent published");
+        (e, bars, texts)
+    }
+
+    #[test]
+    fn v505_roll_body_scrolls_when_it_cannot_fit() {
+        // Law 6: the bars come from the shared `kit::solid_scroll`. Default
+        // size: the content fits, NO scroll chrome. Folded / minimum / tiny
+        // windows: the body overflows, the extent covers the whole content
+        // (content > viewport on the overflowing axis) and a bar paints.
+        for (label, sz, over_x) in [
+            ("default", egui::vec2(1440.0, 853.0), false),
+            ("fold853", egui::vec2(853.0, 600.0), true),
+            ("min", egui::vec2(560.0, 380.0), true),
+            ("tiny", egui::vec2(300.0, 200.0), true),
+        ] {
+            let mut app = headless_app("v505scroll");
+            let ctx = egui::Context::default();
+            app.piano_roll = Some(Box::new(v166_roll_rig()));
+            let mut r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+            for _ in 0..4 {
+                r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+            }
+            let ((content, view), bars, _) = r;
+            // the bar TRACK spans the viewport width (footer slider rails are 100 px)
+            let bars: Vec<egui::Rect> = bars.into_iter().filter(|b| b.width() >= view.x - 2.0).collect();
+            if over_x {
+                assert!(content.x > view.x + 1.0, "{label}: content {content:?} must outgrow viewport {view:?} horizontally");
+                assert!(!bars.is_empty(), "{label}: an overflowing roll body paints a scrollbar");
+            } else {
+                assert!(content.x <= view.x + 1.0 && content.y <= view.y + 1.0, "{label}: fits ({content:?} vs {view:?})");
+                assert!(bars.is_empty(), "{label}: no scrollbar when the content fits: {bars:?}");
+            }
+        }
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        let inner = v86_fn_region(prod, "fn roll_inner(");
+        assert!(
+            inner.contains(concat!("kit::solid_", "scroll(")),
+            "roll_inner rides the shared kit helper (no twin)"
+        );
+        assert!(!inner.contains("ScrollArea::"), "no hand-rolled ScrollArea in roll_inner");
+    }
+
+    #[test]
+    fn v505_roll_trailing_toolbar_controls_reachable_by_scroll() {
+        // At the minimum window the toolbar's trailing `save` button is clipped
+        // away; a horizontal wheel over the toolbar scrolls it into view.
+        let sz = egui::vec2(560.0, 380.0);
+        let mut app = headless_app("v505reach");
+        let ctx = egui::Context::default();
+        app.piano_roll = Some(Box::new(v166_roll_rig()));
+        let mut r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+        for _ in 0..4 {
+            r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+        }
+        let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
+        let shown = |texts: &[(String, egui::Rect, egui::Rect)]| {
+            texts.iter().any(|(t, g, c)| t == "save" && c.intersects(*g) && wr.contains_rect(*g))
+        };
+        assert!(!shown(&r.2), "premise: save is clipped at the minimum size");
+        // park the pointer on the toolbar row (not the canvas) and wheel right
+        let cv = app.piano_roll.as_ref().unwrap().canvas_rect.unwrap();
+        let hp = egui::pos2(wr.min.x + 40.0, cv.min.y - 8.0);
+        r = v505_roll_run(&mut app, &ctx, sz, vec![egui::Event::PointerMoved(hp)]);
+        for _ in 0..3 {
+            r = v505_roll_run(&mut app, &ctx, sz, vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-2000.0, 0.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            }]);
+        }
+        for _ in 0..4 {
+            r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+        }
+        assert!(shown(&r.2), "scrolled right: the trailing save button is reachable");
+    }
+
     #[test]
     fn v463_roll_footer_hint_stays_inside_window() {
         let (mut app, ctx) = v166_open_roll("v463hint");
@@ -96787,7 +97084,7 @@ mod tests {
     fn v447_roll_dead_controls_source_gone() {
         let src = include_str!("ui.rs");
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         let active: Vec<&str> =
             roll.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
         let has = |needle: &str| active.iter().any(|l| l.contains(needle));
@@ -108042,7 +108339,7 @@ mod tests {
     fn v247_roll_membership_set_source_law() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         let build = concat!(
             "let sel_note_set: HashSet<usize> = roll.sel_notes",
             ".iter().copied().collect();"
@@ -123839,3 +124136,8 @@ mod tests {
 #[cfg(test)]
 #[path = "mcp/script/tests.rs"]
 mod v405_script_pins;
+
+// v500: script-FX automation / value-bind native-range pins (private App fields).
+#[cfg(test)]
+#[path = "ui/v500_fx_native_range_tests.rs"]
+mod v500_fx_native_range_pins;

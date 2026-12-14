@@ -46,6 +46,27 @@ pub(crate) const SB_THUMB: Color32 = Color32::from_gray(120);
 /// v254: hover/press highlight for the manual scrollbar thumb (the
 /// every-hover-has-feedback law; the piano-roll bars predate it).
 pub(crate) const SB_THUMB_HI: Color32 = Color32::from_gray(155);
+/// v505 (card t_1135b568, UI sweep roll-scroll): the ONE overflow-scroll
+/// wrapper — a `ScrollArea` on egui's SOLID bar style (the v89 chrome the
+/// sampler map, drum grid and hosted-embed scroll already use: a dormant
+/// 2 px floating bar reads as "no scrollbar here"). The bars paint ONLY
+/// while the content overflows (`VisibleWhenNeeded`, egui's default), so
+/// a surface that fits shows no chrome. `shape` configures the area
+/// (id_salt / auto_shrink / max_*); the spacing override is scoped to the
+/// call. New "content can outgrow its frame" surfaces call this instead
+/// of re-spelling the three-line idiom.
+pub(crate) fn solid_scroll<R>(
+    ui: &mut Ui,
+    shape: impl FnOnce(egui::ScrollArea) -> egui::ScrollArea,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let old = ui.spacing().scroll;
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    let out = shape(egui::ScrollArea::both()).show(ui, body);
+    ui.spacing_mut().scroll = old;
+    out
+}
+
 /// Bridge caption text (dark theme). Light mode resolves through `Kit`.
 pub(crate) const TEXT: Color32 = Color32::from_gray(170);
 pub(crate) const MUTED: Color32 = Color32::from_gray(110);
