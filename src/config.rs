@@ -393,7 +393,9 @@ pub enum ChainSave {
         bypass: bool,
         /// v189 (MIX-SC-1): per-consumer sidechain sources for this slot
         /// (see `ChainSave::Fx::sc_srcs`). Plugin slots STORE the pick;
-        /// the audible plugin SC bus is future work (docs/SIDECHAIN.md).
+        /// it feeds the plugin's SC input bus when the open entry exposes
+        /// one (v261) and the mixer's SC scope lists such rows (v435;
+        /// docs/SIDECHAIN.md).
         #[serde(default)]
         sc_srcs: Vec<u8>,
     },
