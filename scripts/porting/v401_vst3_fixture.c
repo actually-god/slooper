@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #if defined(_WIN32)
 #define FX_API __declspec(dllexport)
@@ -143,6 +144,8 @@ struct Fixture {
     int32_t n_on, n_off, n_expr, n_legacy;
     struct { int32_t id, pitch, off_on, off_tune; double tuning; int32_t n_expr, pad; } vox[8];
     struct { int32_t id, pitch, off, pad; } offs[8];
+    int act[8];       /* v401 synth: voice sounding */
+    double ph[8];     /* v401 synth: phase (cycles) */
     Slot ne;          /* INoteExpressionController */
     Slot comp;        /* FUnknown / IPluginBase / IComponent */
     Slot ap;          /* IAudioProcessor */
@@ -258,12 +261,14 @@ static tresult ap_process(void* s, ProcessData* d) {
                     f->vox[f->n_on].id = id; f->vox[f->n_on].pitch = pitch;
                     f->vox[f->n_on].off_on = e.sampleOffset; f->vox[f->n_on].off_tune = -1;
                     f->vox[f->n_on].tuning = 0.5;
+                    f->act[f->n_on] = 1; f->ph[f->n_on] = 0.0;
                 }
                 f->n_on++;
             } else if (e.type == kNoteOffType) {
                 /* NoteOffEvent @24: i16 channel, i16 pitch, f32 velocity, i32 noteId, f32 tuning */
                 int16_t pitch; int32_t id;
                 memcpy(&pitch, e.payload + 2, 2); memcpy(&id, e.payload + 8, 4);
+                for (int k = 0; k < f->n_on && k < 8; k++) if (f->vox[k].id == id) f->act[k] = 0;
                 if (f->n_off < 8) { f->offs[f->n_off].id = id; f->offs[f->n_off].pitch = pitch; f->offs[f->n_off].off = e.sampleOffset; }
                 f->n_off++;
             } else if (e.type == kNoteExprType) {
@@ -279,13 +284,37 @@ static tresult ap_process(void* s, ProcessData* d) {
             }
         }
     }
-    /* silence every configured channel (a silent instrument is fine:
-     * pins verify state, and slooper's own audio tests use real plugins) */
+    /* v401 synth: one sine per live voice at 440*2^(((pitch-69)+tuning_st)/12);
+     * tuning_st = (norm-0.5)*240 (VST3 kTuningTypeID plain range +-120 st).
+     * -DIGNORE_TUNING builds the "deaf" twin that advertises Tuning but
+     * never applies it (a real plugin on the dev host does exactly that). */
+    static float mix[8192];
+    int32_t ns = d->numSamples > 8192 ? 8192 : d->numSamples;
+    memset(mix, 0, sizeof(float) * (size_t)ns);
+    double sr = f->sample_rate > 1.0 ? f->sample_rate : 48000.0;
+    for (int k = 0; k < 8 && k < f->n_on; k++) {
+        if (!f->act[k]) continue;
+#ifdef IGNORE_TUNING
+        double st = 0.0;
+#else
+        double st = (f->vox[k].tuning - 0.5) * 240.0;
+#endif
+        double hz = 440.0 * pow(2.0, ((double)(f->vox[k].pitch - 69) + st) / 12.0);
+        double inc = hz / sr, ph = f->ph[k];
+        for (int32_t i = 0; i < ns; i++) {
+            mix[i] += 0.15f * (float)sin(6.283185307179586 * ph);
+            ph += inc; if (ph >= 1.0) ph -= 1.0;
+        }
+        f->ph[k] = ph;
+    }
     for (int32_t b = 0; b < d->numOutputs; b++) {
         AudioBusBuffers* bus = (AudioBusBuffers*)d->outputs + b;
         float** ch = (float**)bus->channelBuffers;
-        for (int32_t c = 0; c < bus->numChannels; c++)
-            if (ch && ch[c]) memset(ch[c], 0, (size_t)d->numSamples * sizeof(float));
+        for (int32_t c = 0; c < bus->numChannels; c++) {
+            if (!(ch && ch[c])) continue;
+            memset(ch[c], 0, (size_t)d->numSamples * sizeof(float));
+            memcpy(ch[c], mix, sizeof(float) * (size_t)ns);
+        }
     }
     return kResultOk;
 }

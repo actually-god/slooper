@@ -4809,6 +4809,24 @@ pub(crate) fn tune_mark_st(msg: [u8; 3]) -> f32 {
     (raw - 8192) as f32 / TUNE_MARK_FS
 }
 
+/// v401: public re-export of [`stage_edo`] for the acceptance probe
+/// (`examples/v401_note_tuning_probe.rs`) — the probe must drive the EXACT
+/// live mapper, so this forwards with no logic of its own.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn stage_edo_probe(
+    evq: &mut Vec<(usize, [u8; 3])>,
+    off: usize,
+    kind: u8,
+    ch: u8,
+    d1: u8,
+    d2: u8,
+    res: &mut [f32; 16],
+    tuned: bool,
+) {
+    stage_edo(evq, off, kind, ch, d1, d2, res, tuned)
+}
+
 /// v164 (card t_0c73850c): EDO-aware MIDI staging — the single source in
 /// front of EVERY `evq.push` that feeds a hosted plugin (four live paths +
 /// `render_midi_vst`; v150 single-source doctrine).
