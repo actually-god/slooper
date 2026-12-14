@@ -6,6 +6,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ## [Unreleased]
 
+### Changed
+
+- **New clips follow the project's tempo-follow default.** Recorded takes,
+  dropped files, drum steps and automation clips now start in the project's
+  default mode (preserve time or preserve rhythm) instead of always preserve
+  time. Copies and duplicates keep the mode of the clip they came from. With
+  the default left on preserve time, nothing changes.
+
 ### Fixed
 
 - **Non-12 EDO chords on VST2 / plain-MIDI plugins now sound every note in
