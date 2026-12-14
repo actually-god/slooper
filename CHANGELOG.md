@@ -12,6 +12,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Overdrive and Pitch Shifter use less CPU.** Overdrive runs about 20% faster and Pitch Shifter about 5% faster (measured per sample); their sound is bit-for-bit unchanged. Dead code and redundant `unsafe` blocks were also removed from the bundled effect scripts.
 - **New clips follow the project's tempo-follow default.** Recorded takes,
   dropped files, drum steps and automation clips now start in the project's
   default mode (preserve time or preserve rhythm) instead of always preserve
