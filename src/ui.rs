@@ -17343,7 +17343,14 @@ impl App {
         };
         // The roll has NO own tempo: the metronome bpm IS the project
         // tempo, and the pattern grid follows it every frame.
-        roll.pat.bpm = self.bpm().clamp(20, 999) as u16;
+        // v443 (tm-roll-axis): under a multi-section tempo map the axis is
+        // the tempo (and meter) of the section the edited clip STARTS in;
+        // `None` (one section) = the legacy axis, byte-for-byte.
+        let roll_axis = self.roll_start_section(roll.edit_asset);
+        roll.pat.bpm = match roll_axis {
+            Some((bpm, _)) => bpm.clamp(20, 999) as u16,
+            None => self.bpm().clamp(20, 999) as u16,
+        };
         // v377 (card t_ab112cd0): the roll buffer's own history — one
         // entry per finished note edit (docs/UNDO-DESIGN.md).
         roll_hist_observe(&mut roll, ui.ctx().input(|i| i.pointer.any_down()), false);
@@ -18579,7 +18586,7 @@ impl App {
             if x > grid_x0 {
                 let beats = tt / sec_per_beat;
                 let is_beat = (beats - beats.round()).abs() < 0.01;
-                let is_bar = is_beat && ((beats.round() as i64) % 4 == 0);
+                let (is_bar, bar_no) = roll_bar_at(beats, is_beat, roll_axis);
                 let col = if is_bar {
                     Color32::from_gray(120)
                 } else if is_beat {
@@ -18595,7 +18602,7 @@ impl App {
                     painter.text(
                         egui::pos2(x + 2.0, rect.min.y + 6.0),
                         egui::Align2::LEFT_TOP,
-                        format!("{}", (beats.round() as i64) / 4 + 1),
+                        format!("{bar_no}"),
                         egui::FontId::proportional(9.0),
                         Color32::from_gray(150),
                     );
@@ -19146,7 +19153,7 @@ impl App {
                     if x > grid_x0 && x < vel_lane.max.x {
                         let beats = tt / sec_per_beat;
                         let is_beat = (beats - beats.round()).abs() < 0.01;
-                        let is_bar = is_beat && ((beats.round() as i64) % 4 == 0);
+                        let is_bar = roll_bar_at(beats, is_beat, roll_axis).0;
                         painter.line_segment(
                             [
                                 egui::pos2(x, vel_lane.min.y + 1.0),
@@ -21174,6 +21181,36 @@ impl App {
         if !adj.is_empty() {
             self.status.push_str(&format!(" \u{b7} {adj}"));
         }
+    }
+
+    /// v443 (tm-roll-axis, docs/TEMPO-MAP-DESIGN.md § 10): the roll's time
+    /// axis under a MULTI-section tempo map — `(bpm, bar length in quarter
+    /// beats)` of the section the edited clip STARTS in. The clip is the
+    /// single selected one that plays `asset`, else the first clip using it.
+    /// `None` = one-section map / no clip found: the roll keeps its legacy
+    /// axis (project bpm, 4-beat bars) untouched. A clip that STRADDLES a
+    /// section boundary still shows its start section only (Q9: documented
+    /// gap — nothing is painted for the later sections).
+    fn roll_start_section(&self, asset: Option<u32>) -> Option<(u32, f64)> {
+        let asset = asset?;
+        let cm = self.tempo_compiled()?;
+        let sel = (self.sel_clips.len() == 1).then(|| self.sel_clips[0]);
+        let selected = sel.and_then(|(t, k, c)| {
+            let cl = self.arr.tracks.get(t)?.lanes.get(k)?.clips.get(c)?;
+            (cl.asset == asset).then_some(cl.pos)
+        });
+        let pos = selected.or_else(|| {
+            self.arr
+                .tracks
+                .iter()
+                .flat_map(|t| t.lanes.iter())
+                .flat_map(|l| l.clips.iter())
+                .find(|cl| cl.asset == asset)
+                .map(|cl| cl.pos)
+        })?;
+        let k = cm.section_at_sample(pos);
+        let (num, den, _) = cm.meter_of(k);
+        Some((cm.bpm_at(pos), num as f64 * 4.0 / den.max(1) as f64))
     }
 
     /// v64 (S10): open the piano roll, or — when it is already open —
@@ -41314,6 +41351,25 @@ fn grid_snap_tier_denom(app: &App) -> Option<u32> {
         None => {
             let steps = SUBDIVISIONS[app.snap_sub].0;
             (steps > 1).then(|| quantize::denom_of_steps(steps))
+        }
+    }
+}
+
+/// v443 (tm-roll-axis): is the roll line at `beats` (quarter beats from the
+/// pattern start) a BAR line, and which bar number labels it? `axis` None =
+/// the legacy 4-beat bar (identical to the pre-v443 inline test); Some =
+/// the start section's bar length in quarters (3/4 -> 3.0, 7/8 -> 3.5).
+fn roll_bar_at(beats: f64, is_beat: bool, axis: Option<(u32, f64)>) -> (bool, i64) {
+    match axis {
+        None => (
+            is_beat && ((beats.round() as i64) % 4 == 0),
+            (beats.round() as i64) / 4 + 1,
+        ),
+        Some((_, bar_q)) => {
+            let bq = bar_q.max(0.5);
+            let bars = beats / bq;
+            let is_bar = (bars - bars.round()).abs() < 0.01 / bq;
+            (is_bar, bars.round() as i64 + 1)
         }
     }
 }
@@ -121166,6 +121222,96 @@ mod tests {
             2,
             "both chip sites pass app + the owner idx"
         );
+    }
+
+    // ---- v443 (card t_b020d61f, tm-roll-axis): the roll axis follows the clip's start section ----
+
+    /// v443 helper: x of every painted roll BAR line (the strong gray(120)
+    /// vertical spanning the roll canvas top), sorted + deduped.
+    fn v443_roll_bar_xs(app: &mut App, ctx: &egui::Context, canvas: egui::Rect) -> Vec<f32> {
+        let mut xs: Vec<f32> = painted_lines(app, ctx)
+            .into_iter()
+            .filter(|(p, c)| {
+                *c == egui::Color32::from_gray(120)
+                    && p.len() == 2
+                    && (p[0].x - p[1].x).abs() < 0.01
+                    && (p[0].y - canvas.min.y).abs() < 0.6
+            })
+            .map(|(p, _)| p[0].x)
+            .collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        xs.dedup_by(|a, b| (*a - *b).abs() < 0.3);
+        xs
+    }
+
+    /// v443 AC1: a clip in section 1 (90 bpm 3/4, from bar 2) opens a roll
+    /// whose bar lines sit every 3 beats; a section-0 clip (120 bpm 4/4)
+    /// keeps its 4-beat bars. Measured on the painted bar-line x positions
+    /// at the roll's 90 px/beat zoom (bar = 270 px vs 360 px).
+    #[test]
+    fn v443_roll_bar_lines_follow_the_clip_start_section() {
+        let (mut app, ctx) = v422_two_section_app("v443roll");
+        let (_a1, a2) = v64_two_midi(&mut app);
+        // Clip B starts in section 1 (bar 2 at 120 bpm 4/4 = 4 s = 192000).
+        app.arr.tracks[1].lanes[0].clips[0].pos = 192_000;
+        frame(&mut app, &ctx, vec![]);
+        // Section-0 clip first.
+        app.select_one((0, 0, 0));
+        frame(&mut app, &ctx, vec![]);
+        v64_click_roll_button(&mut app, &ctx);
+        for _ in 0..24 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        app.piano_roll.as_mut().unwrap().px_per_beat = 90.0;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let canvas = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("roll canvas painted");
+        let x0 = v443_roll_bar_xs(&mut app, &ctx, canvas);
+        assert!(x0.len() >= 3, "section-0 bar lines painted: {x0:?}");
+        for w in x0.windows(2) {
+            assert!((w[1] - w[0] - 360.0).abs() < 0.8, "4 beats x 90 px per bar: {x0:?}");
+        }
+        // Retarget to the section-1 clip (the toolbar button switches).
+        app.select_one((1, 0, 0));
+        frame(&mut app, &ctx, vec![]);
+        v64_click_roll_button(&mut app, &ctx);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.piano_roll.as_ref().unwrap().edit_asset, Some(a2), "retargeted to B");
+        let canvas = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("roll canvas painted");
+        let x1 = v443_roll_bar_xs(&mut app, &ctx, canvas);
+        assert!(x1.len() >= 3, "section-1 bar lines painted: {x1:?}");
+        for w in x1.windows(2) {
+            assert!((w[1] - w[0] - 270.0).abs() < 0.8, "3 beats x 90 px per bar: {x1:?}");
+        }
+        // The roll pattern runs at the section's tempo, not the box's.
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.bpm, 90, "axis = start-section bpm");
+    }
+
+    /// v443 AC2: one section = the legacy axis exactly — `roll_bar_at` with
+    /// no axis equals the pre-v443 inline test (4-beat bars, bar number
+    /// beats/4 + 1) over a dense sweep, and a one-section map has no axis.
+    #[test]
+    fn v443_single_section_roll_axis_is_legacy() {
+        for i in 0..4000 {
+            let beats = i as f64 * 0.25;
+            let is_beat = (beats - beats.round()).abs() < 0.01;
+            let old = (
+                is_beat && ((beats.round() as i64) % 4 == 0),
+                (beats.round() as i64) / 4 + 1,
+            );
+            assert_eq!(roll_bar_at(beats, is_beat, None), old, "beats {beats}");
+        }
+        let mut app = headless_app("v443single");
+        let (_a1, _a2) = v64_two_midi(&mut app);
+        assert_eq!(app.roll_start_section(Some(_a1)), None, "one section: legacy axis");
+        // 3/4 and 7/8 bar lengths for the multi-section branch.
+        assert!(roll_bar_at(3.0, true, Some((90, 3.0))).0);
+        assert!(!roll_bar_at(4.0, true, Some((90, 3.0))).0);
+        assert_eq!(roll_bar_at(6.0, true, Some((90, 3.0))).1, 3);
+        assert!(roll_bar_at(3.5, false, Some((90, 3.5))).0, "7/8 bar = 3.5 quarters");
     }
 
     // ---- v422 (card t_76274f58, tm-grid-ui): the main grid follows the tempo map ----
