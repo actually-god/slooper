@@ -62,6 +62,8 @@ typedef struct voice {
    int32_t key;    // -1 = free
    double  phase;  // 0..1
    double  amp;    // linear, velocity-scaled
+   int32_t note_id; // v400: id of the NOTE_ON that started it
+   double  tune;   // v400: CLAP_NOTE_EXPRESSION_TUNING, semitones
 } voice_t;
 
 typedef struct fixture_plugin {
@@ -155,6 +157,8 @@ static bool fx_note_event(const clap_plugin_t *p, const clap_event_header_t *h) 
          v->key = n->key;
          v->phase = 0.0;
          v->amp = 0.5 * n->velocity;
+         v->note_id = n->note_id;
+         v->tune = 0.0;
       }
    } else {
       for (int i = 0; i < SINE_VOICES; i++)
@@ -244,6 +248,19 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
       case CLAP_EVENT_NOTE_OFF:
          if (f->is_sine) fx_note_event(p, h);
          break;
+      case CLAP_EVENT_NOTE_EXPRESSION: {
+         // v400 (card t_fa75827a): per-note TUNING (semitones). The note is
+         // addressed by id when the host sent one, else by key.
+         const clap_event_note_expression_t *ne = (const clap_event_note_expression_t *)h;
+         if (f->is_sine && ne->expression_id == CLAP_NOTE_EXPRESSION_TUNING)
+            for (int v = 0; v < SINE_VOICES; v++) {
+               voice_t *vo = &f->voices[v];
+               if (vo->key >= 0 && ((ne->note_id >= 0 && vo->note_id == ne->note_id) ||
+                                    (ne->note_id < 0 && vo->key == ne->key)))
+                  vo->tune = ne->value;
+            }
+         break;
+      }
       case CLAP_EVENT_PARAM_VALUE:
          fx_apply_param(p, (const clap_event_param_value_t *)h);
          break;
@@ -305,7 +322,7 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
    for (int v = 0; v < SINE_VOICES; v++) {
       voice_t *vo = &f->voices[v];
       live[v] = vo->key >= 0;
-      double hz = 440.0 * pow(2.0, ((double)vo->key - 69.0) / 12.0);
+      double hz = 440.0 * pow(2.0, ((double)vo->key + vo->tune - 69.0) / 12.0);
       inc[v] = hz / f->sample_rate;
    }
    if (out->channel_count > 0) {
@@ -443,6 +460,30 @@ static const clap_plugin_params_t s_params = {
    .text_to_value = pm_text_to_value,
    .flush = pm_flush,
 };
+
+//////////////////////////  note ports  ///////////////////////////////////
+// v400: ONLY the sine instrument advertises the CLAP note dialect (the
+// capability the host keys per-note tuning on); gain/gui are the negative
+// controls (no note-ports extension at all).
+
+static uint32_t np_count(const clap_plugin_t *p, bool is_input) {
+   (void)p;
+   return is_input ? 1 : 0;
+}
+
+static bool np_get(const clap_plugin_t *p, uint32_t idx, bool is_input,
+                   clap_note_port_info_t *info) {
+   (void)p;
+   if (idx > 0 || !is_input) return false;
+   memset(info, 0, sizeof(*info));
+   info->id = 0;
+   info->supported_dialects = CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI;
+   info->preferred_dialect = CLAP_NOTE_DIALECT_CLAP;
+   snprintf(info->name, CLAP_NAME_SIZE, "%s", "notes");
+   return true;
+}
+
+static const clap_plugin_note_ports_t s_note_ports = { .count = np_count, .get = np_get };
 
 //////////////////////////  audio ports  //////////////////////////////////
 
@@ -876,6 +917,7 @@ static const void *fx_get_extension(const clap_plugin_t *p, const char *id) {
    if (strcmp(id, CLAP_EXT_PARAMS) == 0) return &s_params;
    if (strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &s_audio_ports;
    if (strcmp(id, CLAP_EXT_STATE) == 0) return &s_state;
+   if (selfp(p)->is_sine && strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &s_note_ports;
    if (strcmp(id, CLAP_EXT_LATENCY) == 0) return &s_latency;
    // v79: ONLY the gain plugin implements host-commanded preset load -
    // the sine is the negative-polarity control (supports_preset_load
