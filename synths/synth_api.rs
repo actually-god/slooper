@@ -201,6 +201,39 @@ pub struct SynthHostV1 {
     /// selected).
     /// Valid synchronously inside any callback, like `load_asset`.
     pub load_xf: extern "C" fn(nodes: *mut XfNodeV1, max: u32) -> u32,
+    /// v442 (card t_64880107, sampler envelope series): the per-recording
+    /// amplitude ENVELOPE of rack asset `id` (the sample-edit `env_*`
+    /// fields). Fills `*out` and returns 1 when AT LEAST ONE field is set
+    /// (`out.mask != 0`); returns 0 — leaving `*out` untouched — when
+    /// every field is unset/auto, the id is unknown, or `out` is null.
+    /// Presence is a BITMASK, never a sentinel value (the v60 ABI trap:
+    /// a -1 in an integer field zero-extends on Windows x64): bit 0
+    /// attack, 1 decay, 2 sustain, 3 release, 4 curve. A field whose bit
+    /// is clear is UNSET: the script substitutes its own default and must
+    /// ignore that slot's value. The host has ALREADY clamped every SET
+    /// field (finite, `*_ms` in 0..=5000, `sustain` in 0..=1, `curve`
+    /// folded into the `XfCurve` id space, unknown ids to 0 = linear).
+    /// APPEND-ONLY: this field and [`SynthEnvV1`] were added after
+    /// `load_xf`; the ABI number stays 1. Valid synchronously inside any
+    /// callback, like `load_asset`; poll it every sync (the envelope can
+    /// change while the buffer bytes stay identical).
+    pub load_env: extern "C" fn(id: u32, out: *mut SynthEnvV1) -> u8,
+}
+
+/// v442: per-asset envelope record served by [`SynthHostV1::load_env`].
+/// `mask` bit 0 = `attack_ms` set, 1 = `decay_ms`, 2 = `sustain`,
+/// 3 = `release_ms`, 4 = `curve`; a slot whose bit is clear is UNSET and
+/// its value is meaningless (0).
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct SynthEnvV1 {
+    pub mask: u32,
+    /// `XfCurve` id widened to u32 (valid when mask bit 4 is set).
+    pub curve: u32,
+    pub attack_ms: f32,
+    pub decay_ms: f32,
+    pub sustain: f32,
+    pub release_ms: f32,
 }
 
 /// v193: one node of a custom crossfade curve (see

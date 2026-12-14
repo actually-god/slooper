@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub use crate::synth_api::{
-    SynthAssetV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
+    SynthAssetV1, SynthEnvV1, SynthHostV1, SynthInfoV1, SynthInfoV2, SynthInfoV3, SynthParamV1, XfNodeV1,
     SLOOPER_MAX_SYNTH_PARAMS, SLOOPER_SYNTH_ABI, SLOOPER_SYNTH_ABI_V2, SLOOPER_SYNTH_ABI_V3,
 };
 
@@ -215,6 +215,86 @@ static HOST_TRIMS: RwLock<Option<Arc<Vec<HostTrim>>>> = RwLock::new(None);
 pub fn set_host_trims(trims: Arc<Vec<HostTrim>>) {
     if let Ok(mut t) = HOST_TRIMS.write() {
         *t = Some(trims);
+    }
+}
+
+/// v442 (card t_64880107): per-asset amplitude envelope (sampler
+/// declick series), published by the UI in the same push as
+/// [`HostLoop`]/[`HostTrim`] (same id-indexing rule). `None` = UNSET/auto.
+/// ALL interpretation and clamping lives in [`env_params`] (single
+/// authority, unit-tested); this carries the raw `SampleEdit::env_*`.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct HostEnv {
+    pub attack_ms: Option<f32>,
+    pub decay_ms: Option<f32>,
+    pub sustain: Option<f32>,
+    pub release_ms: Option<f32>,
+    pub curve: Option<u8>,
+}
+
+/// Largest env time the host hands out (ms) — a 5 s ramp is already far
+/// past any declick; the cap keeps a typo from muting a voice forever.
+pub const ENV_MAX_MS: f32 = 5000.0;
+
+static HOST_ENVS: RwLock<Option<Arc<Vec<HostEnv>>>> = RwLock::new(None);
+
+pub fn set_host_envs(envs: Arc<Vec<HostEnv>>) {
+    if let Ok(mut t) = HOST_ENVS.write() {
+        *t = Some(envs);
+    }
+}
+
+/// The clamped envelope record of asset `id`; `None` when the table has
+/// no entry or EVERY field is unset (all-auto = the script's own
+/// defaults). Clamp law: a non-finite value is UNSET (never NaN into a
+/// voice), a negative time folds to 0, times cap at [`ENV_MAX_MS`],
+/// sustain clamps into 0..=1, an unknown curve id folds to linear (0).
+pub fn env_params(id: u32) -> Option<SynthEnvV1> {
+    let h = {
+        let t = HOST_ENVS.read().ok()?;
+        t.as_ref().and_then(|v| v.get(id as usize)).copied()?
+    };
+    let time = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, ENV_MAX_MS));
+    let mut o = SynthEnvV1::default();
+    if let Some(v) = time(h.attack_ms) {
+        o.mask |= 1;
+        o.attack_ms = v;
+    }
+    if let Some(v) = time(h.decay_ms) {
+        o.mask |= 2;
+        o.decay_ms = v;
+    }
+    if let Some(v) = h.sustain.filter(|x| x.is_finite()) {
+        o.mask |= 4;
+        o.sustain = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = time(h.release_ms) {
+        o.mask |= 8;
+        o.release_ms = v;
+    }
+    if let Some(c) = h.curve {
+        o.mask |= 16;
+        o.curve = crate::xfcurve::XfCurve::from_id(c).id() as u32;
+    }
+    if o.mask == 0 {
+        None
+    } else {
+        Some(o)
+    }
+}
+
+/// Script-facing query ([`SynthHostV1::load_env`]): 1 + the clamped
+/// record, 0 = every field unset/unknown (`*out` untouched).
+extern "C" fn host_load_env(id: u32, out: *mut SynthEnvV1) -> u8 {
+    if out.is_null() {
+        return 0;
+    }
+    match env_params(id) {
+        Some(e) => {
+            unsafe { *out = e };
+            1
+        }
+        None => 0,
     }
 }
 
@@ -424,6 +504,7 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_trim: host_load_trim,
     load_xf: host_load_xf,
     load_loop_xf: host_load_loop_xf,
+    load_env: host_load_env,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -5325,6 +5406,105 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         );
     }
 
+
+    // ===================== v442 pins (sampler env model, card t_64880107) =====================
+
+    fn v442_env_query(id: u32) -> Option<SynthEnvV1> {
+        let mut o = SynthEnvV1 { mask: 0xDEAD, curve: 77, attack_ms: -9.0, decay_ms: -9.0, sustain: -9.0, release_ms: -9.0 };
+        if (HOST.load_env)(id, &mut o) == 1 {
+            Some(o)
+        } else {
+            assert_eq!(o.mask, 0xDEAD, "answer 0 must leave *out untouched");
+            None
+        }
+    }
+
+    #[test]
+    fn v442_host_env_clamps_and_unset_is_representable() {
+        set_host_envs(Arc::new(vec![]));
+        assert_eq!(v442_env_query(0), None, "missing table entry = all auto");
+        set_host_envs(Arc::new(vec![HostEnv::default()]));
+        assert_eq!(v442_env_query(0), None, "all-None entry = all auto");
+        assert_eq!(v442_env_query(5), None, "unknown id = all auto");
+        assert_eq!((HOST.load_env)(0, std::ptr::null_mut()), 0, "null out is safe");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(2.0),
+            decay_ms: None,
+            sustain: Some(0.5),
+            release_ms: Some(30.0),
+            curve: Some(2),
+        }]));
+        let e = v442_env_query(0).expect("set fields answer 1");
+        assert_eq!(e.mask, 1 | 4 | 8 | 16, "mask names exactly the SET fields");
+        assert_eq!((e.attack_ms, e.sustain, e.release_ms, e.curve), (2.0, 0.5, 30.0, 2));
+        assert_eq!(e.decay_ms, 0.0, "unset slot is zero");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(-5.0),
+            decay_ms: Some(1.0e9),
+            sustain: Some(7.0),
+            release_ms: Some(0.0),
+            curve: Some(200),
+        }]));
+        let e = v442_env_query(0).unwrap();
+        assert_eq!((e.attack_ms, e.decay_ms, e.sustain, e.release_ms), (0.0, ENV_MAX_MS, 1.0, 0.0));
+        assert_eq!(e.curve, 0, "unknown curve id folds to linear");
+        set_host_envs(Arc::new(vec![HostEnv { sustain: Some(-3.0), curve: Some(255), ..Default::default() }]));
+        let e = v442_env_query(0).unwrap();
+        assert_eq!((e.sustain, e.curve), (0.0, 255), "negative sustain -> 0; custom id kept");
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(f32::NAN),
+            decay_ms: Some(f32::INFINITY),
+            sustain: Some(f32::NEG_INFINITY),
+            release_ms: Some(4.0),
+            curve: None,
+        }]));
+        let e = v442_env_query(0).unwrap();
+        assert_eq!(e.mask, 8, "only the finite field survives");
+        assert!(e.attack_ms == 0.0 && e.decay_ms == 0.0 && e.sustain == 0.0);
+        set_host_envs(Arc::new(vec![HostEnv { attack_ms: Some(f32::NAN), ..Default::default() }]));
+        assert_eq!(v442_env_query(0), None, "all-non-finite = all auto");
+        set_host_envs(Arc::new(vec![]));
+    }
+
+    #[test]
+    fn v442_sampler_render_byte_identical_with_env_table() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v190_ramp(4801)]), 48_000);
+        set_host_trims(Arc::new(vec![]));
+        set_host_envs(Arc::new(vec![]));
+        let base = v190_render_held(&reg);
+        v190_assert_baseline(&base);
+        set_host_envs(Arc::new(vec![HostEnv {
+            attack_ms: Some(5.0),
+            decay_ms: Some(10.0),
+            sustain: Some(0.3),
+            release_ms: Some(40.0),
+            curve: Some(1),
+        }]));
+        assert!(v442_env_query(0).is_some(), "non-vacuity: the table answers");
+        let with = v190_render_held(&reg);
+        set_host_envs(Arc::new(vec![]));
+        assert_eq!(with, base, "env table must not change the sampler output yet");
+    }
+
+    #[test]
+    fn v442_api_contract_load_env_documented() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let api = std::fs::read_to_string(root.join("synths").join("synth_api.rs")).unwrap();
+        let script = std::fs::read_to_string(root.join("synths").join("sampler.rs")).unwrap();
+        assert!(
+            api.contains("pub load_env: extern \"C\" fn(id: u32, out: *mut SynthEnvV1) -> u8"),
+            "synth_api.rs lost the load_env field declaration"
+        );
+        assert!(api.contains("pub struct SynthEnvV1"), "SynthEnvV1 record missing");
+        assert!(
+            script.contains("(host.load_env)(id, &mut env)"),
+            "the bundled sampler no longer polls load_env"
+        );
+    }
 
     // ---- v188 (SAMP-XF-1): curve-driven crossfade engine pins -------
     //

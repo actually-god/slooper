@@ -8792,6 +8792,26 @@ impl App {
                     .collect(),
             );
             crate::synth::set_host_trims(trims);
+            // v442 (card t_64880107): the per-recording envelope table
+            // rides the same push (same id-indexing rule, v63 snapshot).
+            let envs: Arc<Vec<crate::synth::HostEnv>> = Arc::new(
+                self.assets
+                    .iter()
+                    .map(|a| {
+                        self.sample_edits
+                            .get(&a.path.to_string_lossy().into_owned())
+                            .map(|e| crate::synth::HostEnv {
+                                attack_ms: e.env_attack_ms,
+                                decay_ms: e.env_decay_ms,
+                                sustain: e.env_sustain,
+                                release_ms: e.env_release_ms,
+                                curve: e.env_curve,
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+            );
+            crate::synth::set_host_envs(envs);
         }
         let arr = Arc::new(self.arr.clone());
         let len = self.total_len();
