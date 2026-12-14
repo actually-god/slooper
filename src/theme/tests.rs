@@ -1836,7 +1836,7 @@ fn v358_cables_density_fallback_and_budget() {
         // showed 2.001-2.054 ms on the single-batch mean (true cost sits near
         // the budget; co-tenant scheduling hits a batch, not every batch).
         // v433: the gate passes as soon as ANY batch beats the 2 ms budget
-        // (early exit, up to V433_MAX_BATCHES) - a REAL per-frame regression
+        // (early exit, up to 15 batches) - a REAL per-frame regression
         // raises the MINIMUM too, so every batch exceeds it and the tripwire
         // keeps its teeth at the unchanged product budget. The deterministic
         // work counts live in v433_cables_work_budget_is_deterministic.
