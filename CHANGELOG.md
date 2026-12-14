@@ -20,6 +20,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Five example automation scripts in `examples/scripts/`.** Mixer levels,
+  song sections (bar positions), clip split/move/trim, an automation lane and
+  per-track stem export, each a small `.slscript` with a header saying what it
+  does, which `--var` inputs it takes and why it is deterministic. A test runs
+  every file in the folder against a headless app and fails if one names a tool
+  that does not exist.
 - **`slooper --run-script <file|->` runs an automation script against the running app.**
   Start slooper with MCP ticked on in Settings > AUTOMATION, then run
   `slooper --run-script my.slscript` from a terminal (or pipe a script in with
@@ -68,6 +74,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Chords at a non-12-EDO tuning now play every note in tune on hosted VST3
+  plugins that support per-note tuning.** Before, every note of a chord shared
+  one pitch-bend value, so only one note could land on its exact pitch. A VST3
+  plugin that advertises the Tuning note expression and actually responds to it
+  (slooper checks by ear at load) now gets each note as its own voice with its own
+  tuning. Other plugins keep the bend path, and 12-EDO output is unchanged.
 - **The master spectrum keeps up under load and no longer freezes.** The display
   refreshes on the audio clock: each paint tier's worth of new audio triggers one
   refresh, and a late frame catches up in a single step instead of dribbling a
