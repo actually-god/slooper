@@ -4362,7 +4362,7 @@ fn render_midi_vst(
                 // for kind 2 — a bend bounced as a note-on at key=LSB.
                 // v164: stage_edo wraps the mapper (EDO residual + key
                 // remap, byte-identical at the default 12-EDO tuning).
-                stage_edo(&mut evq, off - done, kind, ch, d1, d2, &mut res, e.per_note_tuning());
+                stage_edo(&mut evq, off - done, kind, ch, d1, d2, &mut res, e.tune_mode());
             }
             i += 1;
         }
@@ -4829,6 +4829,37 @@ pub(crate) fn tune_st(d1: u8, d2: u8) -> f64 {
     ((((d2 & 0x7F) as i32) << 7 | (d1 & 0x7F) as i32) - 8192) as f64 / 8192.0
 }
 
+/// v401 (card t_8497ae2e): status byte of the PRIVATE per-note key marker
+/// `[TUNE_KEY, physical_key, 0]` that [`stage_edo`] places before a VST3
+/// per-note-tuned note-on / note-off — the per-voice token (two physical keys
+/// can share one nearest 12-EDO key at N > 12, so the sounded key alone cannot
+/// pair an off with its on). 0xF4 is an undefined system-common status: no
+/// real channel-voice stream carries it, and only entries whose
+/// [`TuneMode`] is `Vst3` ever receive one. The residual itself rides the
+/// shared v400 kind-8 (0xF5) carrier ([`tune_raw`]).
+pub(crate) const TUNE_KEY: u8 = 0xF4;
+/// v401: `[TUNE_PANIC, 0, 0]` — release every per-note-tuned VST3 voice.
+pub(crate) const TUNE_PANIC: u8 = 0xF6;
+
+/// How a hosted plugin takes the EDO residual (see [`stage_edo`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuneMode {
+    /// Channel-wide pitch bend (VST2, scripts, non-advertising plugins).
+    Off,
+    /// v400: CLAP note-expression TUNING — kind-8 carrier + note-on.
+    Clap,
+    /// v401: VST3 `kTuningTypeID` — kind-8 carrier + [`TUNE_KEY`] + note-on.
+    Vst3,
+}
+
+/// `true` = the v400 CLAP-style carrier target (the pre-v401 `tuned: bool`
+/// meaning); VST3 callers pass [`TuneMode::Vst3`] explicitly.
+impl From<bool> for TuneMode {
+    fn from(b: bool) -> Self {
+        if b { TuneMode::Clap } else { TuneMode::Off }
+    }
+}
+
 /// v416 (card t_12453b40): voice-table capacity of one [`EdoRes`]. A chord
 /// rarely holds more than a dozen notes per track; a full table degrades to
 /// the legacy shared-channel path (never drops a note).
@@ -4860,7 +4891,7 @@ struct EdoVoice {
 ///   note) and its note-off follows it. `src_seen` = channels that have
 ///   carried a note as SOURCE (rotation prefers channels that never did).
 #[derive(Clone, Copy)]
-pub(crate) struct EdoRes {
+pub struct EdoRes {
     res: [f32; 16],
     /// Residual last INJECTED on each wire channel's wheel (what the plugin
     /// latched): a note needing a different one re-sends, an in-tune note
@@ -4962,6 +4993,24 @@ impl EdoRes {
     }
 }
 
+/// v401: public re-export of [`stage_edo`] for the acceptance probe
+/// (`examples/v401_note_tuning_probe.rs`) — drives the EXACT live mapper.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn stage_edo_probe(
+    evq: &mut Vec<(usize, [u8; 3])>,
+    off: usize,
+    kind: u8,
+    ch: u8,
+    d1: u8,
+    d2: u8,
+    res: &mut EdoRes,
+    tuned: bool,
+) {
+    let mode = if tuned { TuneMode::Vst3 } else { TuneMode::Off };
+    stage_edo(evq, off, kind, ch, d1, d2, res, mode)
+}
+
 /// v164 (card t_0c73850c): EDO-aware MIDI staging — the single source in
 /// front of EVERY `evq.push` that feeds a hosted plugin (four live paths +
 /// `render_midi_vst`; v150 single-source doctrine).
@@ -5017,8 +5066,9 @@ pub(crate) fn stage_edo(
     d1: u8,
     d2: u8,
     res: &mut EdoRes,
-    tuned: bool,
+    mode: impl Into<TuneMode>,
 ) {
+    let mode: TuneMode = mode.into();
     let (n, root) = crate::tune::get();
     if n == 12 && res.n == 0 {
         // Bit-identical fast path for every unretuned session.
@@ -5034,13 +5084,19 @@ pub(crate) fn stage_edo(
     match kind {
         3 => {
             let (key, r) = crate::tune::residual(n, root, d1);
-            if tuned {
-                // Exact per-note pitch: the residual rides WITH the note,
-                // never on the shared channel wheel. Always emitted (even
-                // r == 0) so a stale tuning can never leak between notes.
+            if mode != TuneMode::Off {
+                // v400 (t_fa75827a) CLAP / v401 (t_8497ae2e) VST3: exact
+                // per-note pitch — the residual rides WITH the note, never on
+                // the shared channel wheel (res stays 0 so lane/curve bends
+                // compose with a zero residual). Always emitted (even r == 0)
+                // so a stale tuning can never leak between notes. VST3 adds
+                // the physical-key voice token between carrier and note-on.
                 res.res[c] = 0.0;
                 let raw = tune_raw(r);
                 evq.push((off, midi3_raw(8, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8)));
+                if mode == TuneMode::Vst3 {
+                    evq.push((off, [TUNE_KEY, d1 & 0x7F, 0]));
+                }
                 evq.push((off, midi3_raw(3, ch, key, d2)));
                 return;
             }
@@ -5064,11 +5120,17 @@ pub(crate) fn stage_edo(
             res.push(EdoVoice { src: c as u8, phys: d1, wire: w as u8, key });
         }
         0 => {
+            // v401: a per-note-tuned VST3 voice is keyed by the PHYSICAL key
+            // (see TUNE_KEY); tuned notes never enter the v416 voice table.
             // Stop the voice we ACTUALLY played, where we played it.
-            if let Some(i) = res.find(c, d1) {
+            let tracked = res.find(c, d1).filter(|_| mode != TuneMode::Vst3);
+            if let Some(i) = tracked {
                 let v = res.remove(i);
                 evq.push((off, midi3_raw(0, v.wire, v.key, d2)));
             } else {
+                if mode == TuneMode::Vst3 {
+                    evq.push((off, [TUNE_KEY, d1 & 0x7F, 0]));
+                }
                 let (key, _) = crate::tune::residual(n, root, d1);
                 evq.push((off, midi3_raw(0, ch, key, d2)));
             }
@@ -5747,7 +5809,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(_off, kind, ch, d1, d2) in midi_ev.iter() {
-                        stage_edo(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t], e.per_note_tuning());
+                        stage_edo(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t], e.tune_mode());
                     }
                     e.process_with_midi(&sil[..block_n], &mut row[..block_n], evq);
                 }
@@ -5940,7 +6002,7 @@ impl Proc {
                                 d1,
                                 d2,
                                 &mut edo_res[t],
-                                e.per_note_tuning(),
+                                e.tune_mode(),
                             );
                         }
                         e.process_with_midi(&sil[..block_n], &mut mono2[..block_n], evq);
@@ -6009,7 +6071,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(off, kind, ch, d1, d2) in ev.iter() {
-                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t], e.per_note_tuning());
+                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t], e.tune_mode());
                     }
                     e.process_with_midi(&sil[..block_n], &mut mono[..block_n], evq);
                 }
@@ -6078,7 +6140,7 @@ impl Proc {
                                     d1,
                                     d2,
                                     &mut *aud_p_res,
-                                    e.per_note_tuning(),
+                                    e.tune_mode(),
                                 );
                             }
                             e.process_with_midi(&sil[..block_n], &mut aud_pv_row[..block_n], evq);
@@ -17608,6 +17670,13 @@ mod v420_tests {
         Note { ch: 0, note: 60, vel: 100, press: 0, start, len, bend: None }
     }
 
+    /// v429: only `Rhythm` clips walk the map — the v420 map pins use these.
+    fn rhythm_clip(pos: u64) -> Clip {
+        let mut c = Clip::new(0, pos);
+        c.follow = crate::tempo::Follow::Rhythm;
+        c
+    }
+
     /// Notes at every quarter of a 12-quarter pattern (bar 0-1 = 8 quarters
     /// at 120, then 4 quarters at 90).
     fn pat12() -> Pattern {
@@ -17634,7 +17703,7 @@ mod v420_tests {
         let (b1, _) = c.section_bounds(1);
         assert_eq!(b1, 192_000, "2 bars x 4 q x 24000 spq");
         let pat = pat12();
-        let cl = Clip::new(0, 0);
+        let cl = rhythm_clip(0);
         let mut ev = Vec::new();
         stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
         let got = ons(&ev);
@@ -17669,7 +17738,7 @@ mod v420_tests {
         // starts 1 quarter before the boundary, 3 quarters long
         pat.notes.push(note(7 * PPQ as u32, 3 * PPQ as u32));
         let mut ev = Vec::new();
-        stage_midi_events(&pat, &Clip::new(0, 0), SR, TickCtx::new(Some(&c), SR), &mut ev);
+        stage_midi_events(&pat, &rhythm_clip(0), SR, TickCtx::new(Some(&c), SR), &mut ev);
         let on = ev.iter().find(|e| e.1 == 3).unwrap().0;
         let off = ev.iter().find(|e| e.1 == 0).unwrap().0;
         assert_eq!(on, 7 * 24_000);
@@ -17684,7 +17753,7 @@ mod v420_tests {
         let c = two_sections().compile(SR);
         let mut pat = Pattern::new(120); // authored at 120, plays at 90
         pat.notes.push(note(PPQ as u32, 120));
-        let cl = Clip::new(0, 200_000);
+        let cl = rhythm_clip(200_000);
         let mut ev = Vec::new();
         stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
         assert_eq!(ons(&ev), vec![200_000 + 32_000]);
@@ -17696,7 +17765,7 @@ mod v420_tests {
     fn v420_cut_head_walks_from_the_clip_start() {
         let c = two_sections().compile(SR);
         let pat = pat12();
-        let mut cl = Clip::new(0, 100_000);
+        let mut cl = rhythm_clip(100_000);
         cl.cut = 48_000; // 2 quarters of pattern time at 120 bpm
         let mut ev = Vec::new();
         stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
@@ -17747,7 +17816,7 @@ mod v420_tests {
         let c = two_sections().compile(SR);
         let pat = pat12();
         let mut arr = Arrangement::default();
-        arr.insert(0, 0, Clip::new(0, 0));
+        arr.insert(0, 0, rhythm_clip(0));
         let cache: Vec<Option<Arc<Pattern>>> = vec![Some(Arc::new(pat))];
         const BLOCK: usize = 512;
         let mut abs = Vec::new();
@@ -17800,5 +17869,128 @@ mod v420_tests {
         let s1 = offline_sync(&e, SR, 192_000 + 32_000); // 1 quarter into 3/4 @ 90
         assert_eq!((s1.bpm, s1.beats_per_bar), (90.0, 3.0));
         assert!((s1.pos_beats - 9.0).abs() < 1e-9, "pos_beats {}", s1.pos_beats);
+    }
+}
+
+/// v429 (tm-toggle-midi, t_4f26892d): MIDI clips honor the per-clip
+/// preserve-rhythm / preserve-time toggle across a tempo change.
+#[cfg(test)]
+mod v429_tests {
+    use super::*;
+    use crate::arrange::{Arrangement, Clip};
+    use crate::midipat::{Note, Pattern, PPQ};
+    use crate::tempo::{Follow, TempoMap, TickCtx};
+
+    const SR: u32 = 48_000;
+
+    /// 120 bpm for 2 bars of 4/4, then 60 bpm.
+    fn map() -> TempoMap {
+        let mut m = TempoMap::single(120, 4, 1);
+        let b = m.insert(2).unwrap();
+        m.set(b, 60, 4, 4, 1).unwrap();
+        m
+    }
+
+    fn pat() -> Pattern {
+        let mut p = Pattern::new(120);
+        p.len_ticks = 12 * PPQ as u32;
+        for q in 0..12u32 {
+            p.notes.push(Note { ch: 0, note: 60, vel: 100, press: 0, start: q * PPQ as u32, len: 120, bend: None });
+        }
+        p
+    }
+
+    fn ons(ev: &[(u64, u8, u8, u8, u8)]) -> Vec<u64> {
+        let mut v: Vec<u64> = ev.iter().filter(|e| e.1 == 3).map(|e| e.0).collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn stage(mode: Follow) -> Vec<u64> {
+        let c = map().compile(SR);
+        let mut cl = Clip::new(0, 0);
+        cl.follow = mode;
+        let mut ev = Vec::new();
+        stage_midi_events(&pat(), &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
+        ons(&ev)
+    }
+
+    /// RHYTHM: beat positions kept, wall-time stretches - notes after the
+    /// boundary (bar 2 = 192000) sit 48000 samples apart (60 bpm).
+    #[test]
+    fn v429_rhythm_clip_keeps_beats_and_stretches_wall_time() {
+        let got = stage(Follow::Rhythm);
+        let want: Vec<u64> = (0..12u64)
+            .map(|q| if q < 8 { q * 24_000 } else { 192_000 + (q - 8) * 48_000 })
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// TIME: wall-time positions kept (pattern's own 120 bpm), beats shift
+    /// - the map's tempo change never moves a note.
+    #[test]
+    fn v429_time_clip_keeps_wall_time_across_the_change() {
+        let got = stage(Follow::Time);
+        let want: Vec<u64> = (0..12u64).map(|q| q * 24_000).collect();
+        assert_eq!(got, want);
+    }
+
+    /// DEFAULT = today: a fresh clip is `Time` and stages byte-identical to
+    /// the legacy (map-less) path, for the whole event list.
+    #[test]
+    fn v429_default_mode_is_todays_behavior_exactly() {
+        assert_eq!(Clip::new(0, 0).follow, Follow::Time);
+        let c = map().compile(SR);
+        for (pos, cut) in [(0u64, 0u64), (150_000, 0), (30_000, 24_000)] {
+            let mut cl = Clip::new(0, pos);
+            cl.cut = cut;
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            stage_midi_events(&pat(), &cl, SR, TickCtx::legacy(), &mut a);
+            stage_midi_events(&pat(), &cl, SR, TickCtx::new(Some(&c), SR), &mut b);
+            assert_eq!(a, b, "pos {pos} cut {cut}");
+        }
+    }
+
+    /// The RT block stager honors the toggle per clip.
+    #[test]
+    fn v429_rt_stager_gates_the_walk_per_clip() {
+        let c = map().compile(SR);
+        let mut abs: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+        for (i, mode) in [Follow::Time, Follow::Rhythm].into_iter().enumerate() {
+            let mut cl = Clip::new(0, 0);
+            cl.follow = mode;
+            let mut arr = Arrangement::default();
+            arr.insert(0, 0, cl);
+            let cache: Vec<Option<Arc<Pattern>>> = vec![Some(Arc::new(pat()))];
+            let mut ring = 0u64;
+            const BLOCK: usize = 512;
+            for p0 in (0..700_000usize).step_by(BLOCK) {
+                let mut ev = Vec::new();
+                stage_track_events(
+                    0, &arr, &cache, &[], &[], false, true, p0 as u64, (p0 + BLOCK) as u64, BLOCK,
+                    SR, TickCtx::new(Some(&c), SR), &mut ev, &mut ring, None,
+                );
+                for e in ev.iter().filter(|e| e.1 == 3) {
+                    abs[i].push(p0 as u64 + e.0 as u64);
+                }
+            }
+        }
+        assert_eq!(abs[0], (0..12u64).map(|q| q * 24_000).collect::<Vec<_>>());
+        assert_eq!(abs[1][8], 192_000);
+        assert_eq!(abs[1][9], 240_000);
+        assert_ne!(abs[0], abs[1]);
+    }
+
+    /// Clip length follows the mode: a Rhythm clip's `alen` is the walked
+    /// span (2 bars at 120 + 4 quarters at 60), a Time clip's the pattern's.
+    #[test]
+    fn v429_clip_length_follows_the_mode() {
+        let c = map().compile(SR);
+        let tc = TickCtx::new(Some(&c), SR);
+        let p = pat();
+        let mut cl = Clip::new(0, 0);
+        assert_eq!(tc.alen(&p, &cl, SR), p.len_samples(SR));
+        cl.follow = Follow::Rhythm;
+        assert_eq!(tc.alen(&p, &cl, SR), 192_000 + 4 * 48_000);
     }
 }

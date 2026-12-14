@@ -68,6 +68,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Chords at a non-12-EDO tuning now play every note in tune on hosted VST3
+  plugins that support per-note tuning.** Before, every note of a chord shared
+  one pitch-bend value, so only one note could land on its exact pitch. A VST3
+  plugin that advertises the Tuning note expression and actually responds to it
+  (slooper checks by ear at load) now gets each note as its own voice with its own
+  tuning. Other plugins keep the bend path, and 12-EDO output is unchanged.
 - **The master spectrum keeps up under load and no longer freezes.** The display
   refreshes on the audio clock: each paint tier's worth of new audio triggers one
   refresh, and a late frame catches up in a single step instead of dribbling a
