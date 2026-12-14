@@ -115064,6 +115064,38 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
+    /// AC (docked mixer): the same yield holds when the mixer is the DOCKED
+    /// strip panel — a floating window over it occludes the cables
+    /// (every visible floating window is above a docked panel).
+    #[test]
+    fn v421_canvas_layer_yields_to_a_window_over_the_docked_mixer() {
+        let (mut app, ctx) = v358_rig("v421dock", false);
+        let base = v358_cables(&v338_frame(&mut app, &ctx, vec![]));
+        assert_eq!(base.len(), 2, "control: docked-strip cables paint");
+        let mut bb = egui::Rect::NOTHING;
+        for c in &base {
+            for p in &c.pts {
+                bb.extend_with(*p);
+            }
+        }
+        let c = bb.center();
+        v421_place_rack(&mut app, &ctx, [c.x - 160.0, c.y - 120.0, 320.0 + bb.width(), 240.0 + bb.height()]);
+        let rack_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let win = ctx.memory(|m| m.area_rect(rack_layer.id)).expect("the rack window has an area");
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let l2 = v421_l2_bounds(&mut app, &ctx);
+        assert!(l2.iter().all(|b| !win.intersects(*b)), "canvas shape under the window: {l2:?} vs {win:?}");
+        assert!(
+            v358_cables(&out).iter().all(|cb| !cb.pts.iter().any(|p| win.contains(*p))),
+            "no docked-mixer cable point inside the window"
+        );
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
     /// v358 AC (strip horizontal scroll): in a NARROW strip mixer (panel
     /// narrower than the 296 pt content floor) the shared horizontal
     /// scroll slides the strips AND their jack plates together; the cable
