@@ -568,6 +568,34 @@ pub struct SynthParamDesc {
     pub default: f32,
 }
 
+impl SynthParamDesc {
+    /// v507: automation / value-bind domain (NORMALIZED 0..=1) -> the
+    /// param's declared native units. Twin of `fx::ParamDesc::denorm`
+    /// (clamped; non-finite or degenerate range collapses to `min`).
+    pub fn denorm(&self, n: f32) -> f32 {
+        denorm_range(self.min, self.max, n)
+    }
+
+    /// v507: inverse of [`SynthParamDesc::denorm`] (native -> 0..=1).
+    pub fn norm(&self, v: f32) -> f32 {
+        norm_range(self.min, self.max, v)
+    }
+}
+
+fn denorm_range(min: f32, max: f32, n: f32) -> f32 {
+    if !n.is_finite() || max.partial_cmp(&min) != Some(std::cmp::Ordering::Greater) {
+        return min;
+    }
+    min + (max - min) * n.clamp(0.0, 1.0)
+}
+
+fn norm_range(min: f32, max: f32, v: f32) -> f32 {
+    if !v.is_finite() || max.partial_cmp(&min) != Some(std::cmp::Ordering::Greater) {
+        return 0.0;
+    }
+    ((v - min) / (max - min)).clamp(0.0, 1.0)
+}
+
 #[derive(Clone, Debug)]
 pub struct SynthDesc {
     pub name: String,
@@ -617,6 +645,10 @@ pub struct Instance {
     state: *mut core::ffi::c_void,
     sample_rate: f64,
     n_params: usize,
+    /// v507: declared `(min, max)` per param, so the RT automation route
+    /// (which has no `SynthDesc`) can map the normalized 0..=1 curve domain
+    /// onto native units (`set_param_norm`). Immutable after `new`.
+    ranges: Box<[(f32, f32)]>,
     params: Box<[AtomicU32; MAX_PARAMS]>,
     param_gen: AtomicU64,
     /// v51: multi-sample key map (the bundled sampler's piano-roll state).
@@ -664,6 +696,7 @@ impl Instance {
             state,
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
+            ranges: desc.params.iter().take(MAX_PARAMS).map(|p| (p.min, p.max)).collect(),
             params: Box::new(core::array::from_fn(|k| {
                 let d = desc.params.get(k).map(|p| p.default).unwrap_or(0.0);
                 AtomicU32::new(values.get(k).copied().unwrap_or(d).to_bits())
@@ -687,12 +720,16 @@ impl Instance {
             name: String::new(),
             author: None,
             description: None,
+            // v507: keep the DECLARED range (the fresh copy must still map
+            // normalized automation onto native units); the value itself
+            // rides `values` below.
             params: vals
                 .iter()
-                .map(|v| SynthParamDesc {
+                .enumerate()
+                .map(|(k, v)| SynthParamDesc {
                     label: String::new(),
-                    min: *v,
-                    max: *v,
+                    min: self.ranges.get(k).map_or(*v, |r| r.0),
+                    max: self.ranges.get(k).map_or(*v, |r| r.1),
                     default: *v,
                 })
                 .collect(),
@@ -722,6 +759,24 @@ impl Instance {
             self.params[k].store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// v507: write one param from the NORMALIZED 0..=1 automation domain
+    /// (curve nodes, value-binds): maps onto the declared native range of
+    /// param `k` first. The ONE seam the RT route and the GUI apply share
+    /// (script-synth twin of `fx::Instance::set_param_norm`); returns the
+    /// native value written (None = param not declared, nothing written).
+    pub fn set_param_norm(&self, k: usize, n: f32) -> Option<f32> {
+        let &(min, max) = self.ranges.get(k)?;
+        let v = denorm_range(min, max, n);
+        self.set_param(k, v);
+        Some(v)
+    }
+
+    /// v507: param `k`'s native value as its normalized 0..=1 position
+    /// (the read seam for curve / value-menu "current"). None = undeclared.
+    pub fn norm_of(&self, k: usize, v: f32) -> Option<f32> {
+        self.ranges.get(k).map(|&(min, max)| norm_range(min, max, v))
     }
 
     /// v51: publish this instance's multi-sample key map. Slots beyond
