@@ -38,7 +38,7 @@ that turns it into the two voice weights.
 * Map plumbing (all existing, all reused here): the per-track map lives
   in `config::SamplerMapSave { slots, mode }` inside `Config.sampler_maps`
   (project JSON, `src/config.rs`); the UI pushes it through
-  `SynthHandle::set_map(slots, mode)` → `map_mode: AtomicU32` whose low
+  `Instance::set_map_curve(slots, mode, curve)` → `map_mode: AtomicU32` whose low
   8 bits are the mode and bit 31 (`MAP_EXISTS`) means "a map exists"
   (`src/synth.rs`); the script reads it in `sync_map` via
   `SynthHostV1::load_map(_, _, bits)` (`mode = bits & 0xFF`).
