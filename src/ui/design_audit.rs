@@ -807,3 +807,58 @@ fn v378_computed_alpha_wash_blind_spot_closed() {
     assert!(body.contains("COL_SKIP_WASH_PRESS") && body.contains("COL_SKIP_WASH_HOVER"));
     assert!(!body.contains("from_white_alpha"));
 }
+
+/// v432 (card t_84e5c38e): the sidechain RULING (docs/SIDECHAIN.md
+/// `## Ruling 2026-12-14`) is law. The mixer is the ONE source-selection
+/// surface; the chain-row picker goes; the plugin side keeps amount-only
+/// controls and the SC bus feed. This pin keeps the doc honest (reading
+/// check, removal list, migration) and proves the data the ruling promises
+/// not to touch still exists, so a removal card can never silently drop a
+/// saved routing.
+#[test]
+fn v432_sc_ruling_doc_and_persistence_contract() {
+    let doc = include_str!("../../docs/SIDECHAIN.md");
+    let at = doc.find("\n## Ruling 2026-12-14").expect("ruling section present") + 1;
+    let ruling = &doc[at..];
+    let end = ruling[3..].find("\n## ").map_or(ruling.len(), |e| e + 3);
+    let ruling = &ruling[..end];
+    for needle in [
+        "READING CHECK",
+        "### Decision",
+        "### Removal list",
+        "### Migration / back-compat",
+        "ONE source-selection system = the MIXER",
+        "no silent loss",
+        "REMOVE chain-row per-effect `SC` button",
+        "KEEP hosted plugin SC bus feed",
+    ] {
+        assert!(ruling.contains(needle), "ruling lost its `{needle}` line");
+    }
+    let lines = ruling.lines().filter(|l| l.starts_with("* ")).collect::<Vec<_>>();
+    for kind in ["REMOVE", "KEEP", "ADD", "RETARGET"] {
+        assert!(lines.iter().any(|l| l[2..].starts_with(kind)), "no {kind} line in the removal list");
+    }
+    for l in lines.iter().filter(|l| l[2..].starts_with("REMOVE") || l[2..].starts_with("KEEP")) {
+        assert!(l.contains('`') || l.contains("src/"), "removal-list line without a file anchor: {l}");
+    }
+    // The data model the migration promise rests on: nothing is dropped.
+    let cfg = include_str!("../config.rs");
+    for (needle, why) in [
+        ("pub sc_send: Vec<u128>", "track-level listen rows persist"),
+        ("pub sc_recv_gain: Vec<ScRecvGain>", "per-pair receive levels persist"),
+        ("sc_srcs: Vec<u8>", "per-effect picks persist (ChainSave)"),
+    ] {
+        assert!(cfg.contains(needle), "persisted field gone ({why}): {needle}");
+    }
+    // The ONE surviving selection surface still exists in code.
+    let ui = include_str!("../ui.rs");
+    let cd = include_str!("cable_drag.rs");
+    for (hay, needle) in [
+        (ui, concat!("fn sc_row_", "in(")),
+        (ui, concat!("fn sc_slot_", "row(")),
+        (ui, concat!("fn sc_track_", "row(")),
+        (cd, concat!("fn chooser_", "items(")),
+    ] {
+        assert!(hay.contains(needle), "surviving SC surface missing: {needle}");
+    }
+}
