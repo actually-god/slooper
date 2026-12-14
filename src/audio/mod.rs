@@ -4334,7 +4334,7 @@ fn render_midi_vst(
                 // for kind 2 — a bend bounced as a note-on at key=LSB.
                 // v164: stage_edo wraps the mapper (EDO residual + key
                 // remap, byte-identical at the default 12-EDO tuning).
-                stage_edo(&mut evq, off - done, kind, ch, d1, d2, &mut res, e.note_tuning());
+                stage_edo_m(&mut evq, off - done, kind, ch, d1, d2, &mut res, e.tune_mode());
             }
             i += 1;
         }
@@ -4766,6 +4766,15 @@ pub(crate) fn midi3_raw(kind: u8, ch: u8, d1: u8, d2: u8) -> [u8; 3] {
         // roll writers always mask d2 to 7 bits, so bit 7 can only ever
         // originate here. THIS arm is the sole 0xE0 curve constructor
         // (v150 byte-map doctrine); `curve_wire` wraps it.
+        // v400 (card t_fa75827a): per-note TUNING carrier for hosted
+        // plugins that take an exact per-note pitch (CLAP note-expression
+        // TUNING). Status 0xF5 (an undefined system-common byte: no host
+        // path, VST or CLAP, ever receives it from any other writer);
+        // d1/d2 = the 14-bit offset-binary `tune_raw` value (lsb, msb).
+        // `claphost::fill_events` turns it into a NOTE_EXPRESSION event
+        // for the note-on queued right behind it. Only `stage_edo`
+        // constructs it, only for entries reporting `per_note_tuning`.
+        8 => [0xF5, d1 & 0x7F, d2 & 0x7F],
         7 => {
             let q = (curve_st(d1, d2) * 250.0).round().clamp(-8191.0, 8191.0) as i16;
             let raw = (q + 8192) as u16;
@@ -4775,44 +4784,46 @@ pub(crate) fn midi3_raw(kind: u8, ch: u8, d1: u8, d2: u8) -> [u8; 3] {
     }
 }
 
-/// v401 (card t_8497ae2e): status byte of the PRIVATE per-note tuning marker
-/// `[TUNE_MARK, lsb, msb]` that [`stage_edo`] places immediately before a
-/// note-on for a plugin that tunes per note (VST3 `kTuningTypeID`). 0xF4 is an
-/// undefined system-common status: no real channel-voice stream can contain
-/// it, and only entries whose `note_tuning()` is true ever receive one.
-pub(crate) const TUNE_MARK: u8 = 0xF4;
-/// v401: companion marker `[TUNE_KEY, physical_key, 0]` naming the PHYSICAL
-/// key a tuned note-on / note-off belongs to — the per-voice token (two
-/// physical keys can share one nearest 12-EDO key at N > 12, so the sounded
-/// key alone cannot pair an off with its on).
-pub(crate) const TUNE_KEY: u8 = 0xF5;
-/// v401: `[TUNE_PANIC, 0, 0]` — release every per-note-tuned voice.
+/// v400: 14-bit offset-binary encoding of a per-note tuning offset in
+/// SEMITONES for the [`midi3_raw`] kind-8 carrier (8192 = 0 st, +-1 st
+/// full scale: 0.0122 cent per step, far finer than the +-0.5 st
+/// residual the EDO pass ever needs). RT-safe.
+#[inline]
+pub(crate) fn tune_raw(st: f32) -> u16 {
+    (8192.0 + st * 8192.0).round().clamp(0.0, 16383.0) as u16
+}
+
+/// Decode [`tune_raw`] (callers pass the carrier's d1 = lsb, d2 = msb).
+#[inline]
+pub(crate) fn tune_st(d1: u8, d2: u8) -> f64 {
+    ((((d2 & 0x7F) as i32) << 7 | (d1 & 0x7F) as i32) - 8192) as f64 / 8192.0
+}
+
+/// v401 (card t_8497ae2e): status byte of the PRIVATE per-note key marker
+/// `[TUNE_KEY, physical_key, 0]` that [`stage_edo_m`] places before a VST3
+/// per-note-tuned note-on / note-off — the per-voice token (two physical keys
+/// can share one nearest 12-EDO key at N > 12, so the sounded key alone cannot
+/// pair an off with its on). 0xF4 is an undefined system-common status: no
+/// real channel-voice stream carries it, and only entries whose
+/// [`TuneMode`] is `Vst3` ever receive one. The residual itself rides the
+/// shared v400 kind-8 (0xF5) carrier ([`tune_raw`]).
+pub(crate) const TUNE_KEY: u8 = 0xF4;
+/// v401: `[TUNE_PANIC, 0, 0]` — release every per-note-tuned VST3 voice.
 pub(crate) const TUNE_PANIC: u8 = 0xF6;
-/// Full scale of the marker payload: +-1 semitone = +-[`TUNE_MARK_UNITS`] units
-/// (quantum 0.000122 st = 0.012 c; an EDO residual never exceeds +-0.5 st).
-pub(crate) const TUNE_MARK_UNITS: i16 = 8191;
 
-/// Encode a residual (semitones, |st| <= 1) as the 14-bit offset-binary
-/// tuning marker. RT-safe.
-#[inline]
-pub(crate) fn tune_mark(st: f32) -> [u8; 3] {
-    let fs = TUNE_MARK_UNITS as f32;
-    let q = (st * fs).round().clamp(-fs, fs) as i16;
-    let raw = (q + 8192) as u16;
-    [TUNE_MARK, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8]
+/// How a hosted plugin takes the EDO residual (see [`stage_edo_m`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuneMode {
+    /// Channel-wide pitch bend (VST2, scripts, non-advertising plugins).
+    Off,
+    /// v400: CLAP note-expression TUNING — kind-8 carrier + note-on.
+    Clap,
+    /// v401: VST3 `kTuningTypeID` — kind-8 carrier + [`TUNE_KEY`] + note-on.
+    Vst3,
 }
 
-/// Decode [`tune_mark`]'s payload back to semitones. Callers must first
-/// check `msg[0] == TUNE_MARK`. RT-safe.
-#[inline]
-pub(crate) fn tune_mark_st(msg: [u8; 3]) -> f32 {
-    let raw = (((msg[2] & 0x7F) as u16) << 7 | (msg[1] & 0x7F) as u16) as i16;
-    (raw - 8192) as f32 / TUNE_MARK_UNITS as f32
-}
-
-/// v401: public re-export of [`stage_edo`] for the acceptance probe
-/// (`examples/v401_note_tuning_probe.rs`) — the probe must drive the EXACT
-/// live mapper, so this forwards with no logic of its own.
+/// v401: public re-export of [`stage_edo_m`] for the acceptance probe
+/// (`examples/v401_note_tuning_probe.rs`) — drives the EXACT live mapper.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn stage_edo_probe(
@@ -4825,7 +4836,25 @@ pub fn stage_edo_probe(
     res: &mut [f32; 16],
     tuned: bool,
 ) {
-    stage_edo(evq, off, kind, ch, d1, d2, res, tuned)
+    let mode = if tuned { TuneMode::Vst3 } else { TuneMode::Off };
+    stage_edo_m(evq, off, kind, ch, d1, d2, res, mode)
+}
+
+/// v400 shim: `tuned` = a CLAP-style per-note carrier target (`TuneMode::Clap`).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_edo(
+    evq: &mut Vec<(usize, [u8; 3])>,
+    off: usize,
+    kind: u8,
+    ch: u8,
+    d1: u8,
+    d2: u8,
+    res: &mut [f32; 16],
+    tuned: bool,
+) {
+    let mode = if tuned { TuneMode::Clap } else { TuneMode::Off };
+    stage_edo_m(evq, off, kind, ch, d1, d2, res, mode)
 }
 
 /// v164 (card t_0c73850c): EDO-aware MIDI staging — the single source in
@@ -4855,8 +4884,18 @@ pub fn stage_edo_probe(
 /// one voice (the later note-off stops it). A track bend range of 0 parks
 /// the injected wheel at center — residuals are then lost and the nearest
 /// key alone decides the pitch.
+///
+/// v400 (card t_fa75827a): `tuned` = the target entry takes an EXACT
+/// per-note tuning (`StageEntry::per_note_tuning` — a CLAP that
+/// advertises the CLAP note dialect, i.e. `clap_event_note_expression`).
+/// Then NO channel bend is injected at all: each note-on is preceded
+/// (same offset, stable queue order) by ONE kind-8 tuning carrier holding
+/// that note's own residual, so a chord's notes each sound at their exact
+/// EDO pitch instead of sharing the last note's bend. `res[c]` stays 0 on
+/// this path, so lane/curve bends compose to the plain lane value. At
+/// N == 12 the fast path returns first: bytes identical either way.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn stage_edo(
+pub(crate) fn stage_edo_m(
     evq: &mut Vec<(usize, [u8; 3])>,
     off: usize,
     kind: u8,
@@ -4864,7 +4903,7 @@ pub(crate) fn stage_edo(
     d1: u8,
     d2: u8,
     res: &mut [f32; 16],
-    tuned: bool,
+    mode: TuneMode,
 ) {
     let (n, root) = crate::tune::get();
     if n == 12 {
@@ -4876,37 +4915,44 @@ pub(crate) fn stage_edo(
     match kind {
         3 => {
             let (key, r) = crate::tune::residual(n, root, d1);
-            if tuned {
-                // v401 (card t_8497ae2e): the target plugin tunes PER NOTE
-                // (VST3 kTuningTypeID) — the residual rides a marker
-                // immediately before THIS note-on, never the shared channel
-                // wheel, so every chord note keeps its own exact pitch. The
-                // wheel stays at center: lane/curve bends compose with a
-                // zero residual (a glide moves relative to the note's own
-                // tuning, which the expression already carries).
+            if mode == TuneMode::Clap {
+                // v400 (t_fa75827a): exact per-note pitch — the residual
+                // rides WITH the note, never on the shared channel wheel.
+                // Always emitted (even r == 0) so a stale tuning can never
+                // leak between notes.
                 res[c] = 0.0;
-                evq.push((off, tune_mark(r)));
-            } else {
-                res[c] = r;
-                if r != 0.0 {
-                    // The injected residual travels THROUGH midi3_raw too
-                    // (kind 5 = the one bend emitter, v150 single-map doctrine).
-                    let raw = crate::midipat::st_to_bend(r);
-                    evq.push((
-                        off.saturating_sub(1),
-                        midi3_raw(5, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8),
-                    ));
-                }
+                let raw = tune_raw(r);
+                evq.push((off, midi3_raw(8, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8)));
+                evq.push((off, midi3_raw(3, ch, key, d2)));
+                return;
             }
-            if tuned {
+            if mode == TuneMode::Vst3 {
+                // v401 (t_8497ae2e): VST3 kTuningTypeID — same carrier plus
+                // the physical-key voice token; wheel stays centered so
+                // lane/curve bends compose with a zero residual.
+                res[c] = 0.0;
+                let raw = tune_raw(r);
+                evq.push((off, midi3_raw(8, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8)));
                 evq.push((off, [TUNE_KEY, d1 & 0x7F, 0]));
+                evq.push((off, midi3_raw(3, ch, key, d2)));
+                return;
+            }
+            res[c] = r;
+            if r != 0.0 {
+                // The injected residual travels THROUGH midi3_raw too
+                // (kind 5 = the one bend emitter, v150 single-map doctrine).
+                let raw = crate::midipat::st_to_bend(r);
+                evq.push((
+                    off.saturating_sub(1),
+                    midi3_raw(5, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8),
+                ));
             }
             evq.push((off, midi3_raw(3, ch, key, d2)));
         }
         0 => {
             // Stop the key we ACTUALLY played, not the physical one.
             let (key, _) = crate::tune::residual(n, root, d1);
-            if tuned {
+            if mode == TuneMode::Vst3 {
                 // v401: the voice is keyed by the PHYSICAL key (see TUNE_KEY).
                 evq.push((off, [TUNE_KEY, d1 & 0x7F, 0]));
             }
@@ -5547,7 +5593,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(_off, kind, ch, d1, d2) in midi_ev.iter() {
-                        stage_edo(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t], e.note_tuning());
+                        stage_edo_m(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t], e.tune_mode());
                     }
                     e.process_with_midi(&sil[..block_n], &mut row[..block_n], evq);
                 }
@@ -5729,7 +5775,7 @@ impl Proc {
                         mono2.resize(block_n, 0.0);
                         evq.clear();
                         for &(_off, kind, ch, d1, d2) in midi_ev.iter() {
-                            stage_edo(
+                            stage_edo_m(
                                 evq,
                                 (_off).min(block_n),
                                 kind,
@@ -5737,7 +5783,7 @@ impl Proc {
                                 d1,
                                 d2,
                                 &mut edo_res[t],
-                                e.note_tuning(),
+                                e.tune_mode(),
                             );
                         }
                         e.process_with_midi(&sil[..block_n], &mut mono2[..block_n], evq);
@@ -5806,7 +5852,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(off, kind, ch, d1, d2) in ev.iter() {
-                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t], e.note_tuning());
+                        stage_edo_m(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t], e.tune_mode());
                     }
                     e.process_with_midi(&sil[..block_n], &mut mono[..block_n], evq);
                 }
@@ -5867,7 +5913,7 @@ impl Proc {
                             sil.resize(block_n, 0.0);
                             evq.clear();
                             for &(off, kind, ch, d1, d2) in ev.iter() {
-                                stage_edo(
+                                stage_edo_m(
                                     evq,
                                     off.min(block_n),
                                     kind,
@@ -5875,7 +5921,7 @@ impl Proc {
                                     d1,
                                     d2,
                                     &mut *aud_p_res,
-                                    e.note_tuning(),
+                                    e.tune_mode(),
                                 );
                             }
                             e.process_with_midi(&sil[..block_n], &mut aud_pv_row[..block_n], evq);
@@ -15768,7 +15814,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
         );
         assert_eq!(
             src.matches(concat!("mi", "di3_raw(")).count(),
-            13,
+            15,
             "one definition + six stage_edo sites + curve_wire wrapper + \
              five v167 wire-law pin sites (v164: the EDO pass owns every \
              mapper call; feed sites call only the wrapper)"
@@ -16310,6 +16356,81 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             "lane bend + EDO residual compose into ONE message"
         );
         crate::tune::set(back.0, back.1);
+    }
+
+    // ---- v400 (card t_fa75827a): exact per-note tuning staging ----
+
+    #[test]
+    fn v400_stage_tuned_chord_carries_one_tuning_per_note_and_no_bend() {
+        // 19-EDO chord on ONE channel, capable target: every note-on is
+        // preceded by ITS OWN tuning carrier; no 0xE0 bend anywhere.
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+        let mut res = [0.0f32; 16];
+        let keys = [60u8, 65, 69];
+        for k in keys {
+            stage_edo(&mut evq, 10, 3, 1, k, 99, &mut res, true);
+        }
+        assert_eq!(evq.len(), 6, "one carrier + one note-on per chord note");
+        assert!(
+            evq.iter().all(|(_, m)| m[0] & 0xF0 != 0xE0),
+            "capable path injects NO channel pitch bend: {evq:?}"
+        );
+        assert_eq!(res[1], 0.0, "no shared channel residual state");
+        for (i, k) in keys.iter().enumerate() {
+            let (key, r) = crate::tune::residual(19, 60, *k);
+            let (car, on) = (evq[2 * i].1, evq[2 * i + 1].1);
+            assert_eq!(car[0], 0xF5, "carrier precedes its own note-on");
+            assert_eq!(on, [0x91, key, 99]);
+            let got = tune_st(car[1], car[2]);
+            let err_cents = (got - r as f64).abs() * 100.0;
+            assert!(err_cents < 0.02, "key {k}: carrier {got} vs residual {r} ({err_cents} c)");
+        }
+        // The chord really does have DIFFERENT per-note offsets (the bug:
+        // one shared bend could only represent one of them).
+        let r0 = tune_st(evq[0].1[1], evq[0].1[2]);
+        let r1 = tune_st(evq[2].1[1], evq[2].1[2]);
+        assert!((r0 - r1).abs() > 0.05, "chord residuals differ ({r0} vs {r1})");
+        // Off stops the key that played; lane bends compose to the bare lane.
+        evq.clear();
+        stage_edo(&mut evq, 3, 0, 1, 65, 0, &mut res, true);
+        assert_eq!(evq.len(), 1);
+        assert_eq!(evq[0].1[0], 0x81);
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v400_stage_incapable_target_keeps_the_bend_path_and_n12_is_identical() {
+        let back = crate::tune::get();
+        crate::tune::set(19, 60);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let (mut ra, mut rb) = ([0.0f32; 16], [0.0f32; 16]);
+        stage_edo(&mut a, 10, 3, 1, 65, 99, &mut ra, false);
+        assert_eq!(a.len(), 2, "legacy: bend + note-on");
+        assert_eq!(a[0].1[0], 0xE1, "legacy residual rides the channel wheel");
+        assert!(ra[1] != 0.0, "legacy keeps the channel residual");
+        // N=12: tuned true/false are BYTE-identical (no carrier at all).
+        crate::tune::set(12, 60);
+        for k in [60u8, 61, 77] {
+            a.clear();
+            b.clear();
+            stage_edo(&mut a, 4, 3, 2, k, 90, &mut ra, false);
+            stage_edo(&mut b, 4, 3, 2, k, 90, &mut rb, true);
+            assert_eq!(a, b, "12-EDO must not depend on the capability");
+            assert_eq!(a, vec![(4, [0x92, k, 90])]);
+        }
+        crate::tune::set(back.0, back.1);
+    }
+
+    #[test]
+    fn v400_tune_carrier_roundtrip_is_sub_cent() {
+        for st in [-0.5f32, -0.263, -0.0001, 0.0, 0.1, 0.4999, 0.5] {
+            let raw = tune_raw(st);
+            let back = tune_st((raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8);
+            assert!((back - st as f64).abs() * 100.0 < 0.02, "{st} -> {back}");
+        }
+        assert_eq!(tune_raw(0.0), 8192, "zero offset = offset-binary center");
     }
 
     // ---- v167 (card t_879a77ef): drawn-curve carrier laws ----
