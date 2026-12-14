@@ -12,10 +12,13 @@
 //! count ONLY when the argument list is purely numeric — computed colors
 //! (`from_rgba_unmultiplied(c(r), ..)`) are conversions, not literals.
 //!
-//! The baseline was generated from the post-v176 tree; regenerating it is
+//! The baseline was generated from the post-v176 tree and has been edited
+//! per card since (each row's reason names its card). Regenerating it is
 //! ONLY legitimate together with a card comment justifying every added
 //! row (the audit exists so drift needs a decision, never silence).
-//! Frozen-site reasons live as comments on each row.
+//! Frozen-site reasons live as comments on each row; rows marked `frozen
+//! drift` are literals whose surface pass CLOSED without tokenizing them
+//! (follow-up card t_a2141b1d) — frozen, not approved.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -305,54 +308,54 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_SMAP_SEL: egui::Color32 = egui::Color32::from_rgb(46, 52, 72);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
     ("ui.rs", "const COL_SMAP_SEL_TXT: egui::Color32 = egui::Color32::from_gray(150);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
     ("ui.rs", "const COL_SMAP_ZONE: egui::Color32 = egui::Color32::from_gray(70);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
-    ("ui.rs", ".fill(Color32::from_rgba_premultiplied(255, 120, 120, 24))", 1), // destructive-red alpha wash; DESTROY-with-alpha adoption is the surface owner's call (audit report)
+    ("ui.rs", ".fill(Color32::from_rgba_premultiplied(255, 120, 120, 24))", 1), // destructive-red alpha wash (one site, bind_overlay); DESTROY-with-alpha token adoption deferred — t_a2141b1d
     ("ui.rs", "2 => Color32::from_rgb(255, 120, 120),", 1), // rack kind data palette single home (v176)
     ("ui.rs", "3 => Color32::from_rgb(190, 150, 255),", 1), // rack kind data palette single home (v176)
-    ("ui.rs", "Color32::from_gray(120)", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(120),", 2), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(140)", 1), // single-site disabled-row tint; frozen not tokenized (one site), token candidate noted in audit report
-    ("ui.rs", "Color32::from_gray(140),", 4), // drift filed to v174/ts-022 filed (t_2076e182 audit)
+    ("ui.rs", "Color32::from_gray(120)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(120),", 2), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(140)", 1), // single-site disabled-row tint; frozen not tokenized — token decision deferred to t_a2141b1d
+    ("ui.rs", "Color32::from_gray(140),", 4), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "RichText::new(format!(\"+{n}\")).small().color(Color32::from_gray(140)),", 1), // v218 card t_53082dbc: chain "+N" overflow chip — same disabled-row tint family as the two lines above
-    ("ui.rs", "Color32::from_gray(150),", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(160)", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(160),", 1), // drift filed to v174/ts-022 filed (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(175),", 1), // drift filed to v174/ts-022 filed (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(195),", 2), // drift filed to v174/ts-022 filed (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(210),", 1), // drift filed to ts-026 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(220),", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(225)", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(225),", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(28)", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(45)", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(66)", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(75)", 2), // drift filed to ts-023 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_gray(95)", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
+    ("ui.rs", "Color32::from_gray(150),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(160)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(160),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(175),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(195),", 2), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(210),", 1), // frozen drift (ts-026 pass closed v182 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(220),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(225)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(225),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(28)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(45)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(66)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(75)", 2), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_gray(95)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "Color32::from_rgb(112, 122, 238),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "Color32::from_rgb(136, 202, 96),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "Color32::from_rgb(152, 162, 178),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "Color32::from_rgb(170, 70, 74)", 1), // clip kind data color (clip_paint_color)
     ("ui.rs", "Color32::from_rgb(176, 112, 234),", 1), // track-hue data palette (kit.rs module doc)
-    ("ui.rs", "Color32::from_rgb(210, 225, 250)", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_rgb(225, 120, 120)", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_rgb(226, 226, 232),", 1), // drift filed to v174/ts-022 filed (t_2076e182 audit)
+    ("ui.rs", "Color32::from_rgb(210, 225, 250)", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_rgb(225, 120, 120)", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_rgb(226, 226, 232),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "Color32::from_rgb(226, 96, 122),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "Color32::from_rgb(228, 206, 84),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "Color32::from_rgb(230, 104, 198),", 1), // track-hue data palette (kit.rs module doc)
-    ("ui.rs", "Color32::from_rgb(230, 230, 170),", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
+    ("ui.rs", "Color32::from_rgb(230, 230, 170),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "Color32::from_rgb(240, 156, 64),", 1), // track-hue data palette (kit.rs module doc)
-    ("ui.rs", "Color32::from_rgb(255, 165, 160)", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_rgb(255, 200, 110)", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_rgb(255, 210, 210),", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_rgb(255, 225, 130)", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
+    ("ui.rs", "Color32::from_rgb(255, 165, 160)", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_rgb(255, 200, 110)", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_rgb(255, 210, 210),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_rgb(255, 225, 130)", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
     ("ui.rs", "const COL_DOCK_BTN: egui::Color32 = egui::Color32::from_rgb(48, 52, 60);", 1), // v182 ts-026: dock-chrome home block (chrome, not data — ts-028 audit)
     ("ui.rs", "Color32::from_rgb(64, 196, 176),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "const COL_DOCK_BTN_HOT: egui::Color32 = egui::Color32::from_rgb(70, 96, 128);", 1), // v182 ts-026: dock-chrome home block
     ("ui.rs", "Color32::from_rgb(86, 178, 234),", 1), // track-hue data palette (kit.rs module doc)
-    ("ui.rs", "Color32::from_rgba_premultiplied(10, 10, 14, 160),", 2), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_rgba_premultiplied(90, 150, 230, 55),", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "Color32::from_rgba_unmultiplied(196, 64, 64, 80),", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
+    ("ui.rs", "Color32::from_rgba_premultiplied(10, 10, 14, 160),", 2), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_rgba_premultiplied(90, 150, 230, 55),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_rgba_unmultiplied(196, 64, 64, 80),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
     ("ui.rs", "_ => Color32::from_rgb(210, 175, 120),", 1), // rack kind data palette single home (v176)
-    ("ui.rs", "btn = btn.fill(Color32::from_rgb(60, 90, 120));", 2), // drift filed to v174/ts-022 filed (t_2076e182 audit)
+    ("ui.rs", "btn = btn.fill(Color32::from_rgb(60, 90, 120));", 2), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "const COL_AUTO_CURVE: Color32 = Color32::from_rgb(255, 130, 130);", 1), // arrangement data-palette single home (v175 ts-021; values pinned by v175_arrangement_tints_single_home)
     ("ui.rs", "const COL_AUTO_CURVE_SEL: Color32 = Color32::from_rgb(255, 190, 190);", 1), // arrangement data-palette single home (v175 ts-021; values pinned by v175_arrangement_tints_single_home)
     ("ui.rs", "const COL_BAR_LINE: Color32 = Color32::from_gray(135);", 1), // named palette home const (kit.rs module doc)
@@ -402,29 +405,29 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_SKIP_WASH_HOVER: Color32 = Color32::from_rgba_premultiplied(16, 16, 16, 16);", 1), // v378 t_9cd01ec2: skip-button hover wash, was an inline computed literal (values unchanged)
     ("ui.rs", "const COL_SKIP_WASH_PRESS: Color32 = Color32::from_rgba_premultiplied(40, 40, 40, 40);", 1), // v378 t_9cd01ec2: skip-button press wash
     ("ui.rs", "const COL_SNAP_LINE: Color32 = Color32::from_gray(44);", 1), // named palette home const (kit.rs module doc)
-    ("ui.rs", "egui::Color32::from_rgb(110, 190, 120),", 1), // drift filed to ts-023 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Color32::from_rgb(160, 110, 200),", 1), // drift filed to ts-023 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Color32::from_rgb(200, 160, 90),", 1), // drift filed to ts-023 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Color32::from_rgb(220, 120, 90),", 1), // drift filed to ts-023 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Color32::from_rgb(90, 140, 220),", 1), // drift filed to ts-023 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Color32::from_rgb(90, 180, 190),", 1), // drift filed to ts-023 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Stroke::new(1.0, Color32::from_gray(70)),", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Stroke::new(1.0, Color32::from_gray(90)),", 2), // drift filed to ts-026 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Stroke::new(1.0, Color32::from_rgb(255, 150, 150)),", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Stroke::new(1.0f32, Color32::from_gray(10)),", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Stroke::new(1.2, Color32::from_gray(220)),", 1), // drift filed to ts-026 follow-up (t_2076e182 audit)
+    ("ui.rs", "egui::Color32::from_rgb(110, 190, 120),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Color32::from_rgb(160, 110, 200),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Color32::from_rgb(200, 160, 90),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Color32::from_rgb(220, 120, 90),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Color32::from_rgb(90, 140, 220),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Color32::from_rgb(90, 180, 190),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Stroke::new(1.0, Color32::from_gray(70)),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Stroke::new(1.0, Color32::from_gray(90)),", 2), // frozen drift (ts-026 pass closed v182 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Stroke::new(1.0, Color32::from_rgb(255, 150, 150)),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Stroke::new(1.0f32, Color32::from_gray(10)),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Stroke::new(1.2, Color32::from_gray(220)),", 1), // frozen drift (ts-026 pass closed v182 untokenized; t_a2141b1d)
     // v296 (t_4b38360f): the roll's inline playhead green hoisted to a named home (same value; the stroke site now reads the const — one literal, not a new colour).
     ("ui.rs", "const COL_ROLL_BAR: Color32 = Color32::from_rgb(90, 220, 120);", 1),
-    ("ui.rs", "egui::Stroke::new(1.6, Color32::from_rgb(120, 190, 255)),", 1), // drift filed to ts-023 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Stroke::new(1.6f32, Color32::from_rgb(230, 180, 90)),", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "egui::Stroke::new(2.0, Color32::from_rgb(255, 214, 120)),", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "let wedge = Color32::from_black_alpha(120);", 1), // drift filed to ts-021 follow-up (t_2076e182 audit)
-    ("ui.rs", "p.rect_filled(sq, 2.0, Color32::from_rgb(230, 70, 70));", 1), // drift filed to v174/ts-022 filed (t_2076e182 audit)
+    ("ui.rs", "egui::Stroke::new(1.6, Color32::from_rgb(120, 190, 255)),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Stroke::new(1.6f32, Color32::from_rgb(230, 180, 90)),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "egui::Stroke::new(2.0, Color32::from_rgb(255, 214, 120)),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "let wedge = Color32::from_black_alpha(120);", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "p.rect_filled(sq, 2.0, Color32::from_rgb(230, 70, 70));", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "const COL_DOCK_TAB_BG: egui::Color32 = egui::Color32::from_rgb(24, 26, 30);", 1), // v182 ts-026: dock-chrome home block
-    ("ui.rs", "painter.rect_filled(bend_lane, 0.0, Color32::from_gray(16));", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "painter.rect_filled(hbar, 0.0, Color32::from_black_alpha(90));", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "painter.rect_filled(rect, 2.0, Color32::from_rgb(22, 22, 26));", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
-    ("ui.rs", "painter.rect_filled(vbar, 0.0, Color32::from_black_alpha(90));", 1), // drift filed to ts-022 follow-up (t_2076e182 audit)
+    ("ui.rs", "painter.rect_filled(bend_lane, 0.0, Color32::from_gray(16));", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "painter.rect_filled(hbar, 0.0, Color32::from_black_alpha(90));", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "painter.rect_filled(rect, 2.0, Color32::from_rgb(22, 22, 26));", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
+    ("ui.rs", "painter.rect_filled(vbar, 0.0, Color32::from_black_alpha(90));", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     // v232 (t_7f07b51a): removed ("ui.rs", "painter.rect_filled(vel_lane, 0.0, Color32::from_gray(18));", 1)
     // — the pre-v232 inline lane fill migrated to the COL_VEL_LANE palette home above.
 ];
@@ -478,7 +481,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_COL_FH_TOP: f32 = 82.0;", 1), // v184 top home; v215 (t_0a148554) 60->82: one SOLO cell row joins the mix-page row stack (uniform with the dock strips' v109 stack — the v184 probe law keeps the fader height viewport-invariant)
     ("ui.rs", "const MIX_COL_FH_RESERVE: f32 = 180.0;", 1), // v204 card t_fa57df56: +22 SC row (sidechain popup joins the parity row family); v197 card t_ccd5ffbe: v184 reserve 140 + 18px Route row under the column fader (mix page parity row); v184 card t_ef31d00d
     ("ui.rs", "const MIX_COL_FADER_H: f32 = 100.0;", 1), // v327 card t_ef7c20a4 FIXED-INTERACTABLES: the mix-column fader's FIXED flow reserve = the length egui paints a vertical slider at (Spacing::slider_width; never overridden by app or themes — the add_sized box never controlled the drawn fader). The pre-v327 56.0 reserve floor left the 100pt fader overlapping the rows below on pages shorter than ~362px; freezing at the drawn length keeps the rows below at constant position and makes MIX_COL_MIN_H (82+100+180=362) the honest content minimum. Proportional path survives behind layout.scale_interactables
-    ("ui.rs", "const BEND_LANE_H: f32 = 46.0;", 1), // lane geometry home (filed to ts-022 follow-up)
+    ("ui.rs", "const BEND_LANE_H: f32 = 46.0;", 1), // lane geometry home (frozen; ts-022 pass closed v177; t_a2141b1d)
     ("ui.rs", "const BOT_DB: f32 = -60.0;", 1), // lane geometry home (filed to v174/ts-022 filed)
     ("ui.rs", "const BEZIER_SUBDIV: usize = 8;", 1), // v329 card t_b8e71eeb: LINE-curve batching — Bézier samples per curve segment (the tessellation density of the batched spectrum trace; NOT layout geometry — the v176 scan is mechanical over EVERY local ui.rs const). Fixed by design: the batched mesh layout the v329_* law pins extract against is a compile-time constant; 8 keeps the sampled polyline sub-pixel even at the sharpest spectrum spike.
     ("theme/overlay.rs", "pub const SKIN_PRIM_CAP: usize = 12;", 1), // v392 ANALOG-S3 (card t_f733530f): the per-kind cap on `skins.<kind>.paint` primitives - an overlay budget/validation constant (design 11.5 family, sibling of MAX_PRIMS_PER_ELEMENT), NOT layout geometry; a skin paints once per control so the worst frame is 64 strips x 6 controls x 12 prims; over the cap that skin is dropped with a stated warning; pinned by v392_skin_prim_cap_and_budget (cap + < FRAME_BUDGET_MS DIAG).
@@ -542,9 +545,9 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("vstedit/win32.rs", "const IDM_CLOSE: usize = 0x5102;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/win32.rs", "const IDM_REDOCK: usize = 0x5101;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/x11.rs", "const IS_VIEWABLE: i32 = 2;", 1), // non-UI file vstedit/x11.rs: ABI/plumbing const
-    ("ui.rs", "const KEYS_W: f32 = 58.0;", 1), // lane geometry home (filed to ts-022 follow-up)
-    ("ui.rs", "const LANE_H: f32 = 48.0;", 1), // lane geometry home (filed to ts-021 follow-up)
-    ("ui.rs", "const LANE_MIN_H: f32 = 36.0;", 1), // lane geometry home (filed to ts-021 follow-up)
+    ("ui.rs", "const KEYS_W: f32 = 58.0;", 1), // lane geometry home (frozen; ts-022 pass closed v177; t_a2141b1d)
+    ("ui.rs", "const LANE_H: f32 = 48.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const LANE_MIN_H: f32 = 36.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
     ("meter.rs", "const LUFS_OFFSET: f64 = -0.691;", 1), // non-UI file meter.rs: ABI/plumbing const
     ("audio/mod.rs", "const MAX_AUD_VOICES: usize = 12;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("assets.rs", "const MAX_DEPTH: usize = 4;", 1), // non-UI file assets.rs: ABI/plumbing const
@@ -559,7 +562,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui/mcp_windows.rs", "const MIN_W: f32 = 120.0;", 1), // non-UI file ui/mcp_windows.rs: ABI/plumbing const
     ("ui.rs", "const MIX_COL_GAP: f32 = 8.0;", 1), // geometry single-home declaration
     ("ui.rs", "const MIX_COL_W: f32 = 130.0;", 1), // geometry single-home declaration
-    ("ui.rs", "const MIX_JACK_PLATE_W: f32 = 14.0;", 1), // v358 ANALOG-2 (card t_4fd7b076) patch-cable jack plate geometry — PAINT-ONLY anchors the analog theme's cables ride (no widget lives there, law 1): the plate's short side (vertical strip plate 14 x 30 / column plate turned 90 deg); single home read by both recorders.
+    ("ui.rs", "const MIX_JACK_PLATE_W: f32 = 14.0;", 1), // v358 ANALOG-2 (card t_4fd7b076) patch-cable jack plate geometry — PAINT-ONLY anchors the analog theme's cables ride (no widget lives there, law 1): the plate's short side (vertical strip plate 14 x 30 / column plate turned 90 deg); single home read by mix_page + mixer_body (the strip and column jack paints).
     ("ui.rs", "const MIX_JACK_PLATE_H: f32 = 30.0;", 1), // v358 ANALOG-2 (card t_4fd7b076) patch-cable jack plate geometry — PAINT-ONLY anchors the analog theme's cables ride (no widget lives there, law 1): the plate's long side; two 3.5 pt jack sockets + 8 pt spacing fit it.
     ("ui.rs", "const MIX_STRIP_JACK_X: f32 = 278.0;", 1), // v358 ANALOG-2 (card t_4fd7b076) patch-cable jack plate geometry — PAINT-ONLY anchors the analog theme's cables ride (no widget lives there, law 1): strip plate x from the strip's LEFT edge: right of the controls' measured 272 pt worst-case extent (probe: header row ends 272) and inside MIX_STRIP_CONTENT_W (296), so it never sits on a control and a narrow dock still reaches it by the v184 scroll.
     ("ui.rs", "const MIX_COL_JACK_Y: f32 = 328.0;", 1), // v358 ANALOG-2 (card t_4fd7b076) patch-cable jack plate geometry — PAINT-ONLY anchors the analog theme's cables ride (no widget lives there, law 1): column plate y from the column TOP: below the control stack (Route/SC row ends ~305 pt) and inside the MIX_COL_MIN_H (362) content floor.
@@ -577,14 +580,14 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOPBAR_TITLE_H: f32 = 25.75;", 1), // v182 ts-026: topbar title block home (probe-measured)
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("claphost.rs", "const OUT_RING: usize = 256;", 1), // non-UI file claphost.rs: ABI/plumbing const
-    ("ui.rs", "const PAN_WHEEL_LINE: f32 = 80.0;", 1), // lane geometry home (filed to ts-021 follow-up)
+    ("ui.rs", "const PAN_WHEEL_LINE: f32 = 80.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
     ("vsthost.rs", "const RING_CAP: usize = 1 << 16;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("claphost.rs", "const RING_CAP: usize = 64 * 1024;", 1), // non-UI file claphost.rs: ABI/plumbing const
-    ("ui.rs", "const RULER_HANDLE_HIT: f32 = 8.0;", 1), // lane geometry home (filed to ts-021 follow-up)
+    ("ui.rs", "const RULER_HANDLE_HIT: f32 = 8.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
     ("lib.rs", "const SIGTRAP: i32 = 5;", 1), // non-UI file lib.rs: ABI/plumbing const
     ("ui.rs", "const SMAP_BW: f32 = 14.0;", 1), // geometry single-home declaration
     ("ui.rs", "const SMAP_NW: usize = 128;", 1), // geometry single-home declaration
-    ("ui.rs", "const SMAP_ROLL_W: f32 = 75.0 * SMAP_WW;", 1), // lane geometry home (filed to ts-023 follow-up)
+    ("ui.rs", "const SMAP_ROLL_W: f32 = 75.0 * SMAP_WW;", 1), // lane geometry home (frozen; ts-023 pass closed v178; t_a2141b1d)
     ("ui.rs", "const SMAP_WW: f32 = 24.0;", 1), // geometry single-home declaration
     ("ui.rs", "const SNAP_BOTTOM: f32 = 110.0;", 1), // geometry single-home declaration
     ("ui.rs", "const SNAP_EDGE: f32 = 150.0;", 1), // geometry single-home declaration
@@ -592,9 +595,9 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOP_DB: f32 = 6.0;", 1), // lane geometry home (filed to v174/ts-022 filed)
     // v296 (t_4b38360f): height of the roll's ruler band (the bar-number strip) — the seek/start-marker grab area; ~ one 9 px bar numeral + padding, same family as the v271 grab bands.
     ("ui.rs", "const ROLL_RULER_H: f32 = 16.0;", 1),
-    ("ui.rs", "const TRACK_MIN_H: f32 = 96.0;", 1), // lane geometry home (filed to ts-021 follow-up)
-    ("ui.rs", "const TRACK_SEP: f32 = 3.0;", 1), // lane geometry home (filed to ts-021 follow-up; v280 card t_804a3ae8 restored 5->3 px — the v275 thickening targeted the wrong element; the child dividers ride this family thickness in the COL_LANE_DIVIDER tone)
-    ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // lane geometry home (filed to ts-021 follow-up)
+    ("ui.rs", "const TRACK_MIN_H: f32 = 96.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const TRACK_SEP: f32 = 3.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d; v280 card t_804a3ae8 restored 5->3 px — the v275 thickening targeted the wrong element; the child dividers ride this family thickness in the COL_LANE_DIVIDER tone)
+    ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
     // v330 (card t_61687f01): the track-tint alpha home — the built-in
     // per-(base, surface) constants, the single source for the whole-track
     // color wash (track_tint); a theme's explicit `tint.track_alpha` token
@@ -610,7 +613,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TRACK_TINT_STRIP_DARK: f32 = 0.09;", 1), // v330 tint alpha home (built-in dark strip)
     ("ui.rs", "const TRACK_TINT_STRIP_LIGHT: f32 = 0.04;", 1), // v330 tint alpha home (built-in light strip — capped by the fixed gray(140) level caption at 3.17:1)
     ("ui.rs", "const LANE_X_HINT_SLOT: f32 = 12.0;", 1), // v492 card t_5c721033: lane clip-name elision reserves the selection x slot (13 px glyph ~7 + 3 inset + 2 air); single home, no color
-    ("ui.rs", "const VEL_LANE_H: f32 = 30.0;", 1), // lane geometry home (filed to ts-022 follow-up)
+    ("ui.rs", "const VEL_LANE_H: f32 = 30.0;", 1), // lane geometry home (frozen; ts-022 pass closed v177; t_a2141b1d)
     // v271 (t_e1e33b3c): the lane-resize clamp bounds — set_vel_lane_h and
     // the frame read share these homes; mcp_settings/meta mirrors the domain.
     ("ui.rs", "const VEL_LANE_MIN_H: f32 = 12.0;", 1),
@@ -618,16 +621,16 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const VEL_REF_LABEL_MIN_GAP: f32 = 6.0;", 1),
     ("ui.rs", "const EDO_INTERMEDIATE_MIN_ROW_H: f32 = 9.0;", 1),
     ("ui.rs", "const VEL_LANE_MAX_H: f32 = 240.0;", 1),
-    ("ui.rs", "const VEL_PAD: f32 = 2.0;", 1), // lane geometry home (filed to ts-022 follow-up)
+    ("ui.rs", "const VEL_PAD: f32 = 2.0;", 1), // lane geometry home (frozen; ts-022 pass closed v177; t_a2141b1d)
     ("ui.rs", "const WAVE_CACHE_MAX: usize = 8;", 1), // v245: cache cap (bytes bound ≤256 KB), not layout geometry
     ("ui.rs", "const WIN_BTN_STRIP: f32 = 64.0;", 1), // geometry single-home declaration
     ("ui.rs", "const WIN_DOCK_BTN_W: f32 = 22.0;", 1), // geometry single-home declaration
     ("ui.rs", "const WIN_HEAD_H: f32 = 27.0;", 1), // geometry single-home declaration
-    ("ui.rs", "const ZOOM_DEFAULT: f32 = 160.0;", 1), // lane geometry home (filed to ts-021 follow-up)
-    ("ui.rs", "const ZOOM_MAX: f32 = 2400.0;", 1), // lane geometry home (filed to ts-021 follow-up)
-    ("ui.rs", "const ZOOM_MIN: f32 = 3.0;", 1), // lane geometry home (filed to ts-021 follow-up)
-    ("ui.rs", "const ZOOM_WHEEL_LINE: f32 = 0.12;", 1), // lane geometry home (filed to ts-021 follow-up)
-    ("ui.rs", "const ZOOM_WHEEL_PX: f32 = 0.01;", 1), // lane geometry home (filed to ts-021 follow-up)
+    ("ui.rs", "const ZOOM_DEFAULT: f32 = 160.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const ZOOM_MAX: f32 = 2400.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const ZOOM_MIN: f32 = 3.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const ZOOM_WHEEL_LINE: f32 = 0.12;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const ZOOM_WHEEL_PX: f32 = 0.01;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
     ("midipat.rs", "pub const BEND_FULL_ST: f32 = 12.0;", 1), // non-UI file midipat.rs: ABI/plumbing const
     ("claphost.rs", "pub const CLAP_LOG_DEBUG: u32 = 0;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("claphost.rs", "pub const CLAP_LOG_ERROR: u32 = 3;", 1), // non-UI file claphost.rs: ABI/plumbing const
@@ -683,7 +686,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("quantize.rs", "pub const BEATS_PER_WHOLE: u32 = 4;", 1), // v389 (t_fff2e221): non-UI grid math const, 1/N whole-note denominators
     ("quantize.rs", "pub const MAX_DENOMINATOR: u32 = 1024;", 1), // v389 (t_fff2e221): non-UI parse bound for custom 1/N
     ("project.rs", "pub const VERSION: u32 = 4;", 1), // non-UI file project.rs: ABI/plumbing const
-    ("project.rs", "pub const BASE_VERSION: u32 = 3;", 1), // v407 (card t_f9fc30c5): the version a single-section project still WRITES — format constant (zero geometry), single home read by Project::file_version
+    ("project.rs", "pub const BASE_VERSION: u32 = 3;", 1), // v407 (card t_f9fc30c5): the version a single-section project still WRITES — format constant (zero geometry), single home read by Project::file_version and every single-section writer (Project::save, ui.rs build_project)
     ("vsthost.rs", "pub const VST_BLOCK: usize = 512;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub const VST_MAX_PARAMS: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub(crate) const MIDI_QUEUE_CAP: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
@@ -703,7 +706,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const GRID_HSB_W_DORMANT: f32 = 2.0;", 1), // v340 (card t_7915a9b0): the grid bar's DORMANT thickness — invisible until pointer-near, hit band stays the full GRID_HSB_W (egui floating-bar law); card comment on t_7915a9b0
     ("ui.rs", "const AUTO_FIT_SCALE: f32 = 100.0;", 1), // v406 (card t_cc79bf38): automation freehand stroke -> fit_pitch_stroke unit lift (canvas y fraction x100 = percent of range) — fit-law const (zero geometry), read only by auto_commit_stroke; mirrors the NB_FIT_EPS row
     ("ui.rs", "const AUTO_FIT_EPS: f32 = 1.0;", 1), // v406 (card t_cc79bf38): automation freehand fit tolerance = 1 % of the target range — fit-law const (zero geometry), single home in auto_commit_stroke; pinned by v406_z_drag_draws_a_simplified_curve_and_undo_removes_it_in_one_step
-    ("ui.rs", "const NB_FIT_EPS: f32 = 4.0;", 1), // v268 (card t_91a42416): pitch-curve SMART FIT tolerance in cents — fit-law const (zero geometry), single home read only by fit_pitch_stroke + the SIMPLE commit branch; tolerance contract pinned by v268_fit_dome_fewer_nodes_than_rdp_within_band + docs/SAMPLER-PITCH.md § 4 (v268_fit_contract_doc_is_the_spec); card comment on t_2076e182
+    ("ui.rs", "const NB_FIT_EPS: f32 = 4.0;", 1), // v268 (card t_91a42416): pitch-curve SMART FIT tolerance in cents — fit-law const (zero geometry), single home read only by the CONTINUOUS commit branch of roll_inner (its fit_pitch_stroke call; the SIMPLE branch uses fit_best_segment and never reads eps); tolerance contract pinned by v268_fit_dome_fewer_nodes_than_rdp_within_band + docs/SAMPLER-PITCH.md § 4 (v268_fit_contract_doc_is_the_spec); card comment on t_2076e182
     ("meter.rs", "pub const SPEC_BAR_PITCH_PX: f32 = 3.0;", 1), // v274 (card t_eeed80df): THE bar-width law home — fixed pixel pitch (2 px bar + 1 px gap) of the master spectrum's equal-width bars; single home, mirrored by the parametric EQ analyser const (pinned equal by v274_eq_bars_mirror_width_law), tiling law pinned by v274_bar_geometry_equal_width; card comment on t_2076e182
     ("assets.rs", "pub const RACK_SCAN_BATCH: usize = 256;", 1), // v286 (card t_8fc836c2): files per streamed rack-index batch — throughput const (zero geometry), single home read only by scan_into's flush; progressive-count contract pinned by v286_rack_folder_import_never_blocks_the_frame_loop (the cfg(test) permit gate is one-permit-per-batch); card comment on t_2076e182
     ("theme/mod.rs", "pub const ABI_MAJOR: i64 = 1;", 1), // THEME-2 (card t_f90cff4d): the theme-file ABI major this build implements — loader contract const (zero geometry), single home read only by the resolver's ABI check; non-UI file theme/mod.rs: loader budget const
@@ -714,14 +717,14 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("theme/mod.rs", "pub const FLOOR_RATIO: f32 = 3.0;", 1), // THEME-2 (card t_f90cff4d): law 8 contrast floor — policy const (zero geometry), single home read only by the resolver's floor check; non-UI file theme/mod.rs: loader budget const
     ("theme/mod.rs", "pub const ID_MAX: usize = 32;", 1), // THEME-2 (card t_f90cff4d): theme-id length cap — loader budget const (zero geometry), single home read only by valid_id; non-UI file theme/mod.rs: loader budget const
     ("ui.rs", "const MSG_BUDGET: usize = 16;", 1), // v286 (card t_8fc836c2): index messages drained per job per frame by poll_rack_index — frame-budget const (zero geometry), single home inside the landing fn (bounded-drain law pinned by v286_rack_folder_import_never_blocks_the_frame_loop); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const COL_GAP: f32 = 72.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const COL_W: f32 = 168.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const COL_GAP: f32 = 72.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const COL_W: f32 = 168.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("ui/igraph_view.rs", "const DEV_W: f32 = 200.0;", 1), // v437 (card t_01ef5755): routing-graph DEVICE column width — ONE home in ui/igraph_view.rs read only by layout() (wider than COL_W for hardware port names); pinned by v437_route_all_ui_no_overlap_at_60_plus_ports; card comment on t_01ef5755
-    ("ui/igraph_view.rs", "const EXT_W: f32 = 150.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const HEAD_H: f32 = 38.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const PAD: f32 = 12.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const ROW_H: f32 = 20.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const STUB_LEN: f32 = 24.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const EXT_W: f32 = 150.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const HEAD_H: f32 = 38.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read by layout() / canvas() / anchor() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const PAD: f32 = 12.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const ROW_H: f32 = 20.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read by layout() / canvas() / anchor() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const STUB_LEN: f32 = 24.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("tune.rs", "pub const BUNDLED_PACK_EDO: u32 = 24;", 1), // v336 (card t_76bb6854): NOT geometry — the bundled 24-EDO pack's default-binding EDO number, caught by the mechanical const scan; ONE home for the default binding (tune::ensure_bundled_default); pinned by v336_default_binding_law; card comment on t_2076e182
     ("mcp/script.rs", "const MAX_STEPS: usize = 10_000;", 1), // v405 (card t_187e5ab5): .slscript whole-script step cap — a DoS bound on parsed script text (zero geometry), single home read only by script::parse; card comment on t_187e5ab5
     ("mcp/script_cli.rs", "const BUSY_RETRIES: usize = 5;", 1), // v410 (card t_68f91f62): -32001 retry cap, a transport pacing bound (zero geometry), single home read only by send_with_retry; design §4
@@ -733,7 +736,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("config.rs", "pub const DOCK_HIST_MAX_PX: f32 = 16384.0;", 1), // v337 (card t_5c1e5f9c): hostile-input clamp ceiling for a hand-edited history rect — persistence bound (not layout geometry), single home read by DockGeomRec::new + the restore lookup; card comment on t_5c1e5f9c
     ("config.rs", "pub const SNAP_CUSTOM_CAP: usize = 32;", 1), // v391 (card t_d0a73f9f): cap on the shared custom snap-preset list — persistence bound (zero geometry), single home read by normalize_snap_presets + pinned in v391_normalize_dedupe_sort_cap; card comment on t_d0a73f9f
     ("tempo.rs", "pub const MAX_SECTIONS: usize = 64;", 1), // v407 (card t_f9fc30c5): cap on tempo-map sections — persistence/lookup bound (zero geometry), single home read by TempoMap edit fns + from_sections; pinned in v407_tempo_edit_ops_and_repair
-    ("ui.rs", "const SNAP_SAVED_BAND_H: f32 = 150.0;", 1), // v393 (card t_d91d2384): max height of the saved-fractions list inside a snap selector POPUP (scroll band keeps the entry row on screen at SNAP_CUSTOM_CAP entries) — popup-internal, single home read only by snap_selector_body; card comment on t_d91d2384
+    ("ui.rs", "const SNAP_SAVED_BAND_H: f32 = 150.0;", 1), // v393 (card t_d91d2384): max height of the saved-fractions list inside a snap selector POPUP (scroll band keeps the entry row on screen at SNAP_CUSTOM_CAP entries) — popup-internal, single home read by snap_selector_body + snap_popup_h; card comment on t_d91d2384
     ("audio/mod.rs", "pub(crate) const EDO_VOICES: usize = 24;", 1), // v416 (card t_12453b40): NOT geometry - capacity of the per-track EDO voice table (hosted-note rotation bookkeeping), caught by the mechanical const scan; single home read only by EdoRes; pinned by v416_exhaustion_degrades_to_shared_channel_never_drops_a_note
     ("audio/mod.rs", "const EDO_RES_EPS: f32 = 1e-4;", 1), // v416 (card t_12453b40): NOT geometry - two EDO residuals closer than 0.01 cent are one pitch (may share a channel wheel); single home read only by EdoRes::pick_wire; pinned by v416_mono_and_in_tune_chords_stay_on_the_source_channel
     ("synth.rs", "pub const ENV_MAX_MS: f32 = 5000.0;", 1), // v442 (card t_64880107): NOT geometry - upper clamp (ms) of the per-recording sampler envelope times, caught by the mechanical const scan; single home read only by synth::env_params
