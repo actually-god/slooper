@@ -44,7 +44,10 @@ use crate::audio::{
     Backend, Cmd, Evt, FxSlot, OutSel, PortInfo, SynthHandle, TrackFx, GAIN_UNITY_MIDI, MAX_LOOPS,
     TR_REC,
 };
-use crate::config::{ChainSave, Config, MidiAxisCal, MidiBinding, MixerView, MixerViewMemory, ScRecvGain, TrackFxSave};
+use crate::config::{
+    normalize_snap_presets, valid_snap_custom, ChainSave, Config, MidiAxisCal, MidiBinding,
+    MixerView, MixerViewMemory, ScRecvGain, TrackFxSave,
+};
 use crate::fx;
 use crate::midi::{hex, note_name, scale_axis, MidiAction, MidiBind, MidiMsg};
 use crate::midipat::{Pattern, PPQ};
@@ -2759,6 +2762,16 @@ pub struct App {
     snap_custom: Option<u32>,
     /// v389: same override for the quantize-button grid (`q_sub`).
     q_custom: Option<u32>,
+    /// v391 (custom snap fractions 2/4): the SHARED user preset list —
+    /// whole-note denominators for `1/N` snapping. ONE list for every snap
+    /// selector (the user ask: presets saved + shared between the main GUI
+    /// and the piano roll). Loaded normalized from Config
+    /// (`normalize_snap_presets`), written back as the stored law; the
+    /// entry UI (slices 2-4) adds/removes here — this card only persists.
+    snap_custom_presets: Vec<u32>,
+    /// v391: the automation dock's custom pick (Config mirror; inert until
+    /// the automation selector UI lands — slice 4).
+    auto_snap_custom: Option<u32>,
     /// v52 R6: wheel-tick velocity trim step for the piano roll.
     roll_vel_step: u8,
     /// v271 (t_e1e33b3c): velocity-lane view-window height (px) — user
@@ -3868,6 +3881,12 @@ impl App {
             f.rescan();
         }
         let sub_idx = |v: u32| SUBDIVISIONS.iter().position(|(c, _)| *c == v).unwrap_or(3);
+        // v391 (custom snap fractions 2/4): the shared preset list is
+        // normalized ONCE here (the stored law), and every saved custom
+        // pick resolves against it — total: a pick that is not a preset
+        // member (deleted, hand-edited, out of range) falls back to the
+        // built-in row instead of dangling.
+        let snap_presets = normalize_snap_presets(&cfg.snap_custom_presets);
         let synth_registry = synth::Registry::open(synth::default_dir());
         let mut track_synth: Vec<Option<String>> = Vec::with_capacity(MAX_LOOPS);
         let mut track_synth_params: Vec<Vec<f32>> = Vec::with_capacity(MAX_LOOPS);
@@ -4014,8 +4033,10 @@ impl App {
             metro_grid_key: String::new(),
             q_sub: sub_idx(cfg.q_sub),
             snap_sub: sub_idx(cfg.snap_sub),
-            snap_custom: None,
-            q_custom: None,
+            snap_custom_presets: snap_presets.clone(),
+            snap_custom: valid_snap_custom(cfg.snap_custom, &snap_presets),
+            q_custom: valid_snap_custom(cfg.q_custom, &snap_presets),
+            auto_snap_custom: valid_snap_custom(cfg.auto_snap_custom, &snap_presets),
             roll_vel_step: cfg.roll_vel_step.clamp(1, 32),
             // v271: raw storage — the frame read clamps to the lane bounds.
             vel_lane_h: cfg.vel_lane_h,
@@ -9513,6 +9534,13 @@ impl App {
     /// MCP settings surface (read + validate), so the exposed surface can
     /// never drift from what the GUI writes (v61 shared-entry doctrine).
     pub(crate) fn config_snapshot(&self) -> Config {
+        // v391 (custom snap fractions 2/4): the preset list rides through
+        // normalized (the stored law, even if a future writer drifted), and
+        // the custom picks are written ONLY while they are preset members —
+        // a dangling pick (deleted preset, hand edit) never reaches the
+        // file. Validated against the NORMALIZED list, so a pick truncated
+        // away by the cap cannot slip through either.
+        let snap_presets_save = normalize_snap_presets(&self.snap_custom_presets);
         Config {
             n_tracks: self.n_tracks,
             show_rack: self.show_rack,
@@ -9646,6 +9674,10 @@ impl App {
             snap_on: self.snap_on,
             auto_snap_on: self.auto_snap_on,
             auto_snap_sub: SUBDIVISIONS[self.auto_snap_sub].0,
+            snap_custom_presets: snap_presets_save.clone(),
+            snap_custom: valid_snap_custom(self.snap_custom, &snap_presets_save),
+            q_custom: valid_snap_custom(self.q_custom, &snap_presets_save),
+            auto_snap_custom: valid_snap_custom(self.auto_snap_custom, &snap_presets_save),
             roll_vel_step: self.roll_vel_step.clamp(1, 32),
             // v271: exact user geometry survives reload (t_66272336 lesson).
             vel_lane_h: self.vel_lane_h,
@@ -115982,5 +116014,58 @@ mod tests {
         assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32 * 4, self.", "q_denom())")), 1, "roll quantize button");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "snap_denom())")), 1, "snap_unit");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "q_denom())")), 1, "q_unit");
+    }
+
+    /// v391 hardening: quantize::BUILTIN_STEPS is the resolve law for the
+    /// UI's SUBDIVISIONS rows — the two sources must never drift.
+    #[test]
+    fn v391_builtin_steps_match_subdivisions_table() {
+        let table: Vec<u32> = SUBDIVISIONS.iter().map(|s| s.0).collect();
+        assert_eq!(
+            table,
+            crate::quantize::BUILTIN_STEPS.to_vec(),
+            "config::resolve_snap_denom falls back against BUILTIN_STEPS"
+        );
+    }
+
+    /// R3 (quit/relaunch): the REAL chain — a config file carrying presets
+    /// and custom picks boots into the App resolved (normalized list, live
+    /// picks, built-in indices intact); a mutated App saves through
+    /// config_snapshot (a DANGLING pick is dropped at the file boundary);
+    /// the saved file boots back with the selection intact.
+    #[test]
+    fn v391_custom_selection_survives_relaunch() {
+        // FIRST BOOT: hand-written config — exactly what slices 2-4 write.
+        let dir = std::env::temp_dir().join("sp-uity-v391-relaunch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("slooper")).unwrap();
+        std::fs::write(
+            dir.join("slooper/config.json"),
+            r#"{"snap_custom_presets":[7,32],"snap_custom":32,"q_custom":7,
+                "auto_snap_custom":32,"q_sub":6,"snap_sub":2}"#,
+        )
+        .unwrap();
+        let mut app = v93_reboot("v391-relaunch");
+        assert_eq!(app.snap_custom_presets, vec![7, 32], "list loads normalized");
+        assert_eq!(app.snap_custom, Some(32), "live pick resolves");
+        assert_eq!(app.q_custom, Some(7));
+        assert_eq!(app.auto_snap_custom, Some(32));
+        assert_eq!(app.q_sub, sub_idx(6), "built-in index still resolves");
+        assert_eq!(app.snap_sub, sub_idx(2));
+        // SAVE side: a dangling pick never reaches the file.
+        app.q_custom = Some(99); // not a preset member
+        app.snap_custom_presets.push(16); // the slice-2-4 add idiom
+        let snap = app.config_snapshot();
+        assert_eq!(snap.snap_custom_presets, vec![7, 16, 32], "stored law on save");
+        assert_eq!(snap.q_custom, None, "dangling pick dropped at save");
+        assert_eq!(snap.snap_custom, Some(32));
+        assert_eq!(snap.auto_snap_custom, Some(32));
+        snap.save().unwrap(); // the real quit path
+        // SECOND BOOT: the saved file IS the config now.
+        let app2 = v93_reboot("v391-relaunch");
+        assert_eq!(app2.snap_custom, Some(32), "custom pick survives relaunch");
+        assert_eq!(app2.q_custom, None, "the dangling pick did not");
+        assert_eq!(app2.snap_custom_presets, vec![7, 16, 32]);
+        assert_eq!(app2.q_sub, sub_idx(6));
     }
 }

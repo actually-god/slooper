@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::midi::{MidiAction, MidiBind};
+use crate::quantize;
 
 /// One saved MIDI binding: an action plus its trigger (None = unbound).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1030,6 +1031,32 @@ pub struct Config {
     /// `snap_sub`; independent of the main grid's choice).
     #[serde(default = "default_grid_sub")]
     pub auto_snap_sub: u32,
+    /// v391 (custom snap fractions 2/4, card t_d0a73f9f): the SHARED user
+    /// preset list — whole-note denominators N of the user-entered `1/N`
+    /// snap/quantize fractions (entry law: `quantize::parse_denominator`,
+    /// `1..=quantize::MAX_DENOMINATOR`). ONE list for every snap selector
+    /// (main header, quantize grid, piano roll, automation dock — the user
+    /// ask: presets are saved and SHARED). Stored law (see
+    /// [`normalize_snap_presets`]): out-of-range values dropped, deduped,
+    /// ascending, capped at [`SNAP_CUSTOM_CAP`]. Additive: configs written
+    /// before v391 load with the empty default.
+    #[serde(default)]
+    pub snap_custom_presets: Vec<u32>,
+    /// v391: the main-header snap selector's CUSTOM pick — a denominator
+    /// from [`Self::snap_custom_presets`]; `None` = the built-in `snap_sub`
+    /// row. Resolution is total ([`valid_snap_custom`]): a pick that is no
+    /// longer a preset member (deleted, hand-edited, out of range) falls
+    /// back to the built-in — it never dangles.
+    #[serde(default)]
+    pub snap_custom: Option<u32>,
+    /// v391: the quantize-button grid's custom pick (same law as
+    /// `snap_custom`, for `q_sub`).
+    #[serde(default)]
+    pub q_custom: Option<u32>,
+    /// v391: the automation dock's custom pick (same law, for
+    /// `auto_snap_sub`). Inert until the automation selector UI wires it.
+    #[serde(default)]
+    pub auto_snap_custom: Option<u32>,
     /// v52 R6: one wheel tick over a note trims its velocity by this
     /// many points (was hard-wired 5; user asked to choose it).
     #[serde(default = "default_roll_vel_step")]
@@ -1416,6 +1443,10 @@ impl Default for Config {
             vel_edit_mode: 0,
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
+            snap_custom_presets: Vec::new(),
+            snap_custom: None,
+            q_custom: None,
+            auto_snap_custom: None,
             dir_memo: Default::default(),
             auto_quantize: default_true(),
             loop_tl: default_true(),
@@ -1586,6 +1617,60 @@ fn default_vel_lane_h() -> f32 {
 
 fn default_grid_sub() -> u32 {
     4
+}
+
+/// v391 (custom snap fractions 2/4): cap on the shared user-preset list —
+/// the stated bound for this feature. A hand-edited config carrying more
+/// keeps its SMALLEST denominators ([`normalize_snap_presets`] sorts
+/// ascending before truncating).
+pub const SNAP_CUSTOM_CAP: usize = 32;
+
+/// v391: the stored law for the shared user preset list — drop values
+/// outside `1..=quantize::MAX_DENOMINATOR` (a hand-edited config must not
+/// be able to smuggle in a pick no consumer could honor), dedupe, sort
+/// ascending, cap at [`SNAP_CUSTOM_CAP`]. Total: never panics, never keeps
+/// an entry that could dangle at use time. Applied on BOTH persistence
+/// boundaries (boot load and save), so the file always carries the law.
+pub fn normalize_snap_presets(raw: &[u32]) -> Vec<u32> {
+    let mut v: Vec<u32> = raw
+        .iter()
+        .copied()
+        .filter(|n| (1..=quantize::MAX_DENOMINATOR).contains(n))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v.truncate(SNAP_CUSTOM_CAP);
+    v
+}
+
+/// v391: a saved custom pick ONLY when it is a live preset member — valid
+/// range AND present in `presets`; `None` otherwise (the selector then
+/// points at its built-in row). This is the "no dangling index" law for
+/// the custom selections — the denominator-side twin of the `sub_idx`
+/// fallback. Total on every input.
+pub fn valid_snap_custom(custom: Option<u32>, presets: &[u32]) -> Option<u32> {
+    match custom {
+        Some(n) if (1..=quantize::MAX_DENOMINATOR).contains(&n) && presets.contains(&n) => Some(n),
+        _ => None,
+    }
+}
+
+/// v391: the effective whole-note denominator for a snap/quantize selector:
+/// the live custom pick ([`valid_snap_custom`]), else the built-in row's
+/// `4 * steps`. Total on EVERY input — a stored `steps` that is not a
+/// built-in row (hand-edited config) falls back to the default grid row,
+/// mirroring the `sub_idx` law, so no consumer ever resolves a dangling
+/// selection.
+pub fn resolve_snap_denom(steps: u32, custom: Option<u32>, presets: &[u32]) -> u32 {
+    if let Some(n) = valid_snap_custom(custom, presets) {
+        return n;
+    }
+    let s = if quantize::is_builtin_steps(steps) {
+        steps
+    } else {
+        default_grid_sub()
+    };
+    quantize::denom_of_steps(s)
 }
 
 fn default_true() -> bool {
@@ -2874,5 +2959,133 @@ mod tests {
         assert_eq!(c2.vel_lane_h, 47.5, "user height round-trips exactly");
         let tree = serde_json::to_value(Config::default()).unwrap();
         assert_eq!(tree["vel_lane_h"], 30.0, "Default writes the lane home");
+    }
+
+    // ── v391 (custom snap fractions 2/4, card t_d0a73f9f) ─────────────────
+
+    /// R1: a Config carrying presets + custom picks round-trips exactly —
+    /// serde is faithful (the stored law is applied at the App load/save
+    /// boundaries, not inside serde); the App-level quit/relaunch chain is
+    /// pinned in ui::tests::v391_custom_selection_survives_relaunch.
+    #[test]
+    fn v391_config_roundtrip_presets_and_selection() {
+        let c = Config {
+            snap_custom_presets: vec![32, 7, 16, 7, 0, 2048],
+            snap_custom: Some(32),
+            q_custom: Some(7),
+            auto_snap_custom: Some(16),
+            q_sub: 6,
+            snap_sub: 2,
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&c).unwrap();
+        let back: Config = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.snap_custom_presets, c.snap_custom_presets, "list rides as written");
+        assert_eq!(back.snap_custom, Some(32));
+        assert_eq!(back.q_custom, Some(7));
+        assert_eq!(back.auto_snap_custom, Some(16));
+        assert_eq!(back.q_sub, 6);
+        assert_eq!(back.snap_sub, 2);
+        // Defaults carry NOTHING (additive field law).
+        let d = Config::default();
+        assert!(d.snap_custom_presets.is_empty());
+        assert_eq!(d.snap_custom, None);
+        assert_eq!(d.q_custom, None);
+        assert_eq!(d.auto_snap_custom, None);
+    }
+
+    /// R1 (golden OLD config): a file written by pre-v391 code — the
+    /// current Default minus the four new keys — loads with EMPTY presets,
+    /// NO custom picks and the SAME built-in selections. The removal is
+    /// asserted so the golden is provably the old shape.
+    #[test]
+    fn v391_config_golden_old_loads_unchanged() {
+        let base = Config {
+            q_sub: 6,
+            snap_sub: 2,
+            auto_snap_sub: 4,
+            metro_bpm: 140,
+            ..Default::default()
+        };
+        let mut tree = serde_json::to_value(&base).unwrap();
+        let obj = tree.as_object_mut().unwrap();
+        for k in [
+            "snap_custom_presets",
+            "snap_custom",
+            "q_custom",
+            "auto_snap_custom",
+        ] {
+            assert!(obj.remove(k).is_some(), "golden must carry {k} before removal");
+        }
+        let old_json = serde_json::to_string(&tree).unwrap();
+        let back: Config = serde_json::from_str(&old_json).unwrap();
+        assert!(back.snap_custom_presets.is_empty(), "old file: no presets");
+        assert_eq!(back.snap_custom, None);
+        assert_eq!(back.q_custom, None);
+        assert_eq!(back.auto_snap_custom, None);
+        // Same selection as the file carried...
+        assert_eq!(back.q_sub, 6);
+        assert_eq!(back.snap_sub, 2);
+        assert_eq!(back.auto_snap_sub, 4);
+        assert_eq!(back.metro_bpm, 140);
+        // ...resolving to the same built-in denominators (4*steps).
+        assert_eq!(resolve_snap_denom(back.q_sub, None, &[]), 24);
+        assert_eq!(resolve_snap_denom(back.snap_sub, None, &[]), 8);
+        assert_eq!(resolve_snap_denom(back.auto_snap_sub, None, &[]), 16);
+    }
+
+    /// R2: the stored law — drop out-of-range (1..=1024), dedupe, sort
+    /// ascending, cap at SNAP_CUSTOM_CAP (smallest denominators win).
+    /// Total on empty and garbage input.
+    #[test]
+    fn v391_normalize_dedupe_sort_cap() {
+        assert_eq!(SNAP_CUSTOM_CAP, 32, "the stated cap");
+        assert!(normalize_snap_presets(&[]).is_empty());
+        // invalid dropped (0, >1024, u32::MAX), dupes collapsed, ascending:
+        assert_eq!(
+            normalize_snap_presets(&[32, 4, 32, 0, 1025, 16, 1024, 9, 9, u32::MAX]),
+            vec![4, 9, 16, 32, 1024]
+        );
+        // boundary values survive:
+        assert_eq!(normalize_snap_presets(&[1, 1024]), vec![1, 1024]);
+        // cap: 40 valid distinct -> the 32 SMALLEST win, descending input too:
+        let n = normalize_snap_presets(&(1..=40).collect::<Vec<u32>>());
+        assert_eq!(n.len(), SNAP_CUSTOM_CAP);
+        assert_eq!(n, (1..=32).collect::<Vec<u32>>());
+        assert_eq!(
+            normalize_snap_presets(&(1..=40).rev().collect::<Vec<u32>>()),
+            (1..=32).collect::<Vec<u32>>()
+        );
+    }
+
+    /// R2: total resolution — built-in rows map to 4*steps; a stored
+    /// out-of-table steps (hand-edited config) falls back to the default
+    /// grid row (the sub_idx law); a custom pick resolves ONLY as a live
+    /// preset member. Nothing dangles.
+    #[test]
+    fn v391_resolve_total_no_dangling() {
+        // built-ins: steps -> whole-note denominator (the slice-a law).
+        for (steps, den) in [(1u32, 4u32), (2, 8), (3, 12), (4, 16), (6, 24), (8, 32)] {
+            assert_eq!(resolve_snap_denom(steps, None, &[]), den, "1/{den}");
+        }
+        // out-of-table stored steps -> default grid row (4 -> 1/16):
+        for bad in [0u32, 5, 7, 99, u32::MAX] {
+            assert_eq!(resolve_snap_denom(bad, None, &[]), 16, "steps {bad}");
+        }
+        // a live custom member wins:
+        let presets = vec![7, 32];
+        assert_eq!(resolve_snap_denom(4, Some(32), &presets), 32);
+        assert_eq!(resolve_snap_denom(4, Some(7), &presets), 7);
+        // dangling / invalid picks fall back to the built-in:
+        assert_eq!(resolve_snap_denom(6, Some(99), &presets), 24);
+        assert_eq!(resolve_snap_denom(6, Some(0), &presets), 24);
+        assert_eq!(resolve_snap_denom(6, Some(1025), &presets), 24);
+        assert_eq!(resolve_snap_denom(6, Some(32), &[]), 24, "empty preset list");
+        // valid_snap_custom is the same law at the Option layer:
+        assert_eq!(valid_snap_custom(Some(7), &presets), Some(7));
+        assert_eq!(valid_snap_custom(Some(8), &presets), None);
+        assert_eq!(valid_snap_custom(Some(0), &presets), None);
+        assert_eq!(valid_snap_custom(Some(1025), &presets), None);
+        assert_eq!(valid_snap_custom(None, &presets), None);
     }
 }
