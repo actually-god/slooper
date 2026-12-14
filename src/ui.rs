@@ -33449,6 +33449,13 @@ fn titlebar_band_w(ui: &egui::Ui, idx: usize, scroll_chip: bool) -> f32 {
 /// yields first, the buttons never move.
 fn fit_title(ctx: &egui::Context, full: &str, avail: f32, style: egui::TextStyle) -> String {
     let font = style.resolve(&ctx.global_style());
+    fit_font(ctx, full, avail, font)
+}
+
+/// v492: the measured-ellipsis ladder behind [`fit_title`], keyed by an
+/// explicit font (the lane painter's 10 px clip name is not a `TextStyle`).
+/// ONE truncator (law 6): longest prefix + `…` whose galley fits `avail`.
+fn fit_font(ctx: &egui::Context, full: &str, avail: f32, font: egui::FontId) -> String {
     let gw = |s: &str| {
         ctx.fonts_mut(|f| {
             f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE)
@@ -42080,6 +42087,25 @@ pub(crate) static LANE_BODIES: std::sync::Mutex<Vec<(usize, usize)>> = const {
     std::sync::Mutex::new(Vec::new())
 };
 
+/// v492: width reserved at a SELECTED clip's right end for the delete-hint
+/// x (13 px glyph ~7 px + its 3 px inset + 2 px air) - the clip name's
+/// elision budget subtracts it so the two never share pixels.
+const LANE_X_HINT_SLOT: f32 = 12.0;
+
+/// v492: lane-strip text YIELD rule. `tag` is the lane tag's rect; an item
+/// painted at `[x, x + w]` from `base_y` that would share columns with the
+/// tag AND start above its bottom drops to just under the tag (strips are
+/// >= `LANE_MIN_H` = 36 px, so the 10-13 px item still fits). Pure geometry:
+/// the pin drives the real frame, this keeps the rule in one home.
+fn lane_yield_y(tag: egui::Rect, x: f32, w: f32, base_y: f32) -> f32 {
+    let cols = x < tag.max.x && x + w > tag.min.x;
+    if cols && base_y < tag.max.y {
+        tag.max.y + 1.0
+    } else {
+        base_y
+    }
+}
+
 /// One lane strip: grid + clips + interactions, clipped to its own rect and
 /// sharing the pinned ruler's x window (pan offset included). Pressing empty
 /// grid scrubs the playhead; clips drag with snap; rack drags arrive through
@@ -42222,13 +42248,17 @@ fn lane_row(
             sw,
         );
     }
-    ui.painter().text(
-        rect.min + egui::vec2(if chip.is_some() { 14.0 } else { 4.0 }, 1.0),
-        egui::Align2::LEFT_TOP,
+    // v492 (card t_5c721033): the tag is measured so the clip name and the
+    // selection x can YIELD below it (`lane_yield_y`) instead of overprinting
+    // it when a clip starts under / ends near the strip's left edge.
+    let tag_g = ui.painter().layout_no_wrap(
         format!("T{} {}", t + 1, if k == 0 { "track" } else { "child" }),
         egui::FontId::proportional(9.0),
         crate::kit::active_palette().muted,
     );
+    let tag_pos = rect.min + egui::vec2(if chip.is_some() { 14.0 } else { 4.0 }, 1.0);
+    let tag_rect = egui::Rect::from_min_size(tag_pos, tag_g.size());
+    ui.painter().galley(tag_pos, tag_g, crate::kit::active_palette().muted);
     for (ci, (c, name)) in clips.iter().enumerate() {
         let alen = app.asset_len(c.asset);
         let cx0 = x_of(x0, c.pos, sr, px);
@@ -42396,13 +42426,21 @@ fn lane_row(
             }
         }
         if cx1 - cx0 > 36.0 && !name.is_empty() {
-            ui.painter().text(
-                egui::pos2(cx0 + 3.0, rect.min.y + 2.0),
-                egui::Align2::LEFT_TOP,
-                name,
-                egui::FontId::proportional(10.0),
-                Color32::from_gray(220),
-            );
+            // v492: the name is ELIDED to the clip body (minus the
+            // selection x's slot) - it used to run past the clip's right
+            // edge into the x hint and the NEXT clip - and yields below
+            // the lane tag when it would start under it.
+            let nfont = egui::FontId::proportional(10.0);
+            let room = (cx1 - cx0) - 6.0 - if sel { LANE_X_HINT_SLOT } else { 0.0 };
+            let shown = fit_font(ui.ctx(), name, room, nfont.clone());
+            if !shown.is_empty() {
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(shown, nfont, Color32::from_gray(220));
+                let nx = cx0 + 3.0;
+                let ny = lane_yield_y(tag_rect, nx, g.size().x, rect.min.y + 2.0);
+                ui.painter().galley(egui::pos2(nx, ny), g, Color32::from_gray(220));
+            }
         }
         // Trimmed state: mark where the asset's ORIGINAL data boundary
         // sits, so the user can see what a re-extend would reveal.
@@ -42449,13 +42487,14 @@ fn lane_row(
                 );
             }
             // Selection hint: these clips are what Delete removes.
-            ui.painter().text(
-                egui::pos2(cx1 - 3.0, rect.min.y + 1.0),
-                egui::Align2::RIGHT_TOP,
-                "\u{d7}",
+            let xg = ui.painter().layout_no_wrap(
+                "\u{d7}".to_string(),
                 egui::FontId::proportional(13.0),
                 COL_DEL_HINT,
             );
+            let xx = cx1 - 3.0 - xg.size().x;
+            let xy = lane_yield_y(tag_rect, xx, xg.size().x, rect.min.y + 1.0);
+            ui.painter().galley(egui::pos2(xx, xy), xg, COL_DEL_HINT);
         }
     }
     // Rack drag: ghost preview while a native egui drag hovers this strip
@@ -123094,6 +123133,117 @@ mod tests {
             ..cp.find(concat!("let sr = app.", "sample_rate.max(1) as f64;")).unwrap()];
         assert!(!seam.contains(concat!("ui.sepa", "rator()")), "no rule row between the clip strip and the ruler");
     }
+
+    /// v492 (card t_5c721033, UI sweep main GUI x overlap): the lane strip's
+    /// painted text must be pairwise DISJOINT at every window size. Found by
+    /// the sweep probe: (1) a clip starting at the strip's left edge (the
+    /// default first clip) printed its name straight over the "Tn track" tag
+    /// (rects [12,121]-[44,131] vs [11,122]-[28,133]); (2) a selected short
+    /// clip's name ran past its own end into the delete-x hint. Fixes:
+    /// `lane_yield_y` drops a name/x that would share columns with the tag
+    /// under it, and the name is elided (`fit_font`) to the clip body minus
+    /// `LANE_X_HINT_SLOT`. Checked pairs: tag x name, tag x x-hint, name x
+    /// x-hint, name x name (neighbouring clips), lane text x next strip's
+    /// tag, ruler numbers x lane text - at the 1440x853 default, the
+    /// 780x480 window floor and the 853 fold width, panned to 0 / mid / max.
+    /// Evidence table: card comment on t_5c721033.
+    #[test]
+    fn v492_main_lane_text_pairs_are_disjoint() {
+        fn scan(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<(String, egui::Rect)> {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let hits = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        egui::Rect::from_min_size(t.pos + t.galley.rect.min.to_vec2(), t.galley.rect.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            hits
+        }
+        let mut app = headless_app("v492lane");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        for w in 0..win_count(&app) {
+            set_visible(&mut app, w, false);
+        }
+        frame(&mut app, &ctx, vec![]);
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.assets[a as usize].name = "kick_long_sample_name".to_string();
+        // Track 0: a clip AT the strip's left edge (the tag collision) + a
+        // child-lane clip; track 1: a SHORT selected clip (~46 px) whose long
+        // name must elide inside its body, followed by a neighbour.
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        app.arr.insert(0, 1, Clip::new(a, 20_000));
+        let mut short = Clip::new(a, 5_000);
+        short.play_len = Some(14_000);
+        app.arr.insert(1, 0, short);
+        app.arr.insert(1, 0, Clip::new(a, 30_000));
+        app.sel_clips = vec![(0, 0, 0), (0, 1, 0), (1, 0, 0), (1, 0, 1)];
+        let mut checked = 0usize;
+        for (w, h) in [(1440.0f32, 853.0f32), (780.0, 480.0), (853.0, 600.0)] {
+            for hs in [0.0f32, 90.0, 1.0e9] {
+                app.hscroll = hs;
+                for _ in 0..4 {
+                    scan(&mut app, &ctx, egui::vec2(w, h));
+                }
+                let hits = scan(&mut app, &ctx, egui::vec2(w, h));
+                let rr = app.ruler_rect.expect("ruler painted");
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+                let body: Vec<&(String, egui::Rect)> = hits
+                    .iter()
+                    .filter(|(t, r)| !t.trim().is_empty() && r.min.y >= rr.min.y)
+                    .collect();
+                assert!(
+                    body.iter().any(|(t, _)| t.contains(" track")),
+                    "{w}x{h} hs={hs}: lane tags paint (probe sanity)"
+                );
+                for i in 0..body.len() {
+                    // Painted-and-visible only: a galley wholly outside the
+                    // screen is clipped away by egui (lane/ruler clip rects).
+                    if !screen.intersects(body[i].1) {
+                        continue;
+                    }
+                    for j in (i + 1)..body.len() {
+                        if !screen.intersects(body[j].1) {
+                            continue;
+                        }
+                        let x = body[i].1.intersect(body[j].1);
+                        checked += 1;
+                        assert!(
+                            !(x.width() > 0.5 && x.height() > 0.5),
+                            "{w}x{h} hs={hs}: {:?} {:?} overlaps {:?} {:?}",
+                            body[i].0,
+                            body[i].1,
+                            body[j].0,
+                            body[j].1
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "pairs were actually compared ({checked})");
+        // The pure yield rule: columns shared + starts above the tag bottom
+        // -> drops under the tag; otherwise untouched.
+        let tag = egui::Rect::from_min_size(egui::pos2(4.0, 1.0), egui::vec2(32.0, 10.0));
+        assert!(lane_yield_y(tag, 3.0, 17.0, 2.0) > tag.max.y, "shares columns -> yields");
+        assert_eq!(lane_yield_y(tag, 50.0, 17.0, 2.0), 2.0, "clear columns -> stays");
+        assert_eq!(lane_yield_y(tag, 3.0, 17.0, 20.0), 20.0, "already below -> stays");
+    }
+
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.

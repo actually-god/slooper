@@ -608,6 +608,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TRACK_TINT_LANE_LIGHT: f32 = 0.055;", 1), // v330 tint alpha home (IDENTICAL to dark by design — the lane canvas is dark SPEC_BG in both variants)
     ("ui.rs", "const TRACK_TINT_STRIP_DARK: f32 = 0.09;", 1), // v330 tint alpha home (built-in dark strip)
     ("ui.rs", "const TRACK_TINT_STRIP_LIGHT: f32 = 0.04;", 1), // v330 tint alpha home (built-in light strip — capped by the fixed gray(140) level caption at 3.17:1)
+    ("ui.rs", "const LANE_X_HINT_SLOT: f32 = 12.0;", 1), // v492 card t_5c721033: lane clip-name elision reserves the selection x slot (13 px glyph ~7 + 3 inset + 2 air); single home, no color
     ("ui.rs", "const VEL_LANE_H: f32 = 30.0;", 1), // lane geometry home (filed to ts-022 follow-up)
     // v271 (t_e1e33b3c): the lane-resize clamp bounds — set_vel_lane_h and
     // the frame read share these homes; mcp_settings/meta mirrors the domain.
