@@ -629,9 +629,9 @@ impl RtCfg {
             let got = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
             if got == WAIT_FAILED {
                 // A handle we own died — count it as device loss. MUST be
-                // checked BEFORE the index arithmetic (W12a): WAIT_FAILED -
-                // WAIT_OBJECT_0 is not None, so the old `checked_sub` guard
-                // was dead code that would busy-spin this loop.
+                // checked BEFORE the index arithmetic (W12a): the WAIT_FAILED
+                // code minus WAIT_OBJECT_0 is a valid u32, so a `checked_sub`
+                // guard could never fire and the loop would busy-spin.
                 self.fault
                     .store(rt_recovery::FAULT_DEVICE, Ordering::SeqCst);
                 break;
