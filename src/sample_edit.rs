@@ -342,9 +342,9 @@ pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
 /// weights (the pieces are coherent, so amplitudes — not powers — sum to
 /// unity: no dip, no click). Deterministic.
 pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
-    const XF: usize = 512; // seam crossfade length
-    const D: usize = 384; // lag search radius
-    const ROLL: usize = 2048; // pre/post-roll fed to WSOLA
+    let xf_len: usize = 512; // seam crossfade length
+    let search_d: usize = 384; // lag search radius
+    let roll: usize = 2048; // pre/post-roll fed to WSOLA
     let total: usize = segs.iter().map(|s| s.1 as usize).sum();
     let mut out = vec![0.0f32; total];
     let fade_in = |k: usize, n: usize| 0.5 - 0.5 * (std::f32::consts::PI * (k as f32 + 0.5) / n as f32).cos();
@@ -356,21 +356,21 @@ pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
         let ident = il == 0 || il.abs_diff(ol) <= 1;
         let next_ident = segs.get(j + 1).is_none_or(|n| n.0.abs_diff(n.1) <= 1);
         // Two verbatim neighbours are already continuous: no seam at all.
-        let xf = if last || (ident && next_ident) { 0 } else { XF.min(ol / 2).min(il / 2) };
+        let xf = if last || (ident && next_ident) { 0 } else { xf_len.min(ol / 2).min(il / 2) };
         let factor = ol as f64 / il.max(1) as f64;
         let ext_src = if ident { xf } else { (xf as f64 / factor).ceil() as usize };
         let a = ai.min(src.len());
-        let pre = a.min(ROLL);
+        let pre = a.min(roll);
         let b_end = (ai + il + ext_src).min(src.len()).max(a);
-        let post = (src.len() - b_end).min(ROLL);
+        let post = (src.len() - b_end).min(roll);
         let piece = &src[a - pre..b_end + post];
         let (y, pre_out) = if ident || piece.is_empty() {
             (piece.to_vec(), pre)
         } else {
             // WSOLA's Hann ramps (clip head/tail) land in ZERO padding so
             // the clip's own first/last samples are not attenuated.
-            let zp = if a == 0 { ROLL } else { 0 };
-            let zq = if post < ROLL && b_end == src.len() { ROLL } else { 0 };
+            let zp = if a == 0 { roll } else { 0 };
+            let zq = if post < roll && b_end == src.len() { roll } else { 0 };
             let mut padded = Vec::with_capacity(zp + piece.len() + zq);
             padded.resize(zp, 0.0);
             padded.extend_from_slice(piece);
@@ -396,14 +396,14 @@ pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
         let mut start = pre_out;
         let head = prev_tail.len();
         if head > 0 {
-            let lo = pre_out.saturating_sub(D);
-            let hi = (pre_out + D).min(y.len().saturating_sub(head));
+            let lo = pre_out.saturating_sub(search_d);
+            let hi = (pre_out + search_d).min(y.len().saturating_sub(head));
             let mut best = f64::MAX;
             let mut cand = lo;
             while cand <= hi {
                 let mut err = 0.0f64;
-                for k in 0..head {
-                    let d = prev_tail[k] as f64 - y.get(cand + k).copied().unwrap_or(0.0) as f64;
+                for (k, &pt) in prev_tail.iter().enumerate() {
+                    let d = pt as f64 - y.get(cand + k).copied().unwrap_or(0.0) as f64;
                     err += d * d;
                 }
                 let score = err + (cand.abs_diff(pre_out) as f64).powi(2) * 1e-9;

@@ -1401,7 +1401,7 @@ pub struct Engine {
     /// v431 (tm-toggle-audio): the project as the GUI pushed it, BEFORE the
     /// PRESERVE RHYTHM warp is derived. `set_project` and `set_tempo_map`
     /// both re-derive from this, so a map edit re-warps without a GUI push.
-    src_proj: std::sync::Mutex<Option<(Arc<AssetTable>, Arc<Arrangement>, u64)>>,
+    src_proj: std::sync::Mutex<Option<SrcProject>>,
     /// v431: small FIFO of baked warps (keyed by the source Arc identity +
     /// window + segments), so a clip drag inside one section never re-bakes.
     bake_cache: std::sync::Mutex<Vec<BakeEntry>>,
@@ -7259,6 +7259,9 @@ impl Proc {
         }
     }
 }
+
+/// v431: the project exactly as pushed (assets, arrangement, length).
+type SrcProject = (Arc<AssetTable>, Arc<Arrangement>, u64);
 
 /// v431: one cached PRESERVE RHYTHM bake (`Engine::bake_warp`). Holds the
 /// source Arc so its pointer identity can never be recycled under the key.
