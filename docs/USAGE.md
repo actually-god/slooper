@@ -879,7 +879,8 @@ Quantization is always metronome-based — no time-signature maths, no mode
 checkbox. On the grid toolbar:
 
 - **quantize** dropdown — the subdivision the *content* snaps to (quarter,
-  eighth, triplet, sixteenth, triplet-eighths, thirty-second).
+  eighth, triplet, sixteenth, triplet-eighths, thirty-second), plus any
+  **custom fractions** you have saved (see below).
 - **snap** checkbox + dropdown — the grid *clip placement*, drags, and
   piano-roll note editing follow. Untick the checkbox and snapping turns off
   completely: everything lands on **any single sample** (the dropdown
@@ -889,6 +890,18 @@ checkbox. On the grid toolbar:
   **measure → beat → subdivision**; the tier vanishes when snap is the
   plain quarter note (the beat line already is the grid), when snap is off,
   or when zoomed out so far the steps would crowd.
+- **Custom fractions** — below the list, both the **quantize** and the
+  **snap** dropdowns carry an entry row: a fixed **1**, a **/**, a small
+  text field and **save**. Type the denominator N (a whole number, 1 to
+  1024) and press **Enter** or click **save** to add `1/N` of a whole note
+  (`7` = a seventh of a whole note) and select it. Anything else — empty,
+  `0`, letters, a sign, a decimal point, more than 1024, or a step shorter
+  than one sample — is refused with a status message and nothing changes.
+  Typing a value a built-in already is (e.g. `16`) just selects that row.
+  Saved fractions are listed (smallest N first, up to 32) in BOTH dropdowns
+  and survive restarts; each dropdown remembers its own pick. Picking a
+  built-in row switches back to it. While a custom snap is on, the timeline
+  draws its grid lines like any other snap step.
 - **auto-quantize** — every fresh recording is quantized on the way into
   the rack.
 
