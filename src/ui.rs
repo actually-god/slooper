@@ -18284,31 +18284,10 @@ impl App {
                     if !self.snap_on && crate::theme::surface_bool("hints.inline", true) {
                         ui.label(RichText::new("(off: 1 sample)").weak().small());
                     }
-                    // v52 R6: discoverable zoom (Ctrl+wheel kept too).
-                    // v307 (THEME-4): `roll.zoom_buttons` folds the pair —
-                    // Ctrl+wheel and the "zoom time" slider still zoom.
-                    if crate::theme::surface_bool("roll.zoom_buttons", true) {
-                        if ui
-                            .small_button("\u{2212}")
-                            .on_hover_text("Zoom the roll OUT (same as Ctrl+wheel)")
-                            .clicked()
-                        {
-                            roll.px_per_beat = (roll.px_per_beat / 1.25).clamp(30.0, 400.0);
-                            // v177: the state change answers — a click that only
-                            // moves pixels left the toolbar silent.
-                            self.status =
-                                format!("roll zoom \u{b7} {:.0} px per beat", roll.px_per_beat);
-                        }
-                        if ui
-                            .small_button("+")
-                            .on_hover_text("Zoom the roll IN (same as Ctrl+wheel)")
-                            .clicked()
-                        {
-                            roll.px_per_beat = (roll.px_per_beat * 1.25).clamp(30.0, 400.0);
-                            self.status =
-                                format!("roll zoom \u{b7} {:.0} px per beat", roll.px_per_beat);
-                        }
-                    }
+                    // v447 (card t_1b6068af, UI sweep roll-dead): the roll's
+                    // `\u{2212}` / `+` zoom pair is RETIRED — its twins on this
+                    // surface edit the SAME field (`px_per_beat`): the `zoom time`
+                    // slider in the footer row and Ctrl+wheel over the grid.
                     // v52 R6: how much ONE wheel tick trims a note's
                     // velocity (was hard-wired \u{b1}5).
                     if ui
@@ -18495,7 +18474,6 @@ impl App {
         // v52 R6: numeric start/end/curve edits for the selected glide
         // ("easy start and end point edits and curvature amounts").
         let mut rbake = false;
-        let mut rdel = false;
         // The row ALWAYS exists: an appearing/disappearing row shifts the
         // canvas allocation one item over, and the canvas response id
         // changing mid-drag silently kills in-flight gestures.
@@ -18554,17 +18532,10 @@ impl App {
                 {
                     rbake = true;
                 }
-                if ui
-                    .small_button("del glide")
-                    .on_hover_text("Delete this glide")
-                    .clicked()
-                {
-                    rdel = true;
-                }
-                if rdel {
-                    roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, si);
-                    self.status = "glide deleted".into();
-                } else if rbake {
+                // v447 (card t_1b6068af): the `del glide` button is RETIRED —
+                // Delete/Backspace, Shift+RMB and the glide RMB menu row all
+                // land in the same `roll_delete_glide` home.
+                if rbake {
                     let g = &mut roll.pat.bend_segs[si];
                     g.t0 = t0.max(0) as u32;
                     g.v0 = v0;
@@ -35108,10 +35079,10 @@ fn roll_sweep_samples(a: egui::Pos2, b: egui::Pos2) -> Vec<egui::Pos2> {
         .collect()
 }
 
-/// v365 (card t_7cc00c74): THE glide-removal body — Shift+RMB, the lane's
-/// `del glide` button, the glide menu row and Delete/Backspace on the
-/// selected glide all land here. Clearing the LAST glide also clears the
-/// baked events (bake skips empties).
+/// v365 (card t_7cc00c74): THE glide-removal body — Shift+RMB, the glide menu
+/// row and Delete/Backspace on the selected glide all land here (v447: the
+/// lane's `del glide` button is retired). Clearing the LAST glide also clears
+/// the baked events (bake skips empties).
 fn roll_delete_glide(
     pat: &mut Pattern,
     sel_bend: &mut Option<usize>,
@@ -96281,54 +96252,83 @@ mod tests {
         assert!(r.pat.notes[0].bend.is_none(), "armed click cleared the curve");
     }
 
-    /// v177 R1.4 (runtime): the zoom buttons echo the NEW px/beat value to
-    /// the status line — a state change always answers.
+    /// v177 R1.4 RETARGETED by v447 (card t_1b6068af): the roll toolbar's
+    /// `-` / `+` zoom pair is RETIRED (its twins edit the same `px_per_beat`:
+    /// the `zoom time` slider + Ctrl+wheel). The pair's echo contract died
+    /// with it; this pin now asserts the pair is GONE and the twins zoom.
+    /// Mirror pin: v307_reach_roll_zoom_buttons was dropped with its ledger row.
     #[test]
-    fn v177_roll_zoom_echo() {
-        let (mut app, ctx) = v166_open_roll("v177zoom");
-        let before = app.piano_roll.as_ref().unwrap().px_per_beat;
+    fn v447_roll_zoom_pair_retired_twins_zoom() {
+        let (mut app, ctx) = v166_open_roll("v447zoom");
         let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
-        // The viewport grows "+"-galleys elsewhere (mixer strip adds);
-        // only the roll window's own toolbar button may answer.
-        let mut cands: Vec<_> = galley_centers(&mut app, &ctx, "+", false)
+        // Toolbar ROW of the roll (the `vel curve` toggle is unique to it):
+        // no `-` and no `+` galley on that row.
+        let vc = galley_centers(&mut app, &ctx, "vel curve", false)
             .into_iter()
-            .filter(|p| wr.contains(*p))
-            .collect();
-        cands.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let cands: Vec<_> = cands.into_iter().filter(|p| p.y < wr.min.y + 90.0).collect();
-        assert!(!cands.is_empty(), "the roll toolbar paints a zoom-IN button");
-        // The maximized roll covers other panels, so its rect also
-        // CONTAINS galleys of windows drawn on top; only one of these
-        // toolbar-zone pluses belongs to the roll — the pin demands that
-        // a toolbar click zooms, whichever the draw order surfaces.
-        let mut zoomed = false;
-        for c in cands {
-            click_pt(&mut app, &ctx, c);
-            frame(&mut app, &ctx, vec![]);
-            if app.piano_roll.as_ref().unwrap().px_per_beat > before {
-                zoomed = true;
-                break;
-            }
+            .find(|p| wr.contains(*p))
+            .expect("roll toolbar row paints");
+        let row_y = vc.y;
+        for needle in ["\u{2212}", "+"] {
+            let hits: Vec<_> = galley_centers(&mut app, &ctx, needle, false)
+                .into_iter()
+                // The zoom pair sat LEFT of the `vel` DragValue / `vel curve`.
+                .filter(|p| wr.contains(*p) && (p.y - row_y).abs() < 6.0 && p.x < vc.x)
+                .collect();
+            assert!(hits.is_empty(), "retired zoom button {needle:?} still paints: {hits:?}");
         }
-        assert!(zoomed, "a + in the roll toolbar zooms IN");
-        frame(&mut app, &ctx, vec![]);
-        let now = app.piano_roll.as_ref().unwrap().px_per_beat;
-        assert!(now > before, "zoom IN grew px/beat");
+        // Twin 1: the `zoom time` slider is still painted in the footer row.
         assert!(
-            app.status.contains("roll zoom") && app.status.contains(&format!("{now:.0}")),
-            "echo names the new value: {}",
-            app.status
+            galley_at(&mut app, &ctx, "zoom time").is_some(),
+            "the zoom-time slider (twin) paints"
         );
-        click_last(&mut app, &ctx, "\u{2212}");
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.piano_roll.as_ref().unwrap().px_per_beat < now,
-            "zoom OUT shrank px/beat"
+        // Twin 2: Ctrl+wheel over the grid still zooms time.
+        let c = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas");
+        let before = app.piano_roll.as_ref().unwrap().px_per_beat;
+        frame(&mut app, &ctx, vec![moved(c.center())]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers { ctrl: true, ..Default::default() },
+            }],
         );
         assert!(
-            app.status.contains("roll zoom"),
-            "both directions echo: {}",
-            app.status
+            app.piano_roll.as_ref().unwrap().px_per_beat > before,
+            "Ctrl+wheel (twin) still zooms the roll"
+        );
+    }
+
+    /// v447 (source): the retired controls are absent from production code and
+    /// the schema; their single-home twins remain.
+    #[test]
+    fn v447_roll_dead_controls_source_gone() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let active: Vec<&str> =
+            roll.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let has = |needle: &str| active.iter().any(|l| l.contains(needle));
+        // Concat-split needles (this file includes itself).
+        assert!(!has(concat!(".small_button(\"del ", "glide\")")), "del glide button is retired");
+        assert!(!has(concat!("Zoom the roll ", "OUT")), "zoom-out button is retired");
+        assert!(!has(concat!("Zoom the roll ", "IN")), "zoom-in button is retired");
+        assert!(!has(concat!("\"roll.zoom", "_buttons\"")), "zoom_buttons hook is retired");
+        // Twins survive: slider + Delete-glide home.
+        assert!(has(concat!(".text(\"zoom ", "time\")")), "zoom-time slider twin survives");
+        let all_active = |needle: &str| {
+            prod.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains(needle))
+        };
+        assert!(all_active(concat!("Delete glide (Shift", "+RMB)")), "glide RMB-menu twin survives");
+        assert!(
+            prod.matches(concat!("roll_delete_glide", "(")).count() >= 3,
+            "roll_delete_glide keeps its menu + key + Shift+RMB callers"
+        );
+        assert!(
+            !include_str!("theme/schema.rs").contains(concat!("roll.zoom", "_buttons")),
+            "schema row retired"
         );
     }
 
@@ -114164,7 +114164,9 @@ mod tests {
         // dev_chain_row` was a foldable surface; v325 retired it with the
         // footer row it folded — the minimal theme now folds 7 surfaces and
         // the ledger carries 7 rows (the bijection pins below hold both).
-        assert!(rows.len() >= 7, "ledger lists every surface (got {})", rows.len());
+        // v447 (card t_1b6068af): `roll.zoom_buttons` retired with the roll's
+        // `-`/`+` pair -> 6 surfaces.
+        assert!(rows.len() >= 6, "ledger lists every surface (got {})", rows.len());
         let mut seen = std::collections::BTreeSet::new();
         for (key, hidden, alt) in &rows {
             let s = crate::theme::schema::surface(key)
@@ -114300,44 +114302,6 @@ mod tests {
             "the strip '+' still adds a lane"
         );
         assert!(m.status.contains("lane"), "echo names the lane count: {}", m.status);
-        v307_reset();
-    }
-
-    #[test]
-    fn v307_reach_roll_zoom_buttons() {
-        let (mut b, cb) = v307_rig("v307r_zoom_b", "");
-        let c = open_roll_headless(&mut b, &cb);
-        assert!(
-            galley_centers(&mut b, &cb, "\u{2212}", true).iter().any(|p| p.y < c.min.y),
-            "built-in paints the roll's zoom pair"
-        );
-        v307_reset();
-        let (mut m, cm) = v307_rig("v307r_zoom_m", "minimal");
-        let c = open_roll_headless(&mut m, &cm);
-        assert!(
-            !galley_centers(&mut m, &cm, "\u{2212}", true).iter().any(|p| p.y < c.min.y),
-            "minimal folds the zoom pair"
-        );
-        // alternate path 1: Ctrl+wheel zoom (pointer-anchored, v305).
-        let before = m.piano_roll.as_ref().unwrap().px_per_beat;
-        let p = c.center();
-        frame(&mut m, &cm, vec![moved(p)]);
-        frame(
-            &mut m,
-            &cm,
-            vec![egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Line,
-                delta: egui::vec2(0.0, 1.0),
-                phase: egui::TouchPhase::Move,
-                modifiers: egui::Modifiers { ctrl: true, ..Default::default() },
-            }],
-        );
-        assert!(
-            m.piano_roll.as_ref().unwrap().px_per_beat > before,
-            "Ctrl+wheel still zooms the roll"
-        );
-        // alternate path 2: the 'zoom time' slider is still there.
-        assert!(galley_at(&mut m, &cm, "zoom time").is_some(), "the zoom-time slider paints");
         v307_reset();
     }
 
@@ -114757,7 +114721,6 @@ mod tests {
         for (key, file, want) in [
             ("hints.inline", "ui", 3usize),
             ("mixer.strip_readout", "ui", 1),
-            ("roll.zoom_buttons", "ui", 1),
             ("fx.preset_label", "fxgui", 1),
         ] {
             let src = if file == "ui" { prod } else { fx };
