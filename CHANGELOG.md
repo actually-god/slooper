@@ -12,6 +12,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Overdrive and Pitch Shifter use less CPU.** Overdrive runs about 20% faster and Pitch Shifter about 5% faster (measured per sample); their sound is bit-for-bit unchanged. Dead code and redundant `unsafe` blocks were also removed from the bundled effect scripts.
 - **New clips follow the project's tempo-follow default.** Recorded takes,
   dropped files, drum steps and automation clips now start in the project's
   default mode (preserve time or preserve rhythm) instead of always preserve
@@ -20,6 +21,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Hosted plugins now follow the project's tempo.** VST2, VST3 and CLAP
+  plugins used to run at a fixed 120 BPM in 4/4 whatever the project said, so
+  tempo-synced delays, LFOs and arpeggiators drifted off the beat. Slooper now
+  tells every hosted plugin the tempo at the playhead (including tempo-map
+  sections), the time signature, the bar position and whether the transport is
+  playing — live, in instrument tracks, on the master chain, and in exports
+  and bounces.
+- **The master spectrum's bar (POINTS) view now fills the whole panel on 4K and ultrawide screens.** Above 3072 pt wide the bars stopped short and the right 20-44 % of the panel stayed empty; the bars now widen slightly instead so every one is painted. Panels up to 3072 pt are unchanged.
 - **Non-12 EDO chords on VST2 / plain-MIDI plugins now sound every note in
   tune.** The EDO retune rides the channel pitch bend, which every note of a
   chord on one channel shared, so only the last note was exactly in tune.
