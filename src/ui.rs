@@ -2829,6 +2829,8 @@ pub struct App {
     /// v42/MPE: Settings switch — bend/poly-AT from the port reach
     /// instruments (mirrored into the engine every frame it changes).
     mpe_on: bool,
+    /// v439: count-in bars (0/1/2/4) played before a recording starts.
+    count_in_bars: u32,
     /// v107/MCP: mirrors of the `Config::mcp_*` trio (Settings ▸
     /// AUTOMATION). The server itself starts/stops hot from the frame
     /// loop (`mcp_frame`) — a restart is never needed for any of them.
@@ -4222,6 +4224,7 @@ impl App {
             show_midi: cfg.show_midi,
             light_theme: cfg.theme.trim().eq_ignore_ascii_case("light"),
             mpe_on: cfg.mpe,
+            count_in_bars: crate::config::sanitize_count_in(cfg.count_in_bars),
             mcp_enabled: cfg.mcp_enabled,
             mcp_port: cfg.mcp_port,
             mcp_port_edit: cfg.mcp_port.to_string(),
@@ -10171,6 +10174,7 @@ impl App {
             theme: if self.light_theme { "light" } else { "dark" }.into(),
             ui_theme: self.ui_theme.clone(),
             mpe: self.mpe_on,
+            count_in_bars: crate::config::sanitize_count_in(self.count_in_bars),
             win_editor_embed: self.win_embed,
             win_midi_inputs: self.win_midi.clone(),
             win_audio_backend: self.win_backend.clone(),
@@ -10598,6 +10602,9 @@ impl App {
                 };
             }
             "mpe" => self.mpe_on = cfg.mpe,
+            "count_in_bars" => {
+                self.count_in_bars = crate::config::sanitize_count_in(cfg.count_in_bars)
+            }
             "win_editor_embed" => self.win_embed = cfg.win_editor_embed,
             "mcp_enabled" => self.mcp_enabled = cfg.mcp_enabled,
             "mcp_port" => {
@@ -12674,7 +12681,10 @@ impl App {
     /// (keybinds, value binds, the RMB menu) left gaps. A method (not
     /// inlined) so headless pins can drive it frame by frame.
     fn sample_auto_controls(&mut self) {
-        if !self.auto_rec.iter().any(|r| r.armed) || !self.backend.engine.transport_on() {
+        if !self.auto_rec.iter().any(|r| r.armed)
+            || !self.backend.engine.transport_on()
+            || self.backend.engine.counting_in()
+        {
             return;
         }
         for i in 0..MAX_LOOPS {
@@ -16572,6 +16582,10 @@ impl App {
     /// Push one live message into every armed track's buffer (stamped with
     /// the engine position so the take lands exactly where it was played).
     fn capture_midi_msg(&mut self, msg: &MidiMsg) {
+        // v439: nothing lands in a take during the count-in lead-in.
+        if self.backend.engine.counting_in() {
+            return;
+        }
         let at = self.backend.engine.pos();
         let mut evs: Vec<(u64, u8, u8, u8, u8)> = Vec::with_capacity(1);
         match *msg {
@@ -24633,6 +24647,11 @@ impl App {
         }
         e.stop_preview();
         e.stop_audition();
+        // v439: a recorder-armed transport START plays the configured
+        // count-in first (the RT consumes the request on the transport's
+        // rising edge; the take begins on the downbeat). Already-rolling
+        // transports returned above and never count in.
+        e.request_count_in(self.count_in_bars);
         e.set_transport(true);
     }
 
