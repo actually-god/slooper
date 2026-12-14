@@ -181,6 +181,13 @@ pub fn test_real_home() -> String {
 #[cfg(test)]
 mod readme;
 
+/// Per-thread counting allocator for lib-test binaries (v560: shared so a
+/// second module can measure allocations — rustc allows ONE
+/// `#[global_allocator]` per binary; theme/expr.rs v451 was the first
+/// user, audio v560 the second).
+#[cfg(test)]
+mod testing_alloc;
+
 /// Repo-hygiene pins (vNN series). These walk the checkout on disk — keep
 /// them cheap: bounded dirs, nothing inside `target/` or `.git/`.
 #[cfg(test)]
