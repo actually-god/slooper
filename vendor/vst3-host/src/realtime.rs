@@ -118,7 +118,28 @@ enum RtCommand {
     Param { id: u32, value: f64 },
     /// Apply a transport change (tempo / time signature / playing) on the next block.
     Transport(TransportCommand),
+    /// SLOOPER PATCH (v401): start a per-voice note whose pitch is shifted by a
+    /// `kTuningTypeID` note-expression event delivered at the SAME sample offset.
+    /// `slot` is the caller's token (< [`TUNED_SLOTS`]): the runner remembers the
+    /// minted [`NoteId`](crate::midi::NoteId) under it so [`RtCommand::TunedOff`]
+    /// can release exactly this voice (two physical keys may share one MIDI pitch).
+    TunedOn {
+        channel: crate::midi::MidiChannel,
+        note: u8,
+        velocity: u8,
+        slot: u16,
+        /// Normalized tuning expression value (`0.5` = in tune).
+        tuning: f64,
+        offset: i32,
+    },
+    /// SLOOPER PATCH (v401): release the voice a [`RtCommand::TunedOn`] stored under `slot`.
+    TunedOff { slot: u16, offset: i32 },
+    /// SLOOPER PATCH (v401): release EVERY live tuned voice (transport stop / panic).
+    TunedPanic,
 }
+
+/// SLOOPER PATCH (v401): number of per-voice tokens a runner tracks.
+pub const TUNED_SLOTS: usize = 2048;
 
 /// Owns a [`Plugin`] on the audio thread and applies queued control commands before each
 /// process block. Pair with an [`RtControl`] (returned from [`Self::new`]) to drive it from
@@ -158,6 +179,10 @@ pub struct RealtimePluginRunner {
     plugin: Option<Plugin>,
     rx: Consumer<RtCommand>,
     teardown_tx: SyncSender<ManuallyDrop<Plugin>>,
+    /// SLOOPER PATCH (v401): per-voice ids of live tuned notes, by caller token.
+    /// Thin box (8 bytes, not a 16-byte fat slice) — keeps the runner's size, and
+    /// slooper's `Backend` enum variant gap, unchanged for clippy::large_enum_variant.
+    tuned: Box<[Option<crate::midi::NoteId>; TUNED_SLOTS]>,
 }
 
 /// A `Send` handle for pushing MIDI and parameter changes to a [`RealtimePluginRunner`]
@@ -246,6 +271,7 @@ impl RealtimePluginRunner {
                 plugin: Some(plugin),
                 rx,
                 teardown_tx,
+                tuned: Box::new([None; TUNED_SLOTS]),
             },
             RtControl {
                 tx,
@@ -283,6 +309,7 @@ impl RealtimePluginRunner {
     pub fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()> {
         let plugin = self.plugin.as_mut().expect("runner plugin missing");
         let rx = &mut self.rx;
+        let tuned = &mut self.tuned;
         drain_commands(rx, |command| match command {
             RtCommand::Midi { event, offset } => {
                 let _ = plugin.send_midi_event_at(event, offset);
@@ -292,6 +319,46 @@ impl RealtimePluginRunner {
             }
             RtCommand::Transport(change) => {
                 change.apply(plugin);
+            }
+            // SLOOPER PATCH (v401): note-on + per-note tuning expression at the
+            // same sample offset (event order = add order, so the plugin sees
+            // the voice start first, its tuning right behind it).
+            RtCommand::TunedOn {
+                channel,
+                note,
+                velocity,
+                slot,
+                tuning,
+                offset,
+            } => {
+                // A retrigger of a still-held token releases its old voice first
+                // (never an orphaned, unreleasable id).
+                if let Some(old) = tuned.get_mut(slot as usize).and_then(|c| c.take()) {
+                    let _ = plugin.note_off_at(old, offset);
+                }
+                if let Ok(id) = plugin.note_on_at(channel, note, velocity, offset) {
+                    let _ = plugin.send_note_expression_at(
+                        id,
+                        crate::midi::NoteExpressionType::Tuning,
+                        tuning,
+                        offset,
+                    );
+                    if let Some(cell) = tuned.get_mut(slot as usize) {
+                        *cell = Some(id);
+                    }
+                }
+            }
+            RtCommand::TunedOff { slot, offset } => {
+                if let Some(id) = tuned.get_mut(slot as usize).and_then(|c| c.take()) {
+                    let _ = plugin.note_off_at(id, offset);
+                }
+            }
+            RtCommand::TunedPanic => {
+                for cell in tuned.iter_mut() {
+                    if let Some(id) = cell.take() {
+                        let _ = plugin.note_off_at(id, 0);
+                    }
+                }
             }
         });
         plugin.process_audio(buffers)
@@ -364,6 +431,60 @@ impl RtControl {
                 offset: sample_offset.max(0),
             })
             .is_ok();
+        self.track(ok)
+    }
+
+    /// SLOOPER PATCH (v401): queue a per-voice note whose pitch is set by a
+    /// `kTuningTypeID` note-expression event (`tuning` normalized, `0.5` = in tune).
+    /// `slot` (< [`TUNED_SLOTS`]) is the caller's voice token for
+    /// [`note_off_tuned_at`](Self::note_off_tuned_at). Returns `false` when rejected
+    /// (bad token/value) or the queue is full.
+    pub fn note_on_tuned_at(
+        &mut self,
+        channel: crate::midi::MidiChannel,
+        note: u8,
+        velocity: u8,
+        slot: u16,
+        tuning: f64,
+        sample_offset: i32,
+    ) -> bool {
+        if (slot as usize) >= TUNED_SLOTS || note > 127 || !is_normalized(tuning) {
+            return false;
+        }
+        let ok = self
+            .tx
+            .push(RtCommand::TunedOn {
+                channel,
+                note,
+                velocity: velocity.clamp(1, 127),
+                slot,
+                tuning,
+                offset: sample_offset.max(0),
+            })
+            .is_ok();
+        self.track(ok)
+    }
+
+    /// SLOOPER PATCH (v401): release the voice started under `slot` by
+    /// [`note_on_tuned_at`](Self::note_on_tuned_at). Returns `false` on a full queue.
+    pub fn note_off_tuned_at(&mut self, slot: u16, sample_offset: i32) -> bool {
+        if (slot as usize) >= TUNED_SLOTS {
+            return false;
+        }
+        let ok = self
+            .tx
+            .push(RtCommand::TunedOff {
+                slot,
+                offset: sample_offset.max(0),
+            })
+            .is_ok();
+        self.track(ok)
+    }
+
+    /// SLOOPER PATCH (v401): release every tuned voice still sounding. Returns `false` on
+    /// a full queue.
+    pub fn note_off_all_tuned(&mut self) -> bool {
+        let ok = self.tx.push(RtCommand::TunedPanic).is_ok();
         self.track(ok)
     }
 

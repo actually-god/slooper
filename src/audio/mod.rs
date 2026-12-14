@@ -4362,7 +4362,7 @@ fn render_midi_vst(
                 // for kind 2 — a bend bounced as a note-on at key=LSB.
                 // v164: stage_edo wraps the mapper (EDO residual + key
                 // remap, byte-identical at the default 12-EDO tuning).
-                stage_edo(&mut evq, off - done, kind, ch, d1, d2, &mut res, e.per_note_tuning());
+                stage_edo(&mut evq, off - done, kind, ch, d1, d2, &mut res, e.tune_mode());
             }
             i += 1;
         }
@@ -4829,6 +4829,37 @@ pub(crate) fn tune_st(d1: u8, d2: u8) -> f64 {
     ((((d2 & 0x7F) as i32) << 7 | (d1 & 0x7F) as i32) - 8192) as f64 / 8192.0
 }
 
+/// v401 (card t_8497ae2e): status byte of the PRIVATE per-note key marker
+/// `[TUNE_KEY, physical_key, 0]` that [`stage_edo`] places before a VST3
+/// per-note-tuned note-on / note-off — the per-voice token (two physical keys
+/// can share one nearest 12-EDO key at N > 12, so the sounded key alone cannot
+/// pair an off with its on). 0xF4 is an undefined system-common status: no
+/// real channel-voice stream carries it, and only entries whose
+/// [`TuneMode`] is `Vst3` ever receive one. The residual itself rides the
+/// shared v400 kind-8 (0xF5) carrier ([`tune_raw`]).
+pub(crate) const TUNE_KEY: u8 = 0xF4;
+/// v401: `[TUNE_PANIC, 0, 0]` — release every per-note-tuned VST3 voice.
+pub(crate) const TUNE_PANIC: u8 = 0xF6;
+
+/// How a hosted plugin takes the EDO residual (see [`stage_edo`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuneMode {
+    /// Channel-wide pitch bend (VST2, scripts, non-advertising plugins).
+    Off,
+    /// v400: CLAP note-expression TUNING — kind-8 carrier + note-on.
+    Clap,
+    /// v401: VST3 `kTuningTypeID` — kind-8 carrier + [`TUNE_KEY`] + note-on.
+    Vst3,
+}
+
+/// `true` = the v400 CLAP-style carrier target (the pre-v401 `tuned: bool`
+/// meaning); VST3 callers pass [`TuneMode::Vst3`] explicitly.
+impl From<bool> for TuneMode {
+    fn from(b: bool) -> Self {
+        if b { TuneMode::Clap } else { TuneMode::Off }
+    }
+}
+
 /// v416 (card t_12453b40): voice-table capacity of one [`EdoRes`]. A chord
 /// rarely holds more than a dozen notes per track; a full table degrades to
 /// the legacy shared-channel path (never drops a note).
@@ -4860,7 +4891,7 @@ struct EdoVoice {
 ///   note) and its note-off follows it. `src_seen` = channels that have
 ///   carried a note as SOURCE (rotation prefers channels that never did).
 #[derive(Clone, Copy)]
-pub(crate) struct EdoRes {
+pub struct EdoRes {
     res: [f32; 16],
     /// Residual last INJECTED on each wire channel's wheel (what the plugin
     /// latched): a note needing a different one re-sends, an in-tune note
@@ -4962,6 +4993,24 @@ impl EdoRes {
     }
 }
 
+/// v401: public re-export of [`stage_edo`] for the acceptance probe
+/// (`examples/v401_note_tuning_probe.rs`) — drives the EXACT live mapper.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn stage_edo_probe(
+    evq: &mut Vec<(usize, [u8; 3])>,
+    off: usize,
+    kind: u8,
+    ch: u8,
+    d1: u8,
+    d2: u8,
+    res: &mut EdoRes,
+    tuned: bool,
+) {
+    let mode = if tuned { TuneMode::Vst3 } else { TuneMode::Off };
+    stage_edo(evq, off, kind, ch, d1, d2, res, mode)
+}
+
 /// v164 (card t_0c73850c): EDO-aware MIDI staging — the single source in
 /// front of EVERY `evq.push` that feeds a hosted plugin (four live paths +
 /// `render_midi_vst`; v150 single-source doctrine).
@@ -5017,8 +5066,9 @@ pub(crate) fn stage_edo(
     d1: u8,
     d2: u8,
     res: &mut EdoRes,
-    tuned: bool,
+    mode: impl Into<TuneMode>,
 ) {
+    let mode: TuneMode = mode.into();
     let (n, root) = crate::tune::get();
     if n == 12 && res.n == 0 {
         // Bit-identical fast path for every unretuned session.
@@ -5034,13 +5084,19 @@ pub(crate) fn stage_edo(
     match kind {
         3 => {
             let (key, r) = crate::tune::residual(n, root, d1);
-            if tuned {
-                // Exact per-note pitch: the residual rides WITH the note,
-                // never on the shared channel wheel. Always emitted (even
-                // r == 0) so a stale tuning can never leak between notes.
+            if mode != TuneMode::Off {
+                // v400 (t_fa75827a) CLAP / v401 (t_8497ae2e) VST3: exact
+                // per-note pitch — the residual rides WITH the note, never on
+                // the shared channel wheel (res stays 0 so lane/curve bends
+                // compose with a zero residual). Always emitted (even r == 0)
+                // so a stale tuning can never leak between notes. VST3 adds
+                // the physical-key voice token between carrier and note-on.
                 res.res[c] = 0.0;
                 let raw = tune_raw(r);
                 evq.push((off, midi3_raw(8, ch, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8)));
+                if mode == TuneMode::Vst3 {
+                    evq.push((off, [TUNE_KEY, d1 & 0x7F, 0]));
+                }
                 evq.push((off, midi3_raw(3, ch, key, d2)));
                 return;
             }
@@ -5064,11 +5120,17 @@ pub(crate) fn stage_edo(
             res.push(EdoVoice { src: c as u8, phys: d1, wire: w as u8, key });
         }
         0 => {
+            // v401: a per-note-tuned VST3 voice is keyed by the PHYSICAL key
+            // (see TUNE_KEY); tuned notes never enter the v416 voice table.
             // Stop the voice we ACTUALLY played, where we played it.
-            if let Some(i) = res.find(c, d1) {
+            let tracked = res.find(c, d1).filter(|_| mode != TuneMode::Vst3);
+            if let Some(i) = tracked {
                 let v = res.remove(i);
                 evq.push((off, midi3_raw(0, v.wire, v.key, d2)));
             } else {
+                if mode == TuneMode::Vst3 {
+                    evq.push((off, [TUNE_KEY, d1 & 0x7F, 0]));
+                }
                 let (key, _) = crate::tune::residual(n, root, d1);
                 evq.push((off, midi3_raw(0, ch, key, d2)));
             }
@@ -5747,7 +5809,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(_off, kind, ch, d1, d2) in midi_ev.iter() {
-                        stage_edo(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t], e.per_note_tuning());
+                        stage_edo(evq, (_off).min(block_n), kind, ch, d1, d2, &mut edo_res[t], e.tune_mode());
                     }
                     e.process_with_midi(&sil[..block_n], &mut row[..block_n], evq);
                 }
@@ -5940,7 +6002,7 @@ impl Proc {
                                 d1,
                                 d2,
                                 &mut edo_res[t],
-                                e.per_note_tuning(),
+                                e.tune_mode(),
                             );
                         }
                         e.process_with_midi(&sil[..block_n], &mut mono2[..block_n], evq);
@@ -6009,7 +6071,7 @@ impl Proc {
                     sil.resize(block_n, 0.0);
                     evq.clear();
                     for &(off, kind, ch, d1, d2) in ev.iter() {
-                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t], e.per_note_tuning());
+                        stage_edo(evq, off.min(block_n), kind, ch, d1, d2, &mut aud_i_res[t], e.tune_mode());
                     }
                     e.process_with_midi(&sil[..block_n], &mut mono[..block_n], evq);
                 }
@@ -6078,7 +6140,7 @@ impl Proc {
                                     d1,
                                     d2,
                                     &mut *aud_p_res,
-                                    e.per_note_tuning(),
+                                    e.tune_mode(),
                                 );
                             }
                             e.process_with_midi(&sil[..block_n], &mut aud_pv_row[..block_n], evq);
