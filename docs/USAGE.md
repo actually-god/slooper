@@ -233,22 +233,37 @@ either **docked** into a screen edge or a **free-floating** window:
   click later the whole arrangement — slots, sizes, tab groups, what was
   floating, what was open — is back. Delete with the little `x`. Good
   for a tracking view vs. a mixing view.
-- **Dock corner priority** (same menu — **dock corners**). Where the
-  side dock strips meet the top/bottom strips the overlapping strips
-  contend for the four screen corners. Each corner has its own toggle —
-  TL, TR, BL, BR — choosing which of the two strips meeting there runs
-  corner-to-corner. The **side strips win by default** (the historic
-  layout, so existing arrangements never move), but you can make the top
-  strip own the top-left corner, the bottom strip own the bottom-right,
-  and so on — every corner is independent. The drag ghost still predicts
-  the exact slot you land in under any corner configuration, the setting
-  survives restarts, and it rides window-layout templates. The four dock
-  corners carry a small on-dock chip labelling which strip currently
-  wins them (hover a chip for this setting's address); the chips vanish
-  when no overlap is docked. (The two
-  "pinwheel" configurations — all four corners owned by the next strip
-  around the band — cannot be expressed by nested panels, so one corner
-  falls back to the order-implied owner.)
+- **Dock corner priority** (v299; the corner map is v344). Where the side
+  dock strips meet the top/bottom strips, the overlapping strips contend
+  for the four screen corners. The control lives in the top bar's
+  **Windows** menu, under **dock corners**: a 2x2 grid laid out like the
+  screen (TL, TR on top; BL, BR below). Each corner has its own pair of
+  buttons, one per strip that meets there (TL: **left strip** / **top
+  strip**); the highlighted one runs corner-to-corner. Hovering a button
+  reads: "Which strip runs corner-to-corner where the left and top docks
+  meet. Per corner — the side strips win by default." Picking one saves it
+  and the status line says e.g. "dock corner TL: top strip on top".
+  The **side strips win by default** (the historic layout, so existing
+  arrangements never move). Every corner is independent: top-left can go
+  to the top strip while the other three stay with the side strips. The drag
+  ghost still predicts the exact slot you land in, the setting survives
+  restarts, and it rides window-layout templates.
+- **Corner map (on the dock).** While windows are docked on two or more
+  edges, a small chip sits in each corner of the dock area. It reads the
+  corner and the winning strip: `TL·L` = top-left, left strip (L / R / B /
+  T = left / right / bottom / top). With the defaults you see `TL·L`,
+  `TR·R`, `BL·L`, `BR·R`. Hover a chip and it names where to change it:
+  "Set it in the Windows menu, "dock corners"." Chips are paint and hover
+  only — clicks pass through to the window header under them — and they
+  vanish when fewer than two edges hold a docked window. One limit: the
+  two "pinwheel" setups (all four corners owned by the next strip around)
+  cannot be built from nested panels, so one corner falls back to the
+  default owner. That chip's hover adds "Your pick (…) is overridden
+  here", and the toggle's hover mentions the fallback too.
+  (Code: `src/ui.rs` `corner_toggle`, `corner_map_pass`; pins
+  `v344_sixteen_corner_configs_realize_their_owner`,
+  `v344_corner_map_labels_the_effective_owner`,
+  `v344_corner_map_is_paint_and_hover_only`.)
 - **Ctrl+K — command palette.** One box for everything the Windows menu
   does plus every settings category: type to filter (`mixer`, `ports`,
   `reset`…), `↑`/`↓` to choose, `Enter` runs, `Esc` closes. Settings
