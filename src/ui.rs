@@ -598,6 +598,9 @@ struct AutoEdit {
     /// v34 R1: the window's snap selector (mirrored to App on change).
     snap_on: bool,
     snap_sub: usize,
+    /// v394: the window's custom `1/N` pick (overrides `snap_sub`; mirrored
+    /// to `App::auto_snap_custom` on change, like `snap_sub`).
+    snap_custom: Option<u32>,
     /// Engine position when REC was armed (nodes stamp relative to it).
     rec_start: i64,
     /// v26: canvas length unit — false = seconds, true = BARS of the
@@ -605,6 +608,25 @@ struct AutoEdit {
     /// asset always stores samples; bars decide the grid, the labels and
     /// the snap the canvas edits with.
     len_bars: bool,
+}
+
+impl AutoEdit {
+    /// v394: the window's snap grid as a whole-note denominator (`1/N`) —
+    /// the custom pick when set, else the SUBDIVISIONS row's `4 * steps`
+    /// (the `App::snap_denom` law).
+    fn snap_denom(&self) -> u32 {
+        self.snap_custom.unwrap_or_else(|| {
+            quantize::denom_of_steps(SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].0)
+        })
+    }
+
+    /// v394: display name of the window's snap grid (custom = `1/N`).
+    fn snap_label(&self) -> String {
+        match self.snap_custom {
+            Some(n) => format!("1/{n}"),
+            None => SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].1.to_string(),
+        }
+    }
 }
 
 /// v308 (card t_a953b980): the roll's ONE same-pitch overlap seam — every
@@ -5449,7 +5471,7 @@ impl App {
             let unit = if coarse {
                 bar_s
             } else if ed.snap_on {
-                quantize::unit_samples(sr, bpm, SUBDIVISIONS[ed.snap_sub.min(SUBDIVISIONS.len() - 1)].0)
+                quantize::unit_samples_denom(sr, bpm, ed.snap_denom())
             } else if ed.len_bars {
                 beat_s
             } else {
@@ -13199,6 +13221,7 @@ impl App {
         self.auto_edit = Some(Box::new(AutoEdit {
             snap_on: self.auto_snap_on,
             snap_sub: self.auto_snap_sub,
+            snap_custom: self.auto_snap_custom,
             asset: None,
             host: owner,
             name: "automation".into(),
@@ -13278,6 +13301,7 @@ impl App {
         self.auto_edit = Some(Box::new(AutoEdit {
             snap_on: self.auto_snap_on,
             snap_sub: self.auto_snap_sub,
+            snap_custom: self.auto_snap_custom,
             asset: k,
             host: None,
             name,
@@ -14927,7 +14951,7 @@ impl App {
                         .checkbox(&mut so, "snap")
                         .on_hover_text(format!(
                             "snap curve nodes to the grid ({})",
-                            SUBDIVISIONS[ed.snap_sub.min(SUBDIVISIONS.len() - 1)].1
+                            ed.snap_label()
                         ))
                         .changed()
                     {
@@ -14937,27 +14961,40 @@ impl App {
                         self.status = format!(
                             "automation snap {} \u{b7} {}",
                             if so { "on" } else { "off" },
-                            SUBDIVISIONS[ed.snap_sub.min(SUBDIVISIONS.len() - 1)].1
+                            ed.snap_label()
                         );
                     }
-                    let mut ss = ed.snap_sub;
+                    // v394 (custom snap fractions 4/4): the ONE shared
+                    // selector body (law 6) — built-ins, the shared saved
+                    // fractions, the `1 / N` entry row.
+                    let fit = (self.sample_rate, self.bpm());
+                    let mut a_changed = false;
                     egui::ComboBox::from_id_salt("auto_snap_sub_cb")
-                        .selected_text(SUBDIVISIONS[ed.snap_sub.min(SUBDIVISIONS.len() - 1)].1)
+                        .selected_text(ed.snap_label())
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .height(snap_popup_h())
                         .show_ui(ui, |ui| {
-                            for (i, (c, l)) in SUBDIVISIONS.iter().enumerate() {
-                                ui.selectable_value(&mut ss, i, format!("{l} ({c}/beat)"));
-                            }
+                            a_changed = snap_selector_body(
+                                ui,
+                                &mut ed.snap_sub,
+                                &mut ed.snap_custom,
+                                &mut self.snap_custom_presets,
+                                &mut self.snap_draft,
+                                &mut self.status,
+                                fit,
+                                &|l| format!("automation snap \u{b7} {l}"),
+                            );
                         })
                         .response
-                        .on_hover_text("node snap subdivision (beats per grid step)");
-                    if ss != ed.snap_sub {
-                        ed.snap_sub = ss;
-                        self.auto_snap_sub = ss;
-                        self.save_config();
-                        self.status = format!(
-                            "automation snap \u{b7} {}",
-                            SUBDIVISIONS[ss.min(SUBDIVISIONS.len() - 1)].1
+                        .on_hover_text(
+                            "node snap subdivision (beats per grid step) \u{b7} type a 1/N \
+                             under the list to add your own fraction (shared with every \
+                             snap selector)",
                         );
+                    if a_changed {
+                        self.auto_snap_sub = ed.snap_sub;
+                        self.auto_snap_custom = ed.snap_custom;
+                        self.save_config();
                     }
                     // ---- v26: length in SECONDS or in BARS -------------
                     // Bars are the metronome's: length comes from bpm and
@@ -15095,11 +15132,7 @@ impl App {
         // it ON every canvas edit lands on the chosen subdivision.
         // Alt is freehand over both.
         let snap_u = if ed.snap_on {
-            quantize::unit_samples(
-                self.sample_rate.max(1),
-                bpm,
-                SUBDIVISIONS[ed.snap_sub.min(SUBDIVISIONS.len() - 1)].0,
-            )
+            quantize::unit_samples_denom(self.sample_rate.max(1), bpm, ed.snap_denom())
         } else if bars_mode {
             beat_s
         } else {
@@ -17519,20 +17552,37 @@ impl App {
                             "note snap OFF \u{b7} drags land on any sample".into()
                         };
                     }
+                    // v394 (custom snap fractions 4/4): the roll adopts the
+                    // ONE shared selector body — the same App state and the
+                    // same saved list as the grid header and the automation
+                    // dock, so a fraction saved here shows there next frame.
                     ui.add_enabled_ui(self.snap_on, |ui| {
-                        egui::ComboBox::from_id_salt("roll_snap_cb")
+                        let fit = (self.sample_rate, self.bpm());
+                        let mut r_changed = false;
+                        let rresp = egui::ComboBox::from_id_salt("roll_snap_cb")
                             .selected_text(self.snap_label())
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .height(snap_popup_h())
                             .show_ui(ui, |ui| {
-                                for (n, s) in SUBDIVISIONS.iter().enumerate() {
-                                    let on = self.snap_custom.is_none() && self.snap_sub == n;
-                                    if ui.selectable_label(on, s.1).clicked() && !on {
-                                        self.snap_sub = n;
-                                        self.snap_custom = None;
-                                        self.save_config();
-                                        self.status = format!("note snap \u{b7} {}", s.1);
-                                    }
-                                }
+                                r_changed = snap_selector_body(
+                                    ui,
+                                    &mut self.snap_sub,
+                                    &mut self.snap_custom,
+                                    &mut self.snap_custom_presets,
+                                    &mut self.snap_draft,
+                                    &mut self.status,
+                                    fit,
+                                    &|l| format!("note snap \u{b7} {l}"),
+                                );
                             });
+                        if r_changed {
+                            self.save_config();
+                        }
+                        rresp.response.on_hover_text(
+                            "Note snap resolution \u{b7} the SAME grid as the header \u{b7} type a \
+                             1/N under the list to add your own fraction (shared with every \
+                             snap selector)",
+                        );
                     });
                     if !self.snap_on && crate::theme::surface_bool("hints.inline", true) {
                         ui.label(RichText::new("(off: 1 sample)").weak().small());
@@ -112817,6 +112867,7 @@ mod tests {
         app.auto_edit = Some(Box::new(AutoEdit {
             snap_on: true,
             snap_sub: 0,
+            snap_custom: None,
             asset: None,
             host: None,
             name: "automation".into(),
@@ -114569,6 +114620,7 @@ mod tests {
         app.auto_edit = Some(Box::new(AutoEdit {
             snap_on: true,
             snap_sub: 3, // sixteenth = 6_000 samples
+            snap_custom: None,
             asset: None,
             host: None,
             name: "automation".into(),
@@ -116452,4 +116504,160 @@ mod tests {
         assert_eq!(app2.snap_custom_presets, vec![7]);
         assert_eq!(app2.snap_custom, Some(7));
     }
+
+    // ---- v394 (custom snap fractions 4/4): roll + automation selectors ----
+
+    /// Open the roll's snap combo (the LAST galley carrying the current
+    /// snap label — windows paint after the header) and settle.
+    fn v394_open_roll_combo(app: &mut App, ctx: &egui::Context) {
+        let cur = app.snap_label();
+        let r = galley_at_last(app, ctx, &cur).expect("roll snap combo paints the label");
+        click_pt(app, ctx, r.center());
+        frame(app, ctx, vec![]);
+        frame(app, ctx, vec![]);
+    }
+
+    /// AC1/AC2 (roll): saving 7 from the ROLL's combo lands in the shared
+    /// list + the shared selection, the header combo shows it next frame,
+    /// and the roll's own arrow nudge steps by the SAME 1/7 unit.
+    #[test]
+    fn v394_roll_entry_saves_shares_and_nudges_by_same_unit() {
+        let mut app = headless_app("v394roll");
+        let ctx = egui::Context::default();
+        app.snap_on = true;
+        app.snap_sub = 3;
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0, note: 60, vel: 100, press: 0, start: 480, len: 120, bend: None,
+            });
+            r.sel_notes = vec![0];
+            r.focused = true;
+        }
+        frame(&mut app, &ctx, vec![]);
+        v394_open_roll_combo(&mut app, &ctx);
+        app.snap_draft = "7".into();
+        v393_save(&mut app, &ctx);
+        assert_eq!(app.snap_custom_presets, vec![7], "7 saved to the shared list");
+        assert_eq!(app.snap_custom, Some(7), "and selected on the shared snap state");
+        assert!(app.status.contains("note snap"), "roll echo: {}", app.status);
+        assert!(app.snap_draft.is_empty(), "draft consumed");
+        assert_eq!(app.config_snapshot().snap_custom_presets, vec![7], "persisted");
+        // the header combo reads the fraction on the next frame, no restart
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_centers(&mut app, &ctx, "1/7", true).len() >= 2,
+            "header AND roll closed combos both read 1/7"
+        );
+        // step/nudge use the main GUI's unit for that fraction
+        app.piano_roll.as_mut().unwrap().focused = true;
+        frame(&mut app, &ctx, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::NONE), key_up(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        let want = 480 + quantize::denom_ticks(PPQ as u32, 7);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].start, want, "nudge by 1/7");
+        assert_eq!(app.snap_denom(), 7, "the header's unit is the same fraction");
+    }
+
+    /// AC1 (vice versa): a fraction saved in the HEADER is listed in the
+    /// roll's popup on the very next open (no restart).
+    #[test]
+    fn v394_header_saved_fraction_lists_in_roll_popup() {
+        let mut app = headless_app("v394hdr");
+        let ctx = egui::Context::default();
+        app.snap_on = true;
+        let _c = v52_roll_rig(&mut app, &ctx);
+        app.snap_custom_presets = vec![9];
+        frame(&mut app, &ctx, vec![]);
+        v394_open_roll_combo(&mut app, &ctx);
+        assert!(!galleys_all(&mut app, &ctx, "1/9").is_empty(), "roll popup lists the saved 1/9");
+        assert!(!galley_centers(&mut app, &ctx, "save", true).is_empty(), "entry row is in the roll popup");
+        click_last_exact(&mut app, &ctx, "1/9");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.snap_custom, Some(9), "picking it from the roll selects it on the shared state");
+        assert_eq!(app.snap_label(), "1/9");
+    }
+
+    /// AC1 (automation): save 5 from the dock combo -> shared list, the
+    /// dock's OWN pick (App mirror + config); the header pick is untouched
+    /// and a re-opened dock inherits the saved pick.
+    #[test]
+    fn v394_automation_entry_saves_shares_and_persists() {
+        let mut app = headless_app("v394auto");
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        v26_settle(&mut app, &ctx);
+        let hdr_before = (app.snap_sub, app.snap_custom);
+        let cur = app.auto_edit.as_ref().unwrap().snap_label();
+        let r = galley_at_last(&mut app, &ctx, &cur).expect("dock snap combo");
+        click_pt(&mut app, &ctx, r.center());
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        app.snap_draft = "5".into();
+        v393_save(&mut app, &ctx);
+        assert_eq!(app.snap_custom_presets, vec![5], "shared list gained 5");
+        assert_eq!(app.auto_edit.as_ref().unwrap().snap_custom, Some(5));
+        assert_eq!(app.auto_snap_custom, Some(5), "mirrored to the App");
+        assert_eq!((app.snap_sub, app.snap_custom), hdr_before, "header pick untouched");
+        assert!(app.status.contains("automation snap"), "echo: {}", app.status);
+        assert_eq!(app.config_snapshot().auto_snap_custom, Some(5), "persisted");
+        assert_eq!(app.auto_edit.as_ref().unwrap().snap_denom(), 5);
+        app.auto_edit = None;
+        app.open_auto_editor(None);
+        assert_eq!(app.auto_edit.as_ref().unwrap().snap_custom, Some(5), "re-opened dock inherits");
+    }
+
+    /// The dock's node nudge resolves the custom unit (1/5 whole note).
+    #[test]
+    fn v394_automation_unit_is_the_fraction_unit() {
+        let mut app = headless_app("v394autounit");
+        let ctx = egui::Context::default();
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.snap_custom_presets = vec![5];
+        let n = |t: i64, v: f32| crate::automation::Node { t, v, c: 0.0 };
+        app.auto_edit = Some(Box::new(AutoEdit {
+            snap_on: true,
+            snap_sub: 3,
+            snap_custom: Some(5),
+            asset: None,
+            host: None,
+            name: "automation".into(),
+            target: "volume".into(),
+            len_samples: 192_000,
+            nodes: vec![n(0, 0.2), n(24_000, 0.5), n(150_000, 0.8)],
+            sel: 1,
+            drag: None,
+            changed: false,
+            rec: false,
+            rec_start: 0,
+            len_bars: false,
+        }));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let c = app.auto_canvas_rect.expect("canvas registered").center();
+        frame_keys(&mut app, &ctx, vec![moved(c)]);
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        let t = app.auto_edit.as_ref().unwrap().nodes[1].t;
+        assert_eq!(t, 24_000 + 19_200, "one 1/5-whole-note step (not the sixteenth's 6_000)");
+        assert_eq!(app.auto_edit.as_ref().unwrap().snap_label(), "1/5");
+    }
+
+    /// Law 6 source pin: BOTH selectors render through the one shared body
+    /// and keep no private SUBDIVISIONS loop.
+    #[test]
+    fn v394_roll_and_dock_use_the_one_shared_selector_body() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests {").expect("tests anchor")];
+        for (id, label) in [("roll_snap_cb", "roll"), ("auto_snap_sub_cb", "dock")] {
+            let needle = format!("from_id_salt(\"{id}\")");
+            let at = prod.find(&needle).unwrap_or_else(|| panic!("{label} combo gone"));
+            let win = &prod[at..(at + 1600).min(prod.len())];
+            let call = concat!("snap_selector", "_body(");
+            assert!(win.contains(call), "{label} combo renders the shared body");
+            assert!(!win.contains(concat!("SUBDIVISIONS", ".iter()")), "{label} combo keeps no private loop");
+        }
+    }
+
 }
