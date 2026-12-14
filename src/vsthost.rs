@@ -10463,7 +10463,9 @@ mod v401_tests {
             assert!(m[1] < 0x80 && m[2] < 0x80, "7-bit data bytes");
             assert!((tune_mark_st(m) - st).abs() < 1.5e-4, "{st}");
         }
-        assert!(TUNE_MARK >= 0xF0 && TUNE_KEY >= 0xF0 && TUNE_PANIC >= 0xF0);
+        // Marker statuses must sit in the system-common range no channel-
+        // voice stream can carry (checked at compile time).
+        const _: () = assert!(TUNE_MARK >= 0xF0 && TUNE_KEY >= 0xF0 && TUNE_PANIC >= 0xF0);
     }
 
     /// Goertzel power (Hann) of `x` at `f` Hz, 48 kHz.
