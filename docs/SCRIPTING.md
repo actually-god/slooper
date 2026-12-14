@@ -183,8 +183,48 @@ the map back and checks it.
 
 ## Writing scripts with an agent
 
-An agent can write `.slscript` text and pipe it in with `-`. Ask it to
-follow the format above, then run `--dry-run` before a real run. The exit
-code and the stdout log are the contract to check.
+Agents use the same tools as any MCP client ([MCP.md](MCP.md)).
+
+1. **Discover tools.** Dump the live table for your build:
+   `cargo run --example mcp_tool_dump > mcp-tools.json`. Use exact tool
+   names and argument keys from it.
+2. **Start from the skeleton** ([docs/scripting/skeleton.slscript](scripting/skeleton.slscript)); its steps are:
+
+```jsonl
+{"slscript":1,"mode":"write","name":"skeleton","vars":{"track":0,"vol":90}}
+{"call":"mixer.set","args":{"track":"$track","control":"vol","value":"$vol"},"as":"m","expect":[{"path":"row.vol","eq":90}]}
+{"call":"mixer.get","args":{"track":"$track"},"expect":[{"path":"vol","eq":90}]}
+{"assert":[{"ref":"$m.row.vol","eq":90}]}
+```
+3. **Dry-run offline, then live:**
+   `slooper --run-script skeleton.slscript --dry-run` (no app needed), then
+   add `--live` to compare with the running instance.
+4. **Run** with `slooper --run-script skeleton.slscript`. Check the exit code
+   and the stdout log. Exit `2` means nothing ran.
+
+Invariants a script must not break: validate before the first call; stop at
+the first failure; never retry a write that may still be queued (`-32002`
+exits 5); same script + same `--var` + same project = same request bytes; no
+self-protection bypass (`mcp_enabled`, `mcp_port`, `mcp_read_only` cannot be
+set by a script).
+
+Prompt skeleton for an agent:
+
+```text
+Write a .slscript for slooper (format: docs/SCRIPTING.md; start from
+docs/scripting/skeleton.slscript; tool table: docs/MCP.md or
+`cargo run --example mcp_tool_dump`).
+
+Task: <one sentence describing the setup or check>.
+
+Rules:
+- Header mode = the highest mode the steps need (read/write/destructive).
+- Use only tool names and argument keys from the table.
+- Put every per-machine value in "vars" with a default.
+- Add an expect/assert to every step that changes state.
+- Output only the .slscript text.
+
+Then verify: slooper --run-script <file> --dry-run --live
+```
 
 Design and open questions: [SCRIPTING-DESIGN.md](SCRIPTING-DESIGN.md).
