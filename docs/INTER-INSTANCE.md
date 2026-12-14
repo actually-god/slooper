@@ -474,6 +474,8 @@ Known limit (stated, not hidden): the registry is per-user
 (`%LOCALAPPDATA%\\slooper\\instances`), so a sibling run by ANOTHER Windows
 user is not listed under WASAPI.
 
+**10.3 Device list (v438, ROUTE-ALL-W).** The WASAPI view also lists the OS endpoints: `wasapi.rs::publish_graph` feeds the `enumerate()` render/capture endpoints plus WinMM MIDI in/out through `igraph::wasapi_obs` into the ordinary `build_snapshot` (devices = External nodes, ZERO edges) and `igraph::device_groups` renders four fixed groups. Reads happen only while the window is open (`set_graph_watch`), on open/Refresh and on hot-plug change. Wires/patching stay unobservable and unclaimed. Real-hardware verification (a real multi-device box) is parked as a follow-up.
+
 ## 11. Implementation split (card decision 6) — the gates this doc sets
 
 | card | id | scope | gate from this doc |
