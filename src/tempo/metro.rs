@@ -229,6 +229,21 @@ impl<'a> MetroGrid<'a> {
         }
     }
 
+    /// v439: the lead-in for a take starting at `p`, built straight from the
+    /// published map + engine atomics (the one constructor the RT count-in
+    /// start needs; no tempo-automation override applies at a transport edge).
+    pub fn lead_in_for(
+        map: Option<&'a CompiledMap>,
+        sr: u32,
+        atomic_bpm: u32,
+        sub: u32,
+        num: u32,
+        p: u64,
+        bars: u32,
+    ) -> LeadIn {
+        Self::new(map, sr, atomic_bpm, None, sub, num).lead_in(p, bars)
+    }
+
     /// v439: the count-in lead-in for a take starting at timeline sample
     /// `p` — `bars` bars of beat clicks on the playing section's tempo and
     /// meter (legacy: the engine atomics; map: section k at `p`; a tempo
